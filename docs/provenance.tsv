@@ -3,6 +3,7 @@
 # local	donor	donor path	license
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
+crates/xgit-cli/src/commands/url_parse.rs	git	builtin/url-parse.c	GPL-2.0-only
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
@@ -22,6 +23,9 @@ crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
+crates/xgit-core/src/url.rs	git	url.c	GPL-2.0-only
+crates/xgit-core/src/url/rewrite.rs	grit	grit-lib/src/url_rewrite.rs	MIT
+crates/xgit-core/src/url/urlmatch.rs	git	urlmatch.c	GPL-2.0-only
 crates/xgit-core/src/wildmatch.rs	git	wildmatch.c t/t3070-wildmatch.sh	GPL-2.0-only
 crates/xgit-core/src/zlib.rs	original	-	GPL-2.0-only
 crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only

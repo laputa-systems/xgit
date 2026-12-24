@@ -18,6 +18,7 @@ pub mod permissions;
 pub mod quote;
 pub mod repository;
 pub mod stripspace;
+pub mod url;
 pub mod wildmatch;
 pub mod zlib;
 
