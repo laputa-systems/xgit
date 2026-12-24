@@ -12,6 +12,7 @@ mod cat_file;
 mod count_objects;
 mod get_tar_commit_id;
 mod hash_object;
+mod mktag;
 mod sh_i18n_envsubst;
 mod stripspace;
 mod var;
@@ -29,6 +30,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("count-objects", count_objects::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
+    ("mktag", mktag::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("stripspace", stripspace::run),
     ("var", var::run),

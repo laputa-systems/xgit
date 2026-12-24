@@ -6,6 +6,7 @@ crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c builtin/ls-tree.
 crates/xgit-cli/src/commands/count_objects.rs	git	builtin/count-objects.c	GPL-2.0-only
 crates/xgit-cli/src/commands/get_tar_commit_id.rs	git	builtin/get-tar-commit-id.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
+crates/xgit-cli/src/commands/mktag.rs	git	builtin/mktag.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
 crates/xgit-cli/src/commands/var.rs	git	builtin/var.c config.c pager.c editor.c refs.c	GPL-2.0-only
@@ -23,6 +24,8 @@ crates/xgit-core/src/editor.rs	git	editor.c	GPL-2.0-only
 crates/xgit-core/src/pager.rs	git	pager.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/fsck_object.rs	git	fsck.c	GPL-2.0-only
+crates/xgit-core/src/fsck_object/policy.rs	git	fsck.c fsck.h	GPL-2.0-only
 crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h varint.c split-index.c	GPL-2.0-only
 crates/xgit-core/src/ident.rs	git	ident.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
