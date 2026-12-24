@@ -1,5 +1,5 @@
-# implemented: cat-file check-ref-format get-tar-commit-id hash-object sh-i18n--envsubst stripspace url-parse var version
-# not in a full run yet: cat-file check-ref-format get-tar-commit-id sh-i18n--envsubst url-parse var
+# implemented: cat-file check-mailmap check-ref-format commit-tree count-objects get-tar-commit-id hash-object ls-tree mktag mktree sh-i18n--envsubst stripspace unpack-file url-parse var version
+# not in a full run yet: cat-file check-mailmap check-ref-format commit-tree count-objects get-tar-commit-id ls-tree mktag mktree sh-i18n--envsubst unpack-file url-parse var
 # script	failing
 t0001-init	97,102
 t0021-conversion	17-18,21,23-25
@@ -7,7 +7,7 @@ t0210-trace2-normal	1-10,12-13
 t0211-trace2-perf	1-5,11,15-17
 t0212-trace2-event	1-6
 t0213-trace2-ancestry	2-5
-t1006-cat-file	57-126,128-159,161-230,305-325,327-328,330-331,333,335-336,338-352,355,357-376,383-387,389-390,424
+t1006-cat-file	57-126,128-159,161-230,305-325,327-328,330-333,335-336,338-352,355,357-376,383-390,424
 t1016-compatObjectFormat	25-34,37-44,47-54,67-74,77-84,87-94,105-124,127-134,137-144
 t1017-cat-file-remote-object-info	2-14,16-21,23-35
 t1050-large	1
