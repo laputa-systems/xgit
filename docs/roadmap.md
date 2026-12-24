@@ -30,7 +30,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 - G0: the argv and Trace2 census of the fleet in [surface](surface.md); only the static search of command names is done.
 - G0: the oracle for the deployed git-build 2.56.0, and lane J, which rebases it.
-- Linux: baselines, and a sandbox for `make pure` that denies other Gits as the macOS one does.
+- Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
 - OpenPGP signatures: the measured machine has no gpg, so upstream skipped those cases and they are not in the base. Measure again with gpg before G4 closes.
 
 Sources: [donors](donors.md), [pins](../sources.lock.json), [git-build upgrade](git-build-upgrade.md), [surface](surface.md), [qualification](qualification.md).
