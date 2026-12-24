@@ -128,6 +128,16 @@ impl Pack {
         self.open().map(|_| ())
     }
 
+    /// Whether `oid` can be expected from this pack: listed in the index, not found damaged,
+    /// and in a pack file that is there and matches its index. An index alone proves nothing
+    /// to a caller that will delete or not write another copy.
+    pub fn holds(&self, oid: &Oid) -> Result<bool> {
+        if self.index.find(oid).is_none() || self.broken.borrow().contains(oid) || !self.path.exists() {
+            return Ok(false);
+        }
+        self.check().map(|()| true)
+    }
+
     /// Reads a whole object. A damaged entry is recorded, reported to the notices and
     /// returned as [`ReadError::Corrupt`]; later reads of it fail at once. An offset past the
     /// end of the pack, a failed read and a refusal are [`ReadError::Failed`].
