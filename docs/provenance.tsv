@@ -1,15 +1,19 @@
 # Every Rust file under crates/, its source, and the license it is used under. Revisions are in
 # sources.lock.json under the donor's name. `original` means no code was adapted.
 # local	donor	donor path	license
+crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
+crates/xgit-core/src/convert.rs	git	convert.c attr.c dir.c quote.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
+crates/xgit-core/src/loose.rs	git	odb/source-loose.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/object.rs	git	object.c fsck.c tree-walk.c object-file.c	GPL-2.0-only
 crates/xgit-core/src/oid.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
