@@ -33,3 +33,4 @@ crates/xgit-core/src/pack/revision.rs	git	object-name.c tree-walk.c refs.c repla
 crates/xgit-core/src/pack/store.rs	git	odb/source-loose.c odb/source-files.c object-file.c packfile.c loose.c object-file-convert.c	GPL-2.0-only
 crates/xgit-core/src/pack/tree.rs	git	tree-walk.c quote.c	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	packfile.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/reflog.rs	git	refs/files-backend.c	GPL-2.0-only

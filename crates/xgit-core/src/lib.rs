@@ -19,6 +19,7 @@ pub mod pack;
 pub mod packidx;
 pub mod permissions;
 pub mod quote;
+pub mod reflog;
 pub mod repository;
 pub mod stripspace;
 pub mod wildmatch;
