@@ -21,5 +21,6 @@ crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
+crates/xgit-core/src/wildmatch.rs	git	wildmatch.c t/t3070-wildmatch.sh	GPL-2.0-only
 crates/xgit-core/src/zlib.rs	original	-	GPL-2.0-only
 crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only

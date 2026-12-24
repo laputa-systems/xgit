@@ -29,9 +29,60 @@ pub fn shell_unquote(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     }
 }
 
+/// Reads a C-style quoted string at the start of `input`, returning the content and bytes
+/// consumed. Upstream `unquote_c_style`.
+pub fn unquote_c_style(input: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if input.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = 1;
+    loop {
+        let byte = *input.get(at)?;
+        at += 1;
+        match byte {
+            b'"' => return Some((out, at)),
+            b'\\' => {
+                let escape = *input.get(at)?;
+                at += 1;
+                let decoded = match escape {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 0x0b,
+                    b'\\' | b'"' => escape,
+                    b'0'..=b'3' => {
+                        let d1 = *input.get(at)?;
+                        let d2 = *input.get(at + 1)?;
+                        if !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2) {
+                            return None;
+                        }
+                        at += 2;
+                        ((escape - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0')
+                    }
+                    _ => return None,
+                };
+                out.push(decoded);
+            }
+            _ => out.push(byte),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_style_strings_unquote_or_are_rejected() {
+        assert_eq!(unquote_c_style(b"\"a\\tb\\001\\\"\" rest"), Some((b"a\tb\x01\"".to_vec(), 12)));
+        for bad in [&b"\"open"[..], b"bare", b"\"\\400\"", b"\"\\q\"", b"\"\\01\""] {
+            assert_eq!(unquote_c_style(bad), None);
+        }
+    }
 
     #[test]
     fn shell_words_round_trip() {

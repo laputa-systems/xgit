@@ -17,6 +17,7 @@ pub mod permissions;
 pub mod quote;
 pub mod repository;
 pub mod stripspace;
+pub mod wildmatch;
 pub mod zlib;
 
 pub use error::{Error, Result};
