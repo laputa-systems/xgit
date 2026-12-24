@@ -9,6 +9,7 @@ use crate::context::Context;
 
 mod hash_object;
 mod stripspace;
+mod var;
 mod version;
 
 /// Runs a command on the words after its name and returns the exit status.
@@ -19,6 +20,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 pub const COMMANDS: &[(&str, Run)] = &[
     ("hash-object", hash_object::run),
     ("stripspace", stripspace::run),
+    ("var", var::run),
     ("version", version::run),
 ];
 

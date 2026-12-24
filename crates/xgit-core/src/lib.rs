@@ -7,8 +7,10 @@
 pub mod attributes;
 pub mod config;
 pub mod convert;
+pub mod date;
 pub mod environment;
 pub mod error;
+pub mod ident;
 pub mod interrupt;
 pub mod lockfile;
 pub mod loose;
