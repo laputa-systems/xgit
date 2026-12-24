@@ -41,6 +41,12 @@ pub(super) fn is_safe(name: &[u8]) -> bool {
     }
 }
 
+/// Whether `name` is a file next to the refs in every storage format, with more in it than an
+/// id. Upstream `is_pseudo_ref`.
+pub(super) fn is_pseudo(name: &[u8]) -> bool {
+    matches!(name, b"FETCH_HEAD" | b"MERGE_HEAD")
+}
+
 /// Which worktree a ref name belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Owner<'a> {

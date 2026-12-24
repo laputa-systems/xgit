@@ -73,8 +73,28 @@ crates/xgit-core/src/refs/files.rs	git	refs/files-backend.c refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/mod.rs	git	refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/name.rs	git	refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/packed.rs	git	refs/packed-backend.c	GPL-2.0-only
+crates/xgit-core/src/refs/reftable.rs	git	refs/reftable-backend.c refs.c	GPL-2.0-only
+crates/xgit-core/src/refs/reftable/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/refs/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/refs/transaction.rs	git	refs.c object.c	GPL-2.0-only
 crates/xgit-core/src/system.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/reftable/mod.rs	git	reftable/error.c	GPL-2.0-only
+crates/xgit-core/src/reftable/codec.rs	git	reftable/basics.c reftable/basics.h reftable/record.c	GPL-2.0-only
+crates/xgit-core/src/reftable/record.rs	git	reftable/record.c	GPL-2.0-only
+crates/xgit-core/src/reftable/block.rs	git	reftable/block.c	GPL-2.0-only
+crates/xgit-core/src/reftable/table.rs	git	reftable/table.c reftable/iter.c	GPL-2.0-only
+crates/xgit-core/src/reftable/merged.rs	git	reftable/merged.c reftable/pq.c	GPL-2.0-only
+crates/xgit-core/src/reftable/writer.rs	git	reftable/writer.c	GPL-2.0-only
+crates/xgit-core/src/reftable/stack.rs	git	reftable/stack.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/mod.rs	git	t/unit-tests/lib-reftable.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/basics.rs	git	t/unit-tests/u-reftable-basics.c t/unit-tests/u-reftable-record.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/block.rs	git	t/unit-tests/u-reftable-block.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/hostile.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/merged.rs	git	t/unit-tests/u-reftable-merged.c t/unit-tests/u-reftable-pq.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/readwrite.rs	git	t/unit-tests/u-reftable-readwrite.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/record.rs	git	t/unit-tests/u-reftable-record.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/stack.rs	git	t/unit-tests/u-reftable-stack.c	GPL-2.0-only
+crates/xgit-core/src/reftable/tests/table.rs	git	t/unit-tests/u-reftable-table.c	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
 crates/xgit-core/src/trace2.rs	git	trace2.c trace2/tr2_cfg.c trace2/tr2_cmd_name.c quote.c	GPL-2.0-only
