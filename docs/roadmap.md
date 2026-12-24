@@ -15,7 +15,8 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, and the events of index reading, fsync and packed refs.
 - Reftable: reading, transactions and compaction work. Left are its fsck, migration between formats, and rejecting single refs of a batch.
 - Index features that callers need and xgit refuses before it writes: split and sparse index, the untracked cache, the file system monitor, and the `post-index-change` hook.
-- One configuration reader for every command, with conditional includes: the config unit.
+- Configuration: one reader serves every command. Left are the pager of `git config`, and `git config` in a repository of doubtful ownership, where xgit refuses the very `safe.directory` command that it recommends.
+- Hooks: `xgit_core::hooks` finds them and refuses; nothing runs them yet.
 - Long-running filter processes and conversion to the worktree form: t0021-conversion, then t8010-cat-file-filters.
 - `extensions.compatObjectFormat`: reading, writing and mapping both hashes. xgit refuses such repositories, which costs 332 cases in t1006-cat-file and 86 in t1016. Start when index-pack has landed, because it changes `loose::Writer`, `odb` and pack ingestion. Expert tier.
 - `core.fsync` for references: `xgit_core::durability` exists, and the reference backends do not call it yet.

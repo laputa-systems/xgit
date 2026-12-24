@@ -5,6 +5,7 @@
 //! of temporary files a signal must remove, and the trace of this process.
 
 pub mod attributes;
+pub mod color;
 pub mod commit_object;
 pub mod config;
 pub mod convert;
@@ -14,6 +15,7 @@ pub mod editor;
 pub mod environment;
 pub mod error;
 pub mod fsck_object;
+pub mod hooks;
 pub mod index;
 pub mod index_pack;
 pub mod ident;
@@ -37,6 +39,7 @@ pub mod reflog;
 pub mod refs;
 pub mod refname;
 pub mod reftable;
+pub mod regex;
 pub mod repository;
 pub mod stripspace;
 pub mod tree;

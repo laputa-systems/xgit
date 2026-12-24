@@ -1,8 +1,7 @@
 //! Checks of the blobs that trees use as `.gitmodules` and `.gitattributes`.
 
 use crate::error::message;
-use crate::url;
-use crate::{Error, Result};
+use crate::{config, url};
 
 use super::{MsgId, Reporter};
 
@@ -23,16 +22,17 @@ pub(super) fn check_attributes(data: Option<&[u8]>, reporter: &mut Reporter<'_>)
 }
 
 /// Returns whether the reporter counted an error.
-pub(super) fn check_modules(data: Option<&[u8]>, reporter: &mut Reporter<'_>) -> Result<bool> {
-    if data.is_none() {
-        return Ok(reporter.report(MsgId::GitmodulesLarge, b".gitmodules too large to parse"));
-    }
-    Err(Error::unsupported("checking the content of a .gitmodules file"))
+pub(super) fn check_modules(data: Option<&[u8]>, reporter: &mut Reporter<'_>) -> bool {
+    let Some(data) = data else {
+        return reporter.report(MsgId::GitmodulesLarge, b".gitmodules too large to parse");
+    };
+    let (entries, syntax_error) = config::parse_text(data);
+    let settings = entries.iter().map(|entry| (entry.key.as_slice(), entry.value.as_deref()));
+    check_settings(settings, syntax_error, reporter)
 }
 
 /// Checks the settings of a `.gitmodules` file up to its first syntax error, if it has one:
 /// each a key with a lowercase section and variable, and a value.
-#[cfg_attr(not(test), expect(dead_code, reason = "waits for the configuration parser for blobs"))]
 fn check_settings<'a>(
     settings: impl IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
     syntax_error: Option<usize>,

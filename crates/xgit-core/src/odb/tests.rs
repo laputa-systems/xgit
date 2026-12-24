@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::config::{Config, Scope};
 use crate::pack::tests::{append, write, Packed};
 use crate::zlib;
-use crate::repository::{Format, RefFormat};
+use crate::repository::{Format, RefFormat, SetupPaths};
 
 use super::*;
 
@@ -61,6 +61,11 @@ impl Fixture {
                 relative_worktrees: false,
             },
             config: Config::default(),
+            setup: SetupPaths {
+                directory: scratch.path().to_owned(),
+                git_dir: git_dir.clone(),
+                common_dir: git_dir.clone(),
+            },
             git_dir,
         };
         Self { scratch, repository, environment: Environment::new([]) }

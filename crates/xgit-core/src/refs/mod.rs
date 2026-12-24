@@ -12,9 +12,9 @@ mod transaction;
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::os::unix::fs::PermissionsExt as _;
 
 use crate::error::message;
+use crate::hooks;
 use crate::object::ObjectKind;
 use crate::odb::{Notices, Odb};
 use crate::oid::{HashKind, Oid};
@@ -329,7 +329,7 @@ impl Refs {
         if context.environment.get("GIT_QUARANTINE_PATH").is_some() {
             return Err(Error::fatal("ref updates forbidden inside quarantine environment"));
         }
-        refuse_hook(context)?;
+        hooks::refuse(context.repository, context.environment, "reference-transaction")?;
         let changes = updates.into_iter().map(|update| transaction::check(update, context));
         let changes: Vec<Change> = changes.collect::<Result<_>>()?;
         let names = transaction::distinct_names(&changes)?;
@@ -398,28 +398,6 @@ fn existing(name: &[u8]) -> Result<()> {
 
 fn bad_name(name: &[u8]) -> Error {
     Error::Fatal(message([&"refusing to update ref with bad name '" as _, &name as _, &"'" as _]))
-}
-
-/// The hook could forbid the update, and xgit cannot run it.
-fn refuse_hook(context: &UpdateContext<'_>) -> Result<()> {
-    const HOOK: &str = "reference-transaction";
-    let UpdateContext { repository, environment, .. } = context;
-    let directory = match repository.config.get("core.hookspath") {
-        Some(entry) => {
-            let start = repository.work_tree.as_ref().unwrap_or(&repository.git_dir);
-            start.join(entry.path(environment)?)
-        }
-        None => repository.common_dir.join("hooks"),
-    };
-    let is_program = |metadata: std::fs::Metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0;
-    let is_configured = repository.config.entries().iter().any(|entry| {
-        let is_event = entry.key.starts_with(b"hook.") && entry.key.ends_with(b".event");
-        is_event && entry.value.as_deref() == Some(HOOK.as_bytes())
-    });
-    if is_configured || std::fs::metadata(directory.join(HOOK)).is_ok_and(is_program) {
-        return Err(Error::unsupported("the reference-transaction hook"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

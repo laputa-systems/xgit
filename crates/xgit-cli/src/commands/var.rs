@@ -279,7 +279,7 @@ fn read_variable(
         }
         Variable::AttrGlobal => {
             let path = match config.get("core.attributesfile") {
-                Some(entry) => Some(entry.path(environment)?),
+                Some(entry) => entry.path(environment)?,
                 None => xdg_config_home(environment, b"attributes"),
             };
             path.map(|path| Value::One(path_bytes(&normalize_path(&path))))

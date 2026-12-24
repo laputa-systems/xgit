@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 use signal_hook::low_level::emulate_default_handler;
+use xgit_core::config::Config;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::interrupt::remove_temporaries;
@@ -178,7 +179,7 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
     if UPSTREAM.lines().any(|command| name == command) {
         return Err(Error::Unsupported(message([&"command " as _, &name as _])));
     }
-    let config = context.config()?;
+    let config = Config::load_early(&context.environment, context.directory()?)?;
     let alias = [b"alias.", name.as_bytes()].concat();
     if config.entries().iter().any(|entry| entry.key.eq_ignore_ascii_case(&alias)) {
         return Err(Error::Unsupported(message([&"alias " as _, &name as _])));

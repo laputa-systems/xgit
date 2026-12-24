@@ -212,7 +212,9 @@ impl Options {
         for entry in config.entries() {
             let Some(rest) = entry.key.strip_prefix(prefix.as_bytes()) else { continue };
             if rest == b"skiplist" {
-                self.load_skip_list(&entry.path(environment)?)?;
+                if let Some(path) = entry.path(environment)? {
+                    self.load_skip_list(&path)?;
+                }
                 continue;
             }
             let id = message_id(rest)?;

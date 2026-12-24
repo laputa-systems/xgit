@@ -1541,17 +1541,17 @@ pub fn approxidate(date: &[u8], now: i64) -> i64 {
     approxidate_careful(date, now, None)
 }
 
-/// Upstream `parse_expiry_date`: the timestamp and error flag. `all` and `now`
-/// return the maximum representable timestamp, as upstream uses `TIME_MAX`.
-pub fn parse_expiry_date(date: &[u8], now: i64) -> (i64, bool) {
-    if date == b"never" || date == b"false" {
-        (0, false)
-    } else if date == b"all" || date == b"now" {
-        (i64::MAX, false)
-    } else {
-        let mut error = false;
-        let timestamp = approxidate_careful(date, now, Some(&mut error));
-        (timestamp, error)
+/// Upstream `parse_expiry_date`. `None` for a text that is no date; `all` and `now` are the
+/// largest timestamp, upstream `TIME_MAX`.
+pub fn parse_expiry_date(date: &[u8], now: i64) -> Option<u64> {
+    match date {
+        b"never" | b"false" => Some(0),
+        b"all" | b"now" => Some(u64::MAX),
+        _ => {
+            let mut error = false;
+            let timestamp = approxidate_careful(date, now, Some(&mut error));
+            u64::try_from(timestamp).ok().filter(|_| !error)
+        }
     }
 }
 
@@ -1864,11 +1864,8 @@ mod tests {
             Some(&mut error),
         );
         assert!(error, "oversized quantity must set the error flag");
-        let (_, expiry_error) =
-            parse_expiry_date(b"1 day 18446744073709551615 seconds ago", NOW);
-        assert!(expiry_error);
-        let (_, valid_error) = parse_expiry_date(b"1 day 1 second ago", NOW);
-        assert!(!valid_error);
+        assert_eq!(parse_expiry_date(b"1 day 18446744073709551615 seconds ago", NOW), None);
+        assert!(parse_expiry_date(b"1 day 1 second ago", NOW).is_some());
 
         approx_row("6am yesterday", "2009-08-29 06:00:00", NOW);
         approx_row("6pm yesterday", "2009-08-29 18:00:00", NOW);
@@ -2075,10 +2072,10 @@ mod tests {
             show_date(-10, 0, &mode, 0),
             Err(Error::Fatal(_))
         ));
-        assert_eq!(parse_expiry_date(b"never", NOW), (0, false));
-        assert_eq!(parse_expiry_date(b"false", NOW), (0, false));
-        assert_eq!(parse_expiry_date(b"all", NOW), (i64::MAX, false));
-        assert_eq!(parse_expiry_date(b"now", NOW), (i64::MAX, false));
+        assert_eq!(parse_expiry_date(b"never", NOW), Some(0));
+        assert_eq!(parse_expiry_date(b"false", NOW), Some(0));
+        assert_eq!(parse_expiry_date(b"all", NOW), Some(u64::MAX));
+        assert_eq!(parse_expiry_date(b"now", NOW), Some(u64::MAX));
         let mut error = false;
         let _ = approxidate_careful(b"", NOW, Some(&mut error));
         assert!(error);

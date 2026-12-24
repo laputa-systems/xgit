@@ -1,14 +1,10 @@
-use std::ffi::OsStr;
-use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
 
 use super::{Entry, FSMONITOR, Index, SPLIT_INDEX, UNTRACKED_CACHE};
 use crate::config::{self, Config};
 use crate::durability::Durability;
 use crate::environment::Environment;
-use crate::error::message;
+use crate::hooks;
 use crate::lockfile::LockOptions;
 use crate::number;
 use crate::odb::Notices;
@@ -17,7 +13,6 @@ use crate::repository::Repository;
 use crate::{Error, Result};
 
 const DEFAULT_VERSION: u32 = 3;
-const HOOK: &str = "post-index-change";
 
 /// Everything outside the index that decides what its file looks like: configuration,
 /// environment and hooks.
@@ -63,7 +58,7 @@ impl WritePolicy {
         if wants_sparse_index(config, environment)? {
             return Err(Error::unsupported("writing a sparse index (index.sparse)"));
         }
-        refuse_hook(repository, environment)?;
+        hooks::refuse(repository, environment, "post-index-change")?;
 
         let threads = threads(config, environment)?;
         let has_threads = threads.is_some_and(|threads| threads != 1);
@@ -180,7 +175,7 @@ fn wants_fsmonitor(config: &Config, environment: &Environment) -> Result<bool> {
     };
     match maybe_flag(config, "core.fsmonitor") {
         Some(enabled) => Ok(enabled),
-        None => Ok(!entry.path(environment)?.as_os_str().is_empty()),
+        None => Ok(entry.path(environment)?.is_some_and(|path| !path.as_os_str().is_empty())),
     }
 }
 
@@ -191,29 +186,4 @@ fn wants_sparse_index(config: &Config, environment: &Environment) -> Result<bool
         && config.flag("core.sparsecheckoutcone")?.unwrap_or(true);
     let configured = config.flag("index.sparse")?.unwrap_or(false);
     Ok(environment.flag("GIT_TEST_SPARSE_INDEX", configured)? && is_cone)
-}
-
-/// Fails if a hook must run after the index is written.
-fn refuse_hook(repository: &Repository, environment: &Environment) -> Result<()> {
-    let config = &repository.config;
-    let is_configured = config.entries().iter().any(|entry| {
-        entry.key.starts_with(b"hook.")
-            && entry.key.ends_with(b".event")
-            && entry.value.as_deref() == Some(HOOK.as_bytes())
-    });
-    let directory = match config.get("core.hookspath") {
-        Some(entry) => {
-            let base = repository.work_tree.as_deref().unwrap_or(&repository.git_dir);
-            base.join(entry.path(environment)?)
-        }
-        None => repository.common_dir.join("hooks"),
-    };
-    if is_configured || is_executable(&directory.join(OsStr::from_bytes(HOOK.as_bytes()))) {
-        return Err(Error::Unsupported(message([&"running the hook " as _, &HOOK as _])));
-    }
-    Ok(())
-}
-
-fn is_executable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }

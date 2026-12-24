@@ -2,7 +2,7 @@
 
 use std::os::unix::ffi::OsStrExt as _;
 
-use crate::config::{Config, Scope, global_config_paths, system_config_path};
+use crate::config::Config;
 use crate::environment::Environment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,22 +49,13 @@ pub(super) struct Settings {
 
 impl Settings {
     /// Reads the system and global configuration, which the environment overrides. Repository
-    /// and command-line configuration must not decide where traces go. A file that cannot be
-    /// read is left for the command itself to report.
+    /// and command-line configuration must not decide where traces go.
     pub(super) fn load(environment: &Environment) -> Self {
-        let mut paths = Vec::new();
-        if !environment.flag("GIT_CONFIG_NOSYSTEM", false).unwrap_or(false) {
-            paths.push(system_config_path(environment));
-        }
-        paths.extend(global_config_paths(environment));
         let mut settings = Self::default();
-        for path in paths {
-            let Ok(config) = Config::from_file(environment, &path, Scope::Global) else { continue };
-            for entry in config.entries() {
-                let known = NAMES.iter().find(|(.., key)| entry.key == key.as_bytes());
-                if let (Some((setting, ..)), Some(value)) = (known, &entry.value) {
-                    settings.set(*setting, value);
-                }
+        for entry in Config::load_very_early(environment).entries() {
+            let known = NAMES.iter().find(|(.., key)| entry.key == key.as_bytes());
+            if let (Some((setting, ..)), Some(value)) = (known, &entry.value) {
+                settings.set(*setting, value);
             }
         }
         for (setting, variable, _) in NAMES {

@@ -141,7 +141,7 @@ impl Checker {
         let mut failed = false;
         if self.modules.found.contains(oid) {
             self.modules.done.insert(*oid);
-            failed |= blob::check_modules(data, &mut reporter)?;
+            failed |= blob::check_modules(data, &mut reporter);
         }
         if self.attributes.found.contains(oid) {
             self.attributes.done.insert(*oid);
