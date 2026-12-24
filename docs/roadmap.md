@@ -32,7 +32,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Not done yet:**
 
-- G0: the oracle for the deployed git-build 2.56.0. git-build is rebased onto 2.98.0 on its `master`; its release waits for the owner.
+- G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); moving consumers to it needs the owner's approval.
 - Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
 - Required scripts that call an excluded command. Routed runs send those calls to upstream; a pure run fails them. No upstream test is edited and no assertion is weakened for this. Before G6, by kind:
   - The command only prepares or serves: `git daemon` in t1017, t5700 and t5702, where a failed start ends the whole script, and `filter-branch` in t3427. The harness provides upstream's command as a fixture outside the sandbox. The daemon has to start xgit's `upload-pack` and `receive-pack`, and xgit itself must still find no other Git.

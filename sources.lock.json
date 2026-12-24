@@ -8,7 +8,7 @@
     "signature": "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.sign",
     "license": "GPL-2.0-only",
     "archive_sha256": "e47d8a27b093a7f1c3bb7dd0b11af9a9f187b14b62349033f45e7e3c7ad15725",
-    "verification": "2026-12-23: tag v2.98.0 peels to commit; archive SHA256 equals the kernel.org sha256sums.asc entry over HTTPS. OpenPGP signatures on the tag, archive and sums are not verified yet (lane J, J1)",
+    "verification": "2026-12-23: tag v2.98.0 peels to commit; archive SHA256 equals the kernel.org sha256sums.asc entry over HTTPS. The archive has a good OpenPGP signature by key 96E07AF25771955980DAD10020D04E5A713660A7, checked in git-build (lane J)",
     "breaking_changes_oracle": "Build pinned 2.98.0 with WITH_BREAKING_CHANGES=YesPlease; verify build and defaults; re-pin actual 3.0 when released"
   },
   "deployed_oracle": {
@@ -18,7 +18,16 @@
     "release_tag": "release-ce37e7876c0f365862c09b57805363e41acd6560",
     "artifact_digests": "Resolve from pinned usr tools.lock.json and verify against producer before use",
     "target_upgrade": "2.98.0",
-    "upgraded_release": null
+    "upgraded_release": {
+      "version": "2.98.0",
+      "release_tag": "release-1b8bfcc292d62f7238572bd54a50c4ae178d6b14",
+      "source_revision": "1b8bfcc292d62f7238572bd54a50c4ae178d6b14",
+      "archive_sha256": {
+        "aarch64-apple-darwin": "c54400f8d04abc847c70400c1f8f8aee1da385e87368fd3a70d1c3345a7160fa",
+        "aarch64-unknown-linux-musl": "872d0065d241937cf7c0e27fe8111620d1d95f902d8a1d33d268dfb007ab9a93",
+        "x86_64-unknown-linux-musl": "116bded40bb65d8cec8ea7fd8480b44a2529155824e1b5205c7a306996359458"
+      }
+    }
   },
   "cow_donor": {
     "repository": "https://github.com/leostera/git-twig",

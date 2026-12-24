@@ -1,6 +1,6 @@
 # Lane J — git-build upgrade to Git 2.98.0 and Git 3.0 readiness
 
-Status: planned; current production remains 2.56.0. This lane is part of the active xgit Tier 2 campaign and is authorized to upgrade git-build itself, not to install unqualified binaries. Its work proceeds immediately in parallel with xgit G0/donor assimilation. No xgit performance work until G6; this lane preserves existing native CoW functional gates, without reopening waived performance optimization.
+Status: J0 to J4 are done. git-build 2.98.0 is published as `release-1b8bfcc292d62f7238572bd54a50c4ae178d6b14`; [sources.lock.json](../sources.lock.json) has the digests, and [git-build's roadmap](https://github.com/laputa-systems/git-build/blob/master/docs/roadmap.md) the results. No consumer uses it yet: production remains 2.56.0 until the owner approves a pin change. The lane runs again on the actual Git 3.0. It is part of the active xgit Tier 2 campaign and is authorized to upgrade git-build itself, not to install unqualified binaries. Its work proceeds immediately in parallel with xgit G0/donor assimilation. No xgit performance work until G6; this lane preserves existing native CoW functional gates, without reopening waived performance optimization.
 
 ## Pins and inputs
 
