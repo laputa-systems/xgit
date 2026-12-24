@@ -526,7 +526,7 @@ fn an_index_that_expands_without_end_is_refused() {
 }
 
 #[test]
-fn line_endings_and_attributes_that_need_the_index_are_refused() {
+fn line_endings_follow_the_index_and_attributes_in_it_are_refused() {
     let hash = HashKind::Sha1;
     let mut fixture = Fixture::new("index-crlf", hash);
     fixture.configure("[core]\nautocrlf=true\nsafecrlf=false");
@@ -540,7 +540,7 @@ fn line_endings_and_attributes_that_need_the_index_are_refused() {
     let stored = fixture.put(ObjectKind::Blob, b"a\r\n");
     let old = Entry::new(b"f".to_vec(), Stage::Merged, Mode::FILE, stored);
     assert_eq!(index.add(old, ADD, &settings()), Ok(true));
-    assert!(matches!(hash_file(&index), Err(Error::Unsupported(_))));
+    assert_eq!(hash_file(&index), Ok(stored));
 
     let mut index = Index::empty(hash);
     assert_eq!(index.add(entry(".gitattributes", Stage::Merged, hash), ADD, &settings()), Ok(true));

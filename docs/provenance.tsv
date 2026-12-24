@@ -35,10 +35,8 @@ crates/xgit-cli/tests/config.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
-crates/xgit-core/src/convert.rs	git	convert.c sub-process.c pkt-line.c utf8.c	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c	GPL-2.0-only
 crates/xgit-cli/tests/trace2.rs	original	-	GPL-2.0-only
-crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
 crates/xgit-core/src/color.rs	git	color.c	GPL-2.0-only
 crates/xgit-core/src/commit_object.rs	git	commit.c object-file.c	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
@@ -50,6 +48,14 @@ crates/xgit-core/src/config/read/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/config/typed.rs	git	config.c parse.c builtin/config.c	GPL-2.0-only
 crates/xgit-core/src/config/write.rs	git	config.c lockfile.c	GPL-2.0-only
 crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/actions.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/delayed.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/encoding.rs	git	convert.c utf8.c	GPL-2.0-only
+crates/xgit-core/src/convert/filter.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/ident.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/line_endings.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/process.rs	git	convert.c sub-process.c	GPL-2.0-only
+crates/xgit-core/src/convert/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c strbuf.c	GPL-2.0-only
 crates/xgit-core/src/editor.rs	git	editor.c	GPL-2.0-only
 crates/xgit-core/src/pager.rs	git	pager.c	GPL-2.0-only
