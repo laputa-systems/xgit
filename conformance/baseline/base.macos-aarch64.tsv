@@ -1,0 +1,9 @@
+# script	seconds	plan	required	skipped-by-oracle	invokes
+t0001-init	40	131	1-47,50-114,117-131	48-49,115-116	add branch cat-file clone commit config hash-object init maintenance reset rev-parse symbolic-ref tag upload-pack version worktree
+t0300-credentials	21	56	1-56	-	config credential init version
+t1006-cat-file	44	424	1-126,128-159,161-424	-	add branch cat-file clone commit commit-graph commit-tree config fsck hash-object init maintenance mktree multi-pack-index pack-objects refs repack replace rev-list rev-parse show-index tag update-index upload-pack version write-tree
+t1007-hash-object	6	44	1-40	41-44	cat-file config hash-object init version
+t5541-http-push-smart	49	43	1-25,29-37,39-43	26-28,38	add branch checkout clone commit config fetch index-pack init log ls-remote maintenance pack-objects pack-refs push remote-http repack reset rev-list rev-parse send-pack show-ref switch tag update-ref upload-pack version
+t7400-submodule-basic	117	124	1-124	-	add apply branch checkout clean clone commit config describe diff diff-files fetch for-each-ref format-patch index-pack init log ls-files maintenance merge mv pack-objects pull remote reset rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref tag unpack-objects update-index upload-pack version
+t7900-maintenance	59	82	1-27,29-82	28	add branch checkout clone commit commit-graph config count-objects fast-import fetch for-each-ref gc hash-object init log maintenance merge multi-pack-index pack-objects pack-refs prune prune-packed reflog remote repack rerere reset rev-list rev-parse stash switch tag unpack-objects update-ref upload-pack version worktree
+t9210-scalar	40	23	1-23	-	add cat-file checkout commit config diagnose fetch for-each-ref fsmonitor--daemon index-pack init ls-remote maintenance pack-objects repack rev-list rev-parse scalar sparse-checkout switch tag upload-pack version
