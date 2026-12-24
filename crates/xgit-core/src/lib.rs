@@ -42,6 +42,7 @@ pub mod refname;
 pub mod reftable;
 pub mod regex;
 pub mod repository;
+pub mod run_command;
 pub mod stripspace;
 pub mod tree;
 pub mod system;

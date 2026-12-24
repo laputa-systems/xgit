@@ -138,7 +138,10 @@ crates/xgit-core/src/refs/reftable/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/refs/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/refs/transaction.rs	git	refs.c object.c	GPL-2.0-only
 crates/xgit-core/src/pktline.rs	git	pkt-line.c	GPL-2.0-only
+crates/xgit-core/src/run_command.rs	git	run-command.c	GPL-2.0-only
+crates/xgit-core/src/run_command/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/system.rs	original	-	GPL-2.0-only
+crates/xgit-core/tests/run_command.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/reftable/mod.rs	git	reftable/error.c	GPL-2.0-only
 crates/xgit-core/src/reftable/codec.rs	git	reftable/basics.c reftable/basics.h reftable/record.c	GPL-2.0-only
 crates/xgit-core/src/reftable/record.rs	git	reftable/record.c	GPL-2.0-only
