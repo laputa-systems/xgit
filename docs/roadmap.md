@@ -21,6 +21,8 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - `extensions.compatObjectFormat`: reading, writing and mapping both hashes. xgit refuses such repositories, which costs 332 cases in t1006-cat-file and 86 in t1016. Start when index-pack has landed, because it changes `loose::Writer`, `odb` and pack ingestion. Expert tier.
 - `core.fsync` for references: `xgit_core::durability` exists, and the reference backends do not call it yet.
 - Streaming of blobs that do not fit in memory: t1050 1, and index-pack when it compares a large blob with the copy it has.
+- Fetching a missing object from the promisor remote. xgit refuses, which ends t5702 at case 37 and hides the 52 cases after it. It needs `fetch`.
+- `extensions.objectStorage` (t5601 20, 21, 25 and 26): xgit refuses such repositories.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
 
 **Decisions for the owner:**
@@ -32,7 +34,10 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 - G0: the oracle for the deployed git-build 2.56.0. git-build is rebased onto 2.98.0 on its `master`; its release waits for the owner.
 - Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
-- Required scripts that call an excluded command: t7510 (`verify-commit`), t6120 (`format-rev`), t6429 (`replay`), t7006 (`request-pull`), t1800 (`bugreport`), t9210 (`diagnose`), t3427 (`filter-branch`), t5509, t5802, t5814 and t5815 (`remote-ext`), and t1017, t5700, t5702 and t5802 (`git daemon`). Routed runs send those calls to upstream; a pure run fails them. Before G6 the harness needs a list of these cases with the reason for each, so that they count neither as done nor as debt. The other cases of these scripts stay required.
+- Required scripts that call an excluded command. Routed runs send those calls to upstream; a pure run fails them. No upstream test is edited and no assertion is weakened for this. Before G6, by kind:
+  - The command only prepares or serves: `git daemon` in t1017, t5700 and t5702, where a failed start ends the whole script, and `filter-branch` in t3427. The harness provides upstream's command as a fixture outside the sandbox. The daemon has to start xgit's `upload-pack` and `receive-pack`, and xgit itself must still find no other Git.
+  - The command drives behavior that is required: `ext::` in t5509 (ref namespaces), t5802, t5814 and t5815 (protocol policy), `replay` in t6429 (rename caching across picks), `verify-commit` in t7510 and t6050 (OpenPGP checks). Test the same behavior through a command in scope, such as `--upload-pack='git --namespace=x upload-pack'` or `verify-tag`. If that is not possible, ask the owner to bring the command back.
+  - The command is the subject: `format-rev` in t6120, `verify-commit` options in t7510, `bugreport` in t1800, `scalar diagnose` in t9210, `request-pull` in t7006. The harness lists these cases with the reason, and they count neither as done nor as debt.
 - The oracle's helper programs report a plain upstream version, so xgit cannot match them in t0210 to t0212, t4013 and t4014. `scripts/oracle.sh` has to build them with xgit's identity.
 - OpenPGP signatures: the measured machine has no gpg, so upstream skipped those cases and they are not in the base. Measure again with gpg before G4 closes.
 
