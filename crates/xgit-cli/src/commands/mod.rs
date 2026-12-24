@@ -20,6 +20,7 @@ mod ls_tree;
 mod sh_i18n_envsubst;
 mod show_index;
 mod stripspace;
+mod update_index;
 mod unpack_file;
 mod var;
 mod url_parse;
@@ -44,6 +45,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
     ("stripspace", stripspace::run),
+    ("update-index", update_index::run),
     ("unpack-file", unpack_file::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
