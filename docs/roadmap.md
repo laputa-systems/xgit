@@ -37,10 +37,21 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 - G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); moving consumers to it needs the owner's approval.
 - Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
-- Required scripts that call an excluded command. Routed runs send those calls to upstream; a pure run fails them. No upstream test is edited and no assertion is weakened for this. Before G6, by kind:
-  - The command only prepares or serves: `git daemon` in t1017, t5700 and t5702, where a failed start ends the whole script, and `filter-branch` in t3427. The harness provides upstream's command as a fixture outside the sandbox. The daemon has to start xgit's `upload-pack` and `receive-pack`, and xgit itself must still find no other Git.
-  - The command drives behavior that is required: `ext::` in t5509 (ref namespaces), t5802, t5814 and t5815 (protocol policy), `replay` in t6429 (rename caching across picks), `verify-commit` in t7510 and t6050 (OpenPGP checks). Test the same behavior through a command in scope, such as `--upload-pack='git --namespace=x upload-pack'` or `verify-tag`. If that is not possible, ask the owner to bring the command back.
-  - The command is the subject: `format-rev` in t6120, `verify-commit` options in t7510, `bugreport` in t1800, `scalar diagnose` in t9210, `request-pull` in t7006. The harness lists these cases with the reason, and they count neither as done nor as debt.
+- Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
+  - Measure on Linux: `make linux LINUX_RUN='baseline t1800 t6120 t7510 t9210'`. Until then the 21 listed cases (`bugreport` in t1800, `format-rev` in t6120, `scalar diagnose` in t9210) still count there. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
+  - These cases stay required, and a command in scope reaches the same behavior. Each group needs a test of our own through that command. The replacements marked * were tried with upstream; the others are read from its source.
+    - `ext::` for ref namespaces, t5509 2, 3, 5-11 and 15: `--upload-pack='git --namespace=x upload-pack'` and `--receive-pack='git --namespace=x receive-pack'`, with `-c transfer.hideRefs=...` inside the quotes, because a local connection drops the client's `-c`.*
+    - `ext::` as a `connect` helper, t5802 2-5: a `git-remote-NAME` script on `PATH` that offers `connect`.* This needs third-party remote helpers, which are undecided (t5801 is conditional).
+    - `ext::` for protocol policy, t5814 3-27: t5810, t5812 and t5813 run the same cases over file, http and ssh. Only the default of `never` for ext is its own, and xgit has no ext to allow.
+    - `ext::` in submodules, t5815 3-8: ssh with `protocol.ssh.allow=user`, which `submodule update` refuses and `GIT_ALLOW_PROTOCOL=ssh` allows.*
+    - `verify-commit` for OpenPGP checks, t7510 3-9, 11-15, 25, 27 and 29, t6050 33 and 34, and the signature cases that t6300 and t1461 share: `log --format=%G?%GG%GT` and `show --show-signature` for the result, `verify-tag` with `--raw` and `gpg.minTrustLevel` for the exit status.
+    - `replay` after `backfill`, t5620 23: `merge-tree --write-tree --merge-base=...` in the same partial clone.*
+    - `http-fetch` for trace2 in a dashed command, t0211 14: t0211 13 checks the same with `remote-http`.
+  - No command in scope reaches these; the owner has to bring the command back or give them up:
+    - `replay` for rename caching across picks, t6429 1-9, 11 and 12. Upstream's sequencer drops the cache after each pick, and `merge-tree` starts every merge without one. Case 10 uses `rebase` and is not affected.
+    - `%G` and `%V` of `ext::` with `git daemon --inetd`, t5802 7 and 8. Both sides are excluded commands.
+  - Not a matter of single cases: t0012 and t1517 make one case per command that `git --list-cmds` prints, so xgit's shorter list changes their shape and none of their cases count. t0014 10 expects a usage text from `interpret-trailers` and `diagnose`.
+  - Nothing to do: t3427 names `filter-branch` only in a comment, and `request-pull` in t7006 70-74 needs a terminal, which no measured platform offers, so those cases are in no baseline.
 - The oracle's helper programs report a plain upstream version, so xgit cannot match them in t0210 to t0212, t4013 and t4014. `scripts/oracle.sh` has to build them with xgit's identity.
 - OpenPGP signatures: the measured machine has no gpg, so upstream skipped those cases and they are not in the base. Measure again with gpg before G4 closes.
 

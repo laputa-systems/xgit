@@ -39,17 +39,62 @@ pub fn show(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, S
     Ok(ExitCode::SUCCESS)
 }
 
+/// The number of the case that starts here, and the rest of the line.
+fn heading(line: &str) -> Option<(Option<u32>, &str)> {
+    let rest = line
+        .strip_prefix("expecting success of ")
+        .or_else(|| line.strip_prefix("checking known breakage of "))?;
+    let (id, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+    Some((id.rsplit('.').next().and_then(|digits| digits.parse().ok()), rest))
+}
+
+/// The cases that call each command in a routed trace. Two things must agree: the command
+/// started when the log had reached that case, and the text of the case names it. That leaves out
+/// what runs between two cases and helpers that another command starts by itself.
+pub fn calls<'a>(
+    log: &[u8],
+    trace: impl Iterator<Item = &'a (String, usize)>,
+) -> BTreeMap<String, Cases> {
+    let mut cases: Vec<(usize, Option<u32>, String)> = Vec::new();
+    let mut place = 0;
+    let mut in_text = false;
+    for line in log.split_inclusive(|byte| *byte == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim_end_matches('\n');
+        if let Some((number, rest)) = heading(text) {
+            // The log does not mark where a body ends. Upstream indents bodies with tabs, so the
+            // first other line ends it and output is not taken for text.
+            in_text = rest.ends_with("': ");
+            let body = if in_text { "" } else { rest.rsplit_once("': ").map_or("", |(_, body)| body) };
+            cases.push((place, number, body.to_owned()));
+        } else if let Some((_, _, body)) = cases.last_mut().filter(|_| in_text) {
+            in_text = text.is_empty() || text.starts_with('\t');
+            if in_text {
+                body.push_str(text);
+                body.push('\n');
+            }
+        }
+        place += line.len();
+    }
+    let mut calls: BTreeMap<String, Cases> = BTreeMap::new();
+    for (command, reached) in trace {
+        let started = cases.partition_point(|(place, ..)| place < reached);
+        let Some((_, Some(number), body)) = started.checked_sub(1).map(|index| &cases[index]) else { continue };
+        let mut words = body.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)));
+        if words.any(|word| word == command) {
+            calls.entry(command.clone()).or_default().insert(*number);
+        }
+    }
+    calls
+}
+
 /// Splits a verbose log into the text belonging to each case.
 fn segments(log: &str) -> BTreeMap<u32, String> {
     let mut segments: BTreeMap<u32, String> = BTreeMap::new();
     let mut current = None;
     for line in log.lines() {
-        let heading = line
-            .strip_prefix("expecting success of ")
-            .or_else(|| line.strip_prefix("checking known breakage of "));
-        if let Some(rest) = heading {
-            let number = rest.split(' ').next().and_then(|id| id.rsplit('.').next());
-            current = number.and_then(|digits| digits.parse().ok());
+        if let Some((number, _)) = heading(line) {
+            current = number;
         }
         if let Some(number) = current {
             let segment = segments.entry(number).or_default();
@@ -109,5 +154,19 @@ mod tests {
                    expecting success of 0001.2 'b': \nok 2 - b\n";
         assert!(segments(log)[&1].contains("fatal: x"));
         assert!(!segments(log)[&2].contains("fatal: x"));
+    }
+
+    #[test]
+    fn a_call_counts_only_inside_a_case_whose_text_names_the_command() {
+        let log = "expecting success of 0001.1 'daemon': \n\tgit init &&\n\tgit fetch\n\ngit daemon\nok 1\n\
+                   expecting success of 0001.2 'b': \n\tgit init &&\n\n\tgit daemon\n\noutput\nok 2\n\
+                   expecting success of 0001.3 'c': git daemon-x\n";
+        let at = |text: &str| log.find(text).unwrap();
+        let called = |command: &str, place: usize| calls(log.as_bytes(), [(command.to_owned(), place)].iter());
+        assert_eq!(called("daemon", at("output")), BTreeMap::from([("daemon".into(), Cases::from([2]))]));
+        assert!(called("daemon", at("ok 1")).is_empty(), "named by the title and the output only");
+        assert!(called("daemon", log.len()).is_empty(), "part of a longer name");
+        assert!(called("daemon", 0).is_empty(), "before the first case");
+        assert!(calls(log.as_bytes(), [].iter()).is_empty(), "named but never started");
     }
 }

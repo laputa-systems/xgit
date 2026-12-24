@@ -353,12 +353,13 @@ pub fn status(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
 }
 
 fn pure_score(layout: &Layout, tables: &Tables, profile: Profile) -> Result<(), String> {
-    let path = layout.baseline(profile);
-    if !path.exists() {
+    if !layout.baseline(profile).exists() {
         println!("  no baseline for {}", layout::platform());
         return Ok(());
     }
-    let baselines = tables::load_baseline(&path)?;
+    let baselines = tables.baseline(layout, profile)?;
+    let excused: usize = baselines.values().map(|baseline| baseline.excused.len()).sum();
+    println!("  not counted: {excused} cases whose subject is an excluded command");
     let passing = tables::load_passing(&layout.passing(profile))?;
     let mut lanes: BTreeMap<char, [usize; 4]> = BTreeMap::new();
     for (script, baseline) in &baselines {
@@ -413,13 +414,16 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
             }
         }
     }
+    let measured = tables::load_all_baselines(&layout.baseline(Profile::Base))?;
+    let rows = tables.excluded_cases.iter();
+    problems.extend(rows.flat_map(|row| row.problems(&tables.commands, &tables.suites, &measured)));
     problems.extend(module_problems(layout, tables));
     problems.extend(cycle(tables).map(|name| format!("{name} depends on itself")));
     for profile in Profile::ALL {
         if !layout.baseline(profile).exists() {
             continue;
         }
-        let baselines = tables::load_baseline(&layout.baseline(profile))?;
+        let baselines = tables.baseline(layout, profile)?;
         let ratchets = [
             ("pure", tables::load_passing(&layout.passing(profile))?),
             ("debt", tables::load_debt(&layout.debt(profile))?.cases),
@@ -428,7 +432,7 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
             for (script, cases) in ratchet {
                 let required = baselines.get(&script).map(|b| &b.required);
                 if required.is_none_or(|required| !cases.is_subset(required)) {
-                    problems.push(format!("{} {kind}: {script} names cases the oracle does not pass", profile.name()));
+                    problems.push(format!("{} {kind}: {script} names cases that do not count", profile.name()));
                 }
             }
         }
