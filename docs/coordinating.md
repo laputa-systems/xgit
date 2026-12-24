@@ -1,0 +1,67 @@
+# Coordinating the swarm
+
+One coordinator hands out units, reviews and lands them. Workers follow [hillclimb.md](hillclimb.md)
+and need nothing else. All state is in Git: a branch `hill/UNIT` is a claim, `conformance/` holds the
+score, and **Status** in [roadmap.md](roadmap.md) holds decisions.
+
+## Setup, once per machine
+
+`make oracle` fetches the pinned upstream and donor sources into `.work/src` and builds both upstream
+variants. Worktrees share them. A run refuses to start if the upstream tree differs from its pin;
+`make oracle-reset` restores it.
+
+## Cycle
+
+1. `make next` lists the units that can start now. A command is ready when the commands it needs have
+   landed and no open claim writes its modules. Take debt first if it blocks others, then the commands
+   that unlock the most.
+2. `make claim UNIT=x` creates `.work/wt/x` on branch `hill/x`, publishes the branch and prints the brief.
+3. Start a worker with that brief, the worktree and `docs/hillclimb.md`. Worker tier suits commands
+   with a donor. Use an expert for `merge-tree`, `rebase`, `pack-objects`, `update-ref` (reftable) and
+   anything that failed twice for reasoning rather than for a missing interface.
+4. When it stops, read `git diff main...hill/x` and its report. The checks cannot see everything. Look for:
+   refusals that should be behavior, output that does not depend on input, ignored options, removed or
+   weakened Rust tests, unbounded reads, writes before validation, and missing provenance.
+5. `make land UNIT=x` merges the lane, runs every check on the merged tree, records the new score in the
+   merge commit, pushes, and removes the worktree and claim. If anything fails, `main` stays as it was.
+   `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases
+   need commands that do not exist yet, and say so in the roadmap if they are not obvious.
+6. After about ten landings, or any landing that touched a shared module, run `make sweep` and commit
+   the ratchets. Run `make pure` when a gate is close.
+
+Keep as many workers as there are ready units you can review. Conform limits running scripts to one
+pool for the whole machine, so more workers wait instead of causing timeouts.
+
+## Shared code
+
+Only the coordinator changes `Cargo.toml`, `Cargo.lock`, `options.rs`, `context.rs`, `main.rs`, the core
+modules in the table in hillclimb.md, `conformance/` and `tools/`. When a worker stops on a missing
+interface, add it on `main`, then tell the worker to merge `main`. When two units want one module, change
+`needs` or `modules` in `conformance/commands.tsv` instead of negotiating.
+
+## What the score means
+
+| File | Meaning | May change |
+|---|---|---|
+| `conformance/suites.tsv` | lane, surface row and disposition of every upstream script | with a reason |
+| `conformance/commands.tsv` | commands, dependencies and exclusive modules | freely |
+| `conformance/baseline/` | cases the oracle passes twice, once directly and once through the router | `conform baseline` |
+| `conformance/debt/` | failing cases in scripts that use landed commands | only shrinks, except for a new command |
+| `conformance/passing/` | cases xgit passes with no other Git in reach | only grows |
+| `conformance/donor/` | cases historical grit-git passes, as a guide to its quality | on a new donor pin |
+
+There are three profiles: `base` (SHA-1, files), `alt` (SHA-256, reftable) and `next` (the Git 3.0
+preview build). Finished means `make pure` passes every required case in all three on every target,
+which needs every command.
+
+A routed run cannot see everything. Aliases and commands without a name go to the oracle until the
+pure run, and a case can pass because xgit was never called. The pure run is the only proof; it denies
+execution of every other Git with the macOS sandbox and refuses to run on Linux until that has an
+equivalent.
+
+## When it stalls
+
+Look at `target/debug/conform blockers` before adding workers. The same message across many scripts is
+one fix, usually in shared code. A unit that comes back twice is too large, needs an interface, or needs
+a stronger tier; change one of those instead of retrying. Never exclude a script, edit an upstream test
+or accept a regression to raise the number.

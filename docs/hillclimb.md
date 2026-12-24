@@ -1,0 +1,82 @@
+# Working on one unit
+
+You own one unit: a Git command to implement, or an upstream test script whose failures you fix.
+Your brief (`make brief UNIT=x`) names the files you may change, what to read, and the check that
+decides whether you are done. The score is upstream Git's own test suite, unmodified, run against
+xgit. Nothing you write about your work changes the score.
+
+## Loop
+
+1. Read the specification and the upstream C source in your brief. They define the behavior. The
+   donor is a head start, not an authority: where it differs from upstream, upstream is right.
+2. Write or port the smallest piece that makes the next failing case pass.
+3. `make prefix && target/debug/conform run SCRIPT`: lists the failing cases.
+4. `target/debug/conform show SCRIPT CASE`: replays the script up to that case and prints its body
+   and output. Add `--subject oracle` to see what upstream prints. Fix the lowest failing case
+   first, because later cases often fail for the same reason.
+5. `target/debug/conform blockers SCRIPT`: ranks error messages when many cases fail.
+6. Commit each step that raises the score and builds. Push your branch.
+7. `make unit UNIT=x` must end in `ACCEPTANCE: met`.
+
+In these runs, commands xgit has go to xgit and every other command goes to upstream Git, so a
+failure in your script points at your command. If xgit itself starts `git`, the router stops it with
+`conform-router: xgit delegated`: call the xgit function instead.
+
+## Rules
+
+- **Change only the files in your brief.** Never change `conformance/`, `tools/`, `scripts/`,
+  `Cargo.toml`, `Cargo.lock`, shared modules, or anything in `.work/src/`.
+- **Refuse what you do not implement.** An option, config value or repository format you do not
+  handle returns `Error::unsupported("...")` before anything is written. Never ignore it, guess, or
+  report success. A case that fails with a refusal is honest; a case that passes by accident is a bug.
+- **Implement behavior, not cases.** Code that recognizes a test, its paths, its environment or its
+  expected output is rejected, and so is output that is printed without doing the work.
+- **No other Git.** No `git` subprocess, no Git library, no new dependency. SSH, hooks, filters,
+  editors, pagers and credential helpers are the only programs xgit starts.
+- **Bytes, not strings.** Paths, ref names, config values and messages are `&[u8]`, `OsStr` or
+  `Path`. Never convert them with `from_utf8_lossy` except to print a diagnostic.
+- **Both hashes.** Use `HashKind` and `Oid`; never write 20, 40, 32 or 64.
+- **Errors return.** No `unwrap`, `expect`, `panic!` or `print!` outside tests. Write output through
+  `Context`; return `Error::Fatal` for upstream `die` and `Error::Failed` for `return error`.
+- **Replace files with `Lock`.** Anything another process can read is written to a lock file or a
+  temporary file and renamed.
+- **Correct first.** No caching, threads or tuning beyond what the behavior needs.
+- **Record every source.** Each new file needs a row in `docs/provenance.tsv`. Port from Grit,
+  Gitoxide (MIT) or historical grit-git and upstream (GPL-2.0-only). Check the donor file's own
+  header first and keep its notices.
+- **Comments** only for a constraint the code cannot show. No formatter runs.
+- **Commits** read `type(scope): lowercase imperative subject`, at most 72 characters, no final
+  period. The body says why. Push only your own `hill/` branch; never force-push, rebase or merge
+  unless the coordinator asks.
+
+Copy the shape of `crates/xgit-cli/src/commands/stripspace.rs`: options as data, a thin command, and
+the logic with unit tests in `crates/xgit-core`.
+
+## Shared code
+
+| Need | Use |
+|---|---|
+| Options, usage text, status 129 | `xgit-cli/src/options.rs` |
+| Current directory, environment, output, repository, config | `Context` in `xgit-cli/src/context.rs` |
+| Object ids and hashing | `xgit_core::oid` |
+| Repository layout, formats, prefix | `xgit_core::repository` |
+| Settings | `xgit_core::config` |
+| `<path>.lock` | `xgit_core::lockfile` |
+| `core.sharedRepository` | `xgit_core::permissions` |
+| DEFLATE | `xgit_core::zlib` |
+| Shell quoting | `xgit_core::quote` |
+| Errors and exit statuses | `xgit_core::error` |
+
+## Stop and report
+
+Stop, push what you have, and say exactly what you need when:
+
+- a file outside your brief must change, or a shared interface is missing or wrong;
+- you need a new dependency or `unsafe` code;
+- a case needs a command that is not implemented and not in your unit;
+- you believe a test or the baseline is wrong (name the case and show the oracle's output);
+- the same case has survived three different fixes.
+
+Finish with the exact commands you ran, their exit status and last lines, the cases still failing and
+why, and one final line: `ACCEPTANCE: met` or `ACCEPTANCE: not met`. "Not met" with a clear reason is
+a useful result.
