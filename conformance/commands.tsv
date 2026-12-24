@@ -2,11 +2,11 @@
 version	I	required	-	-	22	
 check-ref-format	B	required	-	refname	2	
 stripspace	I	required	-	stripspace	1	
-hash-object	A	required	-	object,loose,convert	9	
+hash-object	A	required	-	object,loose,convert,attributes	9	
 cat-file	A	required	hash-object	pack,packidx,mailmap	22	
 url-parse	F	required	-	url	0	
 var	B	required	-	config,ident,date	1	
-config	B	required	var	config,wildmatch	36	
+config	B	required	var	config	36	
 init	B	required	config	repo,template	46	
 init-db	B	required	init	-	0	alias of init
 count-objects	A	required	cat-file	object	2	

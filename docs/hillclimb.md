@@ -65,7 +65,8 @@ the logic with unit tests in `crates/xgit-core`.
 | Other temporary files, removed if a signal arrives | `xgit_core::interrupt` |
 | `core.sharedRepository` | `xgit_core::permissions` |
 | DEFLATE | `xgit_core::zlib` |
-| Shell quoting | `xgit_core::quote` |
+| Shell and C-style quoting | `xgit_core::quote` |
+| Glob patterns | `xgit_core::wildmatch` |
 | Errors and exit statuses | `xgit_core::error` |
 
 ## Stop and report
