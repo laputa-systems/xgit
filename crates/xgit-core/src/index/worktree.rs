@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 
 use super::stat::Changes;
 use super::{Entry, Index, Settings, Stage, Stat, entry_mode};
-use crate::convert::Converter;
+use crate::convert::{Converter, Staged};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::loose;
 use crate::object::{self, ObjectKind};
-use crate::odb::{Notices, Odb};
+use crate::odb::Odb;
 use crate::oid::Oid;
 use crate::refs::{Refs, Resolution};
 use crate::repository::{Discovery, Repository};
@@ -48,7 +48,7 @@ impl<'a> Worktree<'a> {
         Ok(Self {
             root,
             settings: Settings::from_config(config)?,
-            converter: Converter::load(environment, config, root, Some(&repository.git_dir))?,
+            converter: Converter::load(environment, config, Some(repository), odb.notices())?,
             odb,
             writer: loose::Writer::open(odb, config, environment)?,
             empty_blob: object::hash_object(odb.hash(), ObjectKind::Blob, b"")?,
@@ -57,10 +57,6 @@ impl<'a> Worktree<'a> {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
-    }
-
-    fn notices(&self) -> &Notices {
-        self.odb.notices()
     }
 
     fn file(&self, path: &[u8]) -> io::Result<PathBuf> {
@@ -134,7 +130,9 @@ impl<'a> Worktree<'a> {
         }
         let data = if meta.is_file() {
             let data = self.file(path).and_then(fs::read).map_err(|error| failed("open", &error))?;
-            self.convert(index, path, &data, storage)?
+            self.check_attributes_are_on_disk(index, path)?;
+            let staged = Staged { index, odb: self.odb };
+            self.converter.convert_to_git(path, data, storage, Some(staged))?
         } else if meta.is_symlink() {
             let target = self.file(path).and_then(fs::read_link).map_err(|error| failed("readlink", &error))?;
             target.as_os_str().as_bytes().to_vec()
@@ -147,43 +145,6 @@ impl<'a> Worktree<'a> {
                 self.writer.write(ObjectKind::Blob, &data, || about(": failed to insert into database"))
             }
         }
-    }
-
-    /// The content of a file as a blob. Upstream `convert_to_git`.
-    fn convert(&self, index: &Index, path: &[u8], data: &[u8], storage: Storage) -> Result<Vec<u8>> {
-        self.check_attributes_are_on_disk(index, path)?;
-        let converted = self.converter.convert_to_git(path, data, storage == Storage::Write)?;
-        let strips_crlf = has_crlf(data) && !has_crlf(&converted.data);
-        if strips_crlf && self.converts_only_text(path)? && self.index_has_crlf(index, path)? {
-            return Err(Error::Unsupported(message([
-                &"automatic line ending conversion of a file whose blob has CRLF: " as _,
-                &path as _,
-            ])));
-        }
-        for warning in converted.warnings {
-            self.notices().warning(warning);
-        }
-        Ok(converted.data)
-    }
-
-    /// Whether line endings of this path depend on the content (`text=auto`), which is when
-    /// upstream leaves a file alone if its blob in the index has CRLF.
-    fn converts_only_text(&self, path: &[u8]) -> Result<bool> {
-        let binary = b"\0\r\n";
-        Ok(self.converter.convert_to_git(path, binary, false)?.data == binary)
-    }
-
-    /// Whether any conversion applies to this path. Upstream `would_convert_to_git`.
-    fn would_convert(&self, path: &[u8]) -> Result<bool> {
-        let sample = b"$Id: x $\r\n";
-        Ok(self.converter.convert_to_git(path, sample, false)?.data != sample)
-    }
-
-    fn index_has_crlf(&self, index: &Index, path: &[u8]) -> Result<bool> {
-        let stages = index.stages(path)?;
-        let entry = stages.iter().find(|entry| matches!(entry.stage, Stage::Merged | Stage::Ours));
-        let Some(entry) = entry.filter(|entry| entry.mode != Mode::GITLINK) else { return Ok(false) };
-        Ok(self.odb.read(&entry.oid)?.is_some_and(|object| has_crlf(&object.data)))
     }
 
     /// Upstream takes a missing `.gitattributes` from the index; `attributes` cannot yet.
@@ -258,7 +219,10 @@ impl<'a> Worktree<'a> {
             return Ok(true);
         }
         let is_size_known = entry.mode == Mode::GITLINK || entry.stat.size != 0;
-        if changes.has(Changes::DATA) && is_size_known && !(meta.is_file() && self.would_convert(&entry.path)?) {
+        if changes.has(Changes::DATA)
+            && is_size_known
+            && !(meta.is_file() && self.converter.would_convert_to_git(&entry.path)?)
+        {
             return Ok(true);
         }
         Ok(self.compare_content(index, entry, meta)?.any())
@@ -342,8 +306,4 @@ pub enum Storage {
 /// Whether the error means that there is no such file. Upstream `is_missing_file_error`.
 pub fn is_missing(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-}
-
-fn has_crlf(data: &[u8]) -> bool {
-    data.windows(2).any(|pair| pair == b"\r\n")
 }

@@ -1,0 +1,203 @@
+//! Packets: the frames of the transport protocols and of long-running filters. Four hexadecimal
+//! digits give the length of a packet including themselves; the lengths 0 to 2 are markers.
+//!
+//! Ported from upstream `pkt-line.c`.
+
+use std::io::{self, Read, Write};
+
+use crate::error::{errno_text, message};
+
+/// The longest packet, including its length.
+pub const MAX_PACKET: usize = 65520;
+/// The most data one packet holds.
+pub const MAX_DATA: usize = MAX_PACKET - LENGTH_SIZE;
+
+const LENGTH_SIZE: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Packet {
+    /// May be empty.
+    Data(Vec<u8>),
+    /// `0000`, the end of a message.
+    Flush,
+    /// `0001`, the end of a section of a message.
+    Delim,
+    /// `0002`, the end of a response over a stateless connection.
+    ResponseEnd,
+}
+
+#[derive(Debug)]
+pub enum ReadError {
+    /// The input ended, between two packets or within one; upstream does not tell these apart.
+    Closed,
+    /// The length is not a number.
+    Digits([u8; LENGTH_SIZE]),
+    /// No packet has this length.
+    Length(usize),
+    Io(io::Error),
+}
+
+impl ReadError {
+    /// What upstream prints.
+    pub fn message(&self) -> Vec<u8> {
+        match self {
+            Self::Closed => b"the remote end hung up unexpectedly".to_vec(),
+            Self::Digits(digits) => {
+                let end = digits.iter().position(|&byte| byte == 0).unwrap_or(digits.len());
+                message([&"protocol error: bad line length character: " as _, &&digits[..end] as _])
+            }
+            // Upstream has subtracted the size of the length from those it finds too long.
+            Self::Length(length) => {
+                let shown = if *length > MAX_PACKET { length - LENGTH_SIZE } else { *length };
+                format!("protocol error: bad line length {shown}").into_bytes()
+            }
+            Self::Io(error) => format!("read error: {}", errno_text(error)).into_bytes(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum WriteError {
+    /// More than [`MAX_DATA`]. Nothing was written.
+    TooLong,
+    Io(io::Error),
+}
+
+impl WriteError {
+    /// What upstream `packet_write` prints.
+    pub fn message(&self) -> Vec<u8> {
+        match self {
+            Self::TooLong => b"packet write failed - data exceeds max packet size".to_vec(),
+            Self::Io(error) => format!("packet write failed: {}", errno_text(error)).into_bytes(),
+        }
+    }
+}
+
+/// Reads one packet and nothing after it. Upstream `packet_read_with_status`.
+pub fn read(input: &mut impl Read) -> Result<Packet, ReadError> {
+    let mut digits = [0; LENGTH_SIZE];
+    fill(input, &mut digits)?;
+    let digit = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as usize);
+    let length = digits.iter().try_fold(0, |length, &byte| Some(length * 16 + digit(byte)?));
+    match length.ok_or(ReadError::Digits(digits))? {
+        0 => Ok(Packet::Flush),
+        1 => Ok(Packet::Delim),
+        2 => Ok(Packet::ResponseEnd),
+        length @ LENGTH_SIZE..=MAX_PACKET => {
+            let mut data = vec![0; length - LENGTH_SIZE];
+            fill(input, &mut data)?;
+            Ok(Packet::Data(data))
+        }
+        length => Err(ReadError::Length(length)),
+    }
+}
+
+fn fill(input: &mut impl Read, buffer: &mut [u8]) -> Result<(), ReadError> {
+    input.read_exact(buffer).map_err(|error| match error.kind() {
+        io::ErrorKind::UnexpectedEof => ReadError::Closed,
+        _ => ReadError::Io(error),
+    })
+}
+
+/// Reads one packet as a line, without its newline. `None` for any marker and for an empty line.
+/// Upstream `packet_read_line`.
+pub fn read_line(input: &mut impl Read) -> Result<Option<Vec<u8>>, ReadError> {
+    let Packet::Data(mut line) = read(input)? else { return Ok(None) };
+    line.pop_if(|last| *last == b'\n');
+    Ok(Some(line).filter(|line| !line.is_empty()))
+}
+
+/// Joins the data of all packets up to a marker or an empty packet. Upstream
+/// `read_packetized_to_strbuf`.
+pub fn read_data(input: &mut impl Read) -> Result<Vec<u8>, ReadError> {
+    let mut joined = Vec::new();
+    loop {
+        match read(input)? {
+            Packet::Data(data) if !data.is_empty() => joined.extend_from_slice(&data),
+            _ => return Ok(joined),
+        }
+    }
+}
+
+/// Upstream `packet_write`.
+pub fn write(output: &mut impl Write, data: &[u8]) -> Result<(), WriteError> {
+    if data.len() > MAX_DATA {
+        return Err(WriteError::TooLong);
+    }
+    let length = format!("{:04x}", data.len() + LENGTH_SIZE);
+    output.write_all(length.as_bytes()).and_then(|()| output.write_all(data)).map_err(WriteError::Io)
+}
+
+/// Writes data of any size as packets; none if it is empty. Upstream
+/// `write_packetized_from_buf_no_flush`.
+pub fn write_data(output: &mut impl Write, data: &[u8]) -> Result<(), WriteError> {
+    data.chunks(MAX_DATA).try_for_each(|chunk| write(output, chunk))
+}
+
+pub fn write_flush(output: &mut impl Write) -> io::Result<()> {
+    output.write_all(b"0000")
+}
+
+pub fn write_delim(output: &mut impl Write) -> io::Result<()> {
+    output.write_all(b"0001")
+}
+
+pub fn write_response_end(output: &mut impl Write) -> io::Result<()> {
+    output.write_all(b"0002")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packets_round_trip() {
+        let mut wire = Vec::new();
+        write(&mut wire, b"a\n").unwrap();
+        write(&mut wire, b"").unwrap();
+        write_delim(&mut wire).unwrap();
+        write_response_end(&mut wire).unwrap();
+        write_flush(&mut wire).unwrap();
+        assert_eq!(wire, b"0006a\n0004000100020000");
+        let mut input = wire.as_slice();
+        let packets: Vec<Packet> = std::iter::from_fn(|| read(&mut input).ok()).collect();
+        let data = |text: &[u8]| Packet::Data(text.to_vec());
+        assert_eq!(packets, [data(b"a\n"), data(b""), Packet::Delim, Packet::ResponseEnd, Packet::Flush]);
+        assert!(matches!(read(&mut input), Err(ReadError::Closed)));
+    }
+
+    #[test]
+    fn lengths_are_checked() {
+        let fail = |wire: &[u8]| read(&mut &wire[..]).unwrap_err();
+        assert!(matches!(fail(b"+004"), ReadError::Digits(_)));
+        assert!(matches!(fail(b"0003"), ReadError::Length(3)));
+        assert!(matches!(fail(b"fff1"), ReadError::Length(65521)));
+        assert!(matches!(fail(b"00"), ReadError::Closed));
+        assert!(matches!(fail(b"0008abc"), ReadError::Closed));
+        assert_eq!(fail(b"#!/b").message(), b"protocol error: bad line length character: #!/b");
+        assert_eq!(fail(b"0003").message(), b"protocol error: bad line length 3");
+
+        let mut wire = Vec::new();
+        assert!(matches!(write(&mut wire, &vec![b'x'; MAX_DATA + 1]), Err(WriteError::TooLong)));
+        assert!(wire.is_empty());
+        write(&mut wire, &vec![b'x'; MAX_DATA]).unwrap();
+        assert!(wire.starts_with(b"fff0x"));
+        assert_eq!(read(&mut wire.as_slice()).unwrap(), Packet::Data(vec![b'x'; MAX_DATA]));
+    }
+
+    #[test]
+    fn lines_and_long_data() {
+        let line = |wire: &[u8]| read_line(&mut &wire[..]).unwrap();
+        assert_eq!(line(b"0007ab\n"), Some(b"ab".to_vec()));
+        assert_eq!(line(b"0006ab"), Some(b"ab".to_vec()));
+        for wire in [&b"0005\n"[..], b"0004", b"0000", b"0001", b"0002"] {
+            assert_eq!(line(wire), None);
+        }
+        let data = vec![b'y'; MAX_DATA * 2 + 1];
+        let mut wire = Vec::new();
+        write_data(&mut wire, &data).unwrap();
+        write_flush(&mut wire).unwrap();
+        assert_eq!(wire.len(), data.len() + 4 * 4);
+        assert_eq!(read_data(&mut wire.as_slice()).unwrap(), data);
+    }
+}

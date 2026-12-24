@@ -2,15 +2,16 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufRead as _, Read, Write as _};
+use std::io::{self, BufRead as _, Read};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use xgit_core::config::Config;
 use xgit_core::convert::Converter;
 use xgit_core::error::errno_text;
+use xgit_core::index::Storage;
 use xgit_core::object::{self, ObjectKind};
 use xgit_core::oid::HashKind;
-use xgit_core::odb::Odb;
+use xgit_core::odb::{Notices, Odb};
 use xgit_core::refs::Refs;
 use xgit_core::{Error, Result, loose, quote};
 
@@ -92,18 +93,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
 
     let repository = if write { Some(context.repository()?) } else { context.repository_if_any()? };
-    let (hash, config, work_tree, git_dir) = match &repository {
-        Some(repo) => (
-            repo.format.hash,
-            repo.config.clone(),
-            repo.work_tree.clone(),
-            Some(repo.git_dir.clone()),
-        ),
-        None => (HashKind::Sha1, Config::load(&context.environment, None)?, None, None),
+    let (hash, config) = match &repository {
+        Some(repo) => (repo.format.hash, repo.config.clone()),
+        None => (HashKind::Sha1, Config::load(&context.environment, None)?),
     };
     let mut prefix: Option<OsString> = None;
     if let Some(repo) = &repository
-        && let Some(root) = &work_tree
+        && let Some(root) = &repo.work_tree
         && let Some(relative) = repo.prefix(context.directory()?)
     {
         context.change_directory(root)?;
@@ -114,13 +110,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             prefix_filename(prefix.as_deref(), OsStr::from_bytes(&value)).into_vec(),
         );
     }
-
-    let converter = Converter::load(
-        &context.environment,
-        &config,
-        work_tree.as_deref(),
-        git_dir.as_deref(),
-    )?;
 
     let problem = if stdin_paths {
         if stdin_count > 0 {
@@ -156,20 +145,22 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let writer =
         odb.as_ref().map(|odb| loose::Writer::open(odb, &config, &context.environment)).transpose()?;
 
+    let notices = odb.as_ref().map_or_else(Notices::default, |odb| odb.notices().clone());
     let session = Session {
         hash,
         type_name,
         writer,
         format_check,
-        converter,
+        converter: Converter::load(&context.environment, &config, repository.as_ref(), &notices)?,
         no_filters,
         vpath,
+        notices: notices.clone(),
     };
 
     let outcome = hash_all(context, &session, prefix.as_deref(), stdin_count > 0, stdin_paths, &parsed.arguments);
-    if let Some(odb) = &odb {
-        let _ = odb.notices().write_to(&mut io::stderr().lock());
-    }
+    // Filters that end now may still report something.
+    drop(session);
+    flush(&notices);
     outcome?;
     Ok(0)
 }
@@ -244,6 +235,7 @@ struct Session<'a> {
     converter: Converter,
     no_filters: bool,
     vpath: Option<Vec<u8>>,
+    notices: Notices,
 }
 
 impl Session<'_> {
@@ -293,18 +285,15 @@ impl Session<'_> {
         if object == ObjectKind::Blob
             && let Some(path) = attribute_path
         {
-            let converted = self.converter.convert_to_git(path, &data, self.writer.is_some())?;
-            for warning in &converted.warnings {
-                write_stderr(b"warning: ", warning);
-            }
-            data = converted.data;
+            let storage = if self.writer.is_some() { Storage::Write } else { Storage::HashOnly };
+            let converted = self.converter.convert_to_git(path, data, storage, None);
+            flush(&self.notices);
+            data = converted?;
         }
         if self.format_check {
             let messages = object::format_check(self.hash, object, &data);
             if !messages.is_empty() {
-                for line in &messages {
-                    write_stderr(b"error: ", line);
-                }
+                messages.into_iter().for_each(|text| self.notices.error(text));
                 return Err(Error::fatal("refusing to create malformed object"));
             }
         }
@@ -353,9 +342,6 @@ fn read_error(path: &OsStr, error: &io::Error) -> Error {
     Error::Fatal(text)
 }
 
-fn write_stderr(prefix: &[u8], text: &[u8]) {
-    let mut stderr = io::stderr().lock();
-    let _ = stderr.write_all(prefix);
-    let _ = stderr.write_all(text);
-    let _ = stderr.write_all(b"\n");
+fn flush(notices: &Notices) {
+    let _ = notices.write_to(&mut io::stderr().lock());
 }

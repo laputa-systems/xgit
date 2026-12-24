@@ -4,12 +4,15 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::config::{Config, xdg_config_home};
 use crate::environment::Environment;
+use crate::error::errno_text;
 use crate::quote::unquote_c_style;
 use crate::wildmatch::{self, Flags};
 
@@ -50,29 +53,41 @@ impl Attributes {
 
     /// Every attribute set for `path`, which is relative to the worktree root.
     pub fn get(&self, path: &[u8]) -> Values {
+        self.get_with_warnings(path).0
+    }
+
+    /// Like [`Self::get`], also returning the warning payloads that upstream prints while
+    /// reading attribute files (unreadable files, symlinks, and files that are too large).
+    pub fn get_with_warnings(&self, path: &[u8]) -> (Values, Vec<Vec<u8>>) {
         let mut stack: Vec<AttrFile> = Vec::new();
         let mut macros: HashMap<Vec<u8>, Vec<Assignment>> = HashMap::new();
-        let mut add = |file: AttrFile, macros: &mut HashMap<Vec<u8>, Vec<Assignment>>| {
-            for (name, states) in &file.macros {
-                macros.insert(name.clone(), states.clone());
-            }
-            stack.push(file);
-        };
-
-        add(parse(b"[attr]binary -diff -merge -text", b"", true), &mut macros);
+        let mut warnings = Vec::new();
+        let builtin = parse(b"[attr]binary -diff -merge -text", b"", true);
+        for (name, states) in &builtin.macros {
+            macros.insert(name.clone(), states.clone());
+        }
+        stack.push(builtin);
         if self.system
-            && let Some(file) = read_file(Path::new("/etc/gitattributes"), b"", true)
+            && let Some(file) = read_file(
+                Path::new("/etc/gitattributes"),
+                Path::new("/etc/gitattributes").as_os_str().as_bytes(),
+                b"",
+                true,
+                false,
+                &mut warnings,
+            )
         {
-            add(file, &mut macros);
+            add_attr_file(&mut stack, &mut macros, file);
         }
         if let Some(path) = &self.global
-            && let Some(file) = read_file(path, b"", true)
+            && let Some(file) = read_file(path, path.as_os_str().as_bytes(), b"", true, false, &mut warnings)
         {
-            add(file, &mut macros);
+            add_attr_file(&mut stack, &mut macros, file);
         }
         if let Some(work_tree) = &self.work_tree {
-            if let Some(file) = read_file(&work_tree.join(".gitattributes"), b"", false) {
-                add(file, &mut macros);
+            let root = work_tree.join(".gitattributes");
+            if let Some(file) = read_file(&root, b".gitattributes", b"", true, true, &mut warnings) {
+                add_attr_file(&mut stack, &mut macros, file);
             }
             let mut dirlen = 0;
             for (index, &byte) in path.iter().enumerate() {
@@ -98,16 +113,23 @@ impl Attributes {
                 }
                 let relative = OsStr::from_bytes(&directory);
                 let file_path = work_tree.join(relative).join(".gitattributes");
+                let mut display = directory.clone();
+                display.extend_from_slice(b"/.gitattributes");
                 let base = directory.clone();
-                if let Some(file) = read_file(&file_path, &base, false) {
-                    add(file, &mut macros);
+                if let Some(file) =
+                    read_file(&file_path, &display, &base, false, true, &mut warnings)
+                {
+                    add_attr_file(&mut stack, &mut macros, file);
                 }
             }
         }
-        if let Some(git_dir) = &self.git_dir
-            && let Some(file) = read_file(&git_dir.join("info/attributes"), b"", true)
-        {
-            add(file, &mut macros);
+        if let Some(git_dir) = &self.git_dir {
+            let info = git_dir.join("info/attributes");
+            if let Some(file) =
+                read_file(&info, info.as_os_str().as_bytes(), b"", true, false, &mut warnings)
+            {
+                add_attr_file(&mut stack, &mut macros, file);
+            }
         }
 
         let mut values = HashMap::new();
@@ -118,8 +140,19 @@ impl Attributes {
                 }
             }
         }
-        values
+        (values, warnings)
     }
+}
+
+fn add_attr_file(
+    stack: &mut Vec<AttrFile>,
+    macros: &mut HashMap<Vec<u8>, Vec<Assignment>>,
+    file: AttrFile,
+) {
+    for (name, states) in &file.macros {
+        macros.insert(name.clone(), states.clone());
+    }
+    stack.push(file);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,12 +190,65 @@ struct AttrFile {
     macros: Vec<(Vec<u8>, Vec<Assignment>)>,
 }
 
-fn read_file(path: &Path, base: &[u8], allow_macro: bool) -> Option<AttrFile> {
-    let metadata = fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() >= MAX_FILE_SIZE {
+fn path_message(prefix: &[u8], path: &[u8], suffix: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(prefix.len() + path.len() + suffix.len());
+    text.extend_from_slice(prefix);
+    text.extend_from_slice(path);
+    text.extend_from_slice(suffix);
+    text
+}
+
+fn read_file(
+    path: &Path,
+    display: &[u8],
+    base: &[u8],
+    allow_macro: bool,
+    nofollow: bool,
+    warnings: &mut Vec<Vec<u8>>,
+) -> Option<AttrFile> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    if nofollow {
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            if !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) {
+                let reason = format!(": {}", errno_text(&error));
+                warnings.push(path_message(b"unable to access '", display, format!("'{}", reason).as_bytes()));
+            }
+            return None;
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let reason = format!(": {}", errno_text(&error));
+            warnings.push(path_message(
+                b"cannot fstat gitattributes file '",
+                display,
+                format!("'{}", reason).as_bytes(),
+            ));
+            return None;
+        }
+    };
+    if !metadata.is_file() {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    if metadata.len() >= MAX_FILE_SIZE {
+        warnings.push(path_message(b"ignoring overly large gitattributes file '", display, b"'"));
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        let reason = format!(": {}", errno_text(&error));
+        warnings.push(path_message(b"unable to access '", display, format!("'{}", reason).as_bytes()));
+        return None;
+    }
     Some(parse(&bytes, base, allow_macro))
 }
 
@@ -192,10 +278,11 @@ fn parse(bytes: &[u8], base: &[u8], allow_macro: bool) -> AttrFile {
             let end = line.iter().position(|byte| is_blank(*byte)).unwrap_or(line.len());
             (line[..end].to_vec(), &line[end..])
         };
-        let is_macro = allow_macro
-            && token.len() > MACRO_PREFIX.len()
-            && token.starts_with(MACRO_PREFIX);
-        if is_macro {
+        let starts_macro = token.len() > MACRO_PREFIX.len() && token.starts_with(MACRO_PREFIX);
+        if starts_macro {
+            if !allow_macro {
+                continue;
+            }
             let remainder = &token[MACRO_PREFIX.len()..];
             let start = remainder.iter().position(|byte| !is_blank(*byte)).unwrap_or(remainder.len());
             let remainder = &remainder[start..];
@@ -383,6 +470,50 @@ mod tests {
         assert_eq!(value("sub/x.c", "size"), text("1"));
         assert_eq!(value("sub/a.c", "text"), Some(Value::False));
         assert_eq!(value("sub/top", "only"), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn in_tree_attributes_do_not_follow_symlinks_and_warn() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("xgit-attributes-link-{}", std::process::id()));
+        fs::create_dir_all(root.join("git/info")).unwrap();
+        fs::write(root.join("real"), "*.c color=red\n").unwrap();
+        symlink(root.join("real"), root.join(".gitattributes")).unwrap();
+        let attributes = Attributes {
+            ignore_case: false,
+            system: false,
+            global: None,
+            work_tree: Some(root.clone()),
+            git_dir: Some(root.join("git")),
+        };
+        let (values, warnings) = attributes.get_with_warnings(b"a.c");
+        assert!(!values.contains_key(b"color".as_slice()));
+        assert_eq!(warnings.len(), 1);
+        let text = String::from_utf8(warnings[0].clone()).unwrap();
+        assert!(text.starts_with("unable to access '.gitattributes': "), "{text}");
+        assert!(text.contains("Too many levels of symbolic links"), "{text}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overly_large_in_tree_attributes_are_ignored_with_a_warning() {
+        let root = std::env::temp_dir().join(format!("xgit-attributes-big-{}", std::process::id()));
+        fs::create_dir_all(root.join("git/info")).unwrap();
+        let file = fs::File::create(root.join(".gitattributes")).unwrap();
+        file.set_len(MAX_FILE_SIZE).unwrap();
+        let attributes = Attributes {
+            ignore_case: false,
+            system: false,
+            global: None,
+            work_tree: Some(root.clone()),
+            git_dir: Some(root.join("git")),
+        };
+        let (values, warnings) = attributes.get_with_warnings(b"a.c");
+        assert!(values.is_empty());
+        assert_eq!(warnings.len(), 1);
+        let text = String::from_utf8(warnings[0].clone()).unwrap();
+        assert_eq!(text, "ignoring overly large gitattributes file '.gitattributes'");
         fs::remove_dir_all(root).unwrap();
     }
 }

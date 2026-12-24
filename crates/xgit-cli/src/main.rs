@@ -17,6 +17,7 @@ use xgit_core::config::Config;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::interrupt::remove_temporaries;
+use xgit_core::run_command::kill_children;
 use xgit_core::{Error, Result, trace2};
 
 use crate::commands::{COMMANDS, Setup, UPSTREAM, setup};
@@ -63,11 +64,13 @@ fn main() -> ExitCode {
     ExitCode::from(status)
 }
 
-/// Removes lock and temporary files, then lets the signal kill the process as usual.
+/// Passes the signal on to children and removes lock and temporary files, then lets the signal
+/// kill the process as usual.
 fn die_cleanly_on_signals() -> io::Result<()> {
     let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
     std::thread::Builder::new().spawn(move || {
         for signal in signals.forever() {
+            kill_children(signal);
             remove_temporaries();
             let _ = emulate_default_handler(signal);
         }

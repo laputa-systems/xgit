@@ -371,7 +371,7 @@ impl Command<'_, '_> {
     /// Ends the command with a text of its own after the reason for a failure.
     fn or_die<T>(&self, result: Result<T>, parts: &[&[u8]]) -> Result<T> {
         match result {
-            Err(Error::Failed { message, .. }) => {
+            Err(Error::Failed { message, status: 1 }) => {
                 self.notices().error(message);
                 Err(Error::Fatal(parts.concat()))
             }
