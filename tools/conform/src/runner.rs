@@ -1,11 +1,16 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 
 use crate::layout::{Layout, Profile, require};
 use crate::tap::{self, Report};
@@ -146,8 +151,7 @@ impl Runner<'_> {
             .envs(self.profile.environment().iter().copied())
             .stdin(Stdio::null())
             .stdout(log("out")?)
-            .stderr(log("err")?)
-            .process_group(0);
+            .stderr(log("err")?);
         if let Some(installed) = installed {
             command.env("GIT_TEST_INSTALLED", &installed.bin);
             if let Some(exec) = &installed.exec {
@@ -157,19 +161,17 @@ impl Runner<'_> {
         }
 
         let started = Instant::now();
-        let mut child = command.spawn().map_err(|e| format!("{}: {e}", script.display()))?;
+        let mut group = Group::spawn(&mut command).map_err(|e| format!("{}: {e}", script.display()))?;
         let mut timed_out = false;
-        while child.try_wait().map_err(|e| format!("{}: {e}", job.script))?.is_none() {
+        while group.leader.try_wait().map_err(|e| format!("{}: {e}", job.script))?.is_none() {
             if started.elapsed() > job.timeout {
                 timed_out = true;
-                kill_group(child.id());
-                child.wait().map_err(|e| format!("{}: {e}", job.script))?;
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         let elapsed = started.elapsed();
-        kill_group(child.id());
+        drop(group);
         let verbose = scratch.join("test-results").join(format!("{}.out", job.script));
         if verbose.exists() {
             let kept = self.logs.join(format!("{}.log", job.script));
@@ -267,6 +269,53 @@ fn verify_pristine(tree: &Path) -> Result<(), String> {
         tree.display(),
         String::from_utf8_lossy(&output.stdout)
     ))
+}
+
+/// Leaders of the process groups this run started. Scripts leave the terminal's group, so
+/// an interrupt reaches them only through here.
+static GROUPS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// One script and everything it started; all of it dies with this value.
+struct Group {
+    leader: Child,
+}
+
+impl Group {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+        let leader = command.process_group(0).spawn()?;
+        groups.insert(leader.id());
+        Ok(Self { leader })
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+        kill_group(self.leader.id());
+        let _ = self.leader.wait();
+        groups.remove(&self.leader.id());
+    }
+}
+
+/// Makes an interrupt stop the scripts and remove their scratch before conform dies.
+pub fn stop_on_signals(layout: &Layout) -> Result<(), String> {
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM]).map_err(|e| format!("signals: {e}"))?;
+    let scratch = layout.shared.join("t");
+    std::thread::spawn(move || {
+        for signal in signals.forever() {
+            let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+            groups.iter().copied().for_each(kill_group);
+            let own = format!("{}-", std::process::id());
+            for entry in fs::read_dir(&scratch).into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&own) {
+                    remove_tree(&entry.path());
+                }
+            }
+            let _ = emulate_default_handler(signal);
+        }
+    });
+    Ok(())
 }
 
 fn kill_group(leader: u32) {

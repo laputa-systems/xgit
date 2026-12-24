@@ -1,4 +1,4 @@
-# Every Rust file under crates/, its source, and the license it is used under. Revisions are in
+# Every Rust file under crates/ except the two index files (commands/mod.rs, lib.rs), its source, and the license it is used under. Revisions are in
 # sources.lock.json under the donor's name. `original` means no code was adapted.
 # local	donor	donor path	license
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
@@ -7,10 +7,12 @@ crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
+crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
 crates/xgit-core/src/convert.rs	git	convert.c attr.c dir.c quote.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
 crates/xgit-core/src/loose.rs	git	odb/source-loose.c object-file.c	GPL-2.0-only
 crates/xgit-core/src/object.rs	git	object.c fsck.c tree-walk.c object-file.c	GPL-2.0-only
@@ -20,3 +22,4 @@ crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
 crates/xgit-core/src/zlib.rs	original	-	GPL-2.0-only
+crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only

@@ -68,5 +68,8 @@ impl Context<'_> {
 }
 
 pub fn write_error(error: &std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        return Error::ClosedOutput;
+    }
     Error::fatal(format!("write failure on standard output: {}", errno_text(error)))
 }

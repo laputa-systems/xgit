@@ -78,7 +78,7 @@ impl Repository {
                 ]))));
             }
             let dot_git = candidate.join(".git");
-            if let Some(git_dir) = read_dot_git(&dot_git)? {
+            if let Some(git_dir) = read_dot_git(environment, &dot_git)? {
                 let gitfile = (git_dir != dot_git).then_some(dot_git.as_path());
                 check_ownership(environment, gitfile, Some(candidate), &git_dir)?;
                 return Self::open(environment, git_dir, Some(candidate), directory).map(Discovery::Found);
@@ -94,7 +94,7 @@ impl Repository {
 
     fn open_explicit(environment: &Environment, directory: &Path, named: &Path) -> Result<Discovery> {
         let path = directory.join(named);
-        let git_dir = match read_dot_git(&path)? {
+        let git_dir = match read_dot_git(environment, &path)? {
             Some(git_dir) => git_dir,
             None if is_git_directory(environment, &path) => path,
             None => {
@@ -331,15 +331,14 @@ fn common_dir(environment: &Environment, git_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Resolves `.git`: a repository directory, or a file that names one. `None` when neither.
-fn read_dot_git(path: &Path) -> Result<Option<PathBuf>> {
+fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf>> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
         Err(_) => return Err(Error::Fatal(message([&"error reading '" as _, &path as _, &"'" as _]))),
     };
-    let environment = Environment::default();
     if metadata.is_dir() {
-        return Ok(is_git_directory(&environment, path).then(|| path.to_owned()));
+        return Ok(is_git_directory(environment, path).then(|| path.to_owned()));
     }
     let refuse = |what: &str| Error::Fatal(message([&format!("{what}: ") as _, &path as _]));
     if !metadata.is_file() {
@@ -355,7 +354,7 @@ fn read_dot_git(path: &Path) -> Result<Option<PathBuf>> {
         return Err(refuse("no path in gitfile"));
     }
     let git_dir = path.with_file_name("").join(OsStr::from_bytes(target));
-    if !is_git_directory(&environment, &git_dir) {
+    if !is_git_directory(environment, &git_dir) {
         let git_dir = git_dir.as_path();
         return Err(Error::Fatal(message([&"not a git repository: " as _, &git_dir as _])));
     }

@@ -11,6 +11,7 @@ name = "xgit"
 path = "src/main.rs"
 
 [dependencies]
+signal-hook.workspace = true
 xgit-core.workspace = true
 
 [lints]

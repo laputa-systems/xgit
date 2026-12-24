@@ -62,6 +62,7 @@ the logic with unit tests in `crates/xgit-core`.
 | Repository layout, formats, prefix | `xgit_core::repository` |
 | Settings | `xgit_core::config` |
 | `<path>.lock` | `xgit_core::lockfile` |
+| Other temporary files, removed if a signal arrives | `xgit_core::interrupt` |
 | `core.sharedRepository` | `xgit_core::permissions` |
 | DEFLATE | `xgit_core::zlib` |
 | Shell quoting | `xgit_core::quote` |

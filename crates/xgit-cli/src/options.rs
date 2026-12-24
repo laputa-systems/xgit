@@ -139,6 +139,7 @@ enum Lookup<'a, Id> {
 
 impl<Id: Copy + PartialEq> Syntax<Id> {
     pub fn parse(&self, environment: &Environment, arguments: &[OsString]) -> Result<Parsed<Id>> {
+        debug_assert!(self.names_are_unique(), "an option name is declared twice");
         let mut parser = Parser {
             syntax: self,
             words: arguments,
@@ -189,6 +190,15 @@ impl<Id: Copy + PartialEq> Syntax<Id> {
         }
         parser.parsed.arguments.extend_from_slice(parser.words);
         Ok(parser.parsed)
+    }
+
+    fn names_are_unique(&self) -> bool {
+        self.options.iter().enumerate().all(|(index, option)| {
+            self.options[..index].iter().all(|other| {
+                (option.short.is_none() || option.short != other.short)
+                    && (option.long.is_none() || option.long != other.long)
+            })
+        })
     }
 
     /// A usage failure: `error: <text>` followed by the usage text on standard error.
