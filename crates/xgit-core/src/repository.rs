@@ -5,12 +5,12 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, Entry, Origin, Scope};
+use crate::config::{Config, Entry, Origin, Scope, real_path};
 use crate::environment::Environment;
-use crate::error::message;
+use crate::error::{errno_text, message};
 use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
-use crate::{Error, Result, quote};
+use crate::{BREAKING_CHANGES, Error, Result, quote};
 
 /// The longest `.git` file upstream accepts.
 const MAX_GITFILE_LEN: u64 = 1 << 20;
@@ -158,11 +158,15 @@ impl Repository {
             let dot_git = candidate.join(".git");
             if let Some(git_dir) = read_dot_git(environment, &dot_git)? {
                 let gitfile = (git_dir != dot_git).then_some(dot_git.as_path());
+                let git_dir = match gitfile {
+                    Some(_) => fs::canonicalize(&git_dir).map_err(|e| Error::io("Invalid path", &git_dir, &e))?,
+                    None => git_dir,
+                };
                 if let Some(refusal) = ownership_refusal(environment, gitfile, Some(candidate), &git_dir)? {
                     return Ok(Search::NotFound(refusal));
                 }
                 let name = match gitfile {
-                    Some(_) => fs::canonicalize(&git_dir).map_err(|e| Error::io("Invalid path", &git_dir, &e))?,
+                    Some(_) => git_dir.clone(),
                     None => PathBuf::from(".git"),
                 };
                 return Ok(Search::Found(Location {
@@ -173,7 +177,7 @@ impl Repository {
                     work_tree: Some(candidate.to_owned()),
                 }));
             }
-            if is_git_directory(environment, candidate) {
+            if is_git_directory(environment, candidate)? {
                 let refusal = match bare_refusal(environment, candidate)? {
                     None => ownership_refusal(environment, None, None, candidate)?,
                     refusal => refusal,
@@ -197,7 +201,7 @@ impl Repository {
         let path = directory.join(named);
         let git_dir = match read_dot_git(environment, &path)? {
             Some(git_dir) => git_dir,
-            None if is_git_directory(environment, &path) => path.clone(),
+            None if is_git_directory(environment, &path)? => path.clone(),
             None => {
                 return Ok(Search::NotFound(Error::Fatal(message([
                     &"not a git repository: '" as _,
@@ -324,6 +328,9 @@ impl Inspection {
             let _ = notices.write_to(&mut std::io::stderr().lock());
         }
         let work_tree = if let Some(named) = named {
+            if named.is_empty() {
+                return Err(Error::fatal("The empty string is not a valid path"));
+            }
             Some(directory.join(named))
         } else if bare {
             None
@@ -608,7 +615,12 @@ fn ref_format_from(environment: &Environment) -> Result<Option<RefFormat>> {
         .find_map(|name| environment.get(name));
     let Some(name) = backend else { return Ok(None) };
     let unknown = || Error::Fatal(message([&"unknown ref storage format: '" as _, &name as _, &"'" as _]));
-    ref_format(name.as_bytes()).ok_or_else(unknown).map(Some)
+    let (format, location) = split_uri(name.as_bytes());
+    let format = ref_format(format).ok_or_else(unknown)?;
+    match location {
+        Some(_) => Err(Error::unsupported("a ref storage location in the environment")),
+        None => Ok(Some(format)),
+    }
 }
 
 fn ref_format(name: &[u8]) -> Option<RefFormat> {
@@ -620,16 +632,19 @@ fn ref_format(name: &[u8]) -> Option<RefFormat> {
 }
 
 /// Upstream `is_git_directory`: a plausible `HEAD`, an object store and `refs`.
-fn is_git_directory(environment: &Environment, path: &Path) -> bool {
+fn is_git_directory(environment: &Environment, path: &Path) -> Result<bool> {
     let searchable = |path: &Path| {
         rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
     };
     if !is_valid_head(&path.join("HEAD")) {
-        return false;
+        return Ok(false);
     }
-    let Ok(common) = common_dir(environment, path) else { return false };
+    let common = match common_dir(environment, path) {
+        Err(_) if environment.get("GIT_COMMON_DIR").is_some() => return Ok(false),
+        common => common?,
+    };
     let objects = environment.get("GIT_OBJECT_DIRECTORY").map_or_else(|| common.join("objects"), PathBuf::from);
-    searchable(&objects) && searchable(&common.join("refs"))
+    Ok(searchable(&objects) && searchable(&common.join("refs")))
 }
 
 fn is_valid_head(path: &Path) -> bool {
@@ -651,18 +666,30 @@ fn is_valid_head(path: &Path) -> bool {
 
 fn common_dir(environment: &Environment, git_dir: &Path) -> Result<PathBuf> {
     if let Some(common) = environment.get("GIT_COMMON_DIR") {
-        return fs::canonicalize(common).map_err(|e| Error::io("Invalid path", Path::new(common), &e));
+        return real_path(Path::new(common));
     }
     let pointer = git_dir.join("commondir");
     let text = match fs::read(&pointer) {
+        Ok(text) if text.is_empty() => {
+            // Upstream prints whatever `errno` holds, which no failed call has set.
+            let reason = errno_text(&std::io::Error::from_raw_os_error(0));
+            return Err(Error::Fatal(message([
+                &"failed to read " as _,
+                &pointer.as_path() as _,
+                &format!(": {reason}") as _,
+            ])));
+        }
         Ok(text) => text,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(git_dir.to_owned());
         }
-        Err(e) => return Err(Error::io("failed to read", &pointer, &e)),
+        Err(e) => {
+            let (pointer, reason) = (pointer.as_path(), format!(": {}", errno_text(&e)));
+            return Err(Error::Fatal(message([&"failed to read " as _, &pointer as _, &reason as _])));
+        }
     };
     let common = git_dir.join(OsStr::from_bytes(trim_newlines(&text)));
-    fs::canonicalize(&common).map_err(|e| Error::io("Invalid path", &common, &e))
+    real_path(&common)
 }
 
 /// Resolves `.git`: a repository directory, or a file that names one. `None` when neither.
@@ -673,7 +700,7 @@ fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf
         Err(_) => return Err(Error::Fatal(message([&"error reading '" as _, &path as _, &"'" as _]))),
     };
     if metadata.is_dir() {
-        return Ok(is_git_directory(environment, path).then(|| path.to_owned()));
+        return Ok(is_git_directory(environment, path)?.then(|| path.to_owned()));
     }
     let refuse = |what: &str| Error::Fatal(message([&format!("{what}: ") as _, &path as _]));
     if !metadata.is_file() {
@@ -689,7 +716,7 @@ fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf
         return Err(refuse("no path in gitfile"));
     }
     let git_dir = path.with_file_name("").join(OsStr::from_bytes(target));
-    if !is_git_directory(environment, &git_dir) {
+    if !is_git_directory(environment, &git_dir)? {
         return Err(refuse("gitfile does not point to a valid repository"));
     }
     Ok(Some(git_dir))
@@ -723,26 +750,26 @@ fn ceiling(environment: &Environment, directory: &Path) -> Option<PathBuf> {
 /// Why a bare repository that was found, not named, may not be used.
 fn bare_refusal(environment: &Environment, path: &Path) -> Result<Option<Error>> {
     let config = Config::load_protected(environment)?;
-    let policy = config.string("safe.barerepository")?.unwrap_or(b"all");
+    let mut explicit = BREAKING_CHANGES;
+    for entry in config.get_all("safe.barerepository") {
+        explicit = match entry.string()? {
+            b"explicit" => true,
+            b"all" => false,
+            _ => return Err(Error::Fatal(entry.refusal())),
+        };
+    }
     let bytes = path.as_os_str().as_bytes();
     let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
     let belongs_to_work_tree = path.file_name() == Some(OsStr::new(".git"))
         || contains(b"/.git/worktrees/")
         || contains(b"/.git/modules/");
-    match policy {
-        b"all" => Ok(None),
-        b"explicit" if belongs_to_work_tree => Ok(None),
-        b"explicit" => Ok(Some(Error::Fatal(message([
+    Ok((explicit && !belongs_to_work_tree).then(|| {
+        Error::Fatal(message([
             &"cannot use bare repository '" as _,
             &path as _,
             &"' (safe.bareRepository is 'explicit')" as _,
-        ])))),
-        _ => Err(Error::Fatal(message([
-            &"invalid value for 'safe.bareRepository': '" as _,
-            &policy as _,
-            &"'" as _,
-        ]))),
-    }
+        ]))
+    }))
 }
 
 /// Refuses a repository another user could have planted, unless `safe.directory` allows it.
@@ -760,14 +787,24 @@ fn ownership_refusal(
     let named = work_tree.unwrap_or(git_dir);
     let target = fs::canonicalize(named).unwrap_or_else(|_| named.to_owned());
     let config = Config::load_protected(environment)?;
+    let notices = Notices::default();
     let mut allowed = false;
     for entry in config.get_all("safe.directory") {
         allowed = match entry.value.as_deref() {
             None | Some(b"") => false,
             Some(b"*") => true,
-            Some(_) => allowed || entry.path(environment)?.is_some_and(|path| allows(&path, &target)),
+            Some(_) => allowed || match entry.path(environment)? {
+                Some(path) if path.is_absolute() || path.as_os_str() == "." => allows(&path, &target),
+                Some(path) => {
+                    let path = path.as_path();
+                    notices.warning(message([&"safe.directory '" as _, &path as _, &"' not absolute" as _]));
+                    false
+                }
+                None => false,
+            },
         };
     }
+    let _ = notices.write_to(&mut std::io::stderr().lock());
     if allowed {
         return Ok(None);
     }
@@ -787,7 +824,7 @@ fn allows(entry: &Path, target: &Path) -> bool {
         let parent = entry.parent().and_then(|parent| fs::canonicalize(parent).ok());
         return parent.is_some_and(|parent| target != parent && target.starts_with(parent));
     }
-    entry.is_absolute() && fs::canonicalize(entry).is_ok_and(|entry| entry == target)
+    fs::canonicalize(entry).is_ok_and(|entry| entry == target)
 }
 
 fn is_owned(environment: &Environment, path: &Path) -> bool {
@@ -962,6 +999,56 @@ mod tests {
         assert!(for_config.unwrap().is_none());
         environment.push_config(b"safe.directory", Some(fixture.path("work").as_os_str().as_bytes()));
         found(&environment, &fixture.path("work"));
+    }
+
+    #[test]
+    fn only_an_absolute_pattern_or_a_dot_makes_a_foreign_directory_safe() {
+        let fixture = Fixture::new("safe", "");
+        let here = std::env::current_dir().and_then(fs::canonicalize).unwrap();
+        let outside = here.parent().unwrap().join("elsewhere");
+        assert!(!allows(Path::new("."), &outside));
+        assert!(allows(Path::new("."), &here));
+
+        let refused = |value: &[u8]| {
+            let mut environment = isolated();
+            environment.set("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+            environment.push_config(b"safe.directory", Some(value));
+            ownership_refusal(&environment, None, Some(&outside), &fixture.path("work/.git")).unwrap().is_some()
+        };
+        assert!(refused(b"../*"));
+        assert!(!refused(message([&here.parent().unwrap() as _, &"/*" as _]).as_slice()));
+    }
+
+    #[test]
+    fn every_bare_repository_policy_is_checked_in_order() {
+        let fixture = Fixture::new("policy", "[core]\nbare = true\n");
+        fs::rename(fixture.path("work/.git"), fixture.path("bare")).unwrap();
+        let refusal = |values: &[&str]| {
+            let mut environment = isolated();
+            for value in values {
+                environment.push_config(b"safe.bareRepository", Some(value.as_bytes()));
+            }
+            bare_refusal(&environment, &fixture.path("bare"))
+        };
+        assert_eq!(refusal(&[]).unwrap().is_some(), BREAKING_CHANGES);
+        assert_eq!(refusal(&["explicit", "all"]), Ok(None));
+        assert!(refusal(&["all", "explicit"]).unwrap().is_some());
+        let unreadable = Error::fatal("unable to parse 'safe.barerepository' from command-line config");
+        assert_eq!(refusal(&["bogus", "all"]), Err(unreadable));
+    }
+
+    #[test]
+    fn empty_locations_are_refused() {
+        let fixture = Fixture::new("empty", "");
+        let mut environment = isolated();
+        environment.set("GIT_WORK_TREE", "");
+        let refusal = Repository::discover(&environment, &fixture.path("work")).unwrap_err();
+        assert_eq!(refusal, Error::fatal("The empty string is not a valid path"));
+
+        fs::write(fixture.path("work/.git/commondir"), "").unwrap();
+        assert!(matches!(common_dir(&isolated(), &fixture.path("work/.git")), Err(Error::Fatal(_))));
+        fs::write(fixture.path("work/.git/commondir"), "\n").unwrap();
+        assert_eq!(common_dir(&isolated(), &fixture.path("work/.git")), Ok(fixture.path("work/.git")));
     }
 
     #[test]
