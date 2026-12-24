@@ -4,6 +4,8 @@
 
 Tier 2, campaign-led. The harness, scoring and work allocation are ready, and commands are landing through them. All implementation and qualification gates are open. No production rollout, no performance work before G6.
 
+The owner asked on 2026-12-24 for this roadmap to be carried to completion. The coordinator works through the gates in order without asking between units; G8 and the decisions listed below still need the owner.
+
 **Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). The base profile requires 26,132 cases in 810 scripts, all of which upstream passes on macOS arm64.
 
 **Order:** land the ready units that unlock the most others: config, ls-tree, update-index, mktree and index-pack. After them about twenty units can run at once. The dependency table needs 14 waves in all.
