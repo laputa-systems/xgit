@@ -43,7 +43,7 @@ impl Attributes {
             ignore_case: config.flag("core.ignorecase")?.unwrap_or(false),
             system: !environment.flag("GIT_ATTR_NOSYSTEM", false)?,
             global: match config.get("core.attributesfile") {
-                Some(entry) => Some(entry.path(environment)?),
+                Some(entry) => entry.path(environment)?,
                 None => xdg_config_home(environment, b"attributes"),
             },
             work_tree: work_tree.map(Path::to_owned),

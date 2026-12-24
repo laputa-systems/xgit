@@ -4,14 +4,14 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead as _, Read, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::PathBuf;
 
-use xgit_core::config::{Config, Entry};
+use xgit_core::config::Config;
 use xgit_core::convert::Converter;
 use xgit_core::error::errno_text;
 use xgit_core::object::{self, ObjectKind};
 use xgit_core::oid::HashKind;
-use xgit_core::permissions::Sharing;
+use xgit_core::odb::Odb;
+use xgit_core::refs::Refs;
 use xgit_core::{Error, Result, loose, quote};
 
 use crate::context::Context;
@@ -115,7 +115,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         );
     }
 
-    let level = compression_level(&config)?;
     let converter = Converter::load(
         &context.environment,
         &config,
@@ -148,44 +147,50 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(SYNTAX.misuse(Some(text.as_bytes())));
     }
 
-    let mut sharing = Sharing::Umask;
-    let mut objects_dir: Option<PathBuf> = None;
-    if write {
-        sharing = Sharing::from_config(&config)?;
-        let directory = match context.environment.get("GIT_OBJECT_DIRECTORY").filter(|path| !path.is_empty()) {
-            Some(path) => {
-                let path = PathBuf::from(path);
-                if path.is_absolute() { path } else { context.directory()?.join(path) }
-            }
-            None => repository
-                .as_ref()
-                .map(|repo| repo.common_dir.join("objects"))
-                .unwrap_or_default(),
-        };
-        objects_dir = Some(directory);
-    }
+    let refs = repository.as_ref().filter(|_| write).map(Refs::open).transpose()?;
+    let odb = match (&repository, &refs) {
+        (Some(repository), Some(refs)) => {
+            Some(Odb::open(repository, &context.environment, context.directory()?, refs)?)
+        }
+        _ => None,
+    };
+    let writer =
+        odb.as_ref().map(|odb| loose::Writer::open(odb, &config, &context.environment)).transpose()?;
 
     let session = Session {
         hash,
         type_name,
-        write,
+        writer,
         format_check,
-        objects_dir,
-        sharing,
-        level,
         converter,
         no_filters,
         vpath,
     };
 
-    if stdin_count > 0 {
+    let outcome = hash_all(context, &session, prefix.as_deref(), stdin_count > 0, stdin_paths, &parsed.arguments);
+    if let Some(odb) = &odb {
+        let _ = odb.notices().write_to(&mut io::stderr().lock());
+    }
+    outcome?;
+    Ok(0)
+}
+
+fn hash_all(
+    context: &mut Context<'_>,
+    session: &Session<'_>,
+    prefix: Option<&OsStr>,
+    from_stdin: bool,
+    stdin_paths: bool,
+    arguments: &[OsString],
+) -> Result<()> {
+    if from_stdin {
         let stdin = io::stdin();
         let mut lock = stdin.lock();
         session.hash_reader(context, &mut lock, session.vpath.as_deref())?;
     }
-    for argument in &parsed.arguments {
-        let path = prefix_filename(prefix.as_deref(), argument.as_os_str());
-        let attribute_path = if no_filters {
+    for argument in arguments {
+        let path = prefix_filename(prefix, argument.as_os_str());
+        let attribute_path = if session.no_filters {
             None
         } else {
             Some(match &session.vpath {
@@ -196,12 +201,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         session.hash_file(context, &path, attribute_path.as_deref())?;
     }
     if stdin_paths {
-        hash_stdin_paths(context, &session)?;
+        hash_stdin_paths(context, session)?;
     }
-    Ok(0)
+    Ok(())
 }
 
-fn hash_stdin_paths(context: &mut Context<'_>, session: &Session) -> Result<()> {
+fn hash_stdin_paths(context: &mut Context<'_>, session: &Session<'_>) -> Result<()> {
     let stdin = io::stdin();
     let mut lock = stdin.lock();
     loop {
@@ -232,20 +237,17 @@ fn hash_stdin_paths(context: &mut Context<'_>, session: &Session) -> Result<()> 
     Ok(())
 }
 
-struct Session {
+struct Session<'a> {
     hash: HashKind,
     type_name: Vec<u8>,
-    write: bool,
+    writer: Option<loose::Writer<'a>>,
     format_check: bool,
-    objects_dir: Option<PathBuf>,
-    sharing: Sharing,
-    level: i32,
     converter: Converter,
     no_filters: bool,
     vpath: Option<Vec<u8>>,
 }
 
-impl Session {
+impl Session<'_> {
     fn object_kind(&self) -> Result<ObjectKind> {
         ObjectKind::from_name(&self.type_name).ok_or_else(|| {
             let mut text = b"invalid object type \"".to_vec();
@@ -292,7 +294,7 @@ impl Session {
         if object == ObjectKind::Blob
             && let Some(path) = attribute_path
         {
-            let result = self.converter.convert_to_git(path, &data, self.write);
+            let result = self.converter.convert_to_git(path, &data, self.writer.is_some());
             for notice in self.converter.take_pending_notices() {
                 write_notice(&notice);
             }
@@ -311,21 +313,15 @@ impl Session {
                 return Err(Error::fatal("refusing to create malformed object"));
             }
         }
-        let oid = object::hash_object(self.hash, object, &data)?;
-        if self.write {
-            let Some(directory) = self.objects_dir.as_deref() else {
-                return Err(Error::fatal("not a git repository"));
-            };
-            if let Err(error) = loose::write(directory, self.sharing, self.level, object, &data, oid) {
-                if let Error::Fatal(detail) = &error {
-                    write_stderr(b"error: ", detail);
-                }
+        let oid = match &self.writer {
+            None => object::hash_object(self.hash, object, &data)?,
+            Some(writer) => writer.write(object, &data, || {
                 let mut text = b"Unable to add ".to_vec();
                 text.extend_from_slice(attribute_path.unwrap_or(b"(null)"));
                 text.extend_from_slice(b" to database");
-                return Err(Error::Fatal(text));
-            }
-        }
+                Error::Fatal(text)
+            })?,
+        };
         let mut line = oid.to_string().into_bytes();
         line.push(b'\n');
         context.write(&line)
@@ -344,35 +340,6 @@ fn prefix_filename(prefix: Option<&OsStr>, argument: &OsStr) -> OsString {
         }
     }
     argument.to_os_string()
-}
-
-fn compression_level(config: &Config) -> Result<i32> {
-    let mut level = -1;
-    let mut loose_seen = false;
-    for entry in config.entries() {
-        match entry.key.as_slice() {
-            b"core.loosecompression" => {
-                level = parse_level(entry)?;
-                loose_seen = true;
-            }
-            b"core.compression" if !loose_seen => {
-                level = parse_level(entry)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(level)
-}
-
-fn parse_level(entry: &Entry) -> Result<i32> {
-    let level = entry.integer()?;
-    if level == -1 {
-        Ok(-1)
-    } else if (0..=9).contains(&level) {
-        Ok(level as i32)
-    } else {
-        Err(Error::fatal(format!("bad zlib compression level {level}")))
-    }
 }
 
 fn xopen_error(path: &OsStr, error: &io::Error) -> Error {

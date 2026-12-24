@@ -1,0 +1,237 @@
+//! Parsing the index file. The content is not trusted: every length is checked, and nothing is
+//! allocated from a count alone.
+
+use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{ErrorKind, Read as _};
+use std::path::Path;
+
+use super::{
+    ASSUME_VALID, CACHE_TREE, END_OF_ENTRIES, ENTRY_OFFSETS, EXTENDED, Entry, Extension, FSMONITOR, INTENT_TO_ADD,
+    Index, NAME_LENGTH, RESOLVE_UNDO, SKIP_WORKTREE, SPARSE_DIRECTORIES, SPLIT_INDEX, Stage, Stat, UNTRACKED_CACHE,
+    resolve_undo,
+};
+use crate::error::{errno_text, message};
+use crate::odb::{Notice, Notices};
+use crate::oid::{HashKind, Oid};
+use crate::tree::Mode;
+use crate::{Error, Result};
+
+const HEADER: usize = 12;
+/// The part of an entry before its object id.
+const STAT: usize = 40;
+
+/// A version 4 file can name long paths in few bytes. No real worktree comes near this many
+/// name bytes for each byte of the file, and a file that does would exhaust the memory.
+const MAX_EXPANSION: usize = 128;
+
+impl Index {
+    /// Reads an index file. A missing file is an empty index.
+    pub fn read(path: &Path, hash: HashKind, notices: &Notices) -> Result<Self> {
+        let failed = |what: &str, error: &std::io::Error| {
+            let text = format!(": {what}: {}", errno_text(error));
+            Error::Fatal(message([&path as _, &text as _]))
+        };
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::empty(hash)),
+            Err(error) => return Err(failed("index file open failed", &error)),
+        };
+        let meta = file.metadata().map_err(|error| failed("cannot stat the open index", &error))?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).map_err(|error| failed("unable to map index file", &error))?;
+        let mut index = Self::parse(path, &data, hash, notices)?;
+        index.timestamp = Stat::from_metadata(&meta).modified;
+        Ok(index)
+    }
+
+    /// Parses a whole file and checks its order and its checksum. A checksum of zeros, which
+    /// `index.skipHash` writes, is not checked.
+    pub fn parse(path: &Path, data: &[u8], hash: HashKind, notices: &Notices) -> Result<Self> {
+        if data.len() < HEADER + hash.raw_len() {
+            let text = ": index file smaller than expected";
+            return Err(Error::Fatal(message([&path as _, &text as _])));
+        }
+        let (body, trailer) = data.split_at(data.len() - hash.raw_len());
+        if !body.starts_with(b"DIRC") {
+            let signature = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+            notices.error(format!("bad signature 0x{signature:08x}"));
+            return Err(corrupt());
+        }
+        let version = read_u32(body, 4).ok_or_else(corrupt)?;
+        if !(2..=4).contains(&version) {
+            notices.error(format!("bad index version {version}"));
+            return Err(corrupt());
+        }
+        let checksum = Oid::from_raw(hash, trailer).ok_or_else(corrupt)?;
+        if !checksum.is_null() {
+            let mut hasher = hash.hasher();
+            hasher.update(body);
+            if hasher.finish() != Ok(checksum) {
+                notices.error("bad index file sha1 signature");
+                return Err(corrupt());
+            }
+        }
+
+        let count = read_u32(body, 8).ok_or_else(corrupt)?;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut names = 0_usize;
+        let mut at = HEADER;
+        for _ in 0..count {
+            let previous = (version == 4).then(|| entries.last().map_or(&b""[..], |entry| &entry.path));
+            let (entry, length) = parse_entry(&body[at..], previous, hash)?;
+            if let Some(previous) = entries.last() {
+                check_order(previous, &entry)?;
+            }
+            names = names.saturating_add(entry.path.len());
+            if names / MAX_EXPANSION > data.len() {
+                return Err(Error::unsupported("an index whose paths take over 128 times its size"));
+            }
+            entries.push(entry);
+            at += length;
+        }
+        let mut index = Self { version, entries, ..Self::empty(hash) };
+        index.parse_extensions(&body[at..], notices)?;
+        Ok(index)
+    }
+
+    fn parse_extensions(&mut self, mut data: &[u8], notices: &Notices) -> Result<()> {
+        while !data.is_empty() {
+            let (signature, rest) = data.split_first_chunk::<4>().ok_or_else(corrupt)?;
+            let size = read_u32(rest, 0).ok_or_else(corrupt)? as usize;
+            let content = rest[4..].get(..size).ok_or_else(corrupt)?;
+            data = &rest[4 + size..];
+            match *signature {
+                CACHE_TREE | UNTRACKED_CACHE | FSMONITOR | SPARSE_DIRECTORIES => {}
+                END_OF_ENTRIES | ENTRY_OFFSETS => continue,
+                RESOLVE_UNDO => {
+                    self.resolve_undo = resolve_undo::parse(content, self.hash);
+                    if self.resolve_undo.is_none() {
+                        notices.error("Index records invalid resolve-undo information");
+                    }
+                    continue;
+                }
+                SPLIT_INDEX => {
+                    let base = content.get(..self.hash.raw_len()).ok_or_else(corrupt)?;
+                    if base.iter().any(|&byte| byte != 0) {
+                        return Err(Error::unsupported("reading a split index"));
+                    }
+                }
+                [b'A'..=b'Z', ..] => {
+                    let text = message([&"ignoring " as _, &&signature[..] as _, &" extension" as _]);
+                    notices.push(Notice::Plain(text));
+                    continue;
+                }
+                _ => {
+                    let text = " extension, which we do not understand";
+                    notices.error(message([&"index uses " as _, &&signature[..] as _, &text as _]));
+                    return Err(corrupt());
+                }
+            }
+            self.extensions.push(Extension { signature: *signature, data: content.to_vec() });
+        }
+        Ok(())
+    }
+}
+
+fn corrupt() -> Error {
+    Error::fatal("index file corrupt")
+}
+
+fn read_u32(data: &[u8], at: usize) -> Option<u32> {
+    data.get(at..)?.first_chunk::<4>().map(|bytes| u32::from_be_bytes(*bytes))
+}
+
+fn read_u16(data: &[u8], at: usize) -> Option<u16> {
+    data.get(at..)?.first_chunk::<2>().map(|bytes| u16::from_be_bytes(*bytes))
+}
+
+/// Parses the entry at the start of `data` and returns its length. `previous` is the path that
+/// a version 4 entry builds on.
+fn parse_entry(data: &[u8], previous: Option<&[u8]>, hash: HashKind) -> Result<(Entry, usize)> {
+    let field = |at: usize| read_u32(data, at * 4).ok_or_else(corrupt);
+    let stat = Stat {
+        changed: (field(0)?, field(1)?),
+        modified: (field(2)?, field(3)?),
+        device: field(4)?,
+        inode: field(5)?,
+        user: field(7)?,
+        group: field(8)?,
+        size: field(9)?,
+    };
+    let bits = field(6)?;
+    let mode = u16::try_from(bits).ok().map(Mode::from_bits).filter(|mode| u32::from(mode.bits()) == bits);
+    let mode = mode.ok_or_else(|| Error::unsupported(format!("an index entry with mode {bits:o}")))?;
+    let mut at = STAT + hash.raw_len();
+    let oid = data.get(STAT..at).and_then(|raw| Oid::from_raw(hash, raw)).ok_or_else(corrupt)?;
+    let flags = read_u16(data, at).ok_or_else(corrupt)?;
+    at += 2;
+    let mut more = 0;
+    if flags & EXTENDED != 0 {
+        more = read_u16(data, at).ok_or_else(corrupt)?;
+        at += 2;
+        if more & !(SKIP_WORKTREE | INTENT_TO_ADD) != 0 {
+            return Err(Error::fatal(format!("unknown index entry format 0x{more:04x}0000")));
+        }
+    }
+
+    let mut path = Vec::new();
+    if let Some(previous) = previous {
+        let (strip, used) = varint(&data[at..]).ok_or_else(corrupt)?;
+        at += used;
+        let keep = usize::try_from(strip).ok().and_then(|strip| previous.len().checked_sub(strip));
+        let keep = keep.ok_or_else(|| {
+            let text = "malformed name field in the index, near path '";
+            Error::Fatal(message([&text as _, &previous as _, &"'" as _]))
+        })?;
+        path.extend_from_slice(&previous[..keep]);
+    }
+    let end = data[at..].iter().position(|&byte| byte == 0).ok_or_else(corrupt)?;
+    path.extend_from_slice(&data[at..at + end]);
+    at += end + 1;
+    let declared = usize::from(flags & NAME_LENGTH);
+    if declared != path.len().min(usize::from(NAME_LENGTH)) || path.is_empty() {
+        return Err(corrupt());
+    }
+    if previous.is_none() {
+        at = at.next_multiple_of(8);
+        if data.len() < at {
+            return Err(corrupt());
+        }
+    }
+    let entry = Entry {
+        stat,
+        assume_valid: flags & ASSUME_VALID != 0,
+        skip_worktree: more & SKIP_WORKTREE != 0,
+        intent_to_add: more & INTENT_TO_ADD != 0,
+        ..Entry::new(path, Stage::from_flags(flags), mode, oid)
+    };
+    Ok((entry, at))
+}
+
+/// Reads the offset encoding that packs also use and returns the bytes it took.
+fn varint(data: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    for (at, byte) in data.iter().enumerate() {
+        value = value.checked_mul(128)?.checked_add(u64::from(byte & 127))?;
+        if byte & 128 == 0 {
+            return Some((value, at + 1));
+        }
+        value = value.checked_add(1)?;
+    }
+    None
+}
+
+/// Upstream `check_ce_order`.
+fn check_order(entry: &Entry, next: &Entry) -> Result<()> {
+    let about = |text: &str| Error::Fatal(message([&text as _, &entry.path as _, &"'" as _]));
+    match entry.path.cmp(&next.path) {
+        Ordering::Less => Ok(()),
+        Ordering::Greater => Err(Error::fatal("unordered stage entries in index")),
+        Ordering::Equal if entry.stage == Stage::Merged => {
+            Err(about("multiple stage entries for merged file '"))
+        }
+        Ordering::Equal if entry.stage > next.stage => Err(about("unordered stage entries for '")),
+        Ordering::Equal => Ok(()),
+    }
+}

@@ -1,11 +1,12 @@
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use crate::config::{Config, Scope};
-use crate::loose as writer;
 use crate::pack::tests::{append, write, Packed};
-use crate::permissions::Sharing;
-use crate::repository::{Format, RefFormat};
+use crate::zlib;
+use crate::repository::{Format, RefFormat, SetupPaths};
 
 use super::*;
 
@@ -60,6 +61,11 @@ impl Fixture {
                 relative_worktrees: false,
             },
             config: Config::default(),
+            setup: SetupPaths {
+                directory: scratch.path().to_owned(),
+                git_dir: git_dir.clone(),
+                common_dir: git_dir.clone(),
+            },
             git_dir,
         };
         Self { scratch, repository, environment: Environment::new([]) }
@@ -131,7 +137,12 @@ impl Fixture {
 
 fn put(objects: &Path, hash: HashKind, kind: ObjectKind, data: &[u8]) -> Oid {
     let oid = object::hash_object(hash, kind, data).unwrap();
-    writer::write(objects, Sharing::Umask, -1, kind, data, oid).unwrap();
+    let path = loose_path(objects, &oid);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut writer = zlib::Writer::new(Vec::new(), -1);
+    write!(writer, "{} {}\0", kind.name(), data.len()).unwrap();
+    writer.write_all(data).unwrap();
+    fs::write(path, writer.finish().unwrap()).unwrap();
     oid
 }
 
@@ -398,4 +409,109 @@ fn a_missing_object_that_a_remote_promised_is_refused() {
     assert!(odb.has_promisor_remote());
     assert!(matches!(odb.read(&missing), Err(ReadError::Failed(Error::Unsupported(_)))));
     assert_eq!(odb.exists(&missing), Ok(false));
+}
+
+#[test]
+fn loose_scan_pack_stats_and_garbage_follow_upstream_names() {
+    let fixture = Fixture::new("odb-count", HashKind::Sha1);
+    let loose = fixture.put(ObjectKind::Blob, b"loose");
+    fixture.file("objects/ab/not-an-object", b"");
+    let packed = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"packed").unwrap();
+    let pack_dir = fixture.objects().join("pack");
+    let pack = write(
+        &pack_dir,
+        "a",
+        HashKind::Sha1,
+        &[(packed, Packed::Plain(ObjectKind::Blob, b"packed"))],
+    );
+    fs::write(pack_dir.join("foo"), b"").unwrap();
+    fs::write(pack_dir.join("foo.keep"), b"").unwrap();
+    fs::write(pack_dir.join("foo.pack"), b"").unwrap();
+    let odb = fixture.odb();
+
+    let mut files = Vec::new();
+    odb.loose_files(&mut |file| files.push(file.clone()));
+    let hex = loose.to_string();
+    let loose_display = format!(".git/objects/{}/{}", &hex[..2], &hex[2..]);
+    assert!(files.iter().any(|file| {
+        file.oid == Some(loose) && file.display.as_os_str().as_bytes() == loose_display.as_bytes()
+    }));
+    assert!(files.iter().any(|file| {
+        file.oid.is_none()
+            && file.display.as_os_str().as_bytes() == b".git/objects/ab/not-an-object"
+    }));
+
+    let (packs, garbage) = odb.packs(true).unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].objects, 1);
+    assert!(packs[0].pack_size > 0 && packs[0].index_size > 0);
+    let name = pack.file_name().unwrap().as_bytes();
+    assert!(packs[0].display.as_os_str().as_bytes().starts_with(b".git/objects/pack/"));
+    assert!(packs[0].display.as_os_str().as_bytes().ends_with(name));
+    assert_eq!(
+        garbage.iter().filter(|item| item.kind == GarbageKind::NoIndex).count(),
+        2,
+        "{garbage:?}"
+    );
+    assert!(garbage.iter().any(|item| {
+        item.kind == GarbageKind::Garbage
+            && item.display.as_os_str().as_bytes() == b".git/objects/pack/foo"
+    }));
+    assert_eq!(odb.packed(&packed), Ok(true));
+    assert_eq!(odb.packed(&loose), Ok(false));
+}
+
+#[test]
+fn freshening_renews_the_file_that_holds_an_object() {
+    let fixture = Fixture::new("odb-freshen", HashKind::Sha1);
+    let packed = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"packed").unwrap();
+    let pack_dir = fixture.objects().join("pack");
+    let content = [(packed, Packed::Plain(ObjectKind::Blob, &b"packed"[..]))];
+    let pack = write(&pack_dir, "a", HashKind::Sha1, &content);
+    let missing = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"missing").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100_000);
+    let set_old = || fs::File::open(&pack).unwrap().set_modified(old).unwrap();
+    let modified = || fs::metadata(&pack).unwrap().modified().unwrap();
+
+    set_old();
+    assert!(!fixture.odb().freshen(&missing));
+    assert_eq!(modified(), old);
+    assert!(fixture.odb().freshen(&packed));
+    assert!(modified() > old);
+
+    set_old();
+    fs::write(pack.with_extension("mtimes"), b"").unwrap();
+    assert!(!fixture.odb().freshen(&packed));
+    assert_eq!(modified(), old);
+}
+
+#[test]
+fn a_pack_that_cannot_be_read_holds_nothing() {
+    type Damage = fn(&Path);
+    let damages: [(&str, Damage); 3] = [
+        ("missing", |pack| fs::remove_file(pack).unwrap()),
+        ("empty", |pack| fs::write(pack, b"").unwrap()),
+        ("trailer", |pack| {
+            let mut data = fs::read(pack).unwrap();
+            *data.last_mut().unwrap() ^= 1;
+            fs::write(pack, data).unwrap();
+        }),
+    ];
+    for (name, damage) in damages {
+        let fixture = Fixture::new(&format!("odb-unusable-{name}"), HashKind::Sha1);
+        let content = &b"packed"[..];
+        let oid = object::hash_object(HashKind::Sha1, ObjectKind::Blob, content).unwrap();
+        let entries = [(oid, Packed::Plain(ObjectKind::Blob, content))];
+        let pack = write(&fixture.objects().join("pack"), "a", HashKind::Sha1, &entries);
+        assert_eq!(fixture.odb().packed(&oid), Ok(true), "{name}");
+        damage(&pack);
+
+        let odb = fixture.odb();
+        assert_eq!(odb.packed(&oid), Ok(false), "{name}");
+        assert!(!odb.freshen(&oid), "{name}");
+        let writer = crate::loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+        let written = writer.write(ObjectKind::Blob, content, || Error::failed("not written"));
+        assert_eq!(written, Ok(oid), "{name}");
+        assert!(loose_path(&fixture.objects(), &oid).exists(), "{name}");
+    }
 }

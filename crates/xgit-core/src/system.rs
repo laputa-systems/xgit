@@ -1,7 +1,7 @@
 //! What only the C library can answer on every platform: the account database, name
 //! resolution and the local time zone. The one module with `unsafe` code; each block is a
 //! single call whose inputs and outputs are owned here.
-#![allow(unsafe_code, reason = "getpwuid_r, getaddrinfo, localtime_r and mktime have no safe equivalent")]
+#![allow(unsafe_code, reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime and mktime have no safe equivalent")]
 
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
@@ -16,16 +16,48 @@ pub struct Account {
 
 /// The account of the real user, or `None` when the database has no entry for it.
 pub fn account() -> Option<Account> {
-    let user = rustix::process::getuid().as_raw();
+    let entry = password_entry(AccountKey::User(rustix::process::getuid().as_raw()))?;
+    Some(Account { name: entry.name?, gecos: entry.gecos.unwrap_or_default() })
+}
+
+/// The home directory of the account called `name`, or `None` when there is no such account
+/// or the database cannot be read.
+pub fn home_directory(name: &[u8]) -> Option<Vec<u8>> {
+    let name = CString::new(name).ok()?;
+    password_entry(AccountKey::Name(&name))?.directory
+}
+
+enum AccountKey<'a> {
+    User(libc::uid_t),
+    Name(&'a CStr),
+}
+
+struct PasswordEntry {
+    name: Option<Vec<u8>>,
+    gecos: Option<Vec<u8>>,
+    directory: Option<Vec<u8>>,
+}
+
+fn password_entry(key: AccountKey<'_>) -> Option<PasswordEntry> {
     let mut buffer = vec![0; 1024];
     loop {
         let mut entry = MaybeUninit::<libc::passwd>::uninit();
         let mut found = ptr::null_mut();
-        // SAFETY: `entry`, `buffer` and `found` are valid for writes for the whole call, and the
-        // length passed is the length of `buffer`.
-        let status = unsafe {
-            libc::getpwuid_r(user, entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &raw mut found)
+        let (into, text_buffer, length) = (entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len());
+        let status = match key {
+            // SAFETY: `entry`, `buffer` and `found` are valid for writes for the whole call, and
+            // the length passed is the length of `buffer`.
+            AccountKey::User(user) => unsafe {
+                libc::getpwuid_r(user, into, text_buffer, length, &raw mut found)
+            },
+            // SAFETY: as above; `name` is NUL-terminated.
+            AccountKey::Name(name) => unsafe {
+                libc::getpwnam_r(name.as_ptr(), into, text_buffer, length, &raw mut found)
+            },
         };
+        if status == libc::EINTR {
+            continue;
+        }
         if status == libc::ERANGE && buffer.len() < 1 << 20 {
             buffer.resize(buffer.len() * 2, 0);
             continue;
@@ -36,9 +68,14 @@ pub fn account() -> Option<Account> {
         // SAFETY: a non-null result means `entry` was filled in, with strings inside `buffer`,
         // which is still alive.
         let entry = unsafe { entry.assume_init() };
-        // SAFETY: as above; both are null or NUL-terminated.
-        let (name, gecos) = unsafe { (text(entry.pw_name), text(entry.pw_gecos)) };
-        return Some(Account { name: name?, gecos: gecos.unwrap_or_default() });
+        // SAFETY: as above; each is null or NUL-terminated, and `text` copies it.
+        return Some(unsafe {
+            PasswordEntry {
+                name: text(entry.pw_name),
+                gecos: text(entry.pw_gecos),
+                directory: text(entry.pw_dir),
+            }
+        });
     }
 }
 
@@ -107,6 +144,44 @@ pub fn to_local_time(epoch: i64) -> Option<LocalTime> {
     })
 }
 
+/// `strftime` for an instant in the local zone or in UTC. `None` when the instant has no
+/// calendar date, the format holds a NUL, or the C library still reports no result with a
+/// buffer of one mebibyte.
+pub fn format_time(epoch: i64, local: bool, format: &[u8]) -> Option<Vec<u8>> {
+    // The C library reports an empty result and a full buffer alike, so ask for one more byte.
+    let format = CString::new([format, b" "].concat()).ok()?;
+    let mut fields = MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for the call.
+    let result = unsafe {
+        if local {
+            libc::localtime_r(&raw const epoch, fields.as_mut_ptr())
+        } else {
+            libc::gmtime_r(&raw const epoch, fields.as_mut_ptr())
+        }
+    };
+    if result.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result means every field was written.
+    let fields = unsafe { fields.assume_init() };
+    let mut buffer = vec![0_u8; 256];
+    loop {
+        // SAFETY: `buffer` is valid for writes of the length passed, `format` is NUL-terminated,
+        // and the zone name in `fields` belongs to the C library, which keeps it.
+        let length = unsafe {
+            libc::strftime(buffer.as_mut_ptr().cast(), buffer.len(), format.as_ptr(), &raw const fields)
+        };
+        if length > 0 {
+            buffer.truncate(length - 1);
+            return Some(buffer);
+        }
+        if buffer.len() >= 1 << 20 {
+            return None;
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
+}
+
 /// `mktime`, letting the C library decide whether daylight saving time applies.
 pub fn from_local_time(time: &LocalTime) -> Option<i64> {
     // SAFETY: `tm` is plain data; the zone name pointer is output only.
@@ -132,6 +207,29 @@ mod tests {
         assert!(account().is_some_and(|account| !account.name.is_empty()));
         assert!(!hostname().is_empty());
         assert_eq!(canonical_hostname(b"host\0name"), None);
+    }
+
+    #[test]
+    fn formatted_times_fill_any_length() {
+        assert_eq!(format_time(0, false, b"%Y-%m-%d %H:%M:%S"), Some(b"1970-01-01 00:00:00".to_vec()));
+        assert_eq!(format_time(0, false, b""), Some(Vec::new()));
+        assert_eq!(format_time(0, false, &b"%Y".repeat(1000)), Some(b"1970".repeat(1000)));
+        assert_eq!(format_time(0, false, b"%Y\0"), None);
+    }
+
+    #[test]
+    fn home_directories_come_from_the_account_database() {
+        let name = account().unwrap().name;
+        let shell = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf %s ~{}", String::from_utf8(name.clone()).unwrap()))
+            .output()
+            .unwrap();
+        assert!(shell.stdout.starts_with(b"/"));
+        assert_eq!(home_directory(&name), Some(shell.stdout));
+        assert_eq!(home_directory(b"no-such-account-xgit"), None);
+        assert_eq!(home_directory(b"root\0x"), None);
+        assert_eq!(home_directory(b""), None);
     }
 
     #[test]

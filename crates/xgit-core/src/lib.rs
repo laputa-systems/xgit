@@ -2,21 +2,28 @@
 //!
 //! Paths, ref names, config values and messages are bytes, never lossy UTF-8. Nothing
 //! here prints, exits, reads the process environment or keeps global state, except the list
-//! of temporary files a signal must remove.
+//! of temporary files a signal must remove, and the trace of this process.
 
 pub mod attributes;
+pub mod color;
+pub mod commit_object;
 pub mod config;
 pub mod convert;
 pub mod date;
+pub mod durability;
 pub mod editor;
 pub mod environment;
 pub mod error;
+pub mod fsck_object;
+pub mod hooks;
 pub mod index;
+pub mod index_pack;
 pub mod ident;
 pub mod interrupt;
 pub mod lockfile;
 pub mod loose;
 pub mod mailmap;
+pub mod number;
 pub mod object;
 pub mod object_name;
 pub mod odb;
@@ -24,15 +31,20 @@ pub mod oid;
 pub mod pack;
 pub mod packidx;
 pub mod pager;
+pub mod pathspec;
 pub mod permissions;
+pub mod progress;
 pub mod quote;
 pub mod reflog;
 pub mod refs;
 pub mod refname;
+pub mod reftable;
+pub mod regex;
 pub mod repository;
 pub mod stripspace;
 pub mod tree;
 pub mod system;
+pub mod trace2;
 pub mod url;
 pub mod wildmatch;
 pub mod zlib;

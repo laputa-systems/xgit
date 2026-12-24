@@ -163,14 +163,12 @@ fn peeling_reads_the_tag_when_nothing_is_stored() {
 }
 
 #[test]
-fn a_reftable_is_refused_and_unreadable_files_are_errors() {
-    let mut fixture = Fixture::new("refs-refused", HashKind::Sha1);
+fn unreadable_files_are_errors() {
+    let fixture = Fixture::new("refs-refused", HashKind::Sha1);
     fixture.file("packed-refs", "junk\n");
     let refs = fixture.refs();
     assert!(refs.resolve(b"refs/heads/none").is_err());
     assert!(refs.list(b"refs/").is_err());
     refs.notices().warning("kept");
     assert_eq!(refs.notices().take(), [Notice::Warning(b"kept".to_vec())]);
-    fixture.repository.format.refs = RefFormat::Reftable;
-    assert!(matches!(Refs::open(&fixture.repository), Err(Error::Unsupported(_))));
 }

@@ -34,6 +34,9 @@ failure in your script points at your command. If xgit itself starts `git`, the 
   lists the ones you own and the ones already written. Put shared logic in its module, and call modules
   that exist. Never write a small private version of one you lack, and never catch another module's
   refusal to go around it. Unfinished parts of your own module refuse.
+- **Replace, do not add beside.** A better version of shared code takes over every caller and the old
+  code goes in the same change. If a caller is outside your files, stop and report it. A refusal in
+  shared code may become behavior, never silence: other commands rely on it to be told.
 - **Use the harness as it is.** Runs wait for a slot shared by the whole machine; waiting is normal.
   Never wrap, redirect or copy the harness, its slots or the router to get around it.
 - **Implement behavior, not cases.** Code that recognizes a test, its paths, its environment or its
@@ -47,6 +50,10 @@ failure in your script points at your command. If xgit itself starts `git`, the 
   `Context`; return `Error::Fatal` for upstream `die` and `Error::Failed` for `return error`.
 - **Replace files with `Lock`.** Anything another process can read is written to a lock file or a
   temporary file and renamed.
+- **Never touch the real Git configuration.** A script of yours that runs any Git sets `HOME`,
+  `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` to paths under `.work/tmp`, and `GIT_CONFIG_NOSYSTEM=1`.
+  Setting only `HOME` is not enough. Before each commit, `git config user.name` must print the owner's
+  name.
 - **Correct first.** No caching, threads or tuning beyond what the behavior needs.
 - **Record every source.** Each new file needs a row in `docs/provenance.tsv`. Port from Grit,
   Gitoxide (MIT) or historical grit-git and upstream (GPL-2.0-only). Check the donor file's own
@@ -70,7 +77,15 @@ the logic with unit tests in `crates/xgit-core`.
 | Settings | `xgit_core::config` |
 | `<path>.lock` | `xgit_core::lockfile` |
 | Other temporary files, removed if a signal arrives | `xgit_core::interrupt` |
+| Writing objects: `-w`, new trees, commits, tags | `xgit_core::loose::Writer`, one per invocation |
+| `core.fsync` for any file but a loose object | `xgit_core::durability` |
+| C `strtol` at the start of a text | `xgit_core::number` |
 | `core.sharedRepository` | `xgit_core::permissions` |
+| Traces, and errors that must reach them | `xgit_core::trace2` |
+| Progress lines | `xgit_core::progress` |
+| Approximate dates and date formats | `xgit_core::date` |
+| Extended and basic regular expressions | `xgit_core::regex` |
+| Finding a hook | `xgit_core::hooks` |
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |
 | User account, host name, local time (the only `unsafe` code) | `xgit_core::system` |

@@ -2,9 +2,12 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
+
+use rustix::fs::{AtFlags, Timespec, Timestamps, UTIME_NOW};
 
 use crate::error::{errno_text, message};
 use crate::oid::{HashKind, Oid};
@@ -12,11 +15,17 @@ use crate::pack::{Elsewhere, Pack};
 use crate::packidx::{OidPrefix, PackIndex};
 use crate::Error;
 
-use super::{loose, Info, Notices, Object, ReadError, ReadResult, Storage};
+use super::{
+    loose, GarbageKind, Info, Notices, Object, PackFile, PackGarbage, ReadError, ReadResult, Storage,
+};
+
+const NOW: Timespec = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
 
 /// One object directory: loose files and packs.
 pub(super) struct Store {
     pub path: PathBuf,
+    /// The path as upstream names it in messages.
+    pub display: PathBuf,
     hash: HashKind,
     notices: Notices,
     scanned: Cell<bool>,
@@ -39,15 +48,17 @@ pub(super) struct Place<'a> {
 }
 
 /// A pack whose index is read when a lookup first reaches it.
-struct Slot {
+pub(super) struct Slot {
     path: PathBuf,
+    /// The pack path as messages name it.
+    display: PathBuf,
     modified: SystemTime,
     pack: OnceCell<Result<Pack, ReadError>>,
 }
 
 impl Store {
-    pub fn new(path: PathBuf, hash: HashKind, notices: Notices) -> Self {
-        Self { path, hash, notices, scanned: Cell::new(false), packs: RefCell::default() }
+    pub fn new(path: PathBuf, display: PathBuf, hash: HashKind, notices: Notices) -> Self {
+        Self { path, display, hash, notices, scanned: Cell::new(false), packs: RefCell::default() }
     }
 
     pub fn part(&self, part: Part) -> Place<'_> {
@@ -85,7 +96,7 @@ impl Store {
         Ok(count)
     }
 
-    fn known(&self) -> ReadResult<Vec<Rc<Slot>>> {
+    pub(super) fn known(&self) -> ReadResult<Vec<Rc<Slot>>> {
         if !self.scanned.get() {
             self.scan()?;
             self.scanned.set(true);
@@ -97,20 +108,24 @@ impl Store {
     /// first, as upstream searches them.
     fn scan(&self) -> ReadResult<Vec<Rc<Slot>>> {
         let directory = self.path.join("pack");
-        let fail = |e: &io::Error| {
-            let text = format!(": {}", errno_text(e));
-            let name = directory.as_path();
-            Error::Fatal(message([&"unable to open object pack directory: " as _, &name as _, &text as _]))
-        };
+        let display_dir = self.display.join("pack");
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(fail(&e).into()),
+            Err(e) => {
+                self.notices.error(message([
+                    &"unable to open object pack directory: " as _,
+                    &display_dir.as_path() as _,
+                    &format!(": {}", errno_text(&e)) as _,
+                ]));
+                return Ok(Vec::new());
+            }
         };
         let has_multi_index = directory.join("multi-pack-index").exists();
         let mut appeared = Vec::new();
         for entry in entries {
-            let path = entry.map_err(|e| fail(&e))?.path();
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
             if path.extension() != Some(OsStr::new("pack")) {
                 continue;
             }
@@ -118,17 +133,19 @@ impl Store {
             if self.packs.borrow().iter().any(|slot| slot.path == path) || !(has_index || has_multi_index) {
                 continue;
             }
-            let modified = match fs::metadata(&path).and_then(|metadata| metadata.modified()) {
-                Ok(modified) => modified,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::io("cannot stat", &path, &e).into()),
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                _ => continue,
             };
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let mut display = display_dir.clone();
+            display.push(entry.file_name());
             let pack = OnceCell::new();
             if !has_index {
                 let text = "a pack that only a multi-pack-index covers";
                 let _ = pack.set(Err(Error::unsupported(text).into()));
             }
-            appeared.push(Rc::new(Slot { path, modified, pack }));
+            appeared.push(Rc::new(Slot { path, display, modified, pack }));
         }
         appeared.sort_by_key(|slot| std::cmp::Reverse(slot.modified));
         self.packs.borrow_mut().extend(appeared.iter().cloned());
@@ -137,17 +154,180 @@ impl Store {
 
     fn pack<'a>(&self, slot: &'a Slot) -> Result<&'a Pack, ReadError> {
         let pack = slot.pack.get_or_init(|| {
-            let path = slot.path.with_extension("idx");
-            match PackIndex::open(&path, self.hash) {
+            let actual = slot.path.with_extension("idx");
+            let display = slot.display.with_extension("idx");
+            let data = fs::read(&actual)
+                .map_err(|e| Error::io("unable to read pack index", &display, &e));
+            let parsed = data.and_then(|data| PackIndex::parse(&display, data, self.hash));
+            match parsed {
                 Ok(index) => Ok(Pack::new(slot.path.clone(), index, self.notices.clone())),
                 Err(problem) => {
                     self.notices.report(problem);
-                    let name = path.as_path();
-                    Err(ReadError::Corrupt(message([&"cannot use pack index " as _, &name as _])))
+                    Err(ReadError::Corrupt(message([
+                        &"cannot use pack index " as _,
+                        &display.as_path() as _,
+                    ])))
                 }
             }
         });
         pack.as_ref().map_err(Clone::clone)
+    }
+
+    /// The usable packs of this store, with the sizes upstream counts.
+    pub(super) fn local_packs(&self) -> ReadResult<Vec<PackFile>> {
+        let mut found = Vec::new();
+        for slot in self.known()? {
+            match self.pack(&slot) {
+                Ok(pack) => {
+                    let Ok(pack_meta) = fs::metadata(&slot.path) else { continue };
+                    if !pack_meta.is_file() {
+                        continue;
+                    }
+                    let index_path = slot.path.with_extension("idx");
+                    let Ok(index_meta) = fs::metadata(&index_path) else { continue };
+                    found.push(PackFile {
+                        path: slot.path.clone(),
+                        display: slot.display.clone(),
+                        objects: pack.index().len(),
+                        pack_size: pack_meta.len(),
+                        index_size: index_meta.len(),
+                    });
+                }
+                Err(ReadError::Corrupt(_)) => continue,
+                Err(problem) => return Err(problem),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Renews the pack that holds `oid`, unless it is a cruft pack, or its loose file.
+    pub(super) fn freshen(&self, oid: &Oid) -> bool {
+        let holder = self.holder(oid).unwrap_or_default();
+        let packed = holder.filter(|slot| !slot.path.with_extension("mtimes").exists());
+        packed.is_some_and(|slot| renew(&slot.path)) || renew(&loose::path(&self.path, oid))
+    }
+
+    /// Whether a usable pack of this store holds `oid`.
+    pub(super) fn packed(&self, oid: &Oid) -> ReadResult<bool> {
+        self.holder(oid).map(|slot| slot.is_some())
+    }
+
+    /// The first pack that holds `oid` and is usable. Damaged packs are reported and passed over.
+    fn holder(&self, oid: &Oid) -> ReadResult<Option<Rc<Slot>>> {
+        for slot in self.known()? {
+            match self.pack(&slot).map(|pack| pack.holds(oid)) {
+                Ok(Ok(true)) => return Ok(Some(slot)),
+                Ok(Err(problem @ Error::Failed { .. })) => self.notices.report(problem),
+                Ok(Err(problem)) => return Err(problem.into()),
+                Ok(Ok(false)) | Err(ReadError::Corrupt(_)) => {}
+                Err(problem) => return Err(problem),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Classifies every entry of the pack directory as upstream's pack scanner does.
+    pub(super) fn pack_garbage(&self) -> Vec<PackGarbage> {
+        let directory = self.path.join("pack");
+        let display_dir = self.display.join("pack");
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(_) => return Vec::new(),
+        };
+        let mut direct = Vec::new();
+        let mut grouped: Vec<(Vec<u8>, PathBuf, PathBuf)> = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
+            let is_suffix = |suffix: &[u8]| bytes.ends_with(suffix);
+            if bytes == b"multi-pack-index" || bytes == b"multi-pack-index.d" {
+                continue;
+            }
+            if bytes.starts_with(b"multi-pack-index") && (is_suffix(b".bitmap") || is_suffix(b".rev")) {
+                continue;
+            }
+            let mut display = display_dir.clone();
+            display.push(&name);
+            let path = entry.path();
+            if [b".idx" as &[u8], b".rev", b".pack", b".bitmap", b".keep", b".promisor", b".mtimes"]
+                .iter()
+                .any(|suffix| is_suffix(suffix))
+            {
+                grouped.push((display.as_os_str().as_bytes().to_vec(), path, display));
+            } else {
+                direct.push(PackGarbage { kind: GarbageKind::Garbage, path, display });
+            }
+        }
+        grouped.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut found = direct;
+        let mut baselen: Option<usize> = None;
+        let mut first = 0usize;
+        let mut seen = 0u8;
+        for index in 0..grouped.len() {
+            let bytes = &grouped[index].0;
+            if let Some(len) = baselen
+                && !bytes.starts_with(&grouped[first].0[..len])
+            {
+                push_garbage(&grouped, seen, first, index, &mut found);
+                baselen = None;
+                seen = 0;
+            }
+            if baselen.is_none() {
+                match bytes.iter().rposition(|&byte| byte == b'.') {
+                    Some(dot) => {
+                        baselen = Some(dot + 1);
+                        first = index;
+                    }
+                    None => {
+                        let (_, path, display) = &grouped[index];
+                        found.push(PackGarbage {
+                            kind: GarbageKind::Garbage,
+                            path: path.clone(),
+                            display: display.clone(),
+                        });
+                        continue;
+                    }
+                }
+            }
+            if let Some(len) = baselen {
+                match &bytes[len..] {
+                    b"pack" => seen |= 1,
+                    b"idx" => seen |= 2,
+                    _ => {}
+                }
+            }
+        }
+        if baselen.is_some() {
+            push_garbage(&grouped, seen, first, grouped.len(), &mut found);
+        }
+        found
+    }
+}
+
+fn renew(path: &Path) -> bool {
+    let now = Timestamps { last_access: NOW, last_modification: NOW };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &now, AtFlags::empty()).is_ok()
+}
+
+fn push_garbage(
+    grouped: &[(Vec<u8>, PathBuf, PathBuf)],
+    seen: u8,
+    first: usize,
+    last: usize,
+    out: &mut Vec<PackGarbage>,
+) {
+    if seen == 3 {
+        return;
+    }
+    let kind = match seen {
+        0 => GarbageKind::NoPackOrIndex,
+        1 => GarbageKind::NoIndex,
+        2 => GarbageKind::NoPack,
+        _ => return,
+    };
+    for (_, path, display) in &grouped[first..last] {
+        out.push(PackGarbage { kind, path: path.clone(), display: display.clone() });
     }
 }
 
