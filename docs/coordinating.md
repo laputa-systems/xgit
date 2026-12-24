@@ -41,7 +41,9 @@ pool for the whole machine, so more workers wait instead of causing timeouts.
 `xgit_core::system` is the only module with `unsafe` code; an OS call that has no safe equivalent goes there.
 Only the coordinator changes `Cargo.toml`, `Cargo.lock`, `options.rs`, `context.rs`, `main.rs`, the core
 modules in the table in hillclimb.md, `conformance/` and `tools/`. When a worker stops on a missing
-interface, add it on `main`, then tell the worker to merge `main`. When two units want one module, change
+interface, add it on `main`, then merge `main` into the
+lane yourself. `subagent-bridge` cannot resume a worker across that merge: start a new one in the same
+worktree, with the corrections first and the brief after them. When two units want one module, change
 `needs` or `modules` in `conformance/commands.tsv` instead of negotiating. The first unit that needs a
 module writes it; a concept without a row in `conformance/modules.tsv` gets one before anyone writes it.
 
