@@ -49,7 +49,8 @@ fn heading(line: &str) -> Option<(Option<u32>, &str)> {
 }
 
 /// The cases that call each command in a routed trace. Two things must agree: the command
-/// started when the log had reached that case, and the text of the case names it. That leaves out
+/// started when the log had reached that case, and the text of the case names it, a remote helper
+/// also by its URL scheme (`ext::` for remote-ext). That leaves out
 /// what runs between two cases and helpers that another command starts by itself.
 pub fn calls<'a>(
     log: &[u8],
@@ -81,7 +82,8 @@ pub fn calls<'a>(
         let started = cases.partition_point(|(place, ..)| place < reached);
         let Some((_, Some(number), body)) = started.checked_sub(1).map(|index| &cases[index]) else { continue };
         let mut words = body.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)));
-        if words.any(|word| word == command) {
+        let by_scheme = command.strip_prefix("remote-").is_some_and(|scheme| body.contains(&format!("{scheme}::")));
+        if by_scheme || words.any(|word| word == command) {
             calls.entry(command.clone()).or_default().insert(*number);
         }
     }
@@ -168,5 +170,9 @@ mod tests {
         assert!(called("daemon", log.len()).is_empty(), "part of a longer name");
         assert!(called("daemon", 0).is_empty(), "before the first case");
         assert!(calls(log.as_bytes(), [].iter()).is_empty(), "named but never started");
+        let log = "expecting success of 0001.1 'a': \n\tgit clone ext::sh\nok 1\n";
+        let called = |command: &str| calls(log.as_bytes(), [(command.to_owned(), log.len())].iter());
+        assert_eq!(called("remote-ext"), BTreeMap::from([("remote-ext".into(), Cases::from([1]))]));
+        assert!(called("remote-fd").is_empty(), "another scheme");
     }
 }

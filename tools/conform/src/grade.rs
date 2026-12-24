@@ -188,7 +188,7 @@ fn grade(layout: &Layout, tables: &Tables, args: &Args) -> Result<(ExitCode, Pas
     for script in &scripts {
         let excused = &tables.baselines[script].excused;
         if !excused.is_empty() {
-            println!("not counted, subject is an excluded command: {script} {}", ranges::render(excused));
+            println!("not counted, waived or about an excluded command: {script} {}", ranges::render(excused));
         }
     }
 

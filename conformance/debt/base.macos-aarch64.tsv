@@ -21,7 +21,6 @@ t4014-format-patch	89,197
 t5316-pack-delta-depth	1-3
 t5319-multi-pack-index	87,96
 t5500-fetch-pack	377-378
-t5584-http-429-retry	9
 t5601-clone	20-21,25-26
 t5616-partial-clone	15,17,20,23,45,49
 t5702-protocol-v2	37-89

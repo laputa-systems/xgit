@@ -680,7 +680,7 @@ t5731-protocol-v2-bundle-uri-git	16	9	1-9	-	add clone commit config daemon index
 t5732-protocol-v2-bundle-uri-http	17	10	1-10	-	add clone commit config index-pack init ls-remote maintenance remote-http rev-list tag version
 t5750-bundle-uri-parse	12	14	1-14	-	config version
 t5801-remote-helpers	165	35	1-20,22-23,26-35	24-25	add branch cat-file checkout clone commit config fast-export fast-import fetch for-each-ref init maintenance merge pack-refs pull push reset rev-list rev-parse symbolic-ref tag unpack-objects version
-t5802-connect-helper	22	8	1-8	-	clone commit config daemon fetch for-each-ref index-pack init maintenance merge pack-objects pull remote-ext rev-list tag unpack-objects upload-pack version
+t5802-connect-helper	9	8	1-8	-	clone commit config daemon fetch for-each-ref index-pack init maintenance merge pack-objects pull remote-ext rev-list tag unpack-objects upload-pack version	remote-ext=2,7-8
 t5810-proto-disable-local	39	54	1-54	-	add clone commit config fetch index-pack init maintenance pack-objects push receive-pack rev-list tag unpack-objects upload-pack version
 t5811-proto-disable-git	23	26	1-26	-	add clone commit config daemon fetch index-pack init maintenance pack-objects push receive-pack rev-list tag unpack-objects upload-pack version
 t5812-proto-disable-http	62	29	1-29	-	add clone commit config fetch index-pack init maintenance pack-objects push receive-pack remote-http rev-list send-pack tag unpack-objects version
@@ -765,7 +765,7 @@ t6425-merge-rename-delete	6	1	1	-	add checkout commit init maintenance merge mv 
 t6426-merge-skip-unneeded-updates	74	13	1-13	-	add branch cat-file checkout commit hash-object init ls-files maintenance merge merge-file mv rev-parse stash update-index version
 t6427-diff3-conflict-markers	25	9	1-9	-	add am apply branch checkout commit format-patch init mailsplit maintenance merge rebase rev-parse rm stash tag version
 t6428-merge-conflicts-sparse	10	2	1-2	-	add branch checkout commit init ls-files maintenance merge read-tree sparse-checkout stash update-index version
-t6429-merge-sequence-rename-caching	67	12	1-12	-	add branch checkout commit config init ls-files maintenance mv rebase replay revert rm switch update-ref version
+t6429-merge-sequence-rename-caching	20	12	1-12	-	add branch checkout commit config init ls-files maintenance mv rebase replay revert rm switch update-ref version	replay=1-9,11-12
 t6430-merge-recursive	51	36	1-36	-	add branch checkout cherry-pick commit hash-object init ls-files ls-tree maintenance merge merge-ours merge-recursive mv read-tree reset rev-parse rm stash status update-index version
 t6431-merge-criscross	10	2	1-2	-	add branch checkout commit init maintenance merge mv rm stash version
 t6432-merge-recursive-space-options	11	11	1-11	-	add checkout cherry-pick commit init maintenance merge-recursive read-tree show-branch update-index version
@@ -931,3 +931,4 @@ t9901-git-web--browse	9	5	1-5	-	config init sh-i18n--envsubst version web--brows
 t9902-completion	60	273	1-235,237-238,240,242-273	-	add bisect branch checkout clean clone commit config diff-index fetch for-each-ref format-patch help history init ls-files ls-remote ls-tree maintenance merge mv notes reflog remote reset rev-list rev-parse send-email sh-i18n--envsubst sparse-checkout status submodule submodule--helper symbolic-ref tag update-ref upload-pack version worktree
 t9903-bash-prompt	36	67	1-67	-	add am apply bisect check-ignore checkout cherry-pick commit config describe diff format-patch init log ls-files mailsplit maintenance merge pack-refs rebase reset rev-parse revert stash status symbolic-ref tag update-index version
 t9904-url-parse	19	53	1-53	-	init url-parse version
+x5584-http-retry-after-zero	4	2	1-2	-	add clone commit config init ls-remote maintenance remote-http tag upload-pack version

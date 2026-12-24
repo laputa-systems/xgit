@@ -1,5 +1,9 @@
 # Cases of required scripts whose subject is a command the owner excluded. They count neither as done
-# nor as debt nor as a regression. The baseline must show that the case calls the command.
+# nor as debt nor as a regression. The baseline must show that the case calls the command. `waived` in
+# place of a command marks a case that the owner gave up for another reason.
 # script	cases	command	reason
+t5584-http-429-retry	9	waived	asks for a libcurl version, which xgit does not have; x5584 checks the behavior
+t5802-connect-helper	7-8	remote-ext	connects ext:: to git daemon --inetd, both excluded; owner approval 2026-12-24
 t6120-describe	115-122,124-133	format-rev	compares only what format-rev prints
+t6429-merge-sequence-rename-caching	1-9,11-12	replay	rename caching across picks, which only replay does; owner approval 2026-12-24
 t9210-scalar	23	diagnose	checks only the archive that diagnose writes for scalar

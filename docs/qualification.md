@@ -51,6 +51,12 @@ prepares or probes something that commands in scope share, the case stays requir
 such cases: they test `hook_exists`, which `receive-pack` and the sequencer use, and `bugreport` only
 prints its answer.
 After adding a row, run `conform baseline SCRIPT` on each platform; until then the case counts there.
+A measurement can miss a call when the log interleaves; the case then keeps counting. Measure again.
+
+`waived` in place of a command marks a case that the owner gave up although no excluded command is
+involved. It needs no measured call, so only the owner may approve one. The one such row, t5584 9, asks
+`git version --build-options` for a libcurl version before it checks that `Retry-After: 0` retries at
+once; [x5584](../conformance/native/x5584-http-retry-after-zero.sh) checks the same without asking.
 
 **The command only serves.** Upstream's `git daemon` is a fixture of pure runs. The suite starts its
 server through `LIB_GIT_DAEMON_COMMAND`, which a pure run sets to a small client. The client can do one

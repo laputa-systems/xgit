@@ -90,7 +90,7 @@ impl Tables {
         Ok(tables)
     }
 
-    /// A committed baseline without the cases whose subject is an excluded command.
+    /// A committed baseline without the cases of excluded-cases.tsv.
     pub fn baseline(&self, layout: &Layout, profile: Profile) -> Result<Baselines, String> {
         let mut baselines = tables::load_baseline(&layout.baseline(profile))?;
         for row in &self.excluded_cases {

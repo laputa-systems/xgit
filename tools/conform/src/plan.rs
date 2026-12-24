@@ -374,7 +374,7 @@ fn pure_score(layout: &Layout, tables: &Tables, profile: Profile) -> Result<(), 
     }
     let baselines = tables.baseline(layout, profile)?;
     let excused: usize = baselines.values().map(|baseline| baseline.excused.len()).sum();
-    println!("  not counted: {excused} cases whose subject is an excluded command");
+    println!("  not counted: {excused} cases, waived or about an excluded command");
     let passing = tables::load_passing(&layout.passing(profile))?;
     let mut lanes: BTreeMap<char, [usize; 4]> = BTreeMap::new();
     for (script, baseline) in &baselines {

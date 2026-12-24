@@ -219,7 +219,11 @@ pub fn save_baseline(path: &Path, baselines: &Baselines) -> Result<(), String> {
     write(path, &out)
 }
 
-/// Cases of one required script whose subject is a command the owner excluded.
+/// In place of a command: the owner gave the case up although no excluded command is involved.
+const WAIVED: &str = "waived";
+
+/// Cases of one required script whose subject is a command the owner excluded, or that the owner
+/// waived.
 #[derive(Debug)]
 pub struct ExcludedCases {
     pub script: String,
@@ -247,7 +251,8 @@ impl ExcludedCases {
     /// Why the row can excuse nothing, whatever its cases do.
     fn obstacle(&self, commands: &GitCommands, suites: &Suites) -> Option<String> {
         let Self { script, command, .. } = self;
-        if commands.get(command).is_none_or(|command| command.disposition != Disposition::Excluded) {
+        let excluded = |command: &GitCommand| command.disposition == Disposition::Excluded;
+        if command != WAIVED && !commands.get(command).is_some_and(excluded) {
             return Some(format!("{script}: {command} is not an excluded command"));
         }
         if suites.get(script).is_none_or(|suite| suite.disposition != Disposition::Required) {
@@ -256,11 +261,12 @@ impl ExcludedCases {
         None
     }
 
-    /// The listed cases that the oracle passes and that were seen to call the command.
+    /// The listed cases that the oracle passes and that were waived or seen to call the command.
     fn proven(&self, baseline: &Baseline) -> Cases {
         let calls = baseline.calls.get(&self.command);
         let listed = self.cases.iter().filter(|case| baseline.required.contains(case));
-        listed.filter(|case| calls.is_some_and(|calls| calls.contains(case))).copied().collect()
+        let called = |case: &u32| calls.is_some_and(|calls| calls.contains(case));
+        listed.filter(|case| self.command == WAIVED || called(case)).copied().collect()
     }
 
     /// Takes the proven cases out of `required`, so no score, debt or regression counts them.
@@ -495,6 +501,16 @@ mod tests {
     }
 
     #[test]
+    fn a_waived_case_stops_counting_without_a_call() {
+        let (commands, suites, mut baselines) = fixture();
+        let listed = row("t1", &[1], "waived");
+        assert!(listed.problems(&commands, &suites, &[baselines.clone()]).is_empty());
+        listed.excuse(&commands, &suites, &mut baselines);
+        assert_eq!(baselines["t1"].required, Cases::from([2, 3]));
+        assert_eq!(baselines["t2"].required, Cases::from([1, 2, 3]));
+    }
+
+    #[test]
     fn no_other_row_passes_lint_or_excuses_a_failure() {
         let (commands, suites, measured) = fixture();
         for (listed, problem) in [
@@ -502,6 +518,8 @@ mod tests {
             (row("t1", &[2], "nonsense"), "not an excluded command"),
             (row("t2", &[2], "bugreport"), "not a required script"),
             (row("t9", &[2], "bugreport"), "not a required script"),
+            (row("t2", &[2], "waived"), "not a required script"),
+            (row("t1", &[4], "waived"), "no baseline has case 4"),
             (row("t1", &[4], "bugreport"), "no baseline has case 4"),
             (row("t1", &[9], "bugreport"), "no baseline has case 9"),
             (row("t1", &[1], "bugreport"), "no measured call of bugreport in case 1"),
