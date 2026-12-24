@@ -36,7 +36,8 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
 Acceptance and landing run the scripts that specify the unit and a bounded sample of its other callers,
 because some commands are called by every script. `make sweep` runs everything. Until then the debt file
 lists the command as not in a full run yet, and new failures in scripts that call it count as debt, not
-as regressions. A sweep takes over an hour of the whole machine and leaves a third of the slots to lanes.
+as regressions. A sweep takes over an hour of the whole machine and leaves half of the slots to lanes. Runs of up to five scripts, an agent's inner loop, always have a
+quarter of the slots to themselves.
 
 Keep as many workers as there are ready units you can review. Conform limits running scripts to one
 pool for the whole machine, so more workers wait instead of causing timeouts.
