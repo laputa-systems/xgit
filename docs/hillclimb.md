@@ -33,6 +33,8 @@ failure in your script points at your command. If xgit itself starts `git`, the 
   lists the ones you own and the ones already written. Put shared logic in its module, and call modules
   that exist. Never write a small private version of one you lack, and never catch another module's
   refusal to go around it. Unfinished parts of your own module refuse.
+- **Use the harness as it is.** Runs wait for a slot shared by the whole machine; waiting is normal.
+  Never wrap, redirect or copy the harness, its slots or the router to get around it.
 - **Implement behavior, not cases.** Code that recognizes a test, its paths, its environment or its
   expected output is rejected, and so is output that is printed without doing the work.
 - **No other Git.** No `git` subprocess, no Git library, no new dependency. SSH, hooks, filters,
@@ -71,6 +73,7 @@ the logic with unit tests in `crates/xgit-core`.
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |
 | Glob patterns | `xgit_core::wildmatch` |
+| Usage for a command that does not use parse-options | `usage_if_asked` and `usage` in `xgit-cli/src/options.rs` |
 | Errors and exit statuses | `xgit_core::error` |
 
 ## Stop and report
