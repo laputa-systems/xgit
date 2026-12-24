@@ -13,6 +13,10 @@ const TIMEOUT_FACTOR: u64 = 6;
 const TIMEOUT_FLOOR_SECS: u64 = 60;
 /// Before the oracle has been timed.
 const TIMEOUT_UNKNOWN_SECS: u64 = 3600;
+/// Acceptance runs at most this much of the oracle's time, spread over all slots. Some
+/// commands are called by every script, and running all of them for every lane would cost
+/// more machine time than the work itself; the next full run covers the rest.
+const SAMPLE_SECS: u64 = 900;
 /// A changed score on an unchanged tree is noise, so regressions must reproduce.
 const REGRESSION_RETRIES: usize = 2;
 
@@ -44,8 +48,40 @@ pub fn run(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, St
     grade(layout, tables, args).map(|(verdict, _)| verdict)
 }
 
-/// The acceptance check for one unit: the audit, no regression in anything the change can
-/// affect, and no failing case in the scripts that specify the unit. Failures of a new
+/// The scripts that judge a unit: all that specify it, then as many callers of what it
+/// affects as fit the budget. Scripts that specify an affected command come first, then those
+/// that check the most cases per second.
+fn sample(tables: &Tables, specified_by: &[String], affected: &BTreeSet<String>) -> (Vec<String>, usize) {
+    let specify: BTreeSet<&String> = affected.iter().flat_map(|name| plan::home_scripts(tables, name)).collect();
+    let mut callers: Vec<(&String, &Baseline)> = tables
+        .baselines
+        .iter()
+        .filter(|(script, b)| {
+            !specified_by.contains(script)
+                && !b.required.is_empty()
+                && !b.invokes.is_disjoint(affected)
+                && tables.suites.get(*script).is_some_and(|s| s.disposition != tables::Disposition::Excluded)
+        })
+        .collect();
+    let total = specified_by.len() + callers.len();
+    callers.sort_by_key(|(script, b)| {
+        let density = b.required.len() as u64 * 1000 / (b.seconds + 1);
+        (!specify.contains(script), std::cmp::Reverse(density))
+    });
+    let mut chosen = specified_by.to_vec();
+    let mut left = SAMPLE_SECS;
+    for (script, baseline) in callers {
+        let cost = baseline.seconds + 1;
+        if cost <= left {
+            left -= cost;
+            chosen.push(script.clone());
+        }
+    }
+    (chosen, total)
+}
+
+/// The acceptance check for one unit: the audit, no regression in a sample of what the change
+/// can affect, and no failing case in the scripts that specify the unit. Failures of a new
 /// command in other scripts become debt, which is later work and not this unit's.
 pub fn unit(layout: &Layout, tables: &Tables, args: &mut Args) -> Result<ExitCode, String> {
     let [unit] = &args.selectors[..] else {
@@ -57,16 +93,21 @@ pub fn unit(layout: &Layout, tables: &Tables, args: &mut Args) -> Result<ExitCod
         println!("AUDIT {problem}");
     }
     let specified_by: Vec<String> = if tables.commands.contains_key(&unit) {
-        if !implemented(layout)?.contains(&unit) {
+        if !implemented(layout, args.profile)?.contains(&unit) {
             return Err(format!("{unit} is not in the command table of crates/xgit-cli/src/commands/mod.rs"));
         }
-        args.selectors.clear();
-        args.commands.push(unit.clone());
         plan::home_scripts(tables, &unit).into_iter().cloned().collect()
     } else {
         vec![unit.clone()]
     };
-    args.commands.extend(audit::affected_commands(layout, tables)?);
+    let mut affected: BTreeSet<String> = audit::affected_commands(layout, tables)?.into_iter().collect();
+    if tables.commands.contains_key(&unit) {
+        affected.insert(unit.clone());
+    }
+    let (chosen, total) = sample(tables, &specified_by, &affected);
+    println!("running {} of the {total} scripts this can affect; the next full run covers the rest", chosen.len());
+    args.selectors = chosen;
+    args.commands.clear();
     let waived = args.allow_debt;
     args.allow_debt = true;
     args.accept &= problems.is_empty();
@@ -157,10 +198,11 @@ fn grade(layout: &Layout, tables: &Tables, args: &Args) -> Result<(ExitCode, Pas
             if !removed.is_empty() {
                 return Err(format!("commands that had landed are gone: {}", removed.join(" ")));
             }
+            let unseen: BTreeSet<String> = introduced.union(&debt.unswept).cloned().collect();
             let failing = retry(&|credits| new_debt(&debt, &tables.baselines, credits))?;
             let mut verdict = ExitCode::SUCCESS;
             for (script, cases) in &failing {
-                let excused = !tables.baselines[script].invokes.is_disjoint(&introduced);
+                let excused = !tables.baselines[script].invokes.is_disjoint(&unseen);
                 let label = if excused { "NEW DEBT" } else { "REGRESSION" };
                 println!("{label} {script} {}", ranges::render(cases));
                 if !(excused && args.allow_debt) {
@@ -168,14 +210,12 @@ fn grade(layout: &Layout, tables: &Tables, args: &Args) -> Result<(ExitCode, Pas
                 }
             }
             if args.accept && verdict == ExitCode::SUCCESS {
-                let ungraded = tables.baselines.iter().find(|(script, b)| {
-                    !credits.contains_key(*script)
-                        && !b.invokes.is_disjoint(&introduced)
-                        && tables.suites.get(*script).is_some_and(|s| s.disposition != tables::Disposition::Excluded)
+                let ungraded = tables.baselines.iter().any(|(script, b)| {
+                    !credits.contains_key(script)
+                        && !b.invokes.is_disjoint(&unseen)
+                        && tables.suites.get(script).is_some_and(|s| s.disposition != tables::Disposition::Excluded)
                 });
-                if let Some((script, _)) = ungraded {
-                    return Err(format!("{script} invokes a new command and was not graded; use --command"));
-                }
+                debt.unswept = if ungraded { unseen } else { BTreeSet::new() };
                 for (script, passed) in &credits {
                     let required = &tables.baselines[script].required;
                     debt.cases.insert(script.clone(), required.difference(passed).copied().collect());
@@ -334,6 +374,34 @@ mod tests {
         let credits = |passed: &[u32]| Passing::from([("a".into(), passed.iter().copied().collect())]);
         assert!(new_debt(&debt, &baselines, &credits(&[1, 3])).is_empty());
         assert_eq!(new_debt(&debt, &baselines, &credits(&[1]))["a"], Cases::from([3]));
+    }
+
+    #[test]
+    fn a_sample_keeps_the_specification_and_prefers_dense_scripts() {
+        let script = |seconds, cases| Baseline {
+            seconds,
+            required: (1..=cases).collect(),
+            invokes: BTreeSet::from(["tag".to_owned()]),
+            ..Default::default()
+        };
+        let tables = Tables {
+            suites: ["t7004-tag", "t1-long", "t2-dense", "t3-sparse"]
+                .map(|name| {
+                    let disposition = tables::Disposition::Required;
+                    (name.to_owned(), tables::Suite { lane: 'B', row: String::new(), disposition })
+                })
+                .into(),
+            commands: BTreeMap::new(),
+            modules: BTreeMap::new(),
+            baselines: Baselines::from([
+                ("t7004-tag".into(), script(5000, 9)),
+                ("t1-long".into(), script(SAMPLE_SECS, 900)),
+                ("t2-dense".into(), script(10, 90)),
+                ("t3-sparse".into(), script(SAMPLE_SECS - 20, 1)),
+            ]),
+        };
+        let (chosen, total) = sample(&tables, &["t7004-tag".into()], &BTreeSet::from(["tag".into()]));
+        assert_eq!((chosen, total), (vec!["t7004-tag".into(), "t2-dense".into(), "t3-sparse".into()], 4));
     }
 
     #[test]

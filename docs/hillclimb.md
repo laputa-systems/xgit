@@ -16,7 +16,8 @@ xgit. Nothing you write about your work changes the score.
    first, because later cases often fail for the same reason.
 5. `target/debug/conform blockers SCRIPT`: ranks error messages when many cases fail.
 6. Commit each step that raises the score and builds. Push your branch.
-7. `make unit UNIT=x` must end in `ACCEPTANCE: met`.
+7. `make unit UNIT=x` must end in `ACCEPTANCE: met`. It runs your scripts and a sample of the others
+   that call your command.
 
 In these runs, commands xgit has go to xgit and every other command goes to upstream Git, so a
 failure in your script points at your command. If xgit itself starts `git`, the router stops it with
@@ -72,6 +73,9 @@ the logic with unit tests in `crates/xgit-core`.
 | `core.sharedRepository` | `xgit_core::permissions` |
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |
+| User account, host name, local time (the only `unsafe` code) | `xgit_core::system` |
+| Behavior that only the Git 3.0 build has | `if xgit_core::BREAKING_CHANGES`, where upstream has `#ifdef WITH_BREAKING_CHANGES` |
+| Ref name rules | `xgit_core::refname` |
 | Glob patterns | `xgit_core::wildmatch` |
 | Usage for a command that does not use parse-options | `usage_if_asked` and `usage` in `xgit-cli/src/options.rs` |
 | Errors and exit statuses | `xgit_core::error` |

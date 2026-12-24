@@ -1,6 +1,6 @@
 CONFORM = target/debug/conform
 
-.PHONY: all sources oracle oracle-reset build prefix test lint audit conform next status brief \
+.PHONY: all sources oracle oracle-reset build prefix prefix-next test lint audit conform next status brief \
 	claim unit land sweep pure verify
 
 all: prefix
@@ -22,11 +22,15 @@ build:
 prefix:
 	sh scripts/prefix.sh
 
+prefix-next:
+	sh scripts/prefix.sh next
+
 test:
 	cargo test -q --workspace
 
 lint: build
 	cargo clippy -q --workspace --all-targets -- -D warnings
+	cargo clippy -q -p xgit-cli --all-targets --features breaking-changes -- -D warnings
 	$(CONFORM) lint
 	$(CONFORM) audit
 
@@ -52,8 +56,8 @@ land:
 conform: prefix
 	$(CONFORM) run
 
-sweep: prefix
-	$(CONFORM) run --accept
+sweep: prefix prefix-next
+	$(CONFORM) run --allow-debt --accept
 	$(CONFORM) run --profile alt --allow-debt --accept
 	$(CONFORM) run --profile next --allow-debt --accept
 

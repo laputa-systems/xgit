@@ -31,23 +31,25 @@ pub fn slots() -> usize {
     (cores * 2 / 3).max(1)
 }
 
-/// More scripts than this make a run broad.
-const BROAD: usize = 100;
-
-/// A broad run holds its slots for an hour, so it leaves a third of them, which narrow runs
-/// try first.
-fn slot_order(slots: usize, broad: bool) -> Vec<usize> {
-    let shared = (slots * 2 / 3).max(1);
-    if broad { (0..shared).collect() } else { (0..slots).rev().collect() }
+/// The slots a run may use, best first. An agent waits on a run of a few scripts, so a
+/// quarter of the slots is kept for those; an acceptance run may use the rest, and a full run,
+/// which lasts over an hour, only half.
+fn slot_order(slots: usize, scripts: usize) -> Vec<usize> {
+    let limit = match scripts {
+        0..=5 => return (0..slots).rev().collect(),
+        6..=150 => slots * 3 / 4,
+        _ => slots / 2,
+    };
+    (0..limit.max(1)).rev().collect()
 }
 
 /// Waits for one of the shared slots; it is free again when the file closes, even if this
 /// process dies.
-fn slot(directory: &Path, broad: bool) -> Result<File, String> {
+fn slot(directory: &Path, scripts: usize) -> Result<File, String> {
     let fail = |e: std::io::Error| format!("{}: {e}", directory.display());
     fs::create_dir_all(directory).map_err(fail)?;
     loop {
-        for number in slot_order(slots(), broad) {
+        for number in slot_order(slots(), scripts) {
             let file = File::create(directory.join(number.to_string())).map_err(fail)?;
             if file.try_lock().is_ok() {
                 return Ok(file);
@@ -99,14 +101,13 @@ impl Runner<'_> {
             Subject::Routed { xgit, commands } => Some(self.route(&tree, xgit, commands)?),
         };
         fs::create_dir_all(&self.logs).map_err(|e| format!("{}: {e}", self.logs.display()))?;
-        let broad = jobs.len() > BROAD;
         let next = AtomicUsize::new(0);
         let outcomes = Mutex::new(Ok(Vec::with_capacity(jobs.len())));
         std::thread::scope(|scope| {
             for _ in 0..width.clamp(1, jobs.len().max(1)) {
                 scope.spawn(|| {
                     while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let result = self.run_one(&tree, installed.as_ref(), job, broad);
+                        let result = self.run_one(&tree, installed.as_ref(), job, jobs.len());
                         if let Ok(outcome) = &result {
                             done(outcome);
                         }
@@ -131,8 +132,8 @@ impl Runner<'_> {
         Ok(outcomes)
     }
 
-    fn run_one(&self, tree: &Path, installed: Option<&Installed>, job: &Job, broad: bool) -> Result<Outcome, String> {
-        let _slot = slot(&self.layout.shared.join("slots"), broad)?;
+    fn run_one(&self, tree: &Path, installed: Option<&Installed>, job: &Job, scripts: usize) -> Result<Outcome, String> {
+        let _slot = slot(&self.layout.shared.join("slots"), scripts)?;
         let tests = tree.join("t");
         let native = self.layout.native_tests().join(format!("{}.sh", job.script));
         let script = if native.exists() { native } else { tests.join(format!("{}.sh", job.script)) };
@@ -349,10 +350,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_broad_run_leaves_slots_that_narrow_runs_try_first() {
-        assert_eq!(slot_order(12, true), (0..8).collect::<Vec<_>>());
-        assert_eq!(slot_order(12, false)[..4], [11, 10, 9, 8]);
-        assert_eq!(slot_order(12, false).len(), 12);
-        assert_eq!(slot_order(1, true), [0]);
+    fn longer_runs_leave_slots_that_shorter_runs_try_first() {
+        assert_eq!(slot_order(12, 1)[..3], [11, 10, 9]);
+        assert_eq!(slot_order(12, 1).len(), 12);
+        assert_eq!(slot_order(12, 40), (0..9).rev().collect::<Vec<_>>());
+        assert_eq!(slot_order(12, 900), (0..6).rev().collect::<Vec<_>>());
+        assert_eq!(slot_order(1, 900), [0]);
     }
 }

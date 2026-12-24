@@ -12,6 +12,7 @@ mod hash_object;
 #[allow(non_snake_case)]
 mod sh_i18n__envsubst;
 mod stripspace;
+mod var;
 mod url_parse;
 mod version;
 
@@ -25,6 +26,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("hash-object", hash_object::run),
     ("sh-i18n--envsubst", sh_i18n__envsubst::run),
     ("stripspace", stripspace::run),
+    ("var", var::run),
     ("url-parse", url_parse::run),
     ("version", version::run),
 ];

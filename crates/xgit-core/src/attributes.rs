@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::Result;
-use crate::config::Config;
+use crate::config::{Config, xdg_config_home};
 use crate::environment::Environment;
 use crate::quote::unquote_c_style;
 use crate::wildmatch::{self, Flags};
@@ -155,20 +155,6 @@ struct AttrFile {
     base: Vec<u8>,
     rules: Vec<Rule>,
     macros: Vec<(Vec<u8>, Vec<Assignment>)>,
-}
-
-fn xdg_config_home(environment: &Environment, name: &[u8]) -> Option<PathBuf> {
-    if let Some(config) = environment.get("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        let mut path = config.as_bytes().to_vec();
-        path.extend_from_slice(b"/git/");
-        path.extend_from_slice(name);
-        return Some(PathBuf::from(OsStr::from_bytes(&path)));
-    }
-    let home = environment.get("HOME")?;
-    let mut path = home.as_bytes().to_vec();
-    path.extend_from_slice(b"/.config/git/");
-    path.extend_from_slice(name);
-    Some(PathBuf::from(OsStr::from_bytes(&path)))
 }
 
 fn read_file(path: &Path, base: &[u8], allow_macro: bool) -> Option<AttrFile> {
