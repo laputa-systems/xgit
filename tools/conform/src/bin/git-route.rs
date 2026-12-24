@@ -13,8 +13,10 @@ use std::process::{Command, exit};
 
 /// Set for every process xgit starts, so a call back into the router can be examined.
 const INSIDE: &str = "CONFORM_INSIDE_XGIT";
-/// Names a file that collects the commands a script invokes.
+/// Names a file that collects the commands a script invokes, each with the length its verbose
+/// log had by then.
 const TRACE: &str = "CONFORM_TRACE";
+const LOG: &str = "CONFORM_LOG";
 
 const OPTIONS_WITH_VALUE: [&str; 9] = [
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
@@ -28,7 +30,9 @@ fn main() {
     let command = dashed(&zero).or_else(|| subcommand(&arguments));
 
     if let (Some(file), Some(command)) = (std::env::var_os(TRACE), &command) {
-        let line = [command.as_encoded_bytes(), b"\n"].concat();
+        let log = std::env::var_os(LOG).and_then(|log| std::fs::metadata(log).ok());
+        let place = format!("\t{}\n", log.map_or(0, |log| log.len()));
+        let line = [command.as_encoded_bytes(), place.as_bytes()].concat();
         let opened = std::fs::OpenOptions::new().append(true).create(true).open(&file);
         if let Err(error) = opened.and_then(|mut file| file.write_all(&line)) {
             fail(&format!("cannot trace to {}: {error}", file.display()));

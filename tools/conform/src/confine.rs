@@ -7,14 +7,19 @@
 //! has no capabilities, so nothing it starts can undo a mask.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use crate::daemon::{self, Daemon};
 use crate::layout::{Layout, Profile};
+use crate::runner::Group;
 
 /// What a script may find on its `PATH`.
 pub const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -54,6 +59,10 @@ done
 echo complete
 "#;
 
+/// A daemon that has not answered by then never will.
+const DAEMON_PATIENCE: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
 pub struct Confinement {
     prefix: PathBuf,
     tree: PathBuf,
@@ -79,7 +88,7 @@ impl Confinement {
         let prefix = bin.parent().ok_or("the subject has no prefix")?.to_owned();
         let tree = canonical(&layout.oracle_tree(profile))?;
         let mut commands: BTreeSet<PathBuf> =
-            ["git", "scalar", "git-upload-pack", "bin-wrappers/git"].map(|name| tree.join(name)).into();
+            ["git", "scalar", "git-upload-pack", "git-daemon", "bin-wrappers/git"].map(|name| tree.join(name)).into();
         let path = std::env::var_os("PATH").unwrap_or_default();
         for directory in std::env::split_paths(&path).chain(std::env::split_paths(PATH)) {
             let git = directory.join("git");
@@ -175,11 +184,93 @@ impl Confinement {
             return Err("the confinement check is blind: it cannot start the oracle without confinement".into());
         }
         let shell = if confined { self.shell(scratch)? } else { Command::new("/bin/sh") };
-        let leaks = self.probe(shell, scratch, &self.commands, &self.files)?;
+        let mut leaks = self.probe(shell, scratch, &self.commands, &self.files)?;
+        leaks.extend(self.check_daemon(scratch, confined)?);
         if leaks.is_empty() {
             return Ok(self.commands.len() + self.files.len());
         }
         Err(format!("another Git is within reach of the subject; refusing to run\n{}", leaks.join("\n")))
+    }
+
+    /// Has the daemon fixture serve a probe in the subject's place. A reply proves that the daemon
+    /// started the subject for that service; it lists the other Gits the subject could reach there.
+    fn check_daemon(&self, scratch: &Path, confined: bool) -> Result<Vec<String>, String> {
+        let fail = |e: std::io::Error| format!("cannot check the daemon fixture: {e}");
+        let prefix = scratch.with_extension("subject");
+        let subject = Self { prefix: prefix.clone(), ..self.clone() };
+        let bin = prefix.join("bin");
+        let probe = subject.probe_arguments(scratch, &self.commands, &self.files);
+        let probe = probe.iter().map(|word| daemon::quote(word)).collect::<Result<Vec<_>, _>>()?.join(" ");
+        let stand_in =
+            format!("#!/bin/sh\n[ \"$1\" != --version ] || exit 0\necho \"started $1\"\nset -- {probe}\n{PROBE}");
+        fs::create_dir_all(&bin).map_err(fail)?;
+        fs::write(bin.join("git"), stand_in).map_err(fail)?;
+        fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).map_err(fail)?;
+        let result = subject.serve_probe(scratch, &bin, confined);
+        let _ = fs::remove_dir_all(&prefix);
+        result
+    }
+
+    fn serve_probe(&self, scratch: &Path, bin: &Path, confined: bool) -> Result<Vec<String>, String> {
+        let fail = |e: std::io::Error| format!("cannot check the daemon fixture: {e}");
+        let shell = || if confined { self.shell(scratch) } else { Ok(Command::new("/bin/sh")) };
+        let trash = scratch.join("trash directory");
+        let repositories = trash.join("repo");
+        for directory in ["objects", "refs"] {
+            fs::create_dir_all(repositories.join("probe.git").join(directory)).map_err(fail)?;
+        }
+        fs::write(repositories.join("probe.git/HEAD"), "ref: refs/heads/main\n").map_err(fail)?;
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr()).map_err(fail)?;
+
+        let mut daemon = Daemon::offer(self.tree.join("git-daemon"), &shell()?, bin, scratch, trash.clone())?;
+        let log = scratch.join("daemon.log");
+        let mut client = shell()?;
+        client
+            .args(["-c", "exec \"$0\" \"$@\""])
+            .arg(&daemon.client)
+            .args(["--listen=127.0.0.1", &format!("--port={}", free.port()), "--reuseaddr", "--verbose"])
+            .arg(format!("--pid-file={}", trash.join("daemon.pid").display()))
+            .arg(format!("--base-path={}", repositories.display()))
+            .args(["--export-all", "--enable=receive-pack"])
+            .arg(&repositories)
+            .env_clear()
+            .env("PATH", PATH)
+            .env("HOME", scratch)
+            .stdin(Stdio::null())
+            .stderr(fs::File::create(&log).map_err(fail)?);
+        let mut client = Group::spawn(&mut client).map_err(fail)?;
+        let started = Instant::now();
+        while TcpStream::connect(free).is_err() {
+            daemon.poll()?;
+            if started.elapsed() > DAEMON_PATIENCE || !matches!(client.leader.try_wait(), Ok(None)) {
+                let log = fs::read_to_string(&log).unwrap_or_default();
+                return Err(format!("the daemon fixture did not start\n{}", log.trim_end()));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let mut leaks = Vec::new();
+        for service in ["upload-pack", "receive-pack"] {
+            let request = format!("git-{service} /probe.git\0host=localhost\0");
+            let mut stream = TcpStream::connect(free).map_err(fail)?;
+            stream.set_read_timeout(Some(DAEMON_PATIENCE)).map_err(fail)?;
+            write!(stream, "{:04x}{request}", request.len() + 4).map_err(fail)?;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).map_err(fail)?;
+            let found = served(service, &reply)?;
+            leaks.extend(found.iter().map(|leak| format!("{leak}, from the {service} that the daemon started")));
+        }
+        Ok(leaks)
+    }
+
+    fn probe_arguments(
+        &self,
+        scratch: &Path,
+        commands: &BTreeSet<PathBuf>,
+        files: &BTreeSet<PathBuf>,
+    ) -> Vec<OsString> {
+        let fixed = [scratch.to_owned(), self.prefix.join("bin/git"), self.tree.join("t/helper/test-tool")];
+        let paths = fixed.iter().chain(commands).map(OsString::from);
+        paths.chain([OsString::from("--read")]).chain(files.iter().map(OsString::from)).collect()
     }
 
     fn probe(
@@ -191,10 +282,7 @@ impl Confinement {
     ) -> Result<Vec<String>, String> {
         let output = shell
             .args(["-c", PROBE, "probe"])
-            .args([scratch, &self.prefix.join("bin/git"), &self.tree.join("t/helper/test-tool")])
-            .args(commands)
-            .arg("--read")
-            .args(files)
+            .args(self.probe_arguments(scratch, commands, files))
             .current_dir(scratch)
             .env_clear()
             .env("PATH", PATH)
@@ -205,6 +293,14 @@ impl Confinement {
         findings(&String::from_utf8_lossy(&output.stdout))
             .map_err(|e| format!("{e}\n{}", String::from_utf8_lossy(&output.stderr).trim_end()))
     }
+}
+
+/// What a probe found that answered in the place of the subject's `service`.
+fn served(service: &str, reply: &str) -> Result<Vec<String>, String> {
+    let Some(output) = reply.strip_prefix(&format!("started {service}\n")) else {
+        return Err(format!("the daemon fixture did not start the subject's {service}; it answered {reply:?}"));
+    };
+    findings(output)
 }
 
 /// The Gits a probe reached. A probe that did not finish, or could not start what the suite
@@ -297,6 +393,16 @@ mod tests {
         assert!(findings("").is_err());
         assert!(findings("started /usr/bin/git\n").is_err());
         assert!(findings("blocked /prefix/bin/git\ncomplete\n").is_err());
+    }
+
+    #[test]
+    fn a_daemon_that_did_not_start_the_subject_fails_the_check() {
+        assert_eq!(served("upload-pack", "started upload-pack\ncomplete\n"), Ok(vec![]));
+        let leak = "started upload-pack\nstarted /usr/bin/git\ncomplete\n";
+        assert_eq!(served("upload-pack", leak), Ok(vec!["started /usr/bin/git".to_owned()]));
+        for reply in ["", "0032ERR access denied", "started receive-pack\ncomplete\n", "started upload-pack\n"] {
+            assert!(served("upload-pack", reply).is_err(), "{reply:?}");
+        }
     }
 
     #[test]

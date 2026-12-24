@@ -6,7 +6,7 @@ use crate::layout::Layout;
 use crate::ranges::{self, Cases};
 use crate::runner::{Job, Outcome, Runner, Subject};
 use crate::tables::{self, Baseline, Baselines, Debt, Passing};
-use crate::{Args, Tables, audit, implemented, plan, subject};
+use crate::{Args, Tables, audit, diagnose, implemented, plan, subject};
 
 /// Every script gets this long relative to the oracle before it counts as hung.
 const TIMEOUT_FACTOR: u64 = 6;
@@ -179,6 +179,12 @@ fn grade(layout: &Layout, tables: &Tables, args: &Args) -> Result<(ExitCode, Pas
     let done: usize = credits.values().map(Cases::len).sum();
     let total: usize = scripts.iter().map(|s| tables.baselines[s].required.len()).sum();
     println!("{name} {}: {done}/{total} required cases in {} scripts", args.profile.name(), scripts.len());
+    for script in &scripts {
+        let excused = &tables.baselines[script].excused;
+        if !excused.is_empty() {
+            println!("not counted, subject is an excluded command: {script} {}", ranges::render(excused));
+        }
+    }
 
     let mut retry = |expected: &dyn Fn(&Passing) -> BTreeMap<String, Cases>| -> Result<_, String> {
         for _ in 0..REGRESSION_RETRIES {
@@ -231,7 +237,7 @@ fn grade(layout: &Layout, tables: &Tables, args: &Args) -> Result<(ExitCode, Pas
         "pure" => {
             let path = layout.passing(args.profile);
             let mut passing = tables::load_passing(&path)?;
-            let lost = retry(&|credits| regressions(&passing, credits))?;
+            let lost = retry(&|credits| regressions(&passing, &tables.baselines, credits))?;
             for (script, cases) in &lost {
                 println!("REGRESSION {script} {}", ranges::render(cases));
             }
@@ -240,7 +246,9 @@ fn grade(layout: &Layout, tables: &Tables, args: &Args) -> Result<(ExitCode, Pas
             }
             if args.accept {
                 for (script, cases) in &credits {
-                    passing.entry(script.clone()).or_default().extend(cases);
+                    let landed = passing.entry(script.clone()).or_default();
+                    landed.extend(cases);
+                    landed.retain(|case| tables.baselines[script].required.contains(case));
                 }
                 tables::save_passing(&path, &passing)?;
             }
@@ -281,11 +289,12 @@ fn new_debt(debt: &Debt, baselines: &Baselines, credits: &Passing) -> BTreeMap<S
         .collect()
 }
 
-fn regressions(passing: &Passing, credits: &Passing) -> BTreeMap<String, Cases> {
+fn regressions(passing: &Passing, baselines: &Baselines, credits: &Passing) -> BTreeMap<String, Cases> {
     credits
         .iter()
         .filter_map(|(script, now)| {
-            let lost: Cases = passing.get(script)?.difference(now).copied().collect();
+            let mut lost: Cases = passing.get(script)?.difference(now).copied().collect();
+            lost.retain(|case| baselines.get(script).is_some_and(|b| b.required.contains(case)));
             (!lost.is_empty()).then(|| (script.clone(), lost))
         })
         .collect()
@@ -321,11 +330,16 @@ pub fn baseline(layout: &Layout, mut tables: Tables, args: &Args) -> Result<Exit
             println!("{}: oracle fails {}", first.script, ranges::render(&a.failed));
         }
         let trace = std::fs::read(traces.join(format!("{}.trace", first.script))).unwrap_or_default();
-        let invokes = String::from_utf8_lossy(&trace)
+        let trace: Vec<(String, usize)> = String::from_utf8_lossy(&trace)
             .lines()
-            .filter(|command| tables.commands.contains_key(*command))
-            .map(str::to_owned)
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(command, _)| tables.commands.contains_key(*command))
+            .filter_map(|(command, place)| Some((command.to_owned(), place.parse().ok()?)))
             .collect();
+        let log = std::fs::read(traces.join(format!("{}.log", first.script))).unwrap_or_default();
+        let excluded = |command: &str| tables.commands[command].disposition == tables::Disposition::Excluded;
+        let calls = diagnose::calls(&log, trace.iter().filter(|(command, _)| excluded(command)));
+        let invokes = trace.into_iter().map(|(command, _)| command).collect();
         tables.baselines.insert(
             first.script,
             Baseline {
@@ -334,6 +348,8 @@ pub fn baseline(layout: &Layout, mut tables: Tables, args: &Args) -> Result<Exit
                 required: a.passed.intersection(&b.passed).copied().collect(),
                 skipped: a.skipped.clone(),
                 invokes,
+                calls,
+                excused: Cases::new(),
             },
         );
     }
@@ -396,6 +412,7 @@ mod tests {
                 .into(),
             commands: BTreeMap::new(),
             modules: BTreeMap::new(),
+            excluded_cases: Vec::new(),
             baselines: Baselines::from([
                 ("t7004-tag".into(), script(5000, 9)),
                 ("t1-long".into(), script(SAMPLE_SECS, 900)),
@@ -412,6 +429,12 @@ mod tests {
         let passing =
             Passing::from([("a".into(), Cases::from([1, 2])), ("b".into(), Cases::from([1]))]);
         let now = Passing::from([("a".to_owned(), Cases::from([2, 3]))]);
-        assert_eq!(regressions(&passing, &now), BTreeMap::from([("a".into(), Cases::from([1]))]));
+        let counts = |required: &[u32]| {
+            let baseline = Baseline { required: required.iter().copied().collect(), ..Default::default() };
+            Baselines::from([("a".into(), baseline)])
+        };
+        let lost = regressions(&passing, &counts(&[1, 2, 3]), &now);
+        assert_eq!(lost, BTreeMap::from([("a".into(), Cases::from([1]))]));
+        assert!(regressions(&passing, &counts(&[2, 3]), &now).is_empty(), "an excused case is no regression");
     }
 }

@@ -13,6 +13,7 @@ use signal_hook::iterator::Signals;
 use signal_hook::low_level::emulate_default_handler;
 
 use crate::confine::{self, Confinement};
+use crate::daemon::Daemon;
 use crate::layout::{Layout, Profile, require};
 use crate::tap::{self, Report};
 
@@ -150,6 +151,7 @@ impl Runner<'_> {
             let path = self.logs.join(format!("{}.{suffix}", job.script));
             File::create(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
+        let verbose = scratch.join("test-results").join(format!("{}.out", job.script));
         let mut command = match installed.and_then(|i| i.confinement.as_ref()) {
             Some(confinement) => confinement.shell(&scratch)?,
             None => Command::new("/bin/sh"),
@@ -175,7 +177,17 @@ impl Runner<'_> {
             if let Some(exec) = &installed.exec {
                 command.env("GIT_TEST_EXEC_PATH", exec);
                 command.env("CONFORM_TRACE", self.logs.join(format!("{}.trace", job.script)));
+                command.env("CONFORM_LOG", &verbose);
             }
+        }
+
+        let mut daemon = None;
+        if let Some((installed, confinement)) = installed.and_then(|i| Some((i, i.confinement.as_ref()?))) {
+            let trash = scratch.join(format!("trash directory.{}", job.script));
+            let shell = confinement.shell(&scratch)?;
+            let offer = Daemon::offer(tree.join("git-daemon"), &shell, &installed.bin, &scratch, trash)?;
+            command.env("LIB_GIT_DAEMON_COMMAND", &offer.client);
+            daemon = Some(offer);
         }
 
         let started = Instant::now();
@@ -186,11 +198,14 @@ impl Runner<'_> {
                 timed_out = true;
                 break;
             }
+            if let Some(daemon) = &mut daemon {
+                daemon.poll()?;
+            }
             std::thread::sleep(Duration::from_millis(15));
         }
         let elapsed = started.elapsed();
         drop(group);
-        let verbose = scratch.join("test-results").join(format!("{}.out", job.script));
+        drop(daemon);
         if verbose.exists() {
             let kept = self.logs.join(format!("{}.log", job.script));
             fs::copy(&verbose, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
@@ -263,12 +278,12 @@ fn verify_pristine(tree: &Path) -> Result<(), String> {
 static GROUPS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// One script and everything it started; all of it dies with this value.
-struct Group {
-    leader: Child,
+pub struct Group {
+    pub leader: Child,
 }
 
 impl Group {
-    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+    pub fn spawn(command: &mut Command) -> std::io::Result<Self> {
         let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
         let leader = command.process_group(0).spawn()?;
         groups.insert(leader.id());

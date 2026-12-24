@@ -1,5 +1,6 @@
 mod audit;
 mod confine;
+mod daemon;
 mod diagnose;
 mod grade;
 mod layout;
@@ -15,7 +16,7 @@ use std::process::{Command, ExitCode};
 use confine::Confinement;
 use layout::{Layout, Profile};
 use runner::Subject;
-use tables::{Baselines, Disposition, GitCommands, Modules, Suites};
+use tables::{Baselines, Disposition, ExcludedCases, GitCommands, Modules, Suites};
 
 const USAGE: &str = "\
 usage: conform COMMAND [OPTIONS] [SELECTOR...]
@@ -68,18 +69,32 @@ pub struct Tables {
     pub suites: Suites,
     pub commands: GitCommands,
     pub modules: Modules,
+    pub excluded_cases: Vec<ExcludedCases>,
     pub baselines: Baselines,
 }
 
 impl Tables {
     fn load(layout: &Layout, profile: Profile) -> Result<Self, String> {
-        let baseline = layout.baseline(profile);
-        Ok(Self {
+        let mut tables = Self {
             suites: tables::load_suites(&layout.suites())?,
             commands: tables::load_commands(&layout.commands())?,
             modules: tables::load_modules(&layout.modules())?,
-            baselines: if baseline.exists() { tables::load_baseline(&baseline)? } else { Baselines::new() },
-        })
+            excluded_cases: tables::load_excluded_cases(&layout.excluded_cases())?,
+            baselines: Baselines::new(),
+        };
+        if layout.baseline(profile).exists() {
+            tables.baselines = tables.baseline(layout, profile)?;
+        }
+        Ok(tables)
+    }
+
+    /// A committed baseline without the cases whose subject is an excluded command.
+    pub fn baseline(&self, layout: &Layout, profile: Profile) -> Result<Baselines, String> {
+        let mut baselines = tables::load_baseline(&layout.baseline(profile))?;
+        for row in &self.excluded_cases {
+            row.excuse(&self.commands, &self.suites, &mut baselines);
+        }
+        Ok(baselines)
     }
 
     /// Scripts picked by the arguments; excluded ones only when named.
@@ -198,7 +213,10 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
 fn self_check(layout: &Layout, args: &Args) -> Result<ExitCode, String> {
     let bin = layout.subject_bin(args.profile);
     let attempts = Confinement::prepare(layout, args.profile, &bin)?.check(&layout.shared, !args.unconfined)?;
-    println!("confined: {attempts} attempts to reach another Git failed");
+    println!(
+        "confined: {attempts} attempts to reach another Git failed, and again from the subject's \
+         upload-pack and receive-pack that the daemon fixture started"
+    );
     Ok(ExitCode::SUCCESS)
 }
 

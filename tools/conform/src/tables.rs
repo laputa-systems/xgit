@@ -145,6 +145,10 @@ pub struct Baseline {
     pub skipped: Cases,
     /// Commands the script starts, directly or through other commands.
     pub invokes: BTreeSet<String>,
+    /// The cases that call an excluded command, by command, as the router's trace showed them.
+    pub calls: BTreeMap<String, Cases>,
+    /// Cases `ExcludedCases::excuse` took out of `required`.
+    pub excused: Cases,
 }
 
 pub type Baselines = BTreeMap<String, Baseline>;
@@ -153,10 +157,18 @@ pub fn load_baseline(path: &Path) -> Result<Baselines, String> {
     let mut baselines = Baselines::new();
     let text = read(path)?;
     for (line, fields) in rows(&text) {
+        let (fields, calls) = match fields[..] {
+            [ref fields @ .., calls] if fields.len() == 6 => (fields, calls),
+            ref fields => (fields, ""),
+        };
         let [script, seconds, plan, required, skipped, invokes] = fields[..] else {
-            return Err(format!("{}:{line}: expected 6 columns", path.display()));
+            return Err(format!("{}:{line}: expected 6 or 7 columns", path.display()));
         };
         let at = |e: String| format!("{}:{line}: {e}", path.display());
+        let calls = calls.split_whitespace().map(|entry| {
+            let (command, cases) = entry.split_once('=').ok_or_else(|| format!("bad entry {entry:?}"))?;
+            Ok((command.to_owned(), ranges::parse(cases)?))
+        });
         baselines.insert(
             script.to_owned(),
             Baseline {
@@ -165,26 +177,133 @@ pub fn load_baseline(path: &Path) -> Result<Baselines, String> {
                 required: ranges::parse(required).map_err(at)?,
                 skipped: ranges::parse(skipped).map_err(at)?,
                 invokes: invokes.split(' ').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
+                calls: calls.collect::<Result<_, String>>().map_err(at)?,
+                excused: Cases::new(),
             },
         );
     }
     Ok(baselines)
 }
 
+/// Every platform's and profile's baseline: the files beside `path`.
+pub fn load_all_baselines(path: &Path) -> Result<Vec<Baselines>, String> {
+    let directory = path.parent().ok_or("the baseline has no directory")?;
+    let fail = |e: std::io::Error| format!("{}: {e}", directory.display());
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(fail)? {
+        let path = entry.map_err(fail)?.path();
+        if path.extension().is_some_and(|extension| extension == "tsv") {
+            all.push(load_baseline(&path)?);
+        }
+    }
+    Ok(all)
+}
+
 pub fn save_baseline(path: &Path, baselines: &Baselines) -> Result<(), String> {
-    let mut out = String::from("# script\tseconds\tplan\trequired\tskipped-by-oracle\tinvokes\n");
+    let mut out =
+        String::from("# script\tseconds\tplan\trequired\tskipped-by-oracle\tinvokes\tcalls-to-excluded-commands\n");
     for (script, b) in baselines {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{script}\t{}\t{}\t{}\t{}\t{}",
             b.seconds,
             b.plan,
-            ranges::render(&b.required),
+            ranges::render(&b.required.union(&b.excused).copied().collect()),
             ranges::render(&b.skipped),
             b.invokes.iter().map(String::as_str).collect::<Vec<_>>().join(" ")
         );
+        let calls: Vec<String> =
+            b.calls.iter().map(|(command, cases)| format!("{command}={}", ranges::render(cases))).collect();
+        let _ = if calls.is_empty() { writeln!(out) } else { writeln!(out, "\t{}", calls.join(" ")) };
     }
     write(path, &out)
+}
+
+/// Cases of one required script whose subject is a command the owner excluded.
+#[derive(Debug)]
+pub struct ExcludedCases {
+    pub script: String,
+    pub cases: Cases,
+    pub command: String,
+}
+
+pub fn load_excluded_cases(path: &Path) -> Result<Vec<ExcludedCases>, String> {
+    let mut all = Vec::new();
+    let text = read(path)?;
+    for (line, fields) in rows(&text) {
+        let [script, cases, command, reason] = fields[..] else {
+            return Err(format!("{}:{line}: expected 4 columns", path.display()));
+        };
+        if reason.trim().is_empty() {
+            return Err(format!("{}:{line}: {script} needs a reason", path.display()));
+        }
+        let cases = ranges::parse(cases).map_err(|e| format!("{}:{line}: {e}", path.display()))?;
+        all.push(ExcludedCases { script: script.to_owned(), cases, command: command.to_owned() });
+    }
+    Ok(all)
+}
+
+impl ExcludedCases {
+    /// Why the row can excuse nothing, whatever its cases do.
+    fn obstacle(&self, commands: &GitCommands, suites: &Suites) -> Option<String> {
+        let Self { script, command, .. } = self;
+        if commands.get(command).is_none_or(|command| command.disposition != Disposition::Excluded) {
+            return Some(format!("{script}: {command} is not an excluded command"));
+        }
+        if suites.get(script).is_none_or(|suite| suite.disposition != Disposition::Required) {
+            return Some(format!("{script} is not a required script"));
+        }
+        None
+    }
+
+    /// The listed cases that the oracle passes and that were seen to call the command.
+    fn proven(&self, baseline: &Baseline) -> Cases {
+        let calls = baseline.calls.get(&self.command);
+        let listed = self.cases.iter().filter(|case| baseline.required.contains(case));
+        listed.filter(|case| calls.is_some_and(|calls| calls.contains(case))).copied().collect()
+    }
+
+    /// Takes the proven cases out of `required`, so no score, debt or regression counts them.
+    pub fn excuse(&self, commands: &GitCommands, suites: &Suites, baselines: &mut Baselines) {
+        if self.obstacle(commands, suites).is_some() {
+            return;
+        }
+        if let Some(baseline) = baselines.get_mut(&self.script) {
+            for case in self.proven(baseline) {
+                baseline.required.remove(&case);
+                baseline.excused.insert(case);
+            }
+        }
+    }
+
+    /// What is wrong with the row, given every committed baseline as it was measured. One proof
+    /// is enough, because each platform skips other cases.
+    pub fn problems(&self, commands: &GitCommands, suites: &Suites, measured: &[Baselines]) -> Vec<String> {
+        if let Some(obstacle) = self.obstacle(commands, suites) {
+            return vec![obstacle];
+        }
+        let Self { script, command, .. } = self;
+        let baselines: Vec<&Baseline> = measured.iter().filter_map(|baselines| baselines.get(script)).collect();
+        let mut unknown = self.cases.clone();
+        let mut unproven = self.cases.clone();
+        for baseline in baselines {
+            unknown.retain(|case| !baseline.required.contains(case));
+            let proven = self.proven(baseline);
+            unproven.retain(|case| !proven.contains(case));
+        }
+        unproven.retain(|case| !unknown.contains(case));
+        let mut problems = Vec::new();
+        if self.cases.is_empty() {
+            problems.push(format!("{script}: the row for {command} names no case"));
+        }
+        if !unknown.is_empty() {
+            problems.push(format!("{script}: no baseline has case {}", ranges::render(&unknown)));
+        }
+        if !unproven.is_empty() {
+            problems.push(format!("{script}: no measured call of {command} in case {}", ranges::render(&unproven)));
+        }
+        problems
+    }
 }
 
 /// The hybrid ratchet: required cases that fail because an xgit command is wrong.
@@ -280,4 +399,92 @@ fn rows(text: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
         .enumerate()
         .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
         .map(|(index, line)| (index + 1, line.split('\t').collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(disposition: Disposition) -> GitCommand {
+        GitCommand { lane: 'I', disposition, needs: Vec::new(), modules: Vec::new(), note: String::new() }
+    }
+
+    fn fixture() -> (GitCommands, Suites, Baselines) {
+        let commands = [("bugreport", Disposition::Excluded), ("log", Disposition::Required)];
+        let suites = [("t1", Disposition::Required), ("t2", Disposition::Excluded)];
+        let baseline = Baseline {
+            required: Cases::from([1, 2, 3]),
+            skipped: Cases::from([4]),
+            calls: ["bugreport", "log"].map(|name| (name.to_owned(), Cases::from([2, 4]))).into(),
+            ..Default::default()
+        };
+        (
+            commands.map(|(name, disposition)| (name.to_owned(), command(disposition))).into(),
+            suites
+                .map(|(name, disposition)| {
+                    (name.to_owned(), Suite { lane: 'I', row: String::new(), disposition, owns: Vec::new() })
+                })
+                .into(),
+            ["t1", "t2"].map(|name| (name.to_owned(), baseline.clone())).into(),
+        )
+    }
+
+    fn row(script: &str, cases: &[u32], command: &str) -> ExcludedCases {
+        ExcludedCases { script: script.into(), cases: cases.iter().copied().collect(), command: command.into() }
+    }
+
+    #[test]
+    fn a_case_that_calls_an_excluded_command_stops_counting() {
+        let (commands, suites, mut baselines) = fixture();
+        let listed = row("t1", &[2], "bugreport");
+        assert!(listed.problems(&commands, &suites, &[baselines.clone()]).is_empty());
+        listed.excuse(&commands, &suites, &mut baselines);
+        assert_eq!(baselines["t1"].required, Cases::from([1, 3]));
+        assert_eq!(baselines["t1"].excused, Cases::from([2]));
+    }
+
+    #[test]
+    fn no_other_row_passes_lint_or_excuses_a_failure() {
+        let (commands, suites, measured) = fixture();
+        for (listed, problem) in [
+            (row("t1", &[2], "log"), "not an excluded command"),
+            (row("t1", &[2], "nonsense"), "not an excluded command"),
+            (row("t2", &[2], "bugreport"), "not a required script"),
+            (row("t9", &[2], "bugreport"), "not a required script"),
+            (row("t1", &[4], "bugreport"), "no baseline has case 4"),
+            (row("t1", &[9], "bugreport"), "no baseline has case 9"),
+            (row("t1", &[1], "bugreport"), "no measured call of bugreport in case 1"),
+            (row("t1", &[], "bugreport"), "names no case"),
+        ] {
+            let problems = listed.problems(&commands, &suites, std::slice::from_ref(&measured));
+            assert!(problems.len() == 1 && problems[0].contains(problem), "{listed:?}: {problems:?}");
+            let mut baselines = measured.clone();
+            listed.excuse(&commands, &suites, &mut baselines);
+            assert_eq!(baselines, measured, "{listed:?}");
+        }
+    }
+
+    #[test]
+    fn a_proof_from_one_platform_excuses_nothing_on_another() {
+        let (commands, suites, proven) = fixture();
+        let mut unproven = proven.clone();
+        unproven.get_mut("t1").unwrap().calls.clear();
+        let listed = row("t1", &[2], "bugreport");
+        assert!(listed.problems(&commands, &suites, &[unproven.clone(), proven]).is_empty());
+        let before = unproven.clone();
+        listed.excuse(&commands, &suites, &mut unproven);
+        assert_eq!(unproven, before);
+    }
+
+    #[test]
+    fn a_saved_baseline_keeps_the_excused_cases_and_the_proof() {
+        let (commands, suites, measured) = fixture();
+        let mut baselines = measured.clone();
+        row("t1", &[2], "bugreport").excuse(&commands, &suites, &mut baselines);
+        let path = std::env::temp_dir().join(format!("conform-baseline-{}.tsv", std::process::id()));
+        save_baseline(&path, &baselines).unwrap();
+        let loaded = load_baseline(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.unwrap(), measured);
+    }
 }

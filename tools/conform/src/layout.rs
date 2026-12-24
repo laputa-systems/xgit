@@ -29,6 +29,10 @@ impl Layout {
         self.worktree.join("conformance/modules.tsv")
     }
 
+    pub fn excluded_cases(&self) -> PathBuf {
+        self.worktree.join("conformance/excluded-cases.tsv")
+    }
+
     pub fn debt(&self, profile: Profile) -> PathBuf {
         self.worktree.join(format!("conformance/debt/{}.{}.tsv", profile.name(), platform()))
     }
