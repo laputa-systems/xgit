@@ -11,6 +11,7 @@ pub mod date;
 pub mod editor;
 pub mod environment;
 pub mod error;
+pub mod fsck_object;
 pub mod index;
 pub mod ident;
 pub mod interrupt;
