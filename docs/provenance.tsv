@@ -14,9 +14,9 @@ crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
-crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
+crates/xgit-core/src/attributes.rs	git	attr.c dir.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
-crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert.rs	git	convert.c sub-process.c pkt-line.c utf8.c	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c	GPL-2.0-only
 crates/xgit-core/src/editor.rs	git	editor.c	GPL-2.0-only
 crates/xgit-core/src/pager.rs	git	pager.c	GPL-2.0-only

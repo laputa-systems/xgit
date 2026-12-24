@@ -121,7 +121,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &config,
         work_tree.as_deref(),
         git_dir.as_deref(),
-    )?;
+    )?
+    .with_hash(hash);
 
     let problem = if stdin_paths {
         if stdin_count > 0 {
@@ -291,9 +292,13 @@ impl Session {
         if object == ObjectKind::Blob
             && let Some(path) = attribute_path
         {
-            let converted = self.converter.convert_to_git(path, &data, self.write)?;
-            for warning in &converted.warnings {
-                write_stderr(b"warning: ", warning);
+            let result = self.converter.convert_to_git(path, &data, self.write);
+            for notice in self.converter.take_pending_notices() {
+                write_notice(&notice);
+            }
+            let converted = result?;
+            for notice in &converted.notices {
+                write_notice(notice);
             }
             data = converted.data;
         }
@@ -384,6 +389,16 @@ fn read_error(path: &OsStr, error: &io::Error) -> Error {
     text.extend_from_slice(b": ");
     text.extend_from_slice(errno_text(error).as_bytes());
     Error::Fatal(text)
+}
+
+fn write_notice(notice: &xgit_core::convert::Notice) {
+    use xgit_core::convert::NoticeLevel;
+    let prefix: &[u8] = match notice.level {
+        NoticeLevel::Warning => b"warning: ",
+        NoticeLevel::Error => b"error: ",
+        NoticeLevel::Hint => b"hint: ",
+    };
+    write_stderr(prefix, &notice.text);
 }
 
 fn write_stderr(prefix: &[u8], text: &[u8]) {
