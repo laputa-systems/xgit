@@ -676,6 +676,51 @@ fn concurrent_writers_lose_nothing() {
 }
 
 #[test]
+fn an_update_through_a_worktrees_head_competes_with_one_of_its_branch() {
+    const EACH: usize = 30;
+    let world = World::new("compete", HashKind::Sha1);
+    let first = world.commit(0);
+    world.git(&["config", "reftable.lockTimeout", "-1"]);
+    world.open().update(&[set("refs/heads/main", first), set("refs/heads/side", first)]).unwrap();
+    world.git(&["worktree", "add", "-q", "linked", "side"]);
+    let commits: Vec<Oid> = (1..=2 * EACH).map(|number| world.commit(u32::try_from(number).unwrap())).collect();
+    let (through_head, directly) = commits.split_at(EACH);
+    std::thread::scope(|scope| {
+        for (place, name, commits) in [("linked", "HEAD", through_head), ("", "refs/heads/side", directly)] {
+            let (root, directory, variables) = (world.root(), world.root().join(place), world.variables());
+            scope.spawn(move || {
+                let variables = variables.into_iter().map(|(name, value)| (name.into(), value.into()));
+                let environment = Environment::new(variables);
+                let Discovery::Found(repository) = Repository::discover(&environment, &directory).unwrap() else {
+                    panic!("no repository in {}", root.display());
+                };
+                let refs = Refs::open(&repository).unwrap();
+                let odb = Odb::open(&repository, &environment, &directory, &refs).unwrap();
+                let context = UpdateContext { repository: &repository, environment: &environment, odb: &odb };
+                for &commit in commits {
+                    loop {
+                        let Resolution::Found { oid, .. } = refs.resolve(name.as_bytes()).unwrap() else {
+                            panic!("{name} is gone");
+                        };
+                        let update = expecting(set(name, commit), OldValue::Oid(oid));
+                        match refs.update(vec![update], &context) {
+                            Ok(()) => break,
+                            Err(Error::Fatal(text)) if text.windows(8).any(|part| part == b"expected") => {}
+                            Err(error) => panic!("{error:?}"),
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let log = world.open().refs.reflog(b"refs/heads/side").unwrap().unwrap().entries;
+    assert_eq!(log.len(), 1 + 2 * EACH);
+    for pair in log.windows(2) {
+        assert_eq!(pair[1].old, pair[0].new, "an update was lost");
+    }
+}
+
+#[test]
 fn a_locked_stack_is_an_error() {
     let world = World::new("locked", HashKind::Sha1);
     let oid = world.commit(1);

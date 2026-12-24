@@ -395,6 +395,8 @@ impl Transaction<'_> {
             self.pending.push_back(Pending { change: head, log_only: true, via_head: false, origin });
         }
 
+        // Upstream reads first, so another process can still change a ref in a second stack.
+        self.lock(&name)?;
         let mut current = Oid::null(self.refs.hash);
         let mut referent = None;
         match self.refs.read(&name)? {
@@ -415,6 +417,9 @@ impl Transaction<'_> {
 
         if let Some(target) = &referent {
             let replaces = change.symbolic == SymbolicPolicy::Replace;
+            if !replaces && name::is_valid(target) {
+                self.lock(target)?;
+            }
             match follow(self.refs, &name, Some(Target::Symbolic(target.clone())))? {
                 Resolution::Found { oid, .. } => current = oid,
                 Resolution::Broken | Resolution::TooDeep if replaces && change.old.is_some() => {
