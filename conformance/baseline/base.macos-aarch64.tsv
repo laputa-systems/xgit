@@ -1,4 +1,4 @@
-# script	seconds	plan	required	skipped-by-oracle	invokes
+# script	seconds	plan	required	skipped-by-oracle	invokes	calls-to-excluded-commands
 t0000-basic	146	95	1-95	-	commit-tree diff-files init ls-files ls-tree read-tree rev-parse show update-index version write-tree
 t0001-init	83	131	1-47,50-114,117-131	48-49,115-116	add branch cat-file clone commit config hash-object init maintenance reset rev-parse symbolic-ref tag upload-pack version worktree
 t0002-gitfile	11	14	1-14	-	add cat-file commit commit-tree config hash-object init ls-files ls-remote maintenance reset rev-list rev-parse tag update-index update-ref upload-pack version worktree write-tree
@@ -169,7 +169,7 @@ t1600-index	22	18	1-11,18	12-17	add checkout clone commit commit-graph config fs
 t1601-index-bogus	5	4	1-4	-	init mktree read-tree version write-tree
 t1700-split-index	37	29	1-29	-	add checkout commit commit-tree config hash-object init ls-files ls-tree maintenance merge mktree reset rev-parse stash status tag update-index update-ref version
 t1701-racy-split-index	50	31	1-31	-	add commit config diff-index init maintenance read-tree update-index version
-t1800-hook	156	96	1-23,27-96	24-26	add am bugreport checkout commit config format-patch hash-object hook init mailsplit maintenance merge notes pack-objects pack-refs push rebase receive-pack remote rev-list rev-parse stash tag unpack-objects update-index version
+t1800-hook	89	96	1-23,27-96	24-26	add am bugreport checkout commit config format-patch hash-object hook init mailsplit maintenance merge notes pack-objects pack-refs push rebase receive-pack remote rev-list rev-parse stash tag unpack-objects update-index version	bugreport=41-42
 t1900-repo-info	41	62	1-62	-	add checkout clone commit index-pack init ls-files maintenance pack-objects repo rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version
 t1901-repo-structure	16	5	1-5	-	add checkout commit fast-import init maintenance notes repo rev-list rev-parse tag update-ref version
 t2000-conflict-when-checking-files-out	7	6	1-6	-	checkout-index init read-tree update-index version write-tree
@@ -725,7 +725,7 @@ t6112-rev-list-filters-objects	49	54	1-53	54	add cat-file clone commit config fe
 t6113-rev-list-bitmap-filters	22	14	1-14	-	add cat-file commit hash-object init maintenance pack-objects repack rev-list tag version
 t6114-keep-packs	9	3	1-3	-	add commit config init maintenance multi-pack-index pack-objects rev-list rev-parse show-index tag version
 t6115-rev-list-du	12	17	1-17	-	add cat-file commit init maintenance pack-objects repack reset rev-list tag version
-t6120-describe	143	133	1-101,103-104,106-133	-	add branch cat-file checkout clone commit commit-graph config describe diff-index fast-import format-rev hash-object init log maintenance merge name-rev notes pack-refs reset rev-list rev-parse revert rm sh-i18n--envsubst stash status submodule submodule--helper symbolic-ref tag update-index update-ref upload-pack version
+t6120-describe	41	133	1-101,103-104,106-133	-	add branch cat-file checkout clone commit commit-graph config describe diff-index fast-import format-rev hash-object init log maintenance merge name-rev notes pack-refs reset rev-list rev-parse revert rm sh-i18n--envsubst stash status submodule submodule--helper symbolic-ref tag update-index update-ref upload-pack version	format-rev=115-122,124-133
 t6130-pathspec-noglob	14	21	1-21	-	add blame commit config init log maintenance rev-parse tag update-index version
 t6131-pathspec-icase	5	0	-	-	init version
 t6132-pathspec-exclude	40	33	1-33	-	add apply archive clean commit diff diff-files diff-index grep init log ls-files maintenance reset rev-parse rm stash update-index version
@@ -915,7 +915,7 @@ t8015-blame-diff-algorithm	5	7	1-7	-	add blame commit init maintenance version
 t8020-last-modified	60	28	1-28	-	add checkout commit init last-modified maintenance merge name-rev pack-refs rm sparse-checkout stash switch tag version
 t9002-column	9	16	1-16	-	column init version
 t9003-help-autocorrect	26	10	1-10	-	branch clone commit config init log maintenance reset status upload-pack version worktree
-t9210-scalar	86	23	1-23	-	add cat-file checkout commit config diagnose fetch for-each-ref fsmonitor--daemon index-pack init ls-remote maintenance pack-objects repack rev-list rev-parse scalar sparse-checkout switch tag upload-pack version
+t9210-scalar	42	23	1-23	-	add cat-file checkout commit config diagnose fetch for-each-ref fsmonitor--daemon index-pack init ls-remote maintenance pack-objects repack rev-list rev-parse scalar sparse-checkout switch tag upload-pack version	diagnose=23
 t9211-scalar-clone	79	14	1-9,11-14	10	add branch checkout commit config fetch for-each-ref fsmonitor--daemon index-pack init ls-remote maintenance pack-objects scalar sparse-checkout switch tag upload-pack version
 t9300-fast-import	119	269	1-32,34-269	33	add branch cat-file checkout commit commit-graph commit-tree config diff diff-tree fast-export fast-import fetch fsck gc hash-object index-pack init log ls-tree maintenance mktree multi-pack-index mv pack-objects pack-refs prune reflog refs repack replace rerere rev-list rev-parse sh-i18n--envsubst show show-ref submodule submodule--helper tag unpack-objects update-ref upload-pack verify-pack version worktree write-tree
 t9301-fast-import-notes	90	17	1-17	-	cat-file fast-import init log ls-tree rev-list rev-parse unpack-objects version
