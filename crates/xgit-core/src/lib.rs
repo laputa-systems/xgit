@@ -12,6 +12,7 @@ pub mod editor;
 pub mod environment;
 pub mod error;
 pub mod index;
+pub mod index_pack;
 pub mod ident;
 pub mod interrupt;
 pub mod lockfile;
