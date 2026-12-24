@@ -388,7 +388,7 @@ mod tests {
             suites: ["t7004-tag", "t1-long", "t2-dense", "t3-sparse"]
                 .map(|name| {
                     let disposition = tables::Disposition::Required;
-                    (name.to_owned(), tables::Suite { lane: 'B', row: String::new(), disposition })
+                    (name.to_owned(), tables::Suite { lane: 'B', row: String::new(), disposition, owns: Vec::new() })
                 })
                 .into(),
             commands: BTreeMap::new(),

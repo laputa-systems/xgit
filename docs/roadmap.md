@@ -8,12 +8,12 @@ Tier 2, campaign-led. The harness, scoring and work allocation are ready, and co
 
 **Order:** land the ready units that unlock the most others: config, ls-tree, update-index, mktree and index-pack. After them about twenty units can run at once. The dependency table needs 14 waves in all.
 
-**Shared work for the coordinator,** because it cuts across units:
+**Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out:
 
-- `extensions.compatObjectFormat`: reading, writing and mapping both hashes. xgit refuses such repositories, which costs 244 cases in t1006 and 86 in t1016.
-- Trace2: `GIT_TRACE2`, `GIT_TRACE2_PERF` and `GIT_TRACE2_EVENT` output, in `main.rs` and wherever commands start children. t0210 to t0213 need it, and so do scripts that count regions.
+- `extensions.compatObjectFormat`: reading, writing and mapping both hashes. xgit refuses such repositories, which costs 244 cases in t1006-cat-file and 86 in t1016. Expert tier.
+- Trace2: `GIT_TRACE2`, `GIT_TRACE2_PERF` and `GIT_TRACE2_EVENT` output. Start with t0210-trace2-normal, then t0211 to t0213. Later commands report their children and regions through it, so it should land early.
 - Conditional includes (`includeIf`) in `config.rs`: t1305 46-47. The config unit may take it.
-- Long-running filter processes and conversion to the worktree form in `convert.rs`: t0021, t8010.
+- Long-running filter processes and conversion to the worktree form in `convert.rs`: t0021-conversion, then t8010-cat-file-filters.
 - Streaming of blobs that do not fit in memory: t1050 1.
 - Approximate dates (`approxidate`), refused by `date.rs`.
 - The reftable backend behind `refs/`, on which the `alt` and `next` profiles depend. It belongs to the update-ref unit.

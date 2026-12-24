@@ -17,6 +17,9 @@ pub struct Suite {
     pub lane: char,
     pub row: String,
     pub disposition: Disposition,
+    /// For work that no command owns: the modules, and other files by path, that this script's
+    /// unit may write beside those of the landed commands it calls.
+    pub owns: Vec<String>,
 }
 
 pub type Suites = BTreeMap<String, Suite>;
@@ -112,15 +115,19 @@ pub fn load_suites(path: &Path) -> Result<Suites, String> {
     let mut suites = Suites::new();
     let text = read(path)?;
     for (line, fields) in rows(&text) {
+        let (fields, owns) = match fields[..] {
+            [ref fields @ .., owns] if fields.len() == 5 => (fields, owns.split(',').map(str::to_owned).collect()),
+            ref fields => (fields, Vec::new()),
+        };
         let [script, lane, row, disposition, note] = fields[..] else {
-            return Err(format!("{}:{line}: expected 5 columns", path.display()));
+            return Err(format!("{}:{line}: expected 5 or 6 columns", path.display()));
         };
         let at = |e: String| format!("{}:{line}: {e}", path.display());
         let disposition = Disposition::parse(disposition).map_err(at)?;
         if disposition != Disposition::Required && note.is_empty() {
             return Err(format!("{}:{line}: {script} needs a reason", path.display()));
         }
-        let suite = Suite { lane: parse_lane(lane).map_err(at)?, row: row.to_owned(), disposition };
+        let suite = Suite { lane: parse_lane(lane).map_err(at)?, row: row.to_owned(), disposition, owns };
         if suites.insert(script.to_owned(), suite).is_some() {
             return Err(format!("{}:{line}: {script} is listed twice", path.display()));
         }
