@@ -2,7 +2,7 @@
 //!
 //! Paths, ref names, config values and messages are bytes, never lossy UTF-8. Nothing
 //! here prints, exits, reads the process environment or keeps global state, except the list
-//! of temporary files a signal must remove.
+//! of temporary files a signal must remove, and the trace of this process.
 
 pub mod attributes;
 pub mod commit_object;
@@ -38,6 +38,7 @@ pub mod repository;
 pub mod stripspace;
 pub mod tree;
 pub mod system;
+pub mod trace2;
 pub mod url;
 pub mod wildmatch;
 pub mod zlib;
