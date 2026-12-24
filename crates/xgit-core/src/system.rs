@@ -1,9 +1,10 @@
 //! What only the C library can answer on every platform: the account database, name
-//! resolution and the local time zone. The one module with `unsafe` code; each block is a
-//! single call whose inputs and outputs are owned here.
-#![allow(unsafe_code, reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime and mktime have no safe equivalent")]
+//! resolution, the local time zone and character encodings. The one module with `unsafe` code;
+//! each block is a single call whose inputs and outputs are owned here.
+#![allow(unsafe_code, reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime, mktime and iconv have no safe equivalent")]
 
 use std::ffi::{CStr, CString};
+use std::io;
 use std::mem::MaybeUninit;
 use std::ptr;
 
@@ -198,9 +199,94 @@ pub fn from_local_time(time: &LocalTime) -> Option<i64> {
     (epoch != -1).then_some(epoch)
 }
 
+// The `libc` crate has these too, but deprecates them.
+#[cfg_attr(target_vendor = "apple", link(name = "iconv"))]
+unsafe extern "C" {
+    fn iconv_open(to: *const libc::c_char, from: *const libc::c_char) -> *mut libc::c_void;
+    fn iconv(
+        descriptor: *mut libc::c_void,
+        input: *mut *mut libc::c_char,
+        input_left: *mut libc::size_t,
+        output: *mut *mut libc::c_char,
+        output_left: *mut libc::size_t,
+    ) -> libc::size_t;
+    fn iconv_close(descriptor: *mut libc::c_void) -> libc::c_int;
+}
+
+/// A conversion between two character encodings, as the C library's `iconv` does it.
+#[derive(Debug)]
+pub struct Iconv(*mut libc::c_void);
+
+impl Iconv {
+    /// `None` if the C library does not know one of the encodings.
+    pub fn open(from: &[u8], to: &[u8]) -> Option<Self> {
+        let from = CString::new(from).ok()?;
+        let to = CString::new(to).ok()?;
+        // SAFETY: both names are NUL-terminated and valid for the call.
+        let descriptor = unsafe { iconv_open(to.as_ptr(), from.as_ptr()) };
+        (descriptor as isize != -1).then_some(Self(descriptor))
+    }
+
+    /// Converts a whole text. `None` if it is not valid in its encoding, ends within a character,
+    /// or cannot be written in the other encoding. An encoding with shift states is left in the
+    /// last one, as upstream does.
+    pub fn convert(&mut self, text: &[u8]) -> Option<Vec<u8>> {
+        // No encoding needs this many bytes for one; the limit ends the loop in any case.
+        let limit = text.len().checked_mul(64)?.checked_add(64)?;
+        let mut capacity = text.len().checked_add(32)?;
+        loop {
+            // SAFETY: the descriptor is open, and null pointers ask for its initial state.
+            unsafe { iconv(self.0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) };
+            let mut output = vec![0_u8; capacity];
+            let mut input = text.as_ptr().cast::<libc::c_char>().cast_mut();
+            let mut input_left = text.len();
+            let mut end = output.as_mut_ptr().cast::<libc::c_char>();
+            let mut output_left = output.len();
+            // SAFETY: the descriptor is open. `input` and `end` point to as many bytes as the
+            // lengths beside them say, in two buffers that outlive the call, and `iconv` only
+            // reads the first.
+            let result = unsafe {
+                iconv(self.0, &raw mut input, &raw mut input_left, &raw mut end, &raw mut output_left)
+            };
+            if result != usize::MAX {
+                output.truncate(output.len().checked_sub(output_left)?);
+                return (input_left == 0).then_some(output);
+            }
+            // Starting over with more room avoids the C libraries that cannot resume.
+            if io::Error::last_os_error().raw_os_error() != Some(libc::E2BIG) || capacity >= limit {
+                return None;
+            }
+            capacity = capacity.checked_mul(2)?.min(limit);
+        }
+    }
+}
+
+impl Drop for Iconv {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor came from `iconv_open` and is closed once.
+        unsafe { iconv_close(self.0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_changes_its_encoding_or_is_refused() {
+        let convert = |from: &str, to: &str, text: &[u8]| Iconv::open(from.as_bytes(), to.as_bytes())?.convert(text);
+        assert_eq!(convert("ISO-8859-1", "UTF-8", b"\xe9"), Some("é".into()));
+        assert_eq!(convert("UTF-8", "UTF-16LE", "aé".as_bytes()), Some(b"a\0\xe9\0".to_vec()));
+        assert_eq!(convert("UTF-8", "UTF-32BE", &b"x".repeat(1000)), Some(b"\0\0\0x".repeat(1000)));
+        assert_eq!(convert("UTF-8", "UTF-16BE", b""), Some(Vec::new()));
+        assert_eq!(convert("UTF-8", "UTF-16LE", b"\xff"), None);
+        assert_eq!(convert("UTF-16LE", "UTF-8", b"abc"), None);
+        assert_eq!(convert("no-such-encoding", "UTF-8", b"a"), None);
+        assert_eq!(convert("UTF-8\0", "UTF-8", b"a"), None);
+        let mut converter = Iconv::open(b"UTF-16LE", b"UTF-8").unwrap();
+        assert_eq!(converter.convert(b"a"), None);
+        assert_eq!(converter.convert(b"a\0"), Some(b"a".to_vec()));
+    }
 
     #[test]
     fn the_running_user_and_host_have_names() {
