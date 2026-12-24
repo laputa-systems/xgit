@@ -30,6 +30,13 @@ pub mod zlib;
 
 pub use error::{Error, Result};
 
+/// The upstream release whose behavior xgit implements. Protocol agents report it.
+pub const COMPATIBLE_WITH: &str = "2.98.0";
+
+/// What `git version` prints after its first two words. Upstream `git_version_string`, which is
+/// also the default signature of patches and the version in traces.
+pub const VERSION: &str = concat!("2.98.0 (xgit ", env!("CARGO_PKG_VERSION"), ")");
+
 /// Whether this is the Git 3.0 preview. Upstream decides the same way, when it is compiled:
 /// `#ifdef WITH_BREAKING_CHANGES` becomes `if BREAKING_CHANGES`.
 pub const BREAKING_CHANGES: bool = cfg!(feature = "breaking-changes");

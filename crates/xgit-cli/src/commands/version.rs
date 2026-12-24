@@ -1,12 +1,9 @@
 use std::ffi::OsString;
 
-use xgit_core::Result;
+use xgit_core::{Result, VERSION};
 
 use crate::context::Context;
 use crate::options::{Opt, Rules, Syntax};
-
-/// The upstream release whose behavior xgit implements.
-const COMPATIBLE_WITH: &str = "2.98.0";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Id {
@@ -22,7 +19,7 @@ static SYNTAX: Syntax<Id> = Syntax {
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
     let build_options = parsed.events.last().is_some_and(|event| !event.negated);
-    let mut text = format!("git version {COMPATIBLE_WITH} (xgit {})\n", env!("CARGO_PKG_VERSION"));
+    let mut text = format!("git version {VERSION}\n");
     if build_options {
         text.push_str(&format!(
             "cpu: {}\n\
