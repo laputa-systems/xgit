@@ -13,6 +13,7 @@ mod get_tar_commit_id;
 mod hash_object;
 mod sh_i18n_envsubst;
 mod stripspace;
+mod update_index;
 mod var;
 mod url_parse;
 mod version;
@@ -29,6 +30,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("hash-object", hash_object::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("stripspace", stripspace::run),
+    ("update-index", update_index::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("version", version::run),
