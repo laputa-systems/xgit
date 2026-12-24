@@ -26,33 +26,31 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Progress as trace2 regions (t5316).
 - Fetching a missing object from the promisor remote. xgit refuses, which ends t5702 at case 37 and hides the 52 cases after it. It needs `fetch`.
 - `extensions.objectStorage` (t0001 97 and 102, t5601 20, 21, 25 and 26, t7427 6): xgit refuses such repositories.
-- `--git-completion-helper`, which shell completion asks of every command (t9902, conditional). It belongs in `options.rs`, once for all.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
 
 **Decisions for the owner:**
 
-- t5584 9 is skipped unless `git version --build-options` names a libcurl version. xgit has no libcurl and does not claim one. The case needs a waiver, or its behavior a test of our own.
-- 47 scripts are still `conditional` in `conformance/suites.tsv`, because the census found no caller. Each needs a yes or no before G6.
+- Which consumer moves to git-build 2.98.0 next. ssh-build was the first ([#59](https://github.com/laputa-systems/ssh-build/pull/59)); it uses Git only in its end-to-end test. A consumer that expects `git` at the top of the archive has to look in `bin/` now.
 
 **Not done yet:**
 
-- G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); moving consumers to it needs the owner's approval.
+- G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); ssh-build uses it, and moving the other consumers needs the owner's approval.
 - A full sweep of the tree that merged the foundation lanes. Until `make sweep` has run, `conformance/debt/` marks those commands as not in a full run yet.
 - The defect review of the foundation lanes covered refs, reftable, the index, index-pack, conversion, `run_command`, `compat_object` and `system.rs`. Still to review: `odb/`, `pack.rs`, `packidx.rs`, `object_name`, config reading, `trace2`, the small core modules, and the commands in `xgit-cli`.
 - Baselines: `next` on macOS, `alt` and `next` on Linux arm64, and everything on amd64.
 - Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
-  - Measure on Linux: `make linux LINUX_RUN='baseline t6120 t7510 t9210'`. Until then the 19 listed cases (`format-rev` in t6120, `scalar diagnose` in t9210) still count there. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
+  - Measure on Linux: `make linux LINUX_RUN='baseline t5802 t6120 t6429 t7510 t9210 x5584'`. Until then the 19 cases listed for t6120 (`format-rev`) and t9210 (`scalar diagnose`) still count there, as do those for t6429 and t5802; add both to the run. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
   - These cases stay required, and a command in scope reaches the same behavior. Each group needs a test of our own through that command. The replacements marked * were tried with upstream; the others are read from its source.
     - `ext::` for ref namespaces, t5509 2, 3, 5-11 and 15: `--upload-pack='git --namespace=x upload-pack'` and `--receive-pack='git --namespace=x receive-pack'`, with `-c transfer.hideRefs=...` inside the quotes, because a local connection drops the client's `-c`.*
-    - `ext::` as a `connect` helper, t5802 2-5: a `git-remote-NAME` script on `PATH` that offers `connect`.* This needs third-party remote helpers, which are undecided (t5801 is conditional).
+    - `ext::` as a `connect` helper, t5802 2-5: a `git-remote-NAME` script on `PATH` that offers `connect`.* This needs third-party remote helpers (t5801).
     - `ext::` for protocol policy, t5814 3-27: t5810, t5812 and t5813 run the same cases over file, http and ssh. Only the default of `never` for ext is its own, and xgit has no ext to allow.
     - `ext::` in submodules, t5815 3-8: ssh with `protocol.ssh.allow=user`, which `submodule update` refuses and `GIT_ALLOW_PROTOCOL=ssh` allows.*
     - `verify-commit` for OpenPGP checks, t7510 3-9, 11-15, 25, 27 and 29, t6050 33 and 34, and the signature cases that t6300 and t1461 share: `log --format=%G?%GG%GT` and `show --show-signature` for the result, `verify-tag` with `--raw` and `gpg.minTrustLevel` for the exit status.
     - `bugreport` as a probe of `hook_exists`, t1800 41 and 42: a push to a repository whose `receive-pack` hooks are disabled, and `prepare-commit-msg` in the sequencer, ask the same function. Not tried yet.
     - `replay` after `backfill`, t5620 23: `merge-tree --write-tree --merge-base=...` in the same partial clone.*
     - `http-fetch` for trace2 in a dashed command, t0211 14: t0211 13 checks the same with `remote-http`.
-  - No command in scope reaches these; the owner has to bring the command back or give them up:
-    - `replay` for rename caching across picks, t6429 1-9, 11 and 12. Upstream's sequencer drops the cache after each pick, and `merge-tree` starts every merge without one. Case 10 uses `rebase` and is not affected.
+  - No command in scope reaches these, and they are given up in `excluded-cases.tsv`:
+    - `replay` for rename caching across picks, t6429 1-9, 11 and 12. Upstream's sequencer drops the cache after each pick, and `merge-tree` starts every merge without one. Case 10 uses `rebase` and stays required.
     - `%G` and `%V` of `ext::` with `git daemon --inetd`, t5802 7 and 8. Both sides are excluded commands.
   - Not a matter of single cases: t0012 and t1517 make one case per command that `git --list-cmds` prints, so xgit's shorter list changes their shape and none of their cases count. t0014 10 expects a usage text from `interpret-trailers` and `diagnose`.
   - Nothing to do: t3427 names `filter-branch` only in a comment, and `request-pull` in t7006 70-74 needs a terminal, which no measured platform offers, so those cases are in no baseline.

@@ -146,7 +146,7 @@ replace	builtin/replace.c	-	conditional scope; see commands.tsv
 sparse	sparse-index.c builtin/sparse-checkout.c	sparse_checkout.rs	conditional scope; see commands.tsv
 bisect-cmd	builtin/bisect.c	-	conditional scope; see commands.tsv
 notes	notes.c notes-merge.c	notes/	conditional scope; see commands.tsv
-gpg	gpg-interface.c	signing.rs	conditional scope; see commands.tsv
+gpg	gpg-interface.c	signing.rs	making and checking OpenPGP and SSH signatures through gpg and ssh-keygen
 daemon	daemon.c	-	conditional scope; see commands.tsv
 fsmonitor	fsmonitor.c builtin/fsmonitor--daemon.c	fsmonitor.rs	conditional scope; see commands.tsv
 history	builtin/history.c	-	conditional scope; see commands.tsv

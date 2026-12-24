@@ -66,7 +66,7 @@ Two passes over about 139 local fleet repositories: a static scan of argv writte
 - fast-import, fast-export, format-patch, am, range-diff, bisect, notes, verify-tag, credential-store and signed commits with OpenPGP have callers.
 - Replace refs and grafts, sparse checkout and index, and split index have callers in tests of tools that must handle repositories in those states. The CI checkout action also runs `sparse-checkout disable` on every checkout.
 - `core.fsmonitor` has callers as a hook program and, on macOS, as the built-in daemon.
-- What stays `conditional` has no caller in either pass. Its row says what was looked for. That is not proof of absence, and the owner decides it. The score reports it as undecided scope, never as done.
+- What had no caller in either pass was decided case by case; [the exclusions](#explicit-exclusions-or-conditional-expansion) say how. No caller found is not proof of absence. A script that is `conditional` again would count as undecided scope, never as done.
 
 **Features the trace showed beyond the rows above:** hooks from configuration (`hook.<name>.command` and `.event`), `GIT_ALLOW_PROTOCOL`, `GIT_LITERAL_PATHSPECS`, `GIT_CONFIG_COUNT`, `GIT_QUARANTINE_PATH` with alternate object directories, `includeIf` with `gitdir` and `hasconfig`, `extensions.worktreeConfig`, `http.<url>.extraHeader`, and `fetch.unpackLimit` and `receive.unpackLimit`. Nearly all live checkouts are partial clones with commit-graph chains and `.rev` files; most have cruft packs and about half a multi-pack-index. None is shallow, sparse or reftable.
 
@@ -84,8 +84,14 @@ Use pinned Git Documentation/BreakingChanges.adoc and its WITH_BREAKING_CHANGES 
 
 ## Explicit exclusions or conditional expansion
 
-Windows, GUI/Tcl/Tk, Gitweb, CVS/SVN/P4 bridges, email send/IMAP, gettext/localization, Perl/Python runtime, dumb HTTP push, FTP, NTLM, HTTP/2, LFS implementation (external helper if required), external third-party Git implementation, arbitrary legacy remote helpers.
+Windows, GUI/Tcl/Tk, Gitweb, CVS/SVN/P4 bridges, email send/IMAP, gettext/localization, Perl/Python runtime, dumb HTTP push, FTP, NTLM, HTTP/2, LFS implementation (external helper if required), external third-party Git implementation.
 
 The census found no caller for 16 commands, and the owner excluded them on 2026-12-24: interpret-trailers, verify-commit, credential-cache with its daemon, daemon, filter-branch, history, replay, difftool, mergetool, bugreport, diagnose, format-rev, request-pull, remote-ext and remote-fd. xgit refuses each with `xgit: unsupported: command <name>` and status 128. The library behind a command stays in scope where another command needs it: trailers for `commit --trailer`, OpenPGP checks for verify-tag and `log --show-signature`.
 
-The census found no caller for these either, but they are options and formats, not commands. They stay **conditional** until the owner decides, not presumed absent: SSH signatures, signed push and `--verify-signatures`, notes merge and prune, uncommon am and format-patch options, bundle-uri, and `git://` remotes. Advanced Scalar modes and reftable compaction variants wait on the shipped-contract audit. If used, add exact supported variants and tests; otherwise publish refusal and approved scope. External helpers may be invoked only for documented non-Git boundary, not to implement Git functionality. No production deployment until all applicable rows pass.
+The census found no caller for some options and formats either. They were decided on 2026-12-24, with the owner's approval, and no script is undecided now:
+
+- **Required**, because the machinery is in scope anyway and data, configuration or a hand-typed command can reach them: SSH signatures, `--verify-signatures`, `--gpg-sign` of rebase, cherry-pick and revert, the uncommon am and format-patch options, `notes prune`, `rev-list --sparse`, note and signature commands in fast-import streams, `git://` remotes as a client, third-party remote helpers (t5802 needs their `connect`), and the shell prompt script, which only calls commands in scope.
+- **Excluded**, so xgit must refuse them explicitly: `notes merge`, bundle-uri, `push --signed` and push certificates in receive-pack, `fast-export --anonymize`, `pack-redundant` and `web--browse`. An empty `fetch.bundleURI`, which is in use, must still work.
+- **Excluded** as tests: scripts that check only upstream's `test-tool` (t0019, t0040, t0052, t0066, t0067, t0071, t0080, t0095), t0450, which wants `-h` to equal upstream documentation and so to promise options that xgit refuses, and t9902, the completion scripts from `contrib`, which git-build does not ship.
+
+Advanced Scalar modes and reftable compaction variants wait on the shipped-contract audit. If used, add exact supported variants and tests; otherwise publish refusal and approved scope. External helpers may be invoked only for documented non-Git boundary, not to implement Git functionality. No production deployment until all applicable rows pass.

@@ -16,7 +16,6 @@ t4013-diff-various	139-152,154-155	coordinator	upstream's helper programs report
 t4014-format-patch	89,197	coordinator	upstream's helper programs report a version without xgit
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
 t5500-fetch-pack	377-378	pack-objects	index-pack repacks objects from a promisor
-t5584-http-429-retry	9	owner	needs a libcurl version, which xgit does not have
 t5601-clone	20-21,25-26	coordinator	extensions.objectStorage, in repository.rs
 t5616-partial-clone	15,17,20,23,45,49	fetch	fetching missing objects from the promisor remote
 t5702-protocol-v2	37-89	fetch	fetching missing objects from the promisor remote
@@ -29,4 +28,3 @@ t7527-builtin-fsmonitor	1-4,7-70	fsmonitor--daemon	the file system monitor
 t7528-signed-commit-ssh	1,4	verify-tag	signing, in module gpg
 t8007-cat-file-textconv	11-12	diff	textconv drivers, in module userdiff
 t9210-scalar	7	fsmonitor--daemon	the file system monitor
-t9902-completion	235,242-248,250-252	coordinator	--git-completion-helper, in options.rs

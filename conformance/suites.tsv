@@ -15,11 +15,11 @@ t0013-sha1dc	A	S03	required
 t0014-alias	B	S02	required	
 t0017-env-helper	I	S01	required	
 t0018-advice	I	S01	required	
-t0019-json-writer	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
+t0019-json-writer	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
 t0020-crlf	C	S08	required	
 t0021-conversion	C	S08	required	
 t0022-crlf-rename	C	S08	required	
-t0023-crlf-am	E	S09	conditional	no caller found by source scan or trace: am --keep-cr
+t0023-crlf-am	E	S09	required	
 t0024-crlf-archive	C	S08	required	
 t0025-crlf-renormalize	C	S08	required	
 t0026-eol-config	C	S08	required	
@@ -31,28 +31,28 @@ t0031-lockfile-pid	I	S01	required
 t0033-safe-directory	B	S01	required	
 t0034-root-safe-directory	B	S01	required	
 t0035-safe-bare-repository	B	S01	required	
-t0040-parse-options	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
+t0040-parse-options	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
 t0041-usage	I	S01	required	
 t0050-filesystem	B	S01	required	
 t0051-windows-named-pipe	I	S01	excluded	Windows only: surface.md exclusion
-t0052-simple-ipc	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
+t0052-simple-ipc	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
 t0055-beyond-symlinks	B	S01	required	
 t0056-git-C	B	S01	required	
 t0060-path-utils	C	S07	required	
 t0061-run-command	H	S01	required	
 t0062-revision-walking	D	S06	required	
-t0066-dir-iterator	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
-t0067-parse_pathspec_file	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
+t0066-dir-iterator	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
+t0067-parse_pathspec_file	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
 t0068-for-each-repo	B	S02	required	
 t0070-fundamental	H	S01	required	
-t0071-sort	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
-t0080-unit-test-output	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
+t0071-sort	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
+t0080-unit-test-output	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
 t0081-find-pack	A	S03	required	
 t0090-cache-tree	C	S07	required	
 t0091-bugreport	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: bugreport
 t0092-diagnose	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: diagnose
 t0093-verify-cache-df-gap	C	S07	required	
-t0095-bloom	H	S01	conditional	git runs only in the setup: every checked result is upstream test-tool output
+t0095-bloom	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
 t0100-previous	D	S06	required	
 t0101-at-syntax	D	S06	required	
 t0200-gettext-basic	I	S18	excluded	gettext and localization: surface.md exclusion
@@ -70,7 +70,7 @@ t0302-credential-store	F	S12	required
 t0303-credential-external	F	S12	required	
 t0410-partial-clone	G	S17	required	
 t0411-clone-from-partial	G	S17	required	
-t0450-txt-doc-vs-help	I	S18	conditional	no caller found by source scan or trace: compares upstream documentation with -h output
+t0450-txt-doc-vs-help	I	S18	excluded	owner approval 2026-12-24: -h must equal upstream documentation, so it would promise options that xgit refuses
 t0500-progress-display	I	S01	required	
 t0600-reffiles-backend	B	S05	required	
 t0601-reffiles-pack-refs	B	S05	required	
@@ -283,13 +283,13 @@ t3302-notes-index-expensive	D	S06	required
 t3303-notes-subtrees	D	S06	required	
 t3304-notes-mixed	D	S06	required	
 t3305-notes-fanout	D	S06	required	
-t3306-notes-prune	D	S06	conditional	no caller found by source scan or trace: notes prune
+t3306-notes-prune	D	S06	required	
 t3307-notes-man	D	S06	required	
-t3308-notes-merge	D	S06	conditional	no caller found by source scan or trace: notes merge
-t3309-notes-merge-auto-resolve	D	S06	conditional	no caller found by source scan or trace: notes merge
-t3310-notes-merge-manual-resolve	D	S06	conditional	no caller found by source scan or trace: notes merge
-t3311-notes-merge-fanout	D	S06	conditional	no caller found by source scan or trace: notes merge
-t3320-notes-merge-worktrees	D	S06	conditional	no caller found by source scan or trace: notes merge
+t3308-notes-merge	D	S06	excluded	owner approval 2026-12-24: no caller found by source scan or trace: notes merge
+t3309-notes-merge-auto-resolve	D	S06	excluded	owner approval 2026-12-24: no caller found by source scan or trace: notes merge
+t3310-notes-merge-manual-resolve	D	S06	excluded	owner approval 2026-12-24: no caller found by source scan or trace: notes merge
+t3311-notes-merge-fanout	D	S06	excluded	owner approval 2026-12-24: no caller found by source scan or trace: notes merge
+t3320-notes-merge-worktrees	D	S06	excluded	owner approval 2026-12-24: no caller found by source scan or trace: notes merge
 t3321-notes-stripspace	D	S06	required	
 t3400-rebase	E	S11	required	
 t3401-rebase-and-am-rename	E	S11	required	
@@ -323,7 +323,7 @@ t3431-rebase-fork-point	E	S11	required
 t3432-rebase-fast-forward	E	S11	required	
 t3433-rebase-across-mode-change	E	S11	required	
 t3434-rebase-i18n	E	S11	required	
-t3435-rebase-gpg-sign	E	S08	conditional	no caller found by source scan or trace: rebase --gpg-sign
+t3435-rebase-gpg-sign	E	S08	required	
 t3436-rebase-more-options	E	S11	required	
 t3437-rebase-fixup-options	E	S11	required	
 t3438-rebase-broken-files	E	S11	required	
@@ -348,7 +348,7 @@ t3510-cherry-pick-sequence	E	S11	required
 t3511-cherry-pick-x	E	S11	required	
 t3512-cherry-pick-submodule	E	S11	required	
 t3513-revert-submodule	E	S11	required	
-t3514-cherry-pick-revert-gpg	E	S08	conditional	no caller found by source scan or trace: cherry-pick and revert --gpg-sign
+t3514-cherry-pick-revert-gpg	E	S08	required	
 t3600-rm	C	S07	required	
 t3601-rm-pathspec-file	C	S07	required	
 t3602-rm-sparse-checkout	C	S07	required	
@@ -400,7 +400,7 @@ t4024-diff-optimize-common	E	S09	required
 t4025-hunk-header	E	S09	required	
 t4026-color	E	S09	required	
 t4027-diff-submodule	E	S09	required	
-t4028-format-patch-mime-headers	E	S09	conditional	no caller found by source scan or trace: format-patch --attach and format.headers
+t4028-format-patch-mime-headers	E	S09	required	
 t4029-diff-trailing-space	E	S09	required	
 t4030-diff-textconv	E	S09	required	
 t4031-diff-rewrite-binary	E	S09	required	
@@ -408,7 +408,7 @@ t4032-diff-inter-hunk-context	E	S09	required
 t4033-diff-patience	E	S09	required	
 t4034-diff-words	E	S09	required	
 t4035-diff-quiet	E	S09	required	
-t4036-format-patch-signer-mime	E	S09	conditional	no caller found by source scan or trace: format-patch --attach with a signature
+t4036-format-patch-signer-mime	E	S09	required	
 t4037-diff-r-t-dirs	E	S09	required	
 t4038-diff-combined	E	S09	required	
 t4039-diff-assume-unchanged	E	S09	required	
@@ -492,7 +492,7 @@ t4141-apply-too-large	E	S09	required
 t4150-am	E	S09	required	
 t4151-am-abort	E	S09	required	
 t4152-am-subjects	E	S09	required	
-t4153-am-resume-override-opts	E	S09	conditional	no caller found by source scan or trace: am options given again on resume
+t4153-am-resume-override-opts	E	S09	required	
 t4200-rerere	D	S06	required	
 t4201-shortlog	D	S06	required	
 t4202-log	D	S06	required	
@@ -513,13 +513,13 @@ t4216-log-bloom	G	S17	required
 t4217-log-limit	D	S06	required	
 t4218-log-graph-indentation	D	S06	required	
 t4219-log-follow-merge	D	S06	required	
-t4252-am-options	E	S09	conditional	no caller found by source scan or trace: am --directory, -p, -C and --reject
-t4253-am-keep-cr-dos	E	S09	conditional	no caller found by source scan or trace: am --keep-cr
+t4252-am-options	E	S09	required	
+t4253-am-keep-cr-dos	E	S09	required	
 t4254-am-corrupt	E	S09	required	
 t4255-am-submodule	E	S09	required	
-t4256-am-format-flowed	E	S09	conditional	no caller found by source scan or trace: format=flowed mail
-t4257-am-interactive	E	S09	conditional	no caller found by source scan or trace: am --interactive
-t4258-am-quoted-cr	E	S09	conditional	no caller found by source scan or trace: am --quoted-cr
+t4256-am-format-flowed	E	S09	required	
+t4257-am-interactive	E	S09	required	
+t4258-am-quoted-cr	E	S09	required	
 t4300-merge-tree	E	S11	required	
 t4301-merge-tree-write-tree	E	S11	required	
 t5000-tar-tree	F	S15	required	
@@ -553,7 +553,7 @@ t5319-multi-pack-index	G	S17	required
 t5320-delta-islands	G	S17	required	
 t5321-pack-large-objects	A	S04	required	
 t5322-pack-objects-sparse	C	S07	required	
-t5323-pack-redundant	G	S17	conditional	no caller found by source scan or trace: pack-redundant; removed in Git 3.0
+t5323-pack-redundant	G	S17	excluded	owner approval 2026-12-24: pack-redundant is an excluded command
 t5324-split-commit-graph	G	S17	required	
 t5325-reverse-index	A	S04	required	
 t5326-multi-pack-bitmaps	G	S17	required	
@@ -614,7 +614,7 @@ t5530-upload-pack-error	F	S13	required
 t5531-deep-submodule-push	I	S16	required	
 t5532-fetch-proxy	F	S13	required	
 t5533-push-cas	F	S14	required	
-t5534-push-signed	E	S08	conditional	no caller found by source scan or trace: push --signed
+t5534-push-signed	E	S08	excluded	owner approval 2026-12-24: no caller found by source scan or trace: push --signed
 t5535-fetch-push-symref	F	S14	required	
 t5536-fetch-conflicts	F	S14	required	
 t5537-fetch-shallow	F	S13	required	
@@ -637,7 +637,7 @@ t5553-set-upstream	F	S12	required
 t5554-noop-fetch-negotiator	F	S13	required	
 t5555-http-smart-common	F	S13	required	
 t5557-http-get	F	S13	required	
-t5558-clone-bundle-uri	F	S13	conditional	no caller found by source scan or trace: bundle-uri; the only setting seen is an empty fetch.bundleURI, which turns it off
+t5558-clone-bundle-uri	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
 t5559-http-fetch-smart-http2	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
 t5560-http-backend-noserver	F	S15	required	
 t5561-http-backend	F	S15	required	
@@ -650,7 +650,7 @@ t5567-one-time-script	F	S13	required
 t5570-git-daemon	F	S14	excluded	owner decision 2026-12-24: no caller found by source scan or trace: git daemon and git:// remotes
 t5571-pre-push-hook	F	S14	required	
 t5572-pull-submodule	I	S16	required	
-t5573-pull-verify-signatures	E	S08	conditional	no caller found by source scan or trace: pull --verify-signatures
+t5573-pull-verify-signatures	E	S08	required	
 t5574-fetch-output	F	S13	required	
 t5580-unc-paths	I	S01	excluded	Windows only: surface.md exclusion
 t5581-http-curl-verbose	F	S13	required	
@@ -686,14 +686,14 @@ t5703-upload-pack-ref-in-want	F	S13	required
 t5704-protocol-violations	F	S13	required	
 t5705-session-id-in-capabilities	F	S13	required	
 t5710-promisor-remote-capability	F	S13	required	
-t5730-protocol-v2-bundle-uri-file	F	S13	conditional	no caller found by source scan or trace: bundle-uri; the only setting seen is an empty fetch.bundleURI, which turns it off
-t5731-protocol-v2-bundle-uri-git	F	S13	conditional	no caller found by source scan or trace: bundle-uri; the only setting seen is an empty fetch.bundleURI, which turns it off
-t5732-protocol-v2-bundle-uri-http	F	S13	conditional	no caller found by source scan or trace: bundle-uri; the only setting seen is an empty fetch.bundleURI, which turns it off
-t5750-bundle-uri-parse	F	S13	conditional	no caller found by source scan or trace: bundle-uri; the only setting seen is an empty fetch.bundleURI, which turns it off
-t5801-remote-helpers	F	S14	conditional	no caller found by source scan or trace: a remote helper other than http and https
+t5730-protocol-v2-bundle-uri-file	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
+t5731-protocol-v2-bundle-uri-git	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
+t5732-protocol-v2-bundle-uri-http	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
+t5750-bundle-uri-parse	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
+t5801-remote-helpers	F	S14	required	
 t5802-connect-helper	F	S13	required	
 t5810-proto-disable-local	F	S13	required	
-t5811-proto-disable-git	F	S14	conditional	no caller found by source scan or trace: git daemon and git:// remotes
+t5811-proto-disable-git	F	S14	required	
 t5812-proto-disable-http	F	S13	required	
 t5813-proto-disable-ssh	F	S13	required	
 t5814-proto-disable-ext	F	S13	required	
@@ -730,7 +730,7 @@ t6099-merge-base-side-exhaustion	D	S06	required
 t6100-rev-list-in-order	D	S06	required	
 t6101-rev-parse-parents	D	S06	required	
 t6102-rev-list-unexpected-objects	D	S06	required	
-t6110-rev-list-sparse	C	S07	conditional	no caller found by source scan or trace: rev-list --sparse
+t6110-rev-list-sparse	C	S07	required	
 t6111-rev-list-treesame	D	S06	required	
 t6112-rev-list-filters-objects	D	S06	required	
 t6113-rev-list-bitmap-filters	D	S06	required	
@@ -804,7 +804,7 @@ t7010-setup	B	S01	required
 t7011-skip-worktree-reading	C	S07	required	
 t7012-skip-worktree-writing	C	S07	required	
 t7030-verify-tag	E	S08	required	
-t7031-verify-tag-signed-ssh	E	S08	conditional	no caller found by source scan or trace: gpg.format=ssh
+t7031-verify-tag-signed-ssh	E	S08	required	
 t7060-wtstatus	C	S07	required	
 t7061-wtstatus-ignore	C	S07	required	
 t7062-wtstatus-ignorecase	C	S07	required	
@@ -875,7 +875,7 @@ t7524-commit-summary	C	S07	required
 t7525-status-rename	C	S07	required	
 t7526-commit-pathspec-file	C	S07	required	
 t7527-builtin-fsmonitor	I	S18	required	
-t7528-signed-commit-ssh	E	S08	conditional	no caller found by source scan or trace: gpg.format=ssh
+t7528-signed-commit-ssh	E	S08	required	
 t7600-merge	E	S11	required	
 t7601-merge-pull-config	E	S11	required	
 t7602-merge-octopus-many	E	S11	required	
@@ -888,7 +888,7 @@ t7608-merge-messages	E	S11	required
 t7609-mergetool--lib	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: mergetool
 t7610-mergetool	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: mergetool
 t7611-merge-abort	E	S11	required	
-t7612-merge-verify-signatures	E	S08	conditional	no caller found by source scan or trace: merge --verify-signatures
+t7612-merge-verify-signatures	E	S08	required	
 t7614-merge-signoff	E	S11	required	
 t7615-diff-algo-with-mergy-operations	E	S09	required	
 t7700-repack	G	S17	required	
@@ -1000,14 +1000,14 @@ t9200-git-cvsexportcommit	I	S18	excluded	CVS bridge: surface.md exclusion
 t9210-scalar	G	S17	required	
 t9211-scalar-clone	G	S17	required	
 t9300-fast-import	G	S04	required	
-t9301-fast-import-notes	G	S04	conditional	no caller found by source scan or trace: fast-import note commands
+t9301-fast-import-notes	G	S04	required	
 t9302-fast-import-unpack-limit	G	S04	required	
 t9303-fast-import-compression	G	S04	required	
 t9304-fast-import-marks	G	S04	required	
-t9305-fast-import-signatures	E	S08	conditional	no caller found by source scan or trace: fast-import of signed commits
-t9306-fast-import-signed-tags	E	S08	conditional	no caller found by source scan or trace: fast-import of signed tags
+t9305-fast-import-signatures	E	S08	required	
+t9306-fast-import-signed-tags	E	S08	required	
 t9350-fast-export	G	S04	required	
-t9351-fast-export-anonymize	G	S04	conditional	no caller found by source scan or trace: fast-export --anonymize
+t9351-fast-export-anonymize	G	S04	excluded	owner approval 2026-12-24: no caller found by source scan or trace: fast-export --anonymize
 t9400-git-cvsserver-server	I	S18	excluded	CVS bridge: surface.md exclusion
 t9401-git-cvsserver-crlf	I	S18	excluded	CVS bridge: surface.md exclusion
 t9402-git-cvsserver-refs	I	S18	excluded	CVS bridge: surface.md exclusion
@@ -1058,7 +1058,8 @@ t9834-git-p4-file-dir-bug	I	S18	excluded	P4 bridge: surface.md exclusion
 t9835-git-p4-metadata-encoding-python2	I	S18	excluded	P4 bridge: surface.md exclusion
 t9836-git-p4-metadata-encoding-python3	I	S18	excluded	P4 bridge: surface.md exclusion
 t9850-shell	F	S15	required	
-t9901-git-web--browse	I	S18	conditional	no caller found by source scan or trace: web--browse
-t9902-completion	I	S18	conditional	no caller found by source scan or trace: git-completion; help --config-for-completion and --list-cmds are covered elsewhere
-t9903-bash-prompt	I	S18	conditional	no caller found by source scan or trace: git-prompt
+t9901-git-web--browse	I	S18	excluded	owner approval 2026-12-24: web--browse is an excluded command
+t9902-completion	I	S18	excluded	owner approval 2026-12-24: completion scripts from contrib, which git-build does not ship; no caller found
+t9903-bash-prompt	I	S18	required	
 t9904-url-parse	I	S18	required	
+x5584-http-retry-after-zero	F	S13	required	
