@@ -25,7 +25,9 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    weakened Rust tests, unbounded reads, writes before validation, and wrong provenance. Look hardest for
    private copies of a concept in `conformance/modules.tsv`: a lane that lacks a module writes a
    simplified one, its own cases pass, and the simplification is silent. Move such code to its module
-   before landing, or give the lane that module.
+   before landing, or give the lane that module. When a lane extends shared code, check that every
+   command got the new behavior: upstream tests a setting through one command, so a second reader or
+   writer beside the old one passes everything.
 5. `make land UNIT="x y"` merges the lanes, runs every check once on the merged tree, records the new
    score, pushes, and removes the worktrees and claims. If anything fails, `main` stays as it was.
    `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases

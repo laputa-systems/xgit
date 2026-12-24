@@ -1,5 +1,5 @@
-# implemented: cat-file check-mailmap check-ref-format commit-tree count-objects get-tar-commit-id hash-object ls-tree mktag mktree sh-i18n--envsubst stripspace unpack-file url-parse var version
-# not in a full run yet: cat-file check-mailmap check-ref-format commit-tree count-objects get-tar-commit-id ls-tree mktag mktree sh-i18n--envsubst unpack-file url-parse var
+# implemented: cat-file check-mailmap check-ref-format commit-tree count-objects get-tar-commit-id hash-object ls-tree mktag mktree sh-i18n--envsubst show-index stripspace unpack-file url-parse var version
+# not in a full run yet: cat-file check-mailmap check-ref-format commit-tree count-objects get-tar-commit-id ls-tree mktag mktree sh-i18n--envsubst show-index unpack-file url-parse var
 # script	failing
 t0001-init	97,102
 t0021-conversion	17-18,21,23-25

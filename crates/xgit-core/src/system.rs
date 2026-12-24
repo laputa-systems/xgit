@@ -1,7 +1,7 @@
 //! What only the C library can answer on every platform: the account database, name
 //! resolution and the local time zone. The one module with `unsafe` code; each block is a
 //! single call whose inputs and outputs are owned here.
-#![allow(unsafe_code, reason = "getpwuid_r, getaddrinfo, localtime_r and mktime have no safe equivalent")]
+#![allow(unsafe_code, reason = "getpwuid_r, getaddrinfo, localtime_r, strftime and mktime have no safe equivalent")]
 
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
@@ -107,6 +107,44 @@ pub fn to_local_time(epoch: i64) -> Option<LocalTime> {
     })
 }
 
+/// `strftime` for an instant in the local zone or in UTC. `None` when the instant has no
+/// calendar date, the format holds a NUL, or the C library still reports no result with a
+/// buffer of one mebibyte.
+pub fn format_time(epoch: i64, local: bool, format: &[u8]) -> Option<Vec<u8>> {
+    // The C library reports an empty result and a full buffer alike, so ask for one more byte.
+    let format = CString::new([format, b" "].concat()).ok()?;
+    let mut fields = MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for the call.
+    let result = unsafe {
+        if local {
+            libc::localtime_r(&raw const epoch, fields.as_mut_ptr())
+        } else {
+            libc::gmtime_r(&raw const epoch, fields.as_mut_ptr())
+        }
+    };
+    if result.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null result means every field was written.
+    let fields = unsafe { fields.assume_init() };
+    let mut buffer = vec![0_u8; 256];
+    loop {
+        // SAFETY: `buffer` is valid for writes of the length passed, `format` is NUL-terminated,
+        // and the zone name in `fields` belongs to the C library, which keeps it.
+        let length = unsafe {
+            libc::strftime(buffer.as_mut_ptr().cast(), buffer.len(), format.as_ptr(), &raw const fields)
+        };
+        if length > 0 {
+            buffer.truncate(length - 1);
+            return Some(buffer);
+        }
+        if buffer.len() >= 1 << 20 {
+            return None;
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
+}
+
 /// `mktime`, letting the C library decide whether daylight saving time applies.
 pub fn from_local_time(time: &LocalTime) -> Option<i64> {
     // SAFETY: `tm` is plain data; the zone name pointer is output only.
@@ -132,6 +170,14 @@ mod tests {
         assert!(account().is_some_and(|account| !account.name.is_empty()));
         assert!(!hostname().is_empty());
         assert_eq!(canonical_hostname(b"host\0name"), None);
+    }
+
+    #[test]
+    fn formatted_times_fill_any_length() {
+        assert_eq!(format_time(0, false, b"%Y-%m-%d %H:%M:%S"), Some(b"1970-01-01 00:00:00".to_vec()));
+        assert_eq!(format_time(0, false, b""), Some(Vec::new()));
+        assert_eq!(format_time(0, false, &b"%Y".repeat(1000)), Some(b"1970".repeat(1000)));
+        assert_eq!(format_time(0, false, b"%Y\0"), None);
     }
 
     #[test]
