@@ -1,15 +1,13 @@
 //! Parsing and printing dates: the exact parser behind `parse_date`, the native
 //! `<timestamp> <tz>` format and local timezone lookup.
 //!
-//! Exact parsing and printing follow upstream `date.c`. Approximate parsing (`approxidate`)
-//! is refused until it has its own faithful implementation.
+//! Exact parsing and printing follow upstream `date.c`. Local time conversion and
+//! `mktime` come from `system`, which asks the C library. Approximate parsing
+//! (`approxidate`) is refused until it has its own faithful implementation.
 
-use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::environment::Environment;
+use crate::system;
 use crate::{Error, Result};
 
 const TIMESTAMP_MAX: i64 = ((2100 - 1970) * 365 + 32) * 24 * 60 * 60 - 1;
@@ -168,34 +166,6 @@ fn civil_from_days(days: i64) -> (i64, i32, i32) {
     (y, m as i32, d as i32)
 }
 
-fn days_from_civil(year: i64, month: i32, day: i32) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (i64::from(month) + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn is_leap(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_in_month(year: i32, month: i32) -> i32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-fn epoch_year(epoch: i64) -> i64 {
-    civil_from_days(epoch.div_euclid(86_400)).0
-}
-
 /// Formats `<timestamp> <[+-]HHMM>`, as upstream `date_string`.
 pub fn date_string(timestamp: i64, offset_minutes: i32) -> Vec<u8> {
     let (sign, offset) = if offset_minutes < 0 {
@@ -215,14 +185,43 @@ pub fn current_time() -> i64 {
 }
 
 /// Today's timestamp and local timezone offset, as upstream `datestamp`.
-pub fn datestamp(environment: &Environment, now: i64) -> Vec<u8> {
-    let seconds = local_offset_seconds(environment, now).unwrap_or(0);
-    let minutes = (seconds / 60) as i32;
-    date_string(now, minutes)
+pub fn datestamp(now: i64) -> Vec<u8> {
+    let offset = tz_to_minutes(local_time_tzoffset(now));
+    date_string(now, offset)
+}
+
+/// Upstream `local_time_tzoffset`: the local timezone at `epoch`, in `[+-]HHMM` form.
+fn local_time_tzoffset(epoch: i64) -> i32 {
+    let Some(tm) = local_tm(epoch) else {
+        return 0;
+    };
+    let local_epoch = tm_to_epoch(&tm);
+    if local_epoch == -1 {
+        return 0;
+    }
+    let (eastwest, offset) = if local_epoch < epoch {
+        (-1, epoch - local_epoch)
+    } else {
+        (1, local_epoch - epoch)
+    };
+    minutes_to_tz((offset / 60) as i32) * eastwest
+}
+
+fn local_tm(epoch: i64) -> Option<Tm> {
+    let local = system::to_local_time(epoch)?;
+    Some(Tm {
+        year: local.year.checked_sub(1900)?,
+        mon: local.month.checked_sub(1)?,
+        mday: local.day,
+        hour: local.hour,
+        min: local.minute,
+        sec: local.second,
+        wday: local.weekday,
+    })
 }
 
 /// Upstream `parse_date_basic`: returns the UTC timestamp and offset in minutes.
-pub fn parse_date_basic(environment: &Environment, date: &[u8]) -> Option<(i64, i32)> {
+pub fn parse_date_basic(date: &[u8]) -> Option<(i64, i32)> {
     let mut tm = Tm::empty();
     let mut offset: i32 = -1;
     let mut tm_gmt = false;
@@ -257,7 +256,7 @@ pub fn parse_date_basic(environment: &Environment, date: &[u8]) -> Option<(i64, 
     }
 
     if offset == -1 {
-        let temp_time = mktime_local(environment, &tm)?;
+        let temp_time = mktime_local(&tm)?;
         if timestamp > temp_time {
             offset = ((timestamp - temp_time) / 60) as i32;
         } else {
@@ -280,13 +279,13 @@ pub fn parse_date_basic(environment: &Environment, date: &[u8]) -> Option<(i64, 
 }
 
 /// Upstream `parse_date`: the result is the native `<timestamp> <tz>` text.
-pub fn parse_date(environment: &Environment, date: &[u8]) -> Option<Vec<u8>> {
-    let (timestamp, offset) = parse_date_basic(environment, date)?;
+pub fn parse_date(date: &[u8]) -> Option<Vec<u8>> {
+    let (timestamp, offset) = parse_date_basic(date)?;
     Some(date_string(timestamp, offset))
 }
 
 /// Approximate date parsing is not implemented yet.
-pub fn parse_approxidate(_environment: &Environment, _date: &[u8]) -> Result<i64> {
+pub fn parse_approxidate(_date: &[u8]) -> Result<i64> {
     Err(Error::unsupported("approximate date parsing"))
 }
 
@@ -665,430 +664,37 @@ fn match_object_header_date(date: &[u8]) -> Option<(i64, i32)> {
     Some((i64::try_from(stamp).ok()?, minutes))
 }
 
-fn mktime_local(environment: &Environment, tm: &Tm) -> Option<i64> {
-    let fields = tm_to_epoch(tm);
-    if fields < 0 {
-        return None;
-    }
-    let mut guess = fields;
-    for _ in 0..3 {
-        let offset = local_offset_seconds(environment, guess).unwrap_or(0);
-        let next = fields - offset;
-        if next == guess {
-            break;
-        }
-        guess = next;
-    }
-    // The returned value must correspond to local wall clock time; recompute once more.
-    let offset = local_offset_seconds(environment, guess).unwrap_or(0);
-    let result = fields - offset;
-    let check = local_offset_seconds(environment, result).unwrap_or(0);
-    Some(fields - check)
-}
-
-/// Seconds east of UTC at `epoch` for the process timezone.
-fn local_offset_seconds(environment: &Environment, epoch: i64) -> Option<i64> {
-    let tz = environment.get("TZ");
-    match tz {
-        Some(value) => {
-            let mut bytes = value.as_bytes();
-            if let Some(rest) = bytes.strip_prefix(b":") {
-                bytes = rest;
-            }
-            if bytes.is_empty() {
-                return Some(0);
-            }
-            if let Some(data) = zone_file(bytes)
-                && let Some(zone) = parse_tzif(&data)
-            {
-                return zone.offset_at(epoch);
-            }
-            if let Some(posix) = PosixTz::parse(bytes) {
-                return Some(posix.offset_at(epoch));
-            }
-            None
-        }
-        None => {
-            let data = std::fs::read("/etc/localtime").ok()?;
-            let zone = parse_tzif(&data)?;
-            zone.offset_at(epoch)
-        }
-    }
-}
-
-fn zone_file(name: &[u8]) -> Option<Vec<u8>> {
-    if name.starts_with(b"/") {
-        let path = PathBuf::from(OsString::from_vec(name.to_vec()));
-        return std::fs::read(path).ok();
-    }
-    for base in ["/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"] {
-        let mut path = OsString::from(base);
-        path.push(OsStr::from_bytes(name));
-        if let Ok(data) = std::fs::read(PathBuf::from(path)) {
-            return Some(data);
-        }
-    }
-    None
-}
-
-struct Zone {
-    transitions: Vec<i64>,
-    indices: Vec<u8>,
-    offsets: Vec<(i32, bool)>,
-    footer: Option<PosixTz>,
-}
-
-struct Block {
-    end: usize,
-    transitions: Vec<i64>,
-    indices: Vec<u8>,
-    offsets: Vec<(i32, bool)>,
-}
-
-fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    let bytes: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
-}
-
-fn parse_tzif_block(data: &[u8], header: usize, width: usize) -> Option<Block> {
-    if data.get(header..header + 4)? != b"TZif" {
-        return None;
-    }
-    let isut = be_u32(data, header + 20)? as usize;
-    let isstd = be_u32(data, header + 24)? as usize;
-    let leap = be_u32(data, header + 28)? as usize;
-    let time_count = be_u32(data, header + 32)? as usize;
-    let type_count = be_u32(data, header + 36)? as usize;
-    let char_count = be_u32(data, header + 40)? as usize;
-    if type_count == 0 {
-        return None;
-    }
-    let mut position = header + 44;
-    let mut transitions = Vec::with_capacity(time_count);
-    for _ in 0..time_count {
-        let bytes = data.get(position..position + width)?;
-        let value = if width == 4 {
-            i64::from(i32::from_be_bytes(bytes.try_into().ok()?))
-        } else {
-            i64::from_be_bytes(bytes.try_into().ok()?)
-        };
-        transitions.push(value);
-        position += width;
-    }
-    let indices = data.get(position..position + time_count)?.to_vec();
-    position += time_count;
-    let mut offsets = Vec::with_capacity(type_count);
-    for _ in 0..type_count {
-        let bytes = data.get(position..position + 6)?;
-        let offset = i32::from_be_bytes(bytes[..4].try_into().ok()?);
-        let is_dst = bytes[4] != 0;
-        offsets.push((offset, is_dst));
-        position += 6;
-    }
-    position = position
-        .checked_add(char_count)?
-        .checked_add(leap.checked_mul(width + 4)?)?
-        .checked_add(isstd)?
-        .checked_add(isut)?;
-    if position > data.len() {
-        return None;
-    }
-    Some(Block { end: position, transitions, indices, offsets })
-}
-
-fn parse_tzif(data: &[u8]) -> Option<Zone> {
-    if data.len() < 44 || data.get(..4)? != b"TZif" {
-        return None;
-    }
-    let version = data[4];
-    let first = parse_tzif_block(data, 0, 4)?;
-    let (block, footer) = if version >= b'2' {
-        let second = parse_tzif_block(data, first.end, 8)?;
-        let mut position = second.end;
-        let footer = if data.get(position) == Some(&b'\n') {
-            position += 1;
-            let end = data[position..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(data.len(), |relative| position + relative);
-            PosixTz::parse(&data[position..end])
-        } else {
-            None
-        };
-        (second, footer)
-    } else {
-        (first, None)
+fn mktime_local(tm: &Tm) -> Option<i64> {
+    let time = system::LocalTime {
+        year: tm.year.checked_add(1900)?,
+        month: tm.mon.checked_add(1)?,
+        day: tm.mday,
+        hour: tm.hour,
+        minute: tm.min,
+        second: tm.sec,
+        weekday: 0,
     };
-    Some(Zone {
-        transitions: block.transitions,
-        indices: block.indices,
-        offsets: block.offsets,
-        footer,
-    })
+    system::from_local_time(&time)
 }
 
-impl Zone {
-    fn offset_at(&self, epoch: i64) -> Option<i64> {
-        if self.offsets.is_empty() {
-            return None;
-        }
-        if self.transitions.is_empty() {
-            if let Some(footer) = &self.footer {
-                return Some(footer.offset_at(epoch));
-            }
-            let index = self.offsets.iter().position(|&(_, dst)| !dst).unwrap_or(0);
-            return Some(i64::from(self.offsets[index].0));
-        }
-        let last = *self.transitions.last()?;
-        if epoch > last
-            && let Some(footer) = &self.footer
-        {
-            return Some(footer.offset_at(epoch));
-        }
-        let after = self.transitions.partition_point(|&transition| transition <= epoch);
-        if after == 0 {
-            let index = self.offsets.iter().position(|&(_, dst)| !dst).unwrap_or(0);
-            return Some(i64::from(self.offsets[index].0));
-        }
-        let type_index = usize::from(*self.indices.get(after - 1)?);
-        self.offsets.get(type_index).map(|&(offset, _)| i64::from(offset))
-    }
-}
-
-struct PosixTz {
-    std_offset: i64,
-    dst: Option<DstRule>,
-}
-
-struct DstRule {
-    dst_offset: i64,
-    start: Rule,
-    end: Rule,
-}
-
-enum Rule {
-    MonthWeekDay { month: i32, week: i32, day: i32, time: i64 },
-    Julian1 { day: i32, time: i64 },
-    Julian0 { day: i32, time: i64 },
-}
-
-impl Rule {
-    fn epoch(&self, year: i32, base_offset: i64) -> i64 {
-        match self {
-            Self::MonthWeekDay { month, week, day, time } => {
-                let first_days = days_from_civil(i64::from(year), *month, 1);
-                let first_wday = (first_days + 4).rem_euclid(7) as i32;
-                let mut dom = 1 + (day - first_wday).rem_euclid(7) + (week - 1) * 7;
-                let limit = days_in_month(year, *month);
-                if *week == 5 && dom > limit {
-                    dom -= 7;
-                }
-                days_from_civil(i64::from(year), *month, dom) * 86_400 + time - base_offset
-            }
-            Self::Julian1 { day, time } => {
-                let offset = day - 1 + i32::from(is_leap(year) && *day >= 60);
-                (days_from_civil(i64::from(year), 1, 1) + i64::from(offset)) * 86_400 + time
-                    - base_offset
-            }
-            Self::Julian0 { day, time } => {
-                (days_from_civil(i64::from(year), 1, 1) + i64::from(*day)) * 86_400 + time
-                    - base_offset
-            }
-        }
-    }
-}
-
-impl PosixTz {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let (_, mut position) = parse_tz_name(bytes, 0)?;
-        let (west, next) = parse_offset(bytes, position)?;
-        position = next;
-        let std_offset = -west;
-        if position >= bytes.len() {
-            return Some(Self { std_offset, dst: None });
-        }
-        let (_, next) = parse_tz_name(bytes, position)?;
-        position = next;
-        let dst_offset = if matches!(at(bytes, position), b'0'..=b'9' | b'+' | b'-') {
-            let (west, next) = parse_offset(bytes, position)?;
-            position = next;
-            -west
-        } else {
-            std_offset + 3600
-        };
-        if position >= bytes.len() {
-            return Some(Self { std_offset, dst: None });
-        }
-        if at(bytes, position) != b',' {
-            return None;
-        }
-        position += 1;
-        let (start, next) = parse_rule(bytes, position)?;
-        position = next;
-        if at(bytes, position) != b',' {
-            return None;
-        }
-        position += 1;
-        let (end, next) = parse_rule(bytes, position)?;
-        position = next;
-        if position != bytes.len() {
-            return None;
-        }
-        Some(Self {
-            std_offset,
-            dst: Some(DstRule { dst_offset, start, end }),
-        })
-    }
-
-    fn offset_at(&self, epoch: i64) -> i64 {
-        let Some(dst) = &self.dst else {
-            return self.std_offset;
-        };
-        let year = i32::try_from(epoch_year(epoch)).unwrap_or(1970);
-        let start = dst.start.epoch(year, self.std_offset);
-        let end = dst.end.epoch(year, dst.dst_offset);
-        let in_dst = if start <= end {
-            epoch >= start && epoch < end
-        } else {
-            epoch >= start || epoch < end
-        };
-        if in_dst { dst.dst_offset } else { self.std_offset }
-    }
-}
-
-fn parse_tz_name(bytes: &[u8], start: usize) -> Option<(&[u8], usize)> {
-    if at(bytes, start) == b'<' {
-        let end = bytes[start + 1..].iter().position(|&byte| byte == b'>')? + start + 1;
-        if end == start + 1 {
-            return None;
-        }
-        return Some((&bytes[start + 1..end], end + 1));
-    }
-    let mut end = start;
-    while at(bytes, end).is_ascii_alphabetic() {
-        end += 1;
-    }
-    if end == start {
-        None
-    } else {
-        Some((&bytes[start..end], end))
-    }
-}
-
-fn parse_offset(bytes: &[u8], start: usize) -> Option<(i64, usize)> {
-    let mut position = start;
-    let mut sign = 1i64;
-    match at(bytes, position) {
-        b'-' => {
-            sign = -1;
-            position += 1;
-        }
-        b'+' => position += 1,
-        _ => {}
-    }
-    let (hours, next) = parse_unsigned(bytes, position);
-    if next == position {
-        return None;
-    }
-    position = next;
-    let mut seconds = i64::try_from(hours).ok()? * 3600;
-    if at(bytes, position) == b':' {
-        let (minutes, next) = parse_unsigned(bytes, position + 1);
-        if next == position + 1 {
-            return None;
-        }
-        position = next;
-        seconds += i64::try_from(minutes).ok()? * 60;
-        if at(bytes, position) == b':' {
-            let (secs, next) = parse_unsigned(bytes, position + 1);
-            if next == position + 1 {
-                return None;
-            }
-            position = next;
-            seconds += i64::try_from(secs).ok()?;
-        }
-    }
-    Some((sign * seconds, position))
-}
-
-fn parse_rule(bytes: &[u8], start: usize) -> Option<(Rule, usize)> {
-    let mut position = start;
-    let (mut rule, next) = if at(bytes, position) == b'M' {
-        let (month, next) = parse_unsigned(bytes, position + 1);
-        if at(bytes, next) != b'.' {
-            return None;
-        }
-        let (week, next) = parse_unsigned(bytes, next + 1);
-        if at(bytes, next) != b'.' {
-            return None;
-        }
-        let (day, next) = parse_unsigned(bytes, next + 1);
-        if !(1..=12).contains(&month) || !(1..=5).contains(&week) || day > 6 {
-            return None;
-        }
-        (
-            Rule::MonthWeekDay {
-                month: month as i32,
-                week: week as i32,
-                day: day as i32,
-                time: 2 * 3600,
-            },
-            next,
-        )
-    } else if at(bytes, position) == b'J' {
-        let (day, next) = parse_unsigned(bytes, position + 1);
-        if !(1..=365).contains(&day) || next == position + 1 {
-            return None;
-        }
-        (Rule::Julian1 { day: day as i32, time: 2 * 3600 }, next)
-    } else {
-        let (day, next) = parse_unsigned(bytes, position);
-        if day > 365 || next == position {
-            return None;
-        }
-        (Rule::Julian0 { day: day as i32, time: 2 * 3600 }, next)
-    };
-    position = next;
-    if at(bytes, position) == b'/' {
-        let (time, next) = parse_offset(bytes, position + 1)?;
-        if next == position + 1 {
-            return None;
-        }
-        position = next;
-        rule = match rule {
-            Rule::MonthWeekDay { month, week, day, .. } => Rule::MonthWeekDay { month, week, day, time },
-            Rule::Julian1 { day, .. } => Rule::Julian1 { day, time },
-            Rule::Julian0 { day, .. } => Rule::Julian0 { day, time },
-        };
-    }
-    Some((rule, position))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn env_with_tz(tz: &str) -> Environment {
-        let mut environment = Environment::default();
-        environment.set("TZ", tz);
-        environment
-    }
-
     #[test]
     fn raw_timestamps_and_offsets_round_trip() {
-        let environment = env_with_tz("UTC");
-        let parsed = parse_date(&environment, b"1112354055 +0200").unwrap();
+        let parsed = parse_date(b"1112354055 +0200").unwrap();
         assert_eq!(parsed, b"1112354055 +0200");
-        assert_eq!(parse_date(&environment, b"@1234567890 -0700").unwrap(), b"1234567890 -0700");
-        assert_eq!(parse_date_basic(&environment, b"2005-04-07T22:13:13 +0200").unwrap(), (1_112_904_793, 120));
-        assert!(parse_date(&environment, b"not a date").is_none());
+        assert_eq!(parse_date(b"@1234567890 -0700").unwrap(), b"1234567890 -0700");
+        assert_eq!(parse_date_basic(b"2005-04-07T22:13:13 +0200").unwrap(), (1_112_904_793, 120));
+        assert!(parse_date(b"not a date").is_none());
     }
 
     #[test]
-    fn datestamp_uses_local_offset() {
-        let environment = env_with_tz("UTC");
-        assert_eq!(datestamp(&environment, 1_700_000_000), b"1700000000 +0000");
-        let west = env_with_tz("PST8");
-        assert_eq!(datestamp(&west, 1_700_000_000), b"1700000000 -0800");
+    fn date_string_uses_explicit_offsets() {
+        assert_eq!(date_string(1_700_000_000, 0), b"1700000000 +0000");
+        assert_eq!(date_string(1_700_000_000, -480), b"1700000000 -0800");
+        assert_eq!(date_string(1_700_000_000, 330), b"1700000000 +0530");
     }
 
     #[test]
@@ -1100,12 +706,8 @@ mod tests {
     }
 
     #[test]
-    fn local_zone_file_answers_known_transitions() {
-        let zone = env_with_tz("America/Los_Angeles");
-        let timestamp = parse_date_basic(&zone, b"2026-01-15 12:00:00 -0800").unwrap();
+    fn explicit_offsets_answer_known_dates() {
+        let timestamp = parse_date_basic(b"2026-01-15 12:00:00 -0800").unwrap();
         assert_eq!(date_string(timestamp.0, timestamp.1), b"1768507200 -0800");
-        // Without an explicit zone the wall clock is interpreted in the zone's offset.
-        let local = parse_date_basic(&zone, b"2026-01-15 12:00:00").unwrap();
-        assert_eq!(date_string(local.0, local.1), b"1768507200 -0800");
     }
 }

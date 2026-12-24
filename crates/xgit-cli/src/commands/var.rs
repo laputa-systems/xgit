@@ -11,7 +11,9 @@ use xgit_core::config::{
 };
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
-use xgit_core::ident::{self, IdentSettings, Role};
+use xgit_core::ident::{self, IdentFlags, IdentSettings, Role};
+use xgit_core::refname::{check_refname_format, RefNameOptions};
+use xgit_core::system;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -247,7 +249,7 @@ fn read_variable(
     variable: Variable,
     strict: bool,
 ) -> Result<Option<Value>> {
-    let flags = if strict { ident::IDENT_STRICT } else { 0 };
+    let flags = if strict { IdentFlags::STRICT } else { IdentFlags::NONE };
     let value = match variable {
         Variable::CommitterIdent
         | Variable::CommitterName
@@ -278,24 +280,30 @@ fn read_variable(
                 Some(Value::One(path_bytes(&normalize_path(Path::new("/etc/gitattributes")))))
             }
         }
-        Variable::AttrGlobal => xdg_config_home(environment, b"attributes")
-            .map(|path| Value::One(path_bytes(&path))),
+        Variable::AttrGlobal => {
+            let path = match config.get("core.attributesfile") {
+                Some(entry) => Some(entry.path(environment)?),
+                None => xdg_config_home(environment, b"attributes"),
+            };
+            path.map(|path| Value::One(path_bytes(&normalize_path(&path))))
+        }
         Variable::ConfigSystem => {
             if environment.flag("GIT_CONFIG_NOSYSTEM", false)? {
                 None
             } else {
-                Some(Value::One(path_bytes(&system_config_path(environment))))
+                let path = normalize_path(&system_config_path(environment));
+                Some(Value::One(path_bytes(&path)))
             }
         }
         Variable::ConfigGlobal => {
             let paths = global_config_paths(environment)
                 .iter()
-                .map(|path| path_bytes(path))
+                .map(|path| path_bytes(&normalize_path(path)))
                 .collect();
             Some(Value::Multi(paths))
         }
         Variable::CommentString => Some(Value::One(comment_marker(config)?)),
-        Variable::Hostname => ident::hostname().map(Value::One),
+        Variable::Hostname => Some(Value::One(system::hostname())),
     };
     Ok(value)
 }
@@ -309,12 +317,13 @@ fn ident_value(
     settings: &IdentSettings,
     role: Role,
     variable: Variable,
-    flags: u32,
+    flags: IdentFlags,
 ) -> Result<Option<Value>> {
     let ident = match role {
-        Role::Author => ident::author_info(environment, settings, flags)?,
-        Role::Committer => ident::committer_info(environment, settings, flags)?,
-    };
+        Role::Author => ident::author_info(environment, settings, flags),
+        Role::Committer => ident::committer_info(environment, settings, flags),
+    }
+    .map_err(ident::report_failure)?;
     let part = match variable {
         Variable::AuthorIdent | Variable::CommitterIdent => return Ok(Some(Value::One(ident))),
         Variable::AuthorName | Variable::CommitterName => 0,
@@ -408,7 +417,7 @@ fn default_branch(environment: &Environment, config: &Config) -> Result<Vec<u8>>
     };
     let mut full = b"refs/heads/".to_vec();
     full.extend_from_slice(&name);
-    if !check_refname_format(&full) {
+    if !check_refname_format(&full, RefNameOptions::default()) {
         return Err(Error::Fatal(message([
             &"invalid branch name: init.defaultBranch = " as _,
             &name as _,
@@ -423,13 +432,18 @@ fn comment_marker(config: &Config) -> Result<Vec<u8>> {
         matches!(entry.key.as_slice(), b"core.commentchar" | b"core.commentstring")
     }) {
         let value = entry.string()?;
-        let name = String::from_utf8_lossy(&entry.key);
         if value.eq_ignore_ascii_case(b"auto") {
             marker = b"#".to_vec();
         } else if value.is_empty() {
-            return Err(Error::fatal(format!("{name} must have at least one character")));
+            return Err(Error::Fatal(message([
+                &entry.key as _,
+                &" must have at least one character" as _,
+            ])));
         } else if value.contains(&b'\n') {
-            return Err(Error::fatal(format!("{name} cannot contain newline")));
+            return Err(Error::Fatal(message([
+                &entry.key as _,
+                &" cannot contain newline" as _,
+            ])));
         } else {
             marker = value.to_vec();
         }
@@ -437,66 +451,39 @@ fn comment_marker(config: &Config) -> Result<Vec<u8>> {
     Ok(marker)
 }
 
-/// Upstream `check_refname_format(name, 0)`.
-fn check_refname_format(name: &[u8]) -> bool {
-    if name == b"@" {
-        return false;
-    }
-    let mut position = 0;
-    let mut components = 0;
-    loop {
-        let rest = &name[position..];
-        let mut last = 0u8;
-        let mut length = 0;
-        loop {
-            let byte = rest.get(length).copied().unwrap_or(0);
-            match disposition(byte) {
-                1 => break,
-                2 => {
-                    if last == b'.' {
-                        return false;
-                    }
-                }
-                3 => {
-                    if last == b'@' {
-                        return false;
-                    }
-                }
-                4 | 5 => return false,
-                _ => {}
-            }
-            last = byte;
-            length += 1;
-        }
-        if length == 0 {
-            return false;
-        }
-        if rest[0] == b'.' {
-            return false;
-        }
-        if length >= 5 && &rest[length - 5..length] == b".lock" {
-            return false;
-        }
-        components += 1;
-        if rest.get(length) != Some(&b'/') {
-            if rest[length - 1] == b'.' {
-                return false;
-            }
-            break;
-        }
-        position += length + 1;
-    }
-    components >= 2
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn disposition(byte: u8) -> u8 {
-    match byte {
-        0 | b'/' => 1,
-        b'.' => 2,
-        b'{' => 3,
-        0x01..=0x20 | 0x7f => 4,
-        b':' | b'?' | b'[' | b'\\' | b'^' | b'~' => 4,
-        b'*' => 5,
-        _ => 0,
+    fn single(value: Option<Value>) -> Vec<u8> {
+        match value {
+            Some(Value::One(bytes)) => bytes,
+            _ => panic!("expected one value"),
+        }
+    }
+
+    #[test]
+    fn attr_global_reports_configured_attributes_file() {
+        let mut environment = Environment::default();
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("HOME", "/home/tester");
+        environment.push_config(b"core.attributesfile", Some(b"~/attrs"));
+        let config = Config::load(&environment, None).unwrap();
+        let settings = IdentSettings::from_config(&config).unwrap();
+        let value =
+            read_variable(&environment, &config, &settings, Variable::AttrGlobal, false).unwrap();
+        assert_eq!(single(value), b"/home/tester/attrs");
+    }
+
+    #[test]
+    fn attr_global_defaults_to_normalized_xdg_path() {
+        let mut environment = Environment::default();
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("XDG_CONFIG_HOME", "/tmp/xdg/../xdg");
+        let config = Config::load(&environment, None).unwrap();
+        let settings = IdentSettings::from_config(&config).unwrap();
+        let value =
+            read_variable(&environment, &config, &settings, Variable::AttrGlobal, false).unwrap();
+        assert_eq!(single(value), b"/tmp/xdg/git/attributes");
     }
 }

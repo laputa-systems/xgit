@@ -1,27 +1,83 @@
 //! Author and committer identity lines: `Name <email> <timestamp> <tz>`.
 //!
-//! Resolution order and error cases follow upstream `ident.c`. The hostname and passwd
-//! lookups read the system databases directly; the platform's NSS/Directory Services
-//! sources are not available without unsafe code, so an unlisted user is reported as the
-//! upstream fallback with auto-detection marked bogus.
+//! Resolution order and error cases follow upstream `ident.c`. Account, host name and
+//! canonical host name come from `system`, which asks the C library.
 
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::config::Config;
 use crate::date;
 use crate::environment::Environment;
+use crate::error::message;
+use crate::system;
 use crate::{Error, Result};
 
-pub const IDENT_STRICT: u32 = 1;
-pub const IDENT_NO_DATE: u32 = 2;
-pub const IDENT_NO_NAME: u32 = 4;
+/// Options for `fmt_ident`, as upstream `IDENT_*` flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdentFlags {
+    strict: bool,
+    no_date: bool,
+    no_name: bool,
+}
+
+impl IdentFlags {
+    pub const NONE: Self = Self { strict: false, no_date: false, no_name: false };
+    pub const STRICT: Self = Self { strict: true, no_date: false, no_name: false };
+
+    pub const fn no_date(self) -> Self {
+        Self { strict: self.strict, no_date: true, no_name: self.no_name }
+    }
+
+    pub const fn no_name(self) -> Self {
+        Self { strict: self.strict, no_date: self.no_date, no_name: true }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Author,
     Committer,
+}
+
+/// A strict identity failure and whether upstream prints the role's environment hint first.
+#[derive(Debug)]
+pub struct Failure {
+    error: Error,
+    hint: Option<Role>,
+}
+
+impl Failure {
+    fn fatal(text: Vec<u8>) -> Self {
+        Self { error: Error::Fatal(text), hint: None }
+    }
+
+    fn hinted(role: Role, text: Vec<u8>) -> Self {
+        Self { error: Error::Fatal(text), hint: Some(role) }
+    }
+}
+
+/// Writes upstream `ident_env_hint` to standard error when the failure calls for it and
+/// returns the error for the command to report.
+pub fn report_failure(failure: Failure) -> Error {
+    if let Some(role) = failure.hint {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(&env_hint(role));
+    }
+    failure.error
+}
+
+fn env_hint(role: Role) -> Vec<u8> {
+    let mut text = match role {
+        Role::Author => b"Author identity unknown\n".to_vec(),
+        Role::Committer => b"Committer identity unknown\n".to_vec(),
+    };
+    text.extend_from_slice(
+        b"\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nto set your account's default identity.\nOmit --global to set the identity only in this repository.\n\n",
+    );
+    text
 }
 
 /// Identity settings gathered from config, as `git_ident_config` records them.
@@ -90,8 +146,8 @@ pub struct IdentSplit<'a> {
 pub fn author_info(
     environment: &Environment,
     settings: &IdentSettings,
-    flags: u32,
-) -> Result<Vec<u8>> {
+    flags: IdentFlags,
+) -> Result<Vec<u8>, Failure> {
     fmt_ident(
         environment,
         settings,
@@ -107,8 +163,8 @@ pub fn author_info(
 pub fn committer_info(
     environment: &Environment,
     settings: &IdentSettings,
-    flags: u32,
-) -> Result<Vec<u8>> {
+    flags: IdentFlags,
+) -> Result<Vec<u8>, Failure> {
     fmt_ident(
         environment,
         settings,
@@ -128,11 +184,11 @@ pub fn fmt_ident(
     email: Option<&[u8]>,
     role: Role,
     date_value: Option<&[u8]>,
-    flags: u32,
-) -> Result<Vec<u8>> {
-    let strict = flags & IDENT_STRICT != 0;
-    let want_date = flags & IDENT_NO_DATE == 0;
-    let want_name = flags & IDENT_NO_NAME == 0;
+    flags: IdentFlags,
+) -> Result<Vec<u8>, Failure> {
+    let strict = flags.strict;
+    let want_date = !flags.no_date;
+    let want_name = !flags.no_name;
     let role_email = match role {
         Role::Author => settings.author_email.as_deref(),
         Role::Committer => settings.committer_email.as_deref(),
@@ -144,16 +200,23 @@ pub fn fmt_ident(
         configured.to_vec()
     } else {
         if strict && settings.use_config_only && !settings.email_from_config {
-            return Err(Error::fatal("no email was given and auto-detection is disabled"));
+            return Err(Failure::hinted(
+                role,
+                message([&"no email was given and auto-detection is disabled" as _]),
+            ));
         }
         let passwd = current_passwd();
         let mut bogus = false;
         let detected = default_email(environment, settings, &passwd, &mut bogus);
         if strict && bogus {
-            return Err(Error::fatal(format!(
-                "unable to auto-detect email address (got '{}')",
-                String::from_utf8_lossy(&detected)
-            )));
+            return Err(Failure::hinted(
+                role,
+                message([
+                    &"unable to auto-detect email address (got '" as _,
+                    &detected as _,
+                    &"')" as _,
+                ]),
+            ));
         }
         detected
     };
@@ -163,39 +226,54 @@ pub fn fmt_ident(
             Role::Author => settings.author_name.as_deref(),
             Role::Committer => settings.committer_name.as_deref(),
         };
+        let mut using_default = false;
         let mut name_value = if let Some(name) = name {
             name.to_vec()
         } else if let Some(configured) = role_name.filter(|value| !value.is_empty()) {
             configured.to_vec()
         } else {
             if strict && settings.use_config_only && !settings.name_from_config {
-                return Err(Error::fatal("no name was given and auto-detection is disabled"));
+                return Err(Failure::hinted(
+                    role,
+                    message([&"no name was given and auto-detection is disabled" as _]),
+                ));
             }
             let passwd = current_passwd();
             let mut bogus = false;
             let name = default_name(&passwd, settings, &mut bogus);
+            using_default = true;
             if strict && bogus {
-                return Err(Error::fatal(format!(
-                    "unable to auto-detect name (got '{}')",
-                    String::from_utf8_lossy(&name)
-                )));
+                return Err(Failure::hinted(
+                    role,
+                    message([
+                        &"unable to auto-detect name (got '" as _,
+                        &name as _,
+                        &"')" as _,
+                    ]),
+                ));
             }
             name
         };
         if name_value.is_empty() {
             if strict {
-                return Err(Error::fatal(format!(
-                    "empty ident name (for <{}>) not allowed",
-                    String::from_utf8_lossy(&chosen_email)
-                )));
+                let text = message([
+                    &"empty ident name (for <" as _,
+                    &chosen_email as _,
+                    &">) not allowed" as _,
+                ]);
+                return Err(if using_default {
+                    Failure::hinted(role, text)
+                } else {
+                    Failure::fatal(text)
+                });
             }
             name_value = current_passwd().name;
         }
         if strict && !has_non_crud(&name_value) {
-            return Err(Error::fatal(format!(
-                "name consists only of disallowed characters: {}",
-                String::from_utf8_lossy(&name_value)
-            )));
+            return Err(Failure::fatal(message([
+                &"name consists only of disallowed characters: " as _,
+                &name_value as _,
+            ])));
         }
         Some(name_value)
     } else {
@@ -214,15 +292,15 @@ pub fn fmt_ident(
     if want_date {
         out.push(b' ');
         if let Some(date_value) = date_value.filter(|value| !value.is_empty()) {
-            let formatted = date::parse_date(environment, date_value).ok_or_else(|| {
-                Error::fatal(format!(
-                    "invalid date format: {}",
-                    String::from_utf8_lossy(date_value)
-                ))
+            let formatted = date::parse_date(date_value).ok_or_else(|| {
+                Failure::fatal(message([
+                    &"invalid date format: " as _,
+                    &date_value as _,
+                ]))
             })?;
             out.extend_from_slice(&formatted);
         } else {
-            out.extend_from_slice(&date::datestamp(environment, date::current_time()));
+            out.extend_from_slice(&date::datestamp(date::current_time()));
         }
     }
     Ok(out)
@@ -290,62 +368,6 @@ pub fn split_ident_line(line: &[u8]) -> Option<IdentSplit<'_>> {
     })
 }
 
-/// The machine hostname as upstream `xgethostname` reports it.
-pub fn hostname() -> Option<Vec<u8>> {
-    if let Ok(data) = std::fs::read("/proc/sys/kernel/hostname") {
-        let value = trim_line(&data);
-        if !value.is_empty() {
-            return Some(value.to_vec());
-        }
-    }
-    for path in [
-        "/Library/Preferences/SystemConfiguration/preferences.plist",
-        "/var/db/SystemConfiguration/preferences.plist",
-    ] {
-        if let Ok(data) = std::fs::read(path)
-            && let Some(value) = plist_host_name(&data)
-        {
-            return Some(value);
-        }
-    }
-    if let Ok(data) = std::fs::read("/etc/hostname") {
-        let value = trim_line(&data);
-        if !value.is_empty() {
-            return Some(value.to_vec());
-        }
-    }
-    None
-}
-
-fn plist_host_name(data: &[u8]) -> Option<Vec<u8>> {
-    let key = b"<key>HostName</key>";
-    let start = find_bytes(data, key)? + key.len();
-    let rest = &data[start..];
-    let open = find_bytes(rest, b"<string>")? + b"<string>".len();
-    let tail = &rest[open..];
-    let end = find_bytes(tail, b"</string>")?;
-    let value = &tail[..end];
-    if value.is_empty() {
-        return None;
-    }
-    Some(value.to_vec())
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|window| window == needle)
-}
-
-fn trim_line(data: &[u8]) -> &[u8] {
-    let mut end = data.len();
-    while end > 0 && matches!(data[end - 1], b'\n' | b'\r' | 0) {
-        end -= 1;
-    }
-    &data[..end]
-}
-
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
@@ -395,35 +417,14 @@ struct Passwd {
 }
 
 fn current_passwd() -> Passwd {
-    let uid = rustix::process::geteuid().as_raw();
-    if let Some(passwd) = passwd_entry(uid) {
-        return passwd;
+    match system::account() {
+        Some(account) => Passwd { name: account.name, gecos: account.gecos, bogus: false },
+        None => Passwd {
+            name: b"unknown".to_vec(),
+            gecos: b"Unknown".to_vec(),
+            bogus: true,
+        },
     }
-
-    Passwd {
-        name: b"unknown".to_vec(),
-        gecos: b"Unknown".to_vec(),
-        bogus: true,
-    }
-}
-
-fn passwd_entry(uid: u32) -> Option<Passwd> {
-    let text = std::fs::read("/etc/passwd").ok()?;
-    for line in text.split(|&byte| byte == b'\n') {
-        let fields: Vec<&[u8]> = line.split(|&byte| byte == b':').collect();
-        if fields.len() < 7 {
-            continue;
-        }
-        let parsed = std::str::from_utf8(fields[2]).ok().and_then(|text| text.parse::<u32>().ok());
-        if parsed == Some(uid) {
-            return Some(Passwd {
-                name: fields[0].to_vec(),
-                gecos: fields[4].to_vec(),
-                bogus: false,
-            });
-        }
-    }
-    None
 }
 
 fn copy_gecos(passwd: &Passwd) -> Vec<u8> {
@@ -442,7 +443,7 @@ fn copy_gecos(passwd: &Passwd) -> Vec<u8> {
 fn default_name(passwd: &Passwd, settings: &IdentSettings, bogus: &mut bool) -> Vec<u8> {
     let configured = settings.default_name.clone().unwrap_or_default();
     if !settings.name_from_config && configured.is_empty() {
-        *bogus = passwd.bogus;
+        *bogus |= passwd.bogus;
         let gecos = copy_gecos(passwd);
         return trim_space(&gecos).to_vec();
     }
@@ -462,29 +463,33 @@ fn default_email(
     if let Some(email) = environment.get("EMAIL").map(OsStr::as_bytes).filter(|value| !value.is_empty()) {
         return trim_space(email).to_vec();
     }
-    *bogus = passwd.bogus;
+    *bogus |= passwd.bogus;
     let mut email = passwd.name.clone();
     email.push(b'@');
     if let Some(mailname) = mailname_host() {
         email.extend_from_slice(&mailname);
         return trim_space(&email).to_vec();
     }
-    let mut domain_bogus = *bogus;
-    match hostname() {
-        None => {
-            email.extend_from_slice(b"(none)");
-            domain_bogus = true;
-        }
-        Some(host) => {
-            email.extend_from_slice(&host);
-            if !host.contains(&b'.') {
-                email.extend_from_slice(b".(none)");
-                domain_bogus = true;
-            }
-        }
-    }
-    *bogus = domain_bogus;
+    add_domainname(&mut email, bogus);
     trim_space(&email).to_vec()
+}
+
+fn add_domainname(out: &mut Vec<u8>, bogus: &mut bool) {
+    let host = system::hostname();
+    if host.is_empty() {
+        out.extend_from_slice(b"(none)");
+        *bogus = true;
+    } else if host.contains(&b'.') {
+        out.extend_from_slice(&host);
+    } else if let Some(name) =
+        system::canonical_hostname(&host).filter(|name| name.contains(&b'.'))
+    {
+        out.extend_from_slice(&name);
+    } else {
+        out.extend_from_slice(&host);
+        out.extend_from_slice(b".(none)");
+        *bogus = true;
+    }
 }
 
 fn mailname_host() -> Option<Vec<u8>> {
@@ -526,7 +531,6 @@ mod tests {
         environment.set("GIT_AUTHOR_NAME", "A <b>");
         environment.set("GIT_AUTHOR_EMAIL", "e@x");
         environment.set("GIT_AUTHOR_DATE", "1112354055 +0200");
-        environment.set("TZ", "UTC");
         let ident = fmt_ident(
             &environment,
             &settings(),
@@ -534,7 +538,7 @@ mod tests {
             environment.get("GIT_AUTHOR_EMAIL").map(OsStr::as_bytes),
             Role::Author,
             environment.get("GIT_AUTHOR_DATE").map(OsStr::as_bytes),
-            IDENT_STRICT,
+            IdentFlags::STRICT,
         )
         .unwrap();
         assert_eq!(ident, b"A b <e@x> 1112354055 +0200");
@@ -551,9 +555,55 @@ mod tests {
                 Some(b"e@x"),
                 Role::Author,
                 Some(b"not a date"),
-                IDENT_STRICT
+                IdentFlags::STRICT
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn hints_name_the_role_and_ask_who_you_are() {
+        let author = env_hint(Role::Author);
+        assert!(author.starts_with(b"Author identity unknown\n"));
+        let committer = env_hint(Role::Committer);
+        assert!(committer.starts_with(b"Committer identity unknown\n"));
+        for hint in [author, committer] {
+            assert!(hint.windows(b"*** Please tell me who you are.".len()).any(|word| word == b"*** Please tell me who you are."));
+            assert!(hint.windows(b"git config --global user.email".len()).any(|word| word == b"git config --global user.email"));
+        }
+    }
+
+    #[test]
+    fn strict_failures_keep_hint_and_raw_bytes() {
+        let environment = Environment::default();
+        let settings = IdentSettings { use_config_only: true, ..IdentSettings::default() };
+        let failure = fmt_ident(
+            &environment,
+            &settings,
+            None,
+            None,
+            Role::Committer,
+            None,
+            IdentFlags::STRICT,
+        )
+        .unwrap_err();
+        assert_eq!(failure.hint, Some(Role::Committer));
+        let failure = fmt_ident(
+            &environment,
+            &IdentSettings::default(),
+            Some(b""),
+            Some(b"bad\xffe@x"),
+            Role::Author,
+            None,
+            IdentFlags::STRICT,
+        )
+        .unwrap_err();
+        assert_eq!(failure.hint, None);
+        match failure.error {
+            Error::Fatal(text) => {
+                assert!(text.windows(b"bad\xffe@x".len()).any(|word| word == b"bad\xffe@x"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
