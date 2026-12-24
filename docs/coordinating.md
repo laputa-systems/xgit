@@ -32,6 +32,8 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    score, pushes, and removes the worktrees and claims. If anything fails, `main` stays as it was.
    `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases
    need commands that do not exist yet, and say so in the roadmap if they are not obvious.
+   To give up a claim, delete its branch on origin and run `worktree-retire .work/wt/x --into main`. If the
+   branch has commits worth keeping, start the next worker in the same worktree instead.
 6. After about ten landings, or any landing that touched a shared module, run `make sweep` in its own
    worktree and commit the ratchets. Run `make pure` when a gate is close.
 
