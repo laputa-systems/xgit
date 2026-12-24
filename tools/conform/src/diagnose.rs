@@ -30,6 +30,10 @@ pub fn show(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, S
     }
     match segments(&text).remove(&case) {
         Some(segment) => println!("{segment}"),
+        None if outcomes.iter().any(|outcome| outcome.report.skipped.contains(&case)) => println!(
+            "case {case} was skipped: the subject lacks a prerequisite the oracle has; see \"ok {case} # skip\" in {}",
+            log.with_extension("out").display()
+        ),
         None => println!("case {case} never started; full log: {}", log.display()),
     }
     Ok(ExitCode::SUCCESS)
