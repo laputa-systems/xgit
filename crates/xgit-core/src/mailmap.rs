@@ -10,6 +10,7 @@ use rustix::fs::OFlags;
 
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
+use crate::ident::split_ident_line;
 use crate::object::ObjectKind;
 use crate::object_name::{Answer, ObjectNames, Options};
 use crate::odb::{Notices, Odb};
@@ -67,6 +68,18 @@ impl Mailmap {
             map.read_file(root, &path, OFlags::empty(), odb.notices());
         }
         Ok(map)
+    }
+
+    /// Adds the rules in the mailmap file `path`, relative to `directory`. A missing file adds
+    /// nothing; another failure to read it goes to `notices`. A symbolic link at `path` is
+    /// followed.
+    pub fn load_file(&mut self, directory: &Path, path: &Path, notices: &Notices) {
+        self.read_file(directory, path, OFlags::empty(), notices);
+    }
+
+    /// Adds the rules in the blob that `name` resolves to; nothing when it names no object.
+    pub fn load_blob(&mut self, name: &[u8], odb: &Odb, names: &ObjectNames<'_>) -> Result<()> {
+        self.read_blob(name, odb, names)
     }
 
     fn read_file(&mut self, root: &Path, path: &Path, flags: OFlags, notices: &Notices) {
@@ -139,6 +152,30 @@ impl Mailmap {
         Some((new.name.as_deref().unwrap_or(name), new.email.as_deref().unwrap_or(email)))
     }
 
+    /// The name and address to show for one contact: `Name <address>`, `<address>`, or an
+    /// address alone, which is the whole contact.
+    pub fn map_contact<'a>(&'a self, contact: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        let (name, email) = match split_ident_line(contact) {
+            Some(ident) => (ident.name, ident.mail),
+            None => (&b""[..], contact),
+        };
+        self.map(name, email).unwrap_or((name, email))
+    }
+
+    /// One contact as `git check-mailmap` prints it, without its newline.
+    pub fn format_contact(&self, contact: &[u8]) -> Vec<u8> {
+        let (name, email) = self.map_contact(contact);
+        let mut line = Vec::with_capacity(name.len() + email.len() + 4);
+        if !name.is_empty() {
+            line.extend_from_slice(name);
+            line.push(b' ');
+        }
+        line.push(b'<');
+        line.extend_from_slice(email);
+        line.push(b'>');
+        line
+    }
+
     /// Maps the identities in the headers of a commit or tag that start with one of `keys`, such
     /// as `author `. The rest of the object stays as it is.
     pub fn rewrite_headers(&self, object: &[u8], keys: &[&[u8]]) -> Vec<u8> {
@@ -164,9 +201,37 @@ impl Mailmap {
     fn rewrite_person(&self, person: &[u8]) -> Option<Vec<u8>> {
         let start = person.iter().position(|&byte| byte == b'<')?;
         let end = start + person[start..].iter().position(|&byte| byte == b'>')?;
-        let (name, email) = self.map(person[..start].trim_ascii_end(), &person[start + 1..end])?;
+        let (name, email) = self.map(trim_space_end(&person[..start]), &person[start + 1..end])?;
         Some([name, b" <", email, &person[end..]].concat())
     }
+}
+
+/// Upstream `isspace`: ASCII whitespace, including vertical tab, which `[u8]::trim_ascii`
+/// does not treat as space.
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+fn trim_space_start(mut text: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = text
+        && is_space(*first)
+    {
+        text = rest;
+    }
+    text
+}
+
+fn trim_space_end(mut text: &[u8]) -> &[u8] {
+    while let [rest @ .., last] = text
+        && is_space(*last)
+    {
+        text = rest;
+    }
+    text
+}
+
+fn trim_space(text: &[u8]) -> &[u8] {
+    trim_space_end(trim_space_start(text))
 }
 
 /// `name <address> rest`, where the name may be missing.
@@ -180,7 +245,7 @@ impl<'a> Person<'a> {
     fn parse(text: &'a [u8]) -> Option<Self> {
         let start = text.iter().position(|&byte| byte == b'<')?;
         let end = start + text[start..].iter().position(|&byte| byte == b'>')?;
-        let name = Some(text[..start].trim_ascii()).filter(|name| !name.is_empty());
+        let name = Some(trim_space(&text[..start])).filter(|name| !name.is_empty());
         Some(Self { name, email: &text[start + 1..end], rest: &text[end + 1..] })
     }
 }
@@ -226,5 +291,36 @@ mod tests {
         let expected = b"tree 1\nauthor New <new@x> 1 +0000\ncommitter New <new@x> 2 +0000\nauthor broken <old@x\n\nauthor Old <old@x>\n";
         assert_eq!(map.rewrite_headers(commit, &[b"author ", b"committer "]), expected);
         assert_eq!(map.rewrite_headers(b"author Old <old@x>", &[b"committer "]), b"author Old <old@x>");
+    }
+
+    #[test]
+    fn a_contact_formats_the_name_when_known() {
+        let map = mailmap(
+            "Proper <a@x>\n\
+             <new@x> <b@x>\n\
+             Bug Reports <bugs-new@company.xx> Bugs <bugs@company.xx>\n",
+        );
+        let check = |contact: &str, expected: &str| {
+            assert_eq!(map.format_contact(contact.as_bytes()), expected.as_bytes());
+        };
+        check("Other <a@x>", "Proper <a@x>");
+        check("a@x", "Proper <a@x>");
+        check("x <b@x>", "x <new@x>");
+        check("x@y", "<x@y>");
+        check("bugs@company.xx", "<bugs@company.xx>");
+        check("Bugs <bugs@company.xx>", "Bug Reports <bugs-new@company.xx>");
+        check("Other <bugs@company.xx>", "Other <bugs@company.xx>");
+        check("", "<>");
+        check("broken <a@x", "<broken <a@x>");
+    }
+
+    #[test]
+    fn spaces_and_empty_pairs_follow_the_grammar() {
+        let map = mailmap("Bee <bee@x> <>\nCee <> <c@x>\nDee <dee@x>  D  <d@x>\n");
+        assert_eq!(map.format_contact(b"A <>"), b"Bee <bee@x>");
+        assert_eq!(map.format_contact(b"C <c@x>"), b"C <c@x>");
+        assert_eq!(map.format_contact(b"D <d@x>"), b"Dee <dee@x>");
+        assert_eq!(map.format_contact(b"  D  <d@x>"), b"  D <d@x>");
+        assert_eq!(map.format_contact(b"E < e@x >"), b"E < e@x >");
     }
 }

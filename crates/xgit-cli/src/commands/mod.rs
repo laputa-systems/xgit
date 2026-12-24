@@ -7,6 +7,7 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod check_mailmap;
 mod check_ref_format;
 mod cat_file;
 mod count_objects;
@@ -28,6 +29,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("check-mailmap", check_mailmap::run),
     ("check-ref-format", check_ref_format::run),
     ("cat-file", cat_file::run),
     ("count-objects", count_objects::run),
