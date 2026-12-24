@@ -49,8 +49,8 @@ t0071-sort	H	S01	conditional	no fleet caller can reach it: the cases run only up
 t0080-unit-test-output	H	S01	conditional	no fleet caller can reach it: the cases run only upstream test-tool C code, never the subject binary
 t0081-find-pack	A	S03	required	
 t0090-cache-tree	C	S07	required	
-t0091-bugreport	I	S18	conditional	no caller found by source scan or trace: bugreport
-t0092-diagnose	I	S18	conditional	no caller found by source scan or trace: diagnose
+t0091-bugreport	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: bugreport
+t0092-diagnose	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: diagnose
 t0093-verify-cache-df-gap	C	S07	required	
 t0095-bloom	H	S01	conditional	git runs only in the setup: every checked result is upstream test-tool output
 t0100-previous	D	S06	required	
@@ -65,7 +65,7 @@ t0211-trace2-perf	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit
 t0212-trace2-event	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
 t0213-trace2-ancestry	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
 t0300-credentials	F	S12	required	
-t0301-credential-cache	F	S12	conditional	no caller found by source scan or trace: credential-cache
+t0301-credential-cache	F	S12	excluded	owner decision 2026-12-24: no caller found by source scan or trace: credential-cache
 t0302-credential-store	F	S12	required	
 t0303-credential-external	F	S12	required	
 t0410-partial-clone	G	S17	required	
@@ -328,12 +328,12 @@ t3436-rebase-more-options	E	S11	required
 t3437-rebase-fixup-options	E	S11	required	
 t3438-rebase-broken-files	E	S11	required	
 t3440-rebase-trailer	E	S11	required	
-t3450-history	E	S11	conditional	no caller found by source scan or trace: history
-t3451-history-reword	E	S11	conditional	no caller found by source scan or trace: history
-t3452-history-split	E	S11	conditional	no caller found by source scan or trace: history
-t3453-history-fixup	E	S11	conditional	no caller found by source scan or trace: history
-t3454-history-drop	E	S11	conditional	no caller found by source scan or trace: history
-t3455-history-squash	E	S11	conditional	no caller found by source scan or trace: history
+t3450-history	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: history
+t3451-history-reword	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: history
+t3452-history-split	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: history
+t3453-history-fixup	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: history
+t3454-history-drop	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: history
+t3455-history-squash	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: history
 t3500-cherry	D	S06	required	
 t3501-revert-cherry-pick	E	S11	required	
 t3502-cherry-pick-merge	E	S11	required	
@@ -352,7 +352,7 @@ t3514-cherry-pick-revert-gpg	E	S08	conditional	no caller found by source scan or
 t3600-rm	C	S07	required	
 t3601-rm-pathspec-file	C	S07	required	
 t3602-rm-sparse-checkout	C	S07	required	
-t3650-replay-basics	E	S11	conditional	no caller found by source scan or trace: replay
+t3650-replay-basics	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: replay
 t3700-add	C	S07	required	
 t3701-add-interactive	C	S07	required	
 t3702-add-edit	C	S07	required	
@@ -528,7 +528,7 @@ t5002-archive-attr-pattern	F	S15	required
 t5003-archive-zip	F	S15	required	
 t5004-archive-corner-cases	F	S15	required	
 t5100-mailinfo	E	S09	required	
-t5150-request-pull	E	S09	conditional	no caller found by source scan or trace: request-pull
+t5150-request-pull	E	S09	excluded	owner decision 2026-12-24: no caller found by source scan or trace: request-pull
 t5200-update-server-info	F	S15	required	
 t5300-pack-object	A	S04	required	
 t5301-sliding-window	A	S04	required	
@@ -647,7 +647,7 @@ t5564-http-proxy	F	S13	required
 t5565-push-multiple	F	S14	required	
 t5566-push-group	F	S14	required	
 t5567-one-time-script	F	S13	required	
-t5570-git-daemon	F	S14	conditional	no caller found by source scan or trace: git daemon and git:// remotes
+t5570-git-daemon	F	S14	excluded	owner decision 2026-12-24: no caller found by source scan or trace: git daemon and git:// remotes
 t5571-pre-push-hook	F	S14	required	
 t5572-pull-submodule	I	S16	required	
 t5573-pull-verify-signatures	E	S08	conditional	no caller found by source scan or trace: pull --verify-signatures
@@ -794,12 +794,12 @@ t6601-path-walk	D	S06	required
 t6700-tree-depth	A	S03	required	
 t7001-mv	C	S07	required	
 t7002-mv-sparse-checkout	C	S07	required	
-t7003-filter-branch	E	S11	conditional	no caller found by source scan or trace: filter-branch
+t7003-filter-branch	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: filter-branch
 t7004-tag	B	S05	required	
 t7005-editor	C	S08	required	
 t7006-pager	I	S01	required	
 t7007-show	D	S06	required	
-t7008-filter-branch-null-sha1	E	S11	conditional	no caller found by source scan or trace: filter-branch
+t7008-filter-branch-null-sha1	E	S11	excluded	owner decision 2026-12-24: no caller found by source scan or trace: filter-branch
 t7010-setup	B	S01	required	
 t7011-skip-worktree-reading	C	S07	required	
 t7012-skip-worktree-writing	C	S07	required	
@@ -862,7 +862,7 @@ t7509-commit-authorship	C	S08	required
 t7510-signed-commit	E	S08	required	
 t7511-status-index	C	S07	required	
 t7512-status-help	C	S07	required	
-t7513-interpret-trailers	E	S08	conditional	no caller found by source scan or trace: interpret-trailers and commit --trailer
+t7513-interpret-trailers	E	S08	excluded	owner decision 2026-12-24: no caller found by source scan or trace: interpret-trailers and commit --trailer
 t7514-commit-patch	C	S08	required	
 t7515-status-symlinks	C	S07	required	
 t7516-commit-races	C	S08	required	
@@ -885,8 +885,8 @@ t7605-merge-resolve	E	S11	required
 t7606-merge-custom	E	S11	required	
 t7607-merge-state	E	S11	required	
 t7608-merge-messages	E	S11	required	
-t7609-mergetool--lib	I	S18	conditional	no caller found by source scan or trace: mergetool
-t7610-mergetool	I	S18	conditional	no caller found by source scan or trace: mergetool
+t7609-mergetool--lib	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: mergetool
+t7610-mergetool	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: mergetool
 t7611-merge-abort	E	S11	required	
 t7612-merge-verify-signatures	E	S08	conditional	no caller found by source scan or trace: merge --verify-signatures
 t7614-merge-signoff	E	S11	required	
@@ -898,7 +898,7 @@ t7703-repack-geometric	G	S17	required
 t7704-repack-cruft	G	S17	required	
 t7705-repack-incremental-midx	G	S17	required	
 t7706-repack-drop-filtered	G	S17	required	
-t7800-difftool	I	S18	conditional	no caller found by source scan or trace: difftool
+t7800-difftool	I	S18	excluded	owner decision 2026-12-24: no caller found by source scan or trace: difftool
 t7810-grep	I	S01	required	
 t7811-grep-open	I	S01	required	
 t7812-grep-icase-non-ascii	I	S01	required	

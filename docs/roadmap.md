@@ -26,12 +26,13 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 **Decisions for the owner:**
 
 - t5584 9 is skipped unless `git version --build-options` names a libcurl version. xgit has no libcurl and does not claim one. The case needs a waiver, or its behavior a test of our own.
-- 16 commands and 66 scripts are still `conditional` in `conformance/commands.tsv` and `suites.tsv`, because the census found no caller. Each needs a yes or no before G6.
+- 48 scripts are still `conditional` in `conformance/suites.tsv`, because the census found no caller. Each needs a yes or no before G6.
 
 **Not done yet:**
 
 - G0: the oracle for the deployed git-build 2.56.0. git-build is rebased onto 2.98.0 on its `master`; its release waits for the owner.
 - Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
+- Required scripts that call an excluded command: t7510 (`verify-commit`), t6120 (`format-rev`), t6429 (`replay`), t7006 (`request-pull`), t1800 (`bugreport`), t9210 (`diagnose`), t3427 (`filter-branch`), t5509, t5802, t5814 and t5815 (`remote-ext`), and t1017, t5700, t5702 and t5802 (`git daemon`). Routed runs send those calls to upstream; a pure run fails them. Before G6 the harness needs a list of these cases with the reason for each, so that they count neither as done nor as debt. The other cases of these scripts stay required.
 - The oracle's helper programs report a plain upstream version, so xgit cannot match them in t0210 to t0212, t4013 and t4014. `scripts/oracle.sh` has to build them with xgit's identity.
 - OpenPGP signatures: the measured machine has no gpg, so upstream skipped those cases and they are not in the base. Measure again with gpg before G4 closes.
 
