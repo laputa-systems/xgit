@@ -73,7 +73,8 @@ the logic with unit tests in `crates/xgit-core`.
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |
 | Glob patterns | `xgit_core::wildmatch` |
-| Errors and exit statuses; `-h` without an option table | `xgit_core::error` (`Error::Usage` with `requested: true`) |
+| Usage for a command that does not use parse-options | `usage_if_asked` and `usage` in `xgit-cli/src/options.rs` |
+| Errors and exit statuses | `xgit_core::error` |
 
 ## Stop and report
 

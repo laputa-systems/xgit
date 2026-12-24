@@ -514,6 +514,24 @@ fn only_error(text: String) -> Error {
     Error::Usage { text: format!("error: {text}\n").into_bytes(), requested: false }
 }
 
+/// For the few commands that have no option table: `-h` or `--help-all` as the only argument
+/// asks for the usage text. Upstream `show_usage_if_asked`.
+#[allow(dead_code, reason = "available to every command without an option table")]
+pub fn usage_if_asked(arguments: &[OsString], usage: &str) -> Result<()> {
+    match arguments {
+        [word] if word == "-h" || word == "--help-all" => {
+            Err(Error::Usage { text: format!("usage: {usage}\n").into_bytes(), requested: true })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The failure for a malformed command line of such a command. Upstream `usage`.
+#[allow(dead_code, reason = "available to every command without an option table")]
+pub fn usage(usage: &str) -> Error {
+    Error::Usage { text: format!("usage: {usage}\n").into_bytes(), requested: false }
+}
+
 #[allow(dead_code, reason = "upstream OPT_INTEGER, available to every command")]
 /// An option value read as upstream `OPT_INTEGER` does. `name` is `option \`depth'`.
 pub fn integer(name: &str, value: &OsStr) -> Result<i64> {
