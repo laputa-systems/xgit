@@ -25,3 +25,11 @@ crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
 crates/xgit-core/src/wildmatch.rs	git	wildmatch.c t/t3070-wildmatch.sh	GPL-2.0-only
 crates/xgit-core/src/zlib.rs	original	-	GPL-2.0-only
 crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c	GPL-2.0-only
+crates/xgit-core/src/mailmap.rs	git	mailmap.c ident.c	GPL-2.0-only
+crates/xgit-core/src/pack.rs	git	packfile.c object-file.c odb/odb.c tree-walk.c object-name.c refs.c replace-object.c object-file-convert.c	GPL-2.0-only
+crates/xgit-core/src/pack/index.rs	git	read-cache.c	GPL-2.0-only
+crates/xgit-core/src/pack/revision.rs	git	object-name.c tree-walk.c refs.c replace-object.c object-file-convert.c loose.c	GPL-2.0-only
+crates/xgit-core/src/pack/store.rs	git	odb/source-loose.c odb/source-files.c object-file.c packfile.c loose.c object-file-convert.c	GPL-2.0-only
+crates/xgit-core/src/pack/tree.rs	git	tree-walk.c quote.c	GPL-2.0-only
+crates/xgit-core/src/packidx.rs	git	packfile.c pack-write.c	GPL-2.0-only
