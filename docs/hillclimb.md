@@ -72,6 +72,8 @@ the logic with unit tests in `crates/xgit-core`.
 | `core.sharedRepository` | `xgit_core::permissions` |
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |
+| User account, host name, local time (the only `unsafe` code) | `xgit_core::system` |
+| Ref name rules | `xgit_core::refname` |
 | Glob patterns | `xgit_core::wildmatch` |
 | Usage for a command that does not use parse-options | `usage_if_asked` and `usage` in `xgit-cli/src/options.rs` |
 | Errors and exit statuses | `xgit_core::error` |

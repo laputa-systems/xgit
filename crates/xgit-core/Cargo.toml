@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Native Git repository engine"
 
 [dependencies]
+libc.workspace = true
 rustix.workspace = true
 sha1-checked.workspace = true
 sha2.workspace = true

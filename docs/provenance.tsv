@@ -22,6 +22,8 @@ crates/xgit-core/src/object.rs	git	object.c fsck.c tree-walk.c object-file.c	GPL
 crates/xgit-core/src/oid.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
+crates/xgit-core/src/refname.rs	git	refs.c	GPL-2.0-only
+crates/xgit-core/src/system.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
 crates/xgit-core/src/url.rs	git	url.c	GPL-2.0-only
