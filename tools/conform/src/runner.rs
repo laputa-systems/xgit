@@ -12,6 +12,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use signal_hook::low_level::emulate_default_handler;
 
+use crate::confine::{self, Confinement};
 use crate::layout::{Layout, Profile, require};
 use crate::tap::{self, Report};
 
@@ -75,6 +76,7 @@ struct Installed {
     bin: PathBuf,
     /// Overrides the subject's own exec path.
     exec: Option<PathBuf>,
+    confinement: Option<Confinement>,
 }
 
 pub struct Runner<'a> {
@@ -96,7 +98,8 @@ impl Runner<'_> {
             Subject::Oracle => None,
             Subject::Pure(bin) => {
                 require(&bin.join("git"), "make prefix")?;
-                Some(Installed { bin: bin.clone(), exec: None })
+                let confinement = Confinement::new(self.layout, self.profile, bin)?;
+                Some(Installed { bin: bin.clone(), exec: None, confinement: Some(confinement) })
             }
             Subject::Routed { xgit, commands } => Some(self.route(&tree, xgit, commands)?),
         };
@@ -147,14 +150,17 @@ impl Runner<'_> {
             let path = self.logs.join(format!("{}.{suffix}", job.script));
             File::create(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        let mut command = self.shell(&scratch)?;
+        let mut command = match installed.and_then(|i| i.confinement.as_ref()) {
+            Some(confinement) => confinement.shell(&scratch)?,
+            None => Command::new("/bin/sh"),
+        };
         command
             .arg(&script)
             .arg("--verbose-log")
             .args(&self.options)
             .current_dir(&tests)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", confine::PATH)
             .env("HOME", &scratch)
             .env("TMPDIR", &scratch)
             .env("TERM", "dumb")
@@ -230,39 +236,8 @@ impl Runner<'_> {
             let target = if library { entry.path() } else { router.clone() };
             symlink(target, exec.join(&name)).map_err(|e| fail(&exec, e))?;
         }
-        Ok(Installed { bin, exec: Some(exec) })
+        Ok(Installed { bin, exec: Some(exec), confinement: None })
     }
-
-    fn shell(&self, scratch: &Path) -> Result<Command, String> {
-        let Subject::Pure(bin) = &self.subject else {
-            return Ok(Command::new("/bin/sh"));
-        };
-        if !cfg!(target_os = "macos") {
-            return Err("confining the subject away from C Git is only implemented on macOS".into());
-        }
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.arg("-p").arg(confinement(bin, scratch)?).arg("/bin/sh");
-        Ok(command)
-    }
-}
-
-/// A policy that makes delegating to any other Git fail with EPERM instead of passing a
-/// case. Programs named `git`, `git-*` or `scalar` run only from the subject's prefix and
-/// from the scratch directory, where scripts write their own fixtures. The last match wins.
-fn confinement(bin: &Path, scratch: &Path) -> Result<String, String> {
-    let allowed = |path: &Path| {
-        let path = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let text = path.to_str().filter(|text| !text.contains(['"', '\\']));
-        text.map(|text| format!("(subpath \"{text}\")")).ok_or(format!("unusable path {}", path.display()))
-    };
-    let prefix = bin.parent().ok_or("the subject has no prefix")?;
-    Ok(format!(
-        "(version 1)(allow default)\
-         (deny process-exec (regex #\"/(git|git-[^/]*|scalar)$\"))\
-         (allow process-exec {}{})",
-        allowed(prefix)?,
-        allowed(scratch)?
-    ))
 }
 
 /// An edited test tree would let a lane move the goalposts.

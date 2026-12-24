@@ -12,27 +12,25 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out. An open `hill/` or `lane/` branch on origin means that someone has it:
 
-- Trace2 output: t0211-trace2-perf, then the rest of t0210 to t0213. 66 scripts read it.
-- The reftable backend behind `refs/`: t0610-reftable-basics. The `alt` and `next` profiles depend on it.
+- Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, and the events of index reading, fsync and packed refs.
+- Reftable: reading, transactions and compaction work. Left are its fsck, migration between formats, and rejecting single refs of a batch.
+- Index features that callers need and xgit refuses before it writes: split and sparse index, the untracked cache, the file system monitor, and the `post-index-change` hook.
 - One configuration reader for every command, with conditional includes: the config unit.
-- Approximate dates: t0006-date.
 - Long-running filter processes and conversion to the worktree form: t0021-conversion, then t8010-cat-file-filters.
 - `extensions.compatObjectFormat`: reading, writing and mapping both hashes. xgit refuses such repositories, which costs 332 cases in t1006-cat-file and 86 in t1016. Start when index-pack has landed, because it changes `loose::Writer`, `odb` and pack ingestion. Expert tier.
-- `core.fsync` for references and the index: `xgit_core::durability` exists and only object writing calls it.
-- Streaming of blobs that do not fit in memory: t1050 1.
+- `core.fsync` for references: `xgit_core::durability` exists, and the reference backends do not call it yet.
+- Streaming of blobs that do not fit in memory: t1050 1, and index-pack when it compares a large blob with the copy it has.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
 
 **Decisions for the owner:**
 
 - t5584 9 is skipped unless `git version --build-options` names a libcurl version. xgit has no libcurl and does not claim one. The case needs a waiver, or its behavior a test of our own.
-
-30 commands and 114 scripts are `conditional` in `conformance/commands.tsv` and `suites.tsv`. The census decides them: a caller found makes them required. Only what the census leaves open comes to the owner, before G6.
+- 16 commands and 66 scripts are still `conditional` in `conformance/commands.tsv` and `suites.tsv`, because the census found no caller. Each needs a yes or no before G6.
 
 **Not done yet:**
 
-- G0: the argv and Trace2 census of the fleet in [surface](surface.md); only the static search of command names is done. It runs in disposable copies and records only totals per command here.
-- G0: the oracle for the deployed git-build 2.56.0. Lane J, which rebases it to 2.98.0, is in progress in its own repository.
-- Linux: baselines, and a sandbox for `make pure` that denies other Gits as the macOS one does. In progress on `lane/linux-pure`.
+- G0: the oracle for the deployed git-build 2.56.0. git-build is rebased onto 2.98.0 on its `master`; its release waits for the owner.
+- Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
 - The oracle's helper programs report a plain upstream version, so xgit cannot match them in t0210 to t0212, t4013 and t4014. `scripts/oracle.sh` has to build them with xgit's identity.
 - OpenPGP signatures: the measured machine has no gpg, so upstream skipped those cases and they are not in the base. Measure again with gpg before G4 closes.
 

@@ -101,6 +101,9 @@ fn beside_executable(name: &str) -> PathBuf {
 
 /// Hooks, aliases and editors may run `git` from below xgit; xgit itself may not.
 fn started_by(xgit: &Path) -> bool {
+    if let Ok(parent) = std::fs::read_link(format!("/proc/{}/exe", parent_id())) {
+        return std::fs::canonicalize(xgit).is_ok_and(|xgit| xgit == parent);
+    }
     let output = Command::new("/bin/ps").args(["-o", "comm=", "-p", &parent_id().to_string()]).output();
     let Ok(output) = output else { return true };
     let parent = String::from_utf8_lossy(&output.stdout).trim().to_owned();
