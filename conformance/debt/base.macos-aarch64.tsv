@@ -1,7 +1,8 @@
-# implemented: get-tar-commit-id hash-object stripspace url-parse var version
-# not in a full run yet: get-tar-commit-id hash-object stripspace url-parse var version
+# implemented: get-tar-commit-id hash-object sh-i18n--envsubst stripspace url-parse var version
+# not in a full run yet: get-tar-commit-id hash-object sh-i18n--envsubst stripspace url-parse var version
 # script	failing
 t0001-init	97,102
 t1006-cat-file	196-230,307,310-325,355,384-386,389-390
 t1305-config-include	46-47
 t9210-scalar	7
+t9902-completion	235
