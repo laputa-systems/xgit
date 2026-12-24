@@ -1,5 +1,30 @@
 use crate::{Error, Result};
 
+/// The shortest delta: two sizes of one byte and an instruction with one operand.
+const SHORTEST: usize = 4;
+
+/// Why a delta does not apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaError {
+    /// The delta is no delta, or is for a base of another size.
+    Mismatch,
+    /// It reads past the base or the delta, or does not build an object of the declared size.
+    Wild,
+    /// The reserved instruction.
+    OpcodeZero,
+}
+
+impl DeltaError {
+    /// What upstream reports before the caller's own message.
+    pub fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Mismatch => None,
+            Self::Wild => Some("delta replay has gone wild"),
+            Self::OpcodeZero => Some("unexpected delta opcode 0"),
+        }
+    }
+}
+
 /// The sizes of the base and of the result that a delta declares. Works on a prefix of the
 /// delta as long as it holds both numbers.
 pub fn delta_sizes(delta: &[u8]) -> Option<(u64, u64)> {
@@ -24,19 +49,52 @@ fn size(bytes: &[u8]) -> Option<(u64, &[u8])> {
     None
 }
 
-/// Rebuilds an object from its delta base. Upstream `patch_delta`.
+/// [`patch`] for callers that report one line.
 pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
-    let wild = || Error::failed("failed to apply delta: delta replay has gone wild");
-    let (base_size, rest) = size(delta).ok_or_else(wild)?;
-    let (result_size, mut rest) = size(rest).ok_or_else(wild)?;
-    if base_size != base.len() as u64 {
-        return Err(Error::failed("failed to apply delta: the base has another size"));
+    patch(base, delta).map_err(|error| {
+        let detail = error.detail().unwrap_or("the base has another size");
+        Error::failed(format!("failed to apply delta: {detail}"))
+    })
+}
+
+/// Rebuilds an object from its delta base. Upstream `patch_delta`.
+pub fn patch(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, DeltaError> {
+    if delta.len() < SHORTEST {
+        return Err(DeltaError::Mismatch);
     }
-    let mut out = Vec::new();
+    let (base_size, rest) = size(delta).ok_or(DeltaError::Mismatch)?;
+    let (result_size, instructions) = size(rest).ok_or(DeltaError::Wild)?;
+    if base_size != base.len() as u64 {
+        return Err(DeltaError::Mismatch);
+    }
+    // No allocation follows a declared size before the instructions have confirmed it.
+    let mut total = 0;
+    replay(base, instructions, |piece| {
+        total += piece.len() as u64;
+        if total > result_size { Err(DeltaError::Wild) } else { Ok(()) }
+    })?;
+    if total != result_size {
+        return Err(DeltaError::Wild);
+    }
+    let mut out = Vec::with_capacity(usize::try_from(total).map_err(|_| DeltaError::Wild)?);
+    replay(base, instructions, |piece| {
+        out.extend_from_slice(piece);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Gives `place` the pieces of the result in order.
+fn replay(
+    base: &[u8],
+    mut rest: &[u8],
+    mut place: impl FnMut(&[u8]) -> Result<(), DeltaError>,
+) -> Result<(), DeltaError> {
+    let wild = || DeltaError::Wild;
     while let Some((&command, tail)) = rest.split_first() {
         rest = tail;
         let piece = if command & 0x80 != 0 {
-            let mut field = |bits: std::ops::Range<u8>| -> Result<usize> {
+            let mut field = |bits: std::ops::Range<u8>| -> Result<usize, DeltaError> {
                 let mut value = 0;
                 for (at, bit) in bits.enumerate() {
                     if command & (1 << bit) != 0 {
@@ -59,14 +117,11 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
             rest = tail;
             piece
         } else {
-            return Err(Error::failed("failed to apply delta: unexpected delta opcode 0"));
+            return Err(DeltaError::OpcodeZero);
         };
-        if (out.len() + piece.len()) as u64 > result_size {
-            return Err(wild());
-        }
-        out.extend_from_slice(piece);
+        place(piece)?;
     }
-    if out.len() as u64 == result_size { Ok(out) } else { Err(wild()) }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -100,5 +155,8 @@ mod tests {
         for delta in bad {
             assert!(apply_delta(b"abc", delta).is_err(), "{delta:?}");
         }
+        assert_eq!(patch(b"abc", &[4, 1, 1, b'x']), Err(DeltaError::Mismatch));
+        assert_eq!(patch(b"abc", &[3, 4, 0x91, 1, 4]), Err(DeltaError::Wild));
+        assert_eq!(patch(b"abc", &[3, 1, 0, 0]), Err(DeltaError::OpcodeZero));
     }
 }

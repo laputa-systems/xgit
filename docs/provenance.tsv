@@ -32,9 +32,23 @@ crates/xgit-core/src/pager.rs	git	pager.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/fsck_object.rs	git	fsck.c	GPL-2.0-only
-crates/xgit-core/src/fsck_object/policy.rs	git	fsck.c fsck.h	GPL-2.0-only
+crates/xgit-core/src/fsck_object/blob.rs	git	fsck.c submodule-config.c	GPL-2.0-only
+crates/xgit-core/src/fsck_object/commit.rs	git	fsck.c	GPL-2.0-only
+crates/xgit-core/src/fsck_object/dotname.rs	git	path.c utf8.c fsck.c	GPL-2.0-only
+crates/xgit-core/src/fsck_object/policy.rs	git	fsck.c fsck.h oidset.c	GPL-2.0-only
+crates/xgit-core/src/fsck_object/tree.rs	git	fsck.c tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h varint.c split-index.c	GPL-2.0-only
-crates/xgit-core/src/index_pack.rs	git	builtin/index-pack.c pack-write.c csum-file.c packfile.c fsck.c submodule-config.c	GPL-2.0-only
+crates/xgit-core/src/index_pack.rs	git	builtin/index-pack.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/entries.rs	git	builtin/index-pack.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/examine.rs	git	builtin/index-pack.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/grafts.rs	git	commit.c shallow.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/input.rs	git	builtin/index-pack.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/links.rs	git	builtin/index-pack.c fsck.c object.c commit.c tag.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/publish.rs	git	builtin/index-pack.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/resolve.rs	git	builtin/index-pack.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/statistics.rs	git	builtin/index-pack.c	GPL-2.0-only
+crates/xgit-core/src/index_pack/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/index_pack/thin.rs	git	builtin/index-pack.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/ident.rs	git	ident.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
@@ -61,8 +75,10 @@ crates/xgit-core/src/odb/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/oid.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only
 crates/xgit-core/src/pack/delta.rs	git	patch-delta.c delta.h	GPL-2.0-only
+crates/xgit-core/src/pack/hash_file.rs	git	csum-file.c	GPL-2.0-only
 crates/xgit-core/src/pack/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	packfile.c pack-revindex.c	GPL-2.0-only
+crates/xgit-core/src/packidx/write.rs	git	pack-write.c	GPL-2.0-only
 crates/xgit-core/src/progress.rs	git	progress.c pager.c strbuf.c	GPL-2.0-only
 crates/xgit-core/src/pathspec.rs	git	pathspec.c dir.c tree-walk.c path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only

@@ -103,7 +103,6 @@ pub(crate) enum Existing {
     /// Its name vouches for its content: keep it.
     Trust,
     /// Keep it only when it holds the same bytes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "pack files will need it"))]
     Compare,
 }
 

@@ -36,7 +36,7 @@ pub(crate) fn seal(mut body: Vec<u8>, hash: HashKind) -> (Vec<u8>, Oid) {
     (body, checksum)
 }
 
-fn body(entries: &[Packed<'_>]) -> (Vec<u8>, Vec<u64>) {
+pub(crate) fn body(entries: &[Packed<'_>]) -> (Vec<u8>, Vec<u64>) {
     let mut out = b"PACK\0\0\0\x02".to_vec();
     out.extend_from_slice(&u32::try_from(entries.len()).unwrap().to_be_bytes());
     let mut offsets: Vec<u64> = Vec::new();

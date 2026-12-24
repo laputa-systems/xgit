@@ -1,354 +1,341 @@
 //! `git index-pack`: build pack indexes, fix thin packs and run pack checks.
 
 use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::fs::File;
+use std::io;
+use std::os::fd::AsFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
-use xgit_core::config::{Config, Entry};
-use xgit_core::index_pack::Options;
+use xgit_core::config::Config;
+use xgit_core::error::{errno_text, message};
+use xgit_core::fsck_object;
+use xgit_core::index_pack::{self, Checks, Display, Listing, Options, Purpose, Settings, Source, Thin};
 use xgit_core::oid::HashKind;
-use xgit_core::permissions::Sharing;
+use xgit_core::packidx::{IndexOptions, Version};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
 use crate::options::{usage, usage_if_asked};
 
-const USAGE: &str =
-    "git index-pack [-v] [-o <index-file>] [--keep | --keep=<msg>] [--[no-]rev-index] [--verify] [--strict[=<msg-id>=<severity>...]] [--fsck-objects[=<msg-id>=<severity>...]] (<pack-file> | --stdin [--fix-thin] [<pack-file>])";
-
-fn optional_value<'a>(arg: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    if arg == prefix {
-        return Some(&[]);
-    }
-    let rest = arg.strip_prefix(prefix)?;
-    rest.strip_prefix(b"=")
-}
-
-fn digit_value(byte: u8, base: u64) -> Option<u64> {
-    let value = match byte {
-        b'0'..=b'9' => u64::from(byte - b'0'),
-        b'a'..=b'f' => u64::from(byte - b'a' + 10),
-        b'A'..=b'F' => u64::from(byte - b'A' + 10),
-        _ => return None,
-    };
-    (value < base).then_some(value)
-}
-
-/// `strtoul(text, &end, base)` for base 0 or 10, returning the value and the rest.
-fn parse_unsigned(text: &[u8], base: u64) -> (u64, usize) {
-    let mut index = 0;
-    while index < text.len() && matches!(text[index], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-        index += 1;
-    }
-    let mut negative = false;
-    if index < text.len() && (text[index] == b'+' || text[index] == b'-') {
-        negative = text[index] == b'-';
-        index += 1;
-    }
-    let mut current_base = base;
-    if base == 0 {
-        if text.get(index) == Some(&b'0') {
-            if matches!(text.get(index + 1), Some(b'x' | b'X')) {
-                current_base = 16;
-                index += 2;
-            } else {
-                current_base = 8;
-            }
-        } else {
-            current_base = 10;
-        }
-    } else if base == 16 && text.get(index) == Some(&b'0') && matches!(text.get(index + 1), Some(b'x' | b'X')) {
-        index += 2;
-    }
-    let digits_start = index;
-    let mut value: u64 = 0;
-    while index < text.len() {
-        let Some(digit) = digit_value(text[index], current_base) else { break };
-        value = value.saturating_mul(current_base).saturating_add(digit);
-        index += 1;
-    }
-    if index == digits_start {
-        return (0, 0);
-    }
-    if negative {
-        value = value.wrapping_neg();
-    }
-    (value, index)
-}
-
-fn usage_error() -> Error {
-    usage(USAGE)
-}
-
-fn bad_option(arg: &[u8]) -> Error {
-    let mut text = b"bad ".to_vec();
-    text.extend_from_slice(arg);
-    Error::Fatal(text)
-}
+const USAGE: &str = "git index-pack [-v] [-o <index-file>] [--keep | --keep=<msg>] [--[no-]rev-index] [--verify] [--strict[=<msg-id>=<severity>...]] [--fsck-objects[=<msg-id>=<severity>...]] (<pack-file> | --stdin [--fix-thin] [<pack-file>])";
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     usage_if_asked(arguments, USAGE)?;
-
-    let mut stdin = false;
-    let mut fix_thin = false;
-    let mut verify = false;
-    let mut show_stat = false;
-    let mut stat_only = false;
-    let mut verbose = false;
-    let mut progress_title: Option<Vec<u8>> = None;
-    let mut show_resolving_progress = false;
-    let mut report_end_of_input = false;
-    let mut keep_msg: Option<Vec<u8>> = None;
-    let mut promisor_msg: Option<Vec<u8>> = None;
-    let mut pack_header: Option<(u32, u32)> = None;
-    let mut pack: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut index_version_cli: Option<(u32, Option<u64>)> = None;
-    let mut max_input_size: u64 = 0;
-    let mut object_format: Option<HashKind> = None;
-    let mut rev_cli: Option<bool> = None;
-    let mut strict = false;
-    let mut do_fsck_object = false;
-    let mut check_self = false;
-    let mut fsck_rules: Vec<Vec<u8>> = Vec::new();
-
-    let mut index = 0;
-    while index < arguments.len() {
-        let arg = arguments[index].as_bytes();
-        index += 1;
-        if !arg.starts_with(b"-") {
-            if pack.is_some() {
-                return Err(usage_error());
-            }
-            pack = Some(PathBuf::from(OsString::from_vec(arg.to_vec())));
-            continue;
-        }
-        if arg == b"--stdin" {
-            stdin = true;
-        } else if arg == b"--fix-thin" {
-            fix_thin = true;
-        } else if let Some(value) = optional_value(arg, b"--strict") {
-            strict = true;
-            do_fsck_object = true;
-            fsck_rules.push(value.to_vec());
-        } else if arg == b"--check-self-contained-and-connected" {
-            strict = true;
-            check_self = true;
-        } else if let Some(value) = optional_value(arg, b"--fsck-objects") {
-            do_fsck_object = true;
-            fsck_rules.push(value.to_vec());
-        } else if arg == b"--verify" {
-            verify = true;
-        } else if arg == b"--verify-stat" {
-            verify = true;
-            show_stat = true;
-        } else if arg == b"--verify-stat-only" {
-            verify = true;
-            show_stat = true;
-            stat_only = true;
-        } else if let Some(value) = optional_value(arg, b"--keep") {
-            keep_msg = Some(value.to_vec());
-        } else if let Some(value) = optional_value(arg, b"--promisor") {
-            promisor_msg = Some(value.to_vec());
-        } else if let Some(value) = arg.strip_prefix(b"--threads=") {
-            if value.is_empty() {
-                return Err(usage_error());
-            }
-            let (threads, rest) = parse_unsigned(value, 0);
-            if rest != value.len() || threads > u64::from(i32::MAX as u32) {
-                return Err(usage_error());
-            }
-        } else if let Some(value) = arg.strip_prefix(b"--pack_header=") {
-            let (version, rest) = parse_unsigned(value, 10);
-            let tail = value.get(rest..).unwrap_or(&[]);
-            let Some(after_comma) = tail.strip_prefix(b",") else {
-                return Err(bad_option(arg));
-            };
-            let (count, used) = parse_unsigned(after_comma, 10);
-            if used == 0 || used != after_comma.len() {
-                return Err(bad_option(arg));
-            }
-            pack_header = Some((version as u32, count as u32));
-        } else if arg == b"-v" {
-            verbose = true;
-        } else if arg == b"--progress-title" {
-            if progress_title.is_some() || index >= arguments.len() {
-                return Err(usage_error());
-            }
-            progress_title = Some(arguments[index].as_bytes().to_vec());
-            index += 1;
-        } else if arg == b"--show-resolving-progress" {
-            show_resolving_progress = true;
-        } else if arg == b"--report-end-of-input" {
-            report_end_of_input = true;
-        } else if arg == b"-o" {
-            if output.is_some() || index >= arguments.len() {
-                return Err(usage_error());
-            }
-            output = Some(PathBuf::from(arguments[index].clone()));
-            index += 1;
-        } else if let Some(value) = arg.strip_prefix(b"--index-version=") {
-            let (version, rest) = parse_unsigned(value, 10);
-            if version > 2 {
-                return Err(bad_option(arg));
-            }
-            let tail = value.get(rest..).unwrap_or(&[]);
-            let limit = if let Some(after_comma) = tail.strip_prefix(b",") {
-                let (limit, used) = parse_unsigned(after_comma, 0);
-                if used == 0 || used != after_comma.len() || limit & 0x8000_0000 != 0 {
-                    return Err(bad_option(arg));
-                }
-                Some(limit)
-            } else {
-                if !tail.is_empty() || (rest == 0 && !value.is_empty()) {
-                    return Err(bad_option(arg));
-                }
-                None
-            };
-            index_version_cli = Some((version as u32, limit));
-        } else if let Some(value) = arg.strip_prefix(b"--max-input-size=") {
-            let (limit, _) = parse_unsigned(value, 10);
-            max_input_size = limit;
-        } else if let Some(value) = arg.strip_prefix(b"--object-format=") {
-            let Some(kind) = HashKind::from_name(value) else {
-                let mut text = b"unknown hash algorithm '".to_vec();
-                text.extend_from_slice(value);
-                text.push(b'\'');
-                return Err(Error::Fatal(text));
-            };
-            object_format = Some(kind);
-        } else if arg == b"--rev-index" {
-            rev_cli = Some(true);
-        } else if arg == b"--no-rev-index" {
-            rev_cli = Some(false);
-        } else {
-            return Err(usage_error());
-        }
-    }
-
-    if pack.is_none() && !stdin {
-        return Err(usage_error());
-    }
-    if fix_thin && !stdin {
-        return Err(Error::fatal("the option '--fix-thin' requires '--stdin'"));
-    }
-    if promisor_msg.is_some() && pack.is_some() {
-        return Err(Error::fatal("--promisor cannot be used with a pack name"));
-    }
-
     let repository = context.repository_if_any()?;
-    if stdin && repository.is_none() {
-        return Err(Error::fatal("--stdin requires a git repository"));
-    }
-    if stdin && object_format.is_some() {
-        return Err(Error::fatal(
-            "options '--object-format' and '--stdin' cannot be used together",
-        ));
-    }
     let config = match &repository {
-        Some(repo) => repo.config.clone(),
+        Some(repository) => repository.config.clone(),
         None => Config::load(&context.environment, None)?,
     };
-    let hash = object_format.unwrap_or_else(|| {
-        repository
-            .as_ref()
-            .map_or(HashKind::Sha1, |repo| repo.format.hash)
-    });
-    let mut index_version = 2_u32;
-    if let Some(value) = config.integer("pack.indexversion")? {
-        if !(0..=2).contains(&value) {
-            return Err(Error::fatal(format!("bad pack.indexVersion={value}")));
-        }
-        index_version = value as u32;
-    }
-    let mut off32_limit = 0x7fff_ffff_u64;
-    if let Some((version, limit)) = index_version_cli {
-        index_version = version;
-        if let Some(limit) = limit {
-            off32_limit = limit;
-        }
-    }
-    let mut rev_index = if context.environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
-        false
-    } else {
-        config.flag("pack.writereverseindex")?.unwrap_or(true)
-    };
-    if let Some(flag) = rev_cli {
-        rev_index = flag;
-    }
-    let sharing = Sharing::from_config(&config)?;
-    let compression_level = compression_level(&config)?;
+    let settings = Settings::from_config(&config)?;
+    check_threads(&config)?;
 
-    let options = Options {
-        stdin,
-        fix_thin,
-        verify,
-        show_stat,
-        stat_only,
-        verbose,
-        progress_title,
-        show_resolving_progress,
-        report_end_of_input,
-        keep_msg,
-        promisor_msg,
-        pack_header,
-        pack,
-        output,
-        index_version,
-        off32_limit,
-        max_input_size,
-        hash,
-        rev_index,
-        strict,
-        do_fsck_object,
-        check_self_contained_and_connected: check_self,
-        fsck_rules,
-        sharing,
-        compression_level,
-    };
+    let hash = repository.as_ref().map_or(HashKind::Sha1, |repository| repository.format.hash);
+    let mut request = Request::new(hash, &config, arguments)?;
+    if context.environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
+        request.reverse_index = false;
+    }
+    request.read(arguments)?;
+    let options = request.into_options(repository.is_some())?;
 
-    let stdin_handle = std::io::stdin();
-    let mut input = stdin_handle.lock();
-    let stderr = std::io::stderr();
-    let mut diagnostics = stderr.lock();
     let directory = context.directory()?.to_path_buf();
-    let (status, bytes) = xgit_core::index_pack::run(
-        &options,
-        repository.as_ref(),
-        &context.environment,
-        &directory,
-        &mut input,
-        &mut diagnostics,
-    )?;
-    context.write(&bytes)?;
-    Ok(status)
+    let environment = context.environment.clone();
+    let mut out = |bytes: &[u8]| context.write(bytes);
+    let mut stderr = io::stderr().lock();
+    index_pack::run(&options, &settings, repository.as_ref(), &environment, &directory, &mut out, &mut stderr)
 }
 
-fn compression_level(config: &Config) -> Result<i32> {
-    let mut level = 1;
-    let mut loose_seen = false;
-    for entry in config.entries() {
-        match entry.key.as_slice() {
-            b"core.loosecompression" => {
-                level = parse_level(entry)?;
-                loose_seen = true;
+/// The command line so far. Options may contradict each other until all are read.
+struct Request {
+    hash: HashKind,
+    foreign_hash: bool,
+    stdin: bool,
+    thin: Thin,
+    pack: Option<PathBuf>,
+    index: Option<PathBuf>,
+    purpose: Purpose,
+    format: IndexOptions,
+    reverse_index: bool,
+    connectivity: bool,
+    self_contained: bool,
+    check_content: bool,
+    content: fsck_object::Options,
+    keep: Option<Vec<u8>>,
+    promisor: Option<Vec<u8>>,
+    start: Vec<u8>,
+    max_input_size: Option<u64>,
+    display: Display,
+}
+
+impl Request {
+    fn new(repository_hash: HashKind, config: &Config, arguments: &[OsString]) -> Result<Self> {
+        let given = arguments.iter().rev().find_map(|word| word.as_bytes().strip_prefix(b"--object-format="));
+        let given = given.and_then(HashKind::from_name);
+        let hash = given.unwrap_or(repository_hash);
+        let mut format = IndexOptions::default();
+        for entry in config.get_all("pack.indexversion") {
+            let number = entry.integer()? as u32;
+            let refuse = || Error::fatal(format!("bad pack.indexVersion={number}"));
+            format.version = index_version(number).ok_or_else(refuse)?;
+        }
+        Ok(Self {
+            hash,
+            foreign_hash: false,
+            stdin: false,
+            thin: Thin::Refuse,
+            pack: None,
+            index: None,
+            purpose: Purpose::Write,
+            format,
+            reverse_index: config.flag("pack.writereverseindex")?.unwrap_or(true),
+            connectivity: false,
+            self_contained: false,
+            check_content: false,
+            content: fsck_object::Options::new(hash, true),
+            keep: None,
+            promisor: None,
+            start: Vec::new(),
+            max_input_size: None,
+            display: Display::default(),
+        })
+    }
+
+    fn read(&mut self, arguments: &[OsString]) -> Result<()> {
+        let mut words = arguments.iter();
+        while let Some(word) = words.next() {
+            let arg = word.as_bytes();
+            if !arg.starts_with(b"-") {
+                if self.pack.replace(word.into()).is_some() {
+                    return Err(usage(USAGE));
+                }
+                continue;
             }
-            b"core.compression" if !loose_seen => {
-                level = parse_level(entry)?;
+            match arg {
+                b"--stdin" => self.stdin = true,
+                b"--fix-thin" => self.thin = Thin::Complete,
+                b"--check-self-contained-and-connected" => {
+                    self.connectivity = true;
+                    self.self_contained = true;
+                }
+                b"--verify" => self.verify(Listing::Nothing),
+                b"--verify-stat" => self.verify(Listing::Objects),
+                b"--verify-stat-only" => self.verify(Listing::Summary),
+                b"-v" => self.display.verbose = true,
+                b"--show-resolving-progress" => self.display.resolving = true,
+                b"--report-end-of-input" => self.display.report_end_of_input = true,
+                b"--rev-index" => self.reverse_index = true,
+                b"--no-rev-index" => self.reverse_index = false,
+                b"--progress-title" => {
+                    let title = words.next().filter(|_| self.display.title.is_none());
+                    self.display.title = Some(title.ok_or_else(|| usage(USAGE))?.as_bytes().to_vec());
+                }
+                b"-o" => {
+                    let index = words.next().filter(|_| self.index.is_none());
+                    self.index = Some(index.ok_or_else(|| usage(USAGE))?.into());
+                }
+                _ => self.read_with_value(arg)?,
             }
-            _ => {}
+        }
+        Ok(())
+    }
+
+    fn read_with_value(&mut self, arg: &[u8]) -> Result<()> {
+        let bad = |what: &str, value: &[u8]| Error::Fatal(message([&"bad " as _, &what as _, &value as _]));
+        if let Some(list) = optional_value(arg, b"--strict") {
+            self.connectivity = true;
+            self.check_content = true;
+            self.content.set_msg_types(list)?;
+        } else if let Some(list) = optional_value(arg, b"--fsck-objects") {
+            self.check_content = true;
+            self.content.set_msg_types(list)?;
+        } else if let Some(text) = optional_value(arg, b"--keep") {
+            self.keep = Some(text.to_vec());
+        } else if let Some(text) = optional_value(arg, b"--promisor") {
+            self.promisor = Some(text.to_vec());
+        } else if let Some(value) = arg.strip_prefix(b"--threads=") {
+            // One thread does all the work. The number is only checked, as an `int`.
+            let (threads, rest) = strtoul(value, Radix::Detect);
+            if value.is_empty() || !rest.is_empty() || (threads as i32) < 0 {
+                return Err(usage(USAGE));
+            }
+        } else if let Some(value) = arg.strip_prefix(b"--pack_header=") {
+            self.start = pack_header(value).ok_or_else(|| bad("--pack_header: ", value))?;
+        } else if let Some(value) = arg.strip_prefix(b"--index-version=") {
+            let (version, mut rest) = strtoul(value, Radix::Decimal);
+            self.format.version = index_version(version as u32).ok_or_else(|| bad("", arg))?;
+            if let Some(limit) = rest.strip_prefix(b",") {
+                let limit = strtoul(limit, Radix::Detect);
+                (self.format.small_limit, rest) = (limit.0 as u32, limit.1);
+            }
+            if !rest.is_empty() || self.format.small_limit > i32::MAX as u32 {
+                return Err(bad("", arg));
+            }
+        } else if let Some(value) = arg.strip_prefix(b"--max-input-size=") {
+            let (limit, _) = strtoul(value, Radix::Decimal);
+            self.max_input_size = (limit != 0).then_some(limit);
+        } else if let Some(name) = arg.strip_prefix(b"--object-format=") {
+            if HashKind::from_name(name).is_none() {
+                let text = message([&"unknown hash algorithm '" as _, &name as _, &"'" as _]);
+                return Err(Error::Fatal(text));
+            }
+            self.foreign_hash = true;
+        } else {
+            return Err(usage(USAGE));
+        }
+        Ok(())
+    }
+
+    /// Options that list more are kept when one that lists less follows, except that the last
+    /// request for a listing wins.
+    fn verify(&mut self, listing: Listing) {
+        let kept = match (self.purpose, listing) {
+            (Purpose::Verify(before), Listing::Nothing) => before,
+            (Purpose::Verify(Listing::Summary), Listing::Objects) => Listing::Summary,
+            _ => listing,
+        };
+        self.purpose = Purpose::Verify(kept);
+    }
+
+    fn into_options(self, in_repository: bool) -> Result<Options> {
+        if self.pack.is_none() && !self.stdin {
+            return Err(usage(USAGE));
+        }
+        if self.thin == Thin::Complete && !self.stdin {
+            return Err(Error::fatal("the option '--fix-thin' requires '--stdin'"));
+        }
+        if self.promisor.is_some() && self.pack.is_some() {
+            return Err(Error::fatal("--promisor cannot be used with a pack name"));
+        }
+        if self.stdin && !in_repository {
+            return Err(Error::fatal("--stdin requires a git repository"));
+        }
+        if self.stdin && self.foreign_hash {
+            return Err(Error::fatal("options '--object-format' and '--stdin' cannot be used together"));
+        }
+        let source = match self.pack {
+            Some(path) if !self.stdin => Source::File(path),
+            name => Source::Stream { input: standard_input()?, name, thin: self.thin },
+        };
+        Ok(Options {
+            source,
+            index: self.index,
+            purpose: self.purpose,
+            hash: self.hash,
+            format: self.format,
+            reverse_index: self.reverse_index,
+            checks: Checks {
+                connectivity: self.connectivity,
+                self_contained: self.self_contained,
+                content: self.check_content.then_some(self.content),
+            },
+            keep: self.keep,
+            promisor: self.promisor,
+            start: self.start,
+            max_input_size: self.max_input_size,
+            display: self.display,
+        })
+    }
+}
+
+/// Standard input without a buffer of its own: whether a file goes on after the pack is
+/// decided by its position.
+fn standard_input() -> Result<File> {
+    let input = io::stdin().as_fd().try_clone_to_owned();
+    let input = input.map_err(|error| Error::fatal(format!("read error on input: {}", errno_text(&error))))?;
+    Ok(input.into())
+}
+
+fn check_threads(config: &Config) -> Result<()> {
+    for entry in config.get_all("pack.threads") {
+        let threads = entry.integer()?;
+        if threads < 0 {
+            return Err(Error::fatal(format!("invalid number of threads specified ({threads})")));
         }
     }
-    Ok(level)
+    Ok(())
 }
 
-fn parse_level(entry: &Entry) -> Result<i32> {
-    let level = entry.integer()?;
-    if level == -1 {
-        Ok(-1)
-    } else if (0..=9).contains(&level) {
-        Ok(level as i32)
-    } else {
-        Err(Error::fatal(format!("bad zlib compression level {level}")))
+/// Upstream gives a version 0 index the layout of version 1.
+fn index_version(number: u32) -> Option<Version> {
+    match number {
+        0 | 1 => Some(Version::One),
+        2 => Some(Version::Two),
+        _ => None,
+    }
+}
+
+/// The value of `--name` or `--name=value`.
+fn optional_value<'a>(arg: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    match arg.strip_prefix(name)? {
+        [] => Some(b""),
+        rest => rest.strip_prefix(b"="),
+    }
+}
+
+/// The first bytes of a pack from `<version>,<objects>`.
+fn pack_header(value: &[u8]) -> Option<Vec<u8>> {
+    let (version, rest) = strtoul(value, Radix::Decimal);
+    let (objects, rest) = strtoul(rest.strip_prefix(b",")?, Radix::Decimal);
+    let numbers = [version as u32, objects as u32].map(u32::to_be_bytes).concat();
+    rest.is_empty().then(|| [&b"PACK"[..], &numbers].concat())
+}
+
+#[derive(Clone, Copy)]
+enum Radix {
+    Decimal,
+    /// By a prefix: `0x` or `0`.
+    Detect,
+}
+
+/// C `strtoul`: the number and what follows it, or 0 and the whole text without a number.
+fn strtoul(text: &[u8], radix: Radix) -> (u64, &[u8]) {
+    let space = |byte: &u8| byte.is_ascii_whitespace() || *byte == 0x0b;
+    let start = text.iter().position(|byte| !space(byte)).unwrap_or(text.len());
+    let (negative, unsigned) = match &text[start..] {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    let (radix, digits) = match (radix, unsigned) {
+        (Radix::Detect, [b'0', b'x' | b'X', digit, ..]) if digit.is_ascii_hexdigit() => (16, &unsigned[2..]),
+        (Radix::Detect, [b'0', ..]) => (8, unsigned),
+        _ => (10, unsigned),
+    };
+    let digit = |byte: &u8| char::from(*byte).to_digit(radix);
+    let length = digits.iter().position(|byte| digit(byte).is_none()).unwrap_or(digits.len());
+    if length == 0 {
+        return (0, text);
+    }
+    let (digits, rest) = digits.split_at(length);
+    let value = digits.iter().filter_map(digit).try_fold(0_u64, |value, digit| {
+        value.checked_mul(radix.into())?.checked_add(digit.into())
+    });
+    let value = value.map_or(u64::MAX, |value| if negative { value.wrapping_neg() } else { value });
+    (value, rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strtoul_reads_like_c() {
+        let auto = |text: &'static str| strtoul(text.as_bytes(), Radix::Detect);
+        assert_eq!(auto("12"), (12, &b""[..]));
+        assert_eq!(auto(" +0x1Fg"), (31, &b"g"[..]));
+        assert_eq!(auto("0x"), (0, &b"x"[..]));
+        assert_eq!(auto("017"), (15, &b""[..]));
+        assert_eq!(auto("-1"), (u64::MAX, &b""[..]));
+        assert_eq!(auto("99999999999999999999"), (u64::MAX, &b""[..]));
+        assert_eq!(auto("x"), (0, &b"x"[..]));
+        assert_eq!(strtoul(b"0x10", Radix::Decimal), (0, &b"x10"[..]));
+    }
+
+    #[test]
+    fn pack_headers_need_two_numbers() {
+        assert_eq!(pack_header(b"2,3").unwrap(), b"PACK\0\0\0\x02\0\0\0\x03");
+        for bad in ["2", "2,3x", "x,3", ""] {
+            assert_eq!(pack_header(bad.as_bytes()), None, "{bad}");
+        }
     }
 }

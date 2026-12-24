@@ -3,6 +3,8 @@
 //! The tables are read in place. Every access is bounds-checked, so a corrupt index gives
 //! an error or no entry, never a wrong read.
 
+mod write;
+
 use std::cell::OnceCell;
 use std::fmt;
 use std::fs;
@@ -12,6 +14,9 @@ use std::path::Path;
 use crate::error::message;
 use crate::oid::{HashKind, Oid};
 use crate::{Error, Result};
+
+#[doc(inline)]
+pub use write::{Contents, Duplicates, IndexOptions, Packed};
 
 const MAGIC: [u8; 4] = *b"\xfftOc";
 const FANOUT: usize = 256 * 4;
@@ -74,10 +79,20 @@ pub fn common_digits(a: &Oid, b: &Oid) -> usize {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Version {
+/// The layout of an index file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
     One,
     Two,
+}
+
+impl Version {
+    pub fn number(self) -> u32 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
 }
 
 /// One pack index. Positions run from 0 in id order.
@@ -160,6 +175,28 @@ impl PackIndex {
 
     pub fn hash(&self) -> HashKind {
         self.hash
+    }
+
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// The offsets, sorted, that a 64-bit field holds although 32 bits were enough.
+    pub fn anomalous_offsets(&self) -> Result<Vec<u32>> {
+        let mut found = Vec::new();
+        if self.version == Version::One {
+            return Ok(found);
+        }
+        let table = V2_HEADER + FANOUT + self.count as usize * (self.hash.raw_len() + 4);
+        for position in 0..self.count {
+            if read_u32(&self.data, table + position as usize * 4).is_some_and(|field| field & LARGE_OFFSET != 0)
+                && let Ok(small) = u32::try_from(self.offset(position)?)
+            {
+                found.push(small);
+            }
+        }
+        found.sort_unstable();
+        Ok(found)
     }
 
     /// How many objects the pack holds.
@@ -337,7 +374,7 @@ pub(crate) mod tests {
         out
     }
 
-    fn id(hash: HashKind, start: &[u8]) -> Oid {
+    pub(crate) fn id(hash: HashKind, start: &[u8]) -> Oid {
         let mut raw = start.to_vec();
         raw.resize(hash.raw_len(), 9);
         Oid::from_raw(hash, &raw).unwrap()
