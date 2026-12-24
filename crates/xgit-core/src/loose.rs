@@ -2,8 +2,8 @@
 //! `objects/xx/yyyy...`.
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -24,21 +24,18 @@ const BEST_SPEED: i32 = 1;
 /// Adds objects to a repository, with every setting that decides how.
 pub struct Writer<'a> {
     odb: &'a Odb,
-    sharing: Sharing,
     level: i32,
     durability: Durability,
-    /// `core.createObject=rename`, for file systems without hard links.
-    rename: bool,
+    placement: Placement,
 }
 
 impl<'a> Writer<'a> {
     pub fn open(odb: &'a Odb, config: &Config, environment: &Environment) -> Result<Self> {
         Ok(Self {
             odb,
-            sharing: Sharing::from_config(config)?,
             level: compression_level(config)?,
             durability: Durability::from_config(config, environment, odb.notices())?,
-            rename: creates_by_rename(config)?,
+            placement: Placement::from_config(config)?,
         })
     }
 
@@ -68,7 +65,7 @@ impl<'a> Writer<'a> {
         let shown = path(objects_shown, oid);
         let shard = target.parent().unwrap_or(objects);
         match fs::create_dir(shard) {
-            Ok(()) => self.sharing.apply(shard).map_err(|_| permission_error(&shown))?,
+            Ok(()) => self.placement.sharing.apply(shard).map_err(|_| permission_error(&shown))?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(create_error(objects_shown, &error)),
         }
@@ -85,17 +82,137 @@ impl<'a> Writer<'a> {
             .map_err(|error| Error::io("fsync error on", &temp_path, &error))?;
         drop(file);
 
-        let linked = !self.rename && fs::hard_link(&temp_path, &target).is_ok();
-        if !linked && !target.exists() {
-            finish_temporary(&temp_path, || fs::rename(&temp_path, &target))
-                .map_err(|error| link_error(&shown, &error))?;
-        }
-        self.sharing.apply(&target).map_err(|_| permission_error(&shown))
+        self.placement.finalize(
+            Named { path: &temp_path, shown: &temp_path },
+            Named { path: &target, shown: &shown },
+            Existing::Trust,
+        )
     }
 }
 
+/// A file and the way messages name it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Named<'a> {
+    pub path: &'a Path,
+    pub shown: &'a Path,
+}
+
+/// What to do when the final name is already taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Existing {
+    /// Its name vouches for its content: keep it.
+    Trust,
+    /// Keep it only when it holds the same bytes.
+    Compare,
+}
+
+/// How a finished temporary file becomes a permanent part of the object database.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Placement {
+    pub sharing: Sharing,
+    /// `core.createObject=rename`, for file systems without hard links.
+    rename: bool,
+}
+
+impl Placement {
+    pub fn from_config(config: &Config) -> Result<Self> {
+        Ok(Self { sharing: Sharing::from_config(config)?, rename: creates_by_rename(config)? })
+    }
+
+    /// Moves `temporary` to `target` without ever replacing a file that is there. The
+    /// temporary name is gone afterwards, except when the contents differ. Upstream
+    /// `finalize_object_file_flags`.
+    pub fn finalize(self, temporary: Named<'_>, target: Named<'_>, existing: Existing) -> Result<()> {
+        const RETRIES: u32 = 6;
+        let mut attempt = 0;
+        while !self.place(temporary, target)? {
+            if existing == Existing::Trust || same_content(temporary, target)? {
+                discard(temporary.path);
+                break;
+            }
+            if attempt == RETRIES {
+                return Err(Error::failed(message([
+                    &"unable to write repeatedly vanishing file " as _,
+                    &target.shown as _,
+                ])));
+            }
+            attempt += 1;
+        }
+        self.sharing.apply(target.path).map_err(|_| permission_error(target.shown))
+    }
+
+    /// False when `target` exists.
+    fn place(self, temporary: Named<'_>, target: Named<'_>) -> Result<bool> {
+        if !self.rename {
+            match fs::hard_link(temporary.path, target.path) {
+                Ok(()) => {
+                    discard(temporary.path);
+                    return Ok(true);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(_) => {}
+            }
+        }
+        if fs::metadata(target.path).is_ok() {
+            return Ok(false);
+        }
+        finish_temporary(temporary.path, || fs::rename(temporary.path, target.path)).map(|()| true).map_err(
+            |error| {
+                discard(temporary.path);
+                link_error(target.shown, &error)
+            },
+        )
+    }
+}
+
+/// False when `target` has vanished; files that differ are an error. Upstream
+/// `check_collision`.
+fn same_content(temporary: Named<'_>, target: Named<'_>) -> Result<bool> {
+    let failed = |action: &str, name: &Path, error: &io::Error| {
+        let reason = errno_text(error);
+        Error::failed(message([&action as _, &name as _, &": " as _, &reason as _]))
+    };
+    let mut left =
+        File::open(temporary.path).map_err(|error| failed("unable to open ", temporary.shown, &error))?;
+    let mut right = match File::open(target.path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(failed("unable to open ", target.shown, &error)),
+    };
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    loop {
+        chunk(&mut left, &mut ours).map_err(|error| failed("unable to read ", temporary.shown, &error))?;
+        chunk(&mut right, &mut theirs).map_err(|error| failed("unable to read ", target.shown, &error))?;
+        if ours != theirs {
+            return Err(Error::failed(message([
+                &"files '" as _,
+                &temporary.shown as _,
+                &"' and '" as _,
+                &target.shown as _,
+                &"' differ in contents" as _,
+            ])));
+        }
+        if ours.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+fn chunk(file: &mut File, buffer: &mut Vec<u8>) -> io::Result<()> {
+    const SIZE: u64 = 64 * 1024;
+    buffer.clear();
+    file.take(SIZE).read_to_end(buffer).map(|_| ())
+}
+
+fn discard(path: &Path) {
+    let _ = finish_temporary(path, || match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    });
+}
+
 /// `core.looseCompression`, else `core.compression`, else the fastest level.
-fn compression_level(config: &Config) -> Result<i32> {
+pub(crate) fn compression_level(config: &Config) -> Result<i32> {
     let mut level = BEST_SPEED;
     let mut own = false;
     for entry in config.entries() {
@@ -152,10 +269,7 @@ struct Temporary<'a> {
 
 impl Drop for Temporary<'_> {
     fn drop(&mut self) {
-        let _ = finish_temporary(self.path, || match fs::remove_file(self.path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            removed => removed,
-        });
+        discard(self.path);
     }
 }
 
@@ -264,6 +378,41 @@ mod tests {
         assert_eq!(error, Error::fatal("no luck"));
         let reason = b"unable to create temporary file: Not a directory".to_vec();
         assert_eq!(odb.notices().take().last(), Some(&Notice::Error(reason)));
+    }
+
+    #[test]
+    fn finalizing_moves_compares_and_never_replaces() {
+        for settings in ["", "[core]\n\tcreateObject = rename\n"] {
+            let mut fixture = Fixture::new("loose-finalize", HashKind::Sha1);
+            fixture.configure(settings);
+            let placement = Placement::from_config(&fixture.repository.config).unwrap();
+            let (temporary, target) = (fixture.root().join("tmp"), fixture.root().join("final"));
+            let finalize = |content: &str, existing| {
+                fs::write(&temporary, content).unwrap();
+                let shown = |path| Named { path, shown: Path::new(path.file_name().unwrap()) };
+                placement.finalize(shown(&temporary), shown(&target), existing)
+            };
+            assert_eq!(finalize("one", Existing::Compare), Ok(()));
+            assert_eq!(finalize("one", Existing::Compare), Ok(()));
+            assert!(!temporary.exists());
+            assert_eq!(finalize("two", Existing::Trust), Ok(()));
+            assert!(!temporary.exists());
+            let differ = Error::failed("files 'tmp' and 'final' differ in contents");
+            assert_eq!(finalize("two", Existing::Compare), Err(differ));
+            assert_eq!(fs::read(&target).unwrap(), b"one");
+        }
+    }
+
+    #[test]
+    fn finalizing_into_a_missing_directory_fails_and_cleans_up() {
+        let fixture = Fixture::new("loose-nowhere", HashKind::Sha1);
+        let placement = Placement::from_config(&fixture.repository.config).unwrap();
+        let (temporary, target) = (fixture.root().join("tmp"), fixture.root().join("none/final"));
+        fs::write(&temporary, "x").unwrap();
+        let named = |path| Named { path, shown: Path::new("none/final") };
+        let error = placement.finalize(named(&temporary), named(&target), Existing::Compare).unwrap_err();
+        assert_eq!(error, Error::failed("unable to write file none/final: No such file or directory"));
+        assert!(!temporary.exists());
     }
 
     #[test]
