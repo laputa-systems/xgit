@@ -1,0 +1,151 @@
+# Every shared concept has one home: crates/xgit-core/src/MODULE.rs or MODULE/. Upstream paths are under
+# .work/src/git, donor paths under .work/src/grit/grit-lib/src. The unit that owns a module in commands.tsv
+# writes it there, complete or refusing. Nothing else may carry a private copy.
+# module	upstream	donor	holds
+object	object.c object-file.c	objects/	object kinds, headers and ids; format checks on content
+loose	odb/source-loose.c loose.c	odb/store/loose.rs	reading and writing loose object files
+odb	odb.c odb/source.c odb/streaming.c replace-object.c	odb/ promisor.rs	finding and reading any object: loose, packed, alternates, replacements
+pack	packfile.c patch-delta.c	pack.rs pack_delta.rs pack_store.rs	reading entries and applying deltas from a pack
+packidx	pack-revindex.c pack-check.c	pack_index.rs pack_rev.rs	pack index versions 1 and 2, lookups, offsets, prefixes
+tree	tree-walk.c tree.c	objects/core.rs odb/tree.rs	parsing, walking and ordering tree entries; modes
+refs	refs.c refs/files-backend.c refs/packed-backend.c refs/iterator.c	refs/ ref_storage.rs	every ref read, iteration and transaction, files and packed; backend choice
+reftable	refs/reftable-backend.c reftable/	reftable.rs refs/store/reftable.rs	the reftable backend behind refs
+reflog	reflog.c reflog-walk.c	reflog.rs reflog/	reading, appending and expiring reflogs
+refs-migrate	refs.c	-	converting between ref backends
+object-name	object-name.c	rev_parse.rs oid_abbrev.rs	turning any revision text into an object id: short ids, ref rules, ^ ~ @{} :/ and rev:path
+index	read-cache.c resolve-undo.c varint.c	index/ index_eoie_ieot.rs split_index.rs resolve_undo.rs	index versions 2 to 4, extensions, stages, stat checks and writes
+convert	convert.c	crlf.rs filter_process.rs commit_encoding.rs	line endings, ident, encodings and filters between worktree and objects
+attributes	attr.c	attributes.rs	which gitattributes a path has
+mailmap	mailmap.c	mailmap.rs	mapping author names and addresses
+refname	refs.c	check_ref_format/	check-ref-format rules
+url	url.c urlmatch.c	url_rewrite.rs	parsing, decoding and matching URLs
+config	config.c	config/	reading, locking and rewriting config files
+regex	compat/regex/	diff/posix_ere.rs	POSIX basic and extended regular expressions, for every option that takes one
+color	color.c	-	color names, escapes and when to use them
+ident	ident.c	ident.rs ident_config.rs ident_resolve.rs	author and committer identity
+date	date.c	git_date/	parsing and printing dates, exact and approximate
+repo	setup.c	repo.rs init_filesystem.rs	creating and reinitializing repositories
+template	setup.c	-	copying init templates
+fsck-object	fsck.c	fsck_standalone.rs fsck_msg_policy.rs	content checks shared by mktag, fsck and transfer.fsckObjects
+commit-object	commit.c	objects/core.rs objects/extra_headers.rs	parsing and writing commit objects
+parseopts-cmd	builtin/rev-parse.c	-	rev-parse --parseopt
+revwalk	revision.c commit-reach.c prio-queue.c	revwalk/ rev_list.rs merge_base.rs	commit walks, ordering, limits, merge bases and rev-list options
+list-objects	list-objects.c list-objects-filter.c	rev_list.rs upload_filter.rs	walking from commits to trees and blobs, with filters
+bisect	bisect.c	-	choosing bisection points
+name-rev	builtin/name-rev.c	-	naming commits relative to refs
+describe	builtin/describe.c	revwalk/describe.rs	describing commits by tags
+reffilter	ref-filter.c	-	format atoms, sorting and filters for branch, tag and for-each-ref
+tag	tag.c builtin/tag.c	porcelain/tag.rs	creating and parsing tags
+branch	branch.c	branch_tracking.rs porcelain/branch.rs	creating branches and their tracking config
+dir	dir.c	worktree_scan.rs	walking the worktree and finding untracked files
+pathspec	pathspec.c dir.c	pathspec.rs	pathspec magic and matching
+ignore	dir.c	ignore.rs	gitignore files and patterns
+cache-tree	cache-tree.c	write_tree.rs	the TREE extension and writing trees from the index
+unpack-trees	unpack-trees.c	merge_trees_walk.rs porcelain/tree_merge_checkout.rs	merging trees into the index and worktree safely
+entry	entry.c	porcelain/checkout.rs	writing one index entry to the worktree
+parallel-checkout	parallel-checkout.c	-	the checkout--worker protocol
+add	builtin/add.c	porcelain/add.rs	staging rules
+interactive	add-interactive.c add-patch.c	-	add -i and -p, and the same mode elsewhere
+rm	builtin/rm.c	-	removal rules
+mv	builtin/mv.c	-	move rules
+xdiff	xdiff/ xdiff-interface.c	diff/line_engine.rs diff/git_histogram.rs diff_indent_heuristic.rs	line diff algorithms and hunks
+xmerge	xdiff/xmerge.c merge-ll.c	merge_file.rs merge_driver.rs	three-way file merge and conflict styles
+diff	diff.c ws.c	diff/ ws.rs	diff options and every output format
+diffcore	diffcore-rename.c diffcore-break.c diffcore-pickaxe.c diffcore-order.c diffcore-rotate.c	diff/rename_lines.rs diff/basename_rename.rs diff/pickaxe.rs	renames, breaks, pickaxe, ordering
+diff-lib	diff-lib.c	diff/files.rs diff/changes.rs	comparing index, worktree and trees
+diff-noindex	diff-no-index.c	diff/no_index.rs	diff --no-index
+combined-diff	combine-diff.c	combined_diff_patch.rs combined_tree_diff.rs	diffs of merges
+userdiff	userdiff.c	userdiff.rs	diff drivers and function names
+patch-id	patch-ids.c builtin/patch-id.c	patch_ids.rs	patch ids
+apply	apply.c	apply/	parsing and applying patches
+blame	blame.c	blame.rs blame_ignore_revs.rs	line origins
+wt-status	wt-status.c	status/ porcelain/status.rs	status in every format
+untracked-cache	dir.c	untracked_cache.rs	the UNTR extension
+commit	builtin/commit.c	porcelain/commit.rs	commit preparation, message cleanup and templates
+trailer	trailer.c	interpret_trailers.rs commit_trailers.rs	reading and adding trailers
+editor	editor.c	-	starting the user's editor
+hooks	hook.c run-command.c	hooks.rs	finding and running hooks, serially or in parallel
+reset	reset.c builtin/reset.c	porcelain/reset.rs	reset modes
+checkout	builtin/checkout.c	porcelain/checkout.rs porcelain/switch.rs porcelain/restore.rs	switching branches and restoring paths
+clean	builtin/clean.c	porcelain/clean.rs	removing untracked files
+worktree	worktree.c builtin/worktree.c	worktree/	linked worktrees
+cow	-	-	verified copy-on-write checkout; see docs/surface.md S10
+pager	pager.c	-	starting the user's pager
+pretty	pretty.c utf8.c	commit_pretty.rs	commit formats and placeholders
+log-tree	log-tree.c	-	printing a commit with its diff
+graph	graph.c	revwalk/graph/	log --graph
+line-log	line-log.c line-range.c	line_range.rs	log -L
+shortlog	builtin/shortlog.c	-	shortlog
+show-branch	builtin/show-branch.c	-	show-branch
+last-modified	builtin/last-modified.c	-	last-modified
+grep	grep.c	-	content search and its expressions
+merge-ort	merge-ort.c	merge_trees.rs merge_diff.rs	tree merges with renames and conflicts
+merge-dir-rename	merge-ort.c	merge_dir_renames.rs	directory rename detection
+merge-strategies	git-merge-octopus.sh git-merge-one-file.sh git-merge-resolve.sh	-	the shell strategies
+fmt-merge-msg	fmt-merge-msg.c	fmt_merge_msg.rs	merge messages
+merge-cmd	builtin/merge.c	porcelain/merge.rs	merge orchestration and state files
+autostash	sequencer.c	-	autostash for merge and rebase
+rerere	rerere.c	rerere.rs merge/rerere.rs	recorded resolutions
+stash	builtin/stash.c	stash/ porcelain/stash.rs	stash
+sequencer	sequencer.c	porcelain/replay_sequence.rs porcelain/cherry_pick.rs porcelain/revert.rs	cherry-pick, revert and rebase steps and state
+rebase	builtin/rebase.c rebase-interactive.c	-	rebase options, todo list and resume
+credential	credential.c	credentials.rs	credential helpers
+http	http.c remote-curl.c	transport/http.rs transport/stateless_http.rs	HTTP transport on Rustls
+pktline	pkt-line.c sideband.c	pkt_line.rs sideband_lines.rs	packet framing and sidebands
+connect	connect.c	transport_path.rs	starting local and SSH services
+transport	transport.c transport-helper.c	transport.rs transfer.rs	choosing and driving a transport
+refspec	refspec.c	refspec.rs	refspecs
+upload-pack	upload-pack.c	serve/upload_pack.rs serve/upload_pack_policy.rs	serving fetches
+serve	serve.c ls-refs.c protocol-caps.c	serve/ protocol_v2.rs hide_refs.rs	protocol v2 commands
+shallow	shallow.c	shallow.rs serve/shallow_upload.rs	shallow and unshallow boundaries
+fetch-pack	fetch-pack.c connected.c	fetch.rs connectivity.rs	requesting and receiving packs
+negotiator	fetch-negotiator.c negotiator/	fetch_negotiator.rs	have/want strategies
+fetch	builtin/fetch.c	fetch.rs fetch_head.rs fetch_request.rs	updating refs from remotes
+remote	remote.c builtin/remote.c	remote/	remote configuration and tracking
+clone	builtin/clone.c bundle-uri.c	clone.rs bundle_uri.rs	clone
+pull	builtin/pull.c	porcelain/pull.rs	pull
+receive-pack	builtin/receive-pack.c	receive_pack.rs serve/receive_pack.rs	accepting pushes
+quarantine	tmp-objdir.c	receive_quarantine.rs	holding received objects until accepted
+send-pack	send-pack.c	push.rs push_report.rs	sending packs and reading reports
+push	builtin/push.c	push.rs	push defaults and reports
+http-backend	http-backend.c	-	the CGI server
+server-info	server-info.c	-	dumb transport files
+upload-archive	builtin/upload-archive.c	-	remote archives
+archive	archive.c archive-tar.c archive-zip.c	-	tar and zip output
+bundle	bundle.c	bundle/	bundle files
+shell	shell.c	-	the restricted login shell
+index-pack	builtin/index-pack.c	index_pack.rs pack_index_build.rs	indexing and fixing thin packs
+packwrite	pack-write.c builtin/pack-objects.c	pack_objects.rs pack_write.rs pack_reuse.rs delta_islands.rs	choosing and writing pack contents
+delta	diff-delta.c	delta_encode.rs delta_search.rs	creating deltas
+list-filter	list-objects-filter-options.c	upload_filter.rs revwalk/filter.rs	parsing --filter
+repack	repack.c repack-geometry.c repack-midx.c repack-cruft.c	repack_pack.rs	repacking
+reachable	reachable.c	prune_packed.rs	marking what must survive pruning
+gc	builtin/gc.c	gc.rs	gc
+maintenance	builtin/gc.c	maintenance.rs	maintenance tasks and schedules
+commit-graph	commit-graph.c chunk-format.c	commit_graph_file.rs commit_graph_write.rs	commit-graph files
+bloom	bloom.c	bloom.rs	changed-path filters
+midx	midx.c midx-write.c	midx.rs	multi-pack indexes
+bitmap	pack-bitmap.c pack-bitmap-write.c ewah/	pack_bitmap/ ewah_bitmap.rs bitmap_walk.rs	reachability bitmaps
+promisor	promisor-remote.c	promisor_remote.rs promisor_fetch.rs partial_clone.rs	partial clone and lazy fetching
+fsck	builtin/fsck.c	fsck/ refs_fsck.rs pack_fsck_verify.rs	repository checks
+scalar	scalar.c	-	scalar
+submodule	submodule.c submodule-config.c	gitmodules.rs submodule_gitdir.rs submodule_ignore.rs	submodules
+help	help.c builtin/help.c	-	help and command lists
+column	column.c	-	column layout
+repo-info	builtin/repo.c	-	repo info and structure
+fast-export	builtin/fast-export.c	-	conditional scope; see commands.tsv
+fast-import	builtin/fast-import.c	-	conditional scope; see commands.tsv
+format-patch	builtin/log.c	-	conditional scope; see commands.tsv
+am	builtin/am.c	-	conditional scope; see commands.tsv
+mailinfo	mailinfo.c	-	conditional scope; see commands.tsv
+range-diff	range-diff.c	-	conditional scope; see commands.tsv
+replace	builtin/replace.c	-	conditional scope; see commands.tsv
+sparse	sparse-index.c builtin/sparse-checkout.c	sparse_checkout.rs	conditional scope; see commands.tsv
+bisect-cmd	builtin/bisect.c	-	conditional scope; see commands.tsv
+notes	notes.c notes-merge.c	notes/	conditional scope; see commands.tsv
+gpg	gpg-interface.c	signing.rs	conditional scope; see commands.tsv
+daemon	daemon.c	-	conditional scope; see commands.tsv
+fsmonitor	fsmonitor.c builtin/fsmonitor--daemon.c	fsmonitor.rs	conditional scope; see commands.tsv
+history	builtin/history.c	-	conditional scope; see commands.tsv
+replay	replay.c	-	conditional scope; see commands.tsv
+stripspace	strbuf.c builtin/stripspace.c	stripspace.rs	message cleanup: blank lines, trailing space and comments

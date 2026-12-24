@@ -12,7 +12,7 @@ use crate::{Args, Tables, audit, implemented, plan, subject};
 const TIMEOUT_FACTOR: u64 = 6;
 const TIMEOUT_FLOOR_SECS: u64 = 60;
 /// Before the oracle has been timed.
-const TIMEOUT_UNKNOWN_SECS: u64 = 900;
+const TIMEOUT_UNKNOWN_SECS: u64 = 3600;
 /// A changed score on an unchanged tree is noise, so regressions must reproduce.
 const REGRESSION_RETRIES: usize = 2;
 

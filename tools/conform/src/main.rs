@@ -13,7 +13,7 @@ use std::process::{Command, ExitCode};
 
 use layout::{Layout, Profile};
 use runner::Subject;
-use tables::{Baselines, Disposition, GitCommands, Suites};
+use tables::{Baselines, Disposition, GitCommands, Modules, Suites};
 
 const USAGE: &str = "\
 usage: conform COMMAND [OPTIONS] [SELECTOR...]
@@ -62,6 +62,7 @@ pub struct Args {
 pub struct Tables {
     pub suites: Suites,
     pub commands: GitCommands,
+    pub modules: Modules,
     pub baselines: Baselines,
 }
 
@@ -71,6 +72,7 @@ impl Tables {
         Ok(Self {
             suites: tables::load_suites(&layout.suites())?,
             commands: tables::load_commands(&layout.commands())?,
+            modules: tables::load_modules(&layout.modules())?,
             baselines: if baseline.exists() { tables::load_baseline(&baseline)? } else { Baselines::new() },
         })
     }

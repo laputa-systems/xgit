@@ -25,6 +25,10 @@ impl Layout {
         self.worktree.join("conformance/commands.tsv")
     }
 
+    pub fn modules(&self) -> PathBuf {
+        self.worktree.join("conformance/modules.tsv")
+    }
+
     pub fn debt(&self, profile: Profile) -> PathBuf {
         self.worktree.join(format!("conformance/debt/{}.{}.tsv", profile.name(), platform()))
     }

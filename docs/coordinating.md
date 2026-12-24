@@ -23,8 +23,9 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
 4. When it stops, read `git diff main...hill/x` and its report. The checks cannot see everything. Look for:
    refusals that should be behavior, output that does not depend on input, ignored options, removed or
    weakened Rust tests, unbounded reads, writes before validation, and wrong provenance. Look hardest for
-   private copies of something another unit will own: a lane that lacks a module writes a simplified one,
-   its own cases pass, and the simplification is silent. Move such code to a shared module before landing.
+   private copies of a concept in `conformance/modules.tsv`: a lane that lacks a module writes a
+   simplified one, its own cases pass, and the simplification is silent. Move such code to its module
+   before landing, or give the lane that module.
 5. `make land UNIT=x` merges the lane, runs every check on the merged tree, records the new score in the
    merge commit, pushes, and removes the worktree and claim. If anything fails, `main` stays as it was.
    `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases
@@ -40,7 +41,8 @@ pool for the whole machine, so more workers wait instead of causing timeouts.
 Only the coordinator changes `Cargo.toml`, `Cargo.lock`, `options.rs`, `context.rs`, `main.rs`, the core
 modules in the table in hillclimb.md, `conformance/` and `tools/`. When a worker stops on a missing
 interface, add it on `main`, then tell the worker to merge `main`. When two units want one module, change
-`needs` or `modules` in `conformance/commands.tsv` instead of negotiating.
+`needs` or `modules` in `conformance/commands.tsv` instead of negotiating. The first unit that needs a
+module writes it; a concept without a row in `conformance/modules.tsv` gets one before anyone writes it.
 
 ## What the score means
 
@@ -48,6 +50,7 @@ interface, add it on `main`, then tell the worker to merge `main`. When two unit
 |---|---|---|
 | `conformance/suites.tsv` | lane, surface row and disposition of every upstream script | with a reason |
 | `conformance/commands.tsv` | commands, dependencies and exclusive modules | freely |
+| `conformance/modules.tsv` | the one home, sources and contents of each shared concept | freely |
 | `conformance/baseline/` | cases the oracle passes twice, once directly and once through the router | `conform baseline` |
 | `conformance/debt/` | failing cases in scripts that use landed commands | only shrinks, except for a new command |
 | `conformance/passing/` | cases xgit passes with no other Git in reach | only grows |

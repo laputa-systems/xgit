@@ -59,6 +59,36 @@ pub fn load_commands(path: &Path) -> Result<GitCommands, String> {
     Ok(commands)
 }
 
+/// Where a shared concept lives and what it is ported from.
+#[derive(Debug)]
+pub struct Module {
+    /// Paths in the pinned Git source.
+    pub upstream: Vec<String>,
+    /// Paths in the pinned grit-lib source.
+    pub donor: Vec<String>,
+    pub holds: String,
+}
+
+pub type Modules = BTreeMap<String, Module>;
+
+pub fn load_modules(path: &Path) -> Result<Modules, String> {
+    let list = |text: &str| -> Vec<String> {
+        text.split(' ').filter(|item| *item != "-").map(str::to_owned).collect()
+    };
+    let mut modules = Modules::new();
+    let text = read(path)?;
+    for (line, fields) in rows(&text) {
+        let [name, upstream, donor, holds] = fields[..] else {
+            return Err(format!("{}:{line}: expected 4 columns", path.display()));
+        };
+        let module = Module { upstream: list(upstream), donor: list(donor), holds: holds.to_owned() };
+        if modules.insert(name.to_owned(), module).is_some() {
+            return Err(format!("{}:{line}: {name} is listed twice", path.display()));
+        }
+    }
+    Ok(modules)
+}
+
 pub fn parse_lane(text: &str) -> Result<char, String> {
     let mut letters = text.chars();
     match (letters.next(), letters.next()) {
