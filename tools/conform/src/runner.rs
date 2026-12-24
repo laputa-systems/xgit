@@ -130,7 +130,7 @@ impl Runner<'_> {
             let path = self.logs.join(format!("{}.{suffix}", job.script));
             File::create(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        let mut command = self.shell(tree)?;
+        let mut command = self.shell(&scratch)?;
         command
             .arg(&script)
             .arg("--verbose-log")
@@ -219,43 +219,36 @@ impl Runner<'_> {
         Ok(Installed { bin, exec: Some(exec) })
     }
 
-    fn shell(&self, tree: &Path) -> Result<Command, String> {
-        if !matches!(self.subject, Subject::Pure(_)) {
+    fn shell(&self, scratch: &Path) -> Result<Command, String> {
+        let Subject::Pure(bin) = &self.subject else {
             return Ok(Command::new("/bin/sh"));
-        }
+        };
         if !cfg!(target_os = "macos") {
             return Err("confining the subject away from C Git is only implemented on macOS".into());
         }
         let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.arg("-p").arg(confinement(tree)?).arg("/bin/sh");
+        command.arg("-p").arg(confinement(bin, scratch)?).arg("/bin/sh");
         Ok(command)
     }
 }
 
-/// A policy that makes delegating to a C Git fail with EPERM instead of passing a case.
-fn confinement(tree: &Path) -> Result<String, String> {
-    let tree = tree.to_str().ok_or("non-UTF-8 oracle path")?;
-    let quoted: String = tree
-        .chars()
-        .flat_map(|c| if c.is_ascii_alphanumeric() || c == '/' { vec![c] } else { vec!['[', c, ']'] })
-        .collect();
-    let mut policy = format!(
-        "(version 1)(allow default)(deny process-exec \
-         (literal \"/usr/bin/git\") \
-         (regex #\"^{quoted}/(bin-wrappers/)?(git|scalar)[^/]*$\") \
-         (regex #\"/CommandLineTools/usr/(bin|libexec/git-core)/git[^/]*$\") \
-         (regex #\"/Xcode[^/]*[.]app/.*/(bin|libexec/git-core)/git[^/]*$\") \
-         (regex #\"/Cellar/git/\")"
-    );
-    if let Ok(host) = Command::new("/usr/bin/which").arg("git").output()
-        && let Ok(host) = String::from_utf8(host.stdout)
-        && let Ok(host) = fs::canonicalize(host.trim())
-        && let Some(prefix) = host.parent().and_then(Path::parent).filter(|p| p.components().count() > 3)
-    {
-        policy.push_str(&format!("(subpath \"{}\")", prefix.display()));
-    }
-    policy.push(')');
-    Ok(policy)
+/// A policy that makes delegating to any other Git fail with EPERM instead of passing a
+/// case. Programs named `git`, `git-*` or `scalar` run only from the subject's prefix and
+/// from the scratch directory, where scripts write their own fixtures. The last match wins.
+fn confinement(bin: &Path, scratch: &Path) -> Result<String, String> {
+    let allowed = |path: &Path| {
+        let path = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = path.to_str().filter(|text| !text.contains(['"', '\\']));
+        text.map(|text| format!("(subpath \"{text}\")")).ok_or(format!("unusable path {}", path.display()))
+    };
+    let prefix = bin.parent().ok_or("the subject has no prefix")?;
+    Ok(format!(
+        "(version 1)(allow default)\
+         (deny process-exec (regex #\"/(git|git-[^/]*|scalar)$\"))\
+         (allow process-exec {}{})",
+        allowed(prefix)?,
+        allowed(scratch)?
+    ))
 }
 
 /// An edited test tree would let a lane move the goalposts.
