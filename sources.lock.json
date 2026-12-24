@@ -8,14 +8,17 @@
     "signature": "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.sign",
     "license": "GPL-2.0-only",
     "archive_sha256": null,
-    "verification": "G0: verify signed tag/archive and record verified SHA256 before use; commit identity resolved via GitHub API"
+    "verification": "G0: verify signed tag/archive and record verified SHA256 before use; commit identity resolved via GitHub API",
+    "breaking_changes_oracle": "Build pinned 2.98.0 with WITH_BREAKING_CHANGES=YesPlease; verify build and defaults; re-pin actual 3.0 when released"
   },
   "deployed_oracle": {
     "repository": "laputa-systems/git-build",
     "source_revision": "38b1b08b7ed5080827a5c2cfd46b47d1fb3e3b79",
     "version": "2.56.0",
     "release_tag": "release-ce37e7876c0f365862c09b57805363e41acd6560",
-    "artifact_digests": "Resolve from pinned usr tools.lock.json and verify against producer before use"
+    "artifact_digests": "Resolve from pinned usr tools.lock.json and verify against producer before use",
+    "target_upgrade": "2.98.0",
+    "upgraded_release": null
   },
   "cow_donor": {
     "repository": "https://github.com/leostera/git-twig",
@@ -30,5 +33,43 @@
     "laputa-systems/buildlib": "9d03e6797abfd59d50da03fd1f8f985c718afa9e",
     "laputa-systems/xsh": "90ebbba3ca09397557457bf603906f62dbda971f",
     "joshuarli/boxes": "26f7f9b0181503ed6eb0e868bb2def7ba3e5b8c8"
-  }
+  },
+  "donors": [
+    {
+      "repo": "gitbutlerapp/grit",
+      "commit": "cb6cd5e36e9deaf043229e67dd4c9301b5354aa6",
+      "license": "MIT",
+      "role": "primary engine and protocol"
+    },
+    {
+      "repo": "gitbutlerapp/grit",
+      "commit": "e197103087b1110db2d629c4c269ef9258508169",
+      "license": "GPL-2.0-only for grit-git; MIT for grit-lib; verify per-file",
+      "role": "historical compatibility CLI before removal"
+    },
+    {
+      "repo": "GitoxideLabs/gitoxide",
+      "commit": "3f41593fd3e43e4860c9c4c35b6e9e58b5ff1392",
+      "license": "MIT OR Apache-2.0; elect MIT",
+      "role": "primary complementary plumbing and tests"
+    },
+    {
+      "repo": "KarpelesLab/puregit",
+      "commit": "be47dda148b6356591bd6f5e1b7749b99ee63c26",
+      "license": "MIT",
+      "role": "secondary protocol tests and algorithms"
+    },
+    {
+      "repo": "cNameHitch/gitr",
+      "commit": "e7a45704365bcbd4f9f6a5d83c4df07efcd5c59d",
+      "license": "MIT",
+      "role": "secondary CLI/merge tests"
+    },
+    {
+      "repo": "joshka/girt",
+      "commit": "4eaead6094e3ea59fe6cd1521e8313eff677ac10",
+      "license": "MIT OR Apache-2.0; elect MIT",
+      "role": "secondary storage and transaction tests"
+    }
+  ]
 }
