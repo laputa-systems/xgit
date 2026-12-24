@@ -54,6 +54,8 @@ pub struct Options {
     /// Fail with upstream's advice on a wrong path instead of [`Answer::Missing`]. Searches
     /// with `:/` are then not made.
     pub explain: bool,
+    /// Also accept ids in the repository's other hash. The answer is then in that hash.
+    pub any_hash: bool,
 }
 
 /// An object found by name.
@@ -144,7 +146,7 @@ impl<'a> ObjectNames<'a> {
         if revision.iter().filter(|byte| matches!(byte, b'^' | b'~')).count() > MAX_STEPS {
             return Err(Error::unsupported(format!("an object name with more than {MAX_STEPS} of ^ and ~")));
         }
-        let how = revision::How { hint: options.hint, quiet };
+        let how = revision::How { hint: options.hint, quiet, any_hash: options.any_hash };
         let lookup = self.revision(name, how)?;
         if let Lookup::Found(oid) = lookup {
             if options.require_path {
@@ -161,7 +163,7 @@ impl<'a> ObjectNames<'a> {
         }
         if let Some(colon) = path_start(name) {
             let (tree, path) = (&name[..colon], &name[colon + 1..]);
-            let treeish = revision::How { hint: Hint::Treeish, quiet };
+            let treeish = revision::How { hint: Hint::Treeish, ..how };
             if let Lookup::Found(oid) = self.revision(tree, treeish)? {
                 return self.resolve_in_tree(tree, &oid, path, options, prefix);
             }

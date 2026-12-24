@@ -20,8 +20,11 @@ impl ObjectNames<'_> {
             return Ok(Lookup::Missing);
         }
         self.refuse_more_than_an_id(name)?;
-        let Some(prefix) = OidPrefix::from_hex(self.odb.hash(), name) else { return Ok(Lookup::Missing) };
-        let candidates = self.odb.with_prefix(&prefix)?;
+        let hashes = [Some(self.odb.hash()), self.odb.compat().filter(|_| how.any_hash)];
+        let mut candidates = Vec::new();
+        for prefix in hashes.into_iter().flatten().filter_map(|hash| OidPrefix::from_hex(hash, name)) {
+            candidates.extend(self.odb.with_prefix(&prefix)?);
+        }
         match candidates[..] {
             [] => return Ok(Lookup::Missing),
             [only] => return Ok(Lookup::Found(only)),
@@ -134,7 +137,7 @@ impl ObjectNames<'_> {
 
     /// How many digits of an id upstream shows here, by `core.abbrev`.
     fn default_digits(&self, oid: &Oid) -> Result<usize> {
-        let full = self.odb.hash().hex_len();
+        let full = oid.kind().hex_len();
         let Some(entry) = self.repository.config.get("core.abbrev") else { return self.auto_digits(oid) };
         let value = entry.string()?;
         if value.eq_ignore_ascii_case(b"auto") {

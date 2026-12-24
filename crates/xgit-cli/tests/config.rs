@@ -124,8 +124,8 @@ fn bad_includes_stop_every_command() {
     }
 }
 
-const COMPAT: &str = "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 1\n[extensions]\n\tcompatObjectFormat = sha256\n";
-const LACKS_COMPAT: &str = "xgit: unsupported: repository extension compatobjectformat\n";
+const EXTENDED: &str = "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 1\n[extensions]\n\tobjectStorage = files\n";
+const LACKS_EXTENSION: &str = "xgit: unsupported: repository extension objectstorage\n";
 
 #[test]
 fn config_removes_an_extension_that_stops_every_other_command() {
@@ -133,8 +133,8 @@ fn config_removes_an_extension_that_stops_every_other_command() {
     world.write("repo/file", RAW);
     let oid = world.output("repo", &["hash-object", "-w", "file"]);
     let cat_file = ["cat-file", "blob", oid.trim_end()];
-    world.write("repo/.git/config", COMPAT);
-    let refused = (Some(128), LACKS_COMPAT.to_owned());
+    world.write("repo/.git/config", EXTENDED);
+    let refused = (Some(128), LACKS_EXTENSION.to_owned());
     assert_eq!(world.failure("repo", &cat_file), refused);
     assert_eq!(world.failure("repo", &["hash-object", "file"]), refused);
 
@@ -142,7 +142,7 @@ fn config_removes_an_extension_that_stops_every_other_command() {
     let blob = format!("--blob={}", oid.trim_end());
     assert_eq!(world.failure("repo", &["config", "get", &blob, "a.b"]), refused);
     world.output("repo", &["config", "set", "a.b", "2"]);
-    world.output("repo", &["config", "unset", "extensions.compatObjectFormat"]);
+    world.output("repo", &["config", "unset", "extensions.objectStorage"]);
     let text = fs::read_to_string(world.path("repo/.git/config")).unwrap();
     assert_eq!(text, "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 2\n");
     assert_eq!(world.output("repo", &cat_file), RAW);
@@ -151,9 +151,9 @@ fn config_removes_an_extension_that_stops_every_other_command() {
 #[test]
 fn a_branch_condition_needs_the_missing_extension() {
     let world = World::new("extension-branch");
-    let text = format!("{COMPAT}[includeIf \"onbranch:topic\"]\n\tpath = topic\n");
+    let text = format!("{EXTENDED}[includeIf \"onbranch:topic\"]\n\tpath = topic\n");
     world.write("repo/.git/config", &text);
-    let refused = (Some(128), LACKS_COMPAT.to_owned());
+    let refused = (Some(128), LACKS_EXTENSION.to_owned());
     assert_eq!(world.failure("repo", &["config", "get", "a.b"]), refused);
     assert_eq!(world.failure("repo", &["config", "set", "a.b", "2"]), refused);
     assert_eq!(fs::read_to_string(world.path("repo/.git/config")).unwrap(), text);

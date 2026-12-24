@@ -56,7 +56,7 @@ where
     }
 
     let mut state = Interesting::EntryNotInteresting;
-    for entry in entries(&object.data, odb.hash()) {
+    for entry in entries(&object.data, oid.kind()) {
         let entry = entry?;
         if state != Interesting::AllEntriesInteresting {
             state = pathspec.tree_entry_interesting(entry.name, entry.mode, base);

@@ -137,6 +137,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
     }
 
+    if let Some(compat) = odb.compat() {
+        let named = commit.parents.iter().map(|parent| ("parent", parent));
+        for (what, id) in [("tree", &commit.tree)].into_iter().chain(named) {
+            if odb.translate(id, compat).is_none() {
+                print_notices(&refs);
+                return Err(Error::failed(format!("unable to map {what} {id} in commit object")));
+            }
+        }
+    }
+
     let writer = loose::Writer::open(&odb, &repository.config, environment)?;
     let oid = writer.write(ObjectKind::Commit, &data, || Error::Status(1));
     print_notices(&refs);

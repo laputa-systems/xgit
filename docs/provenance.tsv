@@ -37,6 +37,10 @@ crates/xgit-cli/tests/trace2.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
 crates/xgit-core/src/color.rs	git	color.c	GPL-2.0-only
 crates/xgit-core/src/commit_object.rs	git	commit.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/compat_object.rs	git	object-file-convert.c	GPL-2.0-only
+crates/xgit-core/src/compat_object/map.rs	git	loose.c loose.h object-file-convert.c	GPL-2.0-only
+crates/xgit-core/src/compat_object/signature.rs	git	commit.c gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/compat_object/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
 crates/xgit-core/src/config/number.rs	git	parse.c config.c	GPL-2.0-only
 crates/xgit-core/src/config/parse.rs	git	config.c	GPL-2.0-only
