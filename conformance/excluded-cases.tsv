@@ -3,4 +3,3 @@
 # script	cases	command	reason
 t6120-describe	115-122,124-133	format-rev	compares only what format-rev prints
 t9210-scalar	23	diagnose	checks only the archive that diagnose writes for scalar
-t1800-hook	41-42	bugreport	checks only which hooks bugreport prints; other cases show that a disabled hook does not run

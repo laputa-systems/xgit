@@ -38,13 +38,14 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); moving consumers to it needs the owner's approval.
 - Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
 - Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
-  - Measure on Linux: `make linux LINUX_RUN='baseline t1800 t6120 t7510 t9210'`. Until then the 21 listed cases (`bugreport` in t1800, `format-rev` in t6120, `scalar diagnose` in t9210) still count there. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
+  - Measure on Linux: `make linux LINUX_RUN='baseline t6120 t7510 t9210'`. Until then the 19 listed cases (`format-rev` in t6120, `scalar diagnose` in t9210) still count there. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
   - These cases stay required, and a command in scope reaches the same behavior. Each group needs a test of our own through that command. The replacements marked * were tried with upstream; the others are read from its source.
     - `ext::` for ref namespaces, t5509 2, 3, 5-11 and 15: `--upload-pack='git --namespace=x upload-pack'` and `--receive-pack='git --namespace=x receive-pack'`, with `-c transfer.hideRefs=...` inside the quotes, because a local connection drops the client's `-c`.*
     - `ext::` as a `connect` helper, t5802 2-5: a `git-remote-NAME` script on `PATH` that offers `connect`.* This needs third-party remote helpers, which are undecided (t5801 is conditional).
     - `ext::` for protocol policy, t5814 3-27: t5810, t5812 and t5813 run the same cases over file, http and ssh. Only the default of `never` for ext is its own, and xgit has no ext to allow.
     - `ext::` in submodules, t5815 3-8: ssh with `protocol.ssh.allow=user`, which `submodule update` refuses and `GIT_ALLOW_PROTOCOL=ssh` allows.*
     - `verify-commit` for OpenPGP checks, t7510 3-9, 11-15, 25, 27 and 29, t6050 33 and 34, and the signature cases that t6300 and t1461 share: `log --format=%G?%GG%GT` and `show --show-signature` for the result, `verify-tag` with `--raw` and `gpg.minTrustLevel` for the exit status.
+    - `bugreport` as a probe of `hook_exists`, t1800 41 and 42: a push to a repository whose `receive-pack` hooks are disabled, and `prepare-commit-msg` in the sequencer, ask the same function. Not tried yet.
     - `replay` after `backfill`, t5620 23: `merge-tree --write-tree --merge-base=...` in the same partial clone.*
     - `http-fetch` for trace2 in a dashed command, t0211 14: t0211 13 checks the same with `remote-http`.
   - No command in scope reaches these; the owner has to bring the command back or give them up:

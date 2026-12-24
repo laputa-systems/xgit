@@ -46,7 +46,10 @@ failure: a case leaves the score only where the baseline of that platform and pr
 calls the command. `conform baseline` measures this from the router's trace: the command started while
 the case ran, and the text of the case names it. `conform lint` refuses a row whose command is not
 excluded, whose script is not required, whose case no baseline has, or whose call no baseline shows.
-A reviewer still has to read the case: one that also checks something required stays out of the list.
+A call is necessary but does not justify a row. A reviewer has to read the case: when the command only
+prepares or probes something that commands in scope share, the case stays required. t1800 41 and 42 are
+such cases: they test `hook_exists`, which `receive-pack` and the sequencer use, and `bugreport` only
+prints its answer.
 After adding a row, run `conform baseline SCRIPT` on each platform; until then the case counts there.
 
 **The command only serves.** Upstream's `git daemon` is a fixture of pure runs. The suite starts its
