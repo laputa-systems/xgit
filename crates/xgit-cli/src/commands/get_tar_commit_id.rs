@@ -9,7 +9,7 @@ use xgit_core::oid::HashKind;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
-use crate::options::{Rules, Syntax};
+use crate::options::{usage, usage_if_asked};
 
 /// One tar block: a 512-byte header followed by the first block of its content.
 const RECORD_SIZE: usize = 512;
@@ -19,30 +19,12 @@ const TYPEFLAG_GLOBAL_HEADER: u8 = b'g';
 const COMMENT_PREFIX: &[u8] = b" comment=";
 const CONTENT_OFFSET: usize = RECORD_SIZE;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Id {}
-
-static SYNTAX: Syntax<Id> = Syntax {
-    usage: &["git get-tar-commit-id"],
-    options: &[],
-    rules: Rules { keep_dashdash: false, stop_at_non_option: false, keep_unknown: false },
-};
+const USAGE: &str = "git get-tar-commit-id";
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
-    let help = arguments.len() == 1
-        && (arguments[0] == "-h" || arguments[0] == "--help" || arguments[0] == "--help-all");
-    if help {
-        return match SYNTAX.parse(&context.environment, arguments) {
-            Err(Error::Usage { text, .. }) => {
-                context.write(&without_option_separator(text))?;
-                Ok(0)
-            }
-            Ok(_) => Err(usage_error()),
-            Err(error) => Err(error),
-        };
-    }
+    usage_if_asked(arguments, USAGE)?;
     if !arguments.is_empty() {
-        return Err(usage_error());
+        return Err(usage(USAGE));
     }
     let stdin = io::stdin();
     let mut input = stdin.lock();
@@ -140,24 +122,6 @@ fn decimal_prefix(content: &[u8]) -> Option<(i64, usize)> {
 
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
-}
-
-fn usage_error() -> Error {
-    match SYNTAX.misuse(None) {
-        Error::Usage { text, requested } => Error::Usage {
-            text: without_option_separator(text),
-            requested,
-        },
-        error => error,
-    }
-}
-
-/// With no options, the usage formatter's trailing separator is absent upstream.
-fn without_option_separator(mut text: Vec<u8>) -> Vec<u8> {
-    if text.ends_with(b"\n\n") {
-        text.pop();
-    }
-    text
 }
 
 #[cfg(test)]
