@@ -195,6 +195,7 @@ name = "xgit-core"
 version = "0.1.0"
 dependencies = [
  "laputa-rustix",
+ "libc",
  "sha1-checked",
  "sha2",
  "zlib-rs",

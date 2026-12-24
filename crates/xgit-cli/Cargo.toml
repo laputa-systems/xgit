@@ -10,6 +10,10 @@ description = "Git-compatible command line over xgit-core"
 name = "xgit"
 path = "src/main.rs"
 
+[features]
+# Upstream's WITH_BREAKING_CHANGES build: the behavior planned for Git 3.0.
+breaking-changes = ["xgit-core/breaking-changes"]
+
 [dependencies]
 signal-hook.workspace = true
 xgit-core.workspace = true

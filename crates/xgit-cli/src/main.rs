@@ -112,6 +112,9 @@ fn run(out: &mut dyn io::Write) -> Result<u8> {
 }
 
 fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<u8> {
+    if name != "help" && arguments.first().is_some_and(|word| word == "--help") {
+        return dispatch(context, OsStr::new("help"), &["--exclude-guides".into(), name.to_owned()]);
+    }
     if let Some((_, run)) = COMMANDS.iter().find(|(command, _)| name == *command) {
         return run(context, arguments);
     }

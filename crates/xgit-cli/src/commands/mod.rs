@@ -8,8 +8,12 @@ use xgit_core::Result;
 use crate::context::Context;
 
 mod cat_file;
+mod get_tar_commit_id;
 mod hash_object;
+mod sh_i18n_envsubst;
 mod stripspace;
+mod var;
+mod url_parse;
 mod version;
 
 /// Runs a command on the words after its name and returns the exit status.
@@ -19,8 +23,12 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
     ("cat-file", cat_file::run),
+    ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
+    ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("stripspace", stripspace::run),
+    ("var", var::run),
+    ("url-parse", url_parse::run),
     ("version", version::run),
 ];
 

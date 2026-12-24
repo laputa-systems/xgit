@@ -1,14 +1,30 @@
 #!/bin/sh
 # Builds xgit and stages target/prefix, the relocatable layout the tests run against.
+# With "next", builds the Git 3.0 preview into target/prefix-next instead.
 set -eu
 
+profile=${1:-base}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-cargo build -q -p xgit-cli -p conform
-prefix=$root/target/prefix
+case $profile in
+base)
+	cargo build -q -p xgit-cli -p conform
+	built=target/debug/xgit
+	prefix=$root/target/prefix
+	;;
+next)
+	cargo build -q -p xgit-cli --features breaking-changes --target-dir target/next
+	built=target/next/debug/xgit
+	prefix=$root/target/prefix-next
+	;;
+*)
+	echo "usage: prefix.sh [next]" >&2
+	exit 1
+	;;
+esac
 rm -rf "$prefix"
 mkdir -p "$prefix/bin" "$prefix/libexec/git-core"
-cp target/debug/xgit "$prefix/bin/git"
+cp "$built" "$prefix/bin/git"
 ln -s ../../bin/git "$prefix/libexec/git-core/git"
 for name in git-receive-pack git-upload-archive git-upload-pack; do
 	ln -s git "$prefix/bin/$name"

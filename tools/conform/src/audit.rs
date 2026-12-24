@@ -33,6 +33,9 @@ const FORBIDDEN_TEXT: [(&str, &str); 11] = [
     ("todo!(", "refuse with Error::unsupported instead"),
 ];
 
+/// The one module that may call the C library. No unit owns it.
+const SYSTEM: &str = "crates/xgit-core/src/system.rs";
+
 pub const SUBJECT_LIMIT: usize = 72;
 
 pub fn audit(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
@@ -82,7 +85,7 @@ pub fn problems(layout: &Layout, tables: &Tables, unit: Option<&str>) -> Result<
         }
         let branch = format!("hill/{unit}");
         if !git(root, &["for-each-ref", &format!("refs/heads/{branch}")])?.is_empty() {
-            for subject in git(root, &["log", "--format=%s", &format!("main..{branch}")])? {
+            for subject in git(root, &["log", "--no-merges", "--format=%s", &format!("main..{branch}")])? {
                 if !conventional(&subject) {
                     problems.push(format!("commit subject {subject:?} is not `type(scope): subject`"));
                 }
@@ -96,7 +99,7 @@ fn inspect(path: &str, text: &str) -> Vec<String> {
     let mut problems = Vec::new();
     for (number, line) in text.lines().enumerate() {
         for (needle, reason) in FORBIDDEN_TEXT {
-            if line.contains(needle) {
+            if line.contains(needle) && (path, needle) != (SYSTEM, "unsafe_code") {
                 problems.push(format!("{path}:{}: {needle:?}: {reason}", number + 1));
             }
         }

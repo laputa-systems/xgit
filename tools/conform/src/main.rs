@@ -188,18 +188,18 @@ pub fn subject(layout: &Layout, args: &Args) -> Result<(Subject, &'static str), 
     Ok(match &args.subject {
         Some(name) if name == "oracle" => (Subject::Oracle, "oracle"),
         Some(directory) => (Subject::Pure(PathBuf::from(directory)), "other"),
-        None if args.pure => (Subject::Pure(layout.subject_bin()), "pure"),
+        None if args.pure => (Subject::Pure(layout.subject_bin(args.profile)), "pure"),
         None => {
-            let commands = implemented(layout)?;
-            (Subject::Routed { xgit: layout.subject_bin().join("git"), commands }, "hybrid")
+            let commands = implemented(layout, args.profile)?;
+            (Subject::Routed { xgit: layout.subject_bin(args.profile).join("git"), commands }, "hybrid")
         }
     })
 }
 
 /// Asks the built binary, so the router can never disagree with the dispatcher.
-pub fn implemented(layout: &Layout) -> Result<Vec<String>, String> {
-    let git = layout.subject_bin().join("git");
-    layout::require(&git, "make prefix")?;
+pub fn implemented(layout: &Layout, profile: Profile) -> Result<Vec<String>, String> {
+    let git = layout.subject_bin(profile).join("git");
+    layout::require(&git, if profile == Profile::Next { "make prefix-next" } else { "make prefix" })?;
     let output = Command::new(&git)
         .arg("--list-cmds=builtins")
         .output()
