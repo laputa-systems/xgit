@@ -9,6 +9,8 @@ use crate::context::Context;
 
 mod get_tar_commit_id;
 mod hash_object;
+#[allow(non_snake_case)]
+mod sh_i18n__envsubst;
 mod stripspace;
 mod url_parse;
 mod version;
@@ -21,6 +23,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 pub const COMMANDS: &[(&str, Run)] = &[
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
+    ("sh-i18n--envsubst", sh_i18n__envsubst::run),
     ("stripspace", stripspace::run),
     ("url-parse", url_parse::run),
     ("version", version::run),
