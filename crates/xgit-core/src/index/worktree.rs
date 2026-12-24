@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::stat::Changes;
 use super::{Entry, Index, Settings, Stage, Stat, entry_mode};
-use crate::convert::Converter;
+use crate::convert::{self, Converter, NoticeLevel};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::loose;
@@ -152,7 +152,9 @@ impl<'a> Worktree<'a> {
     /// The content of a file as a blob. Upstream `convert_to_git`.
     fn convert(&self, index: &Index, path: &[u8], data: &[u8], storage: Storage) -> Result<Vec<u8>> {
         self.check_attributes_are_on_disk(index, path)?;
-        let converted = self.converter.convert_to_git(path, data, storage == Storage::Write)?;
+        let converted = self.converter.convert_to_git(path, data, storage == Storage::Write);
+        self.report(self.converter.take_pending_notices());
+        let converted = converted?;
         let strips_crlf = has_crlf(data) && !has_crlf(&converted.data);
         if strips_crlf && self.converts_only_text(path)? && self.index_has_crlf(index, path)? {
             return Err(Error::Unsupported(message([
@@ -160,10 +162,18 @@ impl<'a> Worktree<'a> {
                 &path as _,
             ])));
         }
-        for warning in converted.warnings {
-            self.notices().warning(warning);
-        }
+        self.report(converted.notices);
         Ok(converted.data)
+    }
+
+    fn report(&self, notices: Vec<convert::Notice>) {
+        for notice in notices {
+            match notice.level {
+                NoticeLevel::Warning => self.notices().warning(notice.text),
+                NoticeLevel::Error => self.notices().error(notice.text),
+                NoticeLevel::Hint => self.notices().hint(notice.text),
+            }
+        }
     }
 
     /// Whether line endings of this path depend on the content (`text=auto`), which is when
