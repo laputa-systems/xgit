@@ -314,13 +314,12 @@ pub fn canonical_key(name: &[u8]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-/// The system configuration path, honoring `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM`.
+/// The system configuration path, honoring `GIT_CONFIG_SYSTEM`.
 pub fn system_config_path(environment: &Environment) -> PathBuf {
-    let path = match environment.get("GIT_CONFIG_SYSTEM") {
+    match environment.get("GIT_CONFIG_SYSTEM") {
         Some(path) => PathBuf::from(path),
         None => PathBuf::from("/etc/gitconfig"),
-    };
-    normalize_path(&path)
+    }
 }
 
 /// `GIT_CONFIG_GLOBAL` if set, otherwise `$XDG_CONFIG_HOME/git/config` and
@@ -330,30 +329,36 @@ pub fn global_config_paths(environment: &Environment) -> Vec<PathBuf> {
         return if path.is_empty() {
             Vec::new()
         } else {
-            vec![normalize_path(Path::new(path))]
+            vec![PathBuf::from(path)]
         };
     }
     let xdg = xdg_config_home(environment, b"config");
-    let user = environment
-        .get("HOME")
-        .map(|home| normalize_path(&Path::new(home).join(".gitconfig")));
+    let user = environment.get("HOME").map(|home| {
+        let mut path = home.as_bytes().to_vec();
+        path.extend_from_slice(b"/.gitconfig");
+        PathBuf::from(OsString::from_vec(path))
+    });
     xdg.into_iter().chain(user).collect()
 }
 
 /// `$XDG_CONFIG_HOME/git/<name>`, falling back to `$HOME/.config/git/<name>`.
 pub fn xdg_config_home(environment: &Environment, name: &[u8]) -> Option<PathBuf> {
-    let directory = match environment.get("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        Some(config) => Path::new(config).to_owned(),
-        None => Path::new(environment.get("HOME")?).join(".config"),
+    let mut path = match environment.get("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        Some(config) => config.as_bytes().to_vec(),
+        None => {
+            let mut home = environment.get("HOME")?.as_bytes().to_vec();
+            home.extend_from_slice(b"/.config");
+            home
+        }
     };
-    let mut path = directory.into_os_string().into_vec();
     path.extend_from_slice(b"/git/");
     path.extend_from_slice(name);
-    Some(normalize_path(Path::new(OsStr::from_bytes(&path))))
+    Some(PathBuf::from(OsString::from_vec(path)))
 }
 
 /// Lexical path normalization matching upstream `normalize_path_copy`: duplicate slashes,
 /// `.` components and resolvable `..` components disappear, without touching the filesystem.
+/// Config files are opened with the paths as given; this is for display.
 pub fn normalize_path(path: &Path) -> PathBuf {
     let bytes = path.as_os_str().as_bytes();
     if bytes.is_empty() {
@@ -634,6 +639,18 @@ mod tests {
         assert_eq!(parse_bool(b""), Some(false));
         assert_eq!(parse_bool(b"2"), Some(true));
         assert_eq!(parse_bool(b"maybe"), None);
+    }
+
+    #[test]
+    fn config_paths_are_returned_as_given() {
+        let mut environment = Environment::default();
+        environment.set("GIT_CONFIG_SYSTEM", "/etc/../mygitconfig");
+        assert_eq!(system_config_path(&environment), PathBuf::from("/etc/../mygitconfig"));
+        environment.set("GIT_CONFIG_GLOBAL", "/home/user/../gitconfig");
+        assert_eq!(
+            global_config_paths(&environment),
+            vec![PathBuf::from("/home/user/../gitconfig")]
+        );
     }
 
     #[test]
