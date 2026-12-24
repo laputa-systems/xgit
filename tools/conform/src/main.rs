@@ -1,4 +1,5 @@
 mod audit;
+mod confine;
 mod diagnose;
 mod grade;
 mod layout;
@@ -11,6 +12,7 @@ mod tap;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+use confine::Confinement;
 use layout::{Layout, Profile};
 use runner::Subject;
 use tables::{Baselines, Disposition, GitCommands, Modules, Suites};
@@ -27,6 +29,7 @@ usage: conform COMMAND [OPTIONS] [SELECTOR...]
   show       SCRIPT CASE: replay up to CASE and print its body and output
   blockers   rank the error messages behind the failures of the last run
   status     print the committed score
+  self-check delegate to other Gits on purpose and prove that a pure run stops it
   lint       check the tables against the pinned suite
   baseline   record what the oracle passes (coordinator only)
 
@@ -35,6 +38,7 @@ options:
   --lane L         select scripts or units owned by lane L
   --profile P      base, alt (SHA-256 and reftable) or next (Git 3.0 preview); default base
   --pure           no oracle fallback: the finish line, not the inner loop
+  --unconfined     with self-check: leave the isolation out, so the check must fail
   --subject S      with run or show: oracle, or a directory holding another `git`
   --allow-debt     with run: new debt from a newly introduced command is not a failure;
                    with unit: so are failing cases in its own scripts (coordinator only)
@@ -49,6 +53,7 @@ pub struct Args {
     pub profile: Profile,
     pub subject: Option<String>,
     pub pure: bool,
+    pub unconfined: bool,
     pub commands: Vec<String>,
     pub lane: Option<char>,
     pub allow_debt: bool,
@@ -118,6 +123,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let result = parse(raw).and_then(|mut args| {
+        if args.unconfined && command != "self-check" {
+            return Err("--unconfined belongs to self-check; nothing is graded without isolation".into());
+        }
         let layout = Layout::discover()?;
         runner::stop_on_signals(&layout)?;
         let tables = Tables::load(&layout, args.profile)?;
@@ -130,6 +138,7 @@ fn main() -> ExitCode {
             "run" => grade::run(&layout, &tables, &args),
             "unit" => grade::unit(&layout, &tables, &mut args),
             "audit" => audit::audit(&layout, &tables, &args),
+            "self-check" => self_check(&layout, &args),
             "baseline" => grade::baseline(&layout, tables, &args),
             "show" => diagnose::show(&layout, &tables, &args),
             "blockers" => diagnose::blockers(&layout, &tables, &args),
@@ -150,6 +159,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         profile: Profile::Base,
         subject: None,
         pure: false,
+        unconfined: false,
         commands: Vec::new(),
         lane: None,
         allow_debt: false,
@@ -163,7 +173,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
             _ => (arg.as_str(), None),
         };
-        if attached.is_some() && ["--pure", "--allow-debt", "--accept"].contains(&name) {
+        if attached.is_some() && ["--pure", "--unconfined", "--allow-debt", "--accept"].contains(&name) {
             return Err(format!("{name} takes no value"));
         }
         let mut value = || attached.clone().or_else(|| raw.next()).ok_or_else(|| format!("{name} needs a value"));
@@ -171,6 +181,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--profile" => args.profile = Profile::parse(&value()?)?,
             "--subject" => args.subject = Some(value()?),
             "--pure" => args.pure = true,
+            "--unconfined" => args.unconfined = true,
             "--command" => args.commands.push(value()?),
             "--lane" => args.lane = Some(tables::parse_lane(&value()?)?),
             "--allow-debt" => args.allow_debt = true,
@@ -182,6 +193,13 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     }
     Ok(args)
+}
+
+fn self_check(layout: &Layout, args: &Args) -> Result<ExitCode, String> {
+    let bin = layout.subject_bin(args.profile);
+    let attempts = Confinement::prepare(layout, args.profile, &bin)?.check(&layout.shared, !args.unconfined)?;
+    println!("confined: {attempts} attempts to reach another Git failed");
+    Ok(ExitCode::SUCCESS)
 }
 
 pub fn subject(layout: &Layout, args: &Args) -> Result<(Subject, &'static str), String> {
