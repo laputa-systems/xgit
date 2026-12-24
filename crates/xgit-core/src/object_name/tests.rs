@@ -224,6 +224,20 @@ fn failed_paths_are_explained_like_upstream() {
 }
 
 #[test]
+fn an_earlier_branch_can_be_named_by_its_count() {
+    let history = History::new("branch-ref", HashKind::Sha1);
+    let refs = history.fixture.refs();
+    let name = |text: &str| {
+        let found = branch_ref(Some(&refs), text.as_bytes()).unwrap();
+        (String::from_utf8(found.name).unwrap(), found.is_valid)
+    };
+    assert_eq!(name("@{-1}"), ("refs/heads/side".to_owned(), true));
+    assert_eq!(name("@{-2}/x"), ("refs/heads/main/x".to_owned(), true));
+    assert_eq!(name("@{-3}"), ("refs/heads/@{-3}".to_owned(), false));
+    assert_eq!(name("@"), ("refs/heads/@".to_owned(), true));
+}
+
+#[test]
 fn short_ids_use_the_hint_and_list_the_candidates() {
     let hash = HashKind::Sha1;
     let history = History::new("names-short", hash);

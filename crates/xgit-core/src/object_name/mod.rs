@@ -1,6 +1,7 @@
 //! Turning any text that names an object into its id: ids and unique prefixes, refs, reflog
 //! entries, `^`, `~`, `^{type}`, message searches, and paths in a tree or in the index.
 
+mod branch;
 mod reflog;
 mod revision;
 mod search;
@@ -22,6 +23,9 @@ use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::tree::{self, Mode, Outcome};
 use crate::{Error, Result};
+
+#[doc(inline)]
+pub use branch::{BranchRef, branch_ref};
 
 /// What kind of object the caller expects, used only to choose between ids that share a
 /// prefix.

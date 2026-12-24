@@ -5,6 +5,7 @@ use crate::reflog::{Reflog, ReflogEntry};
 use crate::refs::{self, Resolution};
 use crate::{Error, Result};
 
+use super::branch::{self, Allowed, tracking_mark};
 use super::ObjectNames;
 
 /// Numbers from here on in `@{...}` are times, not positions.
@@ -36,93 +37,9 @@ pub(super) fn split(name: &[u8]) -> Option<Split<'_>> {
     Some(Split { name: &name[..at], entry: Some(entry), is_earlier_checkout: false })
 }
 
-/// The `@{upstream}` or `@{push}` mark at the start of `text`, in any case or short form.
-fn tracking_mark(text: &[u8]) -> Option<&'static str> {
-    let marks = ["@{upstream}", "@{u}", "@{push}", "@{p}"];
-    marks.into_iter().find(|mark| {
-        text.get(..mark.len()).is_some_and(|start| start.eq_ignore_ascii_case(mark.as_bytes()))
-    })
-}
-
-/// What replaces the first `used` bytes of a branch name.
-pub(super) struct Interpreted {
-    used: usize,
-    pub name: Vec<u8>,
-}
-
-pub(super) enum Earlier {
-    /// The text does not start with `@{-<count>}`.
-    Other,
-    /// There were fewer checkouts.
-    TooFew,
-    Found(Interpreted),
-}
-
 impl ObjectNames<'_> {
-    /// Expands `@`, `@{-<count>}` and the like at the start of a branch name. Upstream
-    /// `repo_interpret_branch_name`. `None` when nothing applies.
-    fn interpret(&self, name: &[u8]) -> Result<Option<Interpreted>> {
-        match self.earlier_checkout(name)? {
-            Earlier::Other => {}
-            Earlier::TooFew => return Ok(None),
-            Earlier::Found(found) if found.used == name.len() => return Ok(Some(found)),
-            Earlier::Found(found) => return self.reinterpret(name, found).map(Some),
-        }
-        let is_head = match name {
-            [b'@'] => true,
-            [b'@', b'@', rest @ ..] => rest.starts_with(b"{"),
-            _ => false,
-        };
-        if is_head {
-            return self.reinterpret(name, Interpreted { used: 1, name: b"HEAD".to_vec() }).map(Some);
-        }
-        let end = name.iter().position(|&byte| byte == b':').unwrap_or(name.len());
-        for at in 0..end {
-            if let Some(mark) = tracking_mark(&name[at..]) {
-                return Err(Error::Unsupported(message([
-                    &"the remote configuration behind " as _,
-                    &&name[..at] as _,
-                    &mark as _,
-                ])));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Expands what the first expansion and the rest of the text make together.
-    fn reinterpret(&self, name: &[u8], first: Interpreted) -> Result<Interpreted> {
-        let joined = [&first.name, &name[first.used..]].concat();
-        match self.interpret(&joined)? {
-            Some(second) if second.used >= first.name.len() => {
-                Ok(Interpreted { used: second.used - first.name.len() + first.used, name: second.name })
-            }
-            _ => Ok(first),
-        }
-    }
-
-    /// Upstream `interpret_nth_prior_checkout`.
-    pub(super) fn earlier_checkout(&self, name: &[u8]) -> Result<Earlier> {
-        let Some(rest) = name.strip_prefix(b"@{-") else { return Ok(Earlier::Other) };
-        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        if digits == 0 || rest.get(digits) != Some(&b'}') {
-            return Ok(Earlier::Other);
-        }
-        let count = std::str::from_utf8(&rest[..digits]).ok().and_then(|text| text.parse::<usize>().ok());
-        let Some(skip) = count.unwrap_or(usize::MAX).checked_sub(1) else { return Ok(Earlier::Other) };
-        let log = self.refs.reflog(b"HEAD")?.unwrap_or_default();
-        let mut branches = log.entries.iter().rev().filter_map(|entry| {
-            let moved = entry.message.strip_prefix(b"checkout: moving from ")?;
-            let end = moved.windows(4).position(|window| window == b" to ")?;
-            Some(&moved[..end])
-        });
-        Ok(match branches.nth(skip) {
-            Some(branch) => Earlier::Found(Interpreted { used: digits + 4, name: branch.to_vec() }),
-            None => Earlier::TooFew,
-        })
-    }
-
     fn substituted(&self, name: &[u8]) -> Result<Vec<u8>> {
-        let found = self.interpret(name)?.filter(|found| found.used == name.len());
+        let found = branch::interpret(self.refs, name, Allowed::Any)?.filter(|found| found.used == name.len());
         Ok(found.map_or_else(|| name.to_vec(), |found| found.name))
     }
 

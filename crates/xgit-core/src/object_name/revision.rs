@@ -8,7 +8,8 @@ use crate::oid::Oid;
 use crate::refs;
 use crate::{Error, Result};
 
-use super::reflog::{self, Earlier};
+use super::branch::{Earlier, earlier_checkout};
+use super::reflog;
 use super::{Hint, Lookup, ObjectNames};
 
 const OBJECT_NAME_WARNING: &str = "\
@@ -223,7 +224,7 @@ impl ObjectNames<'_> {
             return Ok(None);
         }
         if split.is_earlier_checkout
-            && let Earlier::Found(found) = self.earlier_checkout(split.name)?
+            && let Earlier::Found(found) = earlier_checkout(self.refs, split.name)?
             && let Some(oid) = Oid::from_hex(self.odb.hash(), &found.name)
         {
             return Ok(Some(oid));
