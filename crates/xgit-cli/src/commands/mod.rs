@@ -15,6 +15,7 @@ mod hash_object;
 mod mktag;
 mod sh_i18n_envsubst;
 mod stripspace;
+mod unpack_file;
 mod var;
 mod url_parse;
 mod version;
@@ -33,6 +34,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mktag", mktag::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("stripspace", stripspace::run),
+    ("unpack-file", unpack_file::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("version", version::run),
