@@ -1,28 +1,28 @@
-//! `git update-index`: update the index from the worktree or explicit entries.
+//! `git update-index`: change entries of the index from files or from given objects.
 
-use std::ffi::{OsStr, OsString};
-use std::io::{self, Read as _, Write as _};
+use std::ffi::OsString;
+use std::fs::Metadata;
+use std::io::{self, BufRead as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt as _;
 
-use xgit_core::config::{Config, Entry as ConfigEntry};use xgit_core::convert::Converter;
-use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::{
-    Index, Mark, PathOptions, RefreshOptions, Settings, Stage, UpdateOutcome, WorkContext, verify_path,
+    AddOptions, Entry, Flag, Index, Reason, RefreshOptions, Stage, Storage, Trust, Worktree, WritePolicy, entry_mode,
+    is_missing, verify_path,
 };
-use xgit_core::lockfile::{Lock, LockOptions};
-use xgit_core::odb::{Notices, Odb};
+use xgit_core::lockfile::Lock;
+use xgit_core::odb::{Notice, Notices, Odb};
 use xgit_core::oid::{HashKind, Oid};
-use xgit_core::permissions::Sharing;
+use xgit_core::pathspec::{Global, Magic, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::quote;
 use xgit_core::refs::{Refs, Resolution};
 use xgit_core::repository::Repository;
-use xgit_core::tree;
+use xgit_core::tree::{self, Mode};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
-use crate::options::{self, Opt, Parsed, Rules, Syntax};
+use crate::options::{self, Event, Opt, Rules, Step, Steps, Syntax};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Id {
@@ -75,7 +75,9 @@ static SYNTAX: Syntax<Id> = Syntax {
         Opt::new(Id::Refresh, "", "refresh", "refresh stat information").no_negation(),
         Opt::new(Id::ReallyRefresh, "", "really-refresh", "like --refresh, but ignore assume-unchanged setting")
             .no_negation(),
-        Opt::new(Id::Cacheinfo, "", "cacheinfo", "add the specified entry to the index").no_negation(),
+        Opt::new(Id::Cacheinfo, "", "cacheinfo", "add the specified entry to the index")
+            .shows("<mode>,<object>,<path>")
+            .no_negation(),
         Opt::new(Id::Chmod, "", "chmod", "override the executable bit of the listed files")
             .takes("(+|-)x")
             .no_negation(),
@@ -126,794 +128,689 @@ static SYNTAX: Syntax<Id> = Syntax {
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if arguments.len() == 1 && (arguments[0] == "-h" || arguments[0] == "--help-all") {
-        let _ = SYNTAX.parse(&context.environment, arguments)?;
+        SYNTAX.parse(&context.environment, arguments)?;
     }
     let repository = context.repository()?;
-    let config = repository.config.clone();
-    let settings = Settings::from_config(&config)?;
-    let original = context.directory()?.to_path_buf();
-    let index_path = Index::path(&repository, &context.environment, &original);
     let refs = Refs::open(&repository)?;
-    let odb = Odb::open(&repository, &context.environment, &original, &refs)?;
-    let prefix = match &repository.work_tree {
-        Some(_) => context.enter_work_tree(&repository)?,
-        None => OsString::new(),
-    };
-    let prefix = prefix.as_bytes().to_vec();
-    let objects_dir = objects_directory(&repository, &context.environment, &original);
-    let sharing = Sharing::from_config(&config)?;
-    let compression = compression_level(&config)?;
-    let converter = Converter::load(
-        &context.environment,
-        &config,
-        repository.work_tree.as_deref(),
-        Some(&repository.git_dir),
-    )?;
-    let work = WorkContext::new(
-        repository.format.hash,
-        settings,
-        &converter,
-        &odb,
-        &objects_dir,
-        sharing,
-        compression,
-    )?;
-    let lock_options = LockOptions { sharing, ..LockOptions::default() };
-    let mut held_lock = Lock::try_acquire(&index_path, lock_options).ok();
-    let notices = Notices::default();
-    let mut index = Index::read(&index_path, repository.format.hash, &notices)?;
-    let _ = notices.write_to(&mut io::stderr());
-    if index.is_sparse() {
-        return Err(Error::unsupported("update-index on a sparse index"));
-    }
-
-    let hash = repository.format.hash;
-    let mut allow_add = false;
-    let mut allow_replace = false;
-    let mut allow_remove = false;
-    let mut info_only = false;
-    let mut force_remove = false;
-    let mut verbose = false;
-    let mut nul_terminated = false;
-    let mut ignore_skip_worktree = false;
-    let mut mark_valid = 0_i32;
-    let mut mark_skip_worktree = 0_i32;
-    let mut refresh = RefreshOptions::default();
-    let mut preferred_index_format = 0_i32;
-    let mut force_write = false;
-    let mut read_from_stdin = false;
-    let mut executable_bit: Option<char> = None;
-    let mut has_errors = false;
-
-    let mut at = 0;
-    'args: while at < arguments.len() {
-        let word = &arguments[at];
-        let bytes = word.as_bytes();
-        if word == "--" || word == "--end-of-options" {
-            at += 1;
-            while at < arguments.len() {
-                let path = join_and_normalize(&prefix, arguments[at].as_bytes());
-                let options = path_options(
-                    allow_add,
-                    allow_replace,
-                    allow_remove,
-                    info_only,
-                    force_remove,
-                    ignore_skip_worktree,
-                    mark_valid,
-                    mark_skip_worktree,
-                );
-                handle_path(context, &mut index, &work, &path, &options, verbose, executable_bit)?;
-                at += 1;
-            }
-            break 'args;
-        }
-        if bytes == b"-" || !bytes.starts_with(b"-") {
-            let path = join_and_normalize(&prefix, bytes);
-            let options = path_options(
-                allow_add,
-                allow_replace,
-                allow_remove,
-                info_only,
-                force_remove,
-                ignore_skip_worktree,
-                mark_valid,
-                mark_skip_worktree,
-            );
-            handle_path(context, &mut index, &work, &path, &options, verbose, executable_bit)?;
-            at += 1;
-            continue;
-        }
-        let (parsed, consumed) = parse_option_at(&context.environment, arguments, at)?;
-        let mut cursor = at + consumed;
-        for event in parsed.events {
-            match event.id {
-                Id::Quiet => refresh.quiet = !event.negated,
-                Id::IgnoreSubmodules => refresh.ignore_submodules = !event.negated,
-                Id::Add => allow_add = !event.negated,
-                Id::Replace => allow_replace = !event.negated,
-                Id::Remove => allow_remove = !event.negated,
-                Id::Unmerged => refresh.unmerged = !event.negated,
-                Id::IgnoreMissing => refresh.ignore_missing = !event.negated,
-                Id::Refresh => {
-                    let errors = do_refresh(
-                        context,
-                        &mut index,
-                        &work,
-                        RefreshOptions { really: false, ..refresh },
-                    )?;
-                    has_errors |= errors;
-                }
-                Id::ReallyRefresh => {
-                    let errors = do_refresh(
-                        context,
-                        &mut index,
-                        &work,
-                        RefreshOptions { really: true, ..refresh },
-                    )?;
-                    has_errors |= errors;
-                }
-                Id::Cacheinfo => {
-                    let extra = do_cacheinfo(
-                        context,
-                        &mut index,
-                        &work,
-                        hash,
-                        arguments,
-                        cursor,
-                        allow_add,
-                        allow_replace,
-                        verbose,
-                    )?;
-                    cursor += extra;
-                }
-                Id::Chmod => {
-                    let value = event.value.as_deref().map(OsStr::as_bytes).unwrap_or_default();
-                    if !(value == b"+x" || value == b"-x") {
-                        return Err(Error::Usage {
-                            text: b"error: option 'chmod' expects \"+x\" or \"-x\"\n".to_vec(),
-                            requested: false,
-                        });
-                    }
-                    executable_bit = Some(value[0] as char);
-                }
-                Id::AssumeUnchanged => mark_valid = 1,
-                Id::NoAssumeUnchanged => mark_valid = 2,
-                Id::SkipWorktree => mark_skip_worktree = 1,
-                Id::NoSkipWorktree => mark_skip_worktree = 2,
-                Id::IgnoreSkipWorktreeEntries => ignore_skip_worktree = !event.negated,
-                Id::InfoOnly => info_only = !event.negated,
-                Id::ForceRemove => force_remove = !event.negated,
-                Id::NullTerminated => nul_terminated = !event.negated,
-                Id::Stdin => {
-                    if cursor != arguments.len() {
-                        return Err(Error::Usage {
-                            text: b"error: option 'stdin' must be the last argument\n".to_vec(),
-                            requested: false,
-                        });
-                    }
-                    read_from_stdin = true;
-                }
-                Id::IndexInfo => {
-                    if cursor != arguments.len() {
-                        return Err(Error::Usage {
-                            text: b"error: option 'index-info' must be the last argument\n".to_vec(),
-                            requested: false,
-                        });
-                    }
-                    allow_add = true;
-                    allow_replace = true;
-                    allow_remove = true;
-                    read_index_info(
-                        context,
-                        &mut index,
-                        &work,
-                        hash,
-                        nul_terminated,
-                        allow_add,
-                        allow_replace,
-                        verbose,
-                    )?;
-                }
-                Id::Unresolve => {
-                    let paths = &arguments[cursor..];
-                    let errors = do_unresolve(&mut index, &work, &prefix, paths)?;
-                    has_errors = errors;
-                    if errors {
-                        index.clear_changed();
-                    }
-                    break 'args;
-                }
-                Id::Again => {
-                    let patterns = build_patterns(&prefix, &arguments[cursor..])?;
-                    if repository.work_tree.is_none() {
-                        return Err(Error::fatal("this operation must be run in a work tree"));
-                    }
-                    let errors = do_reupdate(
-                        context,
-                        &mut index,
-                        &work,
-                        &refs,
-                        &odb,
-                        &patterns,
-                        &path_options(
-                            allow_add,
-                            allow_replace,
-                            allow_remove,
-                            info_only,
-                            force_remove,
-                            ignore_skip_worktree,
-                            mark_valid,
-                            mark_skip_worktree,
-                        ),
-                        verbose,
-                    )?;
-                    has_errors = errors;
-                    if errors {
-                        index.clear_changed();
-                    }
-                    break 'args;
-                }
-                Id::Verbose => verbose = !event.negated,
-                Id::ClearResolveUndo => index.clear_resolve_undo(),
-                Id::IndexVersion => {
-                    if let Some(value) = event.value.as_deref().filter(|_| !event.negated) {
-                        let version = options::integer("option `index-version'", value)?;
-                        preferred_index_format = i32::try_from(version).unwrap_or(if version < 0 {
-                            i32::MIN
-                        } else {
-                            i32::MAX
-                        });
-                    }
-                }
-                Id::ShowIndexVersion => preferred_index_format = -1,
-                Id::ForceWriteIndex => force_write = !event.negated,
-                Id::SplitIndex => return Err(Error::unsupported("update-index --split-index")),
-                Id::UntrackedCache
-                | Id::TestUntrackedCache
-                | Id::ForceUntrackedCache => {
-                    return Err(Error::unsupported("update-index --untracked-cache"));
-                }
-                Id::Fsmonitor | Id::FsmonitorValid | Id::NoFsmonitorValid => {
-                    return Err(Error::unsupported("update-index --fsmonitor"));
-                }
-            }
-        }
-        at = cursor;
-    }
-
-    if preferred_index_format < 0 {
-        context.write(format!("{}\n", index.version()).as_bytes())?;
-    } else if preferred_index_format != 0 {
-        let version = preferred_index_format;
-        if !(2..=4).contains(&version) {
-            return Err(Error::fatal(format!("index-version {} not in range: 2..4", version)));
-        }
-        let old = index.version();
-        if verbose {
-            context.write(format!("index-version: was {old}, set to {version}\n").as_bytes())?;
-        }
-        if old != version as u32 {
-            index.set_version(version as u32);
-        }
-    }
-
-    if read_from_stdin {
-        if repository.work_tree.is_none() {
-            return Err(Error::fatal("this operation must be run in a work tree"));
-        }
-        let options = path_options(
-            allow_add,
-            allow_replace,
-            allow_remove,
-            info_only,
-            force_remove,
-            ignore_skip_worktree,
-            mark_valid,
-            mark_skip_worktree,
-        );
-        let mut input = Vec::new();
-        io::stdin()
-            .read_to_end(&mut input)
-            .map_err(|error| Error::fatal(format!("read error from stdin: {}", errno_text(&error))))?;
-        let delimiter = if nul_terminated { 0 } else { b'\n' };
-        for line in split_lines(&input, delimiter) {
-            let mut path = line.to_vec();
-            if !nul_terminated && path.first() == Some(&b'"') {
-                let Some((unquoted, _)) = quote::unquote_c_style(&path) else {
-                    return Err(Error::fatal("line is badly quoted"));
-                };
-                path = unquoted;
-            }
-            let path = join_and_normalize(&prefix, &path);
-            handle_path(context, &mut index, &work, &path, &options, verbose, executable_bit)?;
-        }
-    }
-
-    if index.changed() || force_write {
-        let mut lock = match held_lock.take() {
-            Some(lock) => lock,
-            None => Lock::acquire(&index_path, lock_options)?,
-        };
-        if let Some(path) = index.entries().iter().find(|entry| entry.oid.is_null()).map(|entry| entry.path.clone()) {
-            let allow = context.environment.flag("GIT_ALLOW_NULL_SHA1", false)?;
-            if allow {
-                write_stderr_parts(&[b"warning: cache entry has null sha1: ", &path]);
-            } else {
-                write_stderr_parts(&[b"error: cache entry has null sha1: ", &path]);
-                return Err(Error::fatal("Unable to write new index file"));
-            }
-        }
-        let bytes = index.encode(&work, &context.environment, &config)?;
-        lock.write_all(&bytes)
-            .map_err(|_| Error::fatal("Unable to write new index file"))?;
-        lock.commit().map_err(|_| Error::fatal("Unable to write new index file"))?;
-    }
-    Ok(if has_errors { 1 } else { 0 })
+    let odb = Odb::open(&repository, &context.environment, context.directory()?, &refs)?;
+    let result = update(context, &repository, &refs, &odb, arguments);
+    flush(odb.notices());
+    result
 }
 
-#[allow(clippy::too_many_arguments, reason = "the option state that selects the path operation")]
-fn path_options(
-    add: bool,
-    replace: bool,
+fn update(
+    context: &mut Context<'_>,
+    repository: &Repository,
+    refs: &Refs,
+    odb: &Odb,
+    arguments: &[OsString],
+) -> Result<u8> {
+    let mut steps = SYNTAX.steps(&context.environment, arguments)?;
+    refuse_missing_features(SYNTAX.steps(&context.environment, arguments)?, odb.hash())?;
+    let worktree = Worktree::open(repository, &context.environment, odb)?;
+    // The worktree has already warned about the settings that both read.
+    let policy = WritePolicy::load(repository, &context.environment, &Notices::default())?;
+    let path = Index::path(repository, &context.environment, context.directory()?);
+    // A held lock matters only if there is something to write, but then the index that was read
+    // may be out of date, so the lock is not tried again.
+    let lock = Lock::acquire(&path, policy.lock_options());
+    let mut index = Index::read(&path, odb.hash(), odb.notices())?;
+    policy.prepare(&mut index)?;
+    let prefix = repository.prefix(context.directory()?).unwrap_or_default();
+    let mut command = Command {
+        context,
+        repository,
+        refs,
+        odb,
+        worktree: &worktree,
+        index,
+        prefix: prefix.as_bytes().to_vec(),
+        in_work_tree: false,
+        add: AddOptions::default(),
+        remove: false,
+        info_only: false,
+        force_remove: false,
+        ignore_skip_worktree: false,
+        verbose: false,
+        mark_valid: None,
+        mark_skip_worktree: None,
+        executable: None,
+        has_errors: false,
+    };
+    let last = command.follow(&mut steps)?;
+
+    if command.index.is_changed() || last.force_write {
+        let lock = match lock {
+            Err(_) if last.refresh_is_quiet => return Err(Error::Status(128)),
+            lock => lock?,
+        };
+        let unwritten = || Error::fatal("Unable to write new index file");
+        command.index.write(lock, &policy, &worktree, odb.notices(), unwritten)?;
+    }
+    Ok(u8::from(command.has_errors))
+}
+
+/// Finds an option that xgit does not have before anything is written for the words before it.
+/// Mistakes are left for the real pass to report.
+fn refuse_missing_features(mut steps: Steps<'_, Id>, hash: HashKind) -> Result<()> {
+    while let Ok(Some(step)) = steps.step() {
+        let Step::Option(event) = step else { continue };
+        let what = match event.id {
+            Id::Cacheinfo => {
+                let is_joined = steps.rest().first().is_some_and(|word| joined_cacheinfo(word.as_bytes(), hash).is_some());
+                steps.take(if is_joined { 1 } else { 3 });
+                continue;
+            }
+            Id::Unresolve | Id::Again => break,
+            Id::SplitIndex if !event.negated => "--split-index",
+            Id::UntrackedCache | Id::ForceUntrackedCache if !event.negated => "--untracked-cache",
+            Id::TestUntrackedCache if !event.negated => "--test-untracked-cache",
+            Id::Fsmonitor if !event.negated => "--fsmonitor",
+            Id::FsmonitorValid | Id::NoFsmonitorValid => "--fsmonitor-valid",
+            _ => continue,
+        };
+        return Err(Error::unsupported(format!("update-index {what}")));
+    }
+    Ok(())
+}
+
+/// What the options leave to do after the last of them.
+#[derive(Default)]
+struct Last {
+    reads_paths: bool,
+    nul_terminated: bool,
+    force_write: bool,
+    refresh_is_quiet: bool,
+    disables_untracked_cache: bool,
+    disables_fsmonitor: bool,
+    /// -1 to show the version, 0 to keep it.
+    version: i32,
+}
+
+struct Command<'a, 'out> {
+    context: &'a mut Context<'out>,
+    repository: &'a Repository,
+    refs: &'a Refs,
+    odb: &'a Odb,
+    worktree: &'a Worktree<'a>,
+    index: Index,
+    /// The directory of the user below the worktree, empty or ending in a slash.
+    prefix: Vec<u8>,
+    in_work_tree: bool,
+    add: AddOptions,
     remove: bool,
     info_only: bool,
     force_remove: bool,
     ignore_skip_worktree: bool,
-    mark_valid: i32,
-    mark_skip_worktree: i32,
-) -> PathOptions {
-    let mark = if mark_valid == 1 {
-        Mark::Valid(true)
-    } else if mark_valid == 2 {
-        Mark::Valid(false)
-    } else if mark_skip_worktree == 1 {
-        Mark::SkipWorktree(true)
-    } else if mark_skip_worktree == 2 {
-        Mark::SkipWorktree(false)
-    } else {
-        Mark::None
-    };
-    PathOptions {
-        add,
-        replace,
-        remove,
-        info_only,
-        force_remove,
-        ignore_skip_worktree,
-        mark,
-    }
-}
-
-fn handle_path(
-    context: &mut Context<'_>,
-    index: &mut Index,
-    work: &WorkContext,
-    path: &[u8],
-    options: &PathOptions,
     verbose: bool,
-    executable_bit: Option<char>,
-) -> Result<()> {
-    let outcome = index.update_worktree_path(work, path, options)?;
-    report_outcome(context, path, outcome, verbose)?;
-    if let Some(flip) = executable_bit {
-        let line = index.chmod_path(flip, path)?;
-        if verbose {
-            context.write(&line)?;
-            context.write(b"\n")?;
-        }
-    }
-    Ok(())
+    mark_valid: Option<bool>,
+    mark_skip_worktree: Option<bool>,
+    executable: Option<bool>,
+    has_errors: bool,
 }
 
-fn report_outcome(
-    context: &mut Context<'_>,
-    path: &[u8],
-    outcome: UpdateOutcome,
-    verbose: bool,
-) -> Result<()> {
-    if outcome.ignored {
-        write_stderr_parts(&[b"Ignoring path ", path]);
-    }
-    for warning in outcome.warnings {
-        write_stderr_parts(&[b"warning: ", &warning]);
-    }
-    if verbose && let Some(action) = outcome.action {
-        context.write(&action)?;
-        context.write(b"\n")?;
-    }
-    Ok(())
-}
-
-fn do_refresh(
-    context: &mut Context<'_>,
-    index: &mut Index,
-    work: &WorkContext,
-    options: RefreshOptions,
-) -> Result<bool> {
-    let outcome = index.refresh(work, options)?;
-    for line in outcome.lines {
-        context.write(&line)?;
-    }
-    Ok(outcome.has_errors)
-}
-
-fn parse_option_at(
-    environment: &Environment,
-    arguments: &[OsString],
-    at: usize,
-) -> Result<(Parsed<Id>, usize)> {
-    match SYNTAX.parse(environment, &arguments[at..at + 1]) {
-        Ok(parsed) => Ok((parsed, 1)),
-        Err(Error::Usage { text, requested: false })
-            if text.ends_with(b"requires a value\n") && at + 1 < arguments.len() =>
-        {
-            Ok((SYNTAX.parse(environment, &arguments[at..at + 2])?, 2))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn objects_directory(repository: &Repository, environment: &Environment, original: &Path) -> PathBuf {
-    match environment.get("GIT_OBJECT_DIRECTORY").filter(|path| !path.is_empty()) {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if path.is_absolute() { path } else { original.join(path) }
-        }
-        None => repository.common_dir.join("objects"),
-    }
-}
-
-fn compression_level(config: &Config) -> Result<i32> {
-    let mut level = -1;
-    let mut loose_seen = false;
-    for entry in config.entries() {
-        match entry.key.as_slice() {
-            b"core.loosecompression" => {
-                level = parse_compression_level(entry)?;
-                loose_seen = true;
+impl Command<'_, '_> {
+    /// Acts on every word in order, then on what waits for the last one.
+    fn follow(&mut self, steps: &mut Steps<'_, Id>) -> Result<Last> {
+        let mut last = Last::default();
+        let mut refresh = RefreshOptions::default();
+        while let Some(step) = steps.step()? {
+            match step {
+                Step::Argument(word) => {
+                    self.enter_work_tree()?;
+                    self.update_argument(word.as_bytes())?;
+                }
+                Step::Option(event) => self.apply(&event, steps, &mut refresh, &mut last)?,
             }
-            b"core.compression" if !loose_seen => {
-                level = parse_compression_level(entry)?;
+        }
+
+        if last.version < 0 {
+            self.context.write(format!("{}\n", self.index.version()).as_bytes())?;
+        } else if let version @ 1.. = last.version {
+            let known = u32::try_from(version).ok().filter(|version| (2..=4).contains(version));
+            let known = known.ok_or_else(|| Error::fatal(format!("index-version {version} not in range: 2..4")))?;
+            self.report(&[format!("index-version: was {}, set to {known}", self.index.version()).as_bytes()])?;
+            self.index.set_version(known);
+        }
+        if last.reads_paths {
+            self.enter_work_tree()?;
+            self.read_paths(last.nul_terminated)?;
+        }
+        if last.disables_untracked_cache {
+            self.index.remove_untracked_cache();
+            self.report(&[b"Untracked cache disabled"])?;
+        }
+        if last.disables_fsmonitor {
+            self.report(&[b"fsmonitor disabled"])?;
+        }
+        Ok(last)
+    }
+
+    fn apply(
+        &mut self,
+        event: &Event<Id>,
+        steps: &mut Steps<'_, Id>,
+        refresh: &mut RefreshOptions,
+        last: &mut Last,
+    ) -> Result<()> {
+        let on = !event.negated;
+        match event.id {
+            Id::Quiet => last.refresh_is_quiet = on,
+            Id::IgnoreSubmodules => refresh.ignore_submodules = on,
+            Id::Unmerged => refresh.unmerged = on,
+            Id::IgnoreMissing => refresh.ignore_missing = on,
+            Id::Refresh => self.refresh(*refresh, last.refresh_is_quiet)?,
+            Id::ReallyRefresh => self.refresh(RefreshOptions { really: true, ..*refresh }, last.refresh_is_quiet)?,
+            Id::Add => self.add.add = on,
+            Id::Replace => self.add.replace = on,
+            Id::Remove => self.remove = on,
+            Id::InfoOnly => self.info_only = on,
+            Id::ForceRemove => self.force_remove = on,
+            Id::Verbose => self.verbose = on,
+            Id::IgnoreSkipWorktreeEntries => self.ignore_skip_worktree = on,
+            Id::AssumeUnchanged => self.mark_valid = Some(true),
+            Id::NoAssumeUnchanged => self.mark_valid = Some(false),
+            Id::SkipWorktree => self.mark_skip_worktree = Some(true),
+            Id::NoSkipWorktree => self.mark_skip_worktree = Some(false),
+            Id::Chmod => {
+                self.executable = Some(match event.value.as_deref().map(|value| value.as_bytes()) {
+                    Some(b"+x") => true,
+                    Some(b"-x") => false,
+                    _ => return Err(misuse("option 'chmod' expects \"+x\" or \"-x\"")),
+                });
+            }
+            Id::Cacheinfo => self.add_cacheinfo(steps)?,
+            Id::NullTerminated => last.nul_terminated = on,
+            Id::Stdin => {
+                must_be_last("stdin", steps)?;
+                last.reads_paths = true;
+            }
+            Id::IndexInfo => {
+                must_be_last("index-info", steps)?;
+                self.add = AddOptions { add: true, replace: true };
+                self.remove = true;
+                self.read_index_info(last.nul_terminated)?;
+            }
+            Id::Unresolve => self.unresolve(steps.take(usize::MAX))?,
+            Id::Again => self.update_again(steps.take(usize::MAX))?,
+            Id::ClearResolveUndo => self.index.clear_resolve_undo(),
+            Id::IndexVersion => last.version = options::small_integer("option `index-version'", event.value.as_deref())?,
+            Id::ShowIndexVersion => last.version = if on { -1 } else { 0 },
+            Id::ForceWriteIndex => last.force_write = on,
+            Id::UntrackedCache | Id::TestUntrackedCache | Id::ForceUntrackedCache => {
+                last.disables_untracked_cache = true;
+            }
+            Id::Fsmonitor => last.disables_fsmonitor = true,
+            // Without the negation, `refuse_missing_features` has ended the command; with it,
+            // there is nothing to do because no split index gets this far.
+            Id::SplitIndex | Id::FsmonitorValid | Id::NoFsmonitorValid => {}
+        }
+        Ok(())
+    }
+
+    fn enter_work_tree(&mut self) -> Result<()> {
+        if !self.in_work_tree {
+            self.context.enter_work_tree(self.repository)?;
+            self.in_work_tree = true;
+        }
+        Ok(())
+    }
+
+    fn notices(&self) -> &Notices {
+        self.odb.notices()
+    }
+
+    /// Prints a line for `--verbose`.
+    fn report(&mut self, parts: &[&[u8]]) -> Result<()> {
+        if self.verbose {
+            self.context.write(&[&parts.concat()[..], b"\n"].concat())?;
+        }
+        Ok(())
+    }
+
+    /// Ends the command with a text of its own after the reason for a failure.
+    fn or_die<T>(&self, result: Result<T>, parts: &[&[u8]]) -> Result<T> {
+        match result {
+            Err(Error::Failed { message, .. }) => {
+                self.notices().error(message);
+                Err(Error::Fatal(parts.concat()))
+            }
+            other => other,
+        }
+    }
+
+    /// The path that an argument names from the root of the worktree. Upstream `prefix_path`.
+    fn prefix_path(&self, argument: &[u8]) -> Result<Vec<u8>> {
+        if argument.is_empty() {
+            return Ok(self.prefix.clone());
+        }
+        let options = ParseOptions {
+            flags: ParseFlags { literal_path: true, ..ParseFlags::default() },
+            ..self.pathspec_options()
+        };
+        match Pathspec::parse(&options, Magic::NONE, &[argument]) {
+            Ok(pathspec) => Ok(pathspec.items.into_iter().next().map(|item| item.pattern).unwrap_or_default()),
+            Err(Error::Fatal(text)) => {
+                let lead = [argument, b": "].concat();
+                Err(Error::fatal(text.strip_prefix(&lead[..]).unwrap_or(&text)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn pathspec_options(&self) -> ParseOptions<'_> {
+        ParseOptions {
+            prefix: (!self.prefix.is_empty()).then_some(&self.prefix),
+            work_tree: self.repository.work_tree.as_deref(),
+            git_dir: Some(&self.repository.git_dir),
+            ..ParseOptions::default()
+        }
+    }
+
+    fn update_argument(&mut self, argument: &[u8]) -> Result<()> {
+        let path = self.prefix_path(argument)?;
+        self.update_one(&path)?;
+        if let Some(executable) = self.executable {
+            let flip: &[u8] = if executable { b"+" } else { b"-" };
+            if !self.index.set_executable(&path, executable) {
+                return Err(Error::Fatal([b"git update-index: cannot chmod ", flip, b"x '", &path, b"'"].concat()));
+            }
+            self.report(&[b"chmod ", flip, b"x '", &path, b"'"])?;
+        }
+        flush(self.notices());
+        Ok(())
+    }
+
+    fn update_one(&mut self, path: &[u8]) -> Result<()> {
+        let needs_file = self.mark_valid.is_none() && self.mark_skip_worktree.is_none() && !self.force_remove;
+        let file = needs_file.then(|| self.worktree.lstat(path));
+        let mode = match &file {
+            Some(Ok(meta)) => meta.permissions().mode(),
+            _ => 0,
+        };
+        if !verify_path(path, mode, self.worktree.settings()) {
+            self.notices().push(Notice::Plain([b"Ignoring path ", path].concat()));
+            return Ok(());
+        }
+        let mark = match (self.mark_valid, self.mark_skip_worktree) {
+            (Some(value), _) => Some((Flag::AssumeValid, value)),
+            (None, Some(value)) => Some((Flag::SkipWorktree, value)),
+            (None, None) => None,
+        };
+        if let Some((flag, value)) = mark {
+            return match self.index.set_flag(path, flag, value) {
+                true => Ok(()),
+                false => Err(Error::Fatal([b"Unable to mark file ", path].concat())),
+            };
+        }
+        let Some(file) = file else {
+            self.index.remove(path)?;
+            return self.report(&[b"remove '", path, b"'"]);
+        };
+        let result = self.process_path(path, file);
+        self.or_die(result, &[b"Unable to process path ", path])?;
+        self.report(&[b"add '", path, b"'"])
+    }
+
+    fn process_path(&mut self, path: &[u8], file: io::Result<Metadata>) -> Result<()> {
+        if self.worktree.is_beyond_symlink(path) {
+            return Err(Error::failed(message([&"'" as _, &path as _, &"' is beyond a symbolic link" as _])));
+        }
+        let old = self.index.find(path, Stage::Merged)?.cloned();
+        if old.as_ref().is_some_and(|entry| entry.skip_worktree) {
+            if self.remove && !self.ignore_skip_worktree {
+                self.index.remove(path)?;
+            }
+            return Ok(());
+        }
+        match file {
+            Ok(meta) if meta.is_dir() => self.process_directory(old.as_ref(), path, &meta),
+            Ok(meta) => self.add_file(old.as_ref(), path, &meta),
+            Err(error) if is_missing(&error) => self.remove_missing(path),
+            Err(error) => {
+                let reason = errno_text(&error);
+                Err(Error::failed(message([&"lstat(\"" as _, &path as _, &"\"): " as _, &reason as _])))
+            }
+        }
+    }
+
+    fn remove_missing(&mut self, path: &[u8]) -> Result<()> {
+        if !self.remove {
+            return Err(about(path, ": does not exist and --remove not passed"));
+        }
+        self.index.remove(path)
+    }
+
+    /// A directory can only be the worktree of a submodule.
+    fn process_directory(&mut self, old: Option<&Entry>, path: &[u8], meta: &Metadata) -> Result<()> {
+        match old {
+            Some(entry) if entry.mode != Mode::GITLINK => return self.remove_missing(path),
+            None if self.index.has_below(path) => {
+                return Err(about(path, ": is a directory - add individual files instead"));
             }
             _ => {}
         }
-    }
-    Ok(level)
-}
-
-fn parse_compression_level(entry: &ConfigEntry) -> Result<i32> {
-    let level = entry.integer()?;
-    if level == -1 || (0..=9).contains(&level) {
-        Ok(level as i32)
-    } else {
-        Err(Error::fatal(format!("bad zlib compression level {level}")))
-    }
-}
-
-fn parse_octal_u32(text: &[u8]) -> Option<u32> {
-    parse_octal_prefix(text).and_then(|(value, end)| (end == text.len()).then_some(value))
-}
-
-fn parse_octal_prefix(text: &[u8]) -> Option<(u32, usize)> {
-    let mut value = 0_u32;
-    let mut end = 0;
-    for &byte in text {
-        if !(b'0'..=b'7').contains(&byte) {
-            break;
+        match self.worktree.checked_out_commit(path)? {
+            Some(_) => self.add_file(old, path, meta),
+            None if old.is_some() => Ok(()),
+            None => Err(about(path, ": is a directory - add files inside instead")),
         }
-        value = value.checked_mul(8)?.checked_add(u32::from(byte - b'0'))?;
-        end += 1;
     }
-    (end > 0).then_some((value, end))
-}
 
-fn parse_new_style_cacheinfo(arg: &[u8], hash: HashKind) -> Option<(u32, Oid, Vec<u8>)> {
-    let comma = arg.iter().position(|&byte| byte == b',')?;
-    let mode = parse_octal_u32(&arg[..comma])?;
-    let rest = &arg[comma + 1..];
-    let comma = rest.iter().position(|&byte| byte == b',')?;
-    let oid = Oid::from_hex(hash, &rest[..comma])?;
-    Some((mode, oid, rest[comma + 1..].to_vec()))
-}
-
-#[allow(clippy::too_many_arguments, reason = "the option state the cacheinfo callback uses")]
-fn do_cacheinfo(
-    context: &mut Context<'_>,
-    index: &mut Index,
-    work: &WorkContext,
-    hash: HashKind,
-    arguments: &[OsString],
-    at: usize,
-    allow_add: bool,
-    allow_replace: bool,
-    verbose: bool,
-) -> Result<usize> {
-    let remaining = &arguments[at..];
-    if let Some(first) = remaining.first()
-        && let Some((mode, oid, path)) = parse_new_style_cacheinfo(first.as_bytes(), hash)
-    {
-        if index
-            .add_cacheinfo(work, mode, oid, &path, 0, allow_add, allow_replace)
-            .is_err()
-        {
-            return Err(Error::Fatal(message([
-                &"git update-index: --cacheinfo cannot add " as _,
-                &path as _,
-            ])));
+    /// Upstream `add_one_path`.
+    fn add_file(&mut self, old: Option<&Entry>, path: &[u8], meta: &Metadata) -> Result<()> {
+        match old {
+            Some(old) if self.worktree.matches(&self.index, old, meta, Trust::Marks)? => return Ok(()),
+            Some(_) => {}
+            None => self.index.check_paths_may_change()?,
         }
-        if verbose {
-            write_action(context, b"add", &path)?;
-        }
-        return Ok(1);
+        let storage = if self.info_only { Storage::HashOnly } else { Storage::Write };
+        let oid = self.worktree.hash_file(&self.index, path, meta, storage)?;
+        let mode = self.worktree.mode(old, meta);
+        self.add_entry(self.worktree.entry(path, mode, oid, meta))
     }
-    if remaining.len() < 3 {
-        return Err(Error::Usage {
-            text: b"error: option 'cacheinfo' expects <mode>,<sha1>,<path>\n".to_vec(),
-            requested: false,
-        });
-    }
-    let bad = |arg: &OsStr| {
-        Error::Fatal(message([
-            &"git update-index: --cacheinfo cannot add " as _,
-            &arg.as_bytes() as _,
-        ]))
-    };
-    let mode = parse_octal_u32(remaining[0].as_bytes()).ok_or_else(|| bad(&remaining[0]))?;
-    let oid = Oid::from_hex(hash, remaining[1].as_bytes()).ok_or_else(|| bad(&remaining[1]))?;
-    let path = remaining[2].as_bytes().to_vec();
-    if index
-        .add_cacheinfo(work, mode, oid, &path, 0, allow_add, allow_replace)
-        .is_err()
-    {
-        return Err(bad(&remaining[2]));
-    }
-    if verbose {
-        write_action(context, b"add", &path)?;
-    }
-    Ok(3)
-}
 
-#[allow(clippy::too_many_arguments, reason = "the stdin index-info format and its policy")]
-fn read_index_info(
-    context: &mut Context<'_>,
-    index: &mut Index,
-    work: &WorkContext,
-    hash: HashKind,
-    nul_terminated: bool,
-    allow_add: bool,
-    allow_replace: bool,
-    verbose: bool,
-) -> Result<()> {
-    let mut input = Vec::new();
-    io::stdin()
-        .read_to_end(&mut input)
-        .map_err(|error| Error::fatal(format!("read error from stdin: {}", errno_text(&error))))?;
-    let delimiter = if nul_terminated { 0 } else { b'\n' };
-    let hex_len = hash.hex_len();
-    for line in split_lines(&input, delimiter) {
-        let malformed = || {
-            let mut text = b"malformed index info ".to_vec();
-            text.extend_from_slice(line);
-            Error::Fatal(text)
+    fn add_entry(&mut self, entry: Entry) -> Result<()> {
+        let path = entry.path.clone();
+        match self.index.add(entry, self.add, self.worktree.settings()) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(Error::Failed { message, .. }) => self.notices().error(message),
+            Err(error) => return Err(error),
+        }
+        Err(about(&path, ": cannot add to the index - missing --add option?"))
+    }
+
+    /// Adds an object under a path without looking at a file. Upstream `add_cacheinfo`.
+    fn add_object(&mut self, mode: u32, oid: Oid, path: &[u8], stage: Stage) -> Result<()> {
+        if !verify_path(path, mode, self.worktree.settings()) {
+            return Err(Error::failed(message([&"Invalid path '" as _, &path as _, &"'" as _])));
+        }
+        let mut entry = Entry::new(path.to_vec(), stage, entry_mode(mode), oid);
+        entry.assume_valid = self.worktree.settings().assume_unchanged;
+        self.add_entry(entry)?;
+        self.report(&[b"add '", path, b"'"])
+    }
+
+    fn add_cacheinfo(&mut self, steps: &mut Steps<'_, Id>) -> Result<()> {
+        let hash = self.odb.hash();
+        let joined = steps.rest().first().and_then(|word| joined_cacheinfo(word.as_bytes(), hash));
+        let (mode, oid, path) = match joined {
+            Some(entry) => {
+                steps.take(1);
+                entry
+            }
+            None => {
+                let [mode, oid, path] = steps.take(3) else {
+                    return Err(misuse("option 'cacheinfo' expects <mode>,<sha1>,<path>"));
+                };
+                let refuse = |word: &OsString| Error::Fatal([CANNOT_ADD, word.as_bytes()].concat());
+                let bits = octal(mode.as_bytes()).filter(|(_, rest)| rest.is_empty()).ok_or_else(|| refuse(mode))?.0;
+                let hex = oid.as_bytes().get(..hash.hex_len());
+                let id = hex.and_then(|hex| Oid::from_hex(hash, hex)).ok_or_else(|| refuse(oid))?;
+                (bits, id, path.as_bytes())
+            }
         };
-        let (mode, ptr) = parse_octal_prefix(line).ok_or_else(malformed)?;
-        if line.get(ptr) != Some(&b' ') {
-            return Err(malformed());
-        }
-        let tab = line[ptr + 1..]
-            .iter()
-            .position(|&byte| byte == b'\t')
-            .map(|offset| ptr + 1 + offset)
-            .ok_or_else(malformed)?;
-        if tab < ptr + hex_len + 1 {
-            return Err(malformed());
-        }
-        let (oid_end, stage, path_start) = if tab >= 2
-            && line[tab - 2] == b' '
-            && matches!(line[tab - 1], b'0'..=b'3')
-        {
-            (tab - 2, line[tab - 1] - b'0', tab + 1)
-        } else {
-            (tab, 0, tab + 1)
-        };
-        let Some(oid_start) = oid_end.checked_sub(hex_len) else {
-            return Err(malformed());
-        };
-        if oid_start == 0 || line[oid_start - 1] != b' ' {
-            return Err(malformed());
-        }
-        let oid = Oid::from_hex(hash, &line[oid_start..oid_end]).ok_or_else(malformed)?;
-        let mut path = line[path_start..].to_vec();
-        if !nul_terminated && path.first() == Some(&b'"') {
-            let Some((unquoted, _)) = quote::unquote_c_style(&path) else {
-                return Err(Error::fatal("git update-index: bad quoting of path name"));
+        let result = self.add_object(mode, oid, path, Stage::Merged);
+        self.or_die(result, &[CANNOT_ADD, path])
+    }
+
+    fn read_index_info(&mut self, nul_terminated: bool) -> Result<()> {
+        for_each_line(nul_terminated, |line| {
+            let (mode, oid, stage, path) = index_info(line, self.odb.hash())
+                .ok_or_else(|| Error::Fatal([b"malformed index info ", line].concat()))?;
+            let path = unquote(path, nul_terminated, "git update-index: bad quoting of path name")?;
+            if !verify_path(&path, mode, self.worktree.settings()) {
+                self.notices().push(Notice::Plain([b"Ignoring path ", &path[..]].concat()));
+                return Ok(());
+            }
+            if mode == 0 {
+                return self.index.remove(&path);
+            }
+            let result = self.add_object(mode, oid, &path, stage);
+            self.or_die(result, &[b"git update-index: unable to update ", &path])
+        })
+    }
+
+    fn read_paths(&mut self, nul_terminated: bool) -> Result<()> {
+        for_each_line(nul_terminated, |line| {
+            let path = unquote(line, nul_terminated, "line is badly quoted")?;
+            self.update_argument(&path)
+        })
+    }
+
+    fn refresh(&mut self, options: RefreshOptions, quiet: bool) -> Result<()> {
+        self.enter_work_tree()?;
+        for stale in self.index.refresh(self.worktree, options)? {
+            let text: &[u8] = match stale.reason {
+                Reason::Unmerged => b": needs merge\n",
+                _ if quiet => continue,
+                _ => b": needs update\n",
             };
-            path = unquoted;
+            self.context.write(&[&stale.path, text].concat())?;
+            self.has_errors = true;
         }
-        if !verify_path(&path, mode, &work.settings) {
-            write_stderr_parts(&[b"Ignoring path ", &path]);
-            continue;
+        if self.index.has_racy_entries(self.worktree.settings()) {
+            self.index.mark_changed();
         }
-        if mode == 0 {
-            index.remove_file(&path);
-        } else {
-            if index
-                .add_cacheinfo(work, mode, oid, &path, stage, allow_add, allow_replace)
-                .is_err()
-            {
-                return Err(Error::Fatal(message([
-                    &"git update-index: unable to update " as _,
-                    &path as _,
-                ])));
-            }
-            if verbose {
-                write_action(context, b"add", &path)?;
-            }
-        }
+        Ok(())
     }
-    Ok(())
-}
 
-fn do_unresolve(
-    index: &mut Index,
-    work: &WorkContext,
-    prefix: &[u8],
-    arguments: &[OsString],
-) -> Result<bool> {
-    let mut has_errors = false;
-    for argument in arguments {
-        let path = join_and_normalize(prefix, argument.as_bytes());
-        if !index.unresolve_path(&path, &work.settings)? {
-            has_errors = true;
-            write_stderr_parts(&[b"error: cannot unmerge '", &path, b"'"]);
+    fn unresolve(&mut self, words: &[OsString]) -> Result<()> {
+        self.has_errors = false;
+        for word in words {
+            let path = self.prefix_path(word.as_bytes())?;
+            match self.index.unmerge(&path, self.worktree.settings(), self.odb.notices()) {
+                Ok(()) => {}
+                Err(Error::Failed { message, .. }) => {
+                    self.notices().error(message);
+                    self.has_errors = true;
+                }
+                Err(error) => return Err(error),
+            }
         }
+        if self.has_errors {
+            self.index.forget_changes();
+        }
+        Ok(())
     }
-    Ok(has_errors)
-}
 
-#[allow(clippy::too_many_arguments, reason = "the state the --again callback operates on")]
-fn do_reupdate(
-    context: &mut Context<'_>,
-    index: &mut Index,
-    work: &WorkContext,
-    refs: &Refs,
-    odb: &Odb,
-    patterns: &[Vec<u8>],
-    options: &PathOptions,
-    verbose: bool,
-) -> Result<bool> {
-    let head = match refs.resolve(b"HEAD")? {
-        Resolution::Found { oid, .. } if !oid.is_null() => Some(oid),
-        _ => None,
-    };
-    let mut redo = true;
-    while redo {
-        redo = false;
-        let count = index.entries().len();
-        let candidates: Vec<Vec<u8>> = index
-            .entries()
-            .iter()
-            .filter(|entry| {
-                entry.stage == Stage::Merged
-                    && patterns.iter().any(|pattern| matches_pathspec(pattern, &entry.path))
-            })
-            .map(|entry| entry.path.clone())
-            .collect();
-        for path in candidates {
-            let Some(entry) = index.find(&path, Stage::Merged)?.cloned() else { continue };
-            if let Some(head) = head
-                && let Some(located) = tree::find(odb, &head, &path)?
-                && let Some(mode) = located.mode
-                && entry.mode == mode
-                && entry.oid == located.oid
+    /// Updates the merged paths whose entries differ from `HEAD`. Upstream `do_reupdate`.
+    fn update_again(&mut self, words: &[OsString]) -> Result<()> {
+        self.enter_work_tree()?;
+        self.has_errors = false;
+        let options = ParseOptions {
+            flags: ParseFlags { prefer_cwd: true, ..ParseFlags::default() },
+            globals: Global::from_environment(&self.context.environment)?,
+            ..self.pathspec_options()
+        };
+        let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+        let pathspec = Pathspec::parse(&options, Magic::NONE, &words)?;
+        let head = match self.refs.resolve(b"HEAD")? {
+            Resolution::Found { oid, .. } => Some(oid),
+            _ => None,
+        };
+        let mut at = 0;
+        while let Some(entry) = self.index.entries().get(at) {
+            at += 1;
+            if entry.stage != Stage::Merged || !pathspec.matches(&entry.path, entry.mode == Mode::GITLINK) {
+                continue;
+            }
+            if let Some(head) = &head
+                && let Some(old) = tree::find(self.odb, head, &entry.path)?
+                && old.mode == Some(entry.mode)
+                && old.oid == entry.oid
             {
                 continue;
             }
-            let outcome = index.update_worktree_path(work, &path, options)?;
-            report_outcome(context, &path, outcome, verbose)?;
-            if index.entries().len() != count {
-                redo = true;
-                break;
+            let count = self.index.entries().len();
+            let path = entry.path.clone();
+            self.update_one(&path)?;
+            if self.index.entries().len() != count {
+                at = 0;
             }
         }
+        Ok(())
     }
-    Ok(false)
 }
 
-fn split_lines(data: &[u8], delimiter: u8) -> Vec<&[u8]> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (at, &byte) in data.iter().enumerate() {
-        if byte == delimiter {
-            lines.push(&data[start..at]);
-            start = at + 1;
-        }
-    }
-    if start < data.len() {
-        lines.push(&data[start..]);
-    }
-    lines
+const CANNOT_ADD: &[u8] = b"git update-index: --cacheinfo cannot add ";
+
+fn about(path: &[u8], text: &str) -> Error {
+    Error::failed(message([&path as _, &text as _]))
 }
 
-fn join_and_normalize(prefix: &[u8], argument: &[u8]) -> Vec<u8> {
-    if argument == b"." {
-        return prefix.to_vec();
-    }
-    let mut joined = Vec::new();
-    if !argument.starts_with(b"/") {
-        joined.extend_from_slice(prefix);
-    }
-    joined.extend_from_slice(argument);
-    let trailing = joined.ends_with(b"/");
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for component in joined.split(|&byte| byte == b'/') {
-        if component.is_empty() || component == b"." {
-            continue;
-        }
-        if component == b".." {
-            if parts.pop().is_none() {
-                parts.push(component);
-            }
-            continue;
-        }
-        parts.push(component);
-    }
-    let mut out = Vec::new();
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            out.push(b'/');
-        }
-        out.extend_from_slice(part);
-    }
-    if trailing && !out.is_empty() {
-        out.push(b'/');
-    }
-    out
+/// A rejected option argument: one line and no usage text.
+fn misuse(text: &str) -> Error {
+    Error::Usage { text: format!("error: {text}\n").into_bytes(), requested: false }
 }
 
-fn build_patterns(prefix: &[u8], arguments: &[OsString]) -> Result<Vec<Vec<u8>>> {
-    if arguments.is_empty() {
-        return Ok(vec![prefix.to_vec()]);
+fn must_be_last(name: &str, steps: &Steps<'_, Id>) -> Result<()> {
+    match steps.rest() {
+        [] => Ok(()),
+        _ => Err(misuse(&format!("option '{name}' must be the last argument"))),
     }
-    let mut patterns = Vec::new();
-    for argument in arguments {
-        let bytes = argument.as_bytes();
-        if bytes.first() == Some(&b':')
-            || bytes.iter().any(|&byte| matches!(byte, b'*' | b'?' | b'['))
-        {
-            return Err(Error::unsupported("pathspec magic or wildcards in update-index --again"));
-        }
-        patterns.push(join_and_normalize(prefix, bytes));
-    }
-    Ok(patterns)
 }
 
-fn matches_pathspec(pattern: &[u8], path: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-    if pattern.ends_with(b"/") {
-        return path.starts_with(pattern);
-    }
-    path == pattern
-        || (path.starts_with(pattern) && path.get(pattern.len()) == Some(&b'/'))
+fn flush(notices: &Notices) {
+    let _ = notices.write_to(&mut io::stderr().lock());
 }
 
-fn write_action(context: &mut Context<'_>, verb: &[u8], path: &[u8]) -> Result<()> {
+/// An octal number after optional blanks and what follows it. `None` beyond 32 bits.
+fn octal(text: &[u8]) -> Option<(u32, &[u8])> {
+    let text = text.trim_ascii_start();
+    let text = text.strip_prefix(b"+").unwrap_or(text);
+    let end = text.iter().position(|byte| !matches!(byte, b'0'..=b'7')).unwrap_or(text.len());
+    let number = std::str::from_utf8(&text[..end]).ok()?;
+    Some((u32::from_str_radix(number, 8).ok()?, &text[end..]))
+}
+
+/// `<mode>,<object>,<path>`.
+fn joined_cacheinfo(word: &[u8], hash: HashKind) -> Option<(u32, Oid, &[u8])> {
+    let (mode, rest) = octal(word)?;
+    let (hex, rest) = rest.strip_prefix(b",")?.split_at_checked(hash.hex_len())?;
+    Some((mode, Oid::from_hex(hash, hex)?, rest.strip_prefix(b",")?))
+}
+
+/// `<mode> <object>`, `<mode> <type> <object>` or `<mode> <object> <stage>`, then a tab and the
+/// path.
+fn index_info(line: &[u8], hash: HashKind) -> Option<(u32, Oid, Stage, &[u8])> {
+    let (mode, rest) = octal(line)?;
+    let tab = rest.iter().position(|&byte| byte == b'\t')?;
+    let (fields, path) = (&rest[..tab], &rest[tab + 1..]);
+    let (fields, stage) = match fields {
+        [_, .., b' ', b'0'] => (&fields[..tab - 2], Stage::Merged),
+        [_, .., b' ', b'1'] => (&fields[..tab - 2], Stage::Base),
+        [_, .., b' ', b'2'] => (&fields[..tab - 2], Stage::Ours),
+        [_, .., b' ', b'3'] => (&fields[..tab - 2], Stage::Theirs),
+        _ => (fields, Stage::Merged),
+    };
+    let (before, hex) = fields.split_at_checked(fields.len().checked_sub(hash.hex_len())?)?;
+    let is_separated = before.starts_with(b" ") && before.ends_with(b" ");
+    Some((mode, Oid::from_hex(hash, hex).filter(|_| is_separated)?, stage, path))
+}
+
+/// Undoes the quoting that listing commands apply to unusual paths.
+fn unquote(path: &[u8], nul_terminated: bool, failure: &str) -> Result<Vec<u8>> {
+    if nul_terminated || !path.starts_with(b"\"") {
+        return Ok(path.to_vec());
+    }
+    let (path, _) = quote::unquote_c_style(path).ok_or_else(|| Error::fatal(failure))?;
+    Ok(path)
+}
+
+/// Reads standard input. A NUL ends the text of a line, as in upstream's strings.
+fn for_each_line(nul_terminated: bool, mut act: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let delimiter = if nul_terminated { b'\0' } else { b'\n' };
+    let mut input = io::stdin().lock();
     let mut line = Vec::new();
-    line.extend_from_slice(verb);
-    line.extend_from_slice(b" '");
-    line.extend_from_slice(path);
-    line.push(b'\'');
-    context.write(&line)?;
-    context.write(b"\n")
+    loop {
+        line.clear();
+        let count = input
+            .read_until(delimiter, &mut line)
+            .map_err(|error| Error::fatal(format!("read error from stdin: {}", errno_text(&error))))?;
+        if count == 0 {
+            return Ok(());
+        }
+        line.pop_if(|last| *last == delimiter);
+        let end = line.iter().position(|&byte| byte == 0).unwrap_or(line.len());
+        act(&line[..end])?;
+    }
 }
 
-fn write_stderr_parts(parts: &[&[u8]]) {
-    let mut stderr = io::stderr().lock();
-    for part in parts {
-        let _ = stderr.write_all(part);
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use xgit_core::environment::Environment;
+
+    use super::*;
+
+    const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+    fn repository(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("xgit-update-index-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join(".git/refs")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        root
     }
-    let _ = stderr.write_all(b"\n");
+
+    fn update(root: &std::path::Path, words: &[&str]) -> (Result<u8>, String) {
+        let mut environment = Environment::default();
+        environment.set("GIT_DIR", root.join(".git"));
+        environment.set("GIT_WORK_TREE", root);
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
+        let words: Vec<OsString> = words.iter().map(OsString::from).collect();
+        let mut out = Vec::new();
+        let result = run(&mut Context::new(environment, &mut out), &words);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_held_lock_ends_only_a_command_that_has_something_to_write() {
+        let root = repository("lock");
+        let entry = format!("100644,{EMPTY_BLOB},a");
+        assert_eq!(update(&root, &["--add", "--cacheinfo", &entry]).0, Ok(0));
+        let index = root.join(".git/index");
+        let lock = root.join(".git/index.lock");
+        let before = fs::read(&index).unwrap();
+        fs::write(&lock, "held").unwrap();
+
+        assert_eq!(update(&root, &["--show-index-version"]), (Ok(0), "2\n".to_owned()));
+        let (result, _) = update(&root, &["--chmod=+x", "--force-remove", "--force-write-index"]);
+        assert!(matches!(&result, Err(Error::Fatal(text)) if text.starts_with(b"Unable to create '")), "{result:?}");
+        assert_eq!(update(&root, &["-q", "--force-write-index"]).0, Err(Error::Status(128)));
+        assert_eq!((fs::read(&index).unwrap(), fs::read(&lock).unwrap()), (before, b"held".to_vec()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_features_are_refused_before_earlier_words_act() {
+        let root = repository("refused");
+        let entry = format!("100644,{EMPTY_BLOB},a");
+        for option in ["--split-index", "--untracked-cache", "--fsmonitor", "--fsmonitor-valid"] {
+            let (result, _) = update(&root, &["--add", "--cacheinfo", &entry, option]);
+            assert!(matches!(result, Err(Error::Unsupported(_))), "{option}: {result:?}");
+            assert!(!root.join(".git/index").exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn index_info_lines_have_three_forms() {
+        let hash = HashKind::Sha1;
+        let oid = Oid::from_hex(hash, EMPTY_BLOB.as_bytes()).unwrap();
+        let read = |line: &str| index_info(line.as_bytes(), hash).map(|(mode, id, stage, path)| (mode, id, stage, path.to_vec()));
+        let expected = |stage| Some((0o100_644, oid, stage, b"a b".to_vec()));
+        assert_eq!(read(&format!("100644 {EMPTY_BLOB}\ta b")), expected(Stage::Merged));
+        assert_eq!(read(&format!("100644 blob {EMPTY_BLOB}\ta b")), expected(Stage::Merged));
+        assert_eq!(read(&format!("100644 {EMPTY_BLOB} 2\ta b")), expected(Stage::Ours));
+        for bad in ["", "100644", "100644 1\ta", "8 1\ta", &format!("100644{EMPTY_BLOB}\ta"), &format!("100644 {EMPTY_BLOB} 4\ta")] {
+            assert_eq!(read(bad), None, "{bad}");
+        }
+    }
 }

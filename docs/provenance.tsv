@@ -31,10 +31,20 @@ crates/xgit-core/src/editor.rs	git	editor.c	GPL-2.0-only
 crates/xgit-core/src/pager.rs	git	pager.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
-crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h varint.c split-index.c resolve-undo.c statinfo.c	GPL-2.0-only
 crates/xgit-core/src/fsck_object.rs	git	fsck.c	GPL-2.0-only
 crates/xgit-core/src/fsck_object/policy.rs	git	fsck.c fsck.h	GPL-2.0-only
-crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h varint.c split-index.c	GPL-2.0-only
+crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h	GPL-2.0-only
+crates/xgit-core/src/index/entries.rs	git	read-cache.c builtin/update-index.c	GPL-2.0-only
+crates/xgit-core/src/index/policy.rs	git	read-cache.c repo-settings.c config.c fsmonitor-settings.c sparse-index.c hook.c	GPL-2.0-only
+crates/xgit-core/src/index/read.rs	git	read-cache.c split-index.c varint.c	GPL-2.0-only
+crates/xgit-core/src/index/refresh.rs	git	read-cache.c	GPL-2.0-only
+crates/xgit-core/src/index/resolve_undo.rs	git	resolve-undo.c	GPL-2.0-only
+crates/xgit-core/src/index/settings.rs	git	environment.c config.mak.uname	GPL-2.0-only
+crates/xgit-core/src/index/stat.rs	git	statinfo.c read-cache.c	GPL-2.0-only
+crates/xgit-core/src/index/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/index/verify.rs	git	read-cache.c read-cache.h utf8.c path.c	GPL-2.0-only
+crates/xgit-core/src/index/worktree.rs	git	read-cache.c object-file.c symlinks.c convert.c refs.c	GPL-2.0-only
+crates/xgit-core/src/index/write.rs	git	read-cache.c varint.c	GPL-2.0-only
 crates/xgit-core/src/ident.rs	git	ident.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
