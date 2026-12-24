@@ -4,6 +4,7 @@
 crates/xgit-cli/src/commands/get_tar_commit_id.rs	git	builtin/get-tar-commit-id.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
+crates/xgit-cli/src/commands/var.rs	git	builtin/var.c config.c pager.c editor.c refs.c	GPL-2.0-only
 crates/xgit-cli/src/commands/url_parse.rs	git	builtin/url-parse.c	GPL-2.0-only
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
@@ -11,10 +12,12 @@ crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
-crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
+crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
 crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/date.rs	git	date.c path.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/ident.rs	git	ident.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
 crates/xgit-core/src/loose.rs	git	odb/source-loose.c object-file.c	GPL-2.0-only

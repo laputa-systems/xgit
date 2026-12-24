@@ -10,6 +10,7 @@ use crate::context::Context;
 mod get_tar_commit_id;
 mod hash_object;
 mod stripspace;
+mod var;
 mod url_parse;
 mod version;
 
@@ -22,6 +23,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
     ("stripspace", stripspace::run),
+    ("var", var::run),
     ("url-parse", url_parse::run),
     ("version", version::run),
 ];
