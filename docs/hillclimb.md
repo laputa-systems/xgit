@@ -74,6 +74,7 @@ the logic with unit tests in `crates/xgit-core`.
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |
 | User account, host name, local time (the only `unsafe` code) | `xgit_core::system` |
+| Version strings: traces, signatures, protocol agent | `xgit_core::VERSION`, `xgit_core::COMPATIBLE_WITH` |
 | Behavior that only the Git 3.0 build has | `if xgit_core::BREAKING_CHANGES`, where upstream has `#ifdef WITH_BREAKING_CHANGES` |
 | Ref name rules | `xgit_core::refname` |
 | Glob patterns | `xgit_core::wildmatch` |

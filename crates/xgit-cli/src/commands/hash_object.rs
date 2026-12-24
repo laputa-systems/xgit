@@ -104,7 +104,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let mut prefix: Option<OsString> = None;
     if let Some(repo) = &repository
         && let Some(root) = &work_tree
-        && let Some(relative) = repo.prefix(&context.directory)
+        && let Some(relative) = repo.prefix(context.directory()?)
     {
         context.change_directory(root)?;
         prefix = Some(relative);
@@ -154,7 +154,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let directory = match context.environment.get("GIT_OBJECT_DIRECTORY").filter(|path| !path.is_empty()) {
             Some(path) => {
                 let path = PathBuf::from(path);
-                if path.is_absolute() { path } else { context.directory.join(path) }
+                if path.is_absolute() { path } else { context.directory()?.join(path) }
             }
             None => repository
                 .as_ref()

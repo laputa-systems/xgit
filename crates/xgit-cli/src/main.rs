@@ -89,11 +89,7 @@ fn run(out: &mut dyn io::Write) -> Result<u8> {
     let mut words = std::env::args_os();
     let program = words.next().unwrap_or_default();
     let words: Vec<OsString> = words.collect();
-    let directory = std::env::current_dir().and_then(std::fs::canonicalize).map_err(|e| {
-        Error::fatal(format!("Unable to read current working directory: {}", errno_text(&e)))
-    })?;
-    let mut context =
-        Context { environment: Environment::new(std::env::vars_os()), directory, out };
+    let mut context = Context::new(Environment::new(std::env::vars_os()), out);
 
     let name = Path::new(&program).file_name().unwrap_or_default();
     if let Some(command) = name.as_bytes().strip_prefix(b"git-") {
@@ -194,7 +190,7 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
             }
             ("--bare", false) => {
                 if context.environment.get("GIT_DIR").is_none() {
-                    let directory = context.directory.clone();
+                    let directory = context.directory()?.to_owned();
                     context.environment.set("GIT_DIR", directory);
                 }
                 context.environment.set("GIT_IMPLICIT_WORK_TREE", "0");
