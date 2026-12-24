@@ -1,0 +1,16 @@
+# xgit
+
+A native Rust implementation of the Git surface required by Laputa and the owned fleet. Tier 2, campaign-led. A drop-in Git CLI and repository-compatible engine, not a wrapper, fork of gitoxide, or new VCS.
+
+**Status:** planning; no commands implemented or qualified yet.
+
+- [Roadmap and execution contract](docs/roadmap.md)
+- [Required feature surface and census](docs/surface.md)
+- [Oracle and qualification contract](docs/qualification.md)
+- [Agent instructions](AGENTS.md)
+
+The current production Git remains [git-build](https://github.com/laputa-systems/git-build). xgit targets its shipped product and the fleet's actual usage, including APFS/XFS verified CoW worktrees, smart HTTP/SSH client and server, and agent/forge plumbing. Upstream Git 2.56.0 and the pinned git-build release are test oracles only. No gix crates, libgit2, C Git, generated C-to-Rust translation, runtime Git fallback, or C libraries for Git-specific functionality. Generic Rust primitives are allowed under the dependency policy in the roadmap.
+
+Targets: macOS arm64 and static PIE Linux musl amd64/arm64. Native Rust first; future typed XSH integration over the same engine. Existing repositories must remain readable and writable by ordinary Git.
+
+Do not install as the fleet default until all applicable qualification gates pass. No adoption is authorized by this planning commit.
