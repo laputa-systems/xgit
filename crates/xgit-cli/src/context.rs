@@ -90,6 +90,9 @@ impl<'a> Context<'a> {
     /// prefix that command-line paths need. Upstream `setup_git_directory` plus
     /// `setup_work_tree`.
     pub fn enter_work_tree(&mut self, repository: &Repository) -> Result<OsString> {
+        if repository.worktree_config_is_bogus {
+            return Err(Error::fatal("unable to set up work tree using invalid config"));
+        }
         let Some(root) = &repository.work_tree else {
             return Err(Error::fatal("this operation must be run in a work tree"));
         };

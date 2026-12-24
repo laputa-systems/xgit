@@ -47,6 +47,8 @@ pub struct Repository {
     pub common_dir: PathBuf,
     /// `None` for a bare repository.
     pub work_tree: Option<PathBuf>,
+    /// Both `core.bare` and `core.worktree` are set. Only work that needs the worktree fails.
+    pub worktree_config_is_bogus: bool,
     pub format: Format,
     pub config: Config,
     pub setup: SetupPaths,
@@ -219,8 +221,10 @@ impl Repository {
     }
 
     fn load(environment: &Environment, place: Place, format: Format) -> Result<Self> {
-        let Place { git_dir, common_dir, work_tree, setup, .. } = place;
-        let mut repository = Self { git_dir, common_dir, work_tree, format, config: Config::default(), setup };
+        let Place { git_dir, common_dir, work_tree, worktree_config_is_bogus, setup, .. } = place;
+        let config = Config::default();
+        let mut repository =
+            Self { git_dir, common_dir, work_tree, worktree_config_is_bogus, format, config, setup };
         repository.config = Config::load(environment, Some(RepositoryView::from(&repository)))?;
         Ok(repository)
     }
@@ -247,6 +251,7 @@ struct Place {
     git_dir: PathBuf,
     common_dir: PathBuf,
     work_tree: Option<PathBuf>,
+    worktree_config_is_bogus: bool,
     setup: SetupPaths,
     worktree_config: bool,
 }
@@ -296,20 +301,24 @@ impl Inspection {
         let applies = !is_linked || worktree_config;
         let configured = layout.get("core.worktree").filter(|_| applies);
         let bare = applies && layout.flag("core.bare")? == Some(true);
-        let work_tree = if let Some(named) = environment.get("GIT_WORK_TREE") {
+        let named = environment.get("GIT_WORK_TREE");
+        let worktree_config_is_bogus = named.is_none() && bare && configured.is_some();
+        if worktree_config_is_bogus {
+            let notices = Notices::default();
+            notices.warning("core.bare and core.worktree do not make sense");
+            let _ = notices.write_to(&mut std::io::stderr().lock());
+        }
+        let work_tree = if let Some(named) = named {
             Some(directory.join(named))
-        } else if let Some(entry) = configured {
-            if bare {
-                return Err(Error::fatal("core.bare and core.worktree do not make sense"));
-            }
-            Some(git_dir.join(OsStr::from_bytes(entry.string()?)))
         } else if bare {
             None
+        } else if let Some(entry) = configured {
+            Some(git_dir.join(OsStr::from_bytes(entry.string()?)))
         } else {
             default_work_tree
         };
         let work_tree = work_tree.map(|path| fs::canonicalize(&path).unwrap_or(path));
-        let is_configured = configured.is_some() || environment.get("GIT_WORK_TREE").is_some();
+        let is_configured = configured.is_some() || named.is_some();
         let name = if root == directory { name } else { git_dir.clone() };
         let setup = if is_explicit || is_configured {
             match work_tree.as_deref().filter(|&tree| tree != directory && directory.starts_with(tree)) {
@@ -321,7 +330,8 @@ impl Inspection {
         } else {
             early
         };
-        Ok(Self::Accepted(Place { git_dir, common_dir, work_tree, setup, worktree_config }, format))
+        let place = Place { git_dir, common_dir, work_tree, worktree_config_is_bogus, setup, worktree_config };
+        Ok(Self::Accepted(place, format))
     }
 }
 
@@ -887,6 +897,18 @@ mod tests {
 
         let fixture = Fixture::new("invalid", &format!("{v1}compatobjectformat = md5\n"));
         assert!(matches!(open(&fixture, &notices), Err(Error::Failed { status: 128, .. })));
+    }
+
+    #[test]
+    fn a_bare_repository_with_a_worktree_setting_stays_usable() {
+        let fixture = Fixture::new("bogus", "[core]\nbare = true\nworktree = ..\n");
+        let mut environment = isolated();
+        let repository = found(&environment, &fixture.path("work/.git"));
+        assert!(repository.worktree_config_is_bogus && repository.is_bare());
+        environment.set("GIT_WORK_TREE", fixture.path("work/sub"));
+        let repository = found(&environment, &fixture.path("work/.git"));
+        assert!(!repository.worktree_config_is_bogus);
+        assert_eq!(repository.work_tree, Some(fixture.path("work/sub")));
     }
 
     #[test]

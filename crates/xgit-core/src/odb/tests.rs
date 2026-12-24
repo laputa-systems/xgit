@@ -51,6 +51,7 @@ impl Fixture {
         let repository = Repository {
             common_dir: git_dir.clone(),
             work_tree: Some(scratch.path().to_owned()),
+            worktree_config_is_bogus: false,
             format: Format {
                 version: 1,
                 hash,
