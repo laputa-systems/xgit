@@ -202,27 +202,28 @@ impl Store {
 
     /// Renews the pack that holds `oid`, unless it is a cruft pack, or its loose file.
     pub(super) fn freshen(&self, oid: &Oid) -> bool {
-        let holder = self.known().unwrap_or_default().into_iter().find(|slot| {
-            self.pack(slot).is_ok_and(|pack| pack.index().find(oid).is_some())
-        });
+        let holder = self.holder(oid).unwrap_or_default();
         let packed = holder.filter(|slot| !slot.path.with_extension("mtimes").exists());
         packed.is_some_and(|slot| renew(&slot.path)) || renew(&loose::path(&self.path, oid))
     }
 
-    /// Whether any pack of this store holds `oid`.
+    /// Whether a usable pack of this store holds `oid`.
     pub(super) fn packed(&self, oid: &Oid) -> ReadResult<bool> {
+        self.holder(oid).map(|slot| slot.is_some())
+    }
+
+    /// The first pack that holds `oid` and is usable. Damaged packs are reported and passed over.
+    fn holder(&self, oid: &Oid) -> ReadResult<Option<Rc<Slot>>> {
         for slot in self.known()? {
-            match self.pack(&slot) {
-                Ok(pack) => {
-                    if pack.index().find(oid).is_some() {
-                        return Ok(true);
-                    }
-                }
-                Err(ReadError::Corrupt(_)) => continue,
+            match self.pack(&slot).map(|pack| pack.holds(oid)) {
+                Ok(Ok(true)) => return Ok(Some(slot)),
+                Ok(Err(problem @ Error::Failed { .. })) => self.notices.report(problem),
+                Ok(Err(problem)) => return Err(problem.into()),
+                Ok(Ok(false)) | Err(ReadError::Corrupt(_)) => {}
                 Err(problem) => return Err(problem),
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Classifies every entry of the pack directory as upstream's pack scanner does.

@@ -479,3 +479,34 @@ fn freshening_renews_the_file_that_holds_an_object() {
     assert!(!fixture.odb().freshen(&packed));
     assert_eq!(modified(), old);
 }
+
+#[test]
+fn a_pack_that_cannot_be_read_holds_nothing() {
+    type Damage = fn(&Path);
+    let damages: [(&str, Damage); 3] = [
+        ("missing", |pack| fs::remove_file(pack).unwrap()),
+        ("empty", |pack| fs::write(pack, b"").unwrap()),
+        ("trailer", |pack| {
+            let mut data = fs::read(pack).unwrap();
+            *data.last_mut().unwrap() ^= 1;
+            fs::write(pack, data).unwrap();
+        }),
+    ];
+    for (name, damage) in damages {
+        let fixture = Fixture::new(&format!("odb-unusable-{name}"), HashKind::Sha1);
+        let content = &b"packed"[..];
+        let oid = object::hash_object(HashKind::Sha1, ObjectKind::Blob, content).unwrap();
+        let entries = [(oid, Packed::Plain(ObjectKind::Blob, content))];
+        let pack = write(&fixture.objects().join("pack"), "a", HashKind::Sha1, &entries);
+        assert_eq!(fixture.odb().packed(&oid), Ok(true), "{name}");
+        damage(&pack);
+
+        let odb = fixture.odb();
+        assert_eq!(odb.packed(&oid), Ok(false), "{name}");
+        assert!(!odb.freshen(&oid), "{name}");
+        let writer = crate::loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+        let written = writer.write(ObjectKind::Blob, content, || Error::failed("not written"));
+        assert_eq!(written, Ok(oid), "{name}");
+        assert!(loose_path(&fixture.objects(), &oid).exists(), "{name}");
+    }
+}
