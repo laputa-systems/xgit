@@ -31,6 +31,7 @@ pub mod packidx;
 pub mod pager;
 pub mod pathspec;
 pub mod permissions;
+pub mod progress;
 pub mod quote;
 pub mod reflog;
 pub mod refs;

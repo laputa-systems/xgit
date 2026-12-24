@@ -63,6 +63,7 @@ crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only
 crates/xgit-core/src/pack/delta.rs	git	patch-delta.c delta.h	GPL-2.0-only
 crates/xgit-core/src/pack/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	packfile.c pack-revindex.c	GPL-2.0-only
+crates/xgit-core/src/progress.rs	git	progress.c pager.c strbuf.c	GPL-2.0-only
 crates/xgit-core/src/pathspec.rs	git	pathspec.c dir.c tree-walk.c path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
