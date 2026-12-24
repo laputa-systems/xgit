@@ -9,6 +9,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::error::message;
+use crate::number::leading_decimal;
 use crate::system;
 use crate::{Error, Result};
 
@@ -37,34 +39,6 @@ const WEEKDAY_NAMES: [&str; 7] = [
     "Thursdays",
     "Fridays",
     "Saturdays",
-];
-
-const WEEKDAY_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const WEEKDAY_FULL: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
-const MONTH_SHORT: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-const MONTH_FULL: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
 ];
 
 const TIMEZONE_NAMES: [(&str, i32, i32); 44] = [
@@ -257,16 +231,6 @@ fn civil_from_days(days: i64) -> (i64, i32, i32) {
     (y, m as i32, d as i32)
 }
 
-fn days_from_civil(year: i64, month: i32, day: i32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// Formats `<timestamp> <[+-]HHMM>`, as upstream `date_string`.
 pub fn date_string(timestamp: i64, offset_minutes: i32) -> Vec<u8> {
     let (sign, offset) = if offset_minutes < 0 {
@@ -401,11 +365,6 @@ fn gm_time_t(time: i64, tz: i32) -> Result<i64> {
         return Err(Error::fatal(format!("Timestamp too large for this system: {shifted}")));
     }
     Ok(shifted as i64)
-}
-
-fn time_to_tm(time: i64, tz: i32) -> Result<Option<Tm>> {
-    let shifted = gm_time_t(time, tz)?;
-    Ok(Tm::from_epoch_utc(shifted))
 }
 
 /// Upstream `show_date_relative`: `now` is the reference time.
@@ -569,494 +528,42 @@ fn show_date_normal(
     }
 }
 
-fn local_zone_name(epoch: i64) -> Vec<u8> {
-    // libc's localtime already reads TZ; LocalTime does not expose tm_zone, so
-    // the abbreviation is resolved from the same TZ setting or the tzfile.
-    let tz = std::env::var_os("TZ").map(|value| {
-        use std::os::unix::ffi::OsStrExt as _;
-        value.as_bytes().to_vec()
-    });
-    if let Some(mut tz) = tz {
-        if tz.first() == Some(&b':') {
-            tz.remove(0);
-        }
-        if !tz.is_empty() {
-            if tz.first() == Some(&b'/') {
-                if let Some(name) = tzfile_abbreviation(&tz, epoch) {
-                    return name;
-                }
-            } else {
-                if let Some(dir) = std::env::var_os("TZDIR") {
-                    use std::os::unix::ffi::OsStrExt as _;
-                    let mut path = dir.as_bytes().to_vec();
-                    path.push(b'/');
-                    path.extend_from_slice(&tz);
-                    if let Some(name) = tzfile_abbreviation(&path, epoch) {
-                        return name;
-                    }
-                }
-                for directory in [
-                    b"/usr/share/zoneinfo/".as_slice(),
-                    b"/var/db/timezone/zoneinfo/".as_slice(),
-                    b"/usr/share/lib/zoneinfo/".as_slice(),
-                ] {
-                    let mut path = directory.to_vec();
-                    path.extend_from_slice(&tz);
-                    if let Some(name) = tzfile_abbreviation(&path, epoch) {
-                        return name;
-                    }
-                }
-                if let Some(name) = posix_tz_abbreviation(&tz, epoch) {
-                    return name;
-                }
+/// Upstream `strbuf_addftime`: handles `%s`, `%z` and the suppressed `%Z`, for which
+/// `strftime` has no portable input, and leaves the rest to the C library.
+fn add_format_time(epoch: i64, local: bool, tm: &Tm, tz: i32, format: &[u8]) -> Result<Vec<u8>> {
+    let mut munged = Vec::with_capacity(format.len());
+    let mut rest = format;
+    while let Some(at) = rest.iter().position(|&byte| byte == b'%') {
+        munged.extend_from_slice(&rest[..at]);
+        rest = &rest[at + 1..];
+        let handled = match rest.first() {
+            Some(b'%') => {
+                munged.extend_from_slice(b"%%");
+                true
             }
-        }
-    }
-    if let Some(name) = tzfile_abbreviation(b"/etc/localtime", epoch) {
-        return name;
-    }
-    posix_tz_abbreviation(b"UTC", epoch).unwrap_or_default()
-}
-
-fn tzfile_abbreviation(path: &[u8], epoch: i64) -> Option<Vec<u8>> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
-    let data = std::fs::read(path).ok()?;
-    parse_tzif(&data, epoch)
-}
-
-#[derive(Clone, Copy)]
-struct TzifCounts {
-    isutcnt: usize,
-    isstdcnt: usize,
-    leapcnt: usize,
-    timecnt: usize,
-    typecnt: usize,
-    charcnt: usize,
-}
-
-fn tzif_header(data: &[u8]) -> Option<TzifCounts> {
-    if data.get(..4)? != b"TZif" {
-        return None;
-    }
-    let count = |at: usize| -> Option<usize> {
-        let bytes = data.get(at..at + 4)?;
-        usize::try_from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).ok()
-    };
-    Some(TzifCounts {
-        isutcnt: count(20)?,
-        isstdcnt: count(24)?,
-        leapcnt: count(28)?,
-        timecnt: count(32)?,
-        typecnt: count(36)?,
-        charcnt: count(40)?,
-    })
-}
-
-fn tzif_block_size(counts: &TzifCounts, time_size: usize, leap_size: usize) -> usize {
-    counts
-        .timecnt
-        .saturating_mul(time_size + 1)
-        .saturating_add(counts.typecnt.saturating_mul(6))
-        .saturating_add(counts.charcnt)
-        .saturating_add(counts.leapcnt.saturating_mul(leap_size))
-        .saturating_add(counts.isstdcnt)
-        .saturating_add(counts.isutcnt)
-}
-
-fn parse_tzif(data: &[u8], epoch: i64) -> Option<Vec<u8>> {
-    let version = *data.get(4)?;
-    let v1 = tzif_header(data)?;
-    if version == b'2' || version == b'3' || version == b'4' {
-        let second_header = 44usize.checked_add(tzif_block_size(&v1, 4, 8))?;
-        let v2 = tzif_header(data.get(second_header..)?)?;
-        let block = data.get(second_header.checked_add(44)?..)?;
-        tzif_pick_abbreviation(block, &v2, epoch, 8)
-    } else {
-        let block = data.get(44..)?;
-        tzif_pick_abbreviation(block, &v1, epoch, 4)
-    }
-}
-
-fn read_be_signed(bytes: &[u8]) -> Option<i64> {
-    match bytes.len() {
-        4 => Some(i64::from(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))),
-        8 => Some(i64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ])),
-        _ => None,
-    }
-}
-
-fn tzif_pick_abbreviation(
-    block: &[u8],
-    counts: &TzifCounts,
-    epoch: i64,
-    time_size: usize,
-) -> Option<Vec<u8>> {
-    if counts.typecnt == 0 {
-        return None;
-    }
-    let indices_at = counts.timecnt.checked_mul(time_size)?;
-    let types_at = indices_at.checked_add(counts.timecnt)?;
-    let chars_at = types_at.checked_add(counts.typecnt.checked_mul(6)?)?;
-    let mut chosen = 0usize;
-    for index in 0..counts.timecnt {
-        let start = index.checked_mul(time_size)?;
-        let transition = read_be_signed(block.get(start..start.checked_add(time_size)?)?)?;
-        if transition > epoch {
-            break;
-        }
-        chosen = usize::from(*block.get(indices_at.checked_add(index)?)?);
-    }
-    if chosen >= counts.typecnt {
-        chosen = 0;
-    }
-    let type_at = types_at.checked_add(chosen.checked_mul(6)?)?;
-    let designation = usize::from(*block.get(type_at.checked_add(5)?)?);
-    let chars = block.get(chars_at..chars_at.checked_add(counts.charcnt)?)?;
-    let tail = chars.get(designation..)?;
-    let end = tail.iter().position(|&byte| byte == 0).unwrap_or(tail.len());
-    Some(tail[..end].to_vec())
-}
-
-fn posix_tz_abbreviation(tz: &[u8], epoch: i64) -> Option<Vec<u8>> {
-    let mut at = 0usize;
-    let std_name = posix_abbreviation(tz, &mut at)?;
-    let std_west = posix_offset(tz, &mut at)?;
-    if at >= tz.len() || matches!(tz[at], b',' | b';') {
-        return Some(std_name);
-    }
-    let dst_name = posix_abbreviation(tz, &mut at)?;
-    let dst_west = if at < tz.len() && !matches!(tz[at], b',' | b';') {
-        posix_offset(tz, &mut at)?
-    } else {
-        std_west - 3600
-    };
-    let local = local_tm(epoch)?;
-    let local_epoch = tm_to_epoch(&local);
-    if local_epoch == -1 {
-        return Some(std_name);
-    }
-    let local_utc_offset = local_epoch - epoch;
-    if local_utc_offset == -dst_west && dst_west != std_west {
-        Some(dst_name)
-    } else {
-        Some(std_name)
-    }
-}
-
-fn posix_abbreviation(tz: &[u8], at: &mut usize) -> Option<Vec<u8>> {
-    if tz.get(*at) == Some(&b'<') {
-        let start = *at + 1;
-        let end = tz.get(start..)?.iter().position(|&byte| byte == b'>')? + start;
-        let name = tz.get(start..end)?.to_vec();
-        *at = end + 1;
-        return Some(name);
-    }
-    let start = *at;
-    while *at < tz.len() && tz[*at].is_ascii_alphabetic() {
-        *at += 1;
-    }
-    if *at == start {
-        return None;
-    }
-    Some(tz[start..*at].to_vec())
-}
-
-fn posix_offset(tz: &[u8], at: &mut usize) -> Option<i64> {
-    let mut sign: i64 = 1;
-    if tz.get(*at) == Some(&b'+') {
-        *at += 1;
-    } else if tz.get(*at) == Some(&b'-') {
-        sign = -1;
-        *at += 1;
-    }
-    let hour_start = *at;
-    let mut hours: i64 = 0;
-    while *at < tz.len() && tz[*at].is_ascii_digit() {
-        hours = hours.checked_mul(10)?.checked_add(i64::from(tz[*at] - b'0'))?;
-        *at += 1;
-    }
-    if *at == hour_start {
-        return None;
-    }
-    let mut minutes: i64 = 0;
-    if tz.get(*at) == Some(&b':') {
-        *at += 1;
-        while *at < tz.len() && tz[*at].is_ascii_digit() {
-            minutes = minutes.checked_mul(10)?.checked_add(i64::from(tz[*at] - b'0'))?;
-            *at += 1;
-        }
-    }
-    Some(sign * (hours * 3600 + minutes * 60))
-}
-
-fn strbuf_addftime(tm: &Tm, tz: i32, format: &[u8], suppress_tz_name: bool) -> Vec<u8> {
-    let mut output = Vec::new();
-    let mut index = 0usize;
-    while index < format.len() {
-        let byte = format[index];
-        if byte != b'%' {
-            output.push(byte);
-            index += 1;
-            continue;
-        }
-        let Some(&next) = format.get(index + 1) else {
-            output.push(b'%');
-            index += 1;
-            continue;
+            Some(b's') => {
+                let zone = 60 * i64::from(tz_to_minutes(tz));
+                let seconds = tm_to_epoch(tm).wrapping_sub(zone) as u64;
+                munged.extend_from_slice(seconds.to_string().as_bytes());
+                true
+            }
+            Some(b'z') => {
+                munged.extend_from_slice(format!("{tz:+05}").as_bytes());
+                true
+            }
+            Some(b'Z') if !local => true,
+            _ => false,
         };
-        match next {
-            b'%' => {
-                output.push(b'%');
-                index += 2;
-            }
-            b's' => {
-                let seconds = epoch_for_format(tm, tz);
-                output.extend_from_slice(seconds.to_string().as_bytes());
-                index += 2;
-            }
-            b'z' => {
-                output.extend_from_slice(format!("{:+05}", tz).as_bytes());
-                index += 2;
-            }
-            b'Z' => {
-                if !suppress_tz_name {
-                    let epoch = tm_to_epoch(tm) - 60 * i64::from(tz_to_minutes(tz));
-                    output.extend_from_slice(&local_zone_name(epoch));
-                }
-                index += 2;
-            }
-            b'E' | b'O' => {
-                let Some(&directive) = format.get(index + 2) else {
-                    output.push(b'%');
-                    output.push(next);
-                    index += 2;
-                    continue;
-                };
-                strftime_directive(
-                    &mut output,
-                    tm,
-                    tz,
-                    directive,
-                    Pad::Default,
-                    suppress_tz_name,
-                );
-                index += 3;
-            }
-            b'-' | b'_' | b'0' => {
-                let pad = match next {
-                    b'-' => Pad::None,
-                    b'_' => Pad::Space,
-                    _ => Pad::Zero,
-                };
-                let Some(&directive) = format.get(index + 2) else {
-                    output.push(next);
-                    index += 2;
-                    continue;
-                };
-                strftime_directive(
-                    &mut output,
-                    tm,
-                    tz,
-                    directive,
-                    pad,
-                    suppress_tz_name,
-                );
-                index += 3;
-            }
-            _ => {
-                strftime_directive(
-                    &mut output,
-                    tm,
-                    tz,
-                    next,
-                    Pad::Default,
-                    suppress_tz_name,
-                );
-                index += 2;
-            }
+        if handled {
+            rest = &rest[1..];
+        } else {
+            munged.push(b'%');
         }
     }
-    output
-}
-
-fn epoch_for_format(tm: &Tm, tz: i32) -> u64 {
-    let wall = tm_to_epoch(tm) as u64;
-    let subtract = (60i64 * i64::from(tz_to_minutes(tz))) as u64;
-    wall.wrapping_sub(subtract)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pad {
-    Default,
-    None,
-    Space,
-    Zero,
-}
-
-fn push_number(output: &mut Vec<u8>, value: i64, width: usize, default: char, pad: Pad) {
-    let effective = match pad {
-        Pad::Default => Some(default),
-        Pad::None => None,
-        Pad::Space => Some(' '),
-        Pad::Zero => Some('0'),
-    };
-    let text = match effective {
-        None => value.to_string(),
-        Some(' ') => format!("{value:width$}"),
-        Some(_) => format!("{value:0width$}"),
-    };
-    output.extend_from_slice(text.as_bytes());
-}
-
-#[allow(clippy::too_many_lines, reason = "one arm per strftime directive")]
-fn strftime_directive(
-    output: &mut Vec<u8>,
-    tm: &Tm,
-    tz: i32,
-    directive: u8,
-    pad: Pad,
-    suppress_tz_name: bool,
-) {
-    let year = i64::from(tm.year) + 1900;
-    let wday = tm.wday.rem_euclid(7) as usize;
-    let month = tm.mon.clamp(0, 11) as usize;
-    let day_number = days_from_civil(year, tm.mon + 1, tm.mday);
-    let jan1 = days_from_civil(year, 1, 1);
-    let yday = day_number - jan1;
-    let iso_wday = if tm.wday == 0 { 7 } else { tm.wday };
-    let thursday = day_number + i64::from(4 - iso_wday);
-    let (iso_year, _, _) = civil_from_days(thursday);
-    let iso_week = (thursday - days_from_civil(iso_year, 1, 1)) / 7 + 1;
-    let week_sunday = (yday + 7 - i64::from(tm.wday.rem_euclid(7))) / 7;
-    let monday_wday = i64::from((tm.wday + 6).rem_euclid(7));
-    let week_monday = (yday + 7 - monday_wday) / 7;
-    let hour12 = {
-        let hour = tm.hour % 12;
-        if hour == 0 { 12 } else { hour }
-    };
-    let mut text: Vec<u8> = Vec::new();
-    match directive {
-        b'a' => text.extend_from_slice(WEEKDAY_SHORT[wday].as_bytes()),
-        b'A' => text.extend_from_slice(WEEKDAY_FULL[wday].as_bytes()),
-        b'b' | b'h' => text.extend_from_slice(MONTH_SHORT[month].as_bytes()),
-        b'B' => text.extend_from_slice(MONTH_FULL[month].as_bytes()),
-        b'c' => text.extend_from_slice(
-            format!(
-                "{} {} {:2} {:02}:{:02}:{:02} {}",
-                WEEKDAY_SHORT[wday],
-                MONTH_SHORT[month],
-                tm.mday,
-                tm.hour,
-                tm.min,
-                tm.sec,
-                year
-            )
-            .as_bytes(),
-        ),
-        b'C' => push_number(&mut text, year.div_euclid(100), 2, '0', pad),
-        b'd' => push_number(&mut text, i64::from(tm.mday), 2, '0', pad),
-        b'D' | b'x' => text.extend_from_slice(
-            format!("{:02}/{:02}/{:02}", tm.mon + 1, tm.mday, year.rem_euclid(100)).as_bytes(),
-        ),
-        b'e' => push_number(&mut text, i64::from(tm.mday), 2, ' ', pad),
-        b'F' => text.extend_from_slice(
-            format!("{:04}-{:02}-{:02}", year, tm.mon + 1, tm.mday).as_bytes(),
-        ),
-        b'g' => push_number(&mut text, iso_year.rem_euclid(100), 2, '0', pad),
-        b'G' => push_number(&mut text, iso_year, 4, '0', pad),
-        b'H' => push_number(&mut text, i64::from(tm.hour), 2, '0', pad),
-        b'I' => push_number(&mut text, i64::from(hour12), 2, '0', pad),
-        b'j' => push_number(&mut text, yday + 1, 3, '0', pad),
-        b'k' => push_number(&mut text, i64::from(tm.hour), 2, ' ', pad),
-        b'l' => push_number(&mut text, i64::from(hour12), 2, ' ', pad),
-        b'm' => push_number(&mut text, i64::from(tm.mon + 1), 2, '0', pad),
-        b'M' => push_number(&mut text, i64::from(tm.min), 2, '0', pad),
-        b'n' => text.push(b'\n'),
-        b'p' => text.extend_from_slice(if tm.hour < 12 { b"AM" } else { b"PM" }),
-        b'P' => {
-            #[cfg(target_os = "macos")]
-            text.push(b'P');
-            #[cfg(not(target_os = "macos"))]
-            text.extend_from_slice(if tm.hour < 12 { b"am" } else { b"pm" });
-        }
-        b'r' => text.extend_from_slice(
-            format!(
-                "{:02}:{:02}:{:02} {}",
-                hour12,
-                tm.min,
-                tm.sec,
-                if tm.hour < 12 { "AM" } else { "PM" }
-            )
-            .as_bytes(),
-        ),
-        b'R' => text.extend_from_slice(format!("{:02}:{:02}", tm.hour, tm.min).as_bytes()),
-        b's' => text.extend_from_slice(epoch_for_format(tm, tz).to_string().as_bytes()),
-        b'S' => push_number(&mut text, i64::from(tm.sec), 2, '0', pad),
-        b't' => text.push(b'\t'),
-        b'T' | b'X' => {
-            text.extend_from_slice(format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec).as_bytes())
-        }
-        b'u' => push_number(&mut text, i64::from(iso_wday), 1, '0', pad),
-        b'U' => push_number(&mut text, week_sunday, 2, '0', pad),
-        b'V' => push_number(&mut text, iso_week, 2, '0', pad),
-        b'w' => push_number(&mut text, i64::from(tm.wday.rem_euclid(7)), 1, '0', pad),
-        b'W' => push_number(&mut text, week_monday, 2, '0', pad),
-        b'y' => push_number(&mut text, year.rem_euclid(100), 2, '0', pad),
-        b'Y' => push_number(&mut text, year, 4, '0', pad),
-        b'v' => {
-            #[cfg(target_os = "macos")]
-            text.extend_from_slice(
-                format!("{:2}-{}-{:04}", tm.mday, MONTH_SHORT[month], year).as_bytes(),
-            );
-            #[cfg(not(target_os = "macos"))]
-            {
-                text.push(b'%');
-                text.push(directive);
-            }
-        }
-        b'+' => {
-            #[cfg(target_os = "macos")]
-            {
-                let zone = if suppress_tz_name {
-                    b"UTC".to_vec()
-                } else {
-                    let epoch = tm_to_epoch(tm) - 60 * i64::from(tz_to_minutes(tz));
-                    local_zone_name(epoch)
-                };
-                text.extend_from_slice(WEEKDAY_SHORT[wday].as_bytes());
-                text.push(b' ');
-                text.extend_from_slice(MONTH_SHORT[month].as_bytes());
-                text.push(b' ');
-                text.extend_from_slice(format!("{:2}", tm.mday).as_bytes());
-                text.push(b' ');
-                text.extend_from_slice(
-                    format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec).as_bytes(),
-                );
-                text.push(b' ');
-                text.extend_from_slice(&zone);
-                text.push(b' ');
-                text.extend_from_slice(year.to_string().as_bytes());
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                text.push(b'%');
-                text.push(directive);
-            }
-        }
-        _ => {
-            #[cfg(target_os = "macos")]
-            text.push(directive);
-            #[cfg(not(target_os = "macos"))]
-            {
-                text.push(b'%');
-                text.push(directive);
-            }
-        }
-    }
-    output.extend_from_slice(&text);
+    munged.extend_from_slice(rest);
+    system::format_time(epoch, local, &munged).ok_or_else(|| {
+        Error::Fatal(message([&"unable to format the date with '" as _, &format as _, &"'" as _]))
+    })
 }
 
 /// Formats a timestamp according to `mode`, as upstream `show_date`.
@@ -1083,21 +590,13 @@ pub fn show_date(time: i64, mut tz: i32, mode: &DateMode, now: i64) -> Result<Ve
         return Ok(show_date_relative(time, now).into_bytes());
     }
 
-    let mut tm;
-    if mode.local {
-        tm = local_tm(time);
-        if tm.is_none() {
-            tm = Tm::from_epoch_utc(0);
-            tz = 0;
-        }
-    } else {
-        tm = time_to_tm(time, tz)?;
-        if tm.is_none() {
-            tm = Tm::from_epoch_utc(0);
-            tz = 0;
-        }
-    }
-    let tm = tm.unwrap_or_else(Tm::zero);
+    let mut epoch = if mode.local { time } else { gm_time_t(time, tz)? };
+    let mut local = mode.local;
+    let fields = if local { local_tm(epoch) } else { Tm::from_epoch_utc(epoch) };
+    let tm = fields.unwrap_or_else(|| {
+        (epoch, local, tz) = (0, false, 0);
+        Tm { year: 70, mday: 1, wday: 4, ..Tm::zero() }
+    });
 
     let mut output = Vec::new();
     let text = match mode.kind {
@@ -1147,8 +646,7 @@ pub fn show_date(time: i64, mut tz: i32, mode: &DateMode, now: i64) -> Result<Ve
         ),
         DateModeType::Strftime => {
             let format = mode.strftime_format.as_deref().unwrap_or_default();
-            output = strbuf_addftime(&tm, tz, format, !mode.local);
-            return Ok(output);
+            return add_format_time(epoch, local, &tm, tz, format);
         }
         _ => {
             show_date_normal(
@@ -1262,50 +760,6 @@ fn parse_unsigned(bytes: &[u8], start: usize) -> (u64, usize) {
         index += 1;
     }
     (if overflow { u64::MAX } else { value }, index)
-}
-
-/// Leading decimal digits as `strtol`: saturates at `i64::MAX`.
-fn parse_signed_digits(bytes: &[u8], start: usize) -> (i64, usize) {
-    let mut index = start;
-    let mut value: i64 = 0;
-    let mut overflow = false;
-    while let Some(&byte) = bytes.get(index) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        let digit = i64::from(byte - b'0');
-        match value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
-            Some(next) => value = next,
-            None => overflow = true,
-        }
-        index += 1;
-    }
-    (if overflow { i64::MAX } else { value }, index)
-}
-
-/// `strtol` on a byte slice: skips whitespace, accepts a sign, consumes digits.
-fn parse_signed_long(bytes: &[u8]) -> (i64, usize) {
-    let mut index = 0usize;
-    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-        index += 1;
-    }
-    let negative = match bytes.get(index) {
-        Some(b'-') => {
-            index += 1;
-            true
-        }
-        Some(b'+') => {
-            index += 1;
-            false
-        }
-        _ => false,
-    };
-    let start = index;
-    let (value, end) = parse_signed_digits(bytes, start);
-    if end == start {
-        return (0, 0);
-    }
-    (if negative { -value } else { value }, end)
 }
 
 fn match_string(date: &[u8], word: &str) -> usize {
@@ -1462,14 +916,14 @@ fn match_multi_number(
     tm: &mut Tm,
     now: i64,
 ) -> usize {
-    let mut pos = sep_index + 1;
-    let (num2, end2) = parse_signed_digits(date, pos);
-    pos = end2;
+    let number_at = |at: usize| {
+        let digits = date.get(at..).unwrap_or_default();
+        leading_decimal(digits).map_or((0, at), |(value, length)| (value, at + length))
+    };
+    let (num2, mut pos) = number_at(sep_index + 1);
     let mut num3: i64 = -1;
     if at(date, pos) == separator && at(date, pos + 1).is_ascii_digit() {
-        let (parsed, after_third) = parse_signed_digits(date, pos + 1);
-        num3 = parsed;
-        pos = after_third;
+        (num3, pos) = number_at(pos + 1);
     }
     match separator {
         b':' => {
@@ -1657,7 +1111,7 @@ fn match_object_header_date(date: &[u8]) -> Option<(i64, i32)> {
         return None;
     }
     let digits_start = end + 2;
-    let (ofs, consumed) = parse_signed_long(date.get(digits_start..)?);
+    let (ofs, consumed) = leading_decimal(date.get(digits_start..)?)?;
     if consumed != 4 {
         return None;
     }
@@ -2550,26 +2004,6 @@ mod tests {
             Some("ny") => run_ny_tables(),
             other => panic!("unknown table case {other:?}"),
         }
-    }
-
-    #[test]
-    fn synthetic_tzif_picks_transition_type() {
-        let mut data = Vec::new();
-        data.extend_from_slice(b"TZif");
-        data.push(0);
-        data.extend_from_slice(&[0u8; 15]);
-        for count in [0u32, 0, 0, 1, 2, 8] {
-            data.extend_from_slice(&count.to_be_bytes());
-        }
-        data.extend_from_slice(&0i32.to_be_bytes());
-        data.push(1);
-        data.extend_from_slice(&0i32.to_be_bytes());
-        data.extend_from_slice(&[0, 0]);
-        data.extend_from_slice(&(-18000i32).to_be_bytes());
-        data.extend_from_slice(&[0, 4]);
-        data.extend_from_slice(b"LMT\0EST\0");
-        assert_eq!(parse_tzif(&data, 100), Some(b"EST".to_vec()));
-        assert_eq!(parse_tzif(&data, -1), Some(b"LMT".to_vec()));
     }
 
     #[test]
