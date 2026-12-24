@@ -135,13 +135,23 @@ impl Tm {
         Self { year: -1, mon: -1, mday: -1, hour: -1, min: -1, sec: -1, wday: 0 }
     }
 
+    /// The time to print and its zone. Like upstream, a time outside the calendar prints as the
+    /// epoch in UTC.
+    fn shown(timestamp: i64, tz: i32) -> (Self, i32) {
+        let local = timestamp.checked_add(i64::from(tz_to_minutes(tz)) * 60);
+        match local.and_then(Self::from_epoch_utc) {
+            Some(tm) => (tm, tz),
+            None => (Self { year: 70, mon: 0, mday: 1, hour: 0, min: 0, sec: 0, wday: 4 }, 0),
+        }
+    }
+
     fn from_epoch_utc(epoch: i64) -> Option<Self> {
         let days = epoch.div_euclid(86_400);
         let secs = epoch.rem_euclid(86_400);
         let (year, month, day) = civil_from_days(days);
-        let year = i32::try_from(year).ok()?;
+        let year = i32::try_from(year - 1900).ok().filter(|year| *year <= i32::MAX - 1900)?;
         Some(Self {
-            year: year - 1900,
+            year,
             mon: month - 1,
             mday: day,
             hour: (secs / 3600) as i32,
@@ -174,6 +184,21 @@ pub fn date_string(timestamp: i64, offset_minutes: i32) -> Vec<u8> {
         ('+', i64::from(offset_minutes))
     };
     format!("{timestamp} {sign}{:02}{:02}", offset / 60, offset % 60).into_bytes()
+}
+
+/// `2005-04-07`, upstream `DATE_SHORT`. `tz` is a `[+-]HHMM` number, as in objects.
+pub fn show_short(timestamp: i64, tz: i32) -> String {
+    let (tm, _) = Tm::shown(timestamp, tz);
+    format!("{:04}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday)
+}
+
+/// `Thu, 7 Apr 2005 15:13:13 -0700`, upstream `DATE_RFC2822`.
+pub fn show_rfc2822(timestamp: i64, tz: i32) -> String {
+    let (tm, tz) = Tm::shown(timestamp, tz);
+    let weekday = &WEEKDAY_NAMES[tm.wday as usize][..3];
+    let month = &MONTH_NAMES[tm.mon as usize][..3];
+    let (year, day) = (tm.year + 1900, tm.mday);
+    format!("{weekday}, {day} {month} {year} {:02}:{:02}:{:02} {tz:+05}", tm.hour, tm.min, tm.sec)
 }
 
 /// The current time in seconds since the epoch.
@@ -680,6 +705,15 @@ fn mktime_local(tm: &Tm) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_dates_match_upstream() {
+        assert_eq!(show_rfc2822(1_112_911_993, -700), "Thu, 7 Apr 2005 15:13:13 -0700");
+        assert_eq!(show_rfc2822(0, 0), "Thu, 1 Jan 1970 00:00:00 +0000");
+        assert_eq!(show_rfc2822(i64::MAX, 200), "Thu, 1 Jan 1970 00:00:00 +0000");
+        assert_eq!(show_short(1_112_911_993, 200), "2005-04-08");
+        assert_eq!(show_short(951_782_400, 0), "2000-02-29");
+    }
 
     #[test]
     fn raw_timestamps_and_offsets_round_trip() {
