@@ -8,8 +8,9 @@ crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
-crates/xgit-core/src/convert.rs	git	convert.c attr.c dir.c quote.c	GPL-2.0-only
+crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only

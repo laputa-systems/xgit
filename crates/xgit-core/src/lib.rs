@@ -4,6 +4,7 @@
 //! here prints, exits, reads the process environment or keeps global state, except the list
 //! of temporary files a signal must remove.
 
+pub mod attributes;
 pub mod config;
 pub mod convert;
 pub mod environment;

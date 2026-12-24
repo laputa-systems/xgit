@@ -9,6 +9,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::{errno_text, message};
+use crate::interrupt::{create_temporary, finish_temporary};
 use crate::object::ObjectKind;
 use crate::oid::Oid;
 use crate::permissions::Sharing;
@@ -50,7 +51,10 @@ pub fn write(
     match linked {
         Ok(()) => {
             temporary.armed = false;
-            let _ = fs::remove_file(&temp_path);
+            let _ = finish_temporary(&temp_path, || match fs::remove_file(&temp_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            });
         }
         Err(error) => return Err(link_error(&target, &error)),
     }
@@ -72,7 +76,7 @@ struct Temporary {
 impl Drop for Temporary {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            let _ = finish_temporary(&self.path, || fs::remove_file(&self.path));
         }
     }
 }
@@ -83,7 +87,8 @@ fn create_temp(shard: &Path, objects_dir: &Path) -> Result<(PathBuf, fs::File)> 
         let mut name = OsString::from("tmp_obj_");
         name.push(format!("{pid}_{attempt}"));
         let path = shard.join(name);
-        match OpenOptions::new().write(true).create_new(true).mode(0o444).open(&path) {
+        let open = || OpenOptions::new().write(true).create_new(true).mode(0o444).open(&path);
+        match create_temporary(&path, open) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(create_error(objects_dir, &error)),

@@ -7,12 +7,12 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
 
 use xgit_core::config::{Config, Entry};
-use xgit_core::convert::{self, Converter};
+use xgit_core::convert::Converter;
 use xgit_core::error::errno_text;
 use xgit_core::object::{self, ObjectKind};
 use xgit_core::oid::HashKind;
 use xgit_core::permissions::Sharing;
-use xgit_core::{Error, Result, loose};
+use xgit_core::{Error, Result, loose, quote};
 
 use crate::context::Context;
 use crate::options::{Opt, Rules, Syntax};
@@ -218,7 +218,7 @@ fn hash_stdin_paths(context: &mut Context<'_>, session: &Session) -> Result<()> 
             }
         }
         let path = if line.first() == Some(&b'"') {
-            match convert::unquote_c_style(&line) {
+            match quote::unquote_c_style(&line) {
                 Some((unquoted, _)) => unquoted,
                 None => return Err(Error::fatal("line is badly quoted")),
             }
