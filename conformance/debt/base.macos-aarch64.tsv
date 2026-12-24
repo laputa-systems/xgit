@@ -1,5 +1,5 @@
-# implemented: cat-file get-tar-commit-id hash-object sh-i18n--envsubst stripspace url-parse var version
-# not in a full run yet: cat-file get-tar-commit-id sh-i18n--envsubst url-parse var
+# implemented: cat-file check-ref-format get-tar-commit-id hash-object sh-i18n--envsubst stripspace url-parse var version
+# not in a full run yet: cat-file check-ref-format get-tar-commit-id sh-i18n--envsubst url-parse var
 # script	failing
 t0001-init	97,102
 t0021-conversion	17-18,21,23-25

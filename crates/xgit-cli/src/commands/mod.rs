@@ -7,6 +7,7 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod check_ref_format;
 mod cat_file;
 mod get_tar_commit_id;
 mod hash_object;
@@ -22,6 +23,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("check-ref-format", check_ref_format::run),
     ("cat-file", cat_file::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
