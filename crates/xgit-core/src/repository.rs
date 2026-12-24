@@ -242,6 +242,12 @@ impl Repository {
         self.work_tree.is_none()
     }
 
+    /// Where relative paths in the environment start: the root of the worktree that `directory`
+    /// is in, and `directory` elsewhere, because upstream first goes to that root.
+    pub fn start_directory<'a>(&'a self, directory: &'a Path) -> &'a Path {
+        self.work_tree.as_deref().filter(|root| directory.starts_with(root)).unwrap_or(directory)
+    }
+
     /// `directory` relative to the worktree root with a trailing slash, as pathspecs and
     /// `git rev-parse --show-prefix` expect. `None` outside the worktree; empty at its root.
     pub fn prefix(&self, directory: &Path) -> Option<OsString> {
@@ -684,8 +690,7 @@ fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf
     }
     let git_dir = path.with_file_name("").join(OsStr::from_bytes(target));
     if !is_git_directory(environment, &git_dir) {
-        let git_dir = git_dir.as_path();
-        return Err(Error::Fatal(message([&"not a git repository: " as _, &git_dir as _])));
+        return Err(refuse("gitfile does not point to a valid repository"));
     }
     Ok(Some(git_dir))
 }

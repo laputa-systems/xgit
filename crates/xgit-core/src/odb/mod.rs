@@ -160,7 +160,7 @@ impl fmt::Debug for Odb {
 impl Odb {
     /// Opens the repository's object directory and all its alternates. Honors
     /// `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES` and
-    /// `GIT_NO_REPLACE_OBJECTS`. Relative paths in them start at `directory`.
+    /// `GIT_NO_REPLACE_OBJECTS`. Relative paths in them start at [`Repository::start_directory`].
     pub fn open(
         repository: &Repository,
         environment: &Environment,
@@ -168,15 +168,16 @@ impl Odb {
         refs: &Refs,
     ) -> crate::Result<Self> {
         let notices = refs.notices().clone();
+        let start = repository.start_directory(directory);
         let objects = match environment.get("GIT_OBJECT_DIRECTORY") {
-            Some(path) => directory.join(path),
+            Some(path) => start.join(path),
             None => repository.common_dir.join("objects"),
         };
         let primary_display = match environment.get("GIT_OBJECT_DIRECTORY") {
             Some(path) => PathBuf::from(path),
             None => display(&repository.common_dir, directory).join("objects"),
         };
-        let stores: Vec<Store> = alternates::directories(&objects, repository, environment, directory, &notices)?
+        let stores: Vec<Store> = alternates::directories(&objects, repository, environment, start, &notices)?
             .into_iter()
             .enumerate()
             .map(|(index, path)| {

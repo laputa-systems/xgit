@@ -132,12 +132,10 @@ pub struct Index {
 impl Index {
     /// The index file of the current worktree: `GIT_INDEX_FILE`, or `index` in the Git directory.
     ///
-    /// A relative `GIT_INDEX_FILE` starts at the root of the worktree that `directory` is in, and
-    /// at `directory` elsewhere, because upstream first goes to that root.
+    /// A relative `GIT_INDEX_FILE` starts at [`Repository::start_directory`].
     pub fn path(repository: &Repository, environment: &Environment, directory: &Path) -> PathBuf {
         let Some(path) = environment.get("GIT_INDEX_FILE") else { return repository.git_dir.join("index") };
-        let root = repository.work_tree.as_deref().filter(|root| directory.starts_with(root));
-        root.unwrap_or(directory).join(path)
+        repository.start_directory(directory).join(path)
     }
 
     pub fn empty(hash: HashKind) -> Self {

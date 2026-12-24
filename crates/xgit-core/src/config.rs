@@ -22,6 +22,7 @@ mod write;
 
 pub use number::{parse_bool, parse_integer};
 pub use parse::{TextEntry, parse_text};
+pub(crate) use paths::real_path;
 pub use paths::{
     global_config_file, global_config_paths, normalize_path, system_config_path, xdg_config_home,
 };
@@ -177,6 +178,15 @@ impl Config {
         self.get(key).map(Entry::integer).transpose()
     }
 
+    pub fn size(&self, key: &str) -> Result<Option<u64>> {
+        self.get(key).map(Entry::size).transpose()
+    }
+
+    /// The size from which a file is streamed instead of read whole.
+    pub fn big_file_threshold(&self) -> Result<u64> {
+        Ok(self.size("core.bigfilethreshold")?.unwrap_or(512 * 1024 * 1024))
+    }
+
     /// A setting whose value is a string; a bare name is an error.
     pub fn string(&self, key: &str) -> Result<Option<&[u8]>> {
         self.get(key).map(Entry::string).transpose()
@@ -196,6 +206,11 @@ impl Entry {
     /// Upstream `git_config_int`: a number that fits 32 bits.
     pub fn small_integer(&self) -> Result<i64> {
         typed::integer(&self.key, self.string()?, Some(&self.origin), i64::from(i32::MAX))
+    }
+
+    /// Upstream `git_config_ulong`: a number without a sign.
+    pub fn size(&self) -> Result<u64> {
+        typed::size(&self.key, self.string()?, &self.origin)
     }
 
     pub fn string(&self) -> Result<&[u8]> {

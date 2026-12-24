@@ -137,15 +137,10 @@ impl Settings {
     ///
     /// Fails when a setting has a value that upstream refuses.
     pub fn from_config(config: &Config) -> Result<Self> {
-        const BIG_FILE: u64 = 512 * 1024 * 1024;
         const CACHE: u64 = 96 * 1024 * 1024;
-        let size = |key: &str, default| {
-            let Some(entry) = config.get(key) else { return Ok(default) };
-            u64::try_from(entry.integer()?).map_err(|_| Error::fatal(format!("bad numeric config value for '{key}': out of range")))
-        };
         Ok(Self {
-            big_file_threshold: size("core.bigfilethreshold", BIG_FILE)?,
-            delta_base_cache_limit: size("core.deltabasecachelimit", CACHE)?,
+            big_file_threshold: config.big_file_threshold()?,
+            delta_base_cache_limit: config.size("core.deltabasecachelimit")?.unwrap_or(CACHE),
             compression_level: loose::compression_level(config)?,
             placement: Placement::from_config(config)?,
         })

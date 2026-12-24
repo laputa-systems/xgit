@@ -253,6 +253,7 @@ fn a_damaged_pack_index_makes_a_failed_lookup_an_error() {
     assert_eq!(odb.read(&present), Ok(Some(blob(b"present"))));
     assert!(matches!(odb.read(&packed), Err(ReadError::Corrupt(_))));
     assert!(texts(odb.notices()).contains("is too small"));
+    assert_eq!(odb.objects(Order::ById), Ok(vec![present]), "a listing leaves the pack out");
 }
 
 #[test]
@@ -295,8 +296,16 @@ fn alternates_are_relative_nested_and_searched_once() {
     let odb = fixture.odb();
     let paths: Vec<&Path> = odb.stores.iter().map(|store| store.path.as_path()).collect();
     assert_eq!(paths, [&stores[0], &stores[3], &stores[2], &stores[1]]);
-    let expected = "error: object directory /nonexistent/objects does not exist; check .git/objects/info/alternates\n";
-    assert_eq!(texts(odb.notices()), expected);
+    assert_eq!(texts(odb.notices()), "error: unable to normalize alternate object path: /nonexistent/objects\n");
+
+    fixture.environment.set("GIT_ALTERNATE_OBJECT_DIRECTORIES", "one:gone");
+    let refs = Refs::open(&fixture.repository).unwrap();
+    let below = fixture.root().join("three");
+    let odb = Odb::open(&fixture.repository, &fixture.environment, &below, &refs).unwrap();
+    assert_eq!(odb.stores[1].path, stores[1], "relative to the root of the worktree");
+    let gone = fixture.root().join("gone");
+    let expected = "does not exist; check .git/objects/info/alternates";
+    assert_eq!(texts(odb.notices()), format!("error: object directory {} {expected}\n", gone.display()));
 }
 
 #[test]

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::stat::Changes;
 use super::{Entry, Index, Settings, Stage, Stat, entry_mode};
+use crate::config::Config;
 use crate::convert::{Converter, Staged};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
@@ -25,6 +26,7 @@ use crate::{Error, Result};
 pub struct Worktree<'a> {
     /// `None` in a bare repository, where every file is missing.
     root: Option<&'a Path>,
+    config: &'a Config,
     settings: Settings,
     converter: Converter,
     odb: &'a Odb,
@@ -47,6 +49,7 @@ impl<'a> Worktree<'a> {
         let root = repository.work_tree.as_deref();
         Ok(Self {
             root,
+            config,
             settings: Settings::from_config(config)?,
             converter: Converter::load(environment, config, Some(repository), odb.notices())?,
             odb,
@@ -129,6 +132,7 @@ impl<'a> Worktree<'a> {
             return Ok(oid);
         }
         let data = if meta.is_file() {
+            self.config.big_file_threshold()?;
             let data = self.file(path).and_then(fs::read).map_err(|error| failed("open", &error))?;
             self.check_attributes_are_on_disk(index, path)?;
             let staged = Staged { index, odb: self.odb };

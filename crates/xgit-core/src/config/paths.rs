@@ -149,7 +149,7 @@ pub(super) fn is_readable(directory: &Path, name: &Path, denied: Denied) -> Resu
 }
 
 /// Upstream `strbuf_realpath`: free of symlinks; only the last part may be missing.
-pub(super) fn real_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn real_path(path: &Path) -> Result<PathBuf> {
     let error = match fs::canonicalize(path) {
         Ok(path) => return Ok(path),
         Err(error) => error,

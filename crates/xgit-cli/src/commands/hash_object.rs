@@ -147,6 +147,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
 
     let notices = odb.as_ref().map_or_else(Notices::default, |odb| odb.notices().clone());
     let session = Session {
+        config: &config,
         hash,
         type_name,
         writer,
@@ -228,6 +229,7 @@ fn hash_stdin_paths(context: &mut Context<'_>, session: &Session<'_>) -> Result<
 }
 
 struct Session<'a> {
+    config: &'a Config,
     hash: HashKind,
     type_name: Vec<u8>,
     writer: Option<loose::Writer<'a>>,
@@ -270,6 +272,9 @@ impl Session<'_> {
     ) -> Result<()> {
         let mut file = File::open(path).map_err(|error| xopen_error(path, &error))?;
         let object = self.object_kind()?;
+        if file.metadata().is_ok_and(|meta| meta.is_file()) {
+            self.config.big_file_threshold()?;
+        }
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(|error| read_error(path, &error))?;
         self.finish(context, object, data, attribute_path)

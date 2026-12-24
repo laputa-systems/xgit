@@ -68,17 +68,20 @@ impl Store {
     pub fn with_prefix(&self, prefix: &OidPrefix, found: &mut Vec<Oid>) -> ReadResult<()> {
         loose::with_prefix(&self.path, prefix, found)?;
         for slot in self.known()? {
-            let index = self.pack(&slot)?.index();
+            let Some(pack) = self.usable_pack(&slot)? else { continue };
+            let index = pack.index();
             found.extend(index.with_prefix(prefix).filter_map(|at| index.oid(at)));
         }
         Ok(())
     }
 
-    /// Appends every id as stored: loose files, then each pack front to back.
+    /// Appends every id as stored: loose files, then each pack front to back. A pack with a
+    /// damaged index is reported and left out.
     pub fn objects(&self, found: &mut Vec<Oid>) -> ReadResult<()> {
         loose::objects(&self.path, self.hash, found)?;
         for slot in self.known()? {
-            let index = self.pack(&slot)?.index();
+            let Some(pack) = self.usable_pack(&slot)? else { continue };
+            let index = pack.index();
             found.extend(index.by_offset()?.iter().filter_map(|&(_, at)| index.oid(at)));
         }
         Ok(())
@@ -173,29 +176,33 @@ impl Store {
         pack.as_ref().map_err(Clone::clone)
     }
 
+    /// `None` when the index is damaged, which is reported once.
+    fn usable_pack<'a>(&self, slot: &'a Slot) -> ReadResult<Option<&'a Pack>> {
+        match self.pack(slot) {
+            Ok(pack) => Ok(Some(pack)),
+            Err(ReadError::Corrupt(_)) => Ok(None),
+            Err(problem) => Err(problem),
+        }
+    }
+
     /// The usable packs of this store, with the sizes upstream counts.
     pub(super) fn local_packs(&self) -> ReadResult<Vec<PackFile>> {
         let mut found = Vec::new();
         for slot in self.known()? {
-            match self.pack(&slot) {
-                Ok(pack) => {
-                    let Ok(pack_meta) = fs::metadata(&slot.path) else { continue };
-                    if !pack_meta.is_file() {
-                        continue;
-                    }
-                    let index_path = slot.path.with_extension("idx");
-                    let Ok(index_meta) = fs::metadata(&index_path) else { continue };
-                    found.push(PackFile {
-                        path: slot.path.clone(),
-                        display: slot.display.clone(),
-                        objects: pack.index().len(),
-                        pack_size: pack_meta.len(),
-                        index_size: index_meta.len(),
-                    });
-                }
-                Err(ReadError::Corrupt(_)) => continue,
-                Err(problem) => return Err(problem),
+            let Some(pack) = self.usable_pack(&slot)? else { continue };
+            let Ok(pack_meta) = fs::metadata(&slot.path) else { continue };
+            if !pack_meta.is_file() {
+                continue;
             }
+            let index_path = slot.path.with_extension("idx");
+            let Ok(index_meta) = fs::metadata(&index_path) else { continue };
+            found.push(PackFile {
+                path: slot.path.clone(),
+                display: slot.display.clone(),
+                objects: pack.index().len(),
+                pack_size: pack_meta.len(),
+                index_size: index_meta.len(),
+            });
         }
         Ok(found)
     }

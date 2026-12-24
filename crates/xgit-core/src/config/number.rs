@@ -63,6 +63,14 @@ pub(super) fn parse_signed(value: &[u8], max: i64) -> Result<i64, NumberError> {
     Ok(number * factor)
 }
 
+/// Upstream `git_parse_ulong` where `unsigned long` has 64 bits. Values from 2^63 on are refused.
+pub(super) fn parse_unsigned(value: &[u8]) -> Result<u64, NumberError> {
+    if value.contains(&b'-') {
+        return Err(NumberError::InvalidUnit);
+    }
+    Ok(parse_signed(value, i64::MAX)?.cast_unsigned())
+}
+
 /// Upstream `git_parse_int`.
 pub(super) fn parse_int(value: &[u8]) -> Result<i64, NumberError> {
     parse_signed(value, i64::from(i32::MAX))
@@ -110,6 +118,12 @@ mod tests {
         assert_eq!(parse_int(b"2g"), Err(NumberError::OutOfRange));
         assert_eq!(parse_int(b"-2147483648"), Ok(-2_147_483_648));
         assert_eq!(parse_int(b"-2097153k"), Err(NumberError::OutOfRange));
+    }
+
+    #[test]
+    fn sizes_have_no_sign() {
+        assert_eq!(parse_unsigned(b"2m"), Ok(2 << 20));
+        assert_eq!(parse_unsigned(b"-1"), Err(NumberError::InvalidUnit));
     }
 
     #[test]

@@ -62,6 +62,11 @@ pub(super) fn integer(key: &[u8], value: &[u8], origin: Option<&Origin>, max: i6
     number::parse_signed(value, max).map_err(|reason| bad_number(key, value, origin, reason))
 }
 
+/// Upstream `git_config_ulong`.
+pub(super) fn size(key: &[u8], value: &[u8], origin: &Origin) -> Result<u64> {
+    number::parse_unsigned(value).map_err(|reason| bad_number(key, value, Some(origin), reason))
+}
+
 /// Upstream `die_bad_number`.
 fn bad_number(key: &[u8], value: &[u8], origin: Option<&Origin>, reason: NumberError) -> Error {
     let place = match origin {
