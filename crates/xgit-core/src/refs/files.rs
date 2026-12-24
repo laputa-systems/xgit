@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use crate::error::message;
 use crate::oid::{HashKind, Oid};
+use crate::reflog::Reflog;
 use crate::{Error, Result};
 
 use super::name::{self, Owner};
@@ -38,7 +39,7 @@ impl Stamp {
     }
 }
 
-fn is_missing(error: &io::Error) -> bool {
+pub(super) fn is_missing(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
@@ -183,10 +184,10 @@ impl Backend for Files {
         Ok(found)
     }
 
-    fn read_log(&self, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn read_log(&self, name: &[u8]) -> Result<Option<Reflog>> {
         let path = self.path("logs", name);
         match fs::read(&path) {
-            Ok(text) => Ok(Some(text)),
+            Ok(text) => Ok(Some(Reflog::parse(&text, self.hash))),
             Err(e) if is_missing(&e) || e.kind() == ErrorKind::IsADirectory => Ok(None),
             Err(e) => Err(Error::io("unable to read reflog", &path, &e)),
         }
@@ -194,7 +195,7 @@ impl Backend for Files {
 }
 
 /// The content of a loose ref, or of a file such as `FETCH_HEAD` that starts with an id.
-fn parse_loose(text: &[u8], hash: HashKind) -> Target {
+pub(super) fn parse_loose(text: &[u8], hash: HashKind) -> Target {
     let text = text.trim_ascii_end();
     if let Some(name) = text.strip_prefix(b"ref:") {
         return Target::Symbolic(name.trim_ascii_start().to_vec());

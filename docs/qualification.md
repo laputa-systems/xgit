@@ -12,6 +12,42 @@ The upstream `t/` suite runs today through `tools/conform`; [coordinating](coord
 - Consumer: run usr subagent bridge/retire/CI-campaign/sync/swarm/git hooks and Niceforge Git/hosting/recovery fixture tests with xgit explicitly selected. Laputa Git package proof, SSH integration and representative buildlib/git-fetch consumers; use isolated copies of actual repos. More consumers from census; no skipped dynamic sites labeled complete. Dependency callers that embed libgit2 are separate migration, not magically fixed by replacing CLI.
 - Safety: interrupted ref/index/pack/checkout/GC operations and concurrent processes; no lost updates, no foreign lock removal, no untracked overwrite, no destructive cleanup outside requested paths, no escaping repository/checkout roots. Verify refs transaction CAS and reflog ordering, bounded object processing and fsck/quarantine policy. Test symlink/casefold hazards, trust/config scope and disabled hooks, no implicit network reads when requested, transport certificate checks. Unsupported feature preflight must not mutate anything. Keep unsafe limited to OS ABI with safety contracts. Test Git 3.0 preview profiles for SHA-256/reftable/main defaults, explicit bare discovery, config/CLI overrides and documented removals; mixed 2.x/3.x repository interoperability. Formal proof pilot (Lean) on delta bounds, ref transaction model, ancestry and CoW isolation only if it strengthens executable invariants; distinguish proof from tests.
 
+## Isolation of pure runs
+
+`conform run --pure` proves that no other Git did the work. Before it runs a script, and in
+`conform self-check`, conform delegates to every other Git it can name: each `git` on `PATH`, the
+oracle build and, on Linux, every Git file in the system directories. It refuses to run if one
+attempt succeeds, if the isolation cannot be set up, or if the same attempt does not succeed without
+isolation, because then the check proves nothing. `conform self-check --unconfined` leaves the
+isolation out and must fail; no graded run accepts that option.
+
+| | macOS | Linux |
+|---|---|---|
+| Mechanism | `sandbox-exec` policy | `/usr/bin/bwrap`: a mount namespace inside a user namespace, no capabilities, no new privileges |
+| Another Git | cannot be started under the names `git`, `git-*` and `scalar` | is absent or masked: it can be neither started nor read |
+| Visible | everything | the system directories, the parts of the oracle tree that the suite reads, the subject, the native scripts and the scratch directory, which alone is writable besides `/tmp` and `/dev` |
+| Test helpers | `t/helper` | `t/helper` |
+
+Limits: `test-tool` contains upstream code and stays reachable on both. macOS does not stop reading,
+nor a Git under another name. Linux finds Gits in system directories by name (`git`, `git-*`,
+`scalar`, `libgit2*`, `git-core/`), so a renamed one there would be missed; the pinned image has none.
+
+## Linux
+
+`make linux` runs conform in a container over this worktree's files, uncommitted ones included. It
+needs Docker with user namespaces and builds the pinned oracle and xgit for musl on first use.
+
+```sh
+make linux LINUX_RUN=self-check
+make linux LINUX_RUN='run --pure t1006'
+make linux LINUX_RUN=baseline            # coordinator only
+```
+
+`tools/linux/Dockerfile` pins the image and packages. The volume `xgit-linux-ARCH` holds all state;
+remove it after changing how the oracle is built. Scores named `*.linux-*` are written back to
+`conformance/`. `LINUX_CPUS` (default 6) bounds the container, whose script slots are its own and not
+the pool that macOS runs share.
+
 ## Correctness gate (G6)
 
 100% of admitted feature ledger cases and selected upstream tests must pass on applicable targets, including every required product and fleet caller workflow, 2.98/3.0-preview profile, and actual 3.0 if released. No unimplemented required cases, unexpected skips, incorrect output or state, data loss, resource-safety violations, known correctness blockers, or performance-motivated semantic approximations. Explicit out-of-scope dispositions are not failures but require census evidence. Do not benchmark, profile for optimization, tune concurrency or choose donors by performance before G6 closes. Native CoW sharing and integrity, format read/write, bounded processing and concurrency safety remain required correctness properties, not performance optimization. Donor-reported test passes do not count.

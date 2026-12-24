@@ -77,8 +77,8 @@ which needs every command.
 
 A routed run cannot see everything. Aliases and commands without a name go to the oracle until the
 pure run, and a case can pass because xgit was never called. The pure run is the only proof; it denies
-execution of every other Git with the macOS sandbox and refuses to run on Linux until that has an
-equivalent.
+every other Git to the subject and checks that first; [qualification](qualification.md) says how, and
+how to run it on Linux.
 
 ## When it stalls
 

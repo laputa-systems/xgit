@@ -39,6 +39,8 @@ pub struct Opt<Id> {
     pub mode: bool,
     /// A heading in the usage text rather than an option.
     group: bool,
+    /// Shown after the name of an option whose arguments the command takes from the words.
+    shown: Option<&'static str>,
 }
 
 #[allow(dead_code, reason = "upstream option attributes, available to every command")]
@@ -57,6 +59,7 @@ impl<Id> Opt<Id> {
             hidden: false,
             mode: false,
             group: false,
+            shown: None,
         }
     }
 
@@ -73,6 +76,13 @@ impl<Id> Opt<Id> {
 
     pub const fn may_take(mut self, placeholder: &'static str) -> Self {
         self.argument = Argument::Optional(placeholder);
+        self
+    }
+
+    /// Names arguments that the parser does not read: the command takes them with
+    /// [`Steps::take`]. Upstream low-level callbacks with a `PARSE_OPT_NOARG` option.
+    pub const fn shows(mut self, placeholder: &'static str) -> Self {
+        self.shown = Some(placeholder);
         self
     }
 
@@ -139,57 +149,40 @@ enum Lookup<'a, Id> {
 
 impl<Id: Copy + PartialEq> Syntax<Id> {
     pub fn parse(&self, environment: &Environment, arguments: &[OsString]) -> Result<Parsed<Id>> {
-        debug_assert!(self.names_are_unique(), "an option name is declared twice");
-        let mut parser = Parser {
-            syntax: self,
-            words: arguments,
-            parsed: Parsed { events: Vec::new(), arguments: Vec::new() },
-            mode: None,
-        };
-        let no_abbreviations = environment.flag("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS", false)?;
-        let alone = arguments.len() == 1;
-        while let Some((word, rest)) = parser.words.split_first() {
-            let bytes = word.as_bytes();
-            if bytes.first() != Some(&b'-') || bytes.len() == 1 {
-                if self.rules.stop_at_non_option {
-                    break;
+        let mut parser = self.parser(environment, arguments)?;
+        loop {
+            match parser.advance()? {
+                Advance::Option => {}
+                Advance::Word(word) if !self.rules.stop_at_non_option => {
+                    parser.parsed.arguments.push(word.clone());
+                    parser.words = &parser.words[1..];
                 }
-                parser.parsed.arguments.push(word.clone());
-                parser.words = rest;
-                continue;
-            }
-            if alone && word == "-h" {
-                return Err(self.help(false));
-            }
-            if alone && (word == "--git-completion-helper" || word == "--git-completion-helper-all") {
-                return Err(Error::unsupported(word.as_bytes()));
-            }
-            if word == "--" {
-                if !self.rules.keep_dashdash {
-                    parser.words = rest;
-                }
-                break;
-            }
-            if word == "--end-of-options" {
-                if !self.rules.keep_unknown {
-                    parser.words = rest;
-                }
-                break;
-            }
-            if word == "--help" || word == "--help-all" {
-                return Err(self.help(word == "--help-all"));
-            }
-            parser.words = rest;
-            let known = match bytes.strip_prefix(b"--") {
-                Some(name) => parser.long(name, no_abbreviations)?,
-                None => parser.short(&bytes[1..])?,
-            };
-            if !known {
-                parser.parsed.arguments.push(word.clone());
+                Advance::Word(_) | Advance::End => break,
             }
         }
         parser.parsed.arguments.extend_from_slice(parser.words);
         Ok(parser.parsed)
+    }
+
+    /// Parses one option or argument at a time, for a command that acts on each before it looks
+    /// at the next. Upstream `parse_options_step` in a loop of the command's own.
+    pub fn steps<'a>(&'a self, environment: &Environment, arguments: &'a [OsString]) -> Result<Steps<'a, Id>> {
+        let mut parser = self.parser(environment, arguments)?;
+        parser.reports_unknown = unknown_in_steps;
+        Ok(Steps { parser, only_arguments: false })
+    }
+
+    fn parser<'a>(&'a self, environment: &Environment, arguments: &'a [OsString]) -> Result<Parser<'a, Id>> {
+        debug_assert!(self.names_are_unique(), "an option name is declared twice");
+        Ok(Parser {
+            syntax: self,
+            words: arguments,
+            parsed: Parsed { events: Vec::new(), arguments: Vec::new() },
+            mode: None,
+            alone: arguments.len() == 1,
+            no_abbreviations: environment.flag("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS", false)?,
+            reports_unknown: unknown,
+        })
     }
 
     fn names_are_unique(&self) -> bool {
@@ -274,6 +267,10 @@ impl<Id: Copy + PartialEq> Syntax<Id> {
         }
         let literal = |text: &str| text.contains(['(', ')', '<', '>', '[', ']', '|']);
         let placeholder = |text: &str| if literal(text) { text.to_owned() } else { format!("<{text}>") };
+        if let Some(shown) = option.shown {
+            flag.push(' ');
+            flag.push_str(shown);
+        }
         flag.push_str(&match option.argument {
             Argument::None => String::new(),
             Argument::Required(text) => format!(" {}", placeholder(text)),
@@ -362,22 +359,134 @@ struct Parser<'a, Id: 'static> {
     parsed: Parsed<Id>,
     /// The mode switch seen so far and how the user wrote it.
     mode: Option<(Id, String)>,
+    /// Whether the command line is a single word.
+    alone: bool,
+    no_abbreviations: bool,
+    reports_unknown: fn(Unknown<'_>) -> Vec<u8>,
 }
 
-impl<Id: Copy + PartialEq> Parser<'_, Id> {
-    fn long(&mut self, argument: &[u8], no_abbreviations: bool) -> Result<bool> {
+/// An option that the table does not have.
+enum Unknown<'a> {
+    Long(&'a [u8]),
+    Short(char),
+}
+
+fn unknown(option: Unknown<'_>) -> Vec<u8> {
+    match option {
+        Unknown::Long(name) => message([&"unknown option `" as _, &name as _, &"'" as _]),
+        Unknown::Short(letter) => format!("unknown switch `{letter}'").into_bytes(),
+    }
+}
+
+/// Upstream commands with a loop of their own word this themselves.
+fn unknown_in_steps(option: Unknown<'_>) -> Vec<u8> {
+    match option {
+        Unknown::Long(name) => message([&"unknown option '" as _, &name as _, &"'" as _]),
+        Unknown::Short(letter) => format!("unknown switch '{letter}'").into_bytes(),
+    }
+}
+
+/// What the parser found at the front of the words.
+enum Advance<'a> {
+    /// Options, which it took and recorded.
+    Option,
+    /// Another word, which is still there.
+    Word(&'a OsString),
+    /// Everything left is an argument.
+    End,
+}
+
+/// One part of a command line, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step<Id> {
+    Option(Event<Id>),
+    Argument(OsString),
+}
+
+/// The rest of a command line that is parsed step by step.
+pub struct Steps<'a, Id: 'static> {
+    parser: Parser<'a, Id>,
+    only_arguments: bool,
+}
+
+impl<'a, Id: Copy + PartialEq> Steps<'a, Id> {
+    /// The next option or argument; `None` at the end.
+    pub fn step(&mut self) -> Result<Option<Step<Id>>> {
+        while !self.only_arguments && self.parser.parsed.events.is_empty() {
+            match self.parser.advance()? {
+                Advance::Option => {}
+                Advance::Word(_) => break,
+                Advance::End => self.only_arguments = true,
+            }
+        }
+        if !self.parser.parsed.events.is_empty() {
+            return Ok(Some(Step::Option(self.parser.parsed.events.remove(0))));
+        }
+        Ok(self.take(1).first().cloned().map(Step::Argument))
+    }
+
+    /// The words after the current one.
+    pub fn rest(&self) -> &'a [OsString] {
+        self.parser.words
+    }
+
+    /// Takes up to `count` words, whatever they look like.
+    pub fn take(&mut self, count: usize) -> &'a [OsString] {
+        let (taken, rest) = self.parser.words.split_at(count.min(self.parser.words.len()));
+        self.parser.words = rest;
+        taken
+    }
+}
+
+impl<'a, Id: Copy + PartialEq> Parser<'a, Id> {
+    fn advance(&mut self) -> Result<Advance<'a>> {
+        let rules = self.syntax.rules;
+        let Some((word, rest)) = self.words.split_first() else { return Ok(Advance::End) };
+        let bytes = word.as_bytes();
+        if bytes.first() != Some(&b'-') || bytes.len() == 1 {
+            return Ok(Advance::Word(word));
+        }
+        if self.alone && word == "-h" {
+            return Err(self.syntax.help(false));
+        }
+        if self.alone && (word == "--git-completion-helper" || word == "--git-completion-helper-all") {
+            return Err(Error::unsupported(word.as_bytes()));
+        }
+        if word == "--" {
+            if !rules.keep_dashdash {
+                self.words = rest;
+            }
+            return Ok(Advance::End);
+        }
+        if word == "--end-of-options" {
+            if !rules.keep_unknown {
+                self.words = rest;
+            }
+            return Ok(Advance::End);
+        }
+        if word == "--help" || word == "--help-all" {
+            return Err(self.syntax.help(word == "--help-all"));
+        }
+        self.words = rest;
+        let known = match bytes.strip_prefix(b"--") {
+            Some(name) => self.long(name)?,
+            None => self.short(&bytes[1..])?,
+        };
+        if !known {
+            self.parsed.arguments.push(word.clone());
+        }
+        Ok(Advance::Option)
+    }
+
+    fn long(&mut self, argument: &[u8]) -> Result<bool> {
         let syntax = self.syntax;
         let (option, spelling, value) = match syntax.look_up(argument) {
             Lookup::Match(option, spelling, value) => (option, spelling, value),
             Lookup::Unknown if syntax.rules.keep_unknown => return Ok(false),
             Lookup::Unknown => {
-                return Err(syntax.misuse(Some(&message([
-                    &"unknown option `" as _,
-                    &argument as _,
-                    &"'" as _,
-                ]))));
+                return Err(syntax.misuse(Some(&(self.reports_unknown)(Unknown::Long(argument)))));
             }
-            Lookup::Abbreviated(..) | Lookup::Ambiguous(..) if no_abbreviations => {
+            Lookup::Abbreviated(..) | Lookup::Ambiguous(..) if self.no_abbreviations => {
                 let name = argument.split(|&byte| byte == b'=').next().unwrap_or_default();
                 return Err(Error::Fatal(message([
                     &"disallowed abbreviated or ambiguous option '" as _,
@@ -424,7 +533,7 @@ impl<Id: Copy + PartialEq> Parser<'_, Id> {
                     return Ok(true);
                 }
                 return Err(syntax.misuse(Some(&if letter.is_ascii() {
-                    format!("unknown switch `{}'", letter as char).into_bytes()
+                    (self.reports_unknown)(Unknown::Short(letter.into()))
                 } else {
                     message([&"unknown non-ascii option in string: `-" as _, &bundle as _, &"'" as _])
                 })));
@@ -540,6 +649,16 @@ pub fn integer(name: &str, value: &OsStr) -> Result<i64> {
         .ok_or_else(|| only_error(format!("{name} expects an integer value with an optional k/m/g suffix")))
 }
 
+/// Like [`integer`], for an option that upstream stores in an `int`. `None` is a negated option.
+pub fn small_integer(name: &str, value: Option<&OsStr>) -> Result<i32> {
+    let Some(value) = value else { return Ok(0) };
+    let number = integer(name, value)?;
+    i32::try_from(number).map_err(|_| {
+        let text = value.to_string_lossy();
+        only_error(format!("value {text} for {name} not in range [{},{}]", i32::MIN, i32::MAX))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +746,44 @@ mod tests {
         assert_eq!(failure(&["-m"]), "error: switch `m' requires a value\n");
         assert_eq!(events(&["-all"]).len(), 3);
         assert_eq!(failure(&["-depth"]), "error: did you mean `--depth` (with two dashes)?\n");
+    }
+
+    #[test]
+    fn steps_interleave_and_let_the_command_take_words() {
+        let words: Vec<OsString> = ["-an", "x", "--all", "-l", "--no-all", "y", "-", "--", "-a"].map(Into::into).into();
+        let option = |id, negated| Some(Step::Option(Event { id, negated, value: None }));
+        let argument = |word: &str| Some(Step::Argument(word.into()));
+        let mut steps = SYNTAX.steps(&Environment::default(), &words).unwrap();
+        assert_eq!(steps.step().unwrap(), option(Id::All, false));
+        assert_eq!(steps.step().unwrap(), option(Id::NoCheck, false));
+        assert_eq!(steps.step().unwrap(), argument("x"));
+        assert_eq!(steps.step().unwrap(), option(Id::All, false));
+        assert_eq!(steps.take(2), ["-l", "--no-all"]);
+        assert_eq!(steps.rest().len(), 4);
+        for expected in ["y", "-", "-a"] {
+            assert_eq!(steps.step().unwrap(), argument(expected));
+        }
+        assert_eq!(steps.step().unwrap(), None);
+        assert_eq!(steps.take(1).len(), 0);
+    }
+
+    #[test]
+    fn steps_fail_only_when_they_reach_the_mistake() {
+        for (word, expected) in [("--bogus", "error: unknown option 'bogus'\n"), ("-X", "error: unknown switch 'X'\n")] {
+            let words: Vec<OsString> = ["x".into(), word.into()].into();
+            let mut steps = SYNTAX.steps(&Environment::default(), &words).unwrap();
+            assert!(steps.step().is_ok());
+            let Err(Error::Usage { text, requested: false }) = steps.step() else { panic!("{word} was accepted") };
+            assert!(text.starts_with(format!("{expected}usage: git demo").as_bytes()));
+        }
+    }
+
+    #[test]
+    fn integers_have_the_range_of_an_int() {
+        let read = |text: &str| small_integer("option `depth'", Some(OsStr::new(text)));
+        assert_eq!((read("-2k"), small_integer("", None)), (Ok(-2048), Ok(0)));
+        let text = "error: value 3g for option `depth' not in range [-2147483648,2147483647]\n";
+        assert_eq!(read("3g"), Err(Error::Usage { text: text.into(), requested: false }));
     }
 
     #[test]

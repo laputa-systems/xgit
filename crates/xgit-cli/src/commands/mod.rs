@@ -1,7 +1,7 @@
 //! One module per command. Adding a command is one `mod` line and one table row, both in
 //! alphabetical order.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 use xgit_core::Result;
 
@@ -10,10 +10,12 @@ use crate::context::Context;
 mod check_mailmap;
 mod check_ref_format;
 mod cat_file;
+mod config;
 mod count_objects;
 mod commit_tree;
 mod get_tar_commit_id;
 mod hash_object;
+mod index_pack;
 mod mktag;
 mod mktree;
 mod ls_tree;
@@ -21,6 +23,7 @@ mod prune_packed;
 mod sh_i18n_envsubst;
 mod show_index;
 mod stripspace;
+mod update_index;
 mod unpack_file;
 mod var;
 mod url_parse;
@@ -35,10 +38,12 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("check-mailmap", check_mailmap::run),
     ("check-ref-format", check_ref_format::run),
     ("cat-file", cat_file::run),
+    ("config", config::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
+    ("index-pack", index_pack::run),
     ("mktag", mktag::run),
     ("mktree", mktree::run),
     ("ls-tree", ls_tree::run),
@@ -46,6 +51,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
     ("stripspace", stripspace::run),
+    ("update-index", update_index::run),
     ("unpack-file", unpack_file::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
@@ -55,3 +61,42 @@ pub const COMMANDS: &[(&str, Run)] = &[
 /// Commands upstream has and xgit does not yet: they get a refusal instead of
 /// "not a git command".
 pub const UPSTREAM: &str = include_str!("upstream.txt");
+
+/// How upstream looks for a repository before it runs a command. Traces depend on it: they
+/// name the command after the repository, or not at all if that is what fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setup {
+    /// The command itself decides whether it needs one.
+    Later,
+    Optional,
+    Required,
+    WorkTree,
+}
+
+const OPTIONAL: &str = "\
+    apply archive bugreport bundle column config credential diagnose difftool for-each-repo grep \
+    hook index-pack interpret-trailers ls-remote mailinfo merge-file patch-id shortlog show-index \
+    var";
+
+const REQUIRED: &str = "\
+    annotate backfill bisect blame branch cat-file check-attr check-mailmap cherry commit-graph \
+    commit-tree count-objects describe diff-index diff-pairs diff-tree fast-export fast-import \
+    fetch fetch-pack fmt-merge-msg for-each-ref format-patch format-rev fsck fsck-objects \
+    fsmonitor--daemon gc history last-modified log ls-files ls-tree maintenance merge-base \
+    merge-index merge-ours merge-tree mktag mktree multi-pack-index name-rev notes pack-objects \
+    pack-redundant pack-refs pickaxe prune prune-packed push range-diff read-tree reflog refs \
+    remote repack replace replay repo rerere reset rev-list rm send-pack show show-branch show-ref \
+    sparse-checkout submodule--helper symbolic-ref tag unpack-file unpack-objects update-index \
+    update-ref update-server-info verify-commit verify-tag whatchanged worktree write-tree";
+
+const WORK_TREE: &str = "\
+    add am check-ignore checkout checkout--worker checkout-index cherry-pick clean commit \
+    diff-files merge merge-recursive merge-recursive-ours merge-recursive-theirs merge-subtree mv \
+    pull rebase restore revert stage stash status switch";
+
+/// The flags in upstream's command table, `git.c`.
+pub fn setup(name: &OsStr) -> Setup {
+    let lists = [(OPTIONAL, Setup::Optional), (REQUIRED, Setup::Required), (WORK_TREE, Setup::WorkTree)];
+    let found = lists.into_iter().find(|(list, _)| list.split(' ').any(|command| name == command));
+    found.map_or(Setup::Later, |(_, setup)| setup)
+}

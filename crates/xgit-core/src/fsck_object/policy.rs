@@ -1,8 +1,11 @@
 //! fsck message ids, their default severities, and configuration overrides.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
-use crate::config::{parse_integer, Config, Entry};
+use crate::config::{parse_integer, Config};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::oid::{HashKind, Oid};
@@ -138,6 +141,7 @@ message_ids!(
 #[derive(Clone, Debug)]
 pub struct Options {
     hash: HashKind,
+    strict: bool,
     levels: Vec<MsgType>,
     skip_oids: HashSet<Oid>,
     max_tree_entry_len: usize,
@@ -158,12 +162,17 @@ impl Options {
                 }
             })
             .collect();
-        Self { hash, levels, skip_oids: HashSet::new(), max_tree_entry_len: 4096 }
+        Self { hash, strict, levels, skip_oids: HashSet::new(), max_tree_entry_len: 4096 }
     }
 
     /// The repository's object id width.
     pub fn hash(&self) -> HashKind {
         self.hash
+    }
+
+    /// Whether default warnings are errors.
+    pub fn strict(&self) -> bool {
+        self.strict
     }
 
     /// The tree-entry name limit configured through `largePathname`.
@@ -203,47 +212,69 @@ impl Options {
         for entry in config.entries() {
             let Some(rest) = entry.key.strip_prefix(prefix.as_bytes()) else { continue };
             if rest == b"skiplist" {
-                self.load_skip_list(entry, environment)?;
+                if let Some(path) = entry.path(environment)? {
+                    self.load_skip_list(&path)?;
+                }
                 continue;
             }
-            let id = MsgId::from_config_name(rest).ok_or_else(|| {
-                let mut text = b"Unhandled message id: ".to_vec();
-                text.extend_from_slice(rest);
-                Error::Fatal(text)
-            })?;
-            let value = entry.string()?.to_vec();
-            let value = if id == MsgId::LargePathname
-                && let Some(colon) = value.iter().position(|&byte| byte == b':')
-            {
-                let size = &value[colon + 1..];
-                let parsed = parse_integer(size)
-                    .filter(|size| *size >= 0)
-                    .and_then(|size| usize::try_from(size).ok())
-                    .ok_or_else(|| {
-                        Error::fatal(message([&"unable to parse max tree entry len: " as _, &size as _]))
-                    })?;
-                self.max_tree_entry_len = parsed;
-                value[..colon].to_vec()
-            } else {
-                value
-            };
-            let msg_type = parse_msg_type(&value)?;
-            if msg_type != MsgType::Error && id.default_type() == MsgType::Fatal {
-                return Err(Error::fatal(message([
-                    &"Cannot demote " as _,
-                    &rest as _,
-                    &" to " as _,
-                    &value as _,
-                ])));
-            }
-            self.set_msg_type(id, msg_type);
+            let id = message_id(rest)?;
+            self.set_from_text(id, rest, entry.string()?)?;
         }
         Ok(())
     }
 
-    fn load_skip_list(&mut self, entry: &Entry, environment: &Environment) -> Result<()> {
-        let path = entry.path(environment)?;
-        let path = path.as_path();
+    /// Applies a list such as `badDate=ignore,skipList=path` from a command line, as upstream
+    /// `fsck_set_msg_types` does.
+    ///
+    /// # Errors
+    ///
+    /// Fails for unknown ids and types, a fatal id made less than an error, and a skip list
+    /// that cannot be read.
+    pub fn set_msg_types(&mut self, list: &[u8]) -> Result<()> {
+        for item in list.split(|byte| b" ,|".contains(byte)).filter(|item| !item.is_empty()) {
+            let end = item.iter().position(|byte| b"=:".contains(byte)).unwrap_or(item.len());
+            let name = item[..end].to_ascii_lowercase();
+            let value = item.get(end + 1..);
+            if name == b"skiplist" {
+                let path = value.ok_or_else(|| Error::fatal("skiplist requires a path"))?;
+                self.load_skip_list(Path::new(OsStr::from_bytes(path)))?;
+                continue;
+            }
+            let Some(value) = value else {
+                return Err(Error::Fatal(message([&"Missing '=': '" as _, &name as _, &"'" as _])));
+            };
+            let id = message_id(&name)?;
+            self.set_from_text(id, &name, value)?;
+        }
+        Ok(())
+    }
+
+    /// Upstream `fsck_set_msg_type`. `name` is the id as the user wrote it.
+    fn set_from_text(&mut self, id: MsgId, name: &[u8], mut value: &[u8]) -> Result<()> {
+        if id == MsgId::LargePathname
+            && let Some(colon) = value.iter().position(|&byte| byte == b':')
+        {
+            let size = &value[colon + 1..];
+            self.max_tree_entry_len =
+                parse_integer(size).and_then(|size| usize::try_from(size).ok()).ok_or_else(|| {
+                    Error::fatal(message([&"unable to parse max tree entry len: " as _, &size as _]))
+                })?;
+            value = &value[..colon];
+        }
+        let msg_type = parse_msg_type(value)?;
+        if msg_type != MsgType::Error && id.default_type() == MsgType::Fatal {
+            return Err(Error::fatal(message([
+                &"Cannot demote " as _,
+                &name as _,
+                &" to " as _,
+                &value as _,
+            ])));
+        }
+        self.set_msg_type(id, msg_type);
+        Ok(())
+    }
+
+    fn load_skip_list(&mut self, path: &Path) -> Result<()> {
         let bytes = std::fs::read(path).map_err(|_| {
             Error::fatal(message([&"could not open object name list: " as _, &path as _]))
         })?;
@@ -266,6 +297,11 @@ impl Options {
         }
         Ok(())
     }
+}
+
+fn message_id(name: &[u8]) -> Result<MsgId> {
+    MsgId::from_config_name(name)
+        .ok_or_else(|| Error::Fatal(message([&"Unhandled message id: " as _, &name as _])))
 }
 
 fn parse_msg_type(value: &[u8]) -> Result<MsgType> {
@@ -333,6 +369,32 @@ mod tests {
         assert_eq!(options.effective_type(MsgId::ExtraHeaderEntry), Some(MsgType::Warn));
         assert_eq!(options.effective_type(MsgId::BadEmail), None);
         assert_eq!(options.msg_type(MsgId::ExtraHeaderEntry), MsgType::Warn);
+    }
+
+    #[test]
+    fn command_line_lists_set_types_and_skip_lists() {
+        let scratch = crate::odb::tests::Scratch::new("fsck-list");
+        let skip = scratch.path().join("skip");
+        let oid = "1".repeat(40);
+        std::fs::write(&skip, format!("# comment\n\n{oid} # why\n")).unwrap();
+        let mut options = Options::new(HashKind::Sha1, true);
+        let list = format!("BADDATE=warn, badEmail:ignore|largePathname=ignore:7,skipList={}", skip.display());
+        options.set_msg_types(list.as_bytes()).unwrap();
+        assert_eq!(options.msg_type(MsgId::BadDate), MsgType::Warn);
+        assert_eq!(options.msg_type(MsgId::BadEmail), MsgType::Ignore);
+        assert_eq!((options.msg_type(MsgId::LargePathname), options.max_tree_entry_len()), (MsgType::Ignore, 7));
+        assert!(options.skipped(Oid::from_hex(HashKind::Sha1, oid.as_bytes()).as_ref()));
+        for (list, text) in [
+            ("badDate", "Missing '=': 'baddate'"),
+            ("NoSuch=warn", "Unhandled message id: nosuch"),
+            ("badDate=loud", "Unknown fsck message type: 'loud'"),
+            ("nulInHeader=warn", "Cannot demote nulinheader to warn"),
+            ("skiplist", "skiplist requires a path"),
+            ("skiplist=/none/x", "could not open object name list: /none/x"),
+        ] {
+            assert_eq!(options.set_msg_types(list.as_bytes()), Err(Error::fatal(text)));
+        }
+        assert_eq!(options.set_msg_types(b""), Ok(()));
     }
 
     #[test]

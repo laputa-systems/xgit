@@ -1,24 +1,34 @@
 //! Reading refs: one name, by the short-name rules, or all below a prefix. Names are full names
 //! such as `refs/heads/main` or `HEAD` unless a function says otherwise.
 //!
-//! [`Refs`] hides the storage behind the `Backend` trait, where reftable and transactions will go.
+//! [`Refs`] hides the storage behind the `Backend` trait. Only the reftable backend can change
+//! refs so far.
 
 mod files;
 mod name;
 mod packed;
+mod reftable;
+mod transaction;
 
+use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::error::message;
+use crate::hooks;
 use crate::object::ObjectKind;
 use crate::odb::{Notices, Odb};
 use crate::oid::{HashKind, Oid};
-use crate::reflog::Reflog;
+use crate::permissions::Sharing;
+use crate::reflog::{Reflog, ReflogEntry};
 use crate::repository::{RefFormat, Repository};
 use crate::{Error, Result};
 
 #[doc(inline)]
 pub use name::candidates;
 pub(crate) use name::is_valid;
+#[doc(inline)]
+pub use transaction::{LogPolicy, NewValue, OldValue, RefUpdate, SymbolicPolicy, UpdateContext};
+use transaction::Change;
 
 /// How many symbolic refs may follow each other.
 const MAX_SYMBOLIC_DEPTH: usize = 5;
@@ -86,8 +96,122 @@ pub(crate) trait Backend {
     fn read(&self, name: &[u8]) -> Result<Option<Target>>;
     /// Every ref below `refs/` whose name starts with `prefix`, sorted by name.
     fn list(&self, prefix: &[u8]) -> Result<Vec<Stored>>;
-    /// The text of a reflog in the files format.
-    fn read_log(&self, name: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn read_log(&self, name: &[u8]) -> Result<Option<Reflog>>;
+
+    /// Every name with a reflog, sorted.
+    fn log_names(&self) -> Result<Vec<Vec<u8>>> {
+        Err(Error::unsupported("listing reflogs in the files format"))
+    }
+
+    /// Makes all `changes` or, on an error before the first is stored, none. Each has its own
+    /// name, and `names` holds them all.
+    fn update(&self, _changes: Vec<Change>, _names: BTreeSet<Vec<u8>>, _context: &UpdateContext<'_>) -> Result<()> {
+        Err(files_are_read_only())
+    }
+
+    fn duplicate(&self, _change: Duplication<'_>, _context: &UpdateContext<'_>) -> Result<()> {
+        Err(files_are_read_only())
+    }
+
+    fn create_log(&self, _name: &[u8], _context: &UpdateContext<'_>) -> Result<()> {
+        Err(files_are_read_only())
+    }
+
+    fn delete_log(&self, _name: &[u8], _context: &UpdateContext<'_>) -> Result<()> {
+        Err(files_are_read_only())
+    }
+
+    fn expire_log(&self, _name: &[u8], _expiry: ReflogExpiry<'_>, _context: &UpdateContext<'_>) -> Result<()> {
+        Err(files_are_read_only())
+    }
+
+    fn optimize(&self, _effort: Effort, _context: &UpdateContext<'_>) -> Result<()> {
+        Err(files_are_read_only())
+    }
+
+    fn needs_optimizing(&self, _effort: Effort, _context: &UpdateContext<'_>) -> Result<bool> {
+        Err(files_are_read_only())
+    }
+}
+
+fn files_are_read_only() -> Error {
+    Error::unsupported("changing refs in the files format")
+}
+
+/// A ref that gets another name, or one more.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Duplication<'a> {
+    from: &'a [u8],
+    to: &'a [u8],
+    message: &'a [u8],
+    original: Original,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Original {
+    Keep,
+    Delete,
+}
+
+/// How to drop entries from one reflog.
+pub struct ReflogExpiry<'a> {
+    /// Whether to drop an entry. Asked from the oldest to the newest.
+    pub drops: &'a mut dyn FnMut(&ReflogEntry) -> bool,
+    /// Make each kept entry start where the kept one before it ends.
+    pub rewrite: bool,
+    /// Set the ref to what the newest kept entry says.
+    pub update_ref: bool,
+    /// Change nothing.
+    pub dry_run: bool,
+}
+
+impl fmt::Debug for ReflogExpiry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { drops: _, rewrite, update_ref, dry_run } = self;
+        f.debug_struct("ReflogExpiry")
+            .field("rewrite", rewrite)
+            .field("update_ref", update_ref)
+            .field("dry_run", dry_run)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How much `Refs::optimize` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    /// Everything there is to do.
+    Full,
+    /// What is worth its cost.
+    Auto,
+}
+
+/// Creates the empty ref storage of a new repository, without `HEAD`.
+pub fn create_storage(repository: &Repository) -> Result<()> {
+    match repository.format.refs {
+        RefFormat::Files => Err(files_are_read_only()),
+        RefFormat::Reftable => reftable::create(&repository.git_dir, Sharing::from_config(&repository.config)?),
+    }
+}
+
+fn read(backend: &dyn Backend, name: &[u8]) -> Result<Option<Target>> {
+    if name::is_valid(name) { backend.read(name) } else { Ok(None) }
+}
+
+/// Follows a ref whose own content is `first`.
+fn follow(backend: &dyn Backend, name: &[u8], first: Option<Target>) -> Result<Resolution> {
+    let mut name = name.to_vec();
+    let mut target = first;
+    for step in 0..MAX_SYMBOLIC_DEPTH {
+        match target {
+            Some(Target::Oid(oid)) => return Ok(Resolution::Found { name, oid }),
+            Some(Target::Broken) => return Ok(Resolution::Broken),
+            None if step == 0 => return Ok(Resolution::Missing),
+            None => return Ok(Resolution::Dangling),
+            Some(Target::Symbolic(next)) => name = next,
+        }
+        target = read(backend, &name)?;
+    }
+    Ok(Resolution::TooDeep)
 }
 
 /// The refs of one repository, as its current worktree sees them.
@@ -106,13 +230,12 @@ impl fmt::Debug for Refs {
 impl Refs {
     pub fn open(repository: &Repository) -> Result<Self> {
         let hash = repository.format.hash;
-        let backend = match repository.format.refs {
-            RefFormat::Files => {
-                files::Files::new(repository.git_dir.clone(), repository.common_dir.clone(), hash)
-            }
-            RefFormat::Reftable => return Err(Error::unsupported("reading refs from a reftable")),
+        let (git_dir, common_dir) = (repository.git_dir.clone(), repository.common_dir.clone());
+        let backend: Box<dyn Backend> = match repository.format.refs {
+            RefFormat::Files => Box::new(files::Files::new(git_dir, common_dir, hash)),
+            RefFormat::Reftable => Box::new(reftable::Reftable::new(&git_dir, &common_dir, hash)),
         };
-        Ok(Self { backend: Box::new(backend), hash, notices: Notices::default() })
+        Ok(Self { backend, hash, notices: Notices::default() })
     }
 
     /// Where reading refs, objects and names records its warnings.
@@ -122,29 +245,13 @@ impl Refs {
 
     /// Reads one ref without following it. `None` also for a name that cannot be a ref.
     pub fn read(&self, name: &[u8]) -> Result<Option<Target>> {
-        if name::is_valid(name) { self.backend.read(name) } else { Ok(None) }
+        read(&*self.backend, name)
     }
 
     /// Follows a ref to its object id.
     pub fn resolve(&self, name: &[u8]) -> Result<Resolution> {
         let first = self.read(name)?;
-        self.follow(name, first)
-    }
-
-    fn follow(&self, name: &[u8], first: Option<Target>) -> Result<Resolution> {
-        let mut name = name.to_vec();
-        let mut target = first;
-        for step in 0..MAX_SYMBOLIC_DEPTH {
-            match target {
-                Some(Target::Oid(oid)) => return Ok(Resolution::Found { name, oid }),
-                Some(Target::Broken) => return Ok(Resolution::Broken),
-                None if step == 0 => return Ok(Resolution::Missing),
-                None => return Ok(Resolution::Dangling),
-                Some(Target::Symbolic(next)) => name = next,
-            }
-            target = self.read(&name)?;
-        }
-        Ok(Resolution::TooDeep)
+        follow(&*self.backend, name, first)
     }
 
     /// The refs below `refs/` whose name starts with `prefix`, sorted by name. Refs that do not
@@ -158,7 +265,7 @@ impl Refs {
         let mut found = Vec::new();
         for Stored { name, target, peeled } in self.backend.list(prefix)? {
             let is_symbolic = matches!(target, Target::Symbolic(_));
-            let reference = match self.follow(&name, Some(target))? {
+            let reference = match follow(&*self.backend, &name, Some(target))? {
                 Resolution::Found { oid, .. } if oid.is_null() => Err(Unresolved { name, reason: Resolution::Broken }),
                 Resolution::Found { oid, .. } => Ok(Reference { name, oid, is_symbolic, peeled }),
                 reason => Err(Unresolved { name, reason }),
@@ -208,8 +315,89 @@ impl Refs {
         if !name::is_valid(name) {
             return Ok(None);
         }
-        Ok(self.backend.read_log(name)?.map(|text| Reflog::parse(&text, self.hash)))
+        self.backend.read_log(name)
     }
+
+    /// Every name with a reflog, sorted.
+    pub fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
+        self.backend.log_names()
+    }
+
+    /// Checks all updates before it makes any. Those that belong to different worktrees are not
+    /// made at one time: an error can leave some done. Upstream `ref_transaction_commit`.
+    pub fn update(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<()> {
+        if context.environment.get("GIT_QUARANTINE_PATH").is_some() {
+            return Err(Error::fatal("ref updates forbidden inside quarantine environment"));
+        }
+        hooks::refuse(context.repository, context.environment, "reference-transaction")?;
+        let changes = updates.into_iter().map(|update| transaction::check(update, context));
+        let changes: Vec<Change> = changes.collect::<Result<_>>()?;
+        let names = transaction::distinct_names(&changes)?;
+        self.backend.update(changes, names, context)
+    }
+
+    /// Renames a ref that is not symbolic, with its reflog. An existing `to` is replaced.
+    pub fn rename(&self, from: &[u8], to: &[u8], message: &[u8], context: &UpdateContext<'_>) -> Result<()> {
+        self.duplicate(from, to, message, Original::Delete, context)
+    }
+
+    /// Copies a ref that is not symbolic, with its reflog. An existing `to` is replaced.
+    pub fn copy(&self, from: &[u8], to: &[u8], message: &[u8], context: &UpdateContext<'_>) -> Result<()> {
+        self.duplicate(from, to, message, Original::Keep, context)
+    }
+
+    fn duplicate(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        message: &[u8],
+        original: Original,
+        context: &UpdateContext<'_>,
+    ) -> Result<()> {
+        existing(from)?;
+        writable(to)?;
+        let message = &transaction::normalize(message);
+        self.backend.duplicate(Duplication { from, to, message, original }, context)
+    }
+
+    /// Makes a reflog exist without entries. One that exists stays as it is.
+    pub fn create_reflog(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()> {
+        writable(name)?;
+        self.backend.create_log(name, context)
+    }
+
+    pub fn delete_reflog(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()> {
+        existing(name)?;
+        self.backend.delete_log(name, context)
+    }
+
+    /// Drops entries. The reflog goes on to exist when none is left.
+    pub fn expire_reflog(&self, name: &[u8], expiry: ReflogExpiry<'_>, context: &UpdateContext<'_>) -> Result<()> {
+        writable(name)?;
+        self.backend.expire_log(name, expiry, context)
+    }
+
+    /// Stores the refs of this worktree more compactly. Upstream `refs_optimize`.
+    pub fn optimize(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<()> {
+        self.backend.optimize(effort, context)
+    }
+
+    pub fn needs_optimizing(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<bool> {
+        self.backend.needs_optimizing(effort, context)
+    }
+}
+
+fn writable(name: &[u8]) -> Result<()> {
+    if name::is_valid(name) && !name::is_pseudo(name) { Ok(()) } else { Err(bad_name(name)) }
+}
+
+/// Names that only older versions of Git allowed can still be removed.
+fn existing(name: &[u8]) -> Result<()> {
+    if name::is_valid(name) || name::is_safe(name) { Ok(()) } else { Err(bad_name(name)) }
+}
+
+fn bad_name(name: &[u8]) -> Error {
+    Error::Fatal(message([&"refusing to update ref with bad name '" as _, &name as _, &"'" as _]))
 }
 
 #[cfg(test)]

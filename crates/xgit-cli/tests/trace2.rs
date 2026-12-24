@@ -1,0 +1,293 @@
+//! Traces of whole commands. The expected lines are what upstream Git 2.98.0 prints for the same
+//! command, without `cmd_ancestry`, with times, process ids and the program name masked.
+#![expect(clippy::unwrap_used, reason = "helpers of tests may panic like the tests")]
+
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_xgit");
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Fixture {
+    /// A directory with an empty repository in `work` and a home beside it.
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("xgit-cli-trace2-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git = root.join("work/.git");
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::create_dir(root.join("home")).unwrap();
+        Self { root: std::fs::canonicalize(root).unwrap() }
+    }
+
+    fn command(&self, words: &[&str]) -> Command {
+        let mut command = Command::new(PROGRAM);
+        command.args(words).current_dir(self.root.join("work")).stdin(Stdio::null()).env_clear();
+        command.env("HOME", self.root.join("home")).env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    }
+
+    fn global(&self, text: &str) {
+        std::fs::write(self.root.join("home/.gitconfig"), text).unwrap();
+    }
+
+    fn trace(&self) -> String {
+        let path = self.root.join("trace");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        text
+    }
+
+    /// Runs the command without a trace and then with each format, checks that the trace makes
+    /// no difference, and returns the masked traces.
+    fn traces(&self, words: &[&str], environment: &[(&str, &str)]) -> [Vec<String>; 3] {
+        let quiet = self.command(words).output().unwrap();
+        ["GIT_TRACE2", "GIT_TRACE2_PERF", "GIT_TRACE2_EVENT"].map(|target| {
+            let mut command = self.command(words);
+            command.env(target, self.root.join("trace")).env(format!("{target}_BRIEF"), "1");
+            assert_eq!(command.envs(environment.iter().copied()).output().unwrap(), quiet);
+            self.trace().lines().map(|line| self.mask(line)).collect()
+        })
+    }
+
+    fn mask(&self, line: &str) -> String {
+        let mut line = line.replace(PROGRAM, "EXE").replace(self.root.to_str().unwrap(), "ROOT");
+        for (start, end) in [(r#""sid":""#, r#"","#), (r#""time":""#, r#"","#), ("(xgit ", ")")] {
+            while let Some(at) = line.find(start) {
+                let length = line[at + start.len()..].find(end).unwrap() + start.len() + end.len();
+                line.replace_range(at..at + length, "");
+            }
+        }
+        let mut words = Vec::new();
+        for word in line.split(' ') {
+            let number = word.rsplit(':').next().unwrap();
+            let is_time = number.contains('.') && number.len() == 8 && number.parse::<f64>().is_ok();
+            words.push(if is_time { word.replace(number, "T") } else { word.to_owned() });
+        }
+        let line = words.join(" ");
+        match line.split_once(r#""t_abs":"#) {
+            Some((before, after)) => format!("{before}{}", after.split_once(',').unwrap().1),
+            None => line,
+        }
+    }
+}
+
+fn perf(lines: &[(&str, &str, &str, &str)]) -> Vec<String> {
+    let line = |&(event, repository, time, text): &(&str, &str, &str, &str)| {
+        let time = if time.is_empty() { "         ".to_owned() } else { format!(" {time}") };
+        format!("d0 | main                     | {event:12} | {repository:3} | {time} |           |              | {text}")
+    };
+    lines.iter().map(line).collect()
+}
+
+const VERSION_EVENT: &str = r#"{"event":"version","thread":"main","evt":"4","exe":"2.98.0 "}"#;
+
+#[test]
+fn a_command_that_dies_in_a_repository() {
+    let fixture = Fixture::new("dies");
+    let [normal, table, event] = fixture.traces(&["cat-file", "-p", "HEAD"], &[]);
+    assert_eq!(
+        normal,
+        [
+            "version 2.98.0 ",
+            "start EXE cat-file -p HEAD",
+            "worktree ROOT/work",
+            "cmd_name cat-file (cat-file)",
+            "error Not a valid object name HEAD",
+            "exit elapsed:T code:128",
+            "atexit elapsed:T code:128",
+        ]
+    );
+    assert_eq!(
+        table,
+        perf(&[
+            ("version", "", "", "2.98.0 "),
+            ("start", "", "T", "EXE cat-file -p HEAD"),
+            ("def_repo", "r1", "", "worktree:ROOT/work"),
+            ("cmd_name", "", "", "cat-file (cat-file)"),
+            ("error", "", "", "Not a valid object name HEAD"),
+            ("exit", "", "T", "code:128"),
+            ("atexit", "", "T", "code:128"),
+        ])
+    );
+    // Upstream adds the format string to the error. xgit has none to report.
+    assert_eq!(
+        event,
+        [
+            VERSION_EVENT,
+            r#"{"event":"start","thread":"main","argv":["EXE","cat-file","-p","HEAD"]}"#,
+            r#"{"event":"def_repo","thread":"main","repo":1,"worktree":"ROOT/work"}"#,
+            r#"{"event":"cmd_name","thread":"main","name":"cat-file","hierarchy":"cat-file"}"#,
+            r#"{"event":"error","thread":"main","msg":"Not a valid object name HEAD"}"#,
+            r#"{"event":"exit","thread":"main","code":128}"#,
+            r#"{"event":"atexit","thread":"main","code":128}"#,
+        ]
+    );
+}
+
+#[test]
+fn parameters_come_from_every_configuration_and_the_environment() {
+    let fixture = Fixture::new("parameters");
+    fixture.global("[cfg \"prop\"]\n\tfoo = red\n");
+    let environment =
+        [("GIT_TRACE2_CONFIG_PARAMS", "cfg.prop.*,core.bare,a.*"), ("GIT_TRACE2_ENV_VARS", "PROP,NONE"), ("PROP", "blue")];
+    let [normal, table, event] = fixture.traces(&["-c", "a.b", "version"], &environment);
+    assert_eq!(
+        normal,
+        [
+            "version 2.98.0 ",
+            "start EXE -c a.b version",
+            "cmd_name version (version)",
+            "def_param scope:global cfg.prop.foo=red",
+            "def_param scope:local core.bare=false",
+            "def_param scope:command a.b",
+            "def_param scope:command PROP=blue",
+            "exit elapsed:T code:0",
+            "atexit elapsed:T code:0",
+        ]
+    );
+    assert_eq!(
+        table[4],
+        "d0 | main                     | def_param    |     |           |           | scope:local  | core.bare:false"
+    );
+    assert_eq!(event[5], r#"{"event":"def_param","thread":"main","scope":"command","param":"a.b"}"#);
+}
+
+#[test]
+fn usage_errors_and_queries() {
+    let fixture = Fixture::new("usage");
+    let events = |words: &[&str]| {
+        let [normal, ..] = fixture.traces(words, &[]);
+        normal[2..normal.len() - 2].join("; ") + &normal[normal.len() - 1].replace("atexit elapsed:T code", "; ")
+    };
+    let cases: [(&[&str], &str); 12] = [
+        (&["check-ref-format"], "cmd_name check-ref-format (check-ref-format); cmd_name _usage_ (check-ref-format/_usage_); :129"),
+        (&["check-ref-format", "a..b"], "cmd_name check-ref-format (check-ref-format); :1"),
+        (&["check-ref-format", "-h"], "cmd_name check-ref-format (check-ref-format); :0"),
+        (&["--nosuch"], "cmd_name _usage_ (_usage_); :129"),
+        (&["--git-dir"], "cmd_name _usage_ (_usage_); :129"),
+        (&["version", "--bogus"], "cmd_name version (version); error unknown option `bogus'; :129"),
+        (&["version", "--build-options=1"], "cmd_name version (version); error option `build-options' takes no value; :129"),
+        (&["version", "-h"], "cmd_name version (version); :0"),
+        (&["--exec-path"], "cmd_name _query_ (_query_); :0"),
+        (&["--list-cmds=builtins"], "cmd_name _query_ (_query_); :0"),
+        (
+            &["hash-object", "nofile"],
+            "cmd_name hash-object (hash-object); worktree ROOT/work; \
+             error could not open 'nofile' for reading: No such file or directory; :128",
+        ),
+        (&["-C", "nosuch", "version"], "error cannot change to 'nosuch': No such file or directory; :128"),
+    ];
+    for (words, expected) in cases {
+        assert_eq!(events(words), expected, "{words:?}");
+    }
+    let [normal, _, event] = fixture.traces(&["cat-file", "--path=x", "a"], &[]);
+    assert_eq!(normal[4..6], ["error '--path=<path|tree-ish>' needs '--filters' or '--textconv'", "exit elapsed:T code:129"]);
+    // The newline is upstream's: `usage_msg_opt` puts it into the message.
+    assert!(event[4].ends_with(r#""msg":"'--path=<path|tree-ish>' needs '--filters' or '--textconv'\n"}"#), "{}", event[4]);
+    std::fs::remove_dir_all(fixture.root.join("work/.git")).unwrap();
+    let ceiling = fixture.root.to_str().unwrap();
+    let [normal, ..] = fixture.traces(&["--git-dir=none", "cat-file", "-p", "HEAD"], &[("GIT_CEILING_DIRECTORIES", ceiling)]);
+    assert_eq!(normal[2..4], ["error not a git repository: 'none'", "exit elapsed:T code:128"]);
+}
+
+#[test]
+fn a_child_extends_the_names_and_the_session_of_its_parent() {
+    let fixture = Fixture::new("nested");
+    let mut command = fixture.command(&["version"]);
+    command.env("GIT_TRACE2_PARENT_SID", "one/two").env("GIT_TRACE2_PARENT_NAME", "outer");
+    command.env("GIT_TRACE2_PERF_BRIEF", "1").env("GIT_TRACE2_PERF", fixture.root.join("trace"));
+    assert!(command.status().unwrap().success());
+    let trace = fixture.trace();
+    assert!(trace.lines().all(|line| line.starts_with("d2 | main ")), "{trace}");
+    assert!(trace.contains("| version (outer/version)\n"), "{trace}");
+}
+
+#[test]
+fn only_system_and_global_configuration_choose_targets() {
+    let fixture = Fixture::new("config");
+    let trace = fixture.root.join("trace");
+    let setting = format!("[trace2]\n\tnormalTarget = {}\n\tnormalBrief = 1\n", trace.display());
+    std::fs::write(fixture.root.join("work/.git/config"), &setting).unwrap();
+    let option = format!("trace2.normalTarget={}", trace.display());
+    assert!(fixture.command(&["-c", &option, "version"]).status().unwrap().success());
+    assert_eq!(fixture.trace(), "");
+
+    std::fs::write(fixture.root.join("home/included"), &setting).unwrap();
+    fixture.global("[include]\n\tpath = included\n");
+    assert!(fixture.command(&["version"]).status().unwrap().success());
+    assert!(fixture.trace().starts_with("version 2.98.0 "));
+
+    fixture.global("");
+    std::fs::write(fixture.root.join("system"), &setting).unwrap();
+    let mut command = fixture.command(&["version"]);
+    command.env("GIT_CONFIG_SYSTEM", fixture.root.join("system")).env("GIT_CONFIG_NOSYSTEM", "0");
+    assert!(command.status().unwrap().success());
+    assert!(fixture.trace().starts_with("version 2.98.0 "));
+}
+
+fn shell(fixture: &Fixture, script: &str, value: &str) -> Output {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script, "sh", PROGRAM]).current_dir(&fixture.root).env_clear();
+    command.env("GIT_TRACE2", value).env("GIT_TRACE2_BRIEF", "1").env("GIT_CONFIG_NOSYSTEM", "1");
+    command.output().unwrap()
+}
+
+#[test]
+fn descriptors_are_targets() {
+    let fixture = Fixture::new("descriptors");
+    for value in ["1", "2", "true"] {
+        let output = shell(&fixture, r#"exec "$1" version"#, value);
+        assert!(output.stdout.starts_with(b"git version "));
+        assert!(output.stderr.starts_with(b"version 2.98.0 "), "{value}");
+    }
+    let output = shell(&fixture, r#"exec "$1" version 5>trace"#, "5");
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(fixture.trace().lines().count(), 5);
+    let output = shell(&fixture, r#""$1" version 6>&1 >/dev/null | cat"#, "6");
+    assert!(output.stdout.starts_with(b"version 2.98.0 "));
+
+    let output = shell(&fixture, r#"exec "$1" version 3>&- 4>&- 5>&-"#, "3");
+    assert!(output.status.success() && output.stderr.is_empty());
+}
+
+#[test]
+fn a_target_that_cannot_be_used_changes_nothing_but_a_malformed_one_is_reported() {
+    let fixture = Fixture::new("unusable");
+    let run = |value: &str, debug: &str| {
+        let mut command = fixture.command(&["version"]);
+        let output = command.env("GIT_TRACE2", value).env("GIT_TRACE2_DST_DEBUG", debug).output().unwrap();
+        assert!(output.status.success() && output.stdout.starts_with(b"git version "));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert_eq!(run("/nonexistent/trace", ""), "");
+    let reason = "warning: trace2: could not open '/nonexistent/trace' for 'GIT_TRACE2' tracing: No such file or directory\n";
+    assert_eq!(run("/nonexistent/trace", "1"), reason);
+    assert_eq!(run("trace", ""), "warning: trace2: unknown value for 'GIT_TRACE2': 'trace'\n");
+}
+
+#[test]
+fn a_closed_reader_is_traced_as_a_signal() {
+    let fixture = Fixture::new("signal");
+    let mut command = fixture.command(&["version"]);
+    command.env("GIT_TRACE2", fixture.root.join("trace")).env("GIT_TRACE2_BRIEF", "1");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = command.stdout(writer).status().unwrap();
+    assert_eq!(status.signal(), Some(13));
+    let trace = fixture.trace();
+    assert!(trace.lines().last().unwrap().ends_with(" code:13"), "{trace}");
+    assert!(trace.contains("\nsignal elapsed:") && !trace.contains("exit "), "{trace}");
+}

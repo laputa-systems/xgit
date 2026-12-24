@@ -1,20 +1,32 @@
 //! Object content checks shared by `mktag`, `fsck` and `transfer.fsckObjects`.
 //!
 //! Each check walks the object body the way upstream `fsck.c` does and reports message ids
-//! through [`Options`], so callers decide which severities abort. Tag parsing and identity
-//! checking are complete; other object kinds are added with their commands.
+//! through [`Options`], so callers decide which severities abort.
 
+mod blob;
+mod commit;
+mod dotname;
 mod policy;
+mod tree;
 
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::Result as CoreResult;
+use crate::error::message;
 use crate::object::ObjectKind;
+use crate::odb::{Notices, Object};
 use crate::oid::Oid;
 use crate::refname::{self, RefNameOptions};
 
 pub use policy::{MsgId, MsgType, Options};
+pub(crate) use tree::RawEntries;
 
 /// One problem found in object content, after the configured severity is applied.
 #[derive(Clone, Copy, Debug)]
 pub struct Problem<'a> {
+    /// The object that was checked, when the caller named it.
+    pub oid: Option<&'a Oid>,
     /// The upstream camelCase message id.
     pub id: MsgId,
     /// The severity passed to the caller: always [`MsgType::Warn`] or [`MsgType::Error`].
@@ -45,6 +57,12 @@ struct Reporter<'a> {
     callback: Report<'a>,
 }
 
+impl fmt::Debug for Reporter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reporter").field("oid", &self.oid).finish_non_exhaustive()
+    }
+}
+
 impl Reporter<'_> {
     fn report(&mut self, id: MsgId, message: &[u8]) -> bool {
         if self.options.skipped(self.oid) {
@@ -53,9 +71,144 @@ impl Reporter<'_> {
         let Some(msg_type) = self.options.effective_type(id) else {
             return false;
         };
-        let problem = Problem { id, msg_type, message };
+        let problem = Problem { oid: self.oid, id, msg_type, message };
         (self.callback)(&problem)
     }
+}
+
+/// Files of one kind that trees name: their content is checked when it is seen after the
+/// tree, or else at the end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Queue {
+    found: BTreeSet<Oid>,
+    done: BTreeSet<Oid>,
+}
+
+/// Checks a set of objects that are given one at a time, in any order.
+#[derive(Clone, Debug)]
+pub struct Checker {
+    options: Options,
+    notices: Notices,
+    modules: Queue,
+    attributes: Queue,
+}
+
+impl Checker {
+    /// Reports of undecodable trees go to `notices`, ahead of the problem they lead to.
+    pub fn new(options: Options, notices: Notices) -> Self {
+        Self { options, notices, modules: Queue::default(), attributes: Queue::default() }
+    }
+
+    /// Checks one object and returns whether `report` counted an error. `data` is None for a
+    /// blob that is too large to hold in memory. Upstream `fsck_buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the object needs a check that does not exist yet.
+    pub fn check(
+        &mut self,
+        oid: &Oid,
+        kind: ObjectKind,
+        data: Option<&[u8]>,
+        report: &mut dyn FnMut(&Problem<'_>) -> bool,
+    ) -> CoreResult<bool> {
+        let content = data.unwrap_or_default();
+        let mut reporter = Reporter { options: &self.options, oid: Some(oid), callback: report };
+        match kind {
+            ObjectKind::Tree => {
+                let found =
+                    tree::Found { modules: &mut self.modules.found, attributes: &mut self.attributes.found };
+                Ok(tree::check(content, &mut reporter, found, &self.notices))
+            }
+            ObjectKind::Commit => Ok(commit::check(content, &mut reporter)),
+            ObjectKind::Tag => {
+                Ok(fsck_tag_standalone(content, &self.options, Some(oid), reporter.callback).is_err())
+            }
+            ObjectKind::Blob => self.check_blob(oid, data, report),
+        }
+    }
+
+    fn check_blob(
+        &mut self,
+        oid: &Oid,
+        data: Option<&[u8]>,
+        report: &mut dyn FnMut(&Problem<'_>) -> bool,
+    ) -> CoreResult<bool> {
+        if self.options.skipped(Some(oid)) {
+            return Ok(false);
+        }
+        let mut reporter = Reporter { options: &self.options, oid: Some(oid), callback: report };
+        let mut failed = false;
+        if self.modules.found.contains(oid) {
+            self.modules.done.insert(*oid);
+            failed |= blob::check_modules(data, &mut reporter);
+        }
+        if self.attributes.found.contains(oid) {
+            self.attributes.done.insert(*oid);
+            failed |= blob::check_attributes(data, &mut reporter);
+        }
+        Ok(failed)
+    }
+
+    /// Whether a special file was named by a tree and not seen since.
+    pub fn has_queued(&self) -> bool {
+        self.modules.found != self.modules.done || self.attributes.found != self.attributes.done
+    }
+
+    /// Checks the special files that are still open. `read` gives an object, or None when
+    /// there is none. Upstream `fsck_finish`.
+    ///
+    /// # Errors
+    ///
+    /// Passes on what `read` returns, and fails like [`Self::check`].
+    pub fn finish(
+        &mut self,
+        read: &mut dyn FnMut(&Oid) -> CoreResult<Option<Object>>,
+        report: &mut dyn FnMut(&Problem<'_>) -> bool,
+    ) -> CoreResult<bool> {
+        let open = |queue: &Queue| queue.found.difference(&queue.done).copied().collect::<Vec<_>>();
+        let modules = (open(&self.modules), MsgId::GitmodulesMissing, MsgId::GitmodulesBlob, ".gitmodules");
+        let attributes =
+            (open(&self.attributes), MsgId::GitattributesMissing, MsgId::GitattributesBlob, ".gitattributes");
+        let mut failed = false;
+        for (oids, missing, wrong_type, name) in [modules, attributes] {
+            for oid in oids {
+                let found = read(&oid)?;
+                if let Some(Object { kind: ObjectKind::Blob, data }) = &found {
+                    failed |= self.check_blob(&oid, Some(data), report)?;
+                    continue;
+                }
+                let mut reporter = Reporter { options: &self.options, oid: Some(&oid), callback: report };
+                failed |= match found {
+                    None => reporter.report(missing, format!("unable to read {name} blob").as_bytes()),
+                    Some(_) => reporter.report(wrong_type, format!("non-blob found at {name}").as_bytes()),
+                };
+            }
+        }
+        self.modules = Queue::default();
+        self.attributes = Queue::default();
+        Ok(failed)
+    }
+}
+
+/// Records a problem as the line upstream prints for it, and returns whether it is an error.
+/// Upstream `fsck_objects_error_function`.
+pub fn record(notices: &Notices, problem: &Problem<'_>) -> bool {
+    let oid = problem.oid.map_or_else(String::new, Oid::to_string);
+    let text = message([
+        &"object " as _,
+        &oid as _,
+        &": " as _,
+        &problem.id.name() as _,
+        &": " as _,
+        &problem.message as _,
+    ]);
+    if problem.msg_type == MsgType::Warn {
+        notices.warning(text);
+        return false;
+    }
+    notices.error(text);
+    true
 }
 
 /// Checks a tag object's own format and header fields, as upstream `fsck_tag_standalone`.
@@ -350,6 +503,58 @@ mod tests {
             problem.msg_type == MsgType::Error
         });
         (seen, result)
+    }
+
+    fn attributes_tree(oid: &Oid) -> Vec<u8> {
+        [&b"100644 .gitattributes\0"[..], oid.as_raw()].concat()
+    }
+
+    /// Checks objects in turn and returns the ids of the problems.
+    fn problems(checker: &mut Checker, objects: &[(Oid, ObjectKind, &[u8])]) -> Vec<&'static str> {
+        let mut seen = Vec::new();
+        for (oid, kind, data) in objects {
+            checker.check(oid, *kind, Some(data), &mut |problem| {
+                seen.push(problem.id.name());
+                true
+            })
+            .unwrap();
+        }
+        seen
+    }
+
+    #[test]
+    fn special_files_are_checked_once_in_any_order() {
+        let (hash, zero) = (HashKind::Sha1, Oid::null(HashKind::Sha1));
+        let file = Oid::from_hex(hash, &[b'5'; 40]).unwrap();
+        let tree = attributes_tree(&file);
+        let long = vec![b'x'; 5000];
+        let checker = || Checker::new(Options::new(hash, true), Notices::default());
+
+        let mut after = checker();
+        let objects = [(zero, ObjectKind::Tree, &tree[..]), (file, ObjectKind::Blob, &long[..])];
+        assert_eq!(problems(&mut after, &objects), ["gitattributesLineLength"]);
+        assert!(!after.has_queued());
+
+        let mut before = checker();
+        let objects = [(file, ObjectKind::Blob, &long[..]), (zero, ObjectKind::Tree, &tree[..])];
+        assert!(problems(&mut before, &objects).is_empty());
+        assert!(before.has_queued());
+        let answers = [
+            (Some(ObjectKind::Blob), "gitattributesLineLength"),
+            (Some(ObjectKind::Tree), "gitattributesBlob"),
+            (None, "gitattributesMissing"),
+        ];
+        for (kind, expected) in answers {
+            let answer = |_: &Oid| Ok(kind.map(|kind| Object { kind, data: long.clone() }));
+            let mut seen = Vec::new();
+            let failed = before.clone().finish(&mut { answer }, &mut |problem| {
+                assert_eq!(problem.oid, Some(&file));
+                seen.push(problem.id.name());
+                true
+            });
+            assert!(failed.unwrap());
+            assert_eq!(seen, [expected]);
+        }
     }
 
     #[test]

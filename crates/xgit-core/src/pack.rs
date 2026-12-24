@@ -4,6 +4,7 @@
 //! and a delta chain may visit each entry once.
 
 mod delta;
+mod hash_file;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -22,7 +23,9 @@ use crate::zlib;
 use crate::{Error, Result};
 
 #[doc(inline)]
-pub use delta::{apply_delta, delta_sizes};
+pub use delta::{DeltaError, apply_delta, delta_sizes, patch};
+#[doc(inline)]
+pub use hash_file::{HashFile, Trailer};
 
 const HEADER: usize = 12;
 
@@ -89,6 +92,40 @@ pub fn parse_entry(bytes: &[u8], offset: u64, hash: HashKind) -> Result<Entry> {
         other => return Err(Error::failed(format!("unknown object type {other} at offset {offset}"))),
     };
     Ok(Entry { kind, size, data: offset + used as u64 })
+}
+
+/// The header of a whole object's entry. Upstream `encode_in_pack_object_header`.
+pub fn object_header(kind: ObjectKind, size: u64) -> Vec<u8> {
+    let code: u8 = match kind {
+        ObjectKind::Commit => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Blob => 3,
+        ObjectKind::Tag => 4,
+    };
+    let mut header = Vec::new();
+    let mut byte = code << 4 | (size & 15) as u8;
+    let mut rest = size >> 4;
+    while rest > 0 {
+        header.push(byte | 0x80);
+        byte = (rest & 0x7f) as u8;
+        rest >>= 7;
+    }
+    header.push(byte);
+    header
+}
+
+/// The checksum that a version 2 index keeps of each entry. Starts from 0 and can be
+/// continued.
+pub fn crc32(start: u32, bytes: &[u8]) -> u32 {
+    zlib_rs::crc32::crc32(start, bytes)
+}
+
+/// Upstream `xopen` with `O_RDONLY`.
+pub(crate) fn open_for_reading(path: &Path) -> Result<File> {
+    File::open(path).map_err(|error| {
+        let reason = errno_text(&error);
+        Error::Fatal(message([&"could not open '" as _, &path as _, &"' for reading: " as _, &reason as _]))
+    })
 }
 
 /// How a pack asks for another copy of a delta base that it cannot read itself.
@@ -435,10 +472,10 @@ fn beyond_end() -> Error {
 }
 
 /// The part of a file before `end`, read by position so that readers can share the file.
-struct Section<'a> {
-    file: &'a File,
-    position: u64,
-    end: u64,
+pub(crate) struct Section<'a> {
+    pub file: &'a File,
+    pub position: u64,
+    pub end: u64,
 }
 
 impl Read for Section<'_> {

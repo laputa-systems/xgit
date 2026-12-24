@@ -130,36 +130,36 @@ column	I	required	config	column	0
 for-each-repo	G	required	config	-	0	
 repo	B	required	rev-parse,for-each-ref	repo-info	14	
 get-tar-commit-id	F	required	-	-	0	
-fast-export	G	conditional	log	fast-export	0	three fleet callers of fast-import to confirm
-fast-import	G	conditional	index-pack	fast-import	3	three fleet callers to confirm
-format-patch	E	conditional	log	format-patch	3	three fleet callers to confirm
-am	E	conditional	apply,commit,mailinfo	am	2	two fleet callers to confirm
-mailinfo	E	conditional	-	mailinfo	0	needed by am
-mailsplit	E	conditional	-	-	0	needed by am
-range-diff	E	conditional	log	range-diff	2	two fleet callers to confirm
-replace	D	conditional	update-ref	replace	2	two fleet callers to confirm
-sparse-checkout	C	conditional	read-tree	sparse	2	two fleet callers to confirm
-bisect	D	conditional	rev-list,checkout	bisect-cmd	4	four fleet callers to confirm
-notes	D	conditional	merge-tree,commit-tree	notes	0	no fleet caller found
-interpret-trailers	C	conditional	commit	trailer	0	no fleet caller found
-verify-commit	D	conditional	log	gpg	0	signing: no fleet caller found
-verify-tag	D	conditional	tag	gpg	1	one fleet caller to confirm
-credential-cache	F	conditional	credential	-	0	no fleet caller found
-credential-cache--daemon	F	conditional	credential-cache	-	0	no fleet caller found
-credential-store	F	conditional	credential	-	0	no fleet caller found
-daemon	F	conditional	upload-pack	daemon	0	no fleet caller found
-fsmonitor--daemon	C	conditional	status	fsmonitor	0	fleet sets core.fsmonitor=false
-filter-branch	E	conditional	-	-	1	one fleet caller to confirm
-history	E	conditional	cherry-pick	history	20	no fleet caller found: census hits are the ordinary word
-replay	E	conditional	cherry-pick	replay	0	no fleet caller found
-difftool	I	conditional	diff	-	0	no fleet caller found
-mergetool	I	conditional	merge	-	0	no fleet caller found
-bugreport	I	conditional	-	-	0	no fleet caller found
-diagnose	I	conditional	-	-	0	no fleet caller found
-format-rev	D	conditional	log	-	0	no fleet caller found
-remote-ext	F	conditional	fetch-pack	-	0	arbitrary transport; refused by default policy
-remote-fd	F	conditional	fetch-pack	-	0	arbitrary transport; refused by default policy
-request-pull	E	conditional	-	-	0	patch email
+fast-export	G	required	log	fast-export	0	caller: a history-rewriting tool that an agent skill runs
+fast-import	G	required	index-pack	fast-import	3	callers: forge scripts and tests, fleet tests, a history-rewriting tool
+format-patch	E	required	log	format-patch	3	caller: a documented agent workflow, piped to am
+am	E	required	apply,commit,mailinfo	am	2	caller: a documented agent workflow, fed by format-patch
+mailinfo	E	required	-	mailinfo	0	run by am
+mailsplit	E	required	-	-	0	run by am
+range-diff	E	required	log	range-diff	2	callers: agent skills for upgrades and rebases
+replace	D	required	update-ref	replace	2	callers: git-build and XSH tests
+sparse-checkout	C	required	read-tree	sparse	2	callers: the CI checkout action on every run, git-build and agent harness tests
+bisect	D	required	rev-list,checkout	bisect-cmd	4	callers: agent skills and a benchmark harness
+notes	D	required	merge-tree,commit-tree	notes	0	callers: note refs in live checkouts; rebase and commit --amend copy notes
+interpret-trailers	C	excluded	commit	trailer	0	owner decision 2026-12-24: no caller found by source scan or trace
+verify-commit	D	excluded	log	gpg	0	owner decision 2026-12-24: no caller found by source scan or trace
+verify-tag	D	required	tag	gpg	1	caller: a release runbook
+credential-cache	F	excluded	credential	-	0	owner decision 2026-12-24: no caller found by source scan or trace
+credential-cache--daemon	F	excluded	credential-cache	-	0	owner decision 2026-12-24: started only by credential-cache
+credential-store	F	required	credential	-	0	caller: the credential tests of gh
+daemon	F	excluded	upload-pack	daemon	0	owner decision 2026-12-24: no caller found by source scan or trace
+fsmonitor--daemon	C	required	status	fsmonitor	0	caller: the git tuning command of usr, on macOS
+filter-branch	E	excluded	-	-	1	owner decision 2026-12-24: no caller found by source scan or trace: the hit is test data of a shell linter
+history	E	excluded	cherry-pick	history	20	owner decision 2026-12-24: no caller found by source scan or trace: census hits are the ordinary word
+replay	E	excluded	cherry-pick	replay	0	owner decision 2026-12-24: no caller found by source scan or trace
+difftool	I	excluded	diff	-	0	owner decision 2026-12-24: no caller found by source scan or trace
+mergetool	I	excluded	merge	-	0	owner decision 2026-12-24: no caller found by source scan or trace
+bugreport	I	excluded	-	-	0	owner decision 2026-12-24: no caller found by source scan or trace
+diagnose	I	excluded	-	-	0	owner decision 2026-12-24: no caller found by source scan or trace
+format-rev	D	excluded	log	-	0	owner decision 2026-12-24: no caller found by source scan or trace
+remote-ext	F	excluded	fetch-pack	-	0	owner decision 2026-12-24: no caller found by source scan or trace; refused by default policy
+remote-fd	F	excluded	fetch-pack	-	0	owner decision 2026-12-24: no caller found by source scan or trace; refused by default policy
+request-pull	E	excluded	-	-	0	owner decision 2026-12-24: no caller found by source scan or trace
 pack-redundant	G	excluded	-	-	0	removed in Git 3.0, no fleet caller found
 pickaxe	E	excluded	-	-	0	undocumented alias of blame
 http-fetch	F	excluded	-	-	0	dumb HTTP: surface.md exclusion
