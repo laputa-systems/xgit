@@ -1,6 +1,7 @@
 # Every Rust file under crates/ except the two index files (commands/mod.rs, lib.rs), its source, and the license it is used under. Revisions are in
 # sources.lock.json under the donor's name. `original` means no code was adapted.
 # local	donor	donor path	license
+crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c builtin/ls-tree.c list-objects-filter-options.c strbuf.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
@@ -13,24 +14,44 @@ crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
 crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h varint.c split-index.c	GPL-2.0-only
 crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
 crates/xgit-core/src/loose.rs	git	odb/source-loose.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/mailmap.rs	git	mailmap.c ident.c	GPL-2.0-only
 crates/xgit-core/src/object.rs	git	object.c fsck.c tree-walk.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/object_name/date.rs	git	date.c	GPL-2.0-only
+crates/xgit-core/src/object_name/mod.rs	git	object-name.c path.c	GPL-2.0-only
+crates/xgit-core/src/object_name/reflog.rs	git	object-name.c refs.c	GPL-2.0-only
+crates/xgit-core/src/object_name/revision.rs	git	object-name.c	GPL-2.0-only
+crates/xgit-core/src/object_name/search.rs	git	object-name.c	GPL-2.0-only
+crates/xgit-core/src/object_name/short.rs	git	object-name.c	GPL-2.0-only
+crates/xgit-core/src/object_name/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/odb/alternates.rs	git	odb.c	GPL-2.0-only
+crates/xgit-core/src/odb/loose.rs	git	odb/source-loose.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/odb/mod.rs	git	odb.c object-file.c object-name.c	GPL-2.0-only
+crates/xgit-core/src/odb/notices.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/odb/peel.rs	git	odb.c object.c commit.c tag.c	GPL-2.0-only
+crates/xgit-core/src/odb/replace.rs	git	replace-object.c	GPL-2.0-only
+crates/xgit-core/src/odb/stores.rs	git	packfile.c odb/source-files.c	GPL-2.0-only
+crates/xgit-core/src/odb/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/oid.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only
+crates/xgit-core/src/pack/delta.rs	git	patch-delta.c delta.h	GPL-2.0-only
+crates/xgit-core/src/pack/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/packidx.rs	git	packfile.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
+crates/xgit-core/src/reflog.rs	git	refs/files-backend.c	GPL-2.0-only
+crates/xgit-core/src/refs/files.rs	git	refs/files-backend.c refs.c	GPL-2.0-only
+crates/xgit-core/src/refs/mod.rs	git	refs.c	GPL-2.0-only
+crates/xgit-core/src/refs/name.rs	git	refs.c	GPL-2.0-only
+crates/xgit-core/src/refs/packed.rs	git	refs/packed-backend.c	GPL-2.0-only
+crates/xgit-core/src/refs/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
+crates/xgit-core/src/tree/find.rs	git	tree-walk.c	GPL-2.0-only
+crates/xgit-core/src/tree/mod.rs	git	tree-walk.c tree-walk.h read-cache.c	GPL-2.0-only
 crates/xgit-core/src/wildmatch.rs	git	wildmatch.c t/t3070-wildmatch.sh	GPL-2.0-only
 crates/xgit-core/src/zlib.rs	original	-	GPL-2.0-only
 crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only
-crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c	GPL-2.0-only
-crates/xgit-core/src/mailmap.rs	git	mailmap.c ident.c	GPL-2.0-only
-crates/xgit-core/src/pack.rs	git	packfile.c object-file.c odb/odb.c tree-walk.c object-name.c refs.c replace-object.c object-file-convert.c	GPL-2.0-only
-crates/xgit-core/src/pack/index.rs	git	read-cache.c	GPL-2.0-only
-crates/xgit-core/src/pack/revision.rs	git	object-name.c tree-walk.c refs.c replace-object.c object-file-convert.c loose.c	GPL-2.0-only
-crates/xgit-core/src/pack/store.rs	git	odb/source-loose.c odb/source-files.c object-file.c packfile.c loose.c object-file-convert.c	GPL-2.0-only
-crates/xgit-core/src/pack/tree.rs	git	tree-walk.c quote.c	GPL-2.0-only
-crates/xgit-core/src/packidx.rs	git	packfile.c pack-write.c	GPL-2.0-only
-crates/xgit-core/src/reflog.rs	git	refs/files-backend.c	GPL-2.0-only

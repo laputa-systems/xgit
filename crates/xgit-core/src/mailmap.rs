@@ -1,195 +1,230 @@
-//! `.mailmap` parsing and author/committer/tagger rewriting for `cat-file --use-mailmap`.
-//!
-//! Adapted from upstream Git `mailmap.c` and `ident.c`.
+//! Mapping author names and addresses by `.mailmap`, `mailmap.blob` and `mailmap.file`.
 
-use std::fs;
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
+use rustix::fs::OFlags;
+
+use crate::environment::Environment;
+use crate::error::{errno_text, message};
+use crate::object::ObjectKind;
+use crate::object_name::{Answer, ObjectNames, Options};
+use crate::odb::{Notices, Odb};
+use crate::repository::Repository;
 use crate::Result;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    old_name: Option<Vec<u8>>,
-    old_email: Vec<u8>,
-    new_name: Option<Vec<u8>>,
-    new_email: Option<Vec<u8>>,
+/// The longest piece of a line in a file that upstream reads at once; the rest of a longer line
+/// counts as a line of its own.
+const MAX_LINE: usize = 1023;
+
+/// What replaces a name and an address. `None` keeps the original.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Identity {
+    name: Option<Vec<u8>>,
+    email: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Mailmap {
-    entries: Vec<Entry>,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Rules {
+    /// Applies to any name.
+    any: Identity,
+    /// Keyed by the old name in lower case.
+    by_name: HashMap<Vec<u8>, Identity>,
 }
+
+/// Rules keyed by the old address in lower case.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mailmap(HashMap<Vec<u8>, Rules>);
 
 impl Mailmap {
-    pub fn load(path: &Path) -> Result<Self> {
-        let data = match fs::read(path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(crate::Error::io("unable to read mailmap", path, &error)),
+    /// Reads every source that applies to the repository; later ones win. A source that exists
+    /// but cannot be read is reported to the notices, and the rest still count. `directory` is
+    /// the current directory.
+    pub fn load(
+        repository: &Repository,
+        environment: &Environment,
+        directory: &Path,
+        odb: &Odb,
+        names: &ObjectNames<'_>,
+    ) -> Result<Self> {
+        let mut map = Self::default();
+        let root = repository.work_tree.as_deref().unwrap_or(directory);
+        if !repository.is_bare() {
+            map.read_file(root, Path::new(".mailmap"), OFlags::NOFOLLOW, odb.notices());
+        }
+        let blob = match repository.config.string("mailmap.blob")? {
+            None if repository.is_bare() => Some(&b"HEAD:.mailmap"[..]),
+            configured => configured,
         };
-        Ok(Self::parse(&data))
+        if let Some(name) = blob {
+            map.read_blob(name, odb, names)?;
+        }
+        if let Some(entry) = repository.config.get("mailmap.file") {
+            let path = entry.path(environment)?;
+            map.read_file(root, &path, OFlags::empty(), odb.notices());
+        }
+        Ok(map)
     }
 
-    pub fn parse(data: &[u8]) -> Self {
-        let mut entries = Vec::new();
-        for line in data.split(|&byte| byte == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let line = trim_ascii(line);
-            if line.is_empty() || line[0] == b'#' {
-                continue;
+    fn read_file(&mut self, root: &Path, path: &Path, flags: OFlags, notices: &Notices) {
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(flags.bits().cast_signed());
+        let mut text = Vec::new();
+        match options.open(root.join(path)).and_then(|mut file| file.read_to_end(&mut text)) {
+            Ok(_) => {
+                for line in text.split_inclusive(|&byte| byte == b'\n') {
+                    line.chunks(MAX_LINE).for_each(|piece| self.add_line(piece));
+                }
             }
-            if let Some(entry) = parse_line(line) {
-                entries.push(entry);
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                let reason = format!(": {}", errno_text(&e));
+                notices.error(message([&"unable to open mailmap at " as _, &path as _, &reason as _]));
             }
         }
-        Self { entries }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    fn read_blob(&mut self, name: &[u8], odb: &Odb, names: &ObjectNames<'_>) -> Result<()> {
+        let Answer::Found(found) = names.resolve(name, &Options::default())? else { return Ok(()) };
+        match odb.read(&found.oid)? {
+            Some(object) if object.kind == ObjectKind::Blob => self.add(&object.data),
+            Some(_) => odb.notices().error(message([&"mailmap is not a blob: " as _, &name as _])),
+            None => odb.notices().error(message([&"unable to read mailmap object at " as _, &name as _])),
+        }
+        Ok(())
     }
 
-    /// Rewrites the identity headers of a commit or tag object, leaving everything else
-    /// byte-for-byte as it was.
-    pub fn apply(&self, data: &[u8]) -> Vec<u8> {
-        if self.entries.is_empty() {
-            return data.to_vec();
+    /// Adds every rule in `text`, up to a NUL byte.
+    pub fn add(&mut self, text: &[u8]) {
+        let text = text.split(|&byte| byte == 0).next().unwrap_or_default();
+        text.split(|&byte| byte == b'\n').for_each(|line| self.add_line(line));
+    }
+
+    /// `[new name] <address> [[old name] <old address>]`.
+    fn add_line(&mut self, line: &[u8]) {
+        let line = line.split(|&byte| byte == 0).next().unwrap_or_default();
+        if line.starts_with(b"#") {
+            return;
         }
-        let mut out = Vec::with_capacity(data.len());
-        let mut at = 0usize;
-        while at < data.len() {
-            let end = data[at..].iter().position(|&byte| byte == b'\n').map_or(data.len(), |len| at + len);
-            let line = &data[at..end];
-            let prefix_len = [b"author ".as_slice(), b"committer ".as_slice(), b"tagger ".as_slice()]
-                .into_iter()
-                .find(|prefix| line.starts_with(prefix))
-                .map(<[u8]>::len);
-            if let Some(prefix_len) = prefix_len
-                && let Some(rewritten) = self.rewrite_ident(&line[prefix_len..])
-            {
-                out.extend_from_slice(&line[..prefix_len]);
-                out.extend_from_slice(&rewritten);
-            } else {
-                out.extend_from_slice(line);
+        let Some(Person { name, email, rest }) = Person::parse(line).filter(|new| !new.email.is_empty()) else {
+            return;
+        };
+        let (new_email, old_name, old_email) = match Person::parse(rest) {
+            Some(old) => (Some(email), old.name, old.email),
+            None => (None, None, email),
+        };
+        let rules = self.0.entry(old_email.to_ascii_lowercase()).or_default();
+        let (name, email) = (name.map(<[u8]>::to_vec), new_email.map(<[u8]>::to_vec));
+        match old_name {
+            Some(old_name) => {
+                rules.by_name.insert(old_name.to_ascii_lowercase(), Identity { name, email });
             }
-            if end < data.len() {
-                out.push(b'\n');
-                at = end + 1;
-            } else {
-                break;
+            None => {
+                rules.any.name = name.or(rules.any.name.take());
+                rules.any.email = email.or(rules.any.email.take());
             }
         }
+    }
+
+    /// The name and address to show for `name` and `email`, or `None` if no rule applies.
+    pub fn map<'a>(&'a self, name: &'a [u8], email: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let rules = self.0.get(&email.to_ascii_lowercase())?;
+        let new = rules.by_name.get(&name.to_ascii_lowercase()).unwrap_or(&rules.any);
+        if new.name.is_none() && new.email.is_none() {
+            return None;
+        }
+        Some((new.name.as_deref().unwrap_or(name), new.email.as_deref().unwrap_or(email)))
+    }
+
+    /// Maps the identities in the headers of a commit or tag that start with one of `keys`, such
+    /// as `author `. The rest of the object stays as it is.
+    pub fn rewrite_headers(&self, object: &[u8], keys: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(object.len());
+        let mut rest = object;
+        while !rest.is_empty() && !rest.starts_with(b"\n") {
+            let end = rest.iter().position(|&byte| byte == b'\n').map_or(rest.len(), |at| at + 1);
+            let (line, tail) = rest.split_at(end);
+            rest = tail;
+            let key = keys.iter().find(|key| line.starts_with(key));
+            match key.and_then(|key| self.rewrite_person(&line[key.len()..]).map(|new| (key, new))) {
+                Some((key, person)) => {
+                    out.extend_from_slice(key);
+                    out.extend(person);
+                }
+                None => out.extend_from_slice(line),
+            }
+        }
+        out.extend_from_slice(rest);
         out
     }
 
-    fn rewrite_ident(&self, ident: &[u8]) -> Option<Vec<u8>> {
-        let lt = ident.iter().position(|&byte| byte == b'<')?;
-        let gt = ident[lt + 1..].iter().position(|&byte| byte == b'>')? + lt + 1;
-        let name = if lt > 0 { trim_ascii(&ident[..lt]) } else { b"" };
-        let email = &ident[lt + 1..gt];
-        let suffix = &ident[gt + 1..];
-        let entry = self
-            .entries
-            .iter()
-            .rev()
-            .find(|entry| entry.old_email == email && entry.old_name.as_deref().is_none_or(|old| old == name))?;
-        let new_name = entry.new_name.as_deref().unwrap_or(name);
-        let new_email = entry.new_email.as_deref().unwrap_or(email);
-        let mut out = Vec::with_capacity(ident.len() + new_name.len() + new_email.len());
-        out.extend_from_slice(new_name);
-        out.extend_from_slice(b" <");
-        out.extend_from_slice(new_email);
-        out.extend_from_slice(b">");
-        out.extend_from_slice(suffix);
-        Some(out)
+    fn rewrite_person(&self, person: &[u8]) -> Option<Vec<u8>> {
+        let start = person.iter().position(|&byte| byte == b'<')?;
+        let end = start + person[start..].iter().position(|&byte| byte == b'>')?;
+        let (name, email) = self.map(person[..start].trim_ascii_end(), &person[start + 1..end])?;
+        Some([name, b" <", email, &person[end..]].concat())
     }
 }
 
-fn parse_line(line: &[u8]) -> Option<Entry> {
-    let mut angle: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0usize;
-    while at < line.len() {
-        if line[at] == b'<'
-            && let Some(len) = line[at + 1..].iter().position(|&byte| byte == b'>')
-        {
-            angle.push((at, at + 1 + len));
-            at = at + 2 + len;
-            continue;
-        }
-        at += 1;
-    }
-    match angle.as_slice() {
-        [] => None,
-        [(lt, gt)] => {
-            let new_email = line[lt + 1..*gt].to_vec();
-            let before = trim_ascii(&line[..*lt]);
-            if before.is_empty() {
-                Some(Entry { old_name: None, old_email: new_email.clone(), new_name: None, new_email: Some(new_email) })
-            } else {
-                Some(Entry {
-                    old_name: None,
-                    old_email: new_email,
-                    new_name: Some(before.to_vec()),
-                    new_email: None,
-                })
-            }
-        }
-        [(first_lt, first_gt), (second_lt, second_gt)] => {
-            let first_email = line[first_lt + 1..*first_gt].to_vec();
-            let second_email = line[second_lt + 1..*second_gt].to_vec();
-            let proper_name = trim_ascii(&line[..*first_lt]);
-            let between = trim_ascii(&line[*first_gt + 1..*second_lt]);
-            let new_name = (!proper_name.is_empty()).then(|| proper_name.to_vec());
-            let old_name = (!between.is_empty()).then(|| between.to_vec());
-            // A single `<proper> <commit>` pair is rare but accepted by upstream as email only.
-            if new_name.is_none() && old_name.is_none() {
-                return Some(Entry {
-                    old_name: None,
-                    old_email: second_email,
-                    new_name: None,
-                    new_email: Some(first_email),
-                });
-            }
-            Some(Entry {
-                old_name,
-                old_email: second_email,
-                new_name,
-                new_email: Some(first_email),
-            })
-        }
-        _ => None,
-    }
+/// `name <address> rest`, where the name may be missing.
+struct Person<'a> {
+    name: Option<&'a [u8]>,
+    email: &'a [u8],
+    rest: &'a [u8],
 }
 
-fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
-    while let [first, rest @ ..] = bytes {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
+impl<'a> Person<'a> {
+    fn parse(text: &'a [u8]) -> Option<Self> {
+        let start = text.iter().position(|&byte| byte == b'<')?;
+        let end = start + text[start..].iter().position(|&byte| byte == b'>')?;
+        let name = Some(text[..start].trim_ascii()).filter(|name| !name.is_empty());
+        Some(Self { name, email: &text[start + 1..end], rest: &text[end + 1..] })
     }
-    while let [rest @ .., last] = bytes {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn mailmap(text: &str) -> Mailmap {
+        let mut map = Mailmap::default();
+        map.add(text.as_bytes());
+        map
+    }
+
     #[test]
-    fn rewrites_author_identity_and_keeps_dates() {
-        let map = Mailmap::parse(b"Proper Name <proper@example.com> Old Name <old@example.com>\n");
-        let commit = b"tree 0000\nauthor Old Name <old@example.com> 123 +0000\ncommitter Other <o@x> 4 +0000\n\nmsg\n";
-        let out = map.apply(commit);
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("author Proper Name <proper@example.com> 123 +0000\n"));
-        assert!(text.contains("committer Other <o@x> 4 +0000\n"));
+    fn the_four_forms_map_names_and_addresses() {
+        let map = mailmap(
+            "# comment <x@x>\n\
+             Proper <a@x>\n\
+             <new@x> <b@x>\n\
+             Proper C <c@x> <old-c@x>\n\
+             Proper D <d@x> Nick <shared@x>\n\
+             Other <shared@x>\n\
+             no address\n\
+             Empty <> <a@x>\n",
+        );
+        let check = |name: &str, email: &str, expected: Option<(&str, &str)>| {
+            let expected = expected.map(|(name, email)| (name.as_bytes(), email.as_bytes()));
+            assert_eq!(map.map(name.as_bytes(), email.as_bytes()), expected);
+        };
+        check("x", "A@X", Some(("Proper", "A@X")));
+        check("x", "b@x", Some(("x", "new@x")));
+        check("x", "old-c@x", Some(("Proper C", "c@x")));
+        check("nick", "shared@x", Some(("Proper D", "d@x")));
+        check("someone", "shared@x", Some(("Other", "shared@x")));
+        check("x", "c@x", None);
+    }
+
+    #[test]
+    fn only_the_named_headers_change() {
+        let map = mailmap("New <new@x> <old@x>");
+        let commit = b"tree 1\nauthor Old <old@x> 1 +0000\ncommitter <old@x> 2 +0000\nauthor broken <old@x\n\nauthor Old <old@x>\n";
+        let expected = b"tree 1\nauthor New <new@x> 1 +0000\ncommitter New <new@x> 2 +0000\nauthor broken <old@x\n\nauthor Old <old@x>\n";
+        assert_eq!(map.rewrite_headers(commit, &[b"author ", b"committer "]), expected);
+        assert_eq!(map.rewrite_headers(b"author Old <old@x>", &[b"committer "]), b"author Old <old@x>");
     }
 }

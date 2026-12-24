@@ -1,60 +1,80 @@
-//! `git cat-file`: inspect objects, resolve names and paths, and batch queries.
-//!
-//! Adapted from upstream Git `builtin/cat-file.c`.
+//! `git cat-file`: the type, size or content of objects, one by name or many from standard
+//! input. Ported from upstream Git `builtin/cat-file.c`.
 
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write as _};
+use std::ffi::OsString;
+use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use xgit_core::config::{Config, RepositoryFiles};
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
 use xgit_core::mailmap::Mailmap;
 use xgit_core::object::ObjectKind;
-use xgit_core::oid::{HashKind, Oid};
-use xgit_core::pack::revision::{LoadedObject, RepoInfo, ResolveOutcome, Resolved, Resolver};
-use xgit_core::pack::store::{FailureKind, ReadFailure};
-use xgit_core::pack::tree;
-use xgit_core::repository::{Format, RefFormat, Repository};
-use xgit_core::{Error, Result};
+use xgit_core::object_name::{Answer, Named, ObjectNames, Options};
+use xgit_core::odb::{Info, Object, Odb, Order, ReadError, ReadResult, Storage};
+use xgit_core::oid::Oid;
+use xgit_core::refs::Refs;
+use xgit_core::repository::Repository;
+use xgit_core::tree::{self, Mode};
+use xgit_core::{Error, Result, config, quote};
 
 use crate::context::{Context, write_error};
-use crate::options::{Opt, Rules, Syntax};
+use crate::options::{Event, Opt, Rules, Syntax};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Id {
-    Exists,
-    Pretty,
-    Type,
-    Size,
+    Heading,
+    Query(Query),
     AllowUnknownType,
     UseMailmap,
-    Batch,
-    BatchCheck,
+    Batch(Input),
     InputNul,
     BothNul,
-    BatchCommand,
-    BatchAllObjects,
+    AllObjects,
     Buffer,
     FollowSymlinks,
     Unordered,
-    Textconv,
-    Filters,
     Path,
     Filter,
 }
 
-const USAGE: &str = "\
-usage: git cat-file <type> <object>
-   or: git cat-file (-e | -p | -t | -s) <object>
-   or: git cat-file (--textconv | --filters)
-                  [<rev>:<path|tree-ish> | --path=<path|tree-ish> <rev>]
-   or: git cat-file (--batch | --batch-check | --batch-command) [--batch-all-objects]
-                  [--buffer] [--follow-symlinks] [--unordered]
-                  [--textconv | --filters] [-Z]
-";
+/// What to do with one object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Query {
+    Exists,
+    Pretty,
+    Type,
+    Size,
+    Convert(Conversion),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Conversion {
+    Textconv,
+    Filters,
+}
+
+/// What standard input holds in batch mode, and what to print for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Input {
+    /// Object names, answered with a line and the content.
+    Contents,
+    /// Object names, answered with a line.
+    Info,
+    Commands,
+}
+
+const fn query(query: Query, short: &'static str, help: &'static str) -> Opt<Id> {
+    Opt::new(Id::Query(query), short, "", help).mode()
+}
+
+const fn conversion(conversion: Conversion, long: &'static str, help: &'static str) -> Opt<Id> {
+    Opt::new(Id::Query(Query::Convert(conversion)), "", long, help).mode()
+}
+
+const fn batch(input: Input, long: &'static str, help: &'static str) -> Opt<Id> {
+    Opt::new(Id::Batch(input), "", long, help).may_take("format").no_negation()
+}
 
 static SYNTAX: Syntax<Id> = Syntax {
     usage: &[
@@ -67,996 +87,763 @@ static SYNTAX: Syntax<Id> = Syntax {
          \x20            [--textconv | --filters] [-Z]",
     ],
     options: &[
-        Opt::new(Id::Exists, "e", "", "check if <object> exists").mode(),
-        Opt::new(Id::Pretty, "p", "", "pretty-print <object> content").mode(),
-        Opt::new(Id::Type, "t", "", "show object type (one of 'blob', 'tree', 'commit', 'tag', ...)").mode(),
-        Opt::new(Id::Size, "s", "", "show object size").mode(),
+        Opt::group(Id::Heading, "Check object existence or emit object contents"),
+        query(Query::Exists, "e", "check if <object> exists"),
+        query(Query::Pretty, "p", "pretty-print <object> content"),
+        Opt::group(Id::Heading, "Emit [broken] object attributes"),
+        query(Query::Type, "t", "show object type (one of 'blob', 'tree', 'commit', 'tag', ...)"),
+        query(Query::Size, "s", "show object size"),
         Opt::new(Id::AllowUnknownType, "", "allow-unknown-type", "historical option -- no-op").hidden(),
         Opt::new(Id::UseMailmap, "", "use-mailmap", "use mail map file"),
-        Opt::new(Id::UseMailmap, "", "mailmap", "use mail map file"),
-        Opt::new(Id::Batch, "", "batch", "show full <object> or <rev> contents").may_take("format").no_negation(),
-        Opt::new(Id::BatchCheck, "", "batch-check", "like --batch, but don't emit <contents>")
-            .may_take("format")
-            .no_negation(),
+        Opt::new(Id::UseMailmap, "", "mailmap", "alias of --use-mailmap"),
+        Opt::group(Id::Heading, "Batch objects requested on stdin (or --batch-all-objects)"),
+        batch(Input::Contents, "batch", "show full <object> or <rev> contents"),
+        batch(Input::Info, "batch-check", "like --batch, but don't emit <contents>"),
         Opt::new(Id::InputNul, "z", "", "stdin is NUL-terminated").hidden(),
         Opt::new(Id::BothNul, "Z", "", "stdin and stdout is NUL-terminated"),
-        Opt::new(Id::BatchCommand, "", "batch-command", "read commands from stdin")
-            .may_take("format")
-            .no_negation(),
-        Opt::new(Id::BatchAllObjects, "", "batch-all-objects", "with --batch[-check]: ignores stdin, batches all known objects")
-            .mode(),
+        batch(Input::Commands, "batch-command", "read commands from stdin"),
+        Opt::new(
+            Id::AllObjects,
+            "",
+            "batch-all-objects",
+            "with --batch[-check]: ignores stdin, batches all known objects",
+        )
+        .mode(),
+        Opt::group(Id::Heading, "Change or optimize batch output"),
         Opt::new(Id::Buffer, "", "buffer", "buffer --batch output"),
         Opt::new(Id::FollowSymlinks, "", "follow-symlinks", "follow in-tree symlinks"),
         Opt::new(Id::Unordered, "", "unordered", "do not order objects before emitting them"),
-        Opt::new(Id::Textconv, "", "textconv", "run textconv on object's content").mode(),
-        Opt::new(Id::Filters, "", "filters", "run filters on object's content").mode(),
-        Opt::new(Id::Path, "", "path", "use a <path> for (--textconv | --filters); Not with 'batch'").takes("blob|tree"),
+        Opt::group(
+            Id::Heading,
+            "Emit object (blob or tree) with conversion or filter (stand-alone, or with batch)",
+        ),
+        conversion(Conversion::Textconv, "textconv", "run textconv on object's content"),
+        conversion(Conversion::Filters, "filters", "run filters on object's content"),
+        Opt::new(Id::Path, "", "path", "use a <path> for (--textconv | --filters); Not with 'batch'")
+            .takes("blob|tree"),
         Opt::new(Id::Filter, "", "filter", "object filtering").takes("args"),
     ],
     rules: Rules { keep_dashdash: false, stop_at_non_option: false, keep_unknown: false },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ObjectFilter {
-    Disabled,
-    BlobNone,
-    BlobLimit(u64),
-    ObjectType(ObjectKind),
-}
-
-impl ObjectFilter {
-    fn excluded(self, kind: ObjectKind, size: u64) -> bool {
-        match self {
-            Self::Disabled => false,
-            Self::BlobNone => kind == ObjectKind::Blob,
-            Self::BlobLimit(limit) => kind == ObjectKind::Blob && size >= limit,
-            Self::ObjectType(expected) => kind != expected,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BatchKind {
-    Contents,
-    Info,
-    Command,
-}
-
-#[derive(Clone)]
-struct BatchOptions {
-    kind: BatchKind,
-    format: Option<Vec<u8>>,
-    all_objects: bool,
-    buffer_output: bool,
-    follow_symlinks: bool,
-    unordered: bool,
-    input_delim: u8,
-    output_delim: u8,
-    filter: ObjectFilter,
-    split_whitespace: bool,
-}
-
-struct MailState {
-    enabled: bool,
-    map: Mailmap,
-    path: Option<PathBuf>,
-}
-
-fn usage_error(text: impl Into<Vec<u8>>) -> Error {
-    let mut out = b"fatal: ".to_vec();
-    out.extend(text.into());
-    out.push(b'\n');
-    out.extend_from_slice(USAGE.as_bytes());
-    Error::Usage { text: out, requested: false }
-}
-
-fn usage_line(text: impl Into<Vec<u8>>) -> Error {
-    let mut out = b"usage: ".to_vec();
-    out.extend(text.into());
-    out.push(b'\n');
-    Error::Usage { text: out, requested: false }
-}
-
-fn fatal_bytes(parts: &[&[u8]]) -> Error {
-    let mut out = Vec::new();
-    for part in parts {
-        out.extend_from_slice(part);
-    }
-    Error::Fatal(out)
-}
-
-fn print_diagnostics(failure: &ReadFailure) {
-    let mut stderr = io::stderr().lock();
-    for line in &failure.messages {
-        let _ = stderr.write_all(b"error: ");
-        let _ = stderr.write_all(line);
-        let _ = stderr.write_all(b"\n");
-    }
-}
-
-fn failure_error(failure: ReadFailure, missing_message: Vec<u8>) -> Error {
-    if failure.kind == FailureKind::InvalidType {
-        return Error::fatal("invalid object type");
-    }
-    print_diagnostics(&failure);
-    Error::Fatal(missing_message)
-}
-
-fn load_failure_message(obj_name: &OsStr) -> Vec<u8> {
-    message([&"Not a valid object name " as _, &obj_name as _])
-}
-
-fn open_repository_with_compat(context: &Context<'_>) -> Result<(Repository, Option<HashKind>)> {
-    match context.repository() {
-        Ok(repository) => {
-            let compat = compat_from_config(&repository.config)?;
-            Ok((repository, compat))
-        }
-        Err(Error::Unsupported(what)) if what == b"repository extension compatobjectformat" => {
-            let (git_dir, common_dir, work_tree) = discover_compat_repository(context)?;
-            let files = RepositoryFiles { git_dir: &git_dir, common_dir: &common_dir, worktree_config: false };
-            let config = Config::load(&context.environment, Some(files))?;
-            let hash = match config.get("extensions.objectformat") {
-                Some(entry) => {
-                    let value = entry.string()?;
-                    HashKind::from_name(value).ok_or_else(|| {
-                        Error::fatal(message([&"invalid value for 'extensions.objectformat': '" as _, &value as _, &"'" as _]))
-                    })?
-                }
-                None => HashKind::Sha1,
-            };
-            let compat = compat_from_config(&config)?;
-            let format = Format {
-                version: 1,
-                hash,
-                refs: RefFormat::Files,
-                worktree_config: false,
-                precious_objects: false,
-                partial_clone: None,
-                relative_worktrees: false,
-            };
-            Ok((Repository { git_dir, common_dir, work_tree, format, config }, compat))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn compat_from_config(config: &Config) -> Result<Option<HashKind>> {
-    let Some(entry) = config.get("extensions.compatobjectformat") else { return Ok(None) };
-    let value = entry.string()?;
-    let kind = HashKind::from_name(value).ok_or_else(|| {
-        Error::fatal(message([
-            &"invalid value for 'extensions.compatobjectformat': '" as _,
-            &value as _,
-            &"'" as _,
-        ]))
-    })?;
-    Ok(Some(kind))
-}
-
-fn discover_compat_repository(context: &Context<'_>) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
-    let cwd = context.directory.clone();
-    let mut work_tree = None;
-    let git_dir = if let Some(named) = context.environment.get("GIT_DIR") {
-        let path = PathBuf::from(named);
-        let path = if path.is_absolute() { path } else { cwd.join(path) };
-        let dir = resolve_gitfile(&path).unwrap_or(path);
-        if let Some(tree) = context.environment.get("GIT_WORK_TREE") {
-            let tree = PathBuf::from(tree);
-            work_tree = Some(if tree.is_absolute() { tree } else { cwd.join(tree) });
-        } else {
-            work_tree = Some(cwd.clone());
-        }
-        dir
-    } else {
-        let mut found = None;
-        for candidate in cwd.ancestors() {
-            let dot = candidate.join(".git");
-            if dot.is_dir() {
-                found = Some(dot);
-                work_tree = Some(candidate.to_owned());
-                break;
-            }
-            if dot.is_file()
-                && let Some(target) = resolve_gitfile(&dot)
-            {
-                found = Some(target);
-                work_tree = Some(candidate.to_owned());
-                break;
-            }
-            if candidate.join("HEAD").is_file() && candidate.join("objects").is_dir() {
-                found = Some(candidate.to_owned());
-                work_tree = None;
-                break;
-            }
-        }
-        let Some(dir) = found else {
-            return Err(Error::fatal("not a git repository (or any of the parent directories): .git"));
-        };
-        dir
-    };
-    let git_dir = fs::canonicalize(&git_dir).unwrap_or(git_dir);
-    let common_dir = if let Some(common) = context.environment.get("GIT_COMMON_DIR") {
-        let path = PathBuf::from(common);
-        let path = if path.is_absolute() { path } else { cwd.join(path) };
-        fs::canonicalize(&path).unwrap_or(path)
-    } else if let Ok(text) = fs::read(git_dir.join("commondir")) {
-        let relative = OsStr::from_bytes(trim_newlines(&text));
-        let path = git_dir.join(relative);
-        fs::canonicalize(&path).unwrap_or(path)
-    } else {
-        git_dir.clone()
-    };
-    let work_tree = work_tree.map(|tree| fs::canonicalize(&tree).unwrap_or(tree));
-    Ok((git_dir, common_dir, work_tree))
-}
-
-fn resolve_gitfile(path: &Path) -> Option<PathBuf> {
-    let metadata = fs::metadata(path).ok()?;
-    if metadata.is_dir() {
-        return Some(path.to_owned());
-    }
-    let data = fs::read(path).ok()?;
-    let target = data.strip_prefix(b"gitdir: ")?;
-    let target = OsStr::from_bytes(trim_newlines(target));
-    let target_path = PathBuf::from(target);
-    let joined = path.with_file_name("").join(target_path);
-    Some(fs::canonicalize(&joined).unwrap_or(joined))
-}
-
-fn trim_newlines(text: &[u8]) -> &[u8] {
-    let end = text.iter().rposition(|byte| !matches!(byte, b'\n' | b'\r')).map_or(0, |last| last + 1);
-    &text[..end]
-}
-
-fn build_env_alternates(environment: &Environment, cwd: &Path) -> Vec<PathBuf> {
-    let Some(list) = environment.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") else { return Vec::new() };
-    let mut out = Vec::new();
-    for part in list.as_bytes().split(|&byte| byte == b':') {
-        if part.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(OsStr::from_bytes(part));
-        out.push(if path.is_absolute() { path } else { cwd.join(path) });
-    }
-    out
-}
-
-fn make_resolver(context: &Context<'_>, repository: &Repository, compat: Option<HashKind>) -> Result<Resolver> {
-    let cwd = context.directory.clone();
-    let primary_objects = match context.environment.get("GIT_OBJECT_DIRECTORY") {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if path.is_absolute() { path } else { cwd.join(path) }
-        }
-        None => repository.common_dir.join("objects"),
-    };
-    let env_alternates = build_env_alternates(&context.environment, &cwd);
-    let index_file = match context.environment.get("GIT_INDEX_FILE") {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if path.is_absolute() { path } else { cwd.join(path) }
-        }
-        None => repository.git_dir.join("index"),
-    };
-    let replace_enabled = !context.environment.flag("GIT_NO_REPLACE_OBJECTS", false)?;
-    let info = RepoInfo {
-        git_dir: repository.git_dir.clone(),
-        common_dir: repository.common_dir.clone(),
-        work_tree: repository.work_tree.clone(),
-        hash: repository.format.hash,
-        compat,
-        primary_objects,
-        env_alternates,
-        index_file,
-        replace_enabled,
-        cwd,
-    };
-    Ok(Resolver::new(info))
-}
-
-fn mailmap_path(context: &Context<'_>, repository: &Repository) -> Option<PathBuf> {
-    if let Some(entry) = repository.config.get("mailmap.file")
-        && let Ok(path) = entry.path(&context.environment)
-    {
-        return Some(path);
-    }
-    repository.work_tree.as_ref().map(|root| root.join(".mailmap"))
-}
-
-fn load_mail_state(context: &Context<'_>, repository: &Repository, enabled: bool) -> Result<MailState> {
-    let path = mailmap_path(context, repository);
-    let map = match (&path, enabled) {
-        (Some(path), true) => Mailmap::load(path)?,
-        _ => Mailmap::default(),
-    };
-    Ok(MailState { enabled, map, path })
-}
-
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
-    let mut opt: Option<char> = None;
-    let mut batch_kind: Option<BatchKind> = None;
-    let mut batch_format: Option<Vec<u8>> = None;
-    let mut all_objects = false;
-    let mut buffer_opt: Option<bool> = None;
-    let mut follow_symlinks = false;
-    let mut unordered = false;
-    let mut input_nul = false;
-    let mut nul_both = false;
-    let mut force_path: Option<Vec<u8>> = None;
-    let mut use_mailmap = false;
-    let mut filter = ObjectFilter::Disabled;
-    let mut unsupported_filter: Option<&'static str> = None;
+    let repository = context.repository()?;
+    let flags = Flags::read(&parsed.events)?;
+    let request = flags.request(&parsed.arguments)?;
 
-    for event in &parsed.events {
-        match event.id {
-            Id::Exists => opt = Some('e'),
-            Id::Pretty => opt = Some('p'),
-            Id::Type => opt = Some('t'),
-            Id::Size => opt = Some('s'),
-            Id::AllowUnknownType => {}
-            Id::UseMailmap => use_mailmap = !event.negated,
-            Id::Batch | Id::BatchCheck | Id::BatchCommand => {
-                if batch_kind.is_some() {
-                    return Err(Error::Usage {
-                        text: b"error: only one batch option may be specified\n".to_vec(),
-                        requested: false,
-                    });
-                }
-                let kind = match event.id {
-                    Id::Batch => BatchKind::Contents,
-                    Id::BatchCheck => BatchKind::Info,
-                    Id::BatchCommand => BatchKind::Command,
-                    _ => BatchKind::Info,
-                };
-                batch_kind = Some(kind);
-                batch_format = event.value.as_ref().map(|value| value.as_bytes().to_vec());
-            }
-            Id::InputNul => input_nul = !event.negated,
-            Id::BothNul => nul_both = !event.negated,
-            Id::BatchAllObjects => {
-                all_objects = true;
-                opt = Some('b');
-            }
-            Id::Buffer => buffer_opt = Some(!event.negated),
-            Id::FollowSymlinks => follow_symlinks = !event.negated,
-            Id::Unordered => unordered = !event.negated,
-            Id::Textconv => opt = Some('c'),
-            Id::Filters => opt = Some('w'),
-            Id::Path => {
-                force_path = if event.negated {
-                    None
-                } else {
-                    Some(event.value.as_ref().map_or_else(Vec::new, |value| value.as_bytes().to_vec()))
-                };
-            }
-            Id::Filter => {
-                if event.negated {
-                    filter = ObjectFilter::Disabled;
-                    unsupported_filter = None;
-                } else if let Some(value) = &event.value {
-                    match parse_filter_spec(value.as_bytes())? {
-                        FilterOutcome::Supported(choice) => filter = choice,
-                        FilterOutcome::Unsupported(name) => unsupported_filter = Some(name),
-                    }
-                }
-            }
-        }
+    let Context { environment, directory, out } = context;
+    let refs = Refs::open(&repository)?;
+    let mut odb = Odb::open(&repository, environment, directory, &refs)?;
+    if flags.all_objects {
+        odb = odb.without_replacements();
     }
+    let mut names = ObjectNames::new(&repository, environment, directory, &refs, &odb);
+    if matches!(request, Request::Batch(_)) {
+        names = names.without_id_warnings();
+    }
+    let mut session =
+        Session { repository: &repository, environment, directory, odb: &odb, names, mailmap: None, out: &mut **out };
+    let result = session.answer(&request, flags.use_mailmap);
+    session.print_notices();
+    result
+}
 
-    if let Some(name) = unsupported_filter {
-        return Err(usage_line(format!("objects filter not supported: '{name}'")));
-    }
-    let batch_enabled = batch_kind.is_some();
-    if filter != ObjectFilter::Disabled && !batch_enabled {
-        return Err(usage_line("objects filter only supported in batch mode"));
-    }
-    let opt_cw = matches!(opt, Some('c' | 'w'));
-    let opt_epts = matches!(opt, Some('e' | 'p' | 't' | 's'));
-    if force_path.is_some() && !opt_cw {
-        return Err(usage_error("'--path=<path|tree-ish>' needs '--filters' or '--textconv'"));
-    }
-    if !batch_enabled {
-        if follow_symlinks {
-            return Err(usage_error("'--follow-symlinks' requires a batch mode"));
+fn misuse(text: impl Into<Vec<u8>>) -> Error {
+    match SYNTAX.misuse(None) {
+        Error::Usage { text: usage, requested } => {
+            Error::Usage { text: message([&"fatal: " as _, &text.into() as _, &"\n\n" as _, &usage as _]), requested }
         }
-        if buffer_opt.is_some() {
-            return Err(usage_error("'--buffer' requires a batch mode"));
-        }
-        if all_objects {
-            return Err(usage_error("'--batch-all-objects' requires a batch mode"));
-        }
-        if input_nul {
-            return Err(usage_error("'-z' requires a batch mode"));
-        }
-        if nul_both {
-            return Err(usage_error("'-Z' requires a batch mode"));
-        }
-    }
-
-    let mut input_delim = b'\n';
-    let mut output_delim = b'\n';
-    if input_nul {
-        input_delim = b'\0';
-    }
-    if nul_both {
-        input_delim = b'\0';
-        output_delim = b'\0';
-    }
-    let buffer_output = buffer_opt.unwrap_or(all_objects);
-
-    if batch_enabled {
-        if !opt_cw
-            && let Some(character) = opt
-            && character != 'b'
-        {
-            return Err(usage_error(format!("'-{character}' is incompatible with batch mode")));
-        }
-        if !parsed.arguments.is_empty() {
-            return Err(usage_error("batch modes take no arguments"));
-        }
-        let (repository, compat) = open_repository_with_compat(context)?;
-        let resolver = make_resolver(context, &repository, compat)?;
-        let mail = load_mail_state(context, &repository, use_mailmap)?;
-        let kind = batch_kind.unwrap_or(BatchKind::Info);
-        let format = batch_format.map(|format| {
-            if format == b"%(objectname) %(objecttype) %(objectsize)" { None } else { Some(format) }
-        });
-        let format = match format {
-            Some(Some(format)) => Some(format),
-            _ => None,
-        };
-        let split_whitespace = format.as_ref().is_some_and(|format| contains_bytes(format, b"%(rest)"));
-        let options = BatchOptions {
-            kind,
-            format,
-            all_objects,
-            buffer_output,
-            follow_symlinks,
-            unordered,
-            input_delim,
-            output_delim,
-            filter,
-            split_whitespace,
-        };
-        if opt_cw {
-            return Err(Error::unsupported(if opt == Some('c') { "--textconv" } else { "--filters" }));
-        }
-        return run_batch(context, &resolver, &options, mail);
-    }
-
-    // Standalone validation happens before opening the repository, matching usage errors.
-    let (mode, exp_type, obj_name): (Option<char>, Option<OsString>, OsString) = if let Some(character) = opt {
-        if matches!(character, 'c' | 'w') {
-            if parsed.arguments.is_empty() {
-                return Err(usage_error(format!(
-                    "<rev> required with '{}'",
-                    if character == 'c' { "--textconv" } else { "--filters" }
-                )));
-            }
-            if parsed.arguments.len() != 1 {
-                return Err(usage_error("too many arguments"));
-            }
-            return Err(Error::unsupported(if character == 'c' { "--textconv" } else { "--filters" }));
-        }
-        if parsed.arguments.is_empty() {
-            return Err(usage_error(format!("<object> required with '-{character}'")));
-        }
-        if parsed.arguments.len() != 1 {
-            return Err(usage_error("too many arguments"));
-        }
-        (Some(character), None, parsed.arguments[0].clone())
-    } else if parsed.arguments.is_empty() {
-        return Err(Error::Usage { text: USAGE.as_bytes().to_vec(), requested: false });
-    } else {
-        if parsed.arguments.len() != 2 {
-            return Err(usage_error(format!(
-                "only two arguments allowed in <type> <object> mode, not {}",
-                parsed.arguments.len()
-            )));
-        }
-        (None, Some(parsed.arguments[0].clone()), parsed.arguments[1].clone())
-    };
-    let _ = opt_epts;
-
-    let (repository, compat) = open_repository_with_compat(context)?;
-    let resolver = make_resolver(context, &repository, compat)?;
-    let mail = load_mail_state(context, &repository, use_mailmap)?;
-    let resolved = match resolver.resolve(obj_name.as_bytes(), false) {
-        ResolveOutcome::Found(resolved) => resolved,
-        _ => return Err(Error::fatal(load_failure_message(&obj_name))),
-    };
-    match mode {
-        Some('e') => {
-            if resolver.exists(&resolved) {
-                Ok(0)
-            } else {
-                Err(Error::Status(1))
-            }
-        }
-        Some('t') => match resolver.load(&resolved, true) {
-            Ok(loaded) => {
-                let mut line = loaded.kind.name().as_bytes().to_vec();
-                line.push(b'\n');
-                context.write(&line)?;
-                Ok(0)
-            }
-            Err(failure) => Err(failure_error(failure, b"git cat-file: could not get object info".to_vec())),
-        },
-        Some('s') => match resolver.load(&resolved, true) {
-            Ok(mut loaded) => {
-                if mail.enabled && matches!(loaded.kind, ObjectKind::Commit | ObjectKind::Tag) {
-                    loaded.data = mail.map.apply(&loaded.data);
-                }
-                let mut line = loaded.data.len().to_string().into_bytes();
-                line.push(b'\n');
-                context.write(&line)?;
-                Ok(0)
-            }
-            Err(failure) => Err(failure_error(failure, b"git cat-file: could not get object info".to_vec())),
-        },
-        Some('p') => {
-            let loaded = match resolver.load(&resolved, true) {
-                Ok(loaded) => loaded,
-                Err(failure) => return Err(failure_error(failure, load_failure_message(&obj_name))),
-            };
-            if loaded.kind == ObjectKind::Tree {
-                let entries = tree::parse_with(&loaded.data, resolved.display.kind())
-                    .map_err(|detail| failure_error(ReadFailure::corrupt(vec![detail]), load_failure_message(&obj_name)))?;
-                let mut out = Vec::new();
-                for entry in &entries {
-                    tree::append_pretty(&mut out, entry.mode, &entry.oid, &entry.name);
-                }
-                context.write(&out)?;
-            } else if loaded.kind == ObjectKind::Blob {
-                context.write(&loaded.data)?;
-            } else {
-                let data = if mail.enabled { mail.map.apply(&loaded.data) } else { loaded.data };
-                context.write(&data)?;
-            }
-            Ok(0)
-        }
-        None => {
-            let type_name = exp_type.unwrap_or_default();
-            let bytes = type_name.as_bytes();
-            let expected = ObjectKind::from_name(bytes).ok_or_else(|| {
-                Error::Fatal(message([&"invalid object type \"" as _, &bytes as _, &"\"" as _]))
-            })?;
-            match resolver.peel_to_type(&resolved, expected) {
-                Ok(loaded) => {
-                    let data = if mail.enabled && matches!(loaded.kind, ObjectKind::Commit | ObjectKind::Tag) {
-                        mail.map.apply(&loaded.data)
-                    } else {
-                        loaded.data
-                    };
-                    context.write(&data)?;
-                    Ok(0)
-                }
-                Err(failure) => {
-                    let fatal = message([&"git cat-file " as _, &obj_name.as_os_str() as _, &": bad file" as _]);
-                    Err(failure_error(failure, fatal))
-                }
-            }
-        }
-        Some(_) => Ok(0),
+        other => other,
     }
 }
 
-enum FilterOutcome {
-    Supported(ObjectFilter),
+fn usage_line(text: &str) -> Error {
+    Error::Usage { text: format!("usage: {text}\n").into_bytes(), requested: false }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filter {
+    NoBlobs,
+    BlobsBelow(u64),
+    Only(ObjectKind),
     Unsupported(&'static str),
 }
 
-fn parse_filter_spec(arg: &[u8]) -> Result<FilterOutcome> {
-    if arg == b"auto" {
-        return Err(Error::fatal("'auto' filter not supported by this command"));
-    }
-    if arg == b"blob:none" {
-        return Ok(FilterOutcome::Supported(ObjectFilter::BlobNone));
-    }
-    if let Some(rest) = arg.strip_prefix(b"blob:limit=") {
-        if let Some(limit) = parse_unsigned(rest) {
-            return Ok(FilterOutcome::Supported(ObjectFilter::BlobLimit(limit)));
+impl Filter {
+    fn parse(spec: &[u8]) -> Result<Self> {
+        let invalid = || Error::Fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _]));
+        let size = |text: &[u8]| config::parse_integer(text).and_then(|value| u64::try_from(value).ok());
+        if spec == b"auto" {
+            Err(Error::fatal("'auto' filter not supported by this command"))
+        } else if spec == b"blob:none" {
+            Ok(Self::NoBlobs)
+        } else if let Some(limit) = spec.strip_prefix(b"blob:limit=") {
+            size(limit).map(Self::BlobsBelow).ok_or_else(invalid)
+        } else if let Some(depth) = spec.strip_prefix(b"tree:") {
+            size(depth).map(|_| Self::Unsupported("tree")).ok_or_else(|| Error::fatal("expected 'tree:<depth>'"))
+        } else if spec.starts_with(b"sparse:oid=") {
+            Ok(Self::Unsupported("sparse:oid"))
+        } else if spec.starts_with(b"sparse:path=") {
+            Err(Error::fatal("sparse:path filters support has been dropped"))
+        } else if let Some(name) = spec.strip_prefix(b"object:type=") {
+            let unknown = "' for 'object:type=<type>' is not a valid object type";
+            ObjectKind::from_name(name)
+                .map(Self::Only)
+                .ok_or_else(|| Error::Fatal(message([&"'" as _, &name as _, &unknown as _])))
+        } else if spec.starts_with(b"combine:") {
+            Ok(Self::Unsupported("combine"))
+        } else {
+            Err(invalid())
         }
-    } else if let Some(rest) = arg.strip_prefix(b"tree:") {
-        if parse_unsigned(rest).is_none() {
-            return Err(Error::fatal("expected 'tree:<depth>'"));
+    }
+
+    fn excludes(self, info: Info) -> bool {
+        match self {
+            Self::NoBlobs => info.kind == ObjectKind::Blob,
+            Self::BlobsBelow(limit) => info.kind == ObjectKind::Blob && info.size >= limit,
+            Self::Only(kind) => info.kind != kind,
+            Self::Unsupported(_) => false,
         }
-        return Ok(FilterOutcome::Unsupported("tree"));
-    } else if arg.starts_with(b"sparse:oid=") {
-        return Ok(FilterOutcome::Unsupported("sparse:oid"));
-    } else if arg.starts_with(b"sparse:path=") {
-        return Err(Error::fatal("sparse:path filters support has been dropped"));
-    } else if let Some(rest) = arg.strip_prefix(b"object:type=") {
-        let Some(kind) = ObjectKind::from_name(rest) else {
-            return Err(fatal_bytes(&[b"'", rest, b"' for 'object:type=<type>' is not a valid object type"]));
-        };
-        return Ok(FilterOutcome::Supported(ObjectFilter::ObjectType(kind)));
-    } else if arg.starts_with(b"combine:") {
-        return Ok(FilterOutcome::Unsupported("combine"));
     }
-    Err(fatal_bytes(&[b"invalid filter-spec '", arg, b"'"]))
 }
 
-fn parse_unsigned(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let (digits, multiplier) = match bytes.last()? {
-        b'k' | b'K' => (&bytes[..bytes.len() - 1], 1024u64),
-        b'm' | b'M' => (&bytes[..bytes.len() - 1], 1024 * 1024),
-        b'g' | b'G' => (&bytes[..bytes.len() - 1], 1024 * 1024 * 1024),
-        _ => (bytes, 1),
-    };
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let mut value = 0u64;
-    for &digit in digits {
-        value = value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))?;
-    }
-    value.checked_mul(multiplier)
+/// The command line as given.
+#[derive(Default)]
+struct Flags {
+    query: Option<Query>,
+    all_objects: bool,
+    use_mailmap: bool,
+    batch: Option<(Input, Option<Vec<u8>>)>,
+    input_nul: bool,
+    both_nul: bool,
+    buffer: Option<bool>,
+    follow_symlinks: bool,
+    unordered: bool,
+    path: Option<Vec<u8>>,
+    filter: Option<Filter>,
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || haystack.windows(needle.len()).any(|window| window == needle)
-}
-
-fn run_batch(
-    context: &mut Context<'_>,
-    resolver: &Resolver,
-    options: &BatchOptions,
-    mut mail: MailState,
-) -> Result<u8> {
-    let _ = options.unordered;
-    if options.all_objects {
-        let mut locations = resolver.store.enumerate();
-        locations.sort_by(|a, b| a.oid.as_raw().cmp(b.oid.as_raw()));
-        for location in &locations {
-            let raw = match resolver.store.read_location(location) {
-                Ok(raw) => raw,
-                Err(failure) => {
-                    if failure.kind == FailureKind::InvalidType {
-                        return Err(Error::fatal("invalid object type"));
-                    }
-                    print_diagnostics(&failure);
-                    continue;
+impl Flags {
+    fn read(events: &[Event<Id>]) -> Result<Self> {
+        let mut flags = Self::default();
+        for event in events {
+            let on = !event.negated;
+            let value = event.value.as_ref().map(|value| value.as_bytes().to_vec());
+            match event.id {
+                Id::Heading | Id::AllowUnknownType => {}
+                Id::Query(query) => flags.query = Some(query),
+                Id::AllObjects => flags.all_objects = true,
+                Id::UseMailmap => flags.use_mailmap = on,
+                Id::Batch(_) if flags.batch.is_some() => {
+                    let text = b"error: only one batch option may be specified\n".to_vec();
+                    return Err(Error::Usage { text, requested: false });
                 }
-            };
-            let resolved = Resolved { display: location.oid, storage: location.oid, compat: false, mode: None };
-            let delta_base = if raw.delta_base.is_null() { Oid::null(resolver.info.hash) } else { raw.delta_base };
-            let loaded = LoadedObject {
-                resolved,
-                kind: raw.kind,
-                data: raw.data,
-                disk_size: raw.disk_size,
-                delta_base,
-            };
-            if options.filter.excluded(loaded.kind, loaded.data.len() as u64) {
-                continue;
-            }
-            emit_loaded(context, options, &loaded, None, None, options.kind == BatchKind::Contents, &mut mail)?;
-        }
-        return Ok(0);
-    }
-
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    match options.kind {
-        BatchKind::Command => {
-            let mut queue: Vec<(BatchKind, Vec<u8>)> = Vec::new();
-            let no_flush_on_exit =
-                context.environment.flag("GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT", false)?;
-            while let Some(record) = read_record(&mut reader, options.input_delim)? {
-                let parsed = parse_batch_command(&record)?;
-                match parsed {
-                    BatchCommand::Flush => {
-                        if !options.buffer_output {
-                            return Err(Error::fatal("flush is only for --buffer mode"));
-                        }
-                        dispatch_queue(context, resolver, options, &mut mail, &mut queue)?;
-                    }
-                    BatchCommand::Contents(line) => {
-                        if options.buffer_output {
-                            queue.push((BatchKind::Contents, line));
-                        } else {
-                            batch_one_object(context, resolver, options, &mut mail, &line, None, BatchKind::Contents)?;
-                            flush_unbuffered(context, options)?;
-                        }
-                    }
-                    BatchCommand::Info(line) => {
-                        if options.buffer_output {
-                            queue.push((BatchKind::Info, line));
-                        } else {
-                            batch_one_object(context, resolver, options, &mut mail, &line, None, BatchKind::Info)?;
-                            flush_unbuffered(context, options)?;
-                        }
-                    }
-                    BatchCommand::Mailmap(value) => {
-                        let map = match (value, &mail.path) {
-                            (Some(true), Some(path)) => Mailmap::load(path)?,
-                            _ => Mailmap::default(),
-                        };
-                        mail.enabled = value.unwrap_or(false);
-                        mail.map = map;
-                    }
+                Id::Batch(input) => flags.batch = Some((input, value)),
+                Id::InputNul => flags.input_nul = on,
+                Id::BothNul => flags.both_nul = on,
+                Id::Buffer => flags.buffer = Some(on),
+                Id::FollowSymlinks => flags.follow_symlinks = on,
+                Id::Unordered => flags.unordered = on,
+                Id::Path => flags.path = value,
+                Id::Filter => {
+                    let filter = value.as_deref().map(Filter::parse).transpose()?;
+                    let is_second = flags.filter.is_some() && filter.is_some();
+                    flags.filter = if is_second { Some(Filter::Unsupported("combine")) } else { filter };
                 }
             }
-            if options.buffer_output && !no_flush_on_exit {
-                dispatch_queue(context, resolver, options, &mut mail, &mut queue)?;
-            }
-            Ok(0)
         }
-        BatchKind::Contents | BatchKind::Info => {
-            let contents = options.kind == BatchKind::Contents;
-            while let Some(record) = read_record(&mut reader, options.input_delim)? {
-                let (name, rest): (&[u8], Option<&[u8]>) = if options.split_whitespace {
-                    match record.iter().position(|&byte| byte == b' ' || byte == b'\t') {
-                        Some(at) => {
-                            let mut rest_at = at;
-                            while rest_at < record.len() && matches!(record[rest_at], b' ' | b'\t') {
-                                rest_at += 1;
-                            }
-                            (&record[..at], Some(&record[rest_at..]))
-                        }
-                        None => (&record[..], None),
-                    }
-                } else {
-                    (&record[..], None)
-                };
-                batch_one_object(context, resolver, options, &mut mail, name, rest, if contents {
-                    BatchKind::Contents
-                } else {
-                    BatchKind::Info
-                })?;
-                flush_unbuffered(context, options)?;
-            }
-            Ok(0)
-        }
+        Ok(flags)
     }
-}
 
-enum BatchCommand {
-    Contents(Vec<u8>),
-    Info(Vec<u8>),
-    Flush,
-    Mailmap(Option<bool>),
-}
-
-fn parse_batch_command(record: &[u8]) -> Result<BatchCommand> {
-    if record.is_empty() {
-        return Err(Error::fatal("empty command in input"));
-    }
-    if record[0].is_ascii_whitespace() {
-        return Err(fatal_bytes(&[b"whitespace before command: '", record, b"'"]));
-    }
-    let names: [&str; 5] = ["contents", "flush", "info", "mailmap", "remote-object-info"];
-    let mut found = None;
-    for name in names {
-        if let Some(tail) = record.strip_prefix(name.as_bytes()) {
-            found = Some((name, tail));
-            break;
-        }
-    }
-    let Some((name, tail)) = found else {
-        return Err(fatal_bytes(&[b"unknown command: '", record, b"'"]));
-    };
-    let takes_args = name != "flush";
-    if takes_args {
-        if tail.first() != Some(&b' ') {
-            return Err(fatal_bytes(&[name.as_bytes(), b" requires arguments"]));
-        }
-        let argument = &tail[1..];
-        match name {
-            "contents" => return Ok(BatchCommand::Contents(argument.to_vec())),
-            "info" => return Ok(BatchCommand::Info(argument.to_vec())),
-            "mailmap" => {
-                let Some(value) = xgit_core::config::parse_bool(argument) else {
-                    return Err(fatal_bytes(&[b"mailmap: invalid boolean '", argument, b"'"]));
-                };
-                return Ok(BatchCommand::Mailmap(Some(value)));
+    fn request(&self, arguments: &[OsString]) -> Result<Request> {
+        match self.filter {
+            Some(Filter::Unsupported(name)) => {
+                return Err(usage_line(&format!("objects filter not supported: '{name}'")));
             }
-            "remote-object-info" => return Err(Error::unsupported("remote-object-info")),
+            Some(_) if self.batch.is_none() => {
+                return Err(usage_line("objects filter only supported in batch mode"));
+            }
             _ => {}
         }
-    } else {
-        if !tail.is_empty() {
-            return Err(Error::fatal("flush takes no arguments"));
+        let conversion = match self.query {
+            Some(Query::Convert(conversion)) => Some(conversion),
+            _ => None,
+        };
+        if self.path.is_some() && conversion.is_none() {
+            return Err(misuse("'--path=<path|tree-ish>' needs '--filters' or '--textconv'"));
         }
-        return Ok(BatchCommand::Flush);
+        if let Some((input, format)) = &self.batch {
+            if conversion.is_none() {
+                if let Some(query) = self.query {
+                    return Err(misuse(format!("'{}' is incompatible with batch mode", query.option())));
+                }
+                if !arguments.is_empty() {
+                    return Err(misuse("batch modes take no arguments"));
+                }
+            }
+            return Ok(Request::Batch(Batch {
+                input: *input,
+                format: Format::parse(format.as_deref().unwrap_or(DEFAULT_FORMAT))?,
+                conversion,
+                all_objects: self.all_objects,
+                order: if self.unordered { Order::ByStorage } else { Order::ById },
+                filter: self.filter,
+                follow_symlinks: self.follow_symlinks,
+                buffered: self.buffer.unwrap_or(self.all_objects),
+                input_end: if self.input_nul || self.both_nul { 0 } else { b'\n' },
+                output_end: if self.both_nul { 0 } else { b'\n' },
+            }));
+        }
+        let batch_only = [
+            (self.follow_symlinks, "--follow-symlinks"),
+            (self.buffer.is_some(), "--buffer"),
+            (self.all_objects, "--batch-all-objects"),
+            (self.input_nul, "-z"),
+            (self.both_nul, "-Z"),
+        ];
+        if let Some((_, option)) = batch_only.iter().find(|(given, _)| *given) {
+            return Err(misuse(format!("'{option}' requires a batch mode")));
+        }
+        let bytes = |argument: &OsString| argument.as_bytes().to_vec();
+        match (self.query, arguments) {
+            (Some(query), [name]) => Ok(Request::One { query, name: bytes(name), path: self.path.clone() }),
+            (Some(query), []) => {
+                let what = if conversion.is_some() { "<rev>" } else { "<object>" };
+                Err(misuse(format!("{what} required with '{}'", query.option())))
+            }
+            (Some(_), _) => Err(misuse("too many arguments")),
+            (None, []) => Err(SYNTAX.misuse(None)),
+            (None, [kind, name]) => Ok(Request::Typed { kind: bytes(kind), name: bytes(name) }),
+            (None, _) => {
+                let count = arguments.len();
+                Err(misuse(format!("only two arguments allowed in <type> <object> mode, not {count}")))
+            }
+        }
     }
-    Err(Error::fatal("unknown command"))
 }
 
-fn dispatch_queue(
-    context: &mut Context<'_>,
-    resolver: &Resolver,
-    options: &BatchOptions,
-    mail: &mut MailState,
-    queue: &mut Vec<(BatchKind, Vec<u8>)>,
-) -> Result<()> {
-    for (kind, line) in queue.drain(..) {
-        batch_one_object(context, resolver, options, mail, &line, None, kind)?;
+impl Query {
+    fn option(self) -> &'static str {
+        match self {
+            Self::Exists => "-e",
+            Self::Pretty => "-p",
+            Self::Type => "-t",
+            Self::Size => "-s",
+            Self::Convert(Conversion::Textconv) => "--textconv",
+            Self::Convert(Conversion::Filters) => "--filters",
+        }
     }
-    context
-        .out
-        .flush()
-        .map_err(|error| write_error(&error))
 }
 
-fn flush_unbuffered(context: &mut Context<'_>, options: &BatchOptions) -> Result<()> {
-    if !options.buffer_output {
-        context.out.flush().map_err(|error| write_error(&error))?;
-    }
-    Ok(())
+enum Request {
+    One { query: Query, name: Vec<u8>, path: Option<Vec<u8>> },
+    Typed { kind: Vec<u8>, name: Vec<u8> },
+    Batch(Batch),
 }
 
-fn read_record(reader: &mut impl BufRead, delimiter: u8) -> Result<Option<Vec<u8>>> {
+struct Batch {
+    input: Input,
+    format: Format,
+    conversion: Option<Conversion>,
+    all_objects: bool,
+    order: Order,
+    filter: Option<Filter>,
+    follow_symlinks: bool,
+    buffered: bool,
+    input_end: u8,
+    output_end: u8,
+}
+
+const DEFAULT_FORMAT: &[u8] = b"%(objectname) %(objecttype) %(objectsize)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Atom {
+    Name,
+    Type,
+    Size,
+    DiskSize,
+    Rest,
+    DeltaBase,
+    Mode,
+}
+
+enum Piece {
+    Text(Vec<u8>),
+    Atom(Atom),
+}
+
+struct Format(Vec<Piece>);
+
+impl Format {
+    fn parse(mut format: &[u8]) -> Result<Self> {
+        let mut pieces = Vec::new();
+        while let Some(percent) = format.iter().position(|&byte| byte == b'%') {
+            pieces.push(Piece::Text(format[..percent].to_vec()));
+            format = &format[percent + 1..];
+            if let Some(rest) = format.strip_prefix(b"%") {
+                format = rest;
+                pieces.push(Piece::Text(b"%".to_vec()));
+            } else if let Some(inner) = format.strip_prefix(b"(") {
+                let Some(end) = inner.iter().position(|&byte| byte == b')') else {
+                    let reason = "' does not end in ')'";
+                    return Err(Error::Fatal(message([
+                        &"bad cat-file format: element '" as _,
+                        &format as _,
+                        &reason as _,
+                    ])));
+                };
+                let atom = match &inner[..end] {
+                    b"objectname" => Atom::Name,
+                    b"objecttype" => Atom::Type,
+                    b"objectsize" => Atom::Size,
+                    b"objectsize:disk" => Atom::DiskSize,
+                    b"rest" => Atom::Rest,
+                    b"deltabase" => Atom::DeltaBase,
+                    b"objectmode" => Atom::Mode,
+                    name => {
+                        return Err(Error::Fatal(message([
+                            &"bad cat-file format: %(" as _,
+                            &name as _,
+                            &")" as _,
+                        ])));
+                    }
+                };
+                pieces.push(Piece::Atom(atom));
+                format = &inner[end + 1..];
+            } else {
+                pieces.push(Piece::Text(b"%".to_vec()));
+            }
+        }
+        pieces.push(Piece::Text(format.to_vec()));
+        Ok(Self(pieces))
+    }
+
+    fn uses(&self, wanted: &[Atom]) -> bool {
+        self.0.iter().any(|piece| matches!(piece, Piece::Atom(atom) if wanted.contains(atom)))
+    }
+
+    fn expand(&self, row: &Row<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for piece in &self.0 {
+            match piece {
+                Piece::Text(text) => out.extend_from_slice(text),
+                Piece::Atom(Atom::Rest) => out.extend_from_slice(row.rest.unwrap_or_default()),
+                Piece::Atom(Atom::Type) => out.extend(row.info.iter().flat_map(|info| info.kind.name().bytes())),
+                Piece::Atom(Atom::Name) => out.extend(row.oid.to_string().bytes()),
+                Piece::Atom(Atom::Size) => out.extend(row.info.map_or(0, |info| info.size).to_string().bytes()),
+                Piece::Atom(Atom::DiskSize) => {
+                    out.extend(row.storage.map_or(0, |storage| storage.size).to_string().bytes());
+                }
+                Piece::Atom(Atom::DeltaBase) => {
+                    let base = row.storage.and_then(|storage| storage.delta_base);
+                    out.extend(base.unwrap_or_else(|| Oid::null(row.oid.kind())).to_string().bytes());
+                }
+                Piece::Atom(Atom::Mode) => out.extend(row.mode.iter().flat_map(|mode| mode.to_string().into_bytes())),
+            }
+        }
+        out
+    }
+}
+
+/// What is known about one object of a batch.
+struct Row<'a> {
+    oid: Oid,
+    mode: Option<Mode>,
+    rest: Option<&'a [u8]>,
+    info: Option<Info>,
+    storage: Option<Storage>,
+}
+
+/// One line of `--batch-command`.
+enum Command {
+    Contents(Vec<u8>),
+    Info(Vec<u8>),
+    Mailmap(Vec<u8>),
+    Flush,
+}
+
+impl Command {
+    fn parse(line: &[u8]) -> Result<Self> {
+        let quoted = |lead: &str| Error::Fatal(message([&lead as _, &line as _, &"'" as _]));
+        match line.first() {
+            None => return Err(Error::fatal("empty command in input")),
+            Some(b' ' | b'\t'..=b'\r') => return Err(quoted("whitespace before command: '")),
+            Some(_) => {}
+        }
+        let known = ["contents", "flush", "info", "mailmap", "remote-object-info"];
+        let found = known.iter().find_map(|name| Some((*name, line.strip_prefix(name.as_bytes())?)));
+        let (name, tail) = found.ok_or_else(|| quoted("unknown command: '"))?;
+        if name == "flush" {
+            return if tail.is_empty() { Ok(Self::Flush) } else { Err(Error::fatal("flush takes no arguments")) };
+        }
+        let argument =
+            tail.strip_prefix(b" ").ok_or_else(|| Error::fatal(format!("{name} requires arguments")))?.to_vec();
+        match name {
+            "contents" => Ok(Self::Contents(argument)),
+            "info" => Ok(Self::Info(argument)),
+            "mailmap" => Ok(Self::Mailmap(argument)),
+            _ => Err(Error::unsupported("remote-object-info, which needs a transport")),
+        }
+    }
+}
+
+struct Session<'a> {
+    repository: &'a Repository,
+    environment: &'a Environment,
+    directory: &'a Path,
+    odb: &'a Odb,
+    names: ObjectNames<'a>,
+    /// Set while identities are rewritten.
+    mailmap: Option<Mailmap>,
+    out: &'a mut dyn Write,
+}
+
+impl Session<'_> {
+    fn answer(&mut self, request: &Request, use_mailmap: bool) -> Result<u8> {
+        if use_mailmap {
+            self.load_mailmap()?;
+        }
+        match request {
+            Request::One { query, name, path } => self.one(*query, name, path.as_deref())?,
+            Request::Typed { kind, name } => self.typed(kind, name)?,
+            Request::Batch(batch) => self.batch(batch)?,
+        }
+        Ok(0)
+    }
+
+    fn load_mailmap(&mut self) -> Result<()> {
+        let map = Mailmap::load(self.repository, self.environment, self.directory, self.odb, &self.names)?;
+        self.mailmap = Some(map);
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.out.write_all(bytes).map_err(|e| write_error(&e))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.out.flush().map_err(|e| write_error(&e))
+    }
+
+    /// Standard error is the last resort for a message, so a failure to write it has no
+    /// other place to go.
+    fn print_notices(&self) {
+        let _ = self.odb.notices().write_to(&mut io::stderr().lock());
+    }
+
+    /// Upstream says why an object is damaged and then answers as for a missing one. The
+    /// reason is already in the notices.
+    fn usable<T>(&self, read: ReadResult<Option<T>>) -> Result<Option<T>> {
+        match read {
+            Err(ReadError::Failed(error)) => Err(error),
+            Err(ReadError::Corrupt(_)) => Ok(None),
+            Ok(found) => Ok(found),
+        }
+    }
+
+    fn info(&self, oid: &Oid) -> Result<Option<Info>> {
+        self.usable(self.odb.info(oid))
+    }
+
+    fn object(&self, oid: &Oid) -> Result<Option<Object>> {
+        self.usable(self.odb.read(oid))
+    }
+
+    /// The object's content, with identities rewritten when a mailmap is in use.
+    fn content(&self, object: Object) -> Vec<u8> {
+        match &self.mailmap {
+            Some(map) if object.kind != ObjectKind::Blob => {
+                map.rewrite_headers(&object.data, &[b"author ", b"committer ", b"tagger "])
+            }
+            _ => object.data,
+        }
+    }
+
+    /// The type of an object and the size that its content will have.
+    fn printed_info(&self, oid: &Oid) -> Result<Option<Info>> {
+        let Some(info) = self.info(oid)? else { return Ok(None) };
+        if self.mailmap.is_none() || !matches!(info.kind, ObjectKind::Commit | ObjectKind::Tag) {
+            return Ok(Some(info));
+        }
+        let object = self.object(oid)?.ok_or_else(|| Error::fatal(format!("unable to read {oid}")))?;
+        Ok(Some(Info { size: self.content(object).len() as u64, ..info }))
+    }
+
+    fn resolve_one(&self, name: &[u8], require_path: bool) -> Result<Named> {
+        match self.names.resolve(name, &Options { explain: true, require_path, ..Options::default() })? {
+            Answer::Found(named) => Ok(named),
+            _ => Err(not_a_name(name)),
+        }
+    }
+
+    fn one(&mut self, query: Query, name: &[u8], path: Option<&[u8]>) -> Result<()> {
+        let is_conversion = matches!(query, Query::Convert(_));
+        let named = self.resolve_one(name, is_conversion && path.is_none())?;
+        let no_info = || Error::fatal("git cat-file: could not get object info");
+        match query {
+            Query::Exists => {
+                let exists = self.usable(self.odb.exists(&named.oid).map(Some))?;
+                if exists == Some(true) { Ok(()) } else { Err(Error::Status(1)) }
+            }
+            Query::Type => {
+                let info = self.info(&named.oid)?.ok_or_else(no_info)?;
+                self.write(format!("{}\n", info.kind.name()).as_bytes())
+            }
+            Query::Size => {
+                let info = self.printed_info(&named.oid)?.ok_or_else(no_info)?;
+                self.write(format!("{}\n", info.size).as_bytes())
+            }
+            Query::Convert(Conversion::Filters) => self.filtered(&named, path),
+            Query::Convert(Conversion::Textconv) => {
+                if named.mode.is_none_or(is_regular) {
+                    self.refuse_textconv()?;
+                }
+                self.pretty(&named.oid, name)
+            }
+            Query::Pretty => self.pretty(&named.oid, name),
+        }
+    }
+
+    fn pretty(&mut self, oid: &Oid, name: &[u8]) -> Result<()> {
+        if self.info(oid)?.is_none() {
+            return Err(not_a_name(name));
+        }
+        let unreadable = || Error::Fatal(message([&"Cannot read object " as _, &name as _]));
+        let object = self.object(oid)?.ok_or_else(unreadable)?;
+        if object.kind != ObjectKind::Tree {
+            let content = self.content(object);
+            return self.write(&content);
+        }
+        let quote_path = self.repository.config.flag("core.quotepath")?.unwrap_or(true);
+        for entry in tree::entries(&object.data, self.odb.hash()) {
+            let entry = entry?;
+            let mut line = format!("{} {} {}\t", entry.mode, entry.mode.object_kind().name(), entry.oid).into_bytes();
+            quote::quote_c_style(entry.name, quote_path, &mut line);
+            line.push(b'\n');
+            self.write(&line)?;
+        }
+        Ok(())
+    }
+
+    /// Only a regular file is converted; anything else has the same content in a worktree.
+    fn filtered(&mut self, named: &Named, path: Option<&[u8]>) -> Result<()> {
+        let path = path.or(named.path.as_deref()).unwrap_or_default();
+        let Some(object) = self.object(&named.oid)? else {
+            let text = format!("cannot read object {} '", named.oid);
+            return Err(Error::Failed { message: message([&text as _, &path as _, &"'" as _]), status: 255 });
+        };
+        if object.kind == ObjectKind::Blob && named.mode.is_none_or(is_regular) {
+            return Err(Error::unsupported(WORKTREE_CONVERSION));
+        }
+        self.write(&object.data)
+    }
+
+    /// Without a configured driver `--textconv` changes nothing.
+    fn refuse_textconv(&self) -> Result<()> {
+        let is_driver = |key: &[u8]| key.starts_with(b"diff.") && key.ends_with(b".textconv");
+        if self.repository.config.entries().iter().any(|entry| is_driver(&entry.key)) {
+            return Err(Error::unsupported("--textconv with a configured diff.<driver>.textconv"));
+        }
+        Ok(())
+    }
+
+    fn typed(&mut self, kind: &[u8], name: &[u8]) -> Result<()> {
+        let named = self.resolve_one(name, false)?;
+        let invalid = || Error::Fatal(message([&"invalid object type \"" as _, &kind as _, &"\"" as _]));
+        let wanted = ObjectKind::from_name(kind).ok_or_else(invalid)?;
+        let bad = || Error::Fatal(message([&"git cat-file " as _, &name as _, &": bad file" as _]));
+        let (_, object) = self.usable(self.odb.read_peeled(&named.oid, wanted))?.ok_or_else(bad)?;
+        let content = self.content(object);
+        self.write(&content)
+    }
+
+    fn batch(&mut self, batch: &Batch) -> Result<()> {
+        match batch.conversion {
+            Some(Conversion::Filters) => return Err(Error::unsupported(WORKTREE_CONVERSION)),
+            Some(Conversion::Textconv) => self.refuse_textconv()?,
+            None => {}
+        }
+        if batch.all_objects {
+            return self.batch_all(batch);
+        }
+        let mut input = io::stdin().lock();
+        if batch.input == Input::Commands {
+            return self.batch_commands(batch, &mut input);
+        }
+        let splits = batch.conversion.is_some() || batch.format.uses(&[Atom::Rest]);
+        let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+        while let Some(line) = read_record(&mut input, batch.input_end)? {
+            let blank = line.iter().position(is_blank).filter(|_| splits);
+            let (name, rest) = blank.map_or((&line[..], None), |at| {
+                let tail = &line[at..];
+                let start = tail.iter().position(|byte| !is_blank(byte)).unwrap_or(tail.len());
+                (&line[..at], Some(&tail[start..]))
+            });
+            self.batch_name(batch, name, rest, batch.input == Input::Contents)?;
+        }
+        Ok(())
+    }
+
+    fn batch_all(&mut self, batch: &Batch) -> Result<()> {
+        if self.odb.has_promisor_remote() {
+            let text = "This repository uses promisor remotes. Some objects may not be loaded.";
+            self.odb.notices().warning(text);
+        }
+        for oid in self.odb.objects(batch.order)? {
+            let row = Row { oid, mode: None, rest: None, info: None, storage: None };
+            self.batch_object(batch, None, row, batch.input == Input::Contents)?;
+        }
+        Ok(())
+    }
+
+    fn batch_commands(&mut self, batch: &Batch, input: &mut dyn BufRead) -> Result<()> {
+        let mut queue = Vec::new();
+        while let Some(line) = read_record(input, batch.input_end)? {
+            match Command::parse(&line)? {
+                Command::Flush if !batch.buffered => return Err(Error::fatal("flush is only for --buffer mode")),
+                Command::Flush => self.run_queue(batch, &mut queue)?,
+                command if batch.buffered => queue.push(command),
+                command => self.run_command(batch, &command)?,
+            }
+        }
+        if !queue.is_empty() && !self.environment.flag("GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT", false)? {
+            self.run_queue(batch, &mut queue)?;
+        }
+        Ok(())
+    }
+
+    fn run_queue(&mut self, batch: &Batch, queue: &mut Vec<Command>) -> Result<()> {
+        for command in queue.drain(..) {
+            self.run_command(batch, &command)?;
+        }
+        self.flush()
+    }
+
+    fn run_command(&mut self, batch: &Batch, command: &Command) -> Result<()> {
+        match command {
+            Command::Contents(name) => self.batch_name(batch, name, None, true),
+            Command::Info(name) => self.batch_name(batch, name, None, false),
+            Command::Mailmap(value) => {
+                let invalid = || Error::Fatal(message([&"mailmap: invalid boolean '" as _, value as _, &"'" as _]));
+                if config::parse_bool(value).ok_or_else(invalid)? {
+                    return self.load_mailmap();
+                }
+                self.mailmap = None;
+                Ok(())
+            }
+            Command::Flush => Ok(()),
+        }
+    }
+
+    fn batch_name(&mut self, batch: &Batch, name: &[u8], rest: Option<&[u8]>, contents: bool) -> Result<()> {
+        let options = Options { follow_symlinks: batch.follow_symlinks, ..Options::default() };
+        match self.names.resolve(name, &options)? {
+            Answer::Found(named) => {
+                let row = Row { oid: named.oid, mode: named.mode, rest, info: None, storage: None };
+                self.batch_object(batch, Some(name), row, contents)
+            }
+            Answer::Missing => self.status(batch, name, "missing"),
+            Answer::Ambiguous => self.status(batch, name, "ambiguous"),
+            Answer::Outside(path) => self.symlink_status(batch, "symlink", &path),
+            Answer::Dangling => self.symlink_status(batch, "dangling", name),
+            Answer::Loop => self.symlink_status(batch, "loop", name),
+            Answer::NotDirectory => self.symlink_status(batch, "notdir", name),
+        }
+    }
+
+    fn status(&mut self, batch: &Batch, name: &[u8], status: &str) -> Result<()> {
+        self.print_notices();
+        self.write(&message([&name as _, &" " as _, &status as _, &&[batch.output_end][..] as _]))?;
+        self.flush()
+    }
+
+    fn symlink_status(&mut self, batch: &Batch, status: &str, path: &[u8]) -> Result<()> {
+        self.print_notices();
+        let end = &[batch.output_end][..];
+        self.write(&message([&format!("{status} {}", path.len()) as _, &end as _, &path as _, &end as _]))?;
+        self.flush()
+    }
+
+    fn batch_object(&mut self, batch: &Batch, name: Option<&[u8]>, mut row: Row<'_>, contents: bool) -> Result<()> {
+        let hex = row.oid.to_string();
+        let name = name.unwrap_or(hex.as_bytes());
+        let wants_storage = batch.format.uses(&[Atom::DiskSize, Atom::DeltaBase]);
+        let wants_info = contents || batch.filter.is_some() || batch.format.uses(&[Atom::Type, Atom::Size]);
+        if wants_info || wants_storage || !batch.all_objects {
+            let wants_info = wants_info || self.mailmap.is_some();
+            let mut found = true;
+            if wants_storage || !wants_info {
+                row.storage = self.usable(self.odb.storage(&row.oid))?;
+                found = row.storage.is_some();
+            }
+            if found && wants_info {
+                row.info = self.info(&row.oid)?;
+                found = row.info.is_some();
+            }
+            if !found && row.mode == Some(Mode::GITLINK) {
+                return self.status(batch, hex.as_bytes(), "submodule");
+            }
+            if !found {
+                return self.status(batch, name, "missing");
+            }
+            if let (Some(filter), Some(info)) = (batch.filter, row.info)
+                && filter.excludes(info)
+            {
+                return if batch.all_objects { Ok(()) } else { self.status(batch, name, "excluded") };
+            }
+            if wants_info {
+                row.info = self.printed_info(&row.oid)?;
+            }
+        }
+        self.print_notices();
+        let mut line = batch.format.expand(&row);
+        line.push(batch.output_end);
+        self.write(&line)?;
+        if contents {
+            let is_blob = row.info.is_some_and(|info| info.kind == ObjectKind::Blob);
+            if is_blob && batch.conversion.is_some() && row.rest.is_none() {
+                return Err(Error::fatal(format!("missing path for '{hex}'")));
+            }
+            let lost = || {
+                Error::fatal(if is_blob {
+                    format!("unable to stream {hex} to stdout")
+                } else {
+                    format!("object {hex} disappeared")
+                })
+            };
+            let object = self.object(&row.oid)?.ok_or_else(lost)?;
+            let content = self.content(object);
+            self.write(&content)?;
+            self.write(&[batch.output_end])?;
+        }
+        if batch.buffered { Ok(()) } else { self.flush() }
+    }
+}
+
+const WORKTREE_CONVERSION: &str = "--filters, which needs conversion to the worktree form";
+
+fn is_regular(mode: Mode) -> bool {
+    mode.object_kind() == ObjectKind::Blob && !mode.is_symlink()
+}
+
+fn not_a_name(name: &[u8]) -> Error {
+    Error::Fatal(message([&"Not a valid object name " as _, &name as _]))
+}
+
+/// The next record without its terminator, or `None` at the end of the input. A line may end
+/// in CRLF.
+fn read_record(input: &mut dyn BufRead, end: u8) -> Result<Option<Vec<u8>>> {
     let mut record = Vec::new();
-    let read = reader
-        .read_until(delimiter, &mut record)
-        .map_err(|error| Error::fatal(format!("read error from stdin: {error}")))?;
-    if read == 0 {
+    let failed = |e: io::Error| Error::io("could not read", Path::new("standard input"), &e);
+    if input.read_until(end, &mut record).map_err(failed)? == 0 {
         return Ok(None);
     }
-    if record.last() == Some(&delimiter) {
+    if record.last() == Some(&end) {
         record.pop();
     }
-    if delimiter == b'\n' && record.last() == Some(&b'\r') {
+    if end == b'\n' && record.last() == Some(&b'\r') {
         record.pop();
     }
     Ok(Some(record))
-}
-
-fn batch_one_object(
-    context: &mut Context<'_>,
-    resolver: &Resolver,
-    options: &BatchOptions,
-    mail: &mut MailState,
-    obj_name: &[u8],
-    rest: Option<&[u8]>,
-    contents: BatchKind,
-) -> Result<()> {
-    let outcome = resolver.resolve(obj_name, options.follow_symlinks);
-    match outcome {
-        ResolveOutcome::Found(resolved) => {
-            let loaded = match resolver.load(&resolved, !options.all_objects) {
-                Ok(loaded) => loaded,
-                Err(failure) => {
-                    if failure.kind == FailureKind::InvalidType {
-                        return Err(Error::fatal("invalid object type"));
-                    }
-                    print_diagnostics(&failure);
-                    if resolved.mode.is_some_and(tree::is_gitlink) {
-                        return report_status(context, options, &resolved.display.to_string().into_bytes(), b"submodule");
-                    }
-                    return report_status(context, options, obj_name, b"missing");
-                }
-            };
-            if options.filter.excluded(loaded.kind, loaded.data.len() as u64) {
-                if !options.all_objects {
-                    report_status(context, options, obj_name, b"excluded")?;
-                }
-                return Ok(());
-            }
-            emit_loaded(context, options, &loaded, Some(obj_name), rest, contents == BatchKind::Contents, mail)
-        }
-        ResolveOutcome::Missing => report_status(context, options, obj_name, b"missing"),
-        ResolveOutcome::Ambiguous => report_status(context, options, obj_name, b"ambiguous"),
-        ResolveOutcome::Dangling => report_length_status(context, options, b"dangling", obj_name, obj_name),
-        ResolveOutcome::Loop => report_length_status(context, options, b"loop", obj_name, obj_name),
-        ResolveOutcome::NotDir => report_length_status(context, options, b"notdir", obj_name, obj_name),
-        ResolveOutcome::SymlinkPath(path) => {
-            report_length_status(context, options, b"symlink", &path, &path)
-        }
-    }
-}
-
-fn report_status(context: &mut Context<'_>, options: &BatchOptions, name: &[u8], status: &[u8]) -> Result<()> {
-    let mut out = Vec::new();
-    out.extend_from_slice(name);
-    out.push(b' ');
-    out.extend_from_slice(status);
-    out.push(options.output_delim);
-    context.write(&out)
-}
-
-fn report_length_status(
-    context: &mut Context<'_>,
-    options: &BatchOptions,
-    label: &[u8],
-    counted: &[u8],
-    shown: &[u8],
-) -> Result<()> {
-    let mut out = Vec::new();
-    out.extend_from_slice(label);
-    out.push(b' ');
-    out.extend_from_slice(counted.len().to_string().as_bytes());
-    out.push(options.output_delim);
-    out.extend_from_slice(shown);
-    out.push(options.output_delim);
-    context.write(&out)
-}
-
-fn emit_loaded(
-    context: &mut Context<'_>,
-    options: &BatchOptions,
-    loaded: &LoadedObject,
-    _obj_name: Option<&[u8]>,
-    rest: Option<&[u8]>,
-    contents: bool,
-    mail: &mut MailState,
-) -> Result<()> {
-    let mut decorated = loaded.clone();
-    if mail.enabled && matches!(decorated.kind, ObjectKind::Commit | ObjectKind::Tag) {
-        decorated.data = mail.map.apply(&decorated.data);
-    }
-    let mut header = Vec::new();
-    if let Some(format) = &options.format {
-        expand_format(format, &decorated, rest, &mut header)?;
-    } else {
-        header.extend_from_slice(decorated.resolved.display.to_string().as_bytes());
-        header.push(b' ');
-        header.extend_from_slice(decorated.kind.name().as_bytes());
-        header.push(b' ');
-        header.extend_from_slice(decorated.data.len().to_string().as_bytes());
-    }
-    header.push(options.output_delim);
-    context.write(&header)?;
-    if contents {
-        context.write(&decorated.data)?;
-        context.write(&[options.output_delim])?;
-    }
-    Ok(())
-}
-
-fn expand_format(format: &[u8], loaded: &LoadedObject, rest: Option<&[u8]>, out: &mut Vec<u8>) -> Result<()> {
-    let mut at = 0usize;
-    while at < format.len() {
-        let byte = format[at];
-        if byte != b'%' {
-            out.push(byte);
-            at += 1;
-            continue;
-        }
-        at += 1;
-        let Some(&next) = format.get(at) else {
-            out.push(b'%');
-            break;
-        };
-        if next == b'%' {
-            out.push(b'%');
-            at += 1;
-            continue;
-        }
-        if next != b'(' {
-            out.push(b'%');
-            continue;
-        }
-        let Some(close) = format[at + 1..].iter().position(|&byte| byte == b')') else {
-            return Err(Error::fatal("bad format"));
-        };
-        let atom = &format[at + 1..at + 1 + close];
-        match atom {
-            b"objectname" => out.extend_from_slice(loaded.resolved.display.to_string().as_bytes()),
-            b"objecttype" => out.extend_from_slice(loaded.kind.name().as_bytes()),
-            b"objectsize" => out.extend_from_slice(loaded.data.len().to_string().as_bytes()),
-            b"objectsize:disk" => out.extend_from_slice(loaded.disk_size.to_string().as_bytes()),
-            b"rest" => {
-                if let Some(rest) = rest {
-                    out.extend_from_slice(rest);
-                }
-            }
-            b"deltabase" => out.extend_from_slice(loaded.delta_base.to_string().as_bytes()),
-            b"objectmode" => {
-                if let Some(mode) = loaded.resolved.mode {
-                    out.extend_from_slice(format!("{mode:06o}").as_bytes());
-                }
-            }
-            _ => return Err(Error::fatal("bad format")),
-        }
-        at = at + 1 + close + 1;
-    }
-    Ok(())
 }

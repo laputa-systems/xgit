@@ -1,13 +1,428 @@
-//! Object storage for lane A: pack indexes, packs with delta resolution, loose objects,
-//! alternates, revision/tree resolution and compatibility object ids.
+//! Pack files: reading entries, following delta chains and applying deltas.
 //!
-//! Adapted from upstream Git `packfile.c`, `object-file.c`, `odb/*.c`, `tree-walk.c`,
-//! `object-name.c`, `refs.c`, `replace-object.c` and `object-file-convert.c`.
+//! Sizes and offsets in a pack are untrusted. Nothing is allocated from a declared size,
+//! and a delta chain may visit each entry once.
 
-pub mod index;
-pub mod revision;
-pub mod store;
-pub mod tree;
+mod delta;
 
-pub use revision::{LoadedObject, RepoInfo, ResolveOutcome, Resolved, Resolver};
-pub use store::{ObjectLocation, ObjectSource, ObjectStore, ReadFailure, FailureKind};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
+
+use crate::error::{errno_text, message};
+use crate::object::ObjectKind;
+use crate::odb::{Info, Notices, Object, ReadError, Storage};
+use crate::oid::{HashKind, Oid};
+use crate::packidx::PackIndex;
+use crate::zlib;
+use crate::{Error, Result};
+
+#[doc(inline)]
+pub use delta::{apply_delta, delta_sizes};
+
+const HEADER: usize = 12;
+
+/// What an entry's header says its data is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Object(ObjectKind),
+    /// A delta against the entry that starts at this offset, always an earlier one.
+    OffsetDelta { base: u64 },
+    /// A delta against an object of the same pack.
+    RefDelta { base: Oid },
+}
+
+/// One entry's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: EntryKind,
+    /// The inflated size: of the object, or of the delta itself.
+    pub size: u64,
+    /// The offset of the compressed data in the pack.
+    pub data: u64,
+}
+
+/// Decodes the entry header in `bytes`, which starts at `offset` in the pack.
+pub fn parse_entry(bytes: &[u8], offset: u64, hash: HashKind) -> Result<Entry> {
+    let bad = || Error::failed("bad object header");
+    let mut rest = bytes.iter();
+    let first = *rest.next().ok_or_else(bad)?;
+    let mut size = u64::from(first & 15);
+    let (mut byte, mut shift) = (first, 4);
+    while byte & 0x80 != 0 {
+        if shift > u64::BITS - 7 {
+            return Err(bad());
+        }
+        byte = *rest.next().ok_or_else(bad)?;
+        size = size.checked_add(u64::from(byte & 0x7f) << shift).ok_or_else(bad)?;
+        shift += 7;
+    }
+    let mut used = bytes.len() - rest.len();
+    let kind = match (first >> 4) & 7 {
+        1 => EntryKind::Object(ObjectKind::Commit),
+        2 => EntryKind::Object(ObjectKind::Tree),
+        3 => EntryKind::Object(ObjectKind::Blob),
+        4 => EntryKind::Object(ObjectKind::Tag),
+        6 => {
+            let mut byte = *rest.next().ok_or_else(bad)?;
+            let mut distance = u64::from(byte & 127);
+            while byte & 128 != 0 {
+                byte = *rest.next().ok_or_else(bad)?;
+                let next = distance.checked_add(1).and_then(|n| n.checked_mul(128));
+                distance = next.ok_or_else(bad)? + u64::from(byte & 127);
+            }
+            used = bytes.len() - rest.len();
+            match offset.checked_sub(distance) {
+                Some(base) if base > 0 && base < offset => EntryKind::OffsetDelta { base },
+                _ => return Err(Error::failed("delta base offset is out of bound")),
+            }
+        }
+        7 => {
+            let raw = bytes.get(used..used + hash.raw_len()).ok_or_else(bad)?;
+            used += hash.raw_len();
+            EntryKind::RefDelta { base: Oid::from_raw(hash, raw).ok_or_else(bad)? }
+        }
+        other => return Err(Error::failed(format!("unknown object type {other} at offset {offset}"))),
+    };
+    Ok(Entry { kind, size, data: offset + used as u64 })
+}
+
+/// How a pack asks for another copy of a delta base that it cannot read itself.
+pub type Elsewhere<'a> = &'a dyn Fn(&Oid) -> std::result::Result<Option<Object>, ReadError>;
+
+/// A pack file with its index. Entries are named by their position in the index.
+pub struct Pack {
+    path: PathBuf,
+    index: PackIndex,
+    notices: Notices,
+    checked: Cell<bool>,
+    broken: RefCell<HashSet<Oid>>,
+}
+
+impl fmt::Debug for Pack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pack").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+impl Pack {
+    /// `path` is the `.pack` file. The file itself is opened and checked at the first read.
+    pub fn new(path: PathBuf, index: PackIndex, notices: Notices) -> Self {
+        Self { path, index, notices, checked: Cell::new(false), broken: RefCell::default() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn index(&self) -> &PackIndex {
+        &self.index
+    }
+
+    /// Whether the pack file is there and matches its index.
+    pub fn check(&self) -> Result<()> {
+        self.open().map(|_| ())
+    }
+
+    /// Reads a whole object. A damaged entry is recorded, reported to the notices and
+    /// returned as [`ReadError::Corrupt`]; later reads of it fail at once.
+    pub fn read(&self, position: u32, elsewhere: Elsewhere<'_>) -> std::result::Result<Object, ReadError> {
+        self.guarded(position, |file, offset| self.unpack(file, offset, elsewhere))
+    }
+
+    /// The type and size of an object, from headers alone.
+    pub fn info(&self, position: u32, elsewhere: Elsewhere<'_>) -> std::result::Result<Info, ReadError> {
+        self.guarded(position, |file, offset| {
+            let entry = self.entry(file, offset)?;
+            let size = match entry.kind {
+                EntryKind::Object(_) => entry.size,
+                _ => {
+                    let mut start = Vec::new();
+                    let source = self.source(file, entry.data)?;
+                    zlib::Reader::new(source).take(20).read_to_end(&mut start).map_err(|e| inflate_error(&e))?;
+                    delta_sizes(&start).ok_or_else(|| Error::failed("delta data unpack-initial failed"))?.1
+                }
+            };
+            Ok(Info { kind: self.kind(file, offset, elsewhere)?, size })
+        })
+    }
+
+    /// How an object is stored: the bytes it takes, and the base of a delta.
+    pub fn storage(&self, position: u32) -> std::result::Result<Storage, ReadError> {
+        self.guarded(position, |file, offset| {
+            let delta_base = match self.entry(file, offset)?.kind {
+                EntryKind::Object(_) => None,
+                EntryKind::RefDelta { base } => Some(base),
+                EntryKind::OffsetDelta { base } => {
+                    let position = self.index.position_at(base)?;
+                    Some(position.and_then(|at| self.index.oid(at)).ok_or_else(|| self.bad_base(offset))?)
+                }
+            };
+            let end = match self.index.offset_after(offset)? {
+                Some(next) => next,
+                None => self.end(file)?,
+            };
+            let size = end.checked_sub(offset).ok_or_else(|| self.beyond_end())?;
+            Ok(Storage { size, delta_base })
+        })
+    }
+
+    fn guarded<T>(
+        &self,
+        position: u32,
+        read: impl FnOnce(&File, u64) -> Result<T>,
+    ) -> std::result::Result<T, ReadError> {
+        let Some(oid) = self.index.oid(position) else {
+            return Err(Error::fatal(format!("pack index position {position} is out of range")).into());
+        };
+        let corrupt = || {
+            ReadError::Corrupt(message([
+                &format!("packed object {oid} (stored in ") as _,
+                &self.path.as_path() as _,
+                &") is corrupt" as _,
+            ]))
+        };
+        if self.broken.borrow().contains(&oid) {
+            return Err(corrupt());
+        }
+        let result = self.open().and_then(|file| read(&file, self.index.offset(position)?));
+        result.map_err(|problem| {
+            self.notices.report(problem);
+            self.broken.borrow_mut().insert(oid);
+            corrupt()
+        })
+    }
+
+    fn open(&self) -> Result<File> {
+        let name = &self.path.as_path();
+        let fail = |parts: [&str; 2]| Error::failed(message([&parts[0] as _, name as _, &parts[1] as _]));
+        let unreadable = |e: &io::Error| fail(["error reading from ", &format!(": {}", errno_text(e))]);
+        let file = File::open(&self.path).map_err(|e| unreadable(&e))?;
+        if self.checked.get() {
+            return Ok(file);
+        }
+        let metadata = file.metadata().map_err(|e| unreadable(&e))?;
+        if !metadata.is_file() {
+            return Err(fail(["packfile ", " not a regular file"]));
+        }
+        let raw = self.index.hash().raw_len();
+        if metadata.len() < (HEADER + raw) as u64 {
+            return Err(fail(["file ", " is far too short to be a packfile"]));
+        }
+        let mut header = [0; HEADER];
+        file.read_exact_at(&mut header, 0).map_err(|e| unreadable(&e))?;
+        let field = |at: usize| u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+        if !header.starts_with(b"PACK") {
+            return Err(fail(["file ", " is not a GIT packfile"]));
+        }
+        if !matches!(field(4), 2 | 3) {
+            let version = field(4);
+            let text = format!(
+                " is version {version} and not supported (try upgrading GIT to a newer version)"
+            );
+            return Err(fail(["packfile ", &text]));
+        }
+        if field(8) != self.index.len() {
+            let text = format!(
+                " claims to have {} objects while index indicates {} objects",
+                field(8),
+                self.index.len()
+            );
+            return Err(fail(["packfile ", &text]));
+        }
+        let mut trailer = vec![0; raw];
+        file.read_exact_at(&mut trailer, metadata.len() - raw as u64).map_err(|e| unreadable(&e))?;
+        if Oid::from_raw(self.index.hash(), &trailer) != self.index.pack_checksum() {
+            return Err(fail(["packfile ", " does not match index"]));
+        }
+        self.checked.set(true);
+        Ok(file)
+    }
+
+    /// The offset of the trailing checksum, where the last entry ends.
+    fn end(&self, file: &File) -> Result<u64> {
+        let metadata = file.metadata().map_err(|e| Error::io("cannot stat", &self.path, &e))?;
+        metadata.len().checked_sub(self.index.hash().raw_len() as u64).ok_or_else(|| self.beyond_end())
+    }
+
+    fn source<'a>(&self, file: &'a File, offset: u64) -> Result<BufReader<Section<'a>>> {
+        let end = self.end(file)?;
+        if offset < HEADER as u64 || offset >= end {
+            return Err(self.beyond_end());
+        }
+        Ok(BufReader::new(Section { file, position: offset, end }))
+    }
+
+    fn entry(&self, file: &File, offset: u64) -> Result<Entry> {
+        const LONGEST: u64 = 64;
+        let mut header = Vec::new();
+        let source = self.source(file, offset)?;
+        source.take(LONGEST).read_to_end(&mut header).map_err(|e| Error::io("cannot read", &self.path, &e))?;
+        parse_entry(&header, offset, self.index.hash())
+    }
+
+    fn inflate(&self, file: &File, entry: &Entry) -> Result<Vec<u8>> {
+        let mut reader = zlib::Reader::new(self.source(file, entry.data)?);
+        let mut data = Vec::new();
+        reader
+            .by_ref()
+            .take(entry.size.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|e| inflate_error(&e))?;
+        if data.len() as u64 != entry.size || !reader.finished() {
+            return Err(Error::Fatal(message([
+                &format!("entry at offset {} from ", entry.data) as _,
+                &self.path.as_path() as _,
+                &" does not have its declared size" as _,
+            ])));
+        }
+        Ok(data)
+    }
+
+    /// The offset of the entry that a delta at `offset` applies to.
+    fn base(&self, offset: u64, kind: EntryKind) -> Result<Option<u64>> {
+        match kind {
+            EntryKind::Object(_) => Ok(None),
+            EntryKind::OffsetDelta { base } => Ok(Some(base)),
+            EntryKind::RefDelta { base } => match self.index.find(&base) {
+                Some(position) => self.index.offset(position).map(Some),
+                None => Err(self.bad_base(offset)),
+            },
+        }
+    }
+
+    fn kind(&self, file: &File, start: u64, elsewhere: Elsewhere<'_>) -> Result<ObjectKind> {
+        let mut visited = HashSet::new();
+        let mut offset = start;
+        loop {
+            let step = self.entry(file, offset).and_then(|entry| match entry.kind {
+                EntryKind::Object(kind) => Ok((Some(kind), offset)),
+                kind if visited.insert(offset) => Ok((None, self.base(offset, kind)?.unwrap_or(offset))),
+                _ => Err(self.cycle(offset)),
+            });
+            match step {
+                Ok((Some(kind), _)) => return Ok(kind),
+                Ok((None, base)) => offset = base,
+                Err(problem) if offset == start => return Err(problem),
+                Err(problem) => return Ok(self.recover(offset, problem, elsewhere)?.kind),
+            }
+        }
+    }
+
+    fn unpack(&self, file: &File, start: u64, elsewhere: Elsewhere<'_>) -> Result<Object> {
+        let mut deltas: Vec<(u64, Entry)> = Vec::new();
+        let mut visited = HashSet::new();
+        let mut offset = start;
+        let mut object = loop {
+            let step = self.entry(file, offset).and_then(|entry| {
+                if !visited.insert(offset) {
+                    return Err(self.cycle(offset));
+                }
+                match entry.kind {
+                    EntryKind::Object(kind) => {
+                        let data = self.inflate(file, &entry)?;
+                        Ok((entry, Some(Object { kind, data }), offset))
+                    }
+                    kind => Ok((entry, None, self.base(offset, kind)?.unwrap_or(offset))),
+                }
+            });
+            match step {
+                Ok((_, Some(object), _)) => break object,
+                Ok((entry, None, base)) => {
+                    deltas.push((offset, entry));
+                    offset = base;
+                }
+                Err(problem) if offset == start => return Err(problem),
+                Err(problem) => break self.recover(offset, problem, elsewhere)?,
+            }
+        };
+        while let Some((offset, entry)) = deltas.pop() {
+            let applied = self
+                .inflate(file, &entry)
+                .and_then(|delta| apply_delta(&object.data, &delta));
+            object = match applied {
+                Ok(data) => Object { kind: object.kind, data },
+                Err(problem) if offset == start => return Err(problem),
+                Err(problem) => self.recover(offset, problem, elsewhere)?,
+            };
+        }
+        Ok(object)
+    }
+
+    /// Replaces the delta base at `offset`, which this pack cannot give, by another copy.
+    fn recover(&self, offset: u64, problem: Error, elsewhere: Elsewhere<'_>) -> Result<Object> {
+        let position = self.index.position_at(offset)?;
+        let Some(oid) = position.and_then(|at| self.index.oid(at)) else { return Err(problem) };
+        self.notices.report(problem);
+        self.broken.borrow_mut().insert(oid);
+        let failed = Error::failed(message([
+            &format!("failed to read delta base object {oid} at offset {offset} from ") as _,
+            &self.path.as_path() as _,
+        ]));
+        match elsewhere(&oid) {
+            Ok(Some(object)) => {
+                self.notices.report(failed);
+                Ok(object)
+            }
+            Ok(None) | Err(ReadError::Corrupt(_)) => Err(failed),
+            Err(ReadError::Failed(error)) => Err(error),
+        }
+    }
+
+    fn bad_base(&self, offset: u64) -> Error {
+        Error::failed(message([
+            &format!("failed to validate delta base reference at offset {offset} from ") as _,
+            &self.path.as_path() as _,
+        ]))
+    }
+
+    fn cycle(&self, offset: u64) -> Error {
+        Error::failed(message([
+            &format!("delta chain at offset {offset} loops in ") as _,
+            &self.path.as_path() as _,
+        ]))
+    }
+
+    fn beyond_end(&self) -> Error {
+        Error::failed(message([
+            &"offset beyond end of packfile (truncated pack?) in " as _,
+            &self.path.as_path() as _,
+        ]))
+    }
+}
+
+/// The part of a file before `end`, read by position so that readers can share the file.
+struct Section<'a> {
+    file: &'a File,
+    position: u64,
+    end: u64,
+}
+
+impl Read for Section<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let left = usize::try_from(self.end - self.position).unwrap_or(usize::MAX);
+        let wanted = out.len().min(left);
+        let count = self.file.read_at(&mut out[..wanted], self.position)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+/// Upstream's wording for a zlib failure, with the library's own text in parentheses.
+pub(crate) fn inflate_error(error: &io::Error) -> Error {
+    let text = error.to_string();
+    let problem = match error.kind() {
+        io::ErrorKind::UnexpectedEof => return Error::failed("inflate: stream ends too early"),
+        io::ErrorKind::InvalidData if text == "need dictionary" => "needs dictionary",
+        io::ErrorKind::InvalidData => "data stream error",
+        _ => return Error::failed(format!("cannot read compressed data: {}", errno_text(error))),
+    };
+    Error::failed(format!("inflate: {problem} ({text})"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
