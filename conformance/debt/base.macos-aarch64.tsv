@@ -1,5 +1,23 @@
-# implemented: hash-object stripspace version
+# implemented: cat-file get-tar-commit-id hash-object sh-i18n--envsubst stripspace url-parse var version
+# not in a full run yet: cat-file get-tar-commit-id sh-i18n--envsubst url-parse var
 # script	failing
 t0001-init	97,102
-t1006-cat-file	196-230,307,310-325,355,384-386,389-390
+t0021-conversion	17-18,21,23-25
+t0210-trace2-normal	1-10,12-13
+t0211-trace2-perf	1-5,11,15-17
+t0212-trace2-event	1-6
+t0213-trace2-ancestry	2-5
+t1006-cat-file	57-126,128-159,161-230,305-325,327-328,330-331,333,335-336,338-352,355,357-376,383-387,389-390,424
+t1016-compatObjectFormat	25-34,37-44,47-54,67-74,77-84,87-94,105-124,127-134,137-144
+t1017-cat-file-remote-object-info	2-14,16-21,23-35
+t1050-large	1
+t1305-config-include	46-47
+t4013-diff-various	139-152,154-155
+t4014-format-patch	89,197
+t5584-http-429-retry	9
+t7519-status-fsmonitor	2
+t7527-builtin-fsmonitor	1-4,7-70
+t8007-cat-file-textconv	11-12
+t8010-cat-file-filters	4-6,9
 t9210-scalar	7
+t9902-completion	235

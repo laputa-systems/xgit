@@ -31,13 +31,25 @@ pub fn slots() -> usize {
     (cores * 2 / 3).max(1)
 }
 
+/// The slots a run may use, best first. An agent waits on a run of a few scripts, so a
+/// quarter of the slots is kept for those; an acceptance run may use the rest, and a full run,
+/// which lasts over an hour, only half.
+fn slot_order(slots: usize, scripts: usize) -> Vec<usize> {
+    let limit = match scripts {
+        0..=5 => return (0..slots).rev().collect(),
+        6..=150 => slots * 3 / 4,
+        _ => slots / 2,
+    };
+    (0..limit.max(1)).rev().collect()
+}
+
 /// Waits for one of the shared slots; it is free again when the file closes, even if this
 /// process dies.
-fn slot(directory: &Path) -> Result<File, String> {
+fn slot(directory: &Path, scripts: usize) -> Result<File, String> {
     let fail = |e: std::io::Error| format!("{}: {e}", directory.display());
     fs::create_dir_all(directory).map_err(fail)?;
     loop {
-        for number in 0..slots() {
+        for number in slot_order(slots(), scripts) {
             let file = File::create(directory.join(number.to_string())).map_err(fail)?;
             if file.try_lock().is_ok() {
                 return Ok(file);
@@ -95,7 +107,7 @@ impl Runner<'_> {
             for _ in 0..width.clamp(1, jobs.len().max(1)) {
                 scope.spawn(|| {
                     while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let result = self.run_one(&tree, installed.as_ref(), job);
+                        let result = self.run_one(&tree, installed.as_ref(), job, jobs.len());
                         if let Ok(outcome) = &result {
                             done(outcome);
                         }
@@ -120,8 +132,8 @@ impl Runner<'_> {
         Ok(outcomes)
     }
 
-    fn run_one(&self, tree: &Path, installed: Option<&Installed>, job: &Job) -> Result<Outcome, String> {
-        let _slot = slot(&self.layout.shared.join("slots"))?;
+    fn run_one(&self, tree: &Path, installed: Option<&Installed>, job: &Job, scripts: usize) -> Result<Outcome, String> {
+        let _slot = slot(&self.layout.shared.join("slots"), scripts)?;
         let tests = tree.join("t");
         let native = self.layout.native_tests().join(format!("{}.sh", job.script));
         let script = if native.exists() { native } else { tests.join(format!("{}.sh", job.script)) };
@@ -330,5 +342,19 @@ fn remove_tree(path: &Path) {
     if path.exists() && fs::remove_dir_all(path).is_err() {
         let _ = Command::new("/bin/chmod").args(["-R", "u+rwx"]).arg(path).stderr(Stdio::null()).status();
         let _ = fs::remove_dir_all(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn longer_runs_leave_slots_that_shorter_runs_try_first() {
+        assert_eq!(slot_order(12, 1)[..3], [11, 10, 9]);
+        assert_eq!(slot_order(12, 1).len(), 12);
+        assert_eq!(slot_order(12, 40), (0..9).rev().collect::<Vec<_>>());
+        assert_eq!(slot_order(12, 900), (0..6).rev().collect::<Vec<_>>());
+        assert_eq!(slot_order(1, 900), [0]);
     }
 }

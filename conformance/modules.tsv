@@ -3,7 +3,7 @@
 # writes it there, complete or refusing. Nothing else may carry a private copy.
 # module	upstream	donor	holds
 object	object.c object-file.c	objects/	object kinds, headers and ids; format checks on content
-loose	odb/source-loose.c loose.c	odb/store/loose.rs	reading and writing loose object files
+loose	odb/source-loose.c loose.c	odb/store/loose.rs	writing loose object files; reading is part of odb
 odb	odb.c odb/source.c odb/streaming.c replace-object.c	odb/ promisor.rs	finding and reading any object: loose, packed, alternates, replacements
 pack	packfile.c patch-delta.c	pack.rs pack_delta.rs pack_store.rs	reading entries and applying deltas from a pack
 packidx	pack-revindex.c pack-check.c	pack_index.rs pack_rev.rs	pack index versions 1 and 2, lookups, offsets, prefixes
@@ -18,7 +18,7 @@ convert	convert.c	crlf.rs filter_process.rs commit_encoding.rs	line endings, ide
 attributes	attr.c	attributes.rs	which gitattributes a path has
 mailmap	mailmap.c	mailmap.rs	mapping author names and addresses
 refname	refs.c	check_ref_format/	check-ref-format rules
-url	url.c urlmatch.c	url_rewrite.rs	parsing, decoding and matching URLs
+url	url.c urlmatch.c	-	parsing, decoding and matching URLs
 config	config.c	config/	reading, locking and rewriting config files
 regex	compat/regex/	diff/posix_ere.rs	POSIX basic and extended regular expressions, for every option that takes one
 color	color.c	-	color names, escapes and when to use them
@@ -27,7 +27,7 @@ date	date.c	git_date/	parsing and printing dates, exact and approximate
 repo	setup.c	repo.rs init_filesystem.rs	creating and reinitializing repositories
 template	setup.c	-	copying init templates
 fsck-object	fsck.c	fsck_standalone.rs fsck_msg_policy.rs	content checks shared by mktag, fsck and transfer.fsckObjects
-commit-object	commit.c	objects/core.rs objects/extra_headers.rs	parsing and writing commit objects
+commit-object	commit.c	objects/core.rs objects/extra_headers.rs	parsing and writing commit objects; the header parser in odb/peel.rs moves here
 parseopts-cmd	builtin/rev-parse.c	-	rev-parse --parseopt
 revwalk	revision.c commit-reach.c prio-queue.c	revwalk/ rev_list.rs merge_base.rs	commit walks, ordering, limits, merge bases and rev-list options
 list-objects	list-objects.c list-objects-filter.c	rev_list.rs upload_filter.rs	walking from commits to trees and blobs, with filters
@@ -35,7 +35,7 @@ bisect	bisect.c	-	choosing bisection points
 name-rev	builtin/name-rev.c	-	naming commits relative to refs
 describe	builtin/describe.c	revwalk/describe.rs	describing commits by tags
 reffilter	ref-filter.c	-	format atoms, sorting and filters for branch, tag and for-each-ref
-tag	tag.c builtin/tag.c	porcelain/tag.rs	creating and parsing tags
+tag	tag.c builtin/tag.c	porcelain/tag.rs	creating and parsing tags; the header parser in odb/peel.rs moves here
 branch	branch.c	branch_tracking.rs porcelain/branch.rs	creating branches and their tracking config
 dir	dir.c	worktree_scan.rs	walking the worktree and finding untracked files
 pathspec	pathspec.c dir.c	pathspec.rs	pathspec magic and matching
@@ -101,7 +101,7 @@ shallow	shallow.c	shallow.rs serve/shallow_upload.rs	shallow and unshallow bound
 fetch-pack	fetch-pack.c connected.c	fetch.rs connectivity.rs	requesting and receiving packs
 negotiator	fetch-negotiator.c negotiator/	fetch_negotiator.rs	have/want strategies
 fetch	builtin/fetch.c	fetch.rs fetch_head.rs fetch_request.rs	updating refs from remotes
-remote	remote.c builtin/remote.c	remote/	remote configuration and tracking
+remote	remote.c builtin/remote.c	remote/ url_rewrite.rs	remote configuration, tracking and insteadOf rewriting
 clone	builtin/clone.c bundle-uri.c	clone.rs bundle_uri.rs	clone
 pull	builtin/pull.c	porcelain/pull.rs	pull
 receive-pack	builtin/receive-pack.c	receive_pack.rs serve/receive_pack.rs	accepting pushes
@@ -117,7 +117,7 @@ shell	shell.c	-	the restricted login shell
 index-pack	builtin/index-pack.c	index_pack.rs pack_index_build.rs	indexing and fixing thin packs
 packwrite	pack-write.c builtin/pack-objects.c	pack_objects.rs pack_write.rs pack_reuse.rs delta_islands.rs	choosing and writing pack contents
 delta	diff-delta.c	delta_encode.rs delta_search.rs	creating deltas
-list-filter	list-objects-filter-options.c	upload_filter.rs revwalk/filter.rs	parsing --filter
+list-filter	list-objects-filter-options.c	upload_filter.rs revwalk/filter.rs	parsing --filter; the subset in cat_file.rs moves here
 repack	repack.c repack-geometry.c repack-midx.c repack-cruft.c	repack_pack.rs	repacking
 reachable	reachable.c	prune_packed.rs	marking what must survive pruning
 gc	builtin/gc.c	gc.rs	gc

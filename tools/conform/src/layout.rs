@@ -57,8 +57,11 @@ impl Layout {
         self.worktree.join("conformance/native")
     }
 
-    pub fn subject_bin(&self) -> PathBuf {
-        self.worktree.join("target/prefix/bin")
+    pub fn subject_bin(&self, profile: Profile) -> PathBuf {
+        self.worktree.join(match profile {
+            Profile::Base | Profile::Alt => "target/prefix/bin",
+            Profile::Next => "target/prefix-next/bin",
+        })
     }
 
     pub fn results(&self, subject: &str, profile: Profile) -> PathBuf {

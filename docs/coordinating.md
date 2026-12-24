@@ -30,17 +30,26 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    merge commit, pushes, and removes the worktree and claim. If anything fails, `main` stays as it was.
    `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases
    need commands that do not exist yet, and say so in the roadmap if they are not obvious.
-6. After about ten landings, or any landing that touched a shared module, run `make sweep` and commit
-   the ratchets. Run `make pure` when a gate is close.
+6. After about ten landings, or any landing that touched a shared module, run `make sweep` in its own
+   worktree and commit the ratchets. Run `make pure` when a gate is close.
+
+Acceptance and landing run the scripts that specify the unit and a bounded sample of its other callers,
+because some commands are called by every script. `make sweep` runs everything. Until then the debt file
+lists the command as not in a full run yet, and new failures in scripts that call it count as debt, not
+as regressions. A sweep takes over an hour of the whole machine and leaves half of the slots to lanes. Runs of up to five scripts, an agent's inner loop, always have a
+quarter of the slots to themselves.
 
 Keep as many workers as there are ready units you can review. Conform limits running scripts to one
 pool for the whole machine, so more workers wait instead of causing timeouts.
 
 ## Shared code
 
+`xgit_core::system` is the only module with `unsafe` code; an OS call that has no safe equivalent goes there.
 Only the coordinator changes `Cargo.toml`, `Cargo.lock`, `options.rs`, `context.rs`, `main.rs`, the core
 modules in the table in hillclimb.md, `conformance/` and `tools/`. When a worker stops on a missing
-interface, add it on `main`, then tell the worker to merge `main`. When two units want one module, change
+interface, add it on `main`, then merge `main` into the
+lane yourself. `subagent-bridge` cannot resume a worker across that merge: start a new one in the same
+worktree, with the corrections first and the brief after them. When two units want one module, change
 `needs` or `modules` in `conformance/commands.tsv` instead of negotiating. The first unit that needs a
 module writes it; a concept without a row in `conformance/modules.tsv` gets one before anyone writes it.
 

@@ -1,0 +1,136 @@
+//! Branch names as users write them: `@{-1}` for the branch before this one, `@` for `HEAD`.
+
+use crate::error::message;
+use crate::refname::{RefNameOptions, check_refname_format};
+use crate::refs::Refs;
+use crate::{Error, Result};
+
+/// What an expanded name may turn into. Upstream `enum interpret_branch_kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Allowed {
+    Any,
+    /// Only a local branch, so `@` stays as it is.
+    Local,
+}
+
+/// The ref that a branch name stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchRef {
+    /// The full name, also when a new branch may not have it.
+    pub name: Vec<u8>,
+    pub is_valid: bool,
+}
+
+/// The branch that a command-line argument names. Outside a repository, without `refs`,
+/// nothing is expanded. Upstream `check_branch_ref`.
+pub fn branch_ref(refs: Option<&Refs>, name: &[u8]) -> Result<BranchRef> {
+    let expanded = match refs {
+        Some(refs) => interpret(refs, name, Allowed::Local)?,
+        None => None,
+    };
+    let short = match expanded {
+        Some(found) => [&found.name, &name[found.used..]].concat(),
+        None => name.to_vec(),
+    };
+    let is_valid = !name.starts_with(b"-") && short != b"HEAD";
+    let name = [b"refs/heads/", &short[..]].concat();
+    let is_valid = is_valid && check_refname_format(&name, RefNameOptions::default());
+    Ok(BranchRef { name, is_valid })
+}
+
+/// The `@{upstream}` or `@{push}` mark at the start of `text`, in any case or short form.
+pub(super) fn tracking_mark(text: &[u8]) -> Option<&'static str> {
+    let marks = ["@{upstream}", "@{u}", "@{push}", "@{p}"];
+    marks.into_iter().find(|mark| {
+        text.get(..mark.len()).is_some_and(|start| start.eq_ignore_ascii_case(mark.as_bytes()))
+    })
+}
+
+/// What replaces the first `used` bytes of a branch name.
+pub(super) struct Interpreted {
+    pub used: usize,
+    pub name: Vec<u8>,
+}
+
+pub(super) enum Earlier {
+    /// The text does not start with `@{-<count>}`.
+    Other,
+    /// There were fewer checkouts.
+    TooFew,
+    Found(Interpreted),
+}
+
+/// Expands `@`, `@{-<count>}` and the like at the start of a branch name. Upstream
+/// `repo_interpret_branch_name`. `None` when nothing applies.
+pub(super) fn interpret(refs: &Refs, name: &[u8], allowed: Allowed) -> Result<Option<Interpreted>> {
+    match earlier_checkout(refs, name)? {
+        Earlier::Other => {}
+        Earlier::TooFew => return Ok(None),
+        Earlier::Found(found) if found.used == name.len() => return Ok(Some(found)),
+        Earlier::Found(found) => return reinterpret(refs, name, found, allowed).map(Some),
+    }
+    let is_head = allowed == Allowed::Any && match name {
+        [b'@'] => true,
+        [b'@', b'@', rest @ ..] => rest.starts_with(b"{"),
+        _ => false,
+    };
+    if is_head {
+        return reinterpret(refs, name, Interpreted { used: 1, name: b"HEAD".to_vec() }, allowed).map(Some);
+    }
+    let end = name.iter().position(|&byte| byte == b':').unwrap_or(name.len());
+    for at in 0..end {
+        if let Some(mark) = tracking_mark(&name[at..]) {
+            return Err(Error::Unsupported(message([
+                &"the remote configuration behind " as _,
+                &&name[..at] as _,
+                &mark as _,
+            ])));
+        }
+    }
+    Ok(None)
+}
+
+/// Expands what the first expansion and the rest of the text make together.
+fn reinterpret(refs: &Refs, name: &[u8], first: Interpreted, allowed: Allowed) -> Result<Interpreted> {
+    let joined = [&first.name, &name[first.used..]].concat();
+    match interpret(refs, &joined, allowed)? {
+        Some(second) if second.used >= first.name.len() => {
+            Ok(Interpreted { used: second.used - first.name.len() + first.used, name: second.name })
+        }
+        _ => Ok(first),
+    }
+}
+
+/// Upstream `interpret_nth_prior_checkout`.
+pub(super) fn earlier_checkout(refs: &Refs, name: &[u8]) -> Result<Earlier> {
+    let Some(rest) = name.strip_prefix(b"@{-") else { return Ok(Earlier::Other) };
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 || rest.get(digits) != Some(&b'}') {
+        return Ok(Earlier::Other);
+    }
+    let count = std::str::from_utf8(&rest[..digits]).ok().and_then(|text| text.parse::<usize>().ok());
+    let Some(skip) = count.unwrap_or(usize::MAX).checked_sub(1) else { return Ok(Earlier::Other) };
+    let log = refs.reflog(b"HEAD")?.unwrap_or_default();
+    let mut branches = log.entries.iter().rev().filter_map(|entry| {
+        let moved = entry.message.strip_prefix(b"checkout: moving from ")?;
+        let end = moved.windows(4).position(|window| window == b" to ")?;
+        Some(&moved[..end])
+    });
+    Ok(match branches.nth(skip) {
+        Some(branch) => Earlier::Found(Interpreted { used: digits + 4, name: branch.to_vec() }),
+        None => Earlier::TooFew,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_names_are_checked_without_a_repository() {
+        let check = |name: &[u8]| branch_ref(None, name).unwrap();
+        assert_eq!(check(b"a/b"), BranchRef { name: b"refs/heads/a/b".to_vec(), is_valid: true });
+        assert_eq!(check(b"-a"), BranchRef { name: b"refs/heads/-a".to_vec(), is_valid: false });
+        assert!(!check(b"HEAD").is_valid && !check(b"@{-1}").is_valid && !check(b"a..b").is_valid);
+    }
+}

@@ -11,17 +11,29 @@ use xgit_core::{Error, Result};
 /// Everything one invocation may use. There is no global state beside it.
 pub struct Context<'a> {
     pub environment: Environment,
-    /// The current directory, absolute and free of symlinks.
-    pub directory: PathBuf,
+    directory: Result<PathBuf>,
     /// Buffered standard output, flushed when the command ends.
     pub out: &'a mut dyn Write,
 }
 
 #[allow(dead_code, reason = "setup steps, available to every command")]
-impl Context<'_> {
+impl<'a> Context<'a> {
+    pub fn new(environment: Environment, out: &'a mut dyn Write) -> Self {
+        let directory = current_directory().map_err(|e| {
+            Error::fatal(format!("Unable to read current working directory: {}", errno_text(&e)))
+        });
+        Self { environment, directory, out }
+    }
+
+    /// The current directory, absolute and free of symlinks. Commands that do not need one
+    /// also run in a directory that has been deleted.
+    pub fn directory(&self) -> Result<&Path> {
+        self.directory.as_deref().map_err(Clone::clone)
+    }
+
     /// The repository, or the error upstream prints when there is none.
     pub fn repository(&self) -> Result<Repository> {
-        match Repository::discover(&self.environment, &self.directory)? {
+        match Repository::discover(&self.environment, self.directory()?)? {
             Discovery::Found(repository) => Ok(repository),
             Discovery::NotFound(error) => Err(error),
         }
@@ -29,7 +41,7 @@ impl Context<'_> {
 
     /// For commands that also work outside a repository.
     pub fn repository_if_any(&self) -> Result<Option<Repository>> {
-        match Repository::discover(&self.environment, &self.directory)? {
+        match Repository::discover(&self.environment, self.directory()?)? {
             Discovery::Found(repository) => Ok(Some(repository)),
             Discovery::NotFound(_) => Ok(None),
         }
@@ -50,7 +62,7 @@ impl Context<'_> {
         let Some(root) = &repository.work_tree else {
             return Err(Error::fatal("this operation must be run in a work tree"));
         };
-        let prefix = repository.prefix(&self.directory).unwrap_or_default();
+        let prefix = repository.prefix(self.directory()?).unwrap_or_default();
         self.change_directory(root)?;
         Ok(prefix)
     }
@@ -58,13 +70,17 @@ impl Context<'_> {
     pub fn change_directory(&mut self, path: &Path) -> Result<()> {
         let fail = |e: &std::io::Error| Error::io("cannot change to", path, e);
         std::env::set_current_dir(path).map_err(|e| fail(&e))?;
-        self.directory = std::env::current_dir().and_then(std::fs::canonicalize).map_err(|e| fail(&e))?;
+        self.directory = Ok(current_directory().map_err(|e| fail(&e))?);
         Ok(())
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes).map_err(|e| write_error(&e))
     }
+}
+
+fn current_directory() -> std::io::Result<PathBuf> {
+    std::env::current_dir().and_then(std::fs::canonicalize)
 }
 
 pub fn write_error(error: &std::io::Error) -> Error {

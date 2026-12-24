@@ -1,3 +1,7 @@
+use crate::config::Config;
+use crate::error::message;
+use crate::{Error, Result};
+
 /// Drops trailing whitespace, leading and trailing blank lines, and repeated blank lines.
 /// With `comment`, lines that start with it go too. Upstream `strbuf_stripspace`.
 pub fn strip(text: &[u8], comment: Option<&[u8]>) -> Vec<u8> {
@@ -19,6 +23,25 @@ pub fn strip(text: &[u8], comment: Option<&[u8]>) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+/// `core.commentChar` and its alias `core.commentString`; the later setting wins.
+pub fn comment_marker(config: &Config) -> Result<Vec<u8>> {
+    let names = [&b"core.commentchar"[..], b"core.commentstring"];
+    let mut marker = b"#".to_vec();
+    for entry in config.entries().iter().filter(|entry| names.contains(&entry.key.as_slice())) {
+        let value = entry.string()?;
+        let refuse = |problem: &str| Err(Error::Fatal(message([&entry.key as _, &problem as _])));
+        if value.is_empty() {
+            return refuse(" must have at least one character");
+        }
+        if value.contains(&b'\n') {
+            return refuse(" cannot contain newline");
+        }
+        // "auto" is only meaningful to commands that inspect the message being edited.
+        marker = if value.eq_ignore_ascii_case(b"auto") { b"#".to_vec() } else { value.to_vec() };
+    }
+    Ok(marker)
 }
 
 /// Prefixes every line with `comment`, plus a space unless the line is empty or starts

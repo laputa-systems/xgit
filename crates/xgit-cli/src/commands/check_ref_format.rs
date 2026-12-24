@@ -3,21 +3,19 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
 
+use xgit_core::error::message;
+use xgit_core::object_name;
 use xgit_core::refname::{self, RefNameOptions};
+use xgit_core::refs::Refs;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
+use crate::options::{usage, usage_if_asked};
 
-const USAGE: &[u8] = b"usage: git check-ref-format [--normalize] [<options>] <refname>\n   or: git check-ref-format --branch <branchname-shorthand>\n";
+const USAGE: &str = "git check-ref-format [--normalize] [<options>] <refname>\n   or: git check-ref-format --branch <branchname-shorthand>";
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
-    if arguments.len() == 1 {
-        let argument = arguments[0].as_bytes();
-        if argument == b"-h" || argument == b"--help-all" {
-            context.write(USAGE)?;
-            return Ok(0);
-        }
-    }
+    usage_if_asked(arguments, USAGE)?;
     if arguments.len() == 2 && arguments[0].as_bytes() == b"--branch" {
         return run_branch(context, arguments[1].as_bytes());
     }
@@ -35,12 +33,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             b"--allow-onelevel" => options.allow_onelevel = true,
             b"--no-allow-onelevel" => options.allow_onelevel = false,
             b"--refspec-pattern" => options.refspec_pattern = true,
-            _ => return Err(usage_error()),
+            _ => return Err(usage(USAGE)),
         }
         index += 1;
     }
     if arguments.len() != index + 1 {
-        return Err(usage_error());
+        return Err(usage(USAGE));
     }
 
     let input = arguments[index].as_bytes();
@@ -57,19 +55,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
 }
 
 fn run_branch(context: &mut Context<'_>, argument: &[u8]) -> Result<u8> {
-    let repository = context.repository_if_any()?;
-    let Some(branch) = refname::check_branch_name(argument, repository.as_ref())? else {
-        let mut text = b"'".to_vec();
-        text.extend_from_slice(argument);
-        text.extend_from_slice(b"' is not a valid branch name");
-        return Err(Error::Fatal(text));
+    let refs = context.repository_if_any()?.map(|repository| Refs::open(&repository)).transpose()?;
+    let branch = object_name::branch_ref(refs.as_ref(), argument)?;
+    let Some(short) = branch.name.strip_prefix(b"refs/heads/").filter(|_| branch.is_valid) else {
+        return Err(Error::Fatal(message([&"'" as _, &argument as _, &"' is not a valid branch name" as _])));
     };
-    let mut line = branch;
-    line.push(b'\n');
-    context.write(&line)?;
+    context.write(&[short, b"\n"].concat())?;
     Ok(0)
-}
-
-fn usage_error() -> Error {
-    Error::Usage { text: USAGE.to_vec(), requested: false }
 }
