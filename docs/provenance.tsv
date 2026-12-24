@@ -12,6 +12,7 @@ crates/xgit-cli/src/commands/mktag.rs	git	builtin/mktag.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktree.rs	git	builtin/mktree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_tree.rs	git	builtin/ls-tree.c path.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
+crates/xgit-cli/src/commands/show_index.rs	git	builtin/show-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
 crates/xgit-cli/src/commands/unpack_file.rs	git	builtin/unpack-file.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/var.rs	git	builtin/var.c config.c pager.c editor.c refs.c	GPL-2.0-only
@@ -62,6 +63,7 @@ crates/xgit-core/src/pack/delta.rs	git	patch-delta.c delta.h	GPL-2.0-only
 crates/xgit-core/src/pack/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	packfile.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/pathspec.rs	git	pathspec.c dir.c tree-walk.c path.c setup.c	GPL-2.0-only
+crates/xgit-core/src/packidx.rs	git	builtin/show-index.c packfile.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
 crates/xgit-core/src/refname.rs	git	refs.c builtin/check-ref-format.c	GPL-2.0-only

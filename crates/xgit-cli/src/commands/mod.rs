@@ -18,6 +18,7 @@ mod mktag;
 mod mktree;
 mod ls_tree;
 mod sh_i18n_envsubst;
+mod show_index;
 mod stripspace;
 mod unpack_file;
 mod var;
@@ -41,6 +42,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mktree", mktree::run),
     ("ls-tree", ls_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
+    ("show-index", show_index::run),
     ("stripspace", stripspace::run),
     ("unpack-file", unpack_file::run),
     ("var", var::run),
