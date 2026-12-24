@@ -631,5 +631,7 @@ usage: git demo [<options>]
 
 ";
         assert_eq!(failure(&["-h"]), expected);
+        assert_eq!(parse(&["-h"]).unwrap_err().status(), 0);
+        assert_eq!(parse(&["--unknown"]).unwrap_err().status(), 129);
     }
 }
