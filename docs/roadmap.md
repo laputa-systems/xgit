@@ -2,7 +2,36 @@
 
 ## Status
 
-Planning only, 2026-12-23. All implementation and qualification gates open. Tier 2 campaign-led. Start G0, donor assimilation and the independent git-build upgrade lane; no production rollout. All performance work is held until complete correctness qualification. Upstream Git **2.98.0**, commit **dec13ab65fd1479d0d70a320aeac692fd289dcf2**, is the normative behavior oracle; its WITH_BREAKING_CHANGES build previews Git 3.0. Grit is the primary engine source donor, historical grit-git the CLI donor, Gitoxide the complementary mature plumbing donor. Rebase git-build to 2.98.0; deployed 2.56.0 remains the historical compatibility oracle. See [donors](donors.md) and [git-build upgrade](git-build-upgrade.md). See [surface](surface.md), [qualification](qualification.md), [pins](../sources.lock.json).
+Tier 2, campaign-led. The harness, scoring and work allocation are ready, and commands are landing through them. All implementation and qualification gates are open. No production rollout, no performance work before G6.
+
+**Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). The base profile requires 26,132 cases in 810 scripts, all of which upstream passes on macOS arm64.
+
+**Order:** land the ready units that unlock the most others: config, ls-tree, update-index, mktree and index-pack. After them about twenty units can run at once. The dependency table needs 14 waves in all.
+
+**Shared work for the coordinator,** because it cuts across units:
+
+- `extensions.compatObjectFormat`: reading, writing and mapping both hashes. xgit refuses such repositories, which costs 244 cases in t1006 and 86 in t1016.
+- Trace2: `GIT_TRACE2`, `GIT_TRACE2_PERF` and `GIT_TRACE2_EVENT` output, in `main.rs` and wherever commands start children. t0210 to t0213 need it, and so do scripts that count regions.
+- Conditional includes (`includeIf`) in `config.rs`: t1305 46-47. The config unit may take it.
+- Long-running filter processes and conversion to the worktree form in `convert.rs`: t0021, t8010.
+- Streaming of blobs that do not fit in memory: t1050 1.
+- Approximate dates (`approxidate`), refused by `date.rs`.
+- The reftable backend behind `refs/`, on which the `alt` and `next` profiles depend. It belongs to the update-ref unit.
+- A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
+
+**Decisions for the owner:**
+
+- 30 commands and 114 scripts are `conditional` in `conformance/commands.tsv` and `suites.tsv`, with the callers found so far. Each needs a yes or no before G6. fast-import, format-patch, bisect and am have possible fleet callers.
+- t5584 9 is skipped unless `git version --build-options` names a libcurl version. xgit has no libcurl and does not claim one. The case needs a waiver, or its behavior a test of our own.
+
+**Not done yet:**
+
+- G0: the argv and Trace2 census of the fleet in [surface](surface.md); only the static search of command names is done.
+- G0: the oracle for the deployed git-build 2.56.0, and lane J, which rebases it.
+- Linux: baselines, and a sandbox for `make pure` that denies other Gits as the macOS one does.
+- OpenPGP signatures: the measured machine has no gpg, so upstream skipped those cases and they are not in the base. Measure again with gpg before G4 closes.
+
+Sources: [donors](donors.md), [pins](../sources.lock.json), [git-build upgrade](git-build-upgrade.md), [surface](surface.md), [qualification](qualification.md).
 
 ## Goal and constraints
 
