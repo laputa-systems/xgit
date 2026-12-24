@@ -34,4 +34,3 @@ t7528-signed-commit-ssh	1,4
 t8007-cat-file-textconv	11-12
 t8010-cat-file-filters	4-6,9
 t9210-scalar	7
-t9902-completion	235,242-248,250-252
