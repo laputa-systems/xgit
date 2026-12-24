@@ -9,7 +9,7 @@ A native Rust implementation of the Git surface required by Laputa and the owned
 - [Oracle and qualification contract](docs/qualification.md)
 - [Agent instructions](AGENTS.md)
 
-The current production Git remains [git-build](https://github.com/laputa-systems/git-build). xgit targets its shipped product and the fleet's actual usage, including APFS/XFS verified CoW worktrees, smart HTTP/SSH client and server, and agent/forge plumbing. Upstream Git 2.56.0 and the pinned git-build release are test oracles only. No gix crates, libgit2, C Git, generated C-to-Rust translation, runtime Git fallback, or C libraries for Git-specific functionality. Generic Rust primitives are allowed under the dependency policy in the roadmap.
+The current production Git remains [git-build](https://github.com/laputa-systems/git-build). xgit targets its shipped product and the fleet's actual usage, including APFS/XFS verified CoW worktrees, smart HTTP/SSH client and server, and agent/forge plumbing. Upstream Git 2.98.0 (commit dec13ab65fd1479d0d70a320aeac692fd289dcf2) is the primary source donor and test oracle; the pinned git-build 2.56.0 release is the deployed compatibility oracle. Neither runs in xgit at runtime. No gix crates, libgit2, C Git, generated C-to-Rust translation, runtime Git fallback, or C libraries for Git-specific functionality. Generic Rust primitives are allowed under the dependency policy in the roadmap.
 
 Targets: macOS arm64 and static PIE Linux musl amd64/arm64. Native Rust first; future typed XSH integration over the same engine. Existing repositories must remain readable and writable by ordinary Git.
 
