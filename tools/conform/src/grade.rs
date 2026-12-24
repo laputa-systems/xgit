@@ -88,11 +88,10 @@ pub fn unit(layout: &Layout, tables: &Tables, args: &mut Args) -> Result<ExitCod
     if args.selectors.is_empty() {
         return Err("unit needs a UNIT: a command or a full script name".into());
     }
-    let mut problems = BTreeSet::new();
+    let problems = audit::problems(layout, tables, &args.selectors)?;
     let mut specified_by: Vec<String> = Vec::new();
     let mut affected: BTreeSet<String> = audit::affected_commands(layout, tables)?.into_iter().collect();
     for unit in &args.selectors {
-        problems.extend(audit::problems(layout, tables, Some(unit))?);
         if tables.commands.contains_key(unit) {
             if !implemented(layout, args.profile)?.contains(unit) {
                 return Err(format!("{unit} is not in the command table of crates/xgit-cli/src/commands/mod.rs"));
