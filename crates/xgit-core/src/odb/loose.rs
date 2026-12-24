@@ -15,7 +15,7 @@ use super::{corrupt_loose, Info, Notices, Object, ReadError, ReadResult, Storage
 /// The longest header upstream accepts, with its NUL.
 const MAX_HEADER: usize = 32;
 
-fn path(directory: &Path, oid: &Oid) -> PathBuf {
+pub(super) fn path(directory: &Path, oid: &Oid) -> PathBuf {
     let hex = oid.to_string();
     let (shard, rest) = hex.split_at(2);
     directory.join(shard).join(rest)
@@ -133,6 +133,53 @@ impl Stream {
             Ok(0) => Ok(Object { kind: self.info.kind, data }),
             Ok(_) => Err(Error::failed(format!("garbage at end of loose object '{oid}'"))),
             Err(e) => Err(Error::failed(format!("cannot read loose object '{oid}': {}", errno_text(&e)))),
+        }
+    }
+}
+
+/// Visits every entry under the 256 fan-out directories: a name of the right length and
+/// hex digits is a loose object name, anything else is cruft.
+pub(super) fn files(
+    directory: &Path,
+    display: &Path,
+    hash: HashKind,
+    notices: &Notices,
+    visit: &mut dyn FnMut(&super::LooseFile),
+) {
+    let name_len = hash.hex_len() - 2;
+    'shards: for shard in 0..=u8::MAX {
+        let shard_name = format!("{shard:02x}");
+        let path = directory.join(&shard_name);
+        let display_dir = display.join(&shard_name);
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                notices.error(message([
+                    &"unable to open " as _,
+                    &display_dir.as_path() as _,
+                    &format!(": {}", errno_text(&e)) as _,
+                ]));
+                break 'shards;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { break };
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            let oid = if bytes.len() == name_len {
+                let mut hex = Vec::with_capacity(hash.hex_len());
+                hex.extend_from_slice(shard_name.as_bytes());
+                hex.extend_from_slice(bytes);
+                Oid::from_hex(hash, &hex)
+            } else {
+                None
+            };
+            let mut actual = path.clone();
+            actual.push(&name);
+            let mut shown = display_dir.clone();
+            shown.push(&name);
+            visit(&super::LooseFile { oid, path: actual, display: shown });
         }
     }
 }

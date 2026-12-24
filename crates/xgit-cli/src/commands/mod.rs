@@ -7,13 +7,20 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod check_mailmap;
 mod check_ref_format;
 mod cat_file;
+mod count_objects;
+mod commit_tree;
 mod get_tar_commit_id;
 mod hash_object;
 mod index_pack;
+mod mktag;
+mod mktree;
+mod ls_tree;
 mod sh_i18n_envsubst;
 mod stripspace;
+mod unpack_file;
 mod var;
 mod url_parse;
 mod version;
@@ -24,13 +31,20 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("check-mailmap", check_mailmap::run),
     ("check-ref-format", check_ref_format::run),
     ("cat-file", cat_file::run),
+    ("count-objects", count_objects::run),
+    ("commit-tree", commit_tree::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
     ("index-pack", index_pack::run),
+    ("mktag", mktag::run),
+    ("mktree", mktree::run),
+    ("ls-tree", ls_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("stripspace", stripspace::run),
+    ("unpack-file", unpack_file::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("version", version::run),

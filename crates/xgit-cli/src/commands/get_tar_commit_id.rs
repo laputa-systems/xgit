@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read as _};
 
 use xgit_core::error::errno_text;
+use xgit_core::number::leading_decimal;
 use xgit_core::oid::HashKind;
 use xgit_core::{Error, Result};
 
@@ -65,7 +66,7 @@ fn comment_from_header(buffer: &[u8; HEADER_SIZE]) -> Option<&[u8]> {
         return None;
     }
     let content = &buffer[CONTENT_OFFSET..];
-    let (length, end) = decimal_prefix(content)?;
+    let (length, end) = leading_decimal(content)?;
     if length < 0 {
         return None;
     }
@@ -84,44 +85,6 @@ fn comment_from_header(buffer: &[u8; HEADER_SIZE]) -> Option<&[u8]> {
     }
     let length = usize::try_from(length).ok()?;
     content.get(start..start.checked_add(length)?)
-}
-
-/// The leading base-10 number and the index where it stops, as `strtol` parses it.
-fn decimal_prefix(content: &[u8]) -> Option<(i64, usize)> {
-    let mut index = 0;
-    while content.get(index).is_some_and(|byte| is_space(*byte)) {
-        index += 1;
-    }
-    let negative = match content.get(index) {
-        Some(b'+') => {
-            index += 1;
-            false
-        }
-        Some(b'-') => {
-            index += 1;
-            true
-        }
-        _ => false,
-    };
-    let digits = index;
-    let mut magnitude: u64 = 0;
-    while let Some(&byte) = content.get(index) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        magnitude = magnitude.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
-        index += 1;
-    }
-    if index == digits {
-        return None;
-    }
-    let signed = if negative { -(magnitude as i128) } else { magnitude as i128 };
-    let value = i64::try_from(signed).ok()?;
-    Some((value, index))
-}
-
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
 #[cfg(test)]

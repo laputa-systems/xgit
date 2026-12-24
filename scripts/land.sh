@@ -1,14 +1,21 @@
 #!/bin/sh
-# Coordinator only. Merges hill/UNIT into main if it passes, records the new score in the
-# same commit, publishes it and releases the claim. A refused lane leaves main untouched.
-# TRAILER, when set, ends the commit message.
+# Coordinator only. Merges each hill/UNIT into main, checks the merged tree once, records the
+# new score, publishes main and releases the claims. A refusal leaves main as it was.
+# TRAILER, when set, ends the commit messages.
 set -eu
 
-unit=${1:?usage: land.sh UNIT [--allow-debt]}
-shift
+usage="usage: land.sh UNIT... [--allow-debt]"
+flags=
+units=
+for argument in "$@"; do
+	case $argument in
+	--allow-debt) flags=$argument ;;
+	-*) echo "$usage" >&2 && exit 1 ;;
+	*) units="$units $argument" ;;
+	esac
+done
+[ -n "$units" ] || { echo "$usage" >&2 && exit 1; }
 cd "$(git rev-parse --show-toplevel)"
-branch=hill/$unit
-tree=.work/wt/$unit
 
 refuse() {
 	echo "land.sh: $1" >&2
@@ -18,43 +25,53 @@ refuse() {
 [ -z "$(git status --porcelain)" ] || refuse "the checkout has local changes"
 git fetch -q origin
 git merge-base --is-ancestor origin/main HEAD || refuse "main is behind origin/main"
-if [ "$(git rev-parse "$branch")" != "$(git rev-parse "origin/$branch")" ]; then
-	refuse "$branch differs from its published copy"
-fi
-if git diff --quiet "main...$branch"; then
-	refuse "$branch changes nothing"
-fi
+for unit in $units; do
+	branch=hill/$unit
+	if [ "$(git rev-parse "$branch")" != "$(git rev-parse "origin/$branch")" ]; then
+		refuse "$branch differs from its published copy"
+	fi
+	if git diff --quiet "main...$branch"; then
+		refuse "$branch changes nothing"
+	fi
+done
 
+message() {
+	printf '%s\n' "$1"
+	if [ -n "${TRAILER:-}" ]; then
+		printf '\n%s\n' "$TRAILER"
+	fi
+}
+
+base=$(git rev-parse HEAD)
 landed=
 undo() {
-	if [ -z "$landed" ] && git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-		git merge --abort
-	fi
+	[ -n "$landed" ] || git reset -q --hard "$base"
 }
 trap undo EXIT
 trap 'exit 130' INT TERM
 
-git merge -q --no-ff --no-commit "$branch" || refuse "$branch conflicts with main; merge main into the lane"
+for unit in $units; do
+	git merge -q --no-ff -m "$(message "feat(units): merge $unit")" "hill/$unit" ||
+		refuse "hill/$unit conflicts with main; merge main into the lane"
+done
 make -s test lint prefix
-target/debug/conform unit "$unit" --accept "$@"
+# shellcheck disable=SC2086
+target/debug/conform unit $units --accept $flags
 
 git add conformance/debt
-score=$(target/debug/conform status)
-kind=feat
-case $unit in
-t[0-9]*) kind=fix ;;
-esac
-{
-	printf '%s(units): land %s\n\n' "$kind" "$unit"
-	printf '%s\n' "$score" | sed -n '1p'
-	if [ -n "${TRAILER:-}" ]; then
-		printf '\n%s\n' "$TRAILER"
-	fi
-} | git commit -q -F -
+score=$(target/debug/conform status | sed -n '1p')
+if ! git diff --cached --quiet; then
+	git commit -q -m "$(message "test(conformance): record the score of$units
+
+$score")"
+fi
 landed=1
 git push -q origin main
-if [ -d "$tree" ]; then
-	worktree-retire "$tree" --into main
-fi
-git push -q origin --delete "$branch"
-git log -1 --stat --format='%h %s'
+for unit in $units; do
+	tree=.work/wt/$unit
+	if [ -d "$tree" ]; then
+		worktree-retire "$tree" --into main
+	fi
+	git push -q origin --delete "hill/$unit"
+done
+git log --oneline "$base..HEAD" --first-parent
