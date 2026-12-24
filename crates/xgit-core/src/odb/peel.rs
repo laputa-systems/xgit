@@ -1,22 +1,13 @@
 use std::collections::HashSet;
 
+use crate::commit_object::{id_line, line, timestamp, Headers as Commit};
 use crate::object::ObjectKind;
-use crate::oid::{HashKind, Oid};
+use crate::oid::Oid;
 
 use crate::error::message;
 use crate::{Error, Result};
 
 use super::{Object, Odb, ReadError, ReadResult};
-
-/// The commit headers that object lookup needs. Parents are as stored: grafts and shallow
-/// boundaries are not applied.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Commit {
-    pub tree: Oid,
-    pub parents: Vec<Oid>,
-    /// The committer date, or 0 when the header has none that can be read.
-    pub date: i64,
-}
 
 /// An annotated tag's headers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,23 +17,6 @@ pub struct Tag {
     pub name: Vec<u8>,
     /// The tagger date, or 0 when there is none.
     pub date: i64,
-}
-
-impl Commit {
-    /// Parses the content of the commit `oid`. Upstream `parse_commit_buffer`.
-    pub fn parse(oid: &Oid, data: &[u8]) -> Result<Self> {
-        let corrupt = |what: &str| Error::fatal(format!("{what} {oid}"));
-        let (tree, mut rest) = id_line(data, b"tree ", oid.kind()).ok_or_else(|| corrupt("bogus commit object"))?;
-        let tree = tree.ok_or_else(|| corrupt("bad tree pointer in commit"))?;
-        let mut parents = Vec::new();
-        while rest.starts_with(b"parent ") {
-            let line = id_line(rest, b"parent ", oid.kind());
-            let Some((Some(parent), tail)) = line else { return Err(corrupt("bad parents in commit")) };
-            parents.push(parent);
-            rest = tail;
-        }
-        Ok(Self { tree, parents, date: commit_date(rest).unwrap_or(0) })
-    }
 }
 
 impl Tag {
@@ -143,37 +117,10 @@ impl Odb {
     }
 }
 
-/// The rest of a line that starts with `key`, and what follows the line.
-fn line<'a>(data: &'a [u8], key: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
-    let rest = data.strip_prefix(key)?;
-    let end = rest.iter().position(|&byte| byte == b'\n')?;
-    Some((&rest[..end], &rest[end + 1..]))
-}
-
-/// Like [`line`] for a line that holds one id. The inner `None` is a line of the right length
-/// that is no id.
-fn id_line<'a>(data: &'a [u8], key: &[u8], hash: HashKind) -> Option<(Option<Oid>, &'a [u8])> {
-    let (hex, rest) = line(data, key)?;
-    (hex.len() == hash.hex_len()).then(|| (Oid::from_hex(hash, hex), rest))
-}
-
-fn commit_date(headers: &[u8]) -> Option<i64> {
-    let (_, rest) = line(headers, b"author")?;
-    let (committer, _) = line(rest, b"committer")?;
-    let start = committer.iter().rposition(|&byte| byte == b'>')? + 1;
-    Some(timestamp(&committer[start..]))
-}
-
-/// The decimal number at the start of `text`, or 0, as `strtoumax` reads it.
-fn timestamp(text: &[u8]) -> i64 {
-    let text = text.trim_ascii_start();
-    let digits = text.iter().take_while(|byte| byte.is_ascii_digit());
-    digits.fold(0_i64, |value, digit| value.saturating_mul(10).saturating_add(i64::from(digit - b'0')))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oid::HashKind;
 
     #[test]
     fn commit_and_tag_headers_parse_or_are_corrupt() {

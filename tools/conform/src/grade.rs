@@ -80,29 +80,32 @@ fn sample(tables: &Tables, specified_by: &[String], affected: &BTreeSet<String>)
     (chosen, total)
 }
 
-/// The acceptance check for one unit: the audit, no regression in a sample of what the change
-/// can affect, and no failing case in the scripts that specify the unit. Failures of a new
-/// command in other scripts become debt, which is later work and not this unit's.
+/// The acceptance check for one unit, or for several that land together: the audit, no
+/// regression in a sample of what the change can affect, and no failing case in the scripts
+/// that specify a unit. Failures of a new command in other scripts become debt, which is
+/// later work and not this unit's.
 pub fn unit(layout: &Layout, tables: &Tables, args: &mut Args) -> Result<ExitCode, String> {
-    let [unit] = &args.selectors[..] else {
-        return Err("unit needs one UNIT: a command or a full script name".into());
-    };
-    let unit = unit.clone();
-    let problems = audit::problems(layout, tables, Some(&unit))?;
+    if args.selectors.is_empty() {
+        return Err("unit needs a UNIT: a command or a full script name".into());
+    }
+    let problems = audit::problems(layout, tables, &args.selectors)?;
+    let mut specified_by: Vec<String> = Vec::new();
+    let mut affected: BTreeSet<String> = audit::affected_commands(layout, tables)?.into_iter().collect();
+    for unit in &args.selectors {
+        if tables.commands.contains_key(unit) {
+            if !implemented(layout, args.profile)?.contains(unit) {
+                return Err(format!("{unit} is not in the command table of crates/xgit-cli/src/commands/mod.rs"));
+            }
+            specified_by.extend(plan::home_scripts(tables, unit).into_iter().cloned());
+            affected.insert(unit.clone());
+        } else {
+            specified_by.push(unit.clone());
+        }
+    }
+    specified_by.sort_unstable();
+    specified_by.dedup();
     for problem in &problems {
         println!("AUDIT {problem}");
-    }
-    let specified_by: Vec<String> = if tables.commands.contains_key(&unit) {
-        if !implemented(layout, args.profile)?.contains(&unit) {
-            return Err(format!("{unit} is not in the command table of crates/xgit-cli/src/commands/mod.rs"));
-        }
-        plan::home_scripts(tables, &unit).into_iter().cloned().collect()
-    } else {
-        vec![unit.clone()]
-    };
-    let mut affected: BTreeSet<String> = audit::affected_commands(layout, tables)?.into_iter().collect();
-    if tables.commands.contains_key(&unit) {
-        affected.insert(unit.clone());
     }
     let (chosen, total) = sample(tables, &specified_by, &affected);
     println!("running {} of the {total} scripts this can affect; the next full run covers the rest", chosen.len());
@@ -388,7 +391,7 @@ mod tests {
             suites: ["t7004-tag", "t1-long", "t2-dense", "t3-sparse"]
                 .map(|name| {
                     let disposition = tables::Disposition::Required;
-                    (name.to_owned(), tables::Suite { lane: 'B', row: String::new(), disposition })
+                    (name.to_owned(), tables::Suite { lane: 'B', row: String::new(), disposition, owns: Vec::new() })
                 })
                 .into(),
             commands: BTreeMap::new(),

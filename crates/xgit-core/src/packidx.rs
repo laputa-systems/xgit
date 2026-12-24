@@ -6,6 +6,7 @@
 use std::cell::OnceCell;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 
@@ -288,6 +289,119 @@ impl PackIndex {
     }
 }
 
+/// One pack index row as `git show-index` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShowIndexEntry {
+    /// Byte offset of the object in its pack.
+    pub offset: u64,
+    /// The object id.
+    pub oid: Oid,
+    /// The CRC-32 of the packed entry; `None` for version 1.
+    pub crc32: Option<u32>,
+}
+
+/// Reads a pack index from `input` and reports each row in index order, with the
+/// reading rules and failures of `git show-index`. Version 1 has offsets and ids;
+/// version 2 adds CRCs and 64-bit offsets.
+pub fn show_index(
+    input: &mut dyn Read,
+    hash: HashKind,
+    mut report: impl FnMut(&ShowIndexEntry) -> Result<()>,
+) -> Result<()> {
+    let mut header = [0u8; 8];
+    if !read_exact(input, &mut header) {
+        return Err(Error::fatal("unable to read header"));
+    }
+    let mut fanout = [0u8; FANOUT];
+    let version = if header[..4] == MAGIC {
+        let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        if version != 2 {
+            return Err(Error::fatal("unknown index version"));
+        }
+        if !read_exact(input, &mut fanout) {
+            return Err(Error::fatal("unable to read index"));
+        }
+        2
+    } else {
+        fanout[..8].copy_from_slice(&header);
+        if !read_exact(input, &mut fanout[8..]) {
+            return Err(Error::fatal("unable to read index"));
+        }
+        1
+    };
+    let mut count = 0_u32;
+    for bucket in fanout.as_chunks::<4>().0 {
+        let total = u32::from_be_bytes(*bucket);
+        if total < count {
+            return Err(Error::fatal("corrupt index file"));
+        }
+        count = total;
+    }
+    let raw = hash.raw_len();
+    if version == 1 {
+        let mut record = [0u8; 4 + 32];
+        for position in 0..count {
+            if !read_exact(input, &mut record[..4 + raw]) {
+                return Err(Error::fatal(format!("unable to read entry {position}/{count}")));
+            }
+            let offset = u64::from(u32::from_be_bytes([record[0], record[1], record[2], record[3]]));
+            let oid = raw_oid(hash, &record[4..4 + raw])?;
+            report(&ShowIndexEntry { offset, oid, crc32: None })?;
+        }
+        return Ok(());
+    }
+    let mut oids = Vec::new();
+    for position in 0..count {
+        let mut raw = [0u8; 32];
+        if !read_exact(input, &mut raw[..hash.raw_len()]) {
+            return Err(Error::fatal(format!("unable to read sha1 {position}/{count}")));
+        }
+        oids.push(raw_oid(hash, &raw[..hash.raw_len()])?);
+    }
+    let mut crcs = Vec::new();
+    for position in 0..count {
+        let mut bytes = [0u8; 4];
+        if !read_exact(input, &mut bytes) {
+            return Err(Error::fatal(format!("unable to read crc {position}/{count}")));
+        }
+        crcs.push(u32::from_be_bytes(bytes));
+    }
+    let mut offsets = Vec::new();
+    for position in 0..count {
+        let mut bytes = [0u8; 4];
+        if !read_exact(input, &mut bytes) {
+            return Err(Error::fatal(format!("unable to read 32b offset {position}/{count}")));
+        }
+        offsets.push(u32::from_be_bytes(bytes));
+    }
+    let mut off64_nr = 0_u32;
+    for ((oid, crc), &off) in oids.iter().zip(&crcs).zip(&offsets) {
+        let offset = if off & LARGE_OFFSET == 0 {
+            u64::from(off)
+        } else {
+            if off & !LARGE_OFFSET != off64_nr {
+                return Err(Error::fatal("inconsistent 64b offset index"));
+            }
+            let mut bytes = [0u8; 8];
+            if !read_exact(input, &mut bytes) {
+                return Err(Error::fatal(format!("unable to read 64b offset {off64_nr}")));
+            }
+            off64_nr = off64_nr.wrapping_add(1);
+            u64::from_be_bytes(bytes)
+        };
+        report(&ShowIndexEntry { offset, oid: *oid, crc32: Some(*crc) })?;
+    }
+    Ok(())
+}
+
+fn read_exact(input: &mut dyn Read, buffer: &mut [u8]) -> bool {
+    input.read_exact(buffer).is_ok()
+}
+
+fn raw_oid(hash: HashKind, raw: &[u8]) -> Result<Oid> {
+    Oid::from_raw(hash, raw).ok_or_else(|| Error::fatal("pack index object id has the wrong length"))
+}
+
 fn read_u32(data: &[u8], at: usize) -> Option<u32> {
     data.get(at..)?.first_chunk::<4>().map(|bytes| u32::from_be_bytes(*bytes))
 }
@@ -427,5 +541,100 @@ pub(crate) mod tests {
         assert_eq!(OidPrefix::from_hex(HashKind::Sha1, b""), None);
         assert_eq!(OidPrefix::from_hex(HashKind::Sha1, b"xyz"), None);
         assert_eq!(common_digits(&oid, &id(HashKind::Sha1, &[0x12, 0x35])), 3);
+    }
+
+    fn shown(data: &[u8], hash: HashKind) -> (Vec<ShowIndexEntry>, Result<()>) {
+        let mut rows = Vec::new();
+        let mut input = data;
+        let result = show_index(&mut input, hash, |entry| {
+            rows.push(*entry);
+            Ok(())
+        });
+        (rows, result)
+    }
+
+    fn refusal(result: Result<()>) -> String {
+        match result {
+            Err(Error::Fatal(message)) => String::from_utf8(message).unwrap(),
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn show_index_reads_both_versions_and_both_hashes() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let entries = [(id(hash, &[0x30]), 12), (id(hash, &[0x20]), 400), (id(hash, &[0xff]), 7000)];
+            for version in [1, 2] {
+                let data = build(hash, version, &entries, &id(hash, &[5]));
+                let (rows, result) = shown(&data, hash);
+                assert_eq!(result, Ok(()));
+                let mut sorted = entries.to_vec();
+                sorted.sort_by(|a, b| a.0.as_raw().cmp(b.0.as_raw()));
+                let expected: Vec<_> = sorted
+                    .iter()
+                    .map(|(oid, offset)| ShowIndexEntry {
+                        offset: *offset,
+                        oid: *oid,
+                        crc32: (version == 2).then_some(7),
+                    })
+                    .collect();
+                assert_eq!(rows, expected);
+                let mut extra = data.clone();
+                extra.extend_from_slice(&[0xff; 9]);
+                assert_eq!(shown(&extra, hash).1, Ok(()));
+            }
+            for version in [1, 2] {
+                let data = build(hash, version, &[], &id(hash, &[5]));
+                assert_eq!(shown(&data, hash), (Vec::new(), Ok(())));
+            }
+        }
+    }
+
+    #[test]
+    fn show_index_reports_upstream_read_failures() {
+        let hash = HashKind::Sha1;
+        let raw = hash.raw_len();
+        let entries = [(id(hash, &[0x10]), 12), (id(hash, &[0x20]), 40)];
+        for version in [1, 2] {
+            let data = build(hash, version, &entries, &id(hash, &[5]));
+            assert_eq!(refusal(shown(b"", hash).1), "unable to read header");
+            assert_eq!(refusal(shown(&data[..7], hash).1), "unable to read header");
+            assert_eq!(refusal(shown(&data[..8], hash).1), "unable to read index");
+            let mut unordered = data.clone();
+            let bucket = if version == 1 { 0 } else { V2_HEADER };
+            unordered[bucket..bucket + 4].copy_from_slice(&5_u32.to_be_bytes());
+            assert_eq!(refusal(shown(&unordered, hash).1), "corrupt index file");
+        }
+        let mut newer = build(hash, 2, &entries, &id(hash, &[5]));
+        newer[7] = 3;
+        assert_eq!(refusal(shown(&newer, hash).1), "unknown index version");
+        let one = build(hash, 1, &entries, &id(hash, &[5]));
+        assert_eq!(refusal(shown(&one[..FANOUT + 10], hash).1), "unable to read entry 0/2");
+        let (rows, result) = shown(&one[..FANOUT + 4 + raw + 3], hash);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(refusal(result), "unable to read entry 1/2");
+
+        let two = build(hash, 2, &entries, &id(hash, &[5]));
+        let table = V2_HEADER + FANOUT;
+        assert_eq!(refusal(shown(&two[..table + raw + 5], hash).1), "unable to read sha1 1/2");
+        assert_eq!(
+            refusal(shown(&two[..table + 2 * raw + 4], hash).1),
+            "unable to read crc 1/2"
+        );
+        assert_eq!(
+            refusal(shown(&two[..table + 2 * raw + 8 + 3], hash).1),
+            "unable to read 32b offset 0/2"
+        );
+
+        let large = [(id(hash, &[0x10]), 12), (id(hash, &[0x20]), 1 << 40)];
+        let big = build(hash, 2, &large, &id(hash, &[5]));
+        let large_at = table + 2 * (raw + 4 + 4);
+        let (rows, result) = shown(&big[..large_at + 3], hash);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(refusal(result), "unable to read 64b offset 0");
+        let mut inconsistent = big;
+        let slots = table + 2 * raw + 2 * 4;
+        inconsistent[slots + 4..slots + 8].copy_from_slice(&(LARGE_OFFSET | 1).to_be_bytes());
+        assert_eq!(refusal(shown(&inconsistent, hash).1), "inconsistent 64b offset index");
     }
 }

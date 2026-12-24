@@ -5,6 +5,8 @@ use crate::refname::{RefNameOptions, check_refname_format};
 use crate::refs::Refs;
 use crate::{Error, Result};
 
+const MAX_EXPANSIONS: usize = 20;
+
 /// What an expanded name may turn into. Upstream `enum interpret_branch_kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Allowed {
@@ -63,11 +65,15 @@ pub(super) enum Earlier {
 /// Expands `@`, `@{-<count>}` and the like at the start of a branch name. Upstream
 /// `repo_interpret_branch_name`. `None` when nothing applies.
 pub(super) fn interpret(refs: &Refs, name: &[u8], allowed: Allowed) -> Result<Option<Interpreted>> {
+    interpret_at(refs, name, allowed, 0)
+}
+
+fn interpret_at(refs: &Refs, name: &[u8], allowed: Allowed, depth: usize) -> Result<Option<Interpreted>> {
     match earlier_checkout(refs, name)? {
         Earlier::Other => {}
         Earlier::TooFew => return Ok(None),
         Earlier::Found(found) if found.used == name.len() => return Ok(Some(found)),
-        Earlier::Found(found) => return reinterpret(refs, name, found, allowed).map(Some),
+        Earlier::Found(found) => return reinterpret(refs, name, found, allowed, depth).map(Some),
     }
     let is_head = allowed == Allowed::Any && match name {
         [b'@'] => true,
@@ -75,7 +81,8 @@ pub(super) fn interpret(refs: &Refs, name: &[u8], allowed: Allowed) -> Result<Op
         _ => false,
     };
     if is_head {
-        return reinterpret(refs, name, Interpreted { used: 1, name: b"HEAD".to_vec() }, allowed).map(Some);
+        let head = Interpreted { used: 1, name: b"HEAD".to_vec() };
+        return reinterpret(refs, name, head, allowed, depth).map(Some);
     }
     let end = name.iter().position(|&byte| byte == b':').unwrap_or(name.len());
     for at in 0..end {
@@ -90,10 +97,14 @@ pub(super) fn interpret(refs: &Refs, name: &[u8], allowed: Allowed) -> Result<Op
     Ok(None)
 }
 
-/// Expands what the first expansion and the rest of the text make together.
-fn reinterpret(refs: &Refs, name: &[u8], first: Interpreted, allowed: Allowed) -> Result<Interpreted> {
+/// Expands what the first expansion and the rest of the text make together. The reflog may
+/// hold any text, also a name that expands to itself, so the depth has a limit.
+fn reinterpret(refs: &Refs, name: &[u8], first: Interpreted, allowed: Allowed, depth: usize) -> Result<Interpreted> {
+    if depth == MAX_EXPANSIONS {
+        return Err(Error::Fatal(message([&"too many expansions in branch name " as _, &name as _])));
+    }
     let joined = [&first.name, &name[first.used..]].concat();
-    match interpret(refs, &joined, allowed)? {
+    match interpret_at(refs, &joined, allowed, depth + 1)? {
         Some(second) if second.used >= first.name.len() => {
             Ok(Interpreted { used: second.used - first.name.len() + first.used, name: second.name })
         }

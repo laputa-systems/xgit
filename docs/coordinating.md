@@ -26,8 +26,8 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    private copies of a concept in `conformance/modules.tsv`: a lane that lacks a module writes a
    simplified one, its own cases pass, and the simplification is silent. Move such code to its module
    before landing, or give the lane that module.
-5. `make land UNIT=x` merges the lane, runs every check on the merged tree, records the new score in the
-   merge commit, pushes, and removes the worktree and claim. If anything fails, `main` stays as it was.
+5. `make land UNIT="x y"` merges the lanes, runs every check once on the merged tree, records the new
+   score, pushes, and removes the worktrees and claims. If anything fails, `main` stays as it was.
    `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases
    need commands that do not exist yet, and say so in the roadmap if they are not obvious.
 6. After about ten landings, or any landing that touched a shared module, run `make sweep` in its own
@@ -53,11 +53,15 @@ worktree, with the corrections first and the brief after them. When two units wa
 `needs` or `modules` in `conformance/commands.tsv` instead of negotiating. The first unit that needs a
 module writes it; a concept without a row in `conformance/modules.tsv` gets one before anyone writes it.
 
+Work that cuts across commands, such as trace2 output, is a unit too: the script that specifies it.
+`owns` in `conformance/suites.tsv` lets that unit create the module and change `main.rs` or
+`repository.rs`. `make next` hides scripts whose modules another claimed script may write.
+
 ## What the score means
 
 | File | Meaning | May change |
 |---|---|---|
-| `conformance/suites.tsv` | lane, surface row and disposition of every upstream script | with a reason |
+| `conformance/suites.tsv` | lane, surface row and disposition of every upstream script; `owns` gives a script's unit modules or files that no command has | with a reason |
 | `conformance/commands.tsv` | commands, dependencies and exclusive modules | freely |
 | `conformance/modules.tsv` | the one home, sources and contents of each shared concept | freely |
 | `conformance/baseline/` | cases the oracle passes twice, once directly and once through the router | `conform baseline` |

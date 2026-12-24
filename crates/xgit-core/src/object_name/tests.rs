@@ -238,6 +238,14 @@ fn an_earlier_branch_can_be_named_by_its_count() {
 }
 
 #[test]
+fn a_branch_name_that_expands_to_itself_is_refused() {
+    let history = History::new("branch-loop", HashKind::Sha1);
+    let id = history.commits[0];
+    history.fixture.file("logs/HEAD", format!("{id} {id} A <a@x> 20 +0000\tcheckout: moving from @{{-1}} to x\n"));
+    assert!(branch_ref(Some(&history.fixture.refs()), b"@{-1}x").is_err());
+}
+
+#[test]
 fn short_ids_use_the_hint_and_list_the_candidates() {
     let hash = HashKind::Sha1;
     let history = History::new("names-short", hash);

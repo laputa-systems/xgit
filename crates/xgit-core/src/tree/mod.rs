@@ -1,6 +1,8 @@
 //! Tree objects: file modes, entries in upstream order, and finding a path below a tree.
 
 mod find;
+mod mktree;
+mod walk;
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -11,6 +13,10 @@ use crate::{Error, Result};
 
 #[doc(inline)]
 pub use find::{find, find_following_symlinks, Located, Outcome};
+#[doc(inline)]
+pub use mktree::{object_type, parse_ls_tree_entry, serialize_tree, TreeEntry};
+#[doc(inline)]
+pub use walk::{read_tree, Visit};
 
 /// A file mode as trees and the index store it. Prints as six octal digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
