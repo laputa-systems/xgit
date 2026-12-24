@@ -28,6 +28,8 @@ pub(super) struct How {
     pub hint: Hint,
     /// Leave out warnings about ambiguity.
     pub quiet: bool,
+    /// Accept ids in the repository's other hash.
+    pub any_hash: bool,
 }
 
 /// What the braces of `^{...}` ask for.
@@ -61,7 +63,7 @@ impl ObjectNames<'_> {
             let Some(count) = count.filter(|count| i32::try_from(*count).is_ok()) else {
                 return Ok(Lookup::Missing);
             };
-            return if *mark == b'^' { self.parent(base, count) } else { self.ancestor(base, count) };
+            return if *mark == b'^' { self.parent(base, count, how) } else { self.ancestor(base, count, how) };
         }
         if let Some(oid) = self.peeled(name, how)? {
             return Ok(Lookup::Found(oid));
@@ -70,7 +72,7 @@ impl ObjectNames<'_> {
             return Ok(Lookup::Found(oid));
         }
         if let Some(short) = described_id(name) {
-            let commit = How { hint: Hint::Commit, quiet: true };
+            let commit = How { hint: Hint::Commit, quiet: true, ..how };
             if let found @ Lookup::Found(_) = self.short_id(short, commit)? {
                 return Ok(found);
             }
@@ -79,8 +81,8 @@ impl ObjectNames<'_> {
     }
 
     /// `base^count`. The count 0 means the commit itself.
-    fn parent(&self, base: &[u8], count: u32) -> Result<Lookup> {
-        let (oid, commit) = match self.committish(base)? {
+    fn parent(&self, base: &[u8], count: u32, how: How) -> Result<Lookup> {
+        let (oid, commit) = match self.committish(base, how)? {
             Ok(found) => found,
             Err(failed) => return Ok(failed),
         };
@@ -89,8 +91,8 @@ impl ObjectNames<'_> {
     }
 
     /// `base~count`.
-    fn ancestor(&self, base: &[u8], count: u32) -> Result<Lookup> {
-        let (mut oid, mut commit) = match self.committish(base)? {
+    fn ancestor(&self, base: &[u8], count: u32, how: How) -> Result<Lookup> {
+        let (mut oid, mut commit) = match self.committish(base, how)? {
             Ok(found) => found,
             Err(failed) => return Ok(failed),
         };
@@ -105,8 +107,8 @@ impl ObjectNames<'_> {
         Ok(Lookup::Found(oid))
     }
 
-    fn committish(&self, name: &[u8]) -> Result<std::result::Result<(Oid, Commit), Lookup>> {
-        let oid = match self.revision(name, How { hint: Hint::Committish, quiet: false })? {
+    fn committish(&self, name: &[u8], how: How) -> Result<std::result::Result<(Oid, Commit), Lookup>> {
+        let oid = match self.revision(name, How { hint: Hint::Committish, quiet: false, ..how })? {
             Lookup::Found(oid) => oid,
             failed => return Ok(Err(failed)),
         };
@@ -236,7 +238,7 @@ impl ObjectNames<'_> {
         };
         let Some((full, oid)) = found.first() else { return Ok(None) };
         if self.warns_about_refs()? && !how.quiet {
-            let quiet = How { hint: Hint::Any, quiet: true };
+            let quiet = How { hint: Hint::Any, quiet: true, any_hash: false };
             if found.len() > 1 || matches!(self.short_id(split.name, quiet)?, Lookup::Found(_)) {
                 let text = message([&"refname '" as _, &split.name as _, &"' is ambiguous." as _]);
                 self.refs.notices().warning(text);

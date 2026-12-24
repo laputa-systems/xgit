@@ -1,6 +1,6 @@
 use crate::object::ObjectKind;
 use crate::odb::{Odb, ReadResult};
-use crate::oid::Oid;
+use crate::oid::{HashKind, Oid};
 
 use super::{entries, Entry, Mode};
 
@@ -39,7 +39,7 @@ pub fn find(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult<Option<Located>> {
         if path.is_empty() {
             return Ok(Some(Located { oid: root, mode: None }));
         }
-        let Some((entry, rest)) = step(&object.data, path, odb)? else { return Ok(None) };
+        let Some((entry, rest)) = step(&object.data, path, root.kind())? else { return Ok(None) };
         match rest {
             None | Some(b"") => return Ok(Some(Located { oid: entry.oid, mode: Some(entry.mode) })),
             Some(rest) => (current, path) = (entry.oid, rest),
@@ -53,14 +53,14 @@ pub fn find(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult<Option<Located>> {
 fn step<'t, 'p>(
     data: &'t [u8],
     path: &'p [u8],
-    odb: &Odb,
+    hash: HashKind,
 ) -> ReadResult<Option<(Entry<'t>, Option<&'p [u8]>)>> {
     let end = path.iter().position(|&byte| byte == b'/');
     let (name, rest) = match end {
         Some(end) => (&path[..end], Some(&path[end + 1..])),
         None => (path, None),
     };
-    for entry in entries(data, odb.hash()) {
+    for entry in entries(data, hash) {
         let entry = entry?;
         if entry.name == name {
             return Ok((rest.is_none() || entry.mode.is_directory()).then_some((entry, rest)));
@@ -95,7 +95,7 @@ pub fn find_following_symlinks(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult
             continue;
         }
         let mut found = None;
-        for entry in entries(data, odb.hash()) {
+        for entry in entries(data, current.kind()) {
             let entry = entry?;
             if entry.name == &path[..end] {
                 found = Some((entry.oid, entry.mode));
@@ -138,7 +138,6 @@ pub fn find_following_symlinks(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult
 mod tests {
     use crate::odb::tests::Fixture;
     use crate::odb::ReadError;
-    use crate::oid::HashKind;
 
     use super::*;
 

@@ -7,6 +7,7 @@ use std::io::{self, Read, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::compat_object::{self, Publishing};
 use crate::config::{Config, Entry};
 use crate::durability::{Component, Durability};
 use crate::environment::Environment;
@@ -27,35 +28,71 @@ pub struct Writer<'a> {
     level: i32,
     durability: Durability,
     placement: Placement,
+    publishing: Publishing,
 }
 
 impl<'a> Writer<'a> {
     pub fn open(odb: &'a Odb, config: &Config, environment: &Environment) -> Result<Self> {
+        let durability = Durability::from_config(config, environment, odb.notices())?;
         Ok(Self {
             odb,
             level: compression_level(config)?,
-            durability: Durability::from_config(config, environment, odb.notices())?,
+            durability,
             placement: Placement::from_config(config)?,
+            publishing: Publishing::from_config(config, durability)?,
         })
     }
 
     /// Stores an object and returns its id. One that is already there, loose or packed, only
     /// has its file's time renewed, which keeps a concurrent `gc` from pruning it.
     ///
+    /// Where objects also have an id in another hash, that id is recorded after the object is
+    /// stored. An interruption between the two is repaired when the object is written again.
+    /// Nothing is stored when the object refers to one whose other id is not known.
+    ///
     /// When the object cannot be added, the reason goes to the notices of the database and the
     /// result is `failure`: upstream callers each end with a message of their own.
     pub fn write(&self, kind: ObjectKind, data: &[u8], failure: impl FnOnce() -> Error) -> Result<Oid> {
         let oid = object::hash_object(self.odb.hash(), kind, data)?;
-        if self.odb.freshen(&oid) {
-            return Ok(oid);
-        }
-        match self.store(kind, data, oid) {
+        let written = if self.odb.freshen(&oid) {
+            self.repair_mapping(kind, data, oid)
+        } else {
+            self.store_and_map(kind, data, oid)
+        };
+        match written {
             Ok(()) => Ok(oid),
             Err(Error::Failed { message, .. }) => {
                 self.odb.notices().error(message);
                 Err(failure())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    fn store_and_map(&self, kind: ObjectKind, data: &[u8], oid: Oid) -> Result<()> {
+        let Some(mapping) = self.odb.mapping() else { return self.store(kind, data, oid) };
+        let compat = mapping.compat_id(kind, data).map_err(|error| match error {
+            Error::Failed { message, .. } => {
+                self.odb.notices().error(message);
+                Error::Fatal(compat_object::failure(self.odb.hash(), mapping.compat()))
+            }
+            error => error,
+        })?;
+        mapping.check()?;
+        self.store(kind, data, oid)?;
+        mapping.add(oid, compat, self.publishing)
+    }
+
+    /// Records the other id of a stored object if it has none yet. Like upstream, accepts an
+    /// object that cannot have one, because it refers to an object without one.
+    fn repair_mapping(&self, kind: ObjectKind, data: &[u8], oid: Oid) -> Result<()> {
+        let Some(mapping) = self.odb.mapping() else { return Ok(()) };
+        if mapping.translate(&oid, mapping.compat()).is_some() {
+            return Ok(());
+        }
+        match mapping.compat_id(kind, data) {
+            Ok(compat) => mapping.add(oid, compat, self.publishing),
+            Err(_) => Ok(()),
         }
     }
 

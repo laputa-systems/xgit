@@ -59,6 +59,7 @@ impl Fixture {
                 precious_objects: false,
                 partial_clone: None,
                 relative_worktrees: false,
+                compat: None,
             },
             config: Config::default(),
             setup: SetupPaths {

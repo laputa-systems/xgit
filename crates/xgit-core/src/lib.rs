@@ -7,6 +7,7 @@
 pub mod attributes;
 pub mod color;
 pub mod commit_object;
+pub mod compat_object;
 pub mod config;
 pub mod convert;
 pub mod date;

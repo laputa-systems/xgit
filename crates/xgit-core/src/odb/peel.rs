@@ -74,7 +74,7 @@ impl Odb {
                 ObjectKind::Tag => b"object ",
                 ObjectKind::Tree | ObjectKind::Blob => return Ok(None),
             };
-            let next = id_line(&object.data, key, self.hash()).and_then(|(oid, _)| oid);
+            let next = id_line(&object.data, key, current.kind()).and_then(|(oid, _)| oid);
             current = next.ok_or_else(|| {
                 self.damaged(Error::fatal(format!("bogus {} object {current}", object.kind.name())))
             })?;

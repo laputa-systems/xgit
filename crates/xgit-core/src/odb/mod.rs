@@ -14,6 +14,7 @@ mod stores;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::compat_object::{self, Mapping};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::object::{self, ObjectKind};
@@ -140,6 +141,8 @@ pub enum Order {
 /// The object database of one repository.
 pub struct Odb {
     hash: HashKind,
+    /// Set when every object also has an id in another hash.
+    mapping: Option<Mapping>,
     stores: Vec<Store>,
     replacements: Replacements,
     notices: Notices,
@@ -173,7 +176,7 @@ impl Odb {
             Some(path) => PathBuf::from(path),
             None => display(&repository.common_dir, directory).join("objects"),
         };
-        let stores = alternates::directories(&objects, repository, environment, directory, &notices)?
+        let stores: Vec<Store> = alternates::directories(&objects, repository, environment, directory, &notices)?
             .into_iter()
             .enumerate()
             .map(|(index, path)| {
@@ -181,9 +184,14 @@ impl Odb {
                 Store::new(path, shown, repository.format.hash, notices.clone())
             })
             .collect();
+        let directories = stores.iter().map(|store| (store.path.as_path(), store.display.as_path()));
+        let mapping = match repository.format.compat {
+            Some(compat) => Some(Mapping::new(repository.format.hash, compat, directories, notices.clone())?),
+            None => None,
+        };
         let replacements = Replacements::load(repository, environment, refs)?;
         let promised = repository.format.partial_clone.is_some() || has_promisor_remote(repository)?;
-        Ok(Self { hash: repository.format.hash, stores, replacements, notices, promised })
+        Ok(Self { hash: repository.format.hash, mapping, stores, replacements, notices, promised })
     }
 
     /// The same database with every object as it is stored.
@@ -193,6 +201,24 @@ impl Odb {
 
     pub fn hash(&self) -> HashKind {
         self.hash
+    }
+
+    /// The other hash in which every object also has an id. Lookups and reads accept such an id;
+    /// what they return about the object is then in that hash too.
+    pub fn compat(&self) -> Option<HashKind> {
+        self.mapping.as_ref().map(Mapping::compat)
+    }
+
+    /// The id in the hash `to` of the object that `oid` names. `None` when it is not known.
+    pub fn translate(&self, oid: &Oid, to: HashKind) -> Option<Oid> {
+        match &self.mapping {
+            Some(mapping) => mapping.translate(oid, to),
+            None => (oid.kind() == to).then_some(*oid),
+        }
+    }
+
+    pub(crate) fn mapping(&self) -> Option<&Mapping> {
+        self.mapping.as_ref()
     }
 
     pub fn notices(&self) -> &Notices {
@@ -206,46 +232,59 @@ impl Odb {
 
     /// Whether some store has the object. Neither replacements nor the content matter.
     pub fn exists(&self, oid: &Oid) -> ReadResult<bool> {
+        let Some(oid) = &self.stored_id(oid) else { return Ok(false) };
         if self.is_built_in(oid) {
             return Ok(true);
         }
         Ok(self.search(oid, |store| store.contains(oid))?.is_some())
     }
 
-    /// The object's type and size, without reading its content.
+    /// The object's type and size. The content is read only when its size depends on the hash
+    /// of the id.
     pub fn info(&self, oid: &Oid) -> ReadResult<Option<Info>> {
-        let oid = &self.replacement(oid)?;
-        if self.is_built_in(oid) {
+        let Some(stored) = self.stored_id(oid) else { return Ok(None) };
+        let stored = &self.replacements.resolve(&stored)?;
+        if self.is_built_in(stored) {
             return Ok(Some(Info { kind: ObjectKind::Tree, size: 0 }));
         }
-        let found = self.search(oid, |store| store.info(oid, &|base| self.read_stored(base)))?;
-        self.or_promised(oid, found)
+        let found = self.search(stored, |store| store.info(stored, &|base| self.read_stored(base)))?;
+        if oid.kind() != self.hash && found.is_some_and(|info| info.kind != ObjectKind::Blob) {
+            let converted = self.read(oid)?;
+            return Ok(converted.map(|object| Info { kind: object.kind, size: object.data.len() as u64 }));
+        }
+        self.or_promised(stored, found)
     }
 
+    /// `None` also when the base of a delta has no known id in the hash of `oid`.
     pub fn storage(&self, oid: &Oid) -> ReadResult<Option<Storage>> {
-        let oid = &self.replacement(oid)?;
-        if self.is_built_in(oid) {
+        let Some(stored) = self.stored_id(oid) else { return Ok(None) };
+        let stored = &self.replacements.resolve(&stored)?;
+        if self.is_built_in(stored) {
             return Ok(Some(Storage { size: 0, delta_base: None }));
         }
-        let found = self.search(oid, |store| store.storage(oid))?;
-        self.or_promised(oid, found)
+        let found = self.or_promised(stored, self.search(stored, |store| store.storage(stored))?)?;
+        let Some(Storage { size, delta_base: Some(base) }) = found else { return Ok(found) };
+        let base = self.translate(&base, oid.kind());
+        Ok(base.map(|base| Storage { size, delta_base: Some(base) }))
     }
 
     /// Reads a whole object. The content is not hashed again; see [`Self::read_verified`].
     pub fn read(&self, oid: &Oid) -> ReadResult<Option<Object>> {
-        let stored = self.replacement(oid)?;
+        let Some(original) = self.stored_id(oid) else { return Ok(None) };
+        let stored = self.replacements.resolve(&original)?;
         let found = self.read_stored(&stored)?;
-        if found.is_none() && stored != *oid {
+        if found.is_none() && stored != original {
             return Err(Error::fatal(format!("replacement {stored} not found for {oid}")).into());
         }
-        self.or_promised(&stored, found)
+        let Some(object) = self.or_promised(&stored, found)? else { return Ok(None) };
+        self.in_hash(oid.kind(), object).map(Some)
     }
 
     /// Reads an object and checks that its content has the id it is stored under.
     pub fn read_verified(&self, oid: &Oid) -> ReadResult<Option<Object>> {
         let Some(object) = self.read(oid)? else { return Ok(None) };
         let stored = self.replacement(oid)?;
-        if object::hash_object(self.hash, object.kind, &object.data)? != stored {
+        if object::hash_object(oid.kind(), object.kind, &object.data)? != stored {
             return Err(self.damaged(Error::fatal(format!("hash mismatch {stored}"))));
         }
         Ok(Some(object))
@@ -253,11 +292,16 @@ impl Odb {
 
     /// The object that is read in place of `oid`, usually `oid` itself.
     pub fn replacement(&self, oid: &Oid) -> crate::Result<Oid> {
-        self.replacements.resolve(oid)
+        let Some(stored) = self.stored_id(oid) else { return Ok(*oid) };
+        let replacement = self.replacements.resolve(&stored)?;
+        Ok(self.translate(&replacement, oid.kind()).unwrap_or(*oid))
     }
 
     /// Every stored id that starts with `prefix`, sorted, each once.
     pub fn with_prefix(&self, prefix: &OidPrefix) -> ReadResult<Vec<Oid>> {
+        if let Some(mapping) = self.mapping_of(prefix.low()) {
+            return Ok(mapping.with_prefix(prefix));
+        }
         let mut found = Vec::new();
         for store in &self.stores {
             store.with_prefix(prefix, &mut found)?;
@@ -299,12 +343,13 @@ impl Odb {
 
     /// The fewest hex digits, at least `least`, that name `oid` and no other stored object.
     pub fn unique_digits(&self, oid: &Oid, least: usize) -> ReadResult<usize> {
-        if least == 0 || least >= self.hash.hex_len() {
-            return Ok(self.hash.hex_len());
+        let full = oid.kind().hex_len();
+        if least == 0 || least >= full {
+            return Ok(full);
         }
         let near = self.with_prefix(&OidPrefix::of(oid, least))?;
         let shared = near.iter().filter(|other| *other != oid).map(|other| packidx::common_digits(oid, other));
-        Ok(shared.map(|digits| digits + 1).max().unwrap_or(0).max(least).min(self.hash.hex_len()))
+        Ok(shared.map(|digits| digits + 1).max().unwrap_or(0).max(least).min(full))
     }
 
     /// Visits every entry in the primary object directory's fan-out tree: a valid loose
@@ -358,6 +403,34 @@ impl Odb {
     /// The alternate object directories in search order, after the primary one.
     pub fn alternates(&self) -> impl Iterator<Item = &Path> {
         self.stores.iter().skip(1).map(|store| store.display.as_path())
+    }
+
+    /// The mapping, when `oid` is not in the hash that objects are stored under.
+    fn mapping_of(&self, oid: &Oid) -> Option<&Mapping> {
+        self.mapping.as_ref().filter(|mapping| mapping.compat() == oid.kind())
+    }
+
+    /// The id that the object is stored under. `None` when that is not known.
+    fn stored_id(&self, oid: &Oid) -> Option<Oid> {
+        match self.mapping_of(oid) {
+            Some(mapping) => mapping.translate(oid, self.hash),
+            None => Some(*oid),
+        }
+    }
+
+    /// Gives a stored object the content that it has in the hash `to`.
+    fn in_hash(&self, to: HashKind, object: Object) -> ReadResult<Object> {
+        if to == self.hash {
+            return Ok(object);
+        }
+        let known = |oid: &Oid| self.translate(oid, to);
+        match compat_object::convert(object.kind, &object.data, self.hash, to, &known) {
+            Ok(data) => Ok(Object { kind: object.kind, data: data.into_owned() }),
+            Err(problem) => {
+                self.notices.report(problem);
+                Err(ReadError::Corrupt(compat_object::failure(self.hash, to)))
+            }
+        }
     }
 
     fn read_stored(&self, oid: &Oid) -> ReadResult<Option<Object>> {

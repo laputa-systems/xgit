@@ -17,7 +17,7 @@ use super::{Entry, Origin, Scope, canonical_key, split_key};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::object::ObjectKind;
-use crate::object_name::{Answer, Hint, ObjectNames, Options};
+use crate::object_name::{Answer, ObjectNames, Options};
 use crate::odb::{Notices, Odb};
 use crate::refs::{Refs, Target};
 use crate::repository::{RepositoryView, SetupPaths};
@@ -516,7 +516,7 @@ impl Pass<'_, '_> {
         let refs = Refs::open(repository)?;
         let odb = Odb::open(repository, environment, directory, &refs)?;
         let names = ObjectNames::new(repository, environment, directory, &refs, &odb);
-        let options = Options { hint: Hint::Any, follow_symlinks: false, require_path: false, explain: false };
+        let options = Options::default();
         let answer = names.resolve(name, &options);
         let object = match &answer {
             Ok(Answer::Found(named)) => Some(odb.read(&named.oid).map_err(Error::from)?),

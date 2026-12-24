@@ -26,6 +26,8 @@ pub enum RefFormat {
 pub struct Format {
     pub version: i64,
     pub hash: HashKind,
+    /// `extensions.compatObjectFormat`: the other hash, in which every object also has an id.
+    pub compat: Option<HashKind>,
     pub refs: RefFormat,
     /// `extensions.worktreeConfig`: each worktree also reads `config.worktree`.
     pub worktree_config: bool,
@@ -440,6 +442,7 @@ impl Format {
         let unversioned = Self {
             version: 0,
             hash: HashKind::Sha1,
+            compat: None,
             refs: RefFormat::Files,
             worktree_config: false,
             precious_objects: false,
@@ -501,11 +504,13 @@ impl Format {
                 &needs_v1,
             );
         }
-        Ok(match missing {
-            Some(name) => Verdict::Unsupported {
-                reason: Error::Unsupported(message([&"repository extension " as _, &name as _])),
-                worktree_config: format.worktree_config,
-            },
+        let same = format.compat.filter(|&compat| compat == format.hash).map(|hash| {
+            let name = hash.name();
+            Error::unsupported(format!("extensions.compatObjectFormat = {name} in a repository that uses {name}"))
+        });
+        let missing = missing.map(|name| Error::Unsupported(message([&"repository extension " as _, &name as _])));
+        Ok(match missing.or(same) {
+            Some(reason) => Verdict::Unsupported { reason, worktree_config: format.worktree_config },
             None => Verdict::Supported(format),
         })
     }
@@ -535,8 +540,7 @@ impl Format {
             }
             b"compatobjectformat" => {
                 let value = entry.string()?;
-                HashKind::from_name(value).ok_or_else(|| invalid(value))?;
-                return Ok(Extension::Missing);
+                self.compat = Some(HashKind::from_name(value).ok_or_else(|| invalid(value))?);
             }
             b"objectstorage" => {
                 let value = entry.string()?;
@@ -845,6 +849,23 @@ mod tests {
         let repository = found(&isolated(), &fixture.path("work"));
         assert_eq!((repository.format.hash, repository.format.refs), (HashKind::Sha256, RefFormat::Reftable));
 
+        for (hash, other) in [(HashKind::Sha1, HashKind::Sha256), (HashKind::Sha256, HashKind::Sha1)] {
+            let settings = |compat: HashKind| {
+                format!("{v1}compatobjectformat = {}\nobjectformat = {}\n[a]\nb = 1\n", compat.name(), hash.name())
+            };
+            let fixture = Fixture::new("compat", &settings(other));
+            let format = found(&isolated(), &fixture.path("work")).format;
+            assert_eq!((format.hash, format.compat), (hash, Some(other)));
+
+            let fixture = Fixture::new("compat-same", &settings(hash));
+            let error = Repository::discover(&isolated(), &fixture.path("work")).unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
+            let notices = Notices::default();
+            let repository = RepositoryForConfig::discover(&isolated(), &fixture.path("work"), &notices);
+            let config = repository.unwrap().unwrap().config(&isolated()).unwrap();
+            assert_eq!(config.integer("a.b"), Ok(Some(1)));
+        }
+
         let fixture = Fixture::new("unknown", &format!("{v1}novel = 1\n"));
         let error = Repository::discover(&isolated(), &fixture.path("work")).unwrap_err();
         assert_eq!(error, Error::fatal("unknown repository extension found:\n\tnovel"));
@@ -866,7 +887,6 @@ mod tests {
             RepositoryForConfig::discover(&environment, &fixture.path("work"), notices)
         };
         for extension in [
-            "compatobjectformat = sha256",
             "objectstorage = files",
             "submodulepathconfig = true",
             "refstorage = files://elsewhere",

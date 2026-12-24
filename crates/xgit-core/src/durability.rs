@@ -99,7 +99,7 @@ impl Durability {
         file.sync_all()
     }
 
-    fn covers(self, component: Component) -> bool {
+    pub(crate) fn covers(self, component: Component) -> bool {
         self.components & component as u8 != 0
     }
 }

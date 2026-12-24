@@ -573,7 +573,7 @@ impl Session<'_> {
     }
 
     fn resolve_one(&self, name: &[u8], require_path: bool) -> Result<Named> {
-        match self.names.resolve(name, &Options { explain: true, require_path, ..Options::default() })? {
+        match self.names.resolve(name, &Options { explain: true, require_path, any_hash: true, ..Options::default() })? {
             Answer::Found(named) => Ok(named),
             _ => Err(not_a_name(name)),
         }
@@ -618,7 +618,7 @@ impl Session<'_> {
             return self.write(&content);
         }
         let quote_path = self.repository.config.flag("core.quotepath")?.unwrap_or(true);
-        for entry in tree::entries(&object.data, self.odb.hash()) {
+        for entry in tree::entries(&object.data, oid.kind()) {
             let entry = entry?;
             let mut line = format!("{} {} {}\t", entry.mode, entry.mode.object_kind().name(), entry.oid).into_bytes();
             quote::quote_c_style(entry.name, quote_path, &mut line);
@@ -739,7 +739,7 @@ impl Session<'_> {
     }
 
     fn batch_name(&mut self, batch: &Batch, name: &[u8], rest: Option<&[u8]>, contents: bool) -> Result<()> {
-        let options = Options { follow_symlinks: batch.follow_symlinks, ..Options::default() };
+        let options = Options { follow_symlinks: batch.follow_symlinks, any_hash: true, ..Options::default() };
         match self.names.resolve(name, &options)? {
             Answer::Found(named) => {
                 let row = Row { oid: named.oid, mode: named.mode, rest, info: None, storage: None };

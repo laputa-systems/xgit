@@ -214,7 +214,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let names = ObjectNames::new(&repository, environment, &directory, &refs, &odb);
 
     let treeish = parsed.arguments[0].as_bytes();
-    let oid = match names.resolve(treeish, &object_name::Options::default())? {
+    let options = object_name::Options { any_hash: true, ..Default::default() };
+    let oid = match names.resolve(treeish, &options)? {
         Answer::Found(named) => named.oid,
         _ => return Err(Error::Fatal(message([&"Not a valid object name " as _, &treeish as _]))),
     };
