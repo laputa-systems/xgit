@@ -25,6 +25,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Streaming of blobs that do not fit in memory: t1050 1, and index-pack when it compares a large blob with the copy it has.
 - Fetching a missing object from the promisor remote. xgit refuses, which ends t5702 at case 37 and hides the 52 cases after it. It needs `fetch`.
 - `extensions.objectStorage` (t5601 20, 21, 25 and 26): xgit refuses such repositories.
+- `--git-completion-helper`, which shell completion asks of every command (t9902, conditional). It belongs in `options.rs`, once for all.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
 
 **Decisions for the owner:**
