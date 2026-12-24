@@ -43,9 +43,8 @@ pub use error::{Error, Result};
 pub const COMPATIBLE_WITH: &str = "2.98.0";
 
 /// What `git version` prints after its first two words. Upstream `git_version_string`, which is
-/// also the default signature of patches and the version in traces, so it must parse as the
-/// upstream release; xgit's own version is reported separately in `--build-options`.
-pub const VERSION: &str = COMPATIBLE_WITH;
+/// also the default signature of patches and the version in traces.
+pub const VERSION: &str = concat!("2.98.0 (xgit ", env!("CARGO_PKG_VERSION"), ")");
 
 /// Whether this is the Git 3.0 preview. Upstream decides the same way, when it is compiled:
 /// `#ifdef WITH_BREAKING_CHANGES` becomes `if BREAKING_CHANGES`.
