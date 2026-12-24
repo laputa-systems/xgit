@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use xgit_core::config::Config;
 use xgit_core::environment::Environment;
 use xgit_core::error::errno_text;
-use xgit_core::repository::{Discovery, Repository};
+use xgit_core::odb::Notices;
+use xgit_core::repository::{Discovery, Repository, RepositoryForConfig};
 use xgit_core::{Error, Result};
 
 /// Everything one invocation may use. There is no global state beside it.
@@ -45,6 +46,11 @@ impl<'a> Context<'a> {
             Discovery::Found(repository) => Ok(Some(repository)),
             Discovery::NotFound(_) => Ok(None),
         }
+    }
+
+    /// For `git config` alone, see [`RepositoryForConfig`].
+    pub fn repository_for_config(&self, notices: &Notices) -> Result<Option<RepositoryForConfig>> {
+        RepositoryForConfig::discover(&self.environment, self.directory()?, notices)
     }
 
     /// The settings in effect, with or without a repository.

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use crate::environment::Environment;
 use crate::error::message;
-use crate::repository::Repository;
+use crate::repository::{Repository, RepositoryView};
 use crate::{Error, Result};
 
 mod expiry;
@@ -83,7 +83,7 @@ pub struct Config {
 
 impl Config {
     /// All scopes, with includes. Upstream `repo_read_config`.
-    pub fn load(environment: &Environment, repository: Option<&Repository>) -> Result<Self> {
+    pub fn load(environment: &Environment, repository: Option<RepositoryView<'_>>) -> Result<Self> {
         let mut config = Self::default();
         match config.collect(&Reader::new(environment, repository))? {
             Outcome::Complete => Ok(config),

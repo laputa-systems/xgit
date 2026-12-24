@@ -5,11 +5,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use xgit_core::config::{
-    Reader, Scope, Source, WriteOptions, global_config_file, normalize_path, system_config_path,
+    Config, Reader, Scope, Source, global_config_file, normalize_path, system_config_path,
 };
 use xgit_core::environment::Environment;
 use xgit_core::odb::Notices;
-use xgit_core::repository::Repository;
+use xgit_core::repository::{RepositoryForConfig, RepositoryView};
 use xgit_core::{Error, Result};
 
 use super::options::{Settings, misuse};
@@ -24,7 +24,7 @@ enum Target {
 
 /// Upstream `struct config_location_options` after `location_options_init`.
 pub struct Location {
-    repository: Option<Repository>,
+    repository: Option<RepositoryForConfig>,
     /// What file names start from.
     directory: PathBuf,
     target: Target,
@@ -59,12 +59,13 @@ impl Location {
         if chosen.into_iter().filter(|&chosen| chosen).count() > 1 {
             return Err(misuse("only one config file at a time"));
         }
-        let repository = context.repository_if_any()?;
+        let repository = context.repository_for_config(notices)?;
+        let view = repository.as_ref().map(RepositoryForConfig::view);
         let current = context.directory()?;
-        let directory = repository.as_ref().map_or(current, |repository| &repository.setup.directory).to_owned();
+        let directory = view.map_or(current, |repository| &repository.setup.directory).to_owned();
         let needs_repository = |option: &str| {
             let outside = || Error::fatal(format!("{option} can only be used inside a git repository"));
-            repository.as_ref().ok_or_else(outside)
+            view.ok_or_else(outside)
         };
         let target = if settings.global {
             let name = global_config_file(environment, notices).ok_or_else(|| Error::fatal("$HOME not set"))?;
@@ -91,7 +92,7 @@ impl Location {
     }
 
     pub fn reader<'a>(&'a self, environment: &'a Environment) -> Reader<'a> {
-        let mut reader = Reader::new(environment, self.repository.as_ref());
+        let mut reader = Reader::new(environment, self.repository.as_ref().map(RepositoryForConfig::view));
         reader.directory = &self.directory;
         reader.includes = self.includes;
         reader.source = match &self.target {
@@ -122,7 +123,7 @@ impl Location {
         }
         let name = match (&self.target, &self.repository, purpose) {
             (Target::File { name, .. }, _, _) => name.clone(),
-            (Target::AllScopes, Some(repository), _) => repository.setup.config(),
+            (Target::AllScopes, Some(repository), _) => repository.view().setup.config(),
             (Target::AllScopes, None, _) => return Err(Error::fatal("not in a git directory")),
             (Target::Stdin, _, Purpose::Write) => return Err(Error::fatal("writing to stdin is not supported")),
             (Target::Stdin, _, Purpose::Edit) => return Err(Error::fatal("editing stdin is not supported")),
@@ -134,16 +135,17 @@ impl Location {
         Ok(File { path: self.directory.join(&name), name })
     }
 
-    pub fn write_options(&self, context: &Context<'_>) -> Result<WriteOptions> {
+    /// The settings in effect, whatever was chosen.
+    pub fn effective_config(&self, environment: &Environment) -> Result<Config> {
         match &self.repository {
-            Some(repository) => WriteOptions::new(&context.environment, &repository.config),
-            None => WriteOptions::new(&context.environment, &context.config()?),
+            Some(repository) => repository.config(environment),
+            None => Config::load(environment, None),
         }
     }
 }
 
-fn worktree_file(repository: &Repository) -> Result<PathBuf> {
-    if repository.format.worktree_config {
+fn worktree_file(repository: RepositoryView<'_>) -> Result<PathBuf> {
+    if repository.worktree_config {
         return Ok(repository.setup.worktree_config());
     }
     if has_linked_worktrees(repository) {
@@ -158,7 +160,7 @@ fn worktree_file(repository: &Repository) -> Result<PathBuf> {
 
 /// Whether upstream `get_worktrees` lists more than the main worktree: it skips an entry whose
 /// `gitdir` file is missing or empty.
-fn has_linked_worktrees(repository: &Repository) -> bool {
+fn has_linked_worktrees(repository: RepositoryView<'_>) -> bool {
     let Ok(entries) = fs::read_dir(repository.common_dir.join("worktrees")) else { return false };
     entries.flatten().any(|entry| fs::read(entry.path().join("gitdir")).is_ok_and(|text| !text.is_empty()))
 }

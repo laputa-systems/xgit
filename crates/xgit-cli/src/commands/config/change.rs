@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::config::{
-    self, Change, NOTHING_SET, Pattern, ValueType, canonical_key, normalize_value, prepare_comment,
+    self, Change, NOTHING_SET, Pattern, ValueType, WriteOptions, canonical_key, normalize_value, prepare_comment,
 };
 use xgit_core::error::message;
 use xgit_core::odb::Notices;
@@ -27,8 +27,13 @@ impl<'a, 'c> Changer<'a, 'c> {
         Ok(Self { context, notices, location, file: location.file(Purpose::Write)? })
     }
 
+    fn options(&self) -> Result<WriteOptions> {
+        let environment = &self.context.environment;
+        WriteOptions::new(environment, &self.location.effective_config(environment)?)
+    }
+
     pub fn apply(&self, change: &Change<'_>) -> Result<u8> {
-        let options = self.location.write_options(self.context)?;
+        let options = self.options()?;
         config::set_multivar(&self.file.path, &self.file.name, change, options, self.notices)?;
         Ok(0)
     }
@@ -52,7 +57,7 @@ impl<'a, 'c> Changer<'a, 'c> {
 
     /// Renames a section, or removes it without a `new_name`.
     pub fn rename_section(&self, old_name: &OsStr, new_name: Option<&OsStr>) -> Result<u8> {
-        let options = self.location.write_options(self.context)?;
+        let options = self.options()?;
         let File { path, name } = &self.file;
         let new_name = new_name.map(OsStr::as_bytes);
         match config::rename_section(path, name, old_name.as_bytes(), new_name, options, self.notices)? {

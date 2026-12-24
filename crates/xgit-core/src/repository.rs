@@ -5,7 +5,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, Entry, Scope};
+use crate::config::{Config, Entry, Origin, Scope};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::odb::Notices;
@@ -117,16 +117,16 @@ impl Repository {
         let common_dir = if is_shared { common_dir } else { git_dir.clone() };
         let setup = SetupPaths { directory: directory.to_owned(), git_dir, common_dir };
         let layout = Config::from_named_file(environment, directory, &setup.config(), Scope::Local)?;
-        match Format::read(&layout, &setup.config()) {
-            Ok(_) => Ok(Some(setup)),
-            Err(Error::Fatal(reason)) => {
+        match Format::read(&layout)? {
+            Verdict::Supported(_) => Ok(Some(setup)),
+            Verdict::Rejected(reason) => {
                 let name = setup.git_dir.as_path();
                 let notices = Notices::default();
                 notices.warning(message([&"ignoring git dir '" as _, &name as _, &"': " as _, &reason as _]));
                 let _ = notices.write_to(&mut std::io::stderr().lock());
                 Ok(None)
             }
-            Err(error) => Err(error),
+            Verdict::Unsupported { reason, .. } => Err(reason),
         }
     }
 
@@ -212,6 +212,54 @@ impl Repository {
     }
 
     fn open(environment: &Environment, location: Location, directory: &Path) -> Result<Self> {
+        match Inspection::new(environment, location, directory)? {
+            Inspection::Accepted(place, format) => Self::load(environment, place, format?),
+            Inspection::Rejected(reason) => Err(Error::Fatal(reason)),
+        }
+    }
+
+    fn load(environment: &Environment, place: Place, format: Format) -> Result<Self> {
+        let Place { git_dir, common_dir, work_tree, setup, .. } = place;
+        let mut repository = Self { git_dir, common_dir, work_tree, format, config: Config::default(), setup };
+        repository.config = Config::load(environment, Some(RepositoryView::from(&repository)))?;
+        Ok(repository)
+    }
+
+    pub fn is_bare(&self) -> bool {
+        self.work_tree.is_none()
+    }
+
+    /// `directory` relative to the worktree root with a trailing slash, as pathspecs and
+    /// `git rev-parse --show-prefix` expect. `None` outside the worktree; empty at its root.
+    pub fn prefix(&self, directory: &Path) -> Option<OsString> {
+        let relative = directory.strip_prefix(self.work_tree.as_ref()?).ok()?;
+        let mut prefix = relative.as_os_str().as_bytes().to_vec();
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        Some(OsString::from_vec(prefix))
+    }
+}
+
+/// The parts of a repository that do not depend on how it stores objects and refs.
+#[derive(Debug)]
+struct Place {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    work_tree: Option<PathBuf>,
+    setup: SetupPaths,
+    worktree_config: bool,
+}
+
+enum Inspection {
+    /// The format is an error when upstream can use the repository but xgit cannot.
+    Accepted(Place, Result<Format>),
+    /// Upstream cannot use the repository either, for this reason.
+    Rejected(Vec<u8>),
+}
+
+impl Inspection {
+    fn new(environment: &Environment, location: Location, directory: &Path) -> Result<Self> {
         let Location { git_dir, name, root, is_explicit, work_tree: default_work_tree } = location;
         let git_dir = fs::canonicalize(&git_dir).map_err(|e| Error::io("cannot access", &git_dir, &e))?;
         let common_dir = common_dir(environment, &git_dir)?;
@@ -225,14 +273,27 @@ impl Repository {
         let early = setup_in(&root, name.clone());
         let read = |name: &Path, scope| Config::from_named_file(environment, &root, name, scope);
         let mut layout = read(&early.config(), Scope::Local)?;
-        let mut format = Format::read(&layout, &early.config())?;
-        if format.worktree_config {
+        let (format, worktree_config) = match Format::read(&layout)? {
+            Verdict::Supported(format) => {
+                let worktree_config = format.worktree_config;
+                (Ok(format), worktree_config)
+            }
+            Verdict::Unsupported { reason, worktree_config } => (Err(reason), worktree_config),
+            Verdict::Rejected(reason) => return Ok(Self::Rejected(reason)),
+        };
+        if worktree_config {
             layout.append(read(&early.worktree_config(), Scope::Worktree)?);
         }
-        format.honor_environment(environment)?;
+        let refs = ref_format_from(environment)?;
+        let format = format.and_then(|format| {
+            if environment.get("GIT_OBJECT_STORAGE_FORMAT").is_some() {
+                return Err(Error::unsupported("GIT_OBJECT_STORAGE_FORMAT"));
+            }
+            Ok(Format { refs: refs.unwrap_or(format.refs), ..format })
+        });
 
         // The shared file speaks for the main worktree only, unless each worktree has its own.
-        let applies = !is_linked || format.worktree_config;
+        let applies = !is_linked || worktree_config;
         let configured = layout.get("core.worktree").filter(|_| applies);
         let bare = applies && layout.flag("core.bare")? == Some(true);
         let work_tree = if let Some(named) = environment.get("GIT_WORK_TREE") {
@@ -260,24 +321,91 @@ impl Repository {
         } else {
             early
         };
-        let mut repository = Self { git_dir, common_dir, work_tree, format, config: Config::default(), setup };
-        repository.config = Config::load(environment, Some(&repository))?;
-        Ok(repository)
+        Ok(Self::Accepted(Place { git_dir, common_dir, work_tree, setup, worktree_config }, format))
+    }
+}
+
+/// The repository as `git config` opens it, and no other command. Where
+/// [`Repository::discover`] refuses an extension that upstream knows and xgit lacks, this
+/// still gives access to the configuration files, so that the extension can be removed. What
+/// needs objects or refs goes through [`RepositoryView::contents`], which then refuses.
+#[derive(Debug)]
+pub struct RepositoryForConfig(Access);
+
+#[derive(Debug)]
+enum Access {
+    Full(Repository),
+    FilesOnly { place: Place, reason: Error },
+}
+
+impl RepositoryForConfig {
+    /// As [`Repository::discover`], except that `None` also stands for a repository whose
+    /// version or extensions upstream rejects, which leaves a warning.
+    pub fn discover(environment: &Environment, directory: &Path, notices: &Notices) -> Result<Option<Self>> {
+        let Search::Found(location) = Repository::search(environment, directory)? else { return Ok(None) };
+        Ok(match Inspection::new(environment, location, directory)? {
+            Inspection::Accepted(place, Ok(format)) => {
+                Some(Self(Access::Full(Repository::load(environment, place, format)?)))
+            }
+            Inspection::Accepted(place, Err(reason @ Error::Unsupported(_))) => {
+                Some(Self(Access::FilesOnly { place, reason }))
+            }
+            Inspection::Accepted(_, Err(error)) => return Err(error),
+            Inspection::Rejected(reason) => {
+                notices.warning(reason);
+                None
+            }
+        })
     }
 
-    pub fn is_bare(&self) -> bool {
-        self.work_tree.is_none()
-    }
-
-    /// `directory` relative to the worktree root with a trailing slash, as pathspecs and
-    /// `git rev-parse --show-prefix` expect. `None` outside the worktree; empty at its root.
-    pub fn prefix(&self, directory: &Path) -> Option<OsString> {
-        let relative = directory.strip_prefix(self.work_tree.as_ref()?).ok()?;
-        let mut prefix = relative.as_os_str().as_bytes().to_vec();
-        if !prefix.is_empty() {
-            prefix.push(b'/');
+    pub fn view(&self) -> RepositoryView<'_> {
+        match &self.0 {
+            Access::Full(repository) => repository.into(),
+            Access::FilesOnly { place, reason } => RepositoryView {
+                setup: &place.setup,
+                common_dir: &place.common_dir,
+                work_tree: place.work_tree.as_deref(),
+                worktree_config: place.worktree_config,
+                contents: Err(reason),
+            },
         }
-        Some(OsString::from_vec(prefix))
+    }
+
+    /// The settings in effect.
+    pub fn config(&self, environment: &Environment) -> Result<Config> {
+        match &self.0 {
+            Access::Full(repository) => Ok(repository.config.clone()),
+            Access::FilesOnly { .. } => Config::load(environment, Some(self.view())),
+        }
+    }
+}
+
+/// What reading configuration needs to know of a repository.
+#[derive(Clone, Copy, Debug)]
+pub struct RepositoryView<'a> {
+    pub setup: &'a SetupPaths,
+    pub common_dir: &'a Path,
+    pub work_tree: Option<&'a Path>,
+    pub worktree_config: bool,
+    contents: Result<&'a Repository, &'a Error>,
+}
+
+impl<'a> RepositoryView<'a> {
+    /// The repository, to read objects or refs from.
+    pub(crate) fn contents(&self) -> Result<&'a Repository> {
+        self.contents.map_err(Clone::clone)
+    }
+}
+
+impl<'a> From<&'a Repository> for RepositoryView<'a> {
+    fn from(repository: &'a Repository) -> Self {
+        Self {
+            setup: &repository.setup,
+            common_dir: &repository.common_dir,
+            work_tree: repository.work_tree.as_deref(),
+            worktree_config: repository.format.worktree_config,
+            contents: Ok(repository),
+        }
     }
 }
 
@@ -289,11 +417,28 @@ pub enum Discovery {
     NotFound(Error),
 }
 
+/// What the configuration file of a repository says about its format.
+enum Verdict {
+    Supported(Format),
+    /// Upstream can use the repository, xgit cannot.
+    Unsupported { reason: Error, worktree_config: bool },
+    /// Upstream cannot use it either.
+    Rejected(Vec<u8>),
+}
+
+enum Extension {
+    Applied,
+    /// Upstream knows it, xgit does not.
+    Missing,
+    Unknown,
+}
+
 impl Format {
-    /// Reads the format and rejects every extension this implementation does not know.
-    fn read(config: &Config, file: &Path) -> Result<Self> {
-        let mut format = Self {
-            version: config.integer("core.repositoryformatversion")?.unwrap_or(0),
+    /// Reads the format and judges every extension.
+    fn read(config: &Config) -> Result<Verdict> {
+        let version = config.integer("core.repositoryformatversion")?;
+        let unversioned = Self {
+            version: 0,
             hash: HashKind::Sha1,
             refs: RefFormat::Files,
             worktree_config: false,
@@ -301,19 +446,38 @@ impl Format {
             partial_clone: None,
             relative_worktrees: false,
         };
-        if format.version > 1 {
-            let version = format.version;
-            return Err(Error::fatal(format!("Expected git repo version <= 1, found {version}")));
-        }
+        let mut format = unversioned.clone();
         let mut unknown: Vec<&[u8]> = Vec::new();
         let mut needs_v1: Vec<&[u8]> = Vec::new();
+        let mut missing = None;
         for entry in config.entries() {
             let Some(name) = entry.key.strip_prefix(b"extensions.") else { continue };
-            if !format.apply_extension(name, entry, file)? {
-                unknown.push(name);
-            } else if !matches!(name, b"noop" | b"preciousobjects" | b"partialclone" | b"worktreeconfig") {
+            match format.apply_extension(name, entry)? {
+                Extension::Applied => {}
+                Extension::Missing => missing = missing.or(Some(name)),
+                Extension::Unknown => {
+                    unknown.push(name);
+                    continue;
+                }
+            }
+            if name == b"compatobjectformat" && needs_v1.contains(&name) {
+                let first = config.get_all("extensions.compatobjectformat").next();
+                let first = first.and_then(|entry| entry.value.as_deref()).unwrap_or_default();
+                let problem = "'extensions.compatobjectformat' already specified as '";
+                return Err(bad_line(entry, message([&problem as _, &first as _, &"'" as _])));
+            }
+            if !matches!(name, b"noop" | b"preciousobjects" | b"partialclone" | b"worktreeconfig") {
                 needs_v1.push(name);
             }
+        }
+        // Upstream takes back what the extensions said when there is no version.
+        let Some(version) = version.filter(|&version| version >= 0) else {
+            return Ok(Verdict::Supported(unversioned));
+        };
+        format.version = version;
+        if version > 1 {
+            let reason = format!("Expected git repo version <= 1, found {version}");
+            return Ok(Verdict::Rejected(reason.into_bytes()));
         }
         let complaint = |one: &str, many: &str, names: &[&[u8]]| {
             let mut text = if names.len() == 1 { one } else { many }.as_bytes().to_vec();
@@ -321,36 +485,35 @@ impl Format {
                 text.extend_from_slice(b"\n\t");
                 text.extend_from_slice(name);
             }
-            Err(Error::Fatal(text))
+            Ok(Verdict::Rejected(text))
         };
-        if format.version >= 1 && !unknown.is_empty() {
+        if version >= 1 && !unknown.is_empty() {
             return complaint(
                 "unknown repository extension found:",
                 "unknown repository extensions found:",
                 &unknown,
             );
         }
-        if format.version == 0 && !needs_v1.is_empty() {
+        if version == 0 && !needs_v1.is_empty() {
             return complaint(
                 "repo version is 0, but v1-only extension found:",
                 "repo version is 0, but v1-only extensions found:",
                 &needs_v1,
             );
         }
-        Ok(format)
+        Ok(match missing {
+            Some(name) => Verdict::Unsupported {
+                reason: Error::Unsupported(message([&"repository extension " as _, &name as _])),
+                worktree_config: format.worktree_config,
+            },
+            None => Verdict::Supported(format),
+        })
     }
 
-    /// Returns whether upstream knows the extension; one that xgit lacks is an error.
-    fn apply_extension(&mut self, name: &[u8], entry: &Entry, file: &Path) -> Result<bool> {
+    fn apply_extension(&mut self, name: &[u8], entry: &Entry) -> Result<Extension> {
         let invalid = |value: &[u8]| {
-            Error::Fatal(message([
-                &"invalid value for '" as _,
-                &entry.key as _,
-                &"': '" as _,
-                &value as _,
-                &"' in " as _,
-                &file as _,
-            ]))
+            let problem = [&"invalid value for '" as _, &entry.key as _, &"': '" as _, &value as _, &"'" as _];
+            bad_line(entry, message(problem))
         };
         match name {
             b"noop" | b"noop-v1" => {}
@@ -364,30 +527,61 @@ impl Format {
             }
             b"refstorage" => {
                 let value = entry.string()?;
-                self.refs = ref_format(value).ok_or_else(|| invalid(value))?;
+                let (name, location) = split_uri(value);
+                self.refs = ref_format(name).ok_or_else(|| invalid(value))?;
+                if location.is_some() {
+                    return Ok(Extension::Missing);
+                }
             }
-            b"compatobjectformat" | b"objectstorage" | b"submodulepathconfig" => {
-                return Err(Error::Unsupported(message([&"repository extension " as _, &name as _])));
+            b"compatobjectformat" => {
+                let value = entry.string()?;
+                HashKind::from_name(value).ok_or_else(|| invalid(value))?;
+                return Ok(Extension::Missing);
             }
-            _ => return Ok(false),
+            b"objectstorage" => {
+                let value = entry.string()?;
+                if split_uri(value).0 != b"files" {
+                    return Err(invalid(value));
+                }
+                return Ok(Extension::Missing);
+            }
+            b"submodulepathconfig" => {
+                entry.flag()?;
+                return Ok(Extension::Missing);
+            }
+            _ => return Ok(Extension::Unknown),
         }
-        Ok(true)
+        Ok(Extension::Applied)
     }
+}
 
-    fn honor_environment(&mut self, environment: &Environment) -> Result<()> {
-        let backend = ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"]
-            .into_iter()
-            .find_map(|name| environment.get(name));
-        if let Some(name) = backend {
-            self.refs = ref_format(name.as_bytes()).ok_or_else(|| {
-                Error::Fatal(message([&"unknown ref storage format: '" as _, &name as _, &"'" as _]))
-            })?;
+/// The error for a setting that upstream refuses while it reads the file.
+fn bad_line(entry: &Entry, problem: Vec<u8>) -> Error {
+    let place = match &entry.origin {
+        Origin::File { path, line } => {
+            message([&format!("\nfatal: bad config line {line} in file ") as _, &&**path as _])
         }
-        if environment.get("GIT_OBJECT_STORAGE_FORMAT").is_some() {
-            return Err(Error::unsupported("GIT_OBJECT_STORAGE_FORMAT"));
-        }
-        Ok(())
+        Origin::Stdin { .. } | Origin::Blob { .. } | Origin::CommandLine => Vec::new(),
+    };
+    Error::Failed { message: [problem, place].concat(), status: 128 }
+}
+
+/// A storage format and the location after `://`, if there is one.
+fn split_uri(value: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match value.windows(3).position(|window| window == b"://") {
+        Some(at) => (&value[..at], Some(&value[at + 3..])),
+        None => (value, None),
     }
+}
+
+/// The ref format that the environment chooses over the configured one.
+fn ref_format_from(environment: &Environment) -> Result<Option<RefFormat>> {
+    let backend = ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"]
+        .into_iter()
+        .find_map(|name| environment.get(name));
+    let Some(name) = backend else { return Ok(None) };
+    let unknown = || Error::Fatal(message([&"unknown ref storage format: '" as _, &name as _, &"'" as _]));
+    ref_format(name.as_bytes()).ok_or_else(unknown).map(Some)
 }
 
 fn ref_format(name: &[u8]) -> Option<RefFormat> {
@@ -655,9 +849,44 @@ mod tests {
         let error = Repository::discover(&isolated(), &fixture.path("work")).unwrap_err();
         assert_eq!(error, Error::fatal("unknown repository extension found:\n\tnovel"));
 
-        let fixture = Fixture::new("v0", "[extensions]\nobjectformat = sha256\n");
+        let v0 = "[core]\nrepositoryformatversion = 0\n[extensions]\n";
+        let fixture = Fixture::new("v0", &format!("{v0}objectformat = sha256\n"));
         let error = Repository::discover(&isolated(), &fixture.path("work")).unwrap_err();
         assert_eq!(error, Error::fatal("repo version is 0, but v1-only extension found:\n\tobjectformat"));
+
+        let fixture = Fixture::new("unversioned", "[extensions]\nobjectformat = sha256\nnovel = 1\n");
+        assert_eq!(found(&isolated(), &fixture.path("work")).format.hash, HashKind::Sha1);
+    }
+
+    #[test]
+    fn a_missing_feature_leaves_only_the_configuration() {
+        let v1 = "[core]\nrepositoryformatversion = 1\n[extensions]\n";
+        let environment = isolated();
+        let open = |fixture: &Fixture, notices: &Notices| {
+            RepositoryForConfig::discover(&environment, &fixture.path("work"), notices)
+        };
+        for extension in [
+            "compatobjectformat = sha256",
+            "objectstorage = files",
+            "submodulepathconfig = true",
+            "refstorage = files://elsewhere",
+        ] {
+            let fixture = Fixture::new("missing", &format!("{v1}{extension}\n[a]\nb = 1\n"));
+            let name = extension.split(' ').next().unwrap();
+            let reason = Error::unsupported(format!("repository extension {name}"));
+            assert_eq!(Repository::discover(&environment, &fixture.path("work")).unwrap_err(), reason);
+            let repository = open(&fixture, &Notices::default()).unwrap().unwrap();
+            assert_eq!(repository.config(&environment).unwrap().integer("a.b"), Ok(Some(1)));
+            assert_eq!(repository.view().contents().unwrap_err(), reason);
+        }
+
+        let fixture = Fixture::new("rejected", &format!("{v1}compatobjectformat = sha256\nnovel = 1\n"));
+        let notices = Notices::default();
+        assert!(open(&fixture, &notices).unwrap().is_none());
+        assert_eq!(notices.take().len(), 1);
+
+        let fixture = Fixture::new("invalid", &format!("{v1}compatobjectformat = md5\n"));
+        assert!(matches!(open(&fixture, &notices), Err(Error::Failed { status: 128, .. })));
     }
 
     #[test]

@@ -124,6 +124,57 @@ fn bad_includes_stop_every_command() {
     }
 }
 
+const COMPAT: &str = "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 1\n[extensions]\n\tcompatObjectFormat = sha256\n";
+const LACKS_COMPAT: &str = "xgit: unsupported: repository extension compatobjectformat\n";
+
+#[test]
+fn config_removes_an_extension_that_stops_every_other_command() {
+    let world = World::new("extension");
+    world.write("repo/file", RAW);
+    let oid = world.output("repo", &["hash-object", "-w", "file"]);
+    let cat_file = ["cat-file", "blob", oid.trim_end()];
+    world.write("repo/.git/config", COMPAT);
+    let refused = (Some(128), LACKS_COMPAT.to_owned());
+    assert_eq!(world.failure("repo", &cat_file), refused);
+    assert_eq!(world.failure("repo", &["hash-object", "file"]), refused);
+
+    assert_eq!(world.output("repo/sub", &["config", "get", "a.b"]), "1\n");
+    let blob = format!("--blob={}", oid.trim_end());
+    assert_eq!(world.failure("repo", &["config", "get", &blob, "a.b"]), refused);
+    world.output("repo", &["config", "set", "a.b", "2"]);
+    world.output("repo", &["config", "unset", "extensions.compatObjectFormat"]);
+    let text = fs::read_to_string(world.path("repo/.git/config")).unwrap();
+    assert_eq!(text, "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 2\n");
+    assert_eq!(world.output("repo", &cat_file), RAW);
+}
+
+#[test]
+fn a_branch_condition_needs_the_missing_extension() {
+    let world = World::new("extension-branch");
+    let text = format!("{COMPAT}[includeIf \"onbranch:topic\"]\n\tpath = topic\n");
+    world.write("repo/.git/config", &text);
+    let refused = (Some(128), LACKS_COMPAT.to_owned());
+    assert_eq!(world.failure("repo", &["config", "get", "a.b"]), refused);
+    assert_eq!(world.failure("repo", &["config", "set", "a.b", "2"]), refused);
+    assert_eq!(fs::read_to_string(world.path("repo/.git/config")).unwrap(), text);
+    assert_eq!(world.output("repo", &["config", "get", "--local", "a.b"]), "1\n");
+}
+
+#[test]
+fn config_goes_on_without_a_repository_that_upstream_rejects() {
+    let world = World::new("rejected");
+    world.write("repo/.git/config", "[core]\n\trepositoryformatversion = 9\n[a]\n\tb = local\n");
+    world.write("home/gitconfig", "[a]\n\tb = global\n");
+    let output = world.run("repo", &["config", "get", "a.b"]);
+    assert_eq!((output.status.code(), &output.stdout[..]), (Some(0), &b"global\n"[..]));
+    assert_eq!(output.stderr, b"warning: Expected git repo version <= 1, found 9\n");
+    let (status, message) = world.failure("repo", &["config", "get", "--local", "a.b"]);
+    assert_eq!(status, Some(128));
+    assert!(message.ends_with("fatal: --local can only be used inside a git repository\n"), "{message}");
+    let (status, message) = world.failure("repo", &["hash-object", "-w", "/dev/null"]);
+    assert_eq!((status, &message[..]), (Some(128), "fatal: Expected git repo version <= 1, found 9\n"));
+}
+
 #[test]
 fn safe_bare_repository_only_counts_in_protected_configuration() {
     let world = World::new("protected");

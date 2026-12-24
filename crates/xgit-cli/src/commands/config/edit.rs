@@ -20,7 +20,7 @@ const FAILED: u8 = 255;
 
 pub fn edit(context: &Context<'_>, location: &Location) -> Result<u8> {
     let File { path, name } = location.file(Purpose::Edit)?;
-    let config = context.config()?;
+    let config = location.effective_config(&context.environment)?;
     if location.is_global() {
         create_with_hints(&context.environment, &config, &path, &name)?;
     }

@@ -20,7 +20,7 @@ use crate::object::ObjectKind;
 use crate::object_name::{Answer, Hint, ObjectNames, Options};
 use crate::odb::{Notices, Odb};
 use crate::refs::{Refs, Target};
-use crate::repository::{Repository, SetupPaths};
+use crate::repository::{RepositoryView, SetupPaths};
 use crate::{Error, Result, quote, system, wildmatch};
 
 const MAX_INCLUDE_DEPTH: usize = 10;
@@ -58,7 +58,7 @@ pub struct Reader<'a> {
     /// Where the repository is, once that is known.
     pub paths: Option<&'a SetupPaths>,
     /// The repository, once it is set up: its branch, worktree and format.
-    pub repository: Option<&'a Repository>,
+    pub repository: Option<RepositoryView<'a>>,
     pub source: Source<'a>,
     /// Follow `include.path` and `includeIf.*.path`.
     pub includes: bool,
@@ -82,11 +82,11 @@ impl From<Error> for Halt {
 type Step<T = ()> = Result<T, Halt>;
 
 impl<'a> Reader<'a> {
-    pub fn new(environment: &'a Environment, repository: Option<&'a Repository>) -> Self {
+    pub fn new(environment: &'a Environment, repository: Option<RepositoryView<'a>>) -> Self {
         Self {
             repository,
             unreadable_system: Denied::Die,
-            ..Self::early(environment, repository.map(|repository| &repository.setup))
+            ..Self::early(environment, repository.map(|repository| repository.setup))
         }
     }
 
@@ -211,7 +211,7 @@ impl Pass<'_, '_> {
         }
         if let Some(paths) = reader.paths {
             files.push((paths.config(), Scope::Local, Denied::Die));
-            if reader.repository.is_some_and(|repository| repository.format.worktree_config) {
+            if reader.repository.is_some_and(|repository| repository.worktree_config) {
                 files.push((paths.worktree_config(), Scope::Worktree, Denied::Die));
             }
         }
@@ -338,7 +338,7 @@ impl Pass<'_, '_> {
     /// Upstream `include_condition_is_true`. An unknown condition is false.
     fn condition(&mut self, condition: &[u8], origin: &Origin) -> Step<bool> {
         let git_dir = self.reader.paths.map(|paths| paths.git_dir.as_path());
-        let work_tree = self.reader.repository.and_then(|repository| repository.work_tree.as_deref());
+        let work_tree = self.reader.repository.and_then(|repository| repository.work_tree);
         let Some(colon) = condition.iter().position(|&byte| byte == b':') else { return Ok(false) };
         let (kind, pattern) = (&condition[..colon], &condition[colon + 1..]);
         match kind {
@@ -408,7 +408,7 @@ impl Pass<'_, '_> {
     /// Upstream `include_by_branch`.
     fn branch_matches(&self, pattern: &[u8]) -> Step<bool> {
         let Some(repository) = self.reader.repository else { return Ok(false) };
-        let refs = Refs::open(repository)?;
+        let refs = Refs::open(repository.contents()?)?;
         let Some(branch) = current_branch(&refs)? else { return Ok(false) };
         let mut pattern = pattern.to_vec();
         add_starstar(&mut pattern);
@@ -501,6 +501,7 @@ impl Pass<'_, '_> {
         let Some(repository) = self.reader.repository else {
             return Err(Error::fatal("--blob can only be used inside a git repository").into());
         };
+        let repository = repository.contents()?;
         let Reader { environment, directory, .. } = *self.reader;
         let refs = Refs::open(repository)?;
         let odb = Odb::open(repository, environment, directory, &refs)?;

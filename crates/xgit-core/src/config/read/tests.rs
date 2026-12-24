@@ -3,7 +3,7 @@ use std::fs;
 use super::*;
 use crate::config::Config;
 use crate::odb::tests::Scratch;
-use crate::repository::Discovery;
+use crate::repository::{Discovery, Repository};
 
 /// A repository on branch `topic` and a home directory beside it.
 struct World {
