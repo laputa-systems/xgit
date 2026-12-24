@@ -11,6 +11,7 @@ mod check_ref_format;
 mod cat_file;
 mod get_tar_commit_id;
 mod hash_object;
+mod mktree;
 mod sh_i18n_envsubst;
 mod stripspace;
 mod var;
@@ -27,6 +28,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("cat-file", cat_file::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
+    ("mktree", mktree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("stripspace", stripspace::run),
     ("var", var::run),

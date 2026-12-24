@@ -5,6 +5,7 @@ crates/xgit-cli/src/commands/check_ref_format.rs	git	builtin/check-ref-format.c	
 crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c builtin/ls-tree.c list-objects-filter-options.c strbuf.c	GPL-2.0-only
 crates/xgit-cli/src/commands/get_tar_commit_id.rs	git	builtin/get-tar-commit-id.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
+crates/xgit-cli/src/commands/mktree.rs	git	builtin/mktree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
 crates/xgit-cli/src/commands/var.rs	git	builtin/var.c config.c pager.c editor.c refs.c	GPL-2.0-only
@@ -62,6 +63,7 @@ crates/xgit-core/src/system.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
 crates/xgit-core/src/tree/find.rs	git	tree-walk.c	GPL-2.0-only
+crates/xgit-core/src/tree/mktree.rs	git	builtin/mktree.c tree.c	GPL-2.0-only
 crates/xgit-core/src/tree/mod.rs	git	tree-walk.c tree-walk.h read-cache.c	GPL-2.0-only
 crates/xgit-core/src/url.rs	git	url.c	GPL-2.0-only
 crates/xgit-core/src/url/urlmatch.rs	git	urlmatch.c	GPL-2.0-only
