@@ -16,6 +16,7 @@ pub mod object;
 pub mod oid;
 pub mod permissions;
 pub mod quote;
+pub mod refname;
 pub mod repository;
 pub mod stripspace;
 pub mod wildmatch;
