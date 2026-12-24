@@ -88,6 +88,10 @@ the logic with unit tests in `crates/xgit-core`.
 | Approximate dates and date formats | `xgit_core::date` |
 | Extended and basic regular expressions | `xgit_core::regex` |
 | Finding a hook | `xgit_core::hooks` |
+| Starting any other program: SSH, filters, editors, helpers | `xgit_core::run_command` |
+| Files to blobs and back: line endings, filters, encodings | `xgit_core::convert` |
+| Entries, `stat` checks and writing `.git/index` | `xgit_core::index` |
+| Reading and updating refs, whatever the backend | `xgit_core::refs` |
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |
 | User account, host name, local time (the only `unsafe` code) | `xgit_core::system` |

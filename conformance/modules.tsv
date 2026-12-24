@@ -66,6 +66,7 @@ untracked-cache	dir.c	untracked_cache.rs	the UNTR extension
 commit	builtin/commit.c	porcelain/commit.rs	commit preparation, message cleanup and templates
 trailer	trailer.c	interpret_trailers.rs commit_trailers.rs	reading and adding trailers
 editor	editor.c	-	starting the user's editor
+run-command	run-command.c	-	starting, feeding and stopping other programs
 hooks	hook.c run-command.c	hooks.rs	finding and running hooks, serially or in parallel
 reset	reset.c builtin/reset.c	porcelain/reset.rs	reset modes
 checkout	builtin/checkout.c	porcelain/checkout.rs porcelain/switch.rs porcelain/restore.rs	switching branches and restoring paths

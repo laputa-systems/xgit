@@ -6,7 +6,7 @@ Tier 2, campaign-led. The harness, scoring and work allocation are ready, and co
 
 The owner asked on 2026-12-24 for this roadmap to be carried to completion. The coordinator works through the gates in order without asking between units; G8 and the decisions listed below still need the owner.
 
-**Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). The base profile requires 26,132 cases in 810 scripts, all of which upstream passes on macOS arm64.
+**Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). On macOS arm64 the base profile requires 29,949 cases in 858 scripts and `alt` 29,916; upstream passes them all.
 
 **Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. Config, the index, pack ingestion, references with reftable, Trace2, dates, checkout conversion and `compatObjectFormat` have landed. Now come commands, as many at a time as `make next` offers and you can review. The dependency table needs 14 waves in all.
 
@@ -37,7 +37,8 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 **Not done yet:**
 
 - G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); moving consumers to it needs the owner's approval.
-- Linux: `alt` and `next` baselines, and amd64. The base baseline is measured on arm64.
+- A full sweep of the tree that merged the foundation lanes. Until `make sweep` has run, `conformance/debt/` marks those commands as not in a full run yet.
+- Baselines: `next` on macOS, `alt` and `next` on Linux arm64, and everything on amd64.
 - Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
   - Measure on Linux: `make linux LINUX_RUN='baseline t6120 t7510 t9210'`. Until then the 19 listed cases (`format-rev` in t6120, `scalar diagnose` in t9210) still count there. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
   - These cases stay required, and a command in scope reaches the same behavior. Each group needs a test of our own through that command. The replacements marked * were tried with upstream; the others are read from its source.

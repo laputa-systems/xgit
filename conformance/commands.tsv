@@ -55,7 +55,7 @@ blame	E	required	diff,rev-list	blame	2
 annotate	E	required	blame	-	0	alias of blame
 status	C	required	diff-index,ls-files	wt-status,untracked-cache	67	
 commit	C	required	status,commit-tree,write-tree,hook	commit,trailer,editor	42	
-hook	B	required	config	hooks	3	
+hook	B	required	config	hooks,run-command	3	
 reset	C	required	read-tree,diff-index	reset	18	
 restore	C	required	checkout	-	6	
 switch	C	required	checkout	-	14	
