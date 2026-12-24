@@ -69,7 +69,12 @@ impl Daemon {
         client.set_nonblocking(false)?;
         client.set_read_timeout(Some(Duration::from_secs(5)))?;
         let (arguments, environment) = match receive(&mut client) {
-            Ok(request) if is_library_call(&request.0, &self.trash) => request,
+            // The daemon follows a symlink when it writes its pid file.
+            Ok(request)
+                if is_library_call(&request.0, &self.trash) && !self.trash.join("daemon.pid").is_symlink() =>
+            {
+                request
+            }
             _ => {
                 let _ = client.write_all(b"conform: only the command line of lib-git-daemon.sh is served\n");
                 return Ok(None);
@@ -133,9 +138,10 @@ fn is_library_call(arguments: &[String], trash: &Path) -> bool {
         && *root == repositories
 }
 
-/// `GIT_EXEC_PATH` would let the daemon look for `git` elsewhere.
+/// `GIT_EXEC_PATH` would let the daemon look for `git` elsewhere, and the trace variables name
+/// files that it would write without confinement.
 fn may_pass(name: &str) -> bool {
-    name == "HOME" || (name.starts_with("GIT_") && name != "GIT_EXEC_PATH")
+    name == "HOME" || (name.starts_with("GIT_") && name != "GIT_EXEC_PATH" && !name.starts_with("GIT_TRACE"))
 }
 
 /// A script that runs the subject through `shell` with its own arguments.
@@ -187,7 +193,7 @@ mod tests {
     #[test]
     fn the_daemon_cannot_be_pointed_at_another_git_or_library() {
         assert!(may_pass("HOME") && may_pass("GIT_CONFIG_NOSYSTEM"));
-        for name in ["GIT_EXEC_PATH", "PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
+        for name in ["GIT_TRACE", "GIT_TRACE2_EVENT", "GIT_EXEC_PATH", "PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
             assert!(!may_pass(name), "{name}");
         }
     }
