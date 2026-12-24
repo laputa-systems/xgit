@@ -5,7 +5,7 @@ t0002-gitfile	B	S01	required
 t0003-attributes	C	S07	required	
 t0004-unwritable	I	S01	required	
 t0005-signals	I	S01	required	
-t0006-date	D	S06	required	
+t0006-date	D	S06	required		date
 t0007-git-var	B	S02	required	
 t0008-ignores	C	S07	required	
 t0009-git-dir-validation	B	S01	required	
@@ -60,7 +60,7 @@ t0201-gettext-fallbacks	I	S18	excluded	gettext and localization: surface.md excl
 t0202-gettext-perl	I	S18	excluded	Perl runtime and email sending: surface.md exclusion
 t0203-gettext-setlocale-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
 t0204-gettext-reencode-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
-t0210-trace2-normal	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
+t0210-trace2-normal	I	S01	required	
 t0211-trace2-perf	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
 t0212-trace2-event	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
 t0213-trace2-ancestry	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
@@ -75,7 +75,7 @@ t0500-progress-display	I	S01	required
 t0600-reffiles-backend	B	S05	required	
 t0601-reffiles-pack-refs	B	S05	required	
 t0602-reffiles-fsck	B	S05	required	
-t0610-reftable-basics	B	S05	required	
+t0610-reftable-basics	B	S05	required		reftable
 t0611-reftable-httpd	B	S05	required	
 t0612-reftable-jgit-compatibility	B	S05	excluded	requires JGit, a third-party Git implementation
 t0613-reftable-write-options	B	S05	required	

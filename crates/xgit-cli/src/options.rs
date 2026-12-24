@@ -516,7 +516,6 @@ fn only_error(text: String) -> Error {
 
 /// For the few commands that have no option table: `-h` or `--help-all` as the only argument
 /// asks for the usage text. Upstream `show_usage_if_asked`.
-#[allow(dead_code, reason = "available to every command without an option table")]
 pub fn usage_if_asked(arguments: &[OsString], usage: &str) -> Result<()> {
     match arguments {
         [word] if word == "-h" || word == "--help-all" => {
@@ -527,7 +526,6 @@ pub fn usage_if_asked(arguments: &[OsString], usage: &str) -> Result<()> {
 }
 
 /// The failure for a malformed command line of such a command. Upstream `usage`.
-#[allow(dead_code, reason = "available to every command without an option table")]
 pub fn usage(usage: &str) -> Error {
     Error::Usage { text: format!("usage: {usage}\n").into_bytes(), requested: false }
 }

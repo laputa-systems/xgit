@@ -26,8 +26,8 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    private copies of a concept in `conformance/modules.tsv`: a lane that lacks a module writes a
    simplified one, its own cases pass, and the simplification is silent. Move such code to its module
    before landing, or give the lane that module.
-5. `make land UNIT=x` merges the lane, runs every check on the merged tree, records the new score in the
-   merge commit, pushes, and removes the worktree and claim. If anything fails, `main` stays as it was.
+5. `make land UNIT="x y"` merges the lanes, runs every check once on the merged tree, records the new
+   score, pushes, and removes the worktrees and claims. If anything fails, `main` stays as it was.
    `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases
    need commands that do not exist yet, and say so in the roadmap if they are not obvious.
 6. After about ten landings, or any landing that touched a shared module, run `make sweep` in its own
