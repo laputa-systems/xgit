@@ -483,9 +483,10 @@ impl<'a> Job<'a> {
         if !examiner.connectivity {
             return Ok(1);
         }
-        let mut progress = self.options.display.verbose.then(|| {
-            Progress::start_delayed(self.environment, "Checking objects", Some(examiner.graph.len() as u64))
-        });
+        let total = Some(examiner.graph.len() as u64);
+        let mut progress = (self.options.display.verbose)
+            .then(|| Progress::start_delayed(self.environment, "Checking objects", total))
+            .transpose()?;
         let foreign = examiner.graph.count_foreign(examiner.odb, |done| {
             if let Some(progress) = &mut progress {
                 progress.update(console, done);

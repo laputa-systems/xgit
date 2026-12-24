@@ -6,14 +6,12 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
 
-use xgit_core::environment::Environment;
 use xgit_core::error::errno_text;
 use xgit_core::odb::Odb;
+use xgit_core::progress::Progress;
 use xgit_core::refs::Refs;
-use xgit_core::repository::Repository;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -68,10 +66,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         context.change_directory(root)?;
     }
     let directory = context.directory()?.to_owned();
-    let objects = object_directory(&repository, &context.environment, &directory);
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
-    let mut progress = Progress::start(options.verbose, &context.environment)?;
+    let mut progress = (options.verbose)
+        .then(|| Progress::start_delayed(&context.environment, "Removing duplicate objects", Some(256)))
+        .transpose()?;
+    let mut show = |value| {
+        if let Some(progress) = &mut progress {
+            progress.update(&mut io::stderr().lock(), value);
+        }
+    };
 
     let mut failure: Option<Error> = None;
     odb.loose_files(&mut |file| {
@@ -96,31 +100,25 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
 
     if failure.is_none() {
         for shard in 0..=u8::MAX {
-            let directory = objects.join(format!("{shard:02x}"));
+            let directory = odb.directory().0.join(format!("{shard:02x}"));
             if fs::read_dir(&directory).is_ok() {
-                progress.display(u64::from(shard) + 1);
+                show(u64::from(shard) + 1);
                 if !options.dry_run {
                     let _ = fs::remove_dir(&directory);
                 }
             }
         }
     }
-    progress.display(256);
-    progress.finish();
+    show(256);
+    if let Some(progress) = progress {
+        progress.stop(&mut io::stderr().lock());
+    }
 
     let _ = odb.notices().write_to(&mut io::stderr().lock());
     if let Some(problem) = failure {
         return Err(problem);
     }
     Ok(0)
-}
-
-/// The primary object directory, as [`Odb::open`] resolves it.
-fn object_directory(repository: &Repository, environment: &Environment, directory: &Path) -> PathBuf {
-    match environment.get("GIT_OBJECT_DIRECTORY") {
-        Some(path) => directory.join(path),
-        None => repository.common_dir.join("objects"),
-    }
 }
 
 fn dry_run_line(display: &Path) -> Vec<u8> {
@@ -146,93 +144,6 @@ fn unlink_or_warn(path: &Path, display: &Path) {
     }
 }
 
-/// Upstream's delayed progress display for the 256 loose-object subdirectories.
-struct Progress {
-    active: bool,
-    title: &'static str,
-    total: u64,
-    started: Instant,
-    delay: Duration,
-    last_value: Option<u64>,
-    last_percent: Option<u64>,
-    last_count_len: usize,
-}
-
-impl Progress {
-    fn start(active: bool, environment: &Environment) -> Result<Self> {
-        let delay = if active {
-            match environment.get("GIT_PROGRESS_DELAY") {
-                Some(value) => parse_delay(value.as_bytes())
-                    .ok_or_else(|| Error::fatal("failed to parse GIT_PROGRESS_DELAY"))?,
-                None => Duration::from_secs(1),
-            }
-        } else {
-            Duration::ZERO
-        };
-        Ok(Self {
-            active,
-            title: "Removing duplicate objects",
-            total: 256,
-            started: Instant::now(),
-            delay,
-            last_value: None,
-            last_percent: None,
-            last_count_len: 0,
-        })
-    }
-
-    fn display(&mut self, n: u64) {
-        if !self.active {
-            return;
-        }
-        if !self.delay.is_zero() {
-            if self.started.elapsed() < self.delay {
-                return;
-            }
-            self.delay = Duration::ZERO;
-        }
-        let percent = n * 100 / self.total;
-        if self.last_percent == Some(percent) {
-            return;
-        }
-        self.last_percent = Some(percent);
-        self.last_value = Some(n);
-        self.write(n, "\r");
-    }
-
-    fn finish(&mut self) {
-        if let Some(n) = self.last_value {
-            self.write(n, ", done.\n");
-        }
-    }
-
-    fn write(&mut self, n: u64, eol: &str) {
-        let percent = n * 100 / self.total;
-        let counters = format!("{percent:3}% ({n}/{})", self.total);
-        let clear = if counters.len() < self.last_count_len {
-            self.last_count_len - counters.len() + 1
-        } else {
-            0
-        };
-        self.last_count_len = counters.len();
-        let padding = " ".repeat(clear);
-        let line = format!("{}: {counters}{padding}{eol}", self.title);
-        let _ = io::stderr().lock().write_all(line.as_bytes());
-    }
-}
-
-fn parse_delay(text: &[u8]) -> Option<Duration> {
-    let digits = text.strip_prefix(b"+").unwrap_or(text);
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let mut value = 0_u64;
-    for digit in digits {
-        value = value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))?;
-    }
-    Some(Duration::from_secs(value))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,13 +166,5 @@ mod tests {
     fn dry_run_line_keeps_path_bytes() {
         let path = Path::new(std::ffi::OsStr::from_bytes(b".git/objects/ab/cd"));
         assert_eq!(dry_run_line(path), b"rm -f .git/objects/ab/cd\n");
-    }
-
-    #[test]
-    fn progress_delay_parses_unsigned_decimal() {
-        assert_eq!(parse_delay(b"0"), Some(Duration::ZERO));
-        assert_eq!(parse_delay(b"+2"), Some(Duration::from_secs(2)));
-        assert_eq!(parse_delay(b"-1"), None);
-        assert_eq!(parse_delay(b"x"), None);
     }
 }
