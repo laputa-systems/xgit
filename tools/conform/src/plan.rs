@@ -137,7 +137,8 @@ pub fn next(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, S
             blocked += 1;
             continue;
         }
-        let unlocks = tables.commands.values().filter(|other| other.needs.contains(name)).count();
+        let waits = |other: &&String| *other != name && closure(tables, other).contains(name.as_str());
+        let unlocks = tables.commands.keys().filter(waits).count();
         let scripts = tables.baselines.values().filter(|b| b.invokes.contains(name)).count();
         ready.push((std::cmp::Reverse((unlocks, scripts)), name, command));
     }
@@ -145,7 +146,7 @@ pub fn next(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, S
     println!("commands: ready to implement ({}; {blocked} more wait on these or on open claims)", ready.len());
     for (std::cmp::Reverse((unlocks, scripts)), name, command) in ready.iter().take(args.limit) {
         println!(
-            "  {name:<24} lane {}  unlocks {unlocks:>2}  used by {scripts:>4} scripts  {}",
+            "  {name:<24} lane {}  unlocks {unlocks:>3}  used by {scripts:>4} scripts  {}",
             command.lane, command.note
         );
     }
