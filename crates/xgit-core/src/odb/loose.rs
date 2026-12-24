@@ -15,7 +15,7 @@ use super::{corrupt_loose, Info, Notices, Object, ReadError, ReadResult, Storage
 /// The longest header upstream accepts, with its NUL.
 const MAX_HEADER: usize = 32;
 
-fn path(directory: &Path, oid: &Oid) -> PathBuf {
+pub(super) fn path(directory: &Path, oid: &Oid) -> PathBuf {
     let hex = oid.to_string();
     let (shard, rest) = hex.split_at(2);
     directory.join(shard).join(rest)

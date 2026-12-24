@@ -3,9 +3,11 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
+
+use rustix::fs::{AtFlags, Timespec, Timestamps, UTIME_NOW};
 
 use crate::error::{errno_text, message};
 use crate::oid::{HashKind, Oid};
@@ -16,6 +18,8 @@ use crate::Error;
 use super::{
     loose, GarbageKind, Info, Notices, Object, PackFile, PackGarbage, ReadError, ReadResult, Storage,
 };
+
+const NOW: Timespec = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
 
 /// One object directory: loose files and packs.
 pub(super) struct Store {
@@ -196,6 +200,15 @@ impl Store {
         Ok(found)
     }
 
+    /// Renews the pack that holds `oid`, unless it is a cruft pack, or its loose file.
+    pub(super) fn freshen(&self, oid: &Oid) -> bool {
+        let holder = self.known().unwrap_or_default().into_iter().find(|slot| {
+            self.pack(slot).is_ok_and(|pack| pack.index().find(oid).is_some())
+        });
+        let packed = holder.filter(|slot| !slot.path.with_extension("mtimes").exists());
+        packed.is_some_and(|slot| renew(&slot.path)) || renew(&loose::path(&self.path, oid))
+    }
+
     /// Whether any pack of this store holds `oid`.
     pub(super) fn packed(&self, oid: &Oid) -> ReadResult<bool> {
         for slot in self.known()? {
@@ -289,6 +302,11 @@ impl Store {
         }
         found
     }
+}
+
+fn renew(path: &Path) -> bool {
+    let now = Timestamps { last_access: NOW, last_modification: NOW };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &now, AtFlags::empty()).is_ok()
 }
 
 fn push_garbage(

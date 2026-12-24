@@ -8,6 +8,7 @@ pub mod attributes;
 pub mod config;
 pub mod convert;
 pub mod date;
+pub mod durability;
 pub mod editor;
 pub mod environment;
 pub mod error;

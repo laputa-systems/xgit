@@ -341,6 +341,19 @@ impl Odb {
         Ok(false)
     }
 
+    /// Where new objects go, and how messages name that directory.
+    pub(crate) fn directory(&self) -> (&Path, &Path) {
+        let primary = &self.stores[0];
+        (&primary.path, &primary.display)
+    }
+
+    /// Renews the time of a file that holds `oid`, so that a concurrent prune keeps it. False
+    /// when no store has the object in a file that can be renewed: the caller then writes it,
+    /// and a pack that cannot be searched costs no more than a second copy.
+    pub(crate) fn freshen(&self, oid: &Oid) -> bool {
+        self.stores.iter().any(|store| store.freshen(oid))
+    }
+
     /// The alternate object directories in search order, after the primary one.
     pub fn alternates(&self) -> impl Iterator<Item = &Path> {
         self.stores.iter().skip(1).map(|store| store.display.as_path())

@@ -27,7 +27,8 @@ crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h varint.c split-in
 crates/xgit-core/src/ident.rs	git	ident.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
-crates/xgit-core/src/loose.rs	git	odb/source-loose.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/durability.rs	git	environment.c write-or-die.c write-or-die.h	GPL-2.0-only
+crates/xgit-core/src/loose.rs	git	odb/source-loose.c object-file.c odb.c environment.c	GPL-2.0-only
 crates/xgit-core/src/mailmap.rs	git	mailmap.c ident.c	GPL-2.0-only
 crates/xgit-core/src/object.rs	git	object.c fsck.c tree-walk.c object-file.c	GPL-2.0-only
 crates/xgit-core/src/object_name/branch.rs	git	object-name.c refs.c	GPL-2.0-only
