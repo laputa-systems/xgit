@@ -132,7 +132,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let flags = Flags::read(&parsed.events)?;
     let request = flags.request(&parsed.arguments)?;
 
-    let Context { environment, directory, out } = context;
+    let directory = context.directory()?.to_owned();
+    let directory = directory.as_path();
+    let Context { environment, out, .. } = context;
     let refs = Refs::open(&repository)?;
     let mut odb = Odb::open(&repository, environment, directory, &refs)?;
     if flags.all_objects {

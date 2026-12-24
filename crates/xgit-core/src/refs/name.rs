@@ -1,3 +1,5 @@
+use crate::refname::{RefNameOptions, check_refname_format};
+
 /// The rules that turn a short name into full ones, in order of precedence. Upstream
 /// `ref_rev_parse_rules`.
 const RULES: [(&[u8], &[u8]); 6] = [
@@ -23,19 +25,9 @@ pub(super) fn short_forms(full: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     })
 }
 
-/// Whether `name` may be read as a ref: upstream `check_refname_format` with one-level names
-/// allowed. The `refname` module will own the full rules and options.
+/// Whether `name` may be read as a ref: any well-formed name, also of one component.
 pub(crate) fn is_valid(name: &[u8]) -> bool {
-    name != b"@" && !name.ends_with(b".") && name.split(|&byte| byte == b'/').all(is_component)
-}
-
-fn is_component(part: &[u8]) -> bool {
-    let forbidden = |byte: &u8| *byte <= b' ' || b"*:?[\\^~\x7f".contains(byte);
-    !(part.is_empty()
-        || part.starts_with(b".")
-        || part.ends_with(b".lock")
-        || part.iter().any(forbidden)
-        || part.windows(2).any(|pair| pair == b".." || pair == b"@{"))
+    check_refname_format(name, RefNameOptions { allow_onelevel: true, refspec_pattern: false })
 }
 
 /// Whether a badly formed name still stays inside `refs/`, or is a root ref. Upstream

@@ -1,7 +1,6 @@
 //! Turning any text that names an object into its id: ids and unique prefixes, refs, reflog
 //! entries, `^`, `~`, `^{type}`, message searches, and paths in a tree or in the index.
 
-mod date;
 mod reflog;
 mod revision;
 mod search;

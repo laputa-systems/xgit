@@ -1,10 +1,11 @@
+use crate::date;
 use crate::error::message;
 use crate::oid::Oid;
 use crate::reflog::{Reflog, ReflogEntry};
 use crate::refs::{self, Resolution};
 use crate::{Error, Result};
 
-use super::{date, ObjectNames};
+use super::ObjectNames;
 
 /// Numbers from here on in `@{...}` are times, not positions.
 const FIRST_TIME: i64 = 100_000_000;
@@ -201,7 +202,7 @@ impl ObjectNames<'_> {
         match position {
             None => {
                 if !quiet {
-                    let date = date::rfc2822(oldest.time, oldest.zone);
+                    let date = date::show_rfc2822(oldest.time, oldest.zone);
                     let text = format!("' only goes back to {date}");
                     self.refs.notices().warning(message([&"log for '" as _, &name as _, &text as _]));
                 }
@@ -226,7 +227,7 @@ impl ObjectNames<'_> {
         time: i64,
     ) -> Option<Oid> {
         let warn = |what: &str, entry: &ReflogEntry| {
-            let text = format!(" {what} {}", date::rfc2822(entry.time, entry.zone));
+            let text = format!(" {what} {}", date::show_rfc2822(entry.time, entry.zone));
             self.refs.notices().warning(message([&"log for ref " as _, &full as _, &text as _]));
         };
         let mut newer: Option<&ReflogEntry> = None;

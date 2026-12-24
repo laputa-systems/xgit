@@ -1,3 +1,4 @@
+use crate::date;
 use crate::error::message;
 use crate::object::ObjectKind;
 use crate::odb::{Commit, Object, Tag};
@@ -6,7 +7,7 @@ use crate::packidx::OidPrefix;
 use crate::{Error, Result};
 
 use super::revision::How;
-use super::{date, Hint, Lookup, ObjectNames};
+use super::{Hint, Lookup, ObjectNames};
 
 /// The fewest digits that can name an object.
 const MIN_DIGITS: usize = 4;
@@ -159,7 +160,7 @@ impl ObjectNames<'_> {
 fn describe(oid: &Oid, object: &Object) -> Result<Vec<u8>> {
     if object.kind == ObjectKind::Tag {
         return Ok(match Tag::parse(oid, &object.data) {
-            Ok(tag) => message([&format!("tag {} - ", date::short(tag.date, 0)) as _, &tag.name as _]),
+            Ok(tag) => message([&format!("tag {} - ", date::show_short(tag.date, 0)) as _, &tag.name as _]),
             Err(_) => b"[bad tag, could not parse it]".to_vec(),
         });
     }
@@ -182,7 +183,7 @@ fn author_date(author: &[u8]) -> Option<String> {
     let mut words = text.split_ascii_whitespace();
     let time = words.next()?.parse().ok()?;
     let zone = words.next()?.parse().ok()?;
-    Some(date::short(time, zone))
+    Some(date::show_short(time, zone))
 }
 
 /// The first paragraph of a message on one line.
