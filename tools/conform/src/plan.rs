@@ -228,6 +228,23 @@ pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
     Ok(ExitCode::SUCCESS)
 }
 
+/// The same assignment as `brief`, as the scope object `subagent-bridge` takes.
+pub fn scope(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
+    let [unit] = &args.selectors[..] else {
+        return Err("scope needs one UNIT: a command or a full script name".into());
+    };
+    let output = Command::new("git").args(["rev-parse", "main"]).output().map_err(|e| format!("git: {e}"))?;
+    let base = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let paths: Vec<String> = owned_paths(layout, tables, unit)?.iter().map(|path| format!("{path:?}")).collect();
+    println!(
+        "{{\"base_revision\": \"{base}\", \"writable_paths\": [{}], \"attempt_limit\": 2, \
+         \"acceptance_proof\": \"make unit UNIT={unit} exits 0 and ends in ACCEPTANCE: met\", \
+         \"stop_on\": \"any condition under 'Stop and report' in docs/hillclimb.md\"}}",
+        paths.join(", ")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_owned(layout: &Layout, tables: &Tables, unit: &str) -> Result<(), String> {
     println!("\nYou own, and may create or edit, only:");
     for path in owned_paths(layout, tables, unit)? {

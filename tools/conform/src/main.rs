@@ -20,6 +20,7 @@ usage: conform COMMAND [OPTIONS] [SELECTOR...]
 
   next       list units that are ready, unclaimed and free of module conflicts
   brief      UNIT: print everything needed to work on one unit
+  scope      UNIT: the same assignment as a subagent-bridge scope object
   run        grade xgit; exit 1 on a regression or on new debt
   unit       UNIT: the acceptance check; ends in `ACCEPTANCE: met` or `not met`
   audit      [UNIT]: check dependencies, forbidden code and, with UNIT, its scope
@@ -115,6 +116,7 @@ fn main() -> ExitCode {
         match command.as_str() {
             "next" => plan::next(&layout, &tables, &args),
             "brief" => plan::brief(&layout, &tables, &args),
+            "scope" => plan::scope(&layout, &tables, &args),
             "status" => plan::status(&layout, &tables),
             "lint" => plan::lint(&layout, &tables),
             "run" => grade::run(&layout, &tables, &args),

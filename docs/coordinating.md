@@ -16,7 +16,8 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    landed and no open claim writes its modules. Take debt first if it blocks others, then the commands
    that unlock the most.
 2. `make claim UNIT=x` creates `.work/wt/x` on branch `hill/x`, publishes the branch and prints the brief.
-3. Start a worker with that brief, the worktree and `docs/hillclimb.md`. Worker tier suits commands
+3. Start a worker with that brief, the worktree and `docs/hillclimb.md`. `target/debug/conform scope x`
+   prints the same assignment as a `subagent-bridge` scope. Worker tier suits commands
    with a donor. Use an expert for `merge-tree`, `rebase`, `pack-objects`, `update-ref` (reftable) and
    anything that failed twice for reasoning rather than for a missing interface.
 4. When it stops, read `git diff main...hill/x` and its report. The checks cannot see everything. Look for:
