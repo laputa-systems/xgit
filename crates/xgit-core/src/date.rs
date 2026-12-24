@@ -9,6 +9,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::environment::Environment;
 use crate::error::message;
 use crate::number::leading_decimal;
 use crate::system;
@@ -272,6 +273,15 @@ pub fn current_time() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(since) => i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
         Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+    }
+}
+
+/// The instant that relative dates start from: `GIT_TEST_DATE_NOW`, or the current time.
+/// Upstream `get_time`.
+pub fn now(environment: &Environment) -> i64 {
+    match environment.get("GIT_TEST_DATE_NOW") {
+        Some(text) => leading_decimal(text.as_encoded_bytes()).map_or(0, |(seconds, _)| seconds),
+        None => current_time(),
     }
 }
 

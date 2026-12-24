@@ -114,13 +114,16 @@ fn revisions_reach_parents_and_peeled_objects() {
             ("HEAD@{1}", side),
             ("@{1}", base),
             ("main@{1}", base),
+            ("main@{1990-01-01}", top),
+            ("main@{now}", top),
+            ("main@{yesterday}:file", history.file),
             ("@{-1}", side),
             ("@{-2}", top),
             ("@{-1}^", base),
         ] {
             assert_eq!(history.id(name), Some(expected), "{name}");
         }
-        for name in ["none", "HEAD^3", "HEAD~2", "HEAD^{none}", "HEAD^{/nothing}", "@{-3}", "HEAD^99999999999", ""] {
+        for name in ["none", "HEAD^3", "HEAD~2", "HEAD^{none}", "HEAD^{/nothing}", "@{-3}", "HEAD^99999999999", "", "main@{nonsense}"] {
             assert_eq!(history.id(name), None, "{name}");
         }
         assert_eq!(history.id(&format!("v1-3-g{}", &top.to_string()[..12])), Some(top));
@@ -144,13 +147,15 @@ fn wrong_types_and_short_logs_are_reported() {
     let (answer, notices) = history.resolve(&format!("{blob}^"), Options::default());
     assert_eq!((answer, notices), (MISSING, format!("error: object {blob} is a blob, not a commit\n")));
     let expected = Error::fatal("log for 'main' only has 2 entries");
-    assert_eq!(history.resolve("main@{5}", Options::default()).0, Err(expected));
+    for name in ["main@{5}", "main@{never}"] {
+        assert_eq!(history.resolve(name, Options::default()).0, Err(expected.clone()), "{name}");
+    }
 }
 
 #[test]
 fn what_needs_a_missing_part_is_refused() {
     let history = History::new("names-refused", HashKind::Sha1);
-    for name in ["@{u}", "main@{upstream}", "main@{PUSH}", "main@{yesterday}", ":/a.*b", "HEAD^{/[x]}"] {
+    for name in ["@{u}", "main@{upstream}", "main@{PUSH}", ":/a.*b", "HEAD^{/[x]}"] {
         let answer = history.resolve(name, Options::default()).0;
         assert!(matches!(answer, Err(Error::Unsupported(_))), "{name}: {answer:?}");
     }

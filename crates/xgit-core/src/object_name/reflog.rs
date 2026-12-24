@@ -100,11 +100,18 @@ impl ObjectNames<'_> {
     ) -> Result<Option<Oid>> {
         let is_number = entry.iter().all(u8::is_ascii_digit);
         let number = std::str::from_utf8(entry).ok().and_then(|text| text.parse::<i64>().ok());
-        let Some(number) = number.filter(|_| is_number) else {
-            let text = "reading the date in ";
-            return Err(Error::Unsupported(message([&text as _, &name as _, &"@{" as _, &entry as _, &"}" as _])));
+        let (position, time) = match number.filter(|_| is_number) {
+            Some(number) if number < FIRST_TIME => (Some(number), 0),
+            Some(time) => (None, time),
+            None => {
+                let mut is_invalid = false;
+                let time = date::approxidate_careful(entry, date::now(self.environment), Some(&mut is_invalid));
+                if is_invalid {
+                    return Ok(None);
+                }
+                (None, time)
+            }
         };
-        let (position, time) = if number < FIRST_TIME { (Some(number), 0) } else { (None, number) };
         let log = self.refs.reflog(full)?.unwrap_or_default();
         let Some(oldest) = log.entries.first() else {
             if position == Some(0) {
@@ -117,7 +124,7 @@ impl ObjectNames<'_> {
         }
         let name = if name.is_empty() { full.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD") } else { name };
         match position {
-            None => {
+            None if time != 0 => {
                 if !quiet {
                     let date = date::show_rfc2822(oldest.time, oldest.zone);
                     let text = format!("' only goes back to {date}");
@@ -128,7 +135,7 @@ impl ObjectNames<'_> {
             Some(position) if position == log.entries.len() as i64 && !oldest.old.is_null() => {
                 Ok(Some(oldest.old))
             }
-            Some(_) => {
+            _ => {
                 let text = format!("' only has {} entries", log.entries.len());
                 Err(Error::Fatal(message([&"log for '" as _, &name as _, &text as _])))
             }

@@ -136,13 +136,13 @@ pub fn format_value(
         let value = entry.value.as_deref().ok_or_else(|| Error::failed(missing_value(&entry.key)))?;
         return Ok(setting_path(environment, value)?.map(|path| path.into_os_string().into_vec()));
     }
-    match formatted(entry, value_type) {
+    match formatted(environment, entry, value_type) {
         Err(_) if on_invalid == OnInvalid::Skip => Ok(None),
         result => result.map(Some),
     }
 }
 
-fn formatted(entry: &Entry, value_type: ValueType) -> Result<Vec<u8>> {
+fn formatted(environment: &Environment, entry: &Entry, value_type: ValueType) -> Result<Vec<u8>> {
     let (key, value, origin) = (&entry.key[..], entry.value.as_deref(), Some(&entry.origin));
     let present = || value.ok_or_else(|| Error::failed(missing_value(key)));
     Ok(match value_type {
@@ -165,7 +165,7 @@ fn formatted(entry: &Entry, value_type: ValueType) -> Result<Vec<u8>> {
                     &"' is not a valid timestamp" as _,
                 ]))
             };
-            date::parse_expiry_date(value, date::current_time()).ok_or_else(invalid)?.to_string().into_bytes()
+            date::parse_expiry_date(value, date::now(environment)).ok_or_else(invalid)?.to_string().into_bytes()
         }
         ValueType::Color => {
             let value = present()?;
