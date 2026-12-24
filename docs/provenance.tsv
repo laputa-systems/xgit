@@ -14,6 +14,7 @@ crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
+crates/xgit-cli/tests/trace2.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
 crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
@@ -61,6 +62,16 @@ crates/xgit-core/src/refs/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/system.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
+crates/xgit-core/src/trace2.rs	git	trace2.c trace2/tr2_cfg.c trace2/tr2_cmd_name.c quote.c	GPL-2.0-only
+crates/xgit-core/src/trace2/destination.rs	git	trace2/tr2_dst.c	GPL-2.0-only
+crates/xgit-core/src/trace2/event.rs	git	trace2/tr2_tgt_event.c	GPL-2.0-only
+crates/xgit-core/src/trace2/json.rs	git	json-writer.c	GPL-2.0-only
+crates/xgit-core/src/trace2/normal.rs	git	trace2/tr2_tgt_normal.c	GPL-2.0-only
+crates/xgit-core/src/trace2/perf.rs	git	trace2/tr2_tgt_perf.c	GPL-2.0-only
+crates/xgit-core/src/trace2/session_id.rs	git	trace2/tr2_sid.c trace2/tr2_tbuf.c	GPL-2.0-only
+crates/xgit-core/src/trace2/settings.rs	git	trace2/tr2_sysenv.c	GPL-2.0-only
+crates/xgit-core/src/trace2/tests.rs	git	t/t0210-trace2-normal.sh t/t0211-trace2-perf.sh t/t0212-trace2-event.sh	GPL-2.0-only
+crates/xgit-core/src/trace2/thread.rs	git	trace2/tr2_tls.c trace2/tr2_tmr.c trace2/tr2_ctr.c	GPL-2.0-only
 crates/xgit-core/src/tree/find.rs	git	tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/tree/mod.rs	git	tree-walk.c tree-walk.h read-cache.c	GPL-2.0-only
 crates/xgit-core/src/url.rs	git	url.c	GPL-2.0-only

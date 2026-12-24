@@ -16,9 +16,9 @@ use signal_hook::low_level::emulate_default_handler;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::interrupt::remove_temporaries;
-use xgit_core::{Error, Result};
+use xgit_core::{Error, Result, trace2};
 
-use crate::commands::{COMMANDS, UPSTREAM};
+use crate::commands::{COMMANDS, Setup, UPSTREAM, setup};
 use crate::context::{Context, write_error};
 
 const USAGE: &str = "\
@@ -31,28 +31,35 @@ usage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]
 ";
 
 fn main() -> ExitCode {
-    if let Err(error) = die_cleanly_on_signals() {
-        report(&Error::fatal(format!("cannot handle signals: {error}")));
-        return ExitCode::from(128);
-    }
+    let words: Vec<OsString> = std::env::args_os().collect();
+    let mut environment = Environment::new(std::env::vars_os());
+    // Before anything opens a file: a trace may go to a descriptor by number.
+    trace2::start(&mut environment, &words);
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let result = run(&mut out);
-    let flushed = out.flush();
+    let mut context = Context::new(environment, &mut out);
+    let result = die_cleanly_on_signals()
+        .map_err(|error| Error::fatal(format!("cannot handle signals: {error}")))
+        .and_then(|()| run(&mut context, &words));
+    let flushed = context.out.flush();
     let result = match (result, flushed) {
         (Ok(_), Err(error)) => Err(write_error(&error)),
         (result, _) => result,
     };
-    match result {
-        Ok(status) => ExitCode::from(status),
+    let status = match result {
+        Ok(status) => status,
         Err(error) => {
+            trace_error(&mut context, &error);
             report(&error);
             if error == Error::ClosedOutput {
+                trace2::signal(SIGPIPE);
                 let _ = emulate_default_handler(SIGPIPE);
             }
-            ExitCode::from(error.status())
+            error.status()
         }
-    }
+    };
+    trace2::finish(status);
+    ExitCode::from(status)
 }
 
 /// Removes lock and temporary files, then lets the signal kill the process as usual.
@@ -65,6 +72,43 @@ fn die_cleanly_on_signals() -> io::Result<()> {
         }
     })?;
     Ok(())
+}
+
+/// Traces what [`report`] is about to print, as upstream `die`, `error` and `usage` do.
+fn trace_error(context: &mut Context<'_>, error: &Error) {
+    match error {
+        Error::Fatal(text) | Error::Failed { message: text, .. } => trace2::error(text, None),
+        Error::Unsupported(what) => trace2::error(&message([&"unsupported: " as _, what as _]), None),
+        Error::Usage { text, requested: false } => {
+            let (reason, usage) = split_usage(text);
+            if let Some(reason) = reason {
+                trace2::error(reason, None);
+            }
+            if is_plain_usage(usage) {
+                context.trace_command(b"_usage_");
+            }
+        }
+        Error::Usage { requested: true, .. } | Error::Status(_) | Error::ClosedOutput => {}
+    }
+}
+
+/// Separates the `error:` or `fatal:` message, if there is one, from the usage text. The empty
+/// line that upstream `usage_msg_opt` puts between them is part of its message.
+fn split_usage(text: &[u8]) -> (Option<&[u8]>, &[u8]) {
+    let Some(rest) = text.strip_prefix(b"error: ").or_else(|| text.strip_prefix(b"fatal: ")) else {
+        return (None, text);
+    };
+    match rest.windows(8).position(|window| window == b"\nusage: ") {
+        Some(end) => (Some(&rest[..end]), &rest[end..]),
+        None => (Some(rest.strip_suffix(b"\n").unwrap_or(rest)), &[]),
+    }
+}
+
+/// Upstream traces `_usage_` in `usage` but not in `usage_with_options`, whose text, printed from
+/// an option table, always ends with an empty line.
+fn is_plain_usage(text: &[u8]) -> bool {
+    let has_usage = text.starts_with(b"usage: ") || text.windows(8).any(|window| window == b"\nusage: ");
+    has_usage && !text.ends_with(b"\n\n")
 }
 
 fn report(error: &Error) {
@@ -85,17 +129,13 @@ fn report(error: &Error) {
     let _ = io::stderr().lock().write_all(&[prefix, text, b"\n"].concat());
 }
 
-fn run(out: &mut dyn io::Write) -> Result<u8> {
-    let mut words = std::env::args_os();
-    let program = words.next().unwrap_or_default();
-    let words: Vec<OsString> = words.collect();
-    let mut context = Context::new(Environment::new(std::env::vars_os()), out);
-
-    let name = Path::new(&program).file_name().unwrap_or_default();
+fn run(context: &mut Context<'_>, words: &[OsString]) -> Result<u8> {
+    let (program, words) = words.split_first().map_or((OsStr::new(""), words), |(first, rest)| (first.as_os_str(), rest));
+    let name = Path::new(program).file_name().unwrap_or_default();
     if let Some(command) = name.as_bytes().strip_prefix(b"git-") {
-        return dispatch(&mut context, OsStr::from_bytes(command), &words);
+        return dispatch(context, OsStr::from_bytes(command), words);
     }
-    let Some(rest) = global_options(&mut context, &words)? else { return Ok(0) };
+    let Some(rest) = global_options(context, words)? else { return Ok(0) };
     let Some((command, arguments)) = rest.split_first() else {
         return Err(Error::unsupported("the command overview printed by a bare `git`"));
     };
@@ -104,7 +144,27 @@ fn run(out: &mut dyn io::Write) -> Result<u8> {
         b"--help" | b"-h" => OsStr::new("help"),
         _ => command,
     };
-    dispatch(&mut context, command, arguments)
+    dispatch(context, command, arguments)
+}
+
+/// Names the command in the trace where upstream does: after it has looked for the repository
+/// that the command table asks for, unless that ends the command.
+fn trace_command(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) {
+    if !trace2::enabled() {
+        return;
+    }
+    let help = matches!(arguments, [word] if word == "-h" || word == "--help-all");
+    let setup = setup(name);
+    let reached = setup == Setup::Later
+        || match (context.repository_if_any(), setup) {
+            (Err(_), _) => false,
+            (Ok(_), Setup::Later | Setup::Optional) => true,
+            (Ok(repository), Setup::Required) => help || repository.is_some(),
+            (Ok(repository), Setup::WorkTree) => help || repository.is_some_and(|found| !found.is_bare()),
+        };
+    if reached {
+        context.trace_command(name.as_bytes());
+    }
 }
 
 fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<u8> {
@@ -112,6 +172,7 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
         return dispatch(context, OsStr::new("help"), &["--exclude-guides".into(), name.to_owned()]);
     }
     if let Some((_, run)) = COMMANDS.iter().find(|(command, _)| name == *command) {
+        trace_command(context, name, arguments);
         return run(context, arguments);
     }
     if UPSTREAM.lines().any(|command| name == command) {
@@ -211,9 +272,11 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
             ("--exec-path", false) => {
                 let path = exec_path(&context.environment)?;
                 context.write(&[path.as_bytes(), b"\n"].concat())?;
+                context.trace_command(b"_query_");
                 return Ok(None);
             }
             ("--list-cmds", true) if attached == Some(OsStr::new("builtins")) => {
+                context.trace_command(b"_query_");
                 for (command, _) in COMMANDS {
                     context.write(format!("{command}\n").as_bytes())?;
                 }

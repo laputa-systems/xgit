@@ -6,7 +6,7 @@ use xgit_core::config::Config;
 use xgit_core::environment::Environment;
 use xgit_core::error::errno_text;
 use xgit_core::repository::{Discovery, Repository};
-use xgit_core::{Error, Result};
+use xgit_core::{Error, Result, trace2};
 
 /// Everything one invocation may use. There is no global state beside it.
 pub struct Context<'a> {
@@ -33,7 +33,7 @@ impl<'a> Context<'a> {
 
     /// The repository, or the error upstream prints when there is none.
     pub fn repository(&self) -> Result<Repository> {
-        match Repository::discover(&self.environment, self.directory()?)? {
+        match self.discover()? {
             Discovery::Found(repository) => Ok(repository),
             Discovery::NotFound(error) => Err(error),
         }
@@ -41,10 +41,31 @@ impl<'a> Context<'a> {
 
     /// For commands that also work outside a repository.
     pub fn repository_if_any(&self) -> Result<Option<Repository>> {
-        match Repository::discover(&self.environment, self.directory()?)? {
+        match self.discover()? {
             Discovery::Found(repository) => Ok(Some(repository)),
             Discovery::NotFound(_) => Ok(None),
         }
+    }
+
+    fn discover(&self) -> Result<Discovery> {
+        let discovery = Repository::discover(&self.environment, self.directory()?)?;
+        if let Discovery::Found(repository) = &discovery {
+            trace2::define_repository(repository);
+        }
+        Ok(discovery)
+    }
+
+    /// Names the command in the trace, together with the settings the user asked to see there.
+    #[track_caller]
+    pub fn trace_command(&mut self, name: &[u8]) {
+        trace2::command_name(&mut self.environment, name);
+        trace2::parameters(&self.environment, || {
+            let directory = self.directory().ok()?;
+            match Repository::discover(&self.environment, directory) {
+                Ok(Discovery::Found(repository)) => Some(repository.config),
+                _ => Config::load(&self.environment, None).ok(),
+            }
+        });
     }
 
     /// The settings in effect, with or without a repository.
