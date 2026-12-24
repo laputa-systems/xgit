@@ -5,6 +5,7 @@ A native Rust implementation of the Git surface required by Laputa and the owned
 **Status:** planning; no commands implemented or qualified yet.
 
 - [Donor code and assimilation plan](docs/donors.md)
+- [git-build 2.98.0 upgrade](docs/git-build-upgrade.md)
 - [Roadmap and execution contract](docs/roadmap.md)
 - [Required feature surface and census](docs/surface.md)
 - [Oracle and qualification contract](docs/qualification.md)
