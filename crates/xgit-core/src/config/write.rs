@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::canonical_key;
-use super::parse::{EventType, Parsed, ParsedEntry, parse};
+use super::parse::{EventType, Item, Stop, parse};
 use crate::error::{errno_text, message};
 use crate::lockfile::{Lock, LockOptions};
 use crate::regex::{Regex, Syntax};
@@ -104,11 +104,7 @@ pub fn set_multivar(
             out
         }
         Some(contents) => {
-            let parsed = parse(&contents).map_err(|_| Error::Failed {
-                message: message([&"invalid config file " as _, &display as _]),
-                status: 3,
-            })?;
-            let store = analyze(&parsed, &canonical, baselen, change, &pattern)?;
+            let store = analyze(&contents, display, &canonical, baselen, change, &pattern)?;
             build_set_content(&contents, &store, change, baselen)?
         }
     };
@@ -207,7 +203,8 @@ impl Store<'_> {
 }
 
 fn analyze<'a>(
-    parsed: &Parsed,
+    contents: &[u8],
+    display: &[u8],
     canonical: &'a [u8],
     baselen: usize,
     change: &Change<'_>,
@@ -223,43 +220,41 @@ fn analyze<'a>(
         canonical,
         compiled,
     };
-    let mut entry_index = 0usize;
-    for (index, event) in parsed.events.iter().enumerate() {
-        if event.kind == EventType::Entry {
-            let entry: &ParsedEntry = &parsed.entries[entry_index];
-            entry_index += 1;
-            store_aux(&mut store, &entry.key, entry.value.as_deref(), index);
+    parse(contents, &mut |item| match item {
+        Item::Entry { key, value, .. } => {
+            let index = store.parsed.len();
+            store_aux(&mut store, key, value, index);
+            Ok(())
         }
-        store.parsed.push(StoreEvent {
-            begin: event.begin,
-            end: event.end,
-            kind: event.kind,
-            is_keys_section: false,
-        });
-        if event.kind == EventType::Section {
-            let section = &event.section_name;
-            if section.len() >= 2 && section.last() == Some(&b'.') {
-                let matches = section.len() - 1 == baselen && {
-                    let left = &section[..baselen];
-                    let right = &canonical[..baselen];
-                    if event.subsection_case_sensitive {
-                        left.eq_ignore_ascii_case(right)
-                    } else {
-                        left == right
-                    }
+        Item::Span { kind, begin, end, section, ignore_case } => {
+            let mut is_keys_section = false;
+            if kind == EventType::Section {
+                let name = section.strip_suffix(b".").filter(|name| !name.is_empty());
+                let Some(name) = name else {
+                    return Err(message([&"invalid section name '" as _, &section as _, &"'" as _]));
                 };
-                store.parsed[index].is_keys_section = matches;
-                store.is_keys_section = matches;
-                if matches {
+                let wanted = &canonical[..baselen];
+                is_keys_section = if ignore_case { name.eq_ignore_ascii_case(wanted) } else { name == wanted };
+                store.is_keys_section = is_keys_section;
+                if is_keys_section {
                     store.section_seen = true;
                     ensure_seen(&mut store.seen, store.seen_nr + 1);
-                    store.seen[store.seen_nr] = index;
+                    store.seen[store.seen_nr] = store.parsed.len();
                 }
-            } else {
-                store.is_keys_section = false;
             }
+            store.parsed.push(StoreEvent { begin, end, kind, is_keys_section });
+            Ok(())
         }
-    }
+    })
+    .map_err(|stop| match stop {
+        Stop::Syntax(line) | Stop::Entry(line, _) => {
+            Error::Fatal(message([&format!("bad config line {line} in file ") as _, &display as _]))
+        }
+        Stop::Span(problem) => Error::Failed {
+            message: message([&problem as _, &"\nerror: invalid config file " as _, &display as _]),
+            status: 3,
+        },
+    })?;
     let parsed_nr = store.parsed.len();
     if store.seen_nr > 1 && !change.multi_replace {
         return Err(Error::Failed {

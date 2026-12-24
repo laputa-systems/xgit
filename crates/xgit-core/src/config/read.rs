@@ -12,7 +12,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::parse::{self, ParsedEntry};
+use super::parse::{TextEntry, parse_text};
 use super::{Config, Entry, Origin, Scope, canonical_key};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
@@ -465,9 +465,10 @@ impl Loader<'_> {
         depth: usize,
         forbid: bool,
     ) -> Result<()> {
-        let parsed = match parse::parse(data) {
-            Ok(parsed) => parsed,
-            Err(line) => {
+        let (entries, error) = parse_text(data);
+        let syntax = match error {
+            None => Ok(()),
+            Some(line) => {
                 let text = match kind {
                     OriginKind::File => {
                         let display = info.as_ref().map_or(Vec::new(), |info| info.display.clone());
@@ -490,22 +491,22 @@ impl Loader<'_> {
                         format!("bad config line {line} in command line").into_bytes()
                     }
                 };
-                return Err(match kind {
+                Err(match kind {
                     OriginKind::Blob => Error::Failed { message: text, status: 1 },
                     _ => Error::Fatal(text),
-                });
+                })
             }
         };
-        for entry in parsed.entries {
+        for entry in entries {
             self.handle_entry(entry, kind, info.as_ref(), blob_name.as_deref(), scope, depth, forbid)?;
         }
-        Ok(())
+        syntax
     }
 
     #[allow(clippy::too_many_arguments)]
     fn handle_entry(
         &mut self,
-        entry: ParsedEntry,
+        entry: TextEntry,
         kind: OriginKind,
         info: Option<&FileInfo>,
         blob_name: Option<&[u8]>,
@@ -859,7 +860,7 @@ impl Loader<'_> {
             let key = canonical_key(&key).map_err(|_| {
                 Error::failed(message([&"invalid key: " as _, &key as _]))
             })?;
-            let entry = ParsedEntry { line: 0, key, value };
+            let entry = TextEntry { line: 0, key, value };
             self.handle_entry(
                 entry,
                 OriginKind::CommandLine,

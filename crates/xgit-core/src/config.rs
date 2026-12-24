@@ -12,6 +12,7 @@ mod read;
 mod typed;
 mod write;
 
+pub use parse::{TextEntry, parse_text};
 pub use read::{Source, global_config_file, load as load_source};
 pub use typed::{Formatted, ValueType, format_value, normalize_value, parse_expiry_date};
 pub use write::{Change, Pattern, prepare_comment, rename_section, set_multivar};
@@ -491,13 +492,8 @@ type Parsed = (usize, Vec<u8>, Option<Vec<u8>>);
 
 /// Parses config file text. The error is the line number upstream reports.
 fn parse(text: &[u8]) -> Result<Vec<Parsed>, usize> {
-    parse::parse(text).map(|parsed| {
-        parsed
-            .entries
-            .into_iter()
-            .map(|entry| (entry.line, entry.key, entry.value))
-            .collect()
-    })
+    let (entries, error) = parse_text(text);
+    error.map_or_else(|| Ok(entries.into_iter().map(|entry| (entry.line, entry.key, entry.value)).collect()), Err)
 }
 
 #[cfg(test)]
