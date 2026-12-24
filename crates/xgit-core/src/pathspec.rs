@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::environment::Environment;
+use crate::number::leading_decimal;
 use crate::tree::Mode;
 use crate::wildmatch::{self, Flags as WildFlags};
 use crate::{Error, Result};
@@ -654,7 +655,7 @@ fn parse_long_magic(element: &[u8]) -> Result<ParsedMagic<'_>> {
         if len != 0 {
             let token = &element[pos..pos + len];
             if let Some(rest) = token.strip_prefix(b"prefix:") {
-                let (value, consumed) = strtol_decimal(rest);
+                let (value, consumed) = leading_decimal(rest).unwrap_or_default();
                 if consumed == 0 && !rest.is_empty() || consumed != rest.len() {
                     return Err(Error::fatal(
                         "invalid parameter for pathspec magic 'prefix'",
@@ -792,40 +793,6 @@ fn strcspn_escaped(text: &[u8], stop: &[u8]) -> usize {
         index += 1;
     }
     index
-}
-
-/// `strtol` in base ten: leading blanks, an optional sign, then digits.
-fn strtol_decimal(text: &[u8]) -> (i64, usize) {
-    let mut index = 0;
-    while text.get(index).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')) {
-        index += 1;
-    }
-    let negative = match text.get(index) {
-        Some(b'-') => {
-            index += 1;
-            true
-        }
-        Some(b'+') => {
-            index += 1;
-            false
-        }
-        _ => false,
-    };
-    let digits = index;
-    let mut magnitude: i128 = 0;
-    while let Some(&byte) = text.get(index) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        magnitude = magnitude.saturating_mul(10).saturating_add(i128::from(byte - b'0'));
-        index += 1;
-    }
-    if index == digits {
-        return (0, 0);
-    }
-    let value = if negative { -magnitude } else { magnitude };
-    let value = i64::try_from(value).unwrap_or(if negative { i64::MIN } else { i64::MAX });
-    (value, index)
 }
 
 fn outside_repository(

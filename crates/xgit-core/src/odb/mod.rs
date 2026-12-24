@@ -29,7 +29,8 @@ use stores::{Part, Place, Store};
 #[doc(inline)]
 pub use notices::{Notice, Notices};
 #[doc(inline)]
-pub use peel::{Commit, Tag};
+pub use crate::commit_object::Headers as Commit;
+pub use peel::Tag;
 
 /// A whole object.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -2,13 +2,10 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufRead as _};
-use std::path::PathBuf;
 
-use xgit_core::config::{Config, Entry};
 use xgit_core::error::errno_text;
-use xgit_core::object::{self, ObjectKind};
+use xgit_core::object::ObjectKind;
 use xgit_core::odb::Odb;
-use xgit_core::permissions::Sharing;
 use xgit_core::refs::Refs;
 use xgit_core::tree;
 use xgit_core::{Error, Result, loose};
@@ -57,20 +54,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         context.change_directory(root)?;
     }
     let directory = context.directory()?.to_owned();
-    let hash = repository.format.hash;
-    let sharing = Sharing::from_config(&repository.config)?;
-    let level = compression_level(&repository.config)?;
-    let objects_dir = match context.environment.get("GIT_OBJECT_DIRECTORY").filter(|path| !path.is_empty()) {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if path.is_absolute() { path } else { directory.join(path) }
-        }
-        None => repository.common_dir.join("objects"),
-    };
     let odb = {
         let refs = Refs::open(&repository)?;
         Odb::open(&repository, &context.environment, &directory, &refs)?
     };
+
+    let writer = loose::Writer::open(&odb, &repository.config, &context.environment)?;
 
     let delimiter = if nul_terminated { 0 } else { b'\n' };
     let stdin = io::stdin();
@@ -103,8 +92,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             // before any entry creates no tree.
         } else {
             let content = tree::serialize_tree(&mut entries);
-            let oid = object::hash_object(hash, ObjectKind::Tree, &content)?;
-            loose::write(&objects_dir, sharing, level, ObjectKind::Tree, &content, oid)?;
+            let oid = writer.write(ObjectKind::Tree, &content, || Error::fatal("unable to write tree object"));
+            let _ = odb.notices().write_to(&mut io::stderr().lock());
+            let oid = oid?;
             let mut text = oid.to_string().into_bytes();
             text.push(b'\n');
             context.write(&text)?;
@@ -113,33 +103,4 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         entries.clear();
     }
     Ok(0)
-}
-
-fn compression_level(config: &Config) -> Result<i32> {
-    let mut level = -1;
-    let mut loose_seen = false;
-    for entry in config.entries() {
-        match entry.key.as_slice() {
-            b"core.loosecompression" => {
-                level = parse_level(entry)?;
-                loose_seen = true;
-            }
-            b"core.compression" if !loose_seen => {
-                level = parse_level(entry)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(level)
-}
-
-fn parse_level(entry: &Entry) -> Result<i32> {
-    let level = entry.integer()?;
-    if level == -1 {
-        Ok(-1)
-    } else if (0..=9).contains(&level) {
-        Ok(level as i32)
-    } else {
-        Err(Error::fatal(format!("bad zlib compression level {level}")))
-    }
 }

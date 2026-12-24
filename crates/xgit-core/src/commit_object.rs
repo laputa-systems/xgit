@@ -3,12 +3,8 @@
 //! Ported from upstream Git `commit.c` and the Grit donor `objects/core.rs` and
 //! `objects/extra_headers.rs`.
 
-use std::path::Path;
-
-use crate::object::{self, ObjectKind};
 use crate::oid::{HashKind, Oid};
-use crate::permissions::Sharing;
-use crate::{loose, Error, Result};
+use crate::{Error, Result};
 
 /// The headers that commit walks need: root tree, parents and committer date.
 ///
@@ -41,22 +37,23 @@ pub struct Commit {
     pub message: Vec<u8>,
 }
 
-/// Parse the tree, parents and committer date of a commit object. Upstream
-/// `parse_commit_buffer`.
-pub fn parse_headers(oid: &Oid, data: &[u8]) -> Result<Headers> {
-    let corrupt = |what: &str| Error::fatal(format!("{what} {oid}"));
-    let (tree, mut rest) =
-        id_line(data, b"tree ", oid.kind()).ok_or_else(|| corrupt("bogus commit object"))?;
-    let tree = tree.ok_or_else(|| corrupt("bad tree pointer in commit"))?;
-    let mut parents = Vec::new();
-    while rest.starts_with(b"parent ") {
-        let Some((Some(parent), tail)) = id_line(rest, b"parent ", oid.kind()) else {
-            return Err(corrupt("bad parents in commit"));
-        };
-        parents.push(parent);
-        rest = tail;
+impl Headers {
+    /// Parses the content of the commit `oid`. Upstream `parse_commit_buffer`.
+    pub fn parse(oid: &Oid, data: &[u8]) -> Result<Self> {
+        let corrupt = |what: &str| Error::fatal(format!("{what} {oid}"));
+        let (tree, mut rest) =
+            id_line(data, b"tree ", oid.kind()).ok_or_else(|| corrupt("bogus commit object"))?;
+        let tree = tree.ok_or_else(|| corrupt("bad tree pointer in commit"))?;
+        let mut parents = Vec::new();
+        while rest.starts_with(b"parent ") {
+            let Some((Some(parent), tail)) = id_line(rest, b"parent ", oid.kind()) else {
+                return Err(corrupt("bad parents in commit"));
+            };
+            parents.push(parent);
+            rest = tail;
+        }
+        Ok(Self { tree, parents, date: commit_date(rest).unwrap_or(0) })
     }
-    Ok(Headers { tree, parents, date: commit_date(rest).unwrap_or(0) })
 }
 
 impl Commit {
@@ -272,21 +269,8 @@ pub fn check_message(message: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Hash commit content and write it as a loose object. Returns its id.
-pub fn write(
-    data: &[u8],
-    objects_dir: &Path,
-    sharing: Sharing,
-    level: i32,
-    hash: HashKind,
-) -> Result<Oid> {
-    let oid = object::hash_object(hash, ObjectKind::Commit, data)?;
-    loose::write(objects_dir, sharing, level, ObjectKind::Commit, data, oid)?;
-    Ok(oid)
-}
-
 /// The rest of a line that starts with `key`, and what follows the line.
-fn line<'a>(data: &'a [u8], key: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+pub(crate) fn line<'a>(data: &'a [u8], key: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
     let rest = data.strip_prefix(key)?;
     let end = rest.iter().position(|&byte| byte == b'\n')?;
     Some((&rest[..end], &rest[end + 1..]))
@@ -294,7 +278,7 @@ fn line<'a>(data: &'a [u8], key: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
 
 /// Like [`line`] for a line that holds one id. The inner `None` is a line of the right
 /// length that is no id.
-fn id_line<'a>(data: &'a [u8], key: &[u8], hash: HashKind) -> Option<(Option<Oid>, &'a [u8])> {
+pub(crate) fn id_line<'a>(data: &'a [u8], key: &[u8], hash: HashKind) -> Option<(Option<Oid>, &'a [u8])> {
     let (hex, rest) = line(data, key)?;
     (hex.len() == hash.hex_len()).then(|| (Oid::from_hex(hash, hex), rest))
 }
@@ -307,7 +291,7 @@ fn commit_date(headers: &[u8]) -> Option<i64> {
 }
 
 /// The decimal number at the start of `text`, or 0, as `strtoumax` reads it.
-fn timestamp(text: &[u8]) -> i64 {
+pub(crate) fn timestamp(text: &[u8]) -> i64 {
     let text = text.trim_ascii_start();
     let digits = text.iter().take_while(|byte| byte.is_ascii_digit());
     digits.fold(0_i64, |value, digit| value.saturating_mul(10).saturating_add(i64::from(digit - b'0')))
@@ -377,11 +361,11 @@ mod tests {
             let commit = sample(hash);
             let bytes = commit.to_bytes();
             let target = oid(hash, 1);
-            let headers = parse_headers(&target, &bytes).unwrap();
+            let headers = Headers::parse(&target, &bytes).unwrap();
             assert_eq!(headers.tree, commit.tree);
             assert_eq!(headers.parents, commit.parents);
             assert_eq!(headers.date, 2);
-            assert!(parse_headers(&target, b"not a commit").is_err());
+            assert!(Headers::parse(&target, b"not a commit").is_err());
         }
     }
 

@@ -4,19 +4,16 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::PathBuf;
 
 use xgit_core::commit_object::{self, Commit};
-use xgit_core::config::Config;
 use xgit_core::error::errno_text;
 use xgit_core::ident::{self, IdentFlags, IdentSettings};
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{Answer, Hint, ObjectNames, Options};
 use xgit_core::odb::Odb;
 use xgit_core::oid::Oid;
-use xgit_core::permissions::Sharing;
 use xgit_core::refs::Refs;
-use xgit_core::{Error, Result};
+use xgit_core::{Error, Result, loose};
 
 use crate::context::Context;
 use crate::options::{Opt, Rules, Syntax};
@@ -140,20 +137,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
     }
 
-    let sharing = Sharing::from_config(&repository.config)?;
-    let level = compression_level(&repository.config)?;
-    let objects_dir = match environment.get("GIT_OBJECT_DIRECTORY").filter(|path| !path.is_empty()) {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if path.is_absolute() {
-                path
-            } else {
-                directory.join(path)
-            }
-        }
-        None => repository.common_dir.join("objects"),
-    };
-    let oid = commit_object::write(&data, &objects_dir, sharing, level, repository.format.hash)?;
+    let writer = loose::Writer::open(&odb, &repository.config, environment)?;
+    let oid = writer.write(ObjectKind::Commit, &data, || Error::Status(1));
+    print_notices(&refs);
+    let oid = oid?;
     let mut line = oid.to_string().into_bytes();
     line.push(b'\n');
     out.write_all(&line).map_err(|error| crate::context::write_error(&error))?;
@@ -245,33 +232,4 @@ fn print_notices(refs: &Refs) {
 fn write_stderr(text: &[u8]) {
     let mut stderr = io::stderr().lock();
     let _ = stderr.write_all(text);
-}
-
-fn compression_level(config: &Config) -> Result<i32> {
-    let mut level = -1;
-    let mut loose_seen = false;
-    for entry in config.entries() {
-        match entry.key.as_slice() {
-            b"core.loosecompression" => {
-                level = parse_level(entry)?;
-                loose_seen = true;
-            }
-            b"core.compression" if !loose_seen => {
-                level = parse_level(entry)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(level)
-}
-
-fn parse_level(entry: &xgit_core::config::Entry) -> Result<i32> {
-    let level = entry.integer()?;
-    if level == -1 {
-        Ok(-1)
-    } else if (0..=9).contains(&level) {
-        Ok(level as i32)
-    } else {
-        Err(Error::fatal(format!("bad zlib compression level {level}")))
-    }
 }

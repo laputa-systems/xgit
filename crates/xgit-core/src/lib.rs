@@ -20,6 +20,7 @@ pub mod interrupt;
 pub mod lockfile;
 pub mod loose;
 pub mod mailmap;
+pub mod number;
 pub mod object;
 pub mod object_name;
 pub mod odb;

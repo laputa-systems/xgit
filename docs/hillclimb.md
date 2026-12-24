@@ -70,6 +70,9 @@ the logic with unit tests in `crates/xgit-core`.
 | Settings | `xgit_core::config` |
 | `<path>.lock` | `xgit_core::lockfile` |
 | Other temporary files, removed if a signal arrives | `xgit_core::interrupt` |
+| Writing objects: `-w`, new trees, commits, tags | `xgit_core::loose::Writer`, one per invocation |
+| `core.fsync` for any file but a loose object | `xgit_core::durability` |
+| C `strtol` at the start of a text | `xgit_core::number` |
 | `core.sharedRepository` | `xgit_core::permissions` |
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |

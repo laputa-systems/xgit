@@ -2,14 +2,11 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
-use std::path::PathBuf;
 
-use xgit_core::config::{Config, Entry};
 use xgit_core::error::errno_text;
 use xgit_core::fsck_object::{self, MsgId, MsgType, Options as FsckOptions};
 use xgit_core::object::{self, ObjectKind};
 use xgit_core::odb::{Odb, ReadError};
-use xgit_core::permissions::Sharing;
 use xgit_core::refs::Refs;
 use xgit_core::{Error, Result, loose};
 
@@ -75,22 +72,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
 
     verify_object_in_tag(&odb, &repository, &target)?;
 
-    let oid = object::hash_object(repository.format.hash, ObjectKind::Tag, &data)?;
-    let level = compression_level(&repository.config)?;
-    let sharing = Sharing::from_config(&repository.config)?;
-    let objects_dir = match context.environment.get("GIT_OBJECT_DIRECTORY").filter(|path| !path.is_empty()) {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if path.is_absolute() {
-                path
-            } else {
-                context.directory()?.join(path)
-            }
-        }
-        None => repository.common_dir.join("objects"),
-    };
-    loose::write(&objects_dir, sharing, level, ObjectKind::Tag, &data, oid)
-        .map_err(|_| Error::fatal("unable to write tag file"))?;
+    let writer = loose::Writer::open(&odb, &repository.config, &context.environment)?;
+    let oid = writer.write(ObjectKind::Tag, &data, || Error::fatal("unable to write tag file"));
+    let _ = odb.notices().write_to(&mut io::stderr().lock());
+    let oid = oid?;
 
     let mut line = oid.to_string().into_bytes();
     line.push(b'\n');
@@ -126,35 +111,6 @@ fn verify_object_in_tag(
         return Err(Error::fatal("tag on stdin did not refer to a valid object"));
     }
     Ok(())
-}
-
-fn compression_level(config: &Config) -> Result<i32> {
-    let mut level = -1;
-    let mut loose_seen = false;
-    for entry in config.entries() {
-        match entry.key.as_slice() {
-            b"core.loosecompression" => {
-                level = parse_level(entry)?;
-                loose_seen = true;
-            }
-            b"core.compression" if !loose_seen => {
-                level = parse_level(entry)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(level)
-}
-
-fn parse_level(entry: &Entry) -> Result<i32> {
-    let level = entry.integer()?;
-    if level == -1 {
-        Ok(-1)
-    } else if (0..=9).contains(&level) {
-        Ok(level as i32)
-    } else {
-        Err(Error::fatal(format!("bad zlib compression level {level}")))
-    }
 }
 
 fn write_stderr(prefix: &[u8], id: &[u8], separator: &[u8], message: &[u8]) {

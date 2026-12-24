@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use xgit_core::config::Config;
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
+use xgit_core::number;
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{self, Answer, ObjectNames};
 use xgit_core::odb::Odb;
@@ -133,7 +134,7 @@ impl Flags {
                         AbbrevChoice::Full
                     } else if let Some(value) = &event.value {
                         let bytes = value.as_bytes();
-                        let (value, consumed) = decimal(bytes);
+                        let (value, consumed) = number::leading_decimal(bytes).unwrap_or_default();
                         if bytes.is_empty() || consumed != bytes.len() {
                             return Err(Error::Usage {
                                 text: b"error: option `abbrev' expects a numerical value\n".to_vec(),
@@ -304,43 +305,6 @@ fn configured_default_abbrev(config: &Config) -> Result<i64> {
         return Err(Error::fatal(format!("abbrev length out of range: {digits}")));
     }
     Ok(digits)
-}
-
-/// `strtol` in base ten: leading blanks, an optional sign, then digits.
-fn decimal(text: &[u8]) -> (i64, usize) {
-    let mut index = 0;
-    while text
-        .get(index)
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
-    {
-        index += 1;
-    }
-    let negative = match text.get(index) {
-        Some(b'-') => {
-            index += 1;
-            true
-        }
-        Some(b'+') => {
-            index += 1;
-            false
-        }
-        _ => false,
-    };
-    let digits = index;
-    let mut magnitude: i128 = 0;
-    while let Some(&byte) = text.get(index) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        magnitude = magnitude.saturating_mul(10).saturating_add(i128::from(byte - b'0'));
-        index += 1;
-    }
-    if index == digits {
-        return (0, 0);
-    }
-    let value = if negative { -magnitude } else { magnitude };
-    let value = i64::try_from(value).unwrap_or(if negative { i64::MIN } else { i64::MAX });
-    (value, index)
 }
 
 struct Show<'a> {
