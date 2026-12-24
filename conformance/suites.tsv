@@ -61,7 +61,7 @@ t0202-gettext-perl	I	S18	excluded	Perl runtime and email sending: surface.md exc
 t0203-gettext-setlocale-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
 t0204-gettext-reencode-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
 t0210-trace2-normal	I	S01	required	
-t0211-trace2-perf	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
+t0211-trace2-perf	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs,crates/xgit-cli/tests/trace2.rs
 t0212-trace2-event	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
 t0213-trace2-ancestry	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
 t0300-credentials	F	S12	required	
