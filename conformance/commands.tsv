@@ -3,16 +3,16 @@ version	I	required	-	-	22
 check-ref-format	B	required	-	refname	2	
 stripspace	I	required	-	stripspace	1	
 hash-object	A	required	-	object,loose,convert,attributes	9	
-cat-file	A	required	hash-object	pack,packidx,mailmap	22	
+cat-file	A	required	hash-object	odb,pack,packidx,tree,refs,reflog,index,object-name,mailmap	22	
 url-parse	F	required	-	url	0	
 var	B	required	-	config,ident,date	1	
-config	B	required	var	config	36	
-init	B	required	config	repo,template	46	
+config	B	required	var	config,regex,color	36	
+init	B	required	config,cat-file	repo,template	46	
 init-db	B	required	init	-	0	alias of init
-count-objects	A	required	cat-file	object	2	
+count-objects	A	required	cat-file	odb	2	
 show-index	A	required	cat-file	packidx	0	
-mktree	A	required	hash-object	tree	4	
-mktag	A	required	hash-object	fsck-object	0	
+mktree	A	required	cat-file	tree	4	
+mktag	A	required	cat-file	fsck-object	0	
 unpack-file	A	required	cat-file	-	0	
 symbolic-ref	B	required	init	refs	10	
 update-ref	B	required	symbolic-ref,var	refs,reftable,reflog	10	
@@ -21,13 +21,13 @@ pack-refs	B	required	update-ref	refs,reftable	1
 refs	B	required	update-ref,pack-refs,for-each-ref	refs-migrate	6	
 reflog	B	required	update-ref,rev-parse	reflog	1	
 commit-tree	A	required	hash-object,var	commit-object	4	
-rev-parse	D	required	update-ref,cat-file	revparse,parseopts-cmd	94	
+rev-parse	D	required	update-ref,cat-file	object-name,parseopts-cmd	94	
 merge-base	D	required	rev-parse	revwalk	4	
-rev-list	D	required	merge-base,ls-tree	revwalk,list-objects,bisect	15	
+rev-list	D	required	merge-base,ls-tree,config	revwalk,list-objects,bisect	15	
 name-rev	D	required	merge-base	name-rev	1	
 describe	D	required	merge-base	describe	13	
 cherry	D	required	patch-id,rev-list	-	9	
-for-each-ref	B	required	merge-base,update-ref	reffilter	5	
+for-each-ref	B	required	merge-base,update-ref,config	reffilter	5	
 tag	B	required	for-each-ref	tag	32	
 branch	B	required	for-each-ref,config	branch	29	
 ls-files	C	required	check-attr,check-ignore,update-index	dir	43	
@@ -35,7 +35,7 @@ ls-tree	C	required	cat-file	pathspec,tree	15
 check-attr	C	required	update-index	attributes	0	
 check-ignore	C	required	update-index	ignore	21	
 check-mailmap	D	required	cat-file	mailmap	0	
-update-index	C	required	hash-object	index,racy	9	
+update-index	C	required	cat-file	index	9	
 write-tree	C	required	update-index,mktree	cache-tree	6	
 read-tree	C	required	write-tree,ls-tree	unpack-trees	4	
 checkout-index	C	required	update-index	entry,convert	0	
@@ -54,7 +54,7 @@ apply	E	required	diff	apply	23
 blame	E	required	diff,rev-list	blame	2	
 annotate	E	required	blame	-	0	alias of blame
 status	C	required	diff-index,ls-files	wt-status,untracked-cache	67	
-commit	C	required	status,commit-tree,write-tree,hook	commit,trailer	42	
+commit	C	required	status,commit-tree,write-tree,hook	commit,trailer,editor	42	
 hook	B	required	config	hooks	3	
 reset	C	required	read-tree,diff-index	reset	18	
 restore	C	required	checkout	-	6	
@@ -62,7 +62,7 @@ switch	C	required	checkout	-	14
 checkout	C	required	read-tree,diff-index,branch,merge-file	checkout	56	
 clean	C	required	ls-files	clean	14	
 worktree	C	required	checkout,update-ref	worktree,cow	35	
-log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log	36	
+log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager	36	
 show	D	required	log	-	43	
 whatchanged	D	required	log	-	0	removed in Git 3.0; keep the profile difference
 shortlog	D	required	log	shortlog	1	

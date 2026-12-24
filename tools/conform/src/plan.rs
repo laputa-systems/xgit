@@ -181,8 +181,8 @@ pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
         }
         print_owned(layout, tables, unit)?;
         println!("  In mod.rs and lib.rs, add only the `mod` line and the table row for this unit.");
+        print_modules(layout, tables, command);
         println!("\nRead first:");
-        println!("  {:<22} docs/donors.md, lane {} of the mapping table", "donor engine", command.lane);
         existing("specification", vec![format!("git/Documentation/git-{unit}.adoc")]);
         existing("upstream behavior", vec![
             format!("git/builtin/{unit}.c"),
@@ -243,6 +243,34 @@ pub fn scope(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
         paths.join(", ")
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// The modules this unit builds, and the ones already there to call.
+fn print_modules(layout: &Layout, tables: &Tables, command: &GitCommand) {
+    let written = |module: &str| {
+        module_paths(module).into_iter().find(|path| layout.worktree.join(path).exists())
+    };
+    println!("\nModules you own. Later units call and extend them, so whatever part you write behaves exactly as upstream");
+    println!("or refuses; no approximations. Shared concepts go here, not in the command file:");
+    for name in &command.modules {
+        let module = &tables.modules[name];
+        let state = if written(name).is_some() { "extend" } else { "create" };
+        println!("  {state} {name}: {}", module.holds);
+        for path in &module.upstream {
+            println!("    upstream  {}", layout.shared.join("src/git").join(path).display());
+        }
+        for path in &module.donor {
+            println!("    donor     {}", layout.shared.join("src/grit/grit-lib/src").join(path).display());
+        }
+    }
+    println!("\nModules already written. Call them; never write your own version:");
+    for (name, module) in tables.modules.iter().filter(|(name, _)| !command.modules.contains(name)) {
+        if let Some(path) = written(name) {
+            println!("  {path}: {}", module.holds);
+        }
+    }
+    println!("  docs/hillclimb.md, \"Shared code\", lists the basic ones");
+    println!("Anything else in conformance/modules.tsv belongs to a later unit. If you need it, stop and report.");
 }
 
 fn print_owned(layout: &Layout, tables: &Tables, unit: &str) -> Result<(), String> {
@@ -342,6 +370,7 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
             }
         }
     }
+    problems.extend(module_problems(layout, tables));
     problems.extend(cycle(tables).map(|name| format!("{name} depends on itself")));
     for profile in Profile::ALL {
         if !layout.baseline(profile).exists() {
@@ -365,6 +394,25 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
         println!("{problem}");
     }
     Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn module_problems(layout: &Layout, tables: &Tables) -> Vec<String> {
+    let mut problems = Vec::new();
+    let owned: BTreeSet<&String> = tables.commands.values().flat_map(|command| &command.modules).collect();
+    problems.extend(
+        owned.iter().filter(|name| !tables.modules.contains_key(**name)).map(|name| format!("module {name} is not in modules.tsv")),
+    );
+    for (name, module) in &tables.modules {
+        if !owned.contains(name) {
+            problems.push(format!("no command writes module {name}"));
+        }
+        for (root, paths) in [("git", &module.upstream), ("grit/grit-lib/src", &module.donor)] {
+            for path in paths.iter().filter(|path| !layout.shared.join("src").join(root).join(path).exists()) {
+                problems.push(format!("module {name}: {root}/{path} does not exist"));
+            }
+        }
+    }
+    problems
 }
 
 /// A command left over after repeatedly removing those with no unresolved needs.

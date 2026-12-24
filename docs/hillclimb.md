@@ -29,6 +29,10 @@ failure in your script points at your command. If xgit itself starts `git`, the 
 - **Refuse what you do not implement.** An option, config value or repository format you do not
   handle returns `Error::unsupported("...")` before anything is written. Never ignore it, guess, or
   report success. A case that fails with a refusal is honest; a case that passes by accident is a bug.
+- **One home for each concept.** `conformance/modules.tsv` says which module holds what, and your brief
+  lists the ones you own and the ones already written. Put shared logic in its module, and call modules
+  that exist. Never write a small private version of one you lack, and never catch another module's
+  refusal to go around it. Unfinished parts of your own module refuse.
 - **Implement behavior, not cases.** Code that recognizes a test, its paths, its environment or its
   expected output is rejected, and so is output that is printed without doing the work.
 - **No other Git.** No `git` subprocess, no Git library, no new dependency. SSH, hooks, filters,
@@ -74,6 +78,7 @@ the logic with unit tests in `crates/xgit-core`.
 Stop, push what you have, and say exactly what you need when:
 
 - a file outside your brief must change, or a shared interface is missing or wrong;
+- you need a module from `conformance/modules.tsv` that is neither yours nor written yet;
 - you need a new dependency or `unsafe` code;
 - a case needs a command that is not implemented and not in your unit;
 - you believe a test or the baseline is wrong (name the case and show the oracle's output);
