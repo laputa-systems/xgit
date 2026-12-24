@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 description = "Native Git repository engine"
 
+[features]
+breaking-changes = []
+
 [dependencies]
 libc.workspace = true
 rustix.workspace = true

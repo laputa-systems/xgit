@@ -21,13 +21,13 @@ pack-refs	B	required	update-ref	refs,reftable	1
 refs	B	required	update-ref,pack-refs,for-each-ref	refs-migrate	6	
 reflog	B	required	update-ref,rev-parse	reflog	1	
 commit-tree	A	required	hash-object,var	commit-object	4	
-rev-parse	D	required	update-ref,cat-file	object-name,parseopts-cmd	94	
+rev-parse	D	required	update-ref,cat-file	object-name,parseopts-cmd,date	94	
 merge-base	D	required	rev-parse	revwalk	4	
 rev-list	D	required	merge-base,ls-tree,config	revwalk,list-objects,bisect	15	
 name-rev	D	required	merge-base	name-rev	1	
 describe	D	required	merge-base	describe	13	
 cherry	D	required	patch-id,rev-list	-	9	
-for-each-ref	B	required	merge-base,update-ref,config	reffilter	5	
+for-each-ref	B	required	merge-base,update-ref,config	reffilter,date	5	
 tag	B	required	for-each-ref	tag	32	
 branch	B	required	for-each-ref,config	branch	29	
 ls-files	C	required	check-attr,check-ignore,update-index	dir	43	

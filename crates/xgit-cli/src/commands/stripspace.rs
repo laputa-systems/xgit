@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::io::Read as _;
 
-use xgit_core::config::Config;
 use xgit_core::error::errno_text;
 use xgit_core::{Error, Result, stripspace};
 
@@ -42,7 +41,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
     let mode = parsed.events.last().map(|event| event.id);
     let marker = match mode {
-        Some(_) => comment_marker(&context.config()?)?,
+        Some(_) => stripspace::comment_marker(&context.config()?)?,
         None => Vec::new(),
     };
     let mut text = Vec::new();
@@ -56,23 +55,4 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     };
     context.write(&output)?;
     Ok(0)
-}
-
-/// `core.commentChar` and its alias `core.commentString`; the later setting wins.
-fn comment_marker(config: &Config) -> Result<Vec<u8>> {
-    let names = [&b"core.commentchar"[..], b"core.commentstring"];
-    let mut marker = b"#".to_vec();
-    for entry in config.entries().iter().filter(|entry| names.contains(&entry.key.as_slice())) {
-        let value = entry.string()?;
-        let name = String::from_utf8_lossy(&entry.key);
-        if value.is_empty() {
-            return Err(Error::fatal(format!("{name} must have at least one character")));
-        }
-        if value.contains(&b'\n') {
-            return Err(Error::fatal(format!("{name} cannot contain newline")));
-        }
-        // "auto" is only meaningful to commands that inspect the message being edited.
-        marker = if value.eq_ignore_ascii_case(b"auto") { b"#".to_vec() } else { value.to_vec() };
-    }
-    Ok(marker)
 }

@@ -8,6 +8,7 @@ pub mod attributes;
 pub mod config;
 pub mod convert;
 pub mod date;
+pub mod editor;
 pub mod environment;
 pub mod error;
 pub mod ident;
@@ -16,6 +17,7 @@ pub mod lockfile;
 pub mod loose;
 pub mod object;
 pub mod oid;
+pub mod pager;
 pub mod permissions;
 pub mod quote;
 pub mod refname;
@@ -27,3 +29,7 @@ pub mod wildmatch;
 pub mod zlib;
 
 pub use error::{Error, Result};
+
+/// Whether this is the Git 3.0 preview. Upstream decides the same way, when it is compiled:
+/// `#ifdef WITH_BREAKING_CHANGES` becomes `if BREAKING_CHANGES`.
+pub const BREAKING_CHANGES: bool = cfg!(feature = "breaking-changes");

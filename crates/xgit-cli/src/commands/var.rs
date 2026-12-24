@@ -10,11 +10,8 @@ use xgit_core::config::{
     Config, global_config_paths, normalize_path, system_config_path, xdg_config_home,
 };
 use xgit_core::environment::Environment;
-use xgit_core::error::message;
 use xgit_core::ident::{self, IdentFlags, IdentSettings, Role};
-use xgit_core::refname::{check_refname_format, RefNameOptions};
-use xgit_core::system;
-use xgit_core::{Error, Result};
+use xgit_core::{Result, editor, pager, refname, stripspace, system};
 
 use crate::context::Context;
 use crate::options::{Opt, Rules, Syntax};
@@ -233,7 +230,7 @@ fn write_entry(
 
 fn prepare_config(config: &Config) -> Result<IdentSettings> {
     let settings = IdentSettings::from_config(config)?;
-    let _ = comment_marker(config)?;
+    stripspace::comment_marker(config)?;
     for entry in config.entries() {
         if entry.key.as_slice() == b"core.editor" {
             entry.string()?;
@@ -265,13 +262,13 @@ fn read_variable(
         | Variable::AuthorName
         | Variable::AuthorEmail
         | Variable::AuthorDate => ident_value(environment, settings, Role::Author, variable, flags)?,
-        Variable::Editor => git_editor(environment, config)?.map(Value::One),
-        Variable::SequenceEditor => git_sequence_editor(environment, config)?.map(Value::One),
+        Variable::Editor => editor::command(environment, config)?.map(Value::One),
+        Variable::SequenceEditor => editor::sequence_command(environment, config)?.map(Value::One),
         Variable::Pager => {
-            let pager = git_pager(environment, config)?;
+            let pager = pager::command(environment, config)?;
             Some(Value::One(pager.unwrap_or_else(|| b"cat".to_vec())))
         }
-        Variable::DefaultBranch => Some(Value::One(default_branch(environment, config)?)),
+        Variable::DefaultBranch => Some(Value::One(refname::default_branch(environment, config)?)),
         Variable::ShellPath => Some(Value::One(b"/bin/sh".to_vec())),
         Variable::AttrSystem => {
             if environment.flag("GIT_ATTR_NOSYSTEM", false)? {
@@ -302,7 +299,7 @@ fn read_variable(
                 .collect();
             Some(Value::Multi(paths))
         }
-        Variable::CommentString => Some(Value::One(comment_marker(config)?)),
+        Variable::CommentString => Some(Value::One(stripspace::comment_marker(config)?)),
         Variable::Hostname => Some(Value::One(system::hostname())),
     };
     Ok(value)
@@ -339,116 +336,6 @@ fn ident_value(
         _ => split.date_time.map(|bytes| bytes.to_vec()),
     };
     Ok(value.map(Value::One))
-}
-
-fn is_terminal_dumb(environment: &Environment) -> bool {
-    match environment.get("TERM") {
-        None => true,
-        Some(term) => term.as_bytes() == b"dumb",
-    }
-}
-
-fn config_string(config: &Config, key: &str) -> Result<Option<Vec<u8>>> {
-    match config.get(key) {
-        None => Ok(None),
-        Some(entry) => Ok(Some(entry.string()?.to_vec())),
-    }
-}
-
-fn git_editor(environment: &Environment, config: &Config) -> Result<Option<Vec<u8>>> {
-    if let Some(editor) = environment.get("GIT_EDITOR") {
-        return Ok(Some(editor.as_bytes().to_vec()));
-    }
-    if let Some(editor) = config_string(config, "core.editor")? {
-        return Ok(Some(editor));
-    }
-    let dumb = is_terminal_dumb(environment);
-    if !dumb
-        && let Some(visual) = environment.get("VISUAL")
-    {
-        return Ok(Some(visual.as_bytes().to_vec()));
-    }
-    if let Some(editor) = environment.get("EDITOR") {
-        return Ok(Some(editor.as_bytes().to_vec()));
-    }
-    if dumb {
-        return Ok(None);
-    }
-    Ok(Some(b"vi".to_vec()))
-}
-
-fn git_sequence_editor(environment: &Environment, config: &Config) -> Result<Option<Vec<u8>>> {
-    if let Some(editor) = environment.get("GIT_SEQUENCE_EDITOR") {
-        return Ok(Some(editor.as_bytes().to_vec()));
-    }
-    if let Some(editor) = config_string(config, "sequence.editor")? {
-        return Ok(Some(editor));
-    }
-    git_editor(environment, config)
-}
-
-fn git_pager(environment: &Environment, config: &Config) -> Result<Option<Vec<u8>>> {
-    let pager = if let Some(pager) = environment.get("GIT_PAGER") {
-        pager.as_bytes().to_vec()
-    } else if let Some(pager) = config_string(config, "core.pager")? {
-        pager
-    } else if let Some(pager) = environment.get("PAGER") {
-        pager.as_bytes().to_vec()
-    } else {
-        b"less".to_vec()
-    };
-    if pager.is_empty() || pager == b"cat" {
-        Ok(None)
-    } else {
-        Ok(Some(pager))
-    }
-}
-
-fn default_branch(environment: &Environment, config: &Config) -> Result<Vec<u8>> {
-    if let Some(name) = environment
-        .get("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME")
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(name.as_bytes().to_vec());
-    }
-    let name = match config.get("init.defaultbranch") {
-        Some(entry) => entry.string().map_err(|_| Error::fatal("could not retrieve `init.defaultBranch`"))?.to_vec(),
-        None => b"master".to_vec(),
-    };
-    let mut full = b"refs/heads/".to_vec();
-    full.extend_from_slice(&name);
-    if !check_refname_format(&full, RefNameOptions::default()) {
-        return Err(Error::Fatal(message([
-            &"invalid branch name: init.defaultBranch = " as _,
-            &name as _,
-        ])));
-    }
-    Ok(name)
-}
-
-fn comment_marker(config: &Config) -> Result<Vec<u8>> {
-    let mut marker = b"#".to_vec();
-    for entry in config.entries().iter().filter(|entry| {
-        matches!(entry.key.as_slice(), b"core.commentchar" | b"core.commentstring")
-    }) {
-        let value = entry.string()?;
-        if value.eq_ignore_ascii_case(b"auto") {
-            marker = b"#".to_vec();
-        } else if value.is_empty() {
-            return Err(Error::Fatal(message([
-                &entry.key as _,
-                &" must have at least one character" as _,
-            ])));
-        } else if value.contains(&b'\n') {
-            return Err(Error::Fatal(message([
-                &entry.key as _,
-                &" cannot contain newline" as _,
-            ])));
-        } else {
-            marker = value.to_vec();
-        }
-    }
-    Ok(marker)
 }
 
 #[cfg(test)]

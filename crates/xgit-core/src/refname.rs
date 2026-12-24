@@ -1,5 +1,12 @@
 //! Which ref names are well formed: upstream `check_refname_format`.
 
+use std::os::unix::ffi::OsStrExt as _;
+
+use crate::config::Config;
+use crate::environment::Environment;
+use crate::error::message;
+use crate::{BREAKING_CHANGES, Error, Result};
+
 /// Upstream `REFNAME_*` flags for `check_refname_format`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RefNameOptions {
@@ -35,6 +42,24 @@ pub fn check_refname_format(refname: &[u8], mut options: RefNameOptions) -> bool
         rest = &rest[length + 1..];
     }
     options.allow_onelevel || component_count >= 2
+}
+
+/// The branch a new repository starts on. Upstream `repo_default_branch_name`.
+pub fn default_branch(environment: &Environment, config: &Config) -> Result<Vec<u8>> {
+    let forced = environment.get("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME").filter(|name| !name.is_empty());
+    let name = match (forced, config.get("init.defaultbranch")) {
+        (Some(name), _) => name.as_bytes().to_vec(),
+        (None, Some(entry)) => entry
+            .string()
+            .map_err(|_| Error::fatal("could not retrieve `init.defaultBranch`"))?
+            .to_vec(),
+        (None, None) if BREAKING_CHANGES => b"main".to_vec(),
+        (None, None) => b"master".to_vec(),
+    };
+    if !check_refname_format(&[b"refs/heads/", &name[..]].concat(), RefNameOptions::default()) {
+        return Err(Error::Fatal(message([&"invalid branch name: init.defaultBranch = " as _, &name as _])));
+    }
+    Ok(name)
 }
 
 /// Upstream `collapse_slashes`: remove leading slashes and collapse runs of slashes.
@@ -168,5 +193,15 @@ mod tests {
         invalid(&collapse_slashes(b"/"), options);
         invalid(&collapse_slashes(b"/foo"), options);
         valid(&collapse_slashes(b"/foo"), RefNameOptions { allow_onelevel: true, ..options });
+    }
+
+    #[test]
+    fn a_new_repository_starts_on_a_valid_branch() {
+        let mut environment = Environment::default();
+        let built_in = if BREAKING_CHANGES { "main" } else { "master" };
+        assert_eq!(default_branch(&environment, &Config::default()).unwrap(), built_in.as_bytes());
+        environment.set("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME", "not valid");
+        let error = Error::fatal("invalid branch name: init.defaultBranch = not valid");
+        assert_eq!(default_branch(&environment, &Config::default()), Err(error));
     }
 }
