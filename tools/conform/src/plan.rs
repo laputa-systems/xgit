@@ -23,7 +23,7 @@ fn claims() -> Result<BTreeSet<String>, String> {
 pub const INDEX_FILES: [&str; 2] = ["crates/xgit-cli/src/commands/mod.rs", "crates/xgit-core/src/lib.rs"];
 
 pub fn command_path(command: &str) -> String {
-    format!("crates/xgit-cli/src/commands/{}.rs", command.replace('-', "_"))
+    format!("crates/xgit-cli/src/commands/{}.rs", command.replace("--", "_").replace('-', "_"))
 }
 
 /// A module is one file, or a directory once it outgrows that.
@@ -205,7 +205,7 @@ pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
         } else {
             homes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
         });
-        println!("Acceptance:   make unit UNIT={unit}   ({callers} scripts call it)");
+        println!("Acceptance:   make unit UNIT={unit}   (a sample of the {callers} scripts that call it)");
     } else if let Some(suite) = tables.suites.get(unit) {
         let failing = debt.cases.get(unit).cloned().unwrap_or_default();
         println!("UNIT {unit}: fix the landed commands behind these failures (lane {}, {})", suite.lane, suite.row);
@@ -302,9 +302,10 @@ pub fn status(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
         let landed = required.iter().filter(|name| debt.implemented.contains(**name)).count();
         let owed: usize = debt.cases.values().map(ranges::Cases::len).sum();
         println!(
-            "{}: commands {landed}/{} landed, debt {owed} cases in {} scripts",
+            "{}: commands {landed}/{} landed, {} not in a full run yet, debt {owed} cases in {} scripts",
             profile.name(),
             required.len(),
+            debt.unswept.len(),
             debt.cases.len()
         );
         pure_score(layout, tables, profile)?;

@@ -30,8 +30,13 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    merge commit, pushes, and removes the worktree and claim. If anything fails, `main` stays as it was.
    `LAND_FLAGS=--allow-debt` accepts failures in the unit's own scripts; use it when the remaining cases
    need commands that do not exist yet, and say so in the roadmap if they are not obvious.
-6. After about ten landings, or any landing that touched a shared module, run `make sweep` and commit
-   the ratchets. Run `make pure` when a gate is close.
+6. After about ten landings, or any landing that touched a shared module, run `make sweep` in its own
+   worktree and commit the ratchets. Run `make pure` when a gate is close.
+
+Acceptance and landing run the scripts that specify the unit and a bounded sample of its other callers,
+because some commands are called by every script. `make sweep` runs everything. Until then the debt file
+lists the command as not in a full run yet, and new failures in scripts that call it count as debt, not
+as regressions. A sweep takes over an hour of the whole machine and leaves a third of the slots to lanes.
 
 Keep as many workers as there are ready units you can review. Conform limits running scripts to one
 pool for the whole machine, so more workers wait instead of causing timeouts.

@@ -185,10 +185,14 @@ pub fn save_baseline(path: &Path, baselines: &Baselines) -> Result<(), String> {
 pub struct Debt {
     /// The commands that had landed when the file was written.
     pub implemented: BTreeSet<String>,
+    /// Those that have not been in a full run yet, so scripts that call them may hold
+    /// failures nobody has seen.
+    pub unswept: BTreeSet<String>,
     pub cases: BTreeMap<String, Cases>,
 }
 
 const IMPLEMENTED: &str = "# implemented:";
+const UNSWEPT: &str = "# not in a full run yet:";
 
 pub fn load_debt(path: &Path) -> Result<Debt, String> {
     let mut debt = Debt::default();
@@ -196,16 +200,23 @@ pub fn load_debt(path: &Path) -> Result<Debt, String> {
         return Ok(debt);
     }
     let text = read(path)?;
-    let header = text.lines().find_map(|line| line.strip_prefix(IMPLEMENTED));
-    let header = header.ok_or_else(|| format!("{}: no {IMPLEMENTED:?} line", path.display()))?;
-    debt.implemented = header.split_whitespace().map(str::to_owned).collect();
+    let names = |label: &str| -> Result<BTreeSet<String>, String> {
+        let names = text.lines().find_map(|line| line.strip_prefix(label));
+        let names = names.ok_or_else(|| format!("{}: no {label:?} line", path.display()))?;
+        Ok(names.split_whitespace().map(str::to_owned).collect())
+    };
+    debt.implemented = names(IMPLEMENTED)?;
+    debt.unswept = names(UNSWEPT)?;
     debt.cases = script_cases(path, &text)?;
     Ok(debt)
 }
 
 pub fn save_debt(path: &Path, debt: &Debt) -> Result<(), String> {
-    let implemented: Vec<&str> = debt.implemented.iter().map(String::as_str).collect();
-    let header = format!("{IMPLEMENTED} {}\n# script\tfailing\n", implemented.join(" "));
+    let line = |label: &str, names: &BTreeSet<String>| {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        format!("{label} {}\n", names.join(" "))
+    };
+    let header = line(IMPLEMENTED, &debt.implemented) + &line(UNSWEPT, &debt.unswept) + "# script\tfailing\n";
     write(path, &(header + &render_cases(&debt.cases)))
 }
 
