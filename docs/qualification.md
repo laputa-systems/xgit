@@ -19,7 +19,9 @@ The upstream `t/` suite runs today through `tools/conform`; [coordinating](coord
 oracle build and, on Linux, every Git file in the system directories. It refuses to run if one
 attempt succeeds, if the isolation cannot be set up, or if the same attempt does not succeed without
 isolation, because then the check proves nothing. `conform self-check --unconfined` leaves the
-isolation out and must fail; no graded run accepts that option.
+isolation out and must fail; no graded run accepts that option. Both also start the daemon fixture
+below with a probe in the subject's place and repeat every attempt from the `upload-pack` and the
+`receive-pack` that the daemon starts.
 
 | | macOS | Linux |
 |---|---|---|
@@ -31,6 +33,33 @@ isolation out and must fail; no graded run accepts that option.
 Limits: `test-tool` contains upstream code and stays reachable on both. macOS does not stop reading,
 nor a Git under another name. Linux finds Gits in system directories by name (`git`, `git-*`,
 `scalar`, `libgit2*`, `git-core/`), so a renamed one there would be missed; the pinned image has none.
+
+## Excluded commands
+
+The owner excluded some commands (`excluded` in `conformance/commands.tsv`), and required upstream
+scripts call them. A case fails in a pure run because of that, unless one of these applies.
+
+**The command is the subject of the case.** `conformance/excluded-cases.tsv` lists script, cases,
+command and reason. A listed case counts neither as done nor as debt nor as a regression, routed or
+pure; `conform status` and every run print what is not counted. The list cannot excuse any other
+failure: a case leaves the score only where the baseline of that platform and profile shows that it
+calls the command. `conform baseline` measures this from the router's trace: the command started while
+the case ran, and the text of the case names it. `conform lint` refuses a row whose command is not
+excluded, whose script is not required, whose case no baseline has, or whose call no baseline shows.
+A reviewer still has to read the case: one that also checks something required stays out of the list.
+After adding a row, run `conform baseline SCRIPT` on each platform; until then the case counts there.
+
+**The command only serves.** Upstream's `git daemon` is a fixture of pure runs. The suite starts its
+server through `LIB_GIT_DAEMON_COMMAND`, which a pure run sets to a small client. The client can do one
+thing: ask conform, over a socket in the scratch directory, for the command line of
+`t/lib-git-daemon.sh`, with paths in that script's own trash directory. Conform refuses anything else,
+passes on only `HOME` and `GIT_*` (not `GIT_EXEC_PATH`), and starts the daemon outside the isolation.
+The only `git` that the daemon finds first on its `PATH` is a wrapper, which enters the isolation of the
+script again and runs the subject, so `upload-pack` and `receive-pack` are the subject's and can start no
+other Git. The daemon ends with its client or with the script.
+
+**The command drives behavior that stays required.** The case stays required and fails.
+[Roadmap](roadmap.md) lists these cases and what can replace the command.
 
 ## Linux
 
