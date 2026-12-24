@@ -16,6 +16,7 @@ mod get_tar_commit_id;
 mod hash_object;
 mod mktag;
 mod mktree;
+mod ls_tree;
 mod sh_i18n_envsubst;
 mod stripspace;
 mod unpack_file;
@@ -38,6 +39,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("hash-object", hash_object::run),
     ("mktag", mktag::run),
     ("mktree", mktree::run),
+    ("ls-tree", ls_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("stripspace", stripspace::run),
     ("unpack-file", unpack_file::run),

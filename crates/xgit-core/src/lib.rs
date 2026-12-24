@@ -27,6 +27,7 @@ pub mod oid;
 pub mod pack;
 pub mod packidx;
 pub mod pager;
+pub mod pathspec;
 pub mod permissions;
 pub mod quote;
 pub mod reflog;
