@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use crate::environment::Environment;
-use crate::number;
+use crate::{Error, Result, config, number};
 
 const TICK: Duration = Duration::from_secs(1);
 const RATE_INTERVAL: Duration = Duration::from_millis(500);
@@ -70,12 +70,18 @@ impl Progress {
     }
 
     /// Shows nothing for work that ends within `GIT_PROGRESS_DELAY` seconds, by default one.
-    pub fn start_delayed(environment: &Environment, title: impl Into<Vec<u8>>, total: Option<u64>) -> Self {
-        let delay = environment
-            .get("GIT_PROGRESS_DELAY")
-            .and_then(|text| number::leading_decimal(text.as_encoded_bytes()))
-            .and_then(|(seconds, _)| u64::try_from(seconds).ok());
-        Self { delay: delay.unwrap_or(1), ..Self::start(environment, title, total) }
+    pub fn start_delayed(
+        environment: &Environment,
+        title: impl Into<Vec<u8>>,
+        total: Option<u64>,
+    ) -> Result<Self> {
+        let delay = match environment.get("GIT_PROGRESS_DELAY") {
+            Some(text) => {
+                delay_seconds(text.as_encoded_bytes()).ok_or_else(|| Error::fatal("failed to parse GIT_PROGRESS_DELAY"))?
+            }
+            None => 1,
+        };
+        Ok(Self { delay, ..Self::start(environment, title, total) })
     }
 
     /// Records how much is done. Upstream `display_progress`.
@@ -175,6 +181,13 @@ impl Progress {
         let _ = stderr.write_all(&line);
         let _ = stderr.flush();
     }
+}
+
+fn delay_seconds(text: &[u8]) -> Option<u64> {
+    if text.contains(&b'-') {
+        return None;
+    }
+    u64::try_from(config::parse_integer(text)?).ok()
 }
 
 /// Time in 1/1024 seconds.
@@ -312,14 +325,18 @@ mod tests {
     fn short_work_with_a_delay_stays_silent() {
         let mut out = Vec::new();
         let mut environment = environment("80");
-        let mut quick = Progress::start_delayed(&environment, "Checking objects", Some(1));
+        let mut quick = Progress::start_delayed(&environment, "Checking objects", Some(1)).unwrap();
         quick.update(&mut out, 1);
         quick.stop(&mut out);
         assert!(out.is_empty());
         environment.set("GIT_PROGRESS_DELAY", "0");
-        let mut eager = drawn(Progress::start_delayed(&environment, "Checking objects", Some(1)));
+        let mut eager = drawn(Progress::start_delayed(&environment, "Checking objects", Some(1)).unwrap());
         eager.update(&mut out, 1);
         assert_eq!(out, b"Checking objects: 100% (1/1)\r");
+        for invalid in ["", "-1", "2x"] {
+            environment.set("GIT_PROGRESS_DELAY", invalid);
+            assert!(Progress::start_delayed(&environment, "Checking objects", Some(1)).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

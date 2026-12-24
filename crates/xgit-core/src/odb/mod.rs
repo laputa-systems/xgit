@@ -388,7 +388,7 @@ impl Odb {
     }
 
     /// Where new objects go, and how messages name that directory.
-    pub(crate) fn directory(&self) -> (&Path, &Path) {
+    pub fn directory(&self) -> (&Path, &Path) {
         let primary = &self.stores[0];
         (&primary.path, &primary.display)
     }
