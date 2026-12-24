@@ -12,7 +12,7 @@ refs	refs.c refs/files-backend.c refs/packed-backend.c refs/iterator.c	refs/ ref
 reftable	refs/reftable-backend.c reftable/	reftable.rs refs/store/reftable.rs	the reftable backend behind refs
 reflog	reflog.c reflog-walk.c	reflog.rs reflog/	reading, appending and expiring reflogs
 refs-migrate	refs.c	-	converting between ref backends
-object-name	object-name.c	rev_parse.rs oid_abbrev.rs	turning any revision text into an object id: short ids, ref rules, ^ ~ @{} :/ and rev:path
+object-name	object-name.c	rev_parse.rs oid_abbrev.rs	turning any revision text into an object id: short ids, ref rules, ^ ~ @{} :/ and rev:path; `branch_ref` for branch arguments
 index	read-cache.c resolve-undo.c varint.c	index/ index_eoie_ieot.rs split_index.rs resolve_undo.rs	index versions 2 to 4, extensions, stages, stat checks and writes
 convert	convert.c	crlf.rs filter_process.rs commit_encoding.rs	line endings, ident, encodings and filters between worktree and objects
 attributes	attr.c	attributes.rs	which gitattributes a path has
