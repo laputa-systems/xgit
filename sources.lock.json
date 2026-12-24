@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "repository": "https://github.com/git/git",
+    "tag": "v2.98.0",
+    "commit": "dec13ab65fd1479d0d70a320aeac692fd289dcf2",
+    "archive": "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.xz",
+    "signature": "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.sign",
+    "license": "GPL-2.0-only",
+    "archive_sha256": null,
+    "verification": "G0: verify signed tag/archive and record verified SHA256 before use; commit identity resolved via GitHub API"
+  },
+  "deployed_oracle": {
+    "repository": "laputa-systems/git-build",
+    "source_revision": "38b1b08b7ed5080827a5c2cfd46b47d1fb3e3b79",
+    "version": "2.56.0",
+    "release_tag": "release-ce37e7876c0f365862c09b57805363e41acd6560",
+    "artifact_digests": "Resolve from pinned usr tools.lock.json and verify against producer before use"
+  },
+  "cow_donor": {
+    "repository": "https://github.com/leostera/git-twig",
+    "commit": "b199be1e3f0001c88fc4f1bd312b67709d52346f",
+    "license": "MIT"
+  },
+  "fleet_snapshot": {
+    "joshuarli/usr": "e2b521af711d61528a5a19cf72f526e519e547cb",
+    "joshuarli/niceforge": "24127d6e72aceee18c38bf875841bf03c6bd45fa",
+    "laputa-systems/laputa": "b7311cbeded4d95011d2ea4889e10dff91585099",
+    "laputa-systems/stuff": "73306d53cfb73bda4031602fbe9e841f7d962e15",
+    "laputa-systems/buildlib": "9d03e6797abfd59d50da03fd1f8f985c718afa9e",
+    "laputa-systems/xsh": "90ebbba3ca09397557457bf603906f62dbda971f",
+    "joshuarli/boxes": "26f7f9b0181503ed6eb0e868bb2def7ba3e5b8c8"
+  }
+}
