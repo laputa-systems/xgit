@@ -38,6 +38,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 - G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); moving consumers to it needs the owner's approval.
 - A full sweep of the tree that merged the foundation lanes. Until `make sweep` has run, `conformance/debt/` marks those commands as not in a full run yet.
+- The defect review of the foundation lanes covered refs, reftable, the index, index-pack, conversion, `run_command`, `compat_object` and `system.rs`. Still to review: `odb/`, `pack.rs`, `packidx.rs`, `object_name`, config reading, `trace2`, the small core modules, and the commands in `xgit-cli`.
 - Baselines: `next` on macOS, `alt` and `next` on Linux arm64, and everything on amd64.
 - Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
   - Measure on Linux: `make linux LINUX_RUN='baseline t6120 t7510 t9210'`. Until then the 19 listed cases (`format-rev` in t6120, `scalar diagnose` in t9210) still count there. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
