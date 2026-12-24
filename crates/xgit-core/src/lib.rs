@@ -4,9 +4,12 @@
 //! here prints, exits, reads the process environment or keeps global state.
 
 pub mod config;
+pub mod convert;
 pub mod environment;
 pub mod error;
 pub mod lockfile;
+pub mod loose;
+pub mod object;
 pub mod oid;
 pub mod permissions;
 pub mod quote;
