@@ -4,15 +4,51 @@
 //! of reset, foreground, background and attributes.
 
 use crate::Result;
-use crate::config::parse_bool;
+use crate::config::Entry;
+use crate::environment::Environment;
 
-/// How color output is decided from a configuration value.
+/// When to print colors, as settings and `--color` say it. Upstream `enum git_colorbool`,
+/// whose unknown value is `None` here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorBool {
-    Unknown,
     Never,
     Always,
     Auto,
+}
+
+impl ColorBool {
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        if name.eq_ignore_ascii_case(b"never") {
+            Some(Self::Never)
+        } else if name.eq_ignore_ascii_case(b"always") {
+            Some(Self::Always)
+        } else if name.eq_ignore_ascii_case(b"auto") {
+            Some(Self::Auto)
+        } else {
+            None
+        }
+    }
+
+    /// A name or a boolean. Upstream `git_config_colorbool`.
+    pub fn from_entry(entry: &Entry) -> Result<Self> {
+        if let Some(named) = entry.value.as_deref().and_then(Self::from_name) {
+            return Ok(named);
+        }
+        Ok(if entry.flag()? { Self::Auto } else { Self::Never })
+    }
+
+    /// Whether standard output gets colors. Upstream `want_color`, for a command that has not
+    /// read `color.pager`.
+    pub fn wants_color(self, environment: &Environment, stdout_is_terminal: bool) -> Result<bool> {
+        Ok(match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::Auto => {
+                let is_dumb = environment.get("TERM").is_none_or(|term| term == "dumb");
+                (stdout_is_terminal || environment.flag("GIT_PAGER_IN_USE", false)?) && !is_dumb
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +95,6 @@ fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-fn word_is(word: &[u8], expected: &[u8]) -> bool {
-    word.len() == expected.len() && word.eq_ignore_ascii_case(expected)
-}
-
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -72,14 +104,10 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn match_word(word: &[u8], expected: &[u8]) -> bool {
-    word_is(word, expected)
-}
-
 fn parse_ansi_color(word: &[u8]) -> Option<Kind> {
     let mut color_offset = 30u8;
     let mut name = word;
-    if match_word(name, b"default") {
+    if name.eq_ignore_ascii_case(b"default") {
         return Some(Kind::Ansi(9 + color_offset));
     }
     if name.len() >= 6 && name[..6].eq_ignore_ascii_case(b"bright") {
@@ -87,7 +115,7 @@ fn parse_ansi_color(word: &[u8]) -> Option<Kind> {
         name = &name[6..];
     }
     for (index, color) in COLOR_NAMES.iter().enumerate() {
-        if match_word(name, color) {
+        if name.eq_ignore_ascii_case(color) {
             return Some(Kind::Ansi(index as u8 + color_offset));
         }
     }
@@ -95,7 +123,7 @@ fn parse_ansi_color(word: &[u8]) -> Option<Kind> {
 }
 
 fn parse_color(word: &[u8]) -> Option<Kind> {
-    if match_word(word, b"normal") {
+    if word.eq_ignore_ascii_case(b"normal") {
         return Some(Kind::Normal);
     }
     if (word.len() == 7 || word.len() == 4) && word[0] == b'#' {
@@ -195,7 +223,7 @@ pub fn parse(value: &[u8]) -> Option<Vec<u8>> {
         while at < value.len() && is_space(value[at]) {
             at += 1;
         }
-        if match_word(word, b"reset") {
+        if word.eq_ignore_ascii_case(b"reset") {
             has_reset = true;
             continue;
         }
@@ -253,35 +281,6 @@ pub fn parse(value: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Upstream `git_config_colorbool`: `always`, `never`, `auto`, or a boolean.
-pub fn color_bool(var: Option<&[u8]>, value: Option<&[u8]>) -> Result<ColorBool> {
-    if let Some(value) = value {
-        let text = std::str::from_utf8(value).unwrap_or_default();
-        if text.eq_ignore_ascii_case("never") {
-            return Ok(ColorBool::Never);
-        }
-        if text.eq_ignore_ascii_case("always") {
-            return Ok(ColorBool::Always);
-        }
-        if text.eq_ignore_ascii_case("auto") {
-            return Ok(ColorBool::Auto);
-        }
-    }
-    let Some(var) = var else { return Ok(ColorBool::Unknown) };
-    let truth = match value {
-        None => true,
-        Some(value) => parse_bool(value).ok_or_else(|| {
-            let mut message = b"bad boolean config value '".to_vec();
-            message.extend_from_slice(value);
-            message.extend_from_slice(b"' for '");
-            message.extend_from_slice(var);
-            message.push(b'\'');
-            crate::Error::Fatal(message)
-        })?,
-    };
-    Ok(if truth { ColorBool::Auto } else { ColorBool::Never })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,11 +326,18 @@ mod tests {
 
     #[test]
     fn colorbool_reads_names_and_booleans() {
-        assert_eq!(color_bool(None, Some(b"never")).unwrap(), ColorBool::Never);
-        assert_eq!(color_bool(None, Some(b"ALWAYS")).unwrap(), ColorBool::Always);
-        assert_eq!(color_bool(None, Some(b"auto")).unwrap(), ColorBool::Auto);
-        assert_eq!(color_bool(Some(b"color.ui"), None).unwrap(), ColorBool::Auto);
-        assert_eq!(color_bool(Some(b"color.ui"), Some(b"false")).unwrap(), ColorBool::Never);
-        assert!(color_bool(Some(b"color.ui"), Some(b"maybe")).is_err());
+        let read = |value: Option<&str>| {
+            let mut environment = Environment::default();
+            environment.set("GIT_CONFIG_NOSYSTEM", "1");
+            environment.push_config(b"color.ui", value.map(str::as_bytes));
+            let config = crate::config::Config::load(&environment, None).unwrap();
+            ColorBool::from_entry(config.get("color.ui").unwrap())
+        };
+        assert_eq!(read(Some("never")).unwrap(), ColorBool::Never);
+        assert_eq!(read(Some("ALWAYS")).unwrap(), ColorBool::Always);
+        assert_eq!(read(Some("auto")).unwrap(), ColorBool::Auto);
+        assert_eq!(read(None).unwrap(), ColorBool::Auto);
+        assert_eq!(read(Some("false")).unwrap(), ColorBool::Never);
+        assert!(read(Some("maybe")).is_err());
     }
 }

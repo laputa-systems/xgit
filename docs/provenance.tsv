@@ -4,7 +4,14 @@
 crates/xgit-cli/src/commands/check_mailmap.rs	git	builtin/check-mailmap.c	GPL-2.0-only
 crates/xgit-cli/src/commands/check_ref_format.rs	git	builtin/check-ref-format.c	GPL-2.0-only
 crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c builtin/ls-tree.c list-objects-filter-options.c strbuf.c	GPL-2.0-only
-crates/xgit-cli/src/commands/config.rs	git	builtin/config.c config.c urlmatch.c color.c date.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config.rs	git	builtin/config.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config/change.rs	git	builtin/config.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config/edit.rs	git	builtin/config.c editor.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config/legacy.rs	git	builtin/config.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config/location.rs	git	builtin/config.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config/options.rs	git	builtin/config.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config/show.rs	git	builtin/config.c urlmatch.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config/subcommands.rs	git	builtin/config.c	GPL-2.0-only
 crates/xgit-cli/src/commands/count_objects.rs	git	builtin/count-objects.c	GPL-2.0-only
 crates/xgit-cli/src/commands/commit_tree.rs	git	builtin/commit-tree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/get_tar_commit_id.rs	git	builtin/get-tar-commit-id.c	GPL-2.0-only
@@ -22,14 +29,19 @@ crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
+crates/xgit-cli/tests/config.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
 crates/xgit-core/src/color.rs	git	color.c	GPL-2.0-only
 crates/xgit-core/src/commit_object.rs	git	commit.c object-file.c	GPL-2.0-only
-crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
+crates/xgit-core/src/config.rs	git	config.c	GPL-2.0-only
+crates/xgit-core/src/config/expiry.rs	git	date.c	GPL-2.0-only
+crates/xgit-core/src/config/number.rs	git	parse.c config.c	GPL-2.0-only
 crates/xgit-core/src/config/parse.rs	git	config.c	GPL-2.0-only
-crates/xgit-core/src/config/read.rs	git	config.c path.c urlmatch.c	GPL-2.0-only
-crates/xgit-core/src/config/typed.rs	git	config.c parse.c date.c color.c path.c	GPL-2.0-only
+crates/xgit-core/src/config/paths.rs	git	config.c path.c abspath.c	GPL-2.0-only
+crates/xgit-core/src/config/read.rs	git	config.c urlmatch.c	GPL-2.0-only
+crates/xgit-core/src/config/read/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/config/typed.rs	git	config.c parse.c builtin/config.c	GPL-2.0-only
 crates/xgit-core/src/config/write.rs	git	config.c lockfile.c	GPL-2.0-only
 crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c	GPL-2.0-only
@@ -68,7 +80,11 @@ crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only
 crates/xgit-core/src/pack/delta.rs	git	patch-delta.c delta.h	GPL-2.0-only
 crates/xgit-core/src/pack/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	packfile.c pack-revindex.c	GPL-2.0-only
-crates/xgit-core/src/regex.rs	git	compat/regex/regex.c compat/regex/regcomp.c compat/regex/regexec.c	GPL-2.0-only
+crates/xgit-core/src/regex.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/regex/matcher.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/regex/program.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/regex/syntax.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/regex/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/pathspec.rs	git	pathspec.c dir.c tree-walk.c path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	builtin/show-index.c packfile.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only

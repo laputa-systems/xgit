@@ -43,11 +43,11 @@ pub(crate) enum Stop<E> {
     Span(E),
 }
 
-fn is_space(byte: u8) -> bool {
+pub(super) fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-fn is_key_char(byte: u8) -> bool {
+pub(super) fn is_key_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-'
 }
 
@@ -136,12 +136,14 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let end = if kind.is_none() { self.pos } else { self.pos.saturating_sub(1) };
-        if let Some((kind, begin)) = self.previous {
-            let span = Item::Span { kind, begin, end, section: &self.name, ignore_case: self.ignore_case };
-            visit(span).map_err(Stop::Span)?;
-        }
+        self.end_previous(end, visit)?;
         self.previous = kind.map(|kind| (kind, end));
         Ok(())
+    }
+
+    fn end_previous<E>(&mut self, end: usize, visit: Visitor<'_, E>) -> Result<(), Stop<E>> {
+        let Some((kind, begin)) = self.previous.take() else { return Ok(()) };
+        visit(Item::Span { kind, begin, end, section: &self.name, ignore_case: self.ignore_case }).map_err(Stop::Span)
     }
 
     fn parse_value(&mut self) -> Option<Vec<u8>> {
@@ -347,6 +349,7 @@ impl<'a> Parser<'a> {
             let value = value.as_deref().map(until_nul);
             visit(Item::Entry { line, key: until_nul(&self.name), value }).map_err(|error| Stop::Entry(line, error))?;
         }
+        self.end_previous(self.pos.saturating_sub(1), visit)?;
         Err(Stop::Syntax(self.line))
     }
 }

@@ -63,8 +63,9 @@ impl Mailmap {
         if let Some(name) = blob {
             map.read_blob(name, odb, names)?;
         }
-        if let Some(entry) = repository.config.get("mailmap.file") {
-            let path = entry.path(environment)?;
+        if let Some(entry) = repository.config.get("mailmap.file")
+            && let Some(path) = entry.path(environment)?
+        {
             map.read_file(root, &path, OFlags::empty(), odb.notices());
         }
         Ok(map)

@@ -5,9 +5,10 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, Entry, RepositoryFiles, Scope};
+use crate::config::{Config, Entry, Scope};
 use crate::environment::Environment;
 use crate::error::message;
+use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
 use crate::{Error, Result};
 
@@ -48,6 +49,49 @@ pub struct Repository {
     pub work_tree: Option<PathBuf>,
     pub format: Format,
     pub config: Config,
+    pub setup: SetupPaths,
+}
+
+/// The repository as upstream names it once it is set up. Messages, `--show-origin` and
+/// relative includes in config files use these names, not the absolute paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupPaths {
+    /// The directory upstream moves to, where the names below start. Absolute.
+    pub directory: PathBuf,
+    /// `.git`, `.` or an absolute path.
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+}
+
+impl SetupPaths {
+    pub fn config(&self) -> PathBuf {
+        Self::file(&self.common_dir, "config")
+    }
+
+    pub fn worktree_config(&self) -> PathBuf {
+        Self::file(&self.git_dir, "config.worktree")
+    }
+
+    fn file(directory: &Path, name: &str) -> PathBuf {
+        if directory == Path::new(".") { PathBuf::from(name) } else { directory.join(name) }
+    }
+}
+
+/// Where a repository was found, before anything in it has been read.
+struct Location {
+    git_dir: PathBuf,
+    /// How upstream names `git_dir` in `root`.
+    name: PathBuf,
+    /// The directory that has or is the repository; for `GIT_DIR` the current one.
+    root: PathBuf,
+    is_explicit: bool,
+    /// The worktree, unless configuration says otherwise.
+    work_tree: Option<PathBuf>,
+}
+
+enum Search {
+    Found(Location),
+    NotFound(Error),
 }
 
 impl Repository {
@@ -57,8 +101,38 @@ impl Repository {
     /// `Ok(None)` means that no repository was found. A repository that exists but cannot be
     /// used is an error, except to callers that treat [`Discovery::NotFound`] the same way.
     pub fn discover(environment: &Environment, directory: &Path) -> Result<Discovery> {
+        match Self::search(environment, directory)? {
+            Search::Found(location) => Self::open(environment, location, directory).map(Discovery::Found),
+            Search::NotFound(error) => Ok(Discovery::NotFound(error)),
+        }
+    }
+
+    /// Where the repository for `directory` is, without setting it up. A repository that may
+    /// not be used does not count. Upstream `discover_git_directory`.
+    pub(crate) fn locate(environment: &Environment, directory: &Path) -> Result<Option<SetupPaths>> {
+        let Ok(Search::Found(location)) = Self::search(environment, directory) else { return Ok(None) };
+        let common_dir = common_dir(environment, &location.git_dir)?;
+        let git_dir = if location.root == directory { location.name } else { location.git_dir.clone() };
+        let is_shared = common_dir != location.git_dir;
+        let common_dir = if is_shared { common_dir } else { git_dir.clone() };
+        let setup = SetupPaths { directory: directory.to_owned(), git_dir, common_dir };
+        let layout = Config::from_named_file(environment, directory, &setup.config(), Scope::Local)?;
+        match Format::read(&layout, &setup.config()) {
+            Ok(_) => Ok(Some(setup)),
+            Err(Error::Fatal(reason)) => {
+                let name = setup.git_dir.as_path();
+                let notices = Notices::default();
+                notices.warning(message([&"ignoring git dir '" as _, &name as _, &"': " as _, &reason as _]));
+                let _ = notices.write_to(&mut std::io::stderr().lock());
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn search(environment: &Environment, directory: &Path) -> Result<Search> {
         if let Some(git_dir) = environment.get("GIT_DIR") {
-            return Self::open_explicit(environment, directory, Path::new(git_dir));
+            return Self::search_explicit(environment, directory, Path::new(git_dir));
         }
         let ceiling = ceiling(environment, directory);
         let across = environment.flag("GIT_DISCOVERY_ACROSS_FILESYSTEM", false)?;
@@ -71,7 +145,7 @@ impl Repository {
                 break;
             }
             if !across && device(candidate)? != start {
-                return Ok(Discovery::NotFound(Error::Fatal(message([
+                return Ok(Search::NotFound(Error::Fatal(message([
                     &"not a git repository (or any parent up to mount point " as _,
                     &candidate as _,
                     &")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)." as _,
@@ -81,24 +155,40 @@ impl Repository {
             if let Some(git_dir) = read_dot_git(environment, &dot_git)? {
                 let gitfile = (git_dir != dot_git).then_some(dot_git.as_path());
                 check_ownership(environment, gitfile, Some(candidate), &git_dir)?;
-                return Self::open(environment, git_dir, Some(candidate), directory).map(Discovery::Found);
+                let name = match gitfile {
+                    Some(_) => fs::canonicalize(&git_dir).map_err(|e| Error::io("Invalid path", &git_dir, &e))?,
+                    None => PathBuf::from(".git"),
+                };
+                return Ok(Search::Found(Location {
+                    git_dir,
+                    name,
+                    root: candidate.to_owned(),
+                    is_explicit: false,
+                    work_tree: Some(candidate.to_owned()),
+                }));
             }
             if is_git_directory(environment, candidate) {
                 check_bare_allowed(environment, candidate)?;
                 check_ownership(environment, None, None, candidate)?;
-                return Self::open(environment, candidate.to_owned(), None, directory).map(Discovery::Found);
+                return Ok(Search::Found(Location {
+                    git_dir: candidate.to_owned(),
+                    name: PathBuf::from("."),
+                    root: candidate.to_owned(),
+                    is_explicit: false,
+                    work_tree: None,
+                }));
             }
         }
-        Ok(Discovery::NotFound(Error::fatal("not a git repository (or any of the parent directories): .git")))
+        Ok(Search::NotFound(Error::fatal("not a git repository (or any of the parent directories): .git")))
     }
 
-    fn open_explicit(environment: &Environment, directory: &Path, named: &Path) -> Result<Discovery> {
+    fn search_explicit(environment: &Environment, directory: &Path, named: &Path) -> Result<Search> {
         let path = directory.join(named);
         let git_dir = match read_dot_git(environment, &path)? {
             Some(git_dir) => git_dir,
-            None if is_git_directory(environment, &path) => path,
+            None if is_git_directory(environment, &path) => path.clone(),
             None => {
-                return Ok(Discovery::NotFound(Error::Fatal(message([
+                return Ok(Search::NotFound(Error::Fatal(message([
                     &"not a git repository: '" as _,
                     &named as _,
                     &"'" as _,
@@ -107,28 +197,44 @@ impl Repository {
         };
         // Without a configured worktree, an explicit GIT_DIR makes the current directory one.
         let implicit = environment.flag("GIT_IMPLICIT_WORK_TREE", true)?;
-        Self::open(environment, git_dir, implicit.then_some(directory), directory).map(Discovery::Found)
+        let name = if git_dir == path {
+            named.to_owned()
+        } else {
+            fs::canonicalize(&git_dir).map_err(|e| Error::io("Invalid path", &git_dir, &e))?
+        };
+        Ok(Search::Found(Location {
+            git_dir,
+            name,
+            root: directory.to_owned(),
+            is_explicit: true,
+            work_tree: implicit.then(|| directory.to_owned()),
+        }))
     }
 
-    fn open(
-        environment: &Environment,
-        git_dir: PathBuf,
-        default_work_tree: Option<&Path>,
-        directory: &Path,
-    ) -> Result<Self> {
+    fn open(environment: &Environment, location: Location, directory: &Path) -> Result<Self> {
+        let Location { git_dir, name, root, is_explicit, work_tree: default_work_tree } = location;
         let git_dir = fs::canonicalize(&git_dir).map_err(|e| Error::io("cannot access", &git_dir, &e))?;
         let common_dir = common_dir(environment, &git_dir)?;
-        let shared = common_dir.join("config");
-        let mut layout = Config::from_file(environment, &shared, Scope::Local)?;
-        let mut format = Format::read(&layout, &shared)?;
+        let is_linked = git_dir != common_dir;
+        let setup_in = |directory: &Path, git_dir: PathBuf| SetupPaths {
+            directory: directory.to_owned(),
+            common_dir: if is_linked { common_dir.clone() } else { git_dir.clone() },
+            git_dir,
+        };
+        // The format is read without includes: they cannot decide how to read the repository.
+        let early = setup_in(&root, name.clone());
+        let read = |name: &Path, scope| Config::from_named_file(environment, &root, name, scope);
+        let mut layout = read(&early.config(), Scope::Local)?;
+        let mut format = Format::read(&layout, &early.config())?;
         if format.worktree_config {
-            layout.append(Config::from_file(environment, &git_dir.join("config.worktree"), Scope::Worktree)?);
+            layout.append(read(&early.worktree_config(), Scope::Worktree)?);
         }
         format.honor_environment(environment)?;
 
-        let is_linked = git_dir != common_dir;
-        let configured = if is_linked { None } else { layout.get("core.worktree") };
-        let bare = !is_linked && layout.flag("core.bare")? == Some(true);
+        // The shared file speaks for the main worktree only, unless each worktree has its own.
+        let applies = !is_linked || format.worktree_config;
+        let configured = layout.get("core.worktree").filter(|_| applies);
+        let bare = applies && layout.flag("core.bare")? == Some(true);
         let work_tree = if let Some(named) = environment.get("GIT_WORK_TREE") {
             Some(directory.join(named))
         } else if let Some(entry) = configured {
@@ -139,16 +245,24 @@ impl Repository {
         } else if bare {
             None
         } else {
-            default_work_tree.map(Path::to_owned)
+            default_work_tree
         };
         let work_tree = work_tree.map(|path| fs::canonicalize(&path).unwrap_or(path));
-        let files = RepositoryFiles {
-            git_dir: &git_dir,
-            common_dir: &common_dir,
-            worktree_config: format.worktree_config,
+        let is_configured = configured.is_some() || environment.get("GIT_WORK_TREE").is_some();
+        let name = if root == directory { name } else { git_dir.clone() };
+        let setup = if is_explicit || is_configured {
+            match work_tree.as_deref().filter(|&tree| tree != directory && directory.starts_with(tree)) {
+                Some(tree) => setup_in(tree, git_dir.clone()),
+                None => setup_in(directory, name),
+            }
+        } else if work_tree.is_none() {
+            setup_in(directory, name)
+        } else {
+            early
         };
-        let config = Config::load(environment, Some(files))?;
-        Ok(Self { git_dir, common_dir, work_tree, format, config })
+        let mut repository = Self { git_dir, common_dir, work_tree, format, config: Config::default(), setup };
+        repository.config = Config::load(environment, Some(&repository))?;
+        Ok(repository)
     }
 
     pub fn is_bare(&self) -> bool {
@@ -386,12 +500,8 @@ fn ceiling(environment: &Environment, directory: &Path) -> Option<PathBuf> {
         .max_by_key(|entry| entry.components().count())
 }
 
-fn protected_config(environment: &Environment) -> Result<Config> {
-    Config::load(environment, None)
-}
-
 fn check_bare_allowed(environment: &Environment, path: &Path) -> Result<()> {
-    let config = protected_config(environment)?;
+    let config = Config::load_protected(environment)?;
     let policy = config.string("safe.barerepository")?.unwrap_or(b"all");
     let bytes = path.as_os_str().as_bytes();
     let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
@@ -428,13 +538,13 @@ fn check_ownership(
     }
     let named = work_tree.unwrap_or(git_dir);
     let target = fs::canonicalize(named).unwrap_or_else(|_| named.to_owned());
-    let config = protected_config(environment)?;
+    let config = Config::load_protected(environment)?;
     let mut allowed = false;
-    for entry in config.get_all("safe.directory").filter(|entry| entry.scope.is_protected()) {
+    for entry in config.get_all("safe.directory") {
         allowed = match entry.value.as_deref() {
             None | Some(b"") => false,
             Some(b"*") => true,
-            Some(_) => allowed || allows(&entry.path(environment)?, &target),
+            Some(_) => allowed || entry.path(environment)?.is_some_and(|path| allows(&path, &target)),
         };
     }
     if allowed {

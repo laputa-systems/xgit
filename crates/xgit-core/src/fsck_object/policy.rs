@@ -242,7 +242,7 @@ impl Options {
     }
 
     fn load_skip_list(&mut self, entry: &Entry, environment: &Environment) -> Result<()> {
-        let path = entry.path(environment)?;
+        let Some(path) = entry.path(environment)? else { return Ok(()) };
         let path = path.as_path();
         let bytes = std::fs::read(path).map_err(|_| {
             Error::fatal(message([&"could not open object name list: " as _, &path as _]))

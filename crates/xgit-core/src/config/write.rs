@@ -1,682 +1,504 @@
-//! Writing configuration files the way upstream `config.c` does: lock the file, parse
-//! every element with byte offsets, copy untouched spans and write the changed pair, then
-//! rename the lock over the target.
+//! Changing configuration files as upstream `config.c` does: lock the file, find the spans
+//! that change, copy the rest byte for byte and rename the lock over the file.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
-use super::canonical_key;
-use super::parse::{EventType, Item, Stop, parse};
-use crate::error::{errno_text, message};
+use super::parse::{EventType, Item, Stop, is_space, parse};
+use super::{Config, Entry, canonical_key};
+use crate::environment::Environment;
+use crate::error::{AsBytes, errno_text, message};
 use crate::lockfile::{Lock, LockOptions};
-use crate::regex::{Regex, Syntax};
+use crate::odb::Notices;
+use crate::permissions::Sharing;
+use crate::regex::{Flags, Regex, Syntax, uses_utf8};
 use crate::{Error, Result};
 
-/// The constant the writer compares value patterns against.
+/// The exit statuses of `git config`, from upstream `config.h`.
+const NO_LOCK: u8 = 255;
+const INVALID_FILE: u8 = 3;
+const NO_WRITE: u8 = 4;
+/// Nothing matched, or several values did where one may.
+pub const NOTHING_SET: u8 = 5;
+const INVALID_PATTERN: u8 = 6;
+
+/// The longest line that renaming a section accepts.
+const MAX_LINE: usize = 512 * 1024;
+
+/// Which of a key's values a change applies to.
+#[derive(Clone, Copy, Debug)]
 pub enum Pattern<'a> {
-    /// No value pattern: any value of the key matches.
-    None,
-    /// `--append` / `CONFIG_REGEX_NONE`: match no existing value so a new one is added.
+    /// All of them.
+    Any,
+    /// None of them, so that a value is added.
     Never,
-    /// `--fixed-value`: compare the value byte for byte.
+    /// Values equal to this one.
     Fixed(&'a [u8]),
-    /// An extended regular expression, with a leading `!` negating it.
+    /// Values that match an extended regular expression, or do not after a leading `!`.
     Regex(&'a [u8]),
 }
 
-/// One configuration value change.
+/// One change to the values of a key.
+#[derive(Clone, Copy, Debug)]
 pub struct Change<'a> {
-    /// The key as the user wrote it; section and variable may keep their case in output.
+    /// The key as the user wrote it: the file gets this spelling.
     pub key: &'a [u8],
-    /// `None` removes matching entries.
+    /// `None` removes the matching values.
     pub value: Option<&'a [u8]>,
     pub pattern: Pattern<'a>,
-    /// Already prepared by [`prepare_comment`].
+    /// Made by [`prepare_comment`].
     pub comment: Option<&'a [u8]>,
-    /// Replace every matching entry instead of refusing when more than one matches.
-    pub multi_replace: bool,
+    /// Replace every matching value instead of refusing when there are several.
+    pub replace_all: bool,
 }
 
-/// Validates and formats a comment for the line, as upstream
+/// How to match values, and how to lock and create config files.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteOptions {
+    /// How long to wait for another writer. `None` waits forever.
+    timeout: Option<Duration>,
+    sharing: Sharing,
+    /// Patterns match characters, not bytes.
+    utf8: bool,
+}
+
+impl WriteOptions {
+    /// Reads `core.configLockTimeout` and `core.sharedRepository`.
+    pub fn new(environment: &Environment, config: &Config) -> Result<Self> {
+        let timeout = config.get("core.configlocktimeout").map(Entry::small_integer).transpose()?;
+        Ok(Self {
+            timeout: u64::try_from(timeout.unwrap_or(1000)).ok().map(Duration::from_millis),
+            sharing: Sharing::from_config(config)?,
+            utf8: uses_utf8(environment),
+        })
+    }
+}
+
+/// A comment as it follows a value, starting with a blank and `#`. Upstream
 /// `git_config_prepare_comment_string`.
-pub fn prepare_comment(comment: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
-    let Some(comment) = comment else { return Ok(None) };
+pub fn prepare_comment(comment: &[u8]) -> Result<Vec<u8>> {
     if comment.contains(&b'\n') {
-        return Err(Error::Fatal(message([
-            &"no multi-line comment allowed: '" as _,
-            &comment as _,
-            &"'" as _,
-        ])));
+        return Err(Error::Fatal(message([&"no multi-line comment allowed: '" as _, &comment as _, &"'" as _])));
     }
-    let blanks = comment.iter().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
-    let mut out = Vec::new();
-    if blanks > 0 && comment.get(blanks) == Some(&b'#') {
-        out.extend_from_slice(comment);
-    } else if comment.first() == Some(&b'#') {
-        out.push(b' ');
-        out.extend_from_slice(comment);
-    } else {
-        out.extend_from_slice(b" # ");
-        out.extend_from_slice(comment);
-    }
-    Ok(Some(out))
+    let blanks = comment.iter().take_while(|&byte| matches!(byte, b' ' | b'\t')).count();
+    let start: &[u8] = match comment.get(blanks) {
+        Some(b'#') if blanks > 0 => b"",
+        Some(b'#') => b" ",
+        _ => b" # ",
+    };
+    Ok([start, comment].concat())
 }
 
-/// `git config set`/`unset`: replaces or removes values in `path`.
+fn failed<'a>(status: u8, parts: impl IntoIterator<Item = &'a dyn AsBytes>) -> Error {
+    Error::Failed { message: message(parts), status }
+}
+
+/// Upstream `error_errno("<before><name><after>")`.
+fn failed_io(status: u8, before: &str, name: &Path, after: &str, error: &io::Error) -> Error {
+    failed(status, [&before as _, &name as _, &after as _, &": " as _, &errno_text(error) as _])
+}
+
+/// Applies `change` to the file at `path`, which messages call `name`. The status of an error
+/// is what `git config` exits with. Upstream `repo_config_set_multivar_in_file_gently`.
 pub fn set_multivar(
     path: &Path,
-    display: &[u8],
+    name: &Path,
     change: &Change<'_>,
-    timeout: Option<Duration>,
+    options: WriteOptions,
+    notices: &Notices,
 ) -> Result<()> {
-    let canonical = canonical_key(change.key)?;
-    let baselen = canonical.iter().rposition(|&byte| byte == b'.').unwrap_or(0);
-    let pattern = compile_pattern(&change.pattern)?;
-    check_writable(path, display)?;
-    let lock = acquire_lock(path, display, timeout)?;
-    let existing = match fs::read(path) {
-        Ok(data) => Some(data),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            None
+    let key = canonical_key(change.key)?;
+    let section = key.iter().rposition(|&byte| byte == b'.').unwrap_or(0);
+    match rustix::fs::access(path, rustix::fs::Access::WRITE_OK) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(failed_io(NO_WRITE, "file ", name, " unwritable", &error.into())),
+    }
+    let lock = lock(path, options)
+        .map_err(|error| failed_io(NO_LOCK, "could not lock config file ", name, "", &error))?;
+    let contents = match fs::File::open(path) {
+        Ok(mut file) => {
+            let pattern = Matcher::compile(change.pattern, options.utf8)?;
+            let mut contents = Vec::new();
+            if let Err(error) = file.read_to_end(&mut contents) {
+                // Upstream first reads the file as configuration, which warns.
+                notices.warning(super::paths::inaccessible(name, &error));
+                return Err(failed(INVALID_FILE, [&"invalid config file " as _, &name as _]));
+            }
+            let store = Store::analyze(&contents, name, &key, section, &pattern, change.replace_all, notices)?;
+            let matches = if store.key_seen { store.seen.len() } else { 0 };
+            if (matches == 0 && change.value.is_none()) || (matches > 1 && !change.replace_all) {
+                return Err(Error::Status(NOTHING_SET));
+            }
+            keep_mode(&file, name, &lock)?;
+            store.apply(&contents, change, section)
         }
-        Err(error) => {
-            return Err(Error::Failed {
-                message: io_message("opening", display, &error),
-                status: 3,
-            });
-        }
-    };
-    preserve_permissions(&lock, path);
-    let new_contents = match existing {
-        None => {
-            let Some(value) = change.value else { return Err(Error::Status(5)) };
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(value) = change.value else { return Err(Error::Status(NOTHING_SET)) };
             let mut out = Vec::new();
-            write_section(&mut out, change.key, baselen);
-            write_pair(&mut out, change.key, baselen, value, change.comment);
+            write_section(&mut out, &change.key[..section]);
+            write_pair(&mut out, &change.key[section + 1..], value, change.comment);
             out
         }
-        Some(contents) => {
-            let store = analyze(&contents, display, &canonical, baselen, change, &pattern)?;
-            build_set_content(&contents, &store, change, baselen)?
-        }
+        Err(error) => return Err(failed_io(INVALID_FILE, "opening ", name, "", &error)),
     };
-    commit(lock, &new_contents, display)
+    commit(lock, &contents, name, NO_WRITE)
 }
 
-struct CompiledPattern {
-    fixed: Option<Vec<u8>>,
-    never: bool,
-    regex: Option<(bool, Regex)>,
-    has_pattern: bool,
+fn lock(path: &Path, options: WriteOptions) -> io::Result<Lock> {
+    let WriteOptions { timeout, sharing, .. } = options;
+    Lock::try_acquire(path, LockOptions { timeout, sharing, ..LockOptions::default() })
 }
 
-fn compile_pattern(pattern: &Pattern<'_>) -> Result<CompiledPattern> {
-    Ok(match pattern {
-        Pattern::None => CompiledPattern {
-            fixed: None,
-            never: false,
-            regex: None,
-            has_pattern: false,
-        },
-        Pattern::Never => CompiledPattern {
-            fixed: None,
-            never: true,
-            regex: None,
-            has_pattern: true,
-        },
-        Pattern::Fixed(value) => CompiledPattern {
-            fixed: Some(value.to_vec()),
-            never: false,
-            regex: None,
-            has_pattern: true,
-        },
-        Pattern::Regex(raw) => {
-            let (negate, text) = match raw.strip_prefix(b"!") {
-                Some(rest) => (true, rest),
-                None => (false, *raw),
-            };
-            let regex = Regex::compile(text, Syntax::Extended, false, false).map_err(|_| {
-                Error::Failed {
-                    message: message([&"invalid pattern: " as _, &text as _]),
-                    status: 6,
-                }
-            })?;
-            CompiledPattern {
-                fixed: None,
-                never: false,
-                regex: Some((negate, regex)),
-                has_pattern: true,
+fn keep_mode(file: &fs::File, name: &Path, lock: &Lock) -> Result<()> {
+    let metadata = file.metadata().map_err(|e| failed_io(INVALID_FILE, "fstat on ", name, " failed", &e))?;
+    let mode = fs::Permissions::from_mode(metadata.permissions().mode() & 0o7777);
+    fs::set_permissions(lock.path(), mode).map_err(|e| failed_io(NO_WRITE, "chmod on ", lock.path(), " failed", &e))
+}
+
+fn commit(mut lock: Lock, contents: &[u8], name: &Path, status: u8) -> Result<()> {
+    if lock.write_all(contents).is_err() {
+        return Err(failed(NO_WRITE, [&"failed to write new configuration file " as _, &lock.path() as _]));
+    }
+    lock.commit().map_err(|error| failed_io(status, "could not write config file ", name, "", &error))
+}
+
+enum Matcher<'a> {
+    Any,
+    Never,
+    Fixed(&'a [u8]),
+    Regex { negate: bool, regex: Regex },
+}
+
+impl<'a> Matcher<'a> {
+    fn compile(pattern: Pattern<'a>, utf8: bool) -> Result<Self> {
+        Ok(match pattern {
+            Pattern::Any => Self::Any,
+            Pattern::Never => Self::Never,
+            Pattern::Fixed(value) => Self::Fixed(value),
+            Pattern::Regex(pattern) => {
+                let (negate, pattern) = match pattern.strip_prefix(b"!") {
+                    Some(rest) => (true, rest),
+                    None => (false, pattern),
+                };
+                let regex = Regex::compile(pattern, Syntax::Extended, Flags { utf8, ..Flags::default() })
+                    .map_err(|error| error.into_failure("invalid pattern: ", pattern, INVALID_PATTERN))?;
+                Self::Regex { negate, regex }
             }
-        }
-    })
-}
+        })
+    }
 
-struct Store<'a> {
-    parsed: Vec<StoreEvent>,
-    seen: Vec<usize>,
-    seen_nr: usize,
-    key_seen: bool,
-    section_seen: bool,
-    is_keys_section: bool,
-    canonical: &'a [u8],
-    compiled: &'a CompiledPattern,
+    fn matches(&self, value: Option<&[u8]>) -> Result<bool> {
+        Ok(match (self, value) {
+            // Upstream compares a missing value with no pattern at all, which always matches.
+            (Self::Any, _) | (Self::Fixed(_), None) => true,
+            (Self::Never, _) => false,
+            (Self::Fixed(wanted), Some(value)) => *wanted == value,
+            (Self::Regex { negate, .. }, None) => *negate,
+            (Self::Regex { negate, regex }, Some(value)) => *negate ^ regex.is_match(value)?,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
-struct StoreEvent {
+struct Span {
+    kind: EventType,
     begin: usize,
     end: usize,
-    kind: EventType,
     is_keys_section: bool,
 }
 
-impl Store<'_> {
-    fn matches(&self, key: &[u8], value: Option<&[u8]>) -> bool {
-        if key != self.canonical {
-            return false;
-        }
-        if let Some(fixed) = &self.compiled.fixed
-            && let Some(value) = value
-        {
-            return fixed == value;
-        }
-        if !self.compiled.has_pattern {
-            return true;
-        }
-        if self.compiled.never {
-            return false;
-        }
-        if let Some((negate, regex)) = &self.compiled.regex {
-            let is_match = value.is_some_and(|value| regex.is_match(value));
-            return *negate ^ is_match;
-        }
-        false
-    }
+/// What a file holds and where a change goes. Upstream `struct config_store_data`.
+#[derive(Default)]
+struct Store {
+    spans: Vec<Span>,
+    /// Indices into `spans`: the matching values when `key_seen`, otherwise the last element of
+    /// the key's section, if there is one.
+    seen: Vec<usize>,
+    key_seen: bool,
+    section_seen: bool,
+    is_keys_section: bool,
 }
 
-fn analyze<'a>(
-    contents: &[u8],
-    display: &[u8],
-    canonical: &'a [u8],
-    baselen: usize,
-    change: &Change<'_>,
-    compiled: &'a CompiledPattern,
-) -> Result<Store<'a>> {
-    let mut store = Store {
-        parsed: Vec::new(),
-        seen: Vec::new(),
-        seen_nr: 0,
-        key_seen: false,
-        section_seen: false,
-        is_keys_section: false,
-        canonical,
-        compiled,
-    };
-    parse(contents, &mut |item| match item {
-        Item::Entry { key, value, .. } => {
-            let index = store.parsed.len();
-            store_aux(&mut store, key, value, index);
-            Ok(())
-        }
-        Item::Span { kind, begin, end, section, ignore_case } => {
-            let mut is_keys_section = false;
-            if kind == EventType::Section {
-                let name = section.strip_suffix(b".").filter(|name| !name.is_empty());
-                let Some(name) = name else {
-                    return Err(message([&"invalid section name '" as _, &section as _, &"'" as _]));
-                };
-                let wanted = &canonical[..baselen];
-                is_keys_section = if ignore_case { name.eq_ignore_ascii_case(wanted) } else { name == wanted };
-                store.is_keys_section = is_keys_section;
-                if is_keys_section {
+impl Store {
+    fn analyze(
+        contents: &[u8],
+        name: &Path,
+        wanted: &[u8],
+        section: usize,
+        pattern: &Matcher<'_>,
+        replace_all: bool,
+        notices: &Notices,
+    ) -> Result<Self> {
+        let mut store = Self::default();
+        let result = parse(contents, &mut |item| match item {
+            Item::Entry { key, value, .. } => {
+                let matches = key == wanted && pattern.matches(value)?;
+                if store.key_seen {
+                    if matches {
+                        if store.seen.len() == 1 && !replace_all {
+                            notices.warning(message([&key as _, &" has multiple values" as _]));
+                        }
+                        store.seen.push(store.spans.len());
+                    }
+                } else if store.is_keys_section {
+                    store.seen = vec![store.spans.len()];
                     store.section_seen = true;
-                    ensure_seen(&mut store.seen, store.seen_nr + 1);
-                    store.seen[store.seen_nr] = store.parsed.len();
+                    store.key_seen = matches;
+                }
+                Ok(())
+            }
+            Item::Span { kind, begin, end, section: header, ignore_case } => {
+                if kind == EventType::Section {
+                    let Some(header) = header.strip_suffix(b".").filter(|header| !header.is_empty()) else {
+                        return Err(failed(INVALID_FILE, [&"invalid section name '" as _, &header as _, &"'" as _]));
+                    };
+                    let wanted = &wanted[..section];
+                    store.is_keys_section =
+                        if ignore_case { header.eq_ignore_ascii_case(wanted) } else { header == wanted };
+                    if store.is_keys_section {
+                        store.section_seen = true;
+                        if !store.key_seen {
+                            store.seen = vec![store.spans.len()];
+                        }
+                    }
+                }
+                let is_keys_section = kind == EventType::Section && store.is_keys_section;
+                store.spans.push(Span { kind, begin, end, is_keys_section });
+                Ok(())
+            }
+        });
+        match result {
+            Ok(()) => Ok(store),
+            Err(Stop::Syntax(line)) => {
+                Err(Error::Fatal(message([&format!("bad config line {line} in file ") as _, &name as _])))
+            }
+            Err(Stop::Span(Error::Failed { message: problem, status })) => {
+                notices.error(problem);
+                Err(failed(status, [&"invalid config file " as _, &name as _]))
+            }
+            Err(Stop::Span(error) | Stop::Entry(_, error)) => Err(error),
+        }
+    }
+
+    fn apply(&self, contents: &[u8], change: &Change<'_>, section: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut copied = 0;
+        let last = self.spans.len().saturating_sub(1);
+        let fallback = [last];
+        let seen = if self.seen.is_empty() { &fallback[..] } else { &self.seen[..] };
+        let mut index = 0;
+        while let Some(&at) = seen.get(index) {
+            let (mut copy_end, replace_end);
+            if self.key_seen {
+                let removal = if change.value.is_none() { self.whole_section(index) } else { None };
+                (index, copy_end, replace_end) =
+                    removal.unwrap_or((index, self.spans[at].begin, self.spans[at].end));
+                while copy_end > 0 && is_space(contents[copy_end - 1]) && contents[copy_end - 1] != b'\n' {
+                    copy_end -= 1;
+                }
+            } else {
+                copy_end = self.spans.get(at).map_or(0, |span| span.end);
+                if copy_end > 0 && contents[copy_end - 1] != b'\n' && contents.get(copy_end) == Some(&b'\n') {
+                    copy_end += 1;
+                }
+                replace_end = copy_end;
+            }
+            if copy_end > copied {
+                out.extend_from_slice(&contents[copied..copy_end]);
+                if contents[copy_end - 1] != b'\n' {
+                    out.push(b'\n');
                 }
             }
-            store.parsed.push(StoreEvent { begin, end, kind, is_keys_section });
-            Ok(())
+            copied = replace_end;
+            index += 1;
         }
-    })
-    .map_err(|stop| match stop {
-        Stop::Syntax(line) | Stop::Entry(line, _) => {
-            Error::Fatal(message([&format!("bad config line {line} in file ") as _, &display as _]))
+        if let Some(value) = change.value {
+            if !self.section_seen {
+                write_section(&mut out, &change.key[..section]);
+            }
+            write_pair(&mut out, &change.key[section + 1..], value, change.comment);
         }
-        Stop::Span(problem) => Error::Failed {
-            message: message([&problem as _, &"\nerror: invalid config file " as _, &display as _]),
-            status: 3,
-        },
-    })?;
-    let parsed_nr = store.parsed.len();
-    if store.seen_nr > 1 && !change.multi_replace {
-        return Err(Error::Failed {
-            message: message([&change.key as _, &" has multiple values" as _]),
-            status: 5,
-        });
+        out.extend_from_slice(&contents[copied..]);
+        out
     }
-    if store.seen_nr == 0 && change.value.is_none() {
-        return Err(Error::Status(5));
-    }
-    if store.seen_nr == 0 {
-        if store.seen.is_empty() {
-            let index = parsed_nr.saturating_sub(usize::from(parsed_nr > 0));
-            store.seen.push(index);
-        }
-        store.seen_nr = 1;
-    }
-    Ok(store)
-}
 
-fn ensure_seen(seen: &mut Vec<usize>, length: usize) {
-    while seen.len() < length {
-        seen.push(0);
-    }
-}
-
-fn store_aux(store: &mut Store<'_>, key: &[u8], value: Option<&[u8]>, event_index: usize) {
-    if store.key_seen {
-        if store.matches(key, value) {
-            ensure_seen(&mut store.seen, store.seen_nr + 1);
-            store.seen[store.seen_nr] = event_index;
-            store.seen_nr += 1;
+    /// When removing the value `seen[index]` and those after it empties a section that no
+    /// comment is about: the last value removed with it, and the span of the section. Upstream
+    /// `maybe_remove_section`.
+    fn whole_section(&self, mut index: usize) -> Option<(usize, usize, usize)> {
+        let mut first = self.seen[index];
+        let mut section_seen = false;
+        while first > 0 {
+            let before = self.spans[first - 1];
+            match before.kind {
+                EventType::Comment => return None,
+                EventType::Entry if !section_seen => return None,
+                EventType::Entry => break,
+                EventType::Section if !before.is_keys_section => break,
+                EventType::Section => section_seen = true,
+                EventType::Whitespace => {}
+            }
+            first -= 1;
         }
-    } else if store.is_keys_section {
-        ensure_seen(&mut store.seen, store.seen_nr + 1);
-        store.seen[store.seen_nr] = event_index;
-        store.section_seen = true;
-        if store.matches(key, value) {
-            store.seen_nr += 1;
-            store.key_seen = true;
+        let begin = self.spans[first].begin;
+        for (at, span) in self.spans.iter().enumerate().skip(self.seen[index] + 1) {
+            match span.kind {
+                EventType::Comment => return None,
+                EventType::Section if !span.is_keys_section => return Some((index, begin, span.begin)),
+                EventType::Entry => {
+                    index += 1;
+                    if self.seen.get(index) != Some(&at) {
+                        return None;
+                    }
+                }
+                EventType::Section | EventType::Whitespace => {}
+            }
         }
+        Some((index, begin, self.spans.last()?.end))
     }
 }
 
-fn build_set_content(
-    contents: &[u8],
-    store: &Store<'_>,
-    change: &Change<'_>,
-    baselen: usize,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut copy_begin = 0usize;
-    let mut index = 0usize;
-    while index < store.seen_nr {
-        let mut new_line = false;
-        let (copy_end, replace_end) = if !store.key_seen {
-            let mut end = store.parsed.get(store.seen[index]).map_or(contents.len(), |event| event.end);
-            if end > 0
-                && end < contents.len()
-                && contents[end - 1] != b'\n'
-                && contents[end] == b'\n'
-            {
-                end += 1;
+/// Writes the header for `section`, or `section.subsection`.
+fn write_section(out: &mut Vec<u8>, name: &[u8]) {
+    out.push(b'[');
+    match name.iter().position(|&byte| byte == b'.') {
+        None => out.extend_from_slice(name),
+        Some(dot) => {
+            out.extend_from_slice(&name[..dot]);
+            out.extend_from_slice(b" \"");
+            for &byte in &name[dot + 1..] {
+                if matches!(byte, b'"' | b'\\') {
+                    out.push(b'\\');
+                }
+                out.push(byte);
             }
-            (end, end)
-        } else {
-            let mut replace_end_value = store.parsed[store.seen[index]].end;
-            let mut copy_end_value = store.parsed[store.seen[index]].begin;
-            if change.value.is_none() {
-                maybe_remove_section(
-                    store,
-                    &mut copy_end_value,
-                    &mut replace_end_value,
-                    &mut index,
-                );
-            }
-            while copy_end_value > 0
-                && matches!(
-                    contents[copy_end_value - 1],
-                    b' ' | b'\t' | 0x0b | 0x0c | b'\r'
-                )
-            {
-                copy_end_value -= 1;
-            }
-            (copy_end_value, replace_end_value)
-        };
-        if copy_end > 0 && contents[copy_end - 1] != b'\n' {
-            new_line = true;
+            out.push(b'"');
         }
-        if copy_end > copy_begin {
-            out.extend_from_slice(&contents[copy_begin..copy_end]);
-            if new_line {
-                out.push(b'\n');
-            }
-        }
-        copy_begin = replace_end;
-        index += 1;
     }
-    if let Some(value) = change.value {
-        if !store.section_seen {
-            write_section(&mut out, change.key, baselen);
-        }
-        write_pair(&mut out, change.key, baselen, value, change.comment);
-    }
-    if copy_begin < contents.len() {
-        out.extend_from_slice(&contents[copy_begin..]);
-    }
-    Ok(out)
+    out.extend_from_slice(b"]\n");
 }
 
-fn maybe_remove_section(
-    store: &Store<'_>,
-    begin_offset: &mut usize,
-    end_offset: &mut usize,
-    seen_ptr: &mut usize,
-) {
-    let mut seen = *seen_ptr;
-    let mut section_seen = false;
-    let mut i = store.seen[seen];
-    while i > 0 {
-        let kind = store.parsed[i - 1].kind;
-        if kind == EventType::Comment {
-            return;
-        }
-        if kind == EventType::Entry {
-            if !section_seen {
-                return;
-            }
-            break;
-        }
-        if kind == EventType::Section {
-            if !store.parsed[i - 1].is_keys_section {
-                break;
-            }
-            section_seen = true;
-        }
-        i -= 1;
-    }
-    let begin = store.parsed.get(i).map_or(0, |event| event.begin);
-    let mut scan = store.seen[seen] + 1;
-    while scan < store.parsed.len() {
-        let kind = store.parsed[scan].kind;
-        if kind == EventType::Comment {
-            return;
-        }
-        if kind == EventType::Section {
-            if store.parsed[scan].is_keys_section {
-                scan += 1;
-                continue;
-            }
-            break;
-        }
-        if kind == EventType::Entry {
-            seen += 1;
-            if seen < store.seen_nr && scan == store.seen[seen] {
-                scan += 1;
-                continue;
-            }
-            return;
-        }
-        scan += 1;
-    }
-    *seen_ptr = seen;
-    *begin_offset = begin;
-    *end_offset = if scan < store.parsed.len() {
-        store.parsed[scan].begin
+fn write_pair(out: &mut Vec<u8>, name: &[u8], value: &[u8], comment: Option<&[u8]>) {
+    let quote: &[u8] = if value.starts_with(b" ")
+        || value.ends_with(b" ")
+        || value.iter().any(|byte| matches!(byte, b';' | b'#' | b'\r'))
+    {
+        b"\""
     } else {
-        store.parsed.last().map_or(0, |event| event.end)
+        b""
     };
-}
-
-fn write_section(out: &mut Vec<u8>, key: &[u8], baselen: usize) {
-    let section_key = &key[..baselen.min(key.len())];
-    if let Some(dot) = section_key.iter().position(|&byte| byte == b'.') {
-        out.push(b'[');
-        out.extend_from_slice(&section_key[..dot]);
-        out.extend_from_slice(b" \"");
-        for &byte in &section_key[dot + 1..] {
-            if byte == b'"' || byte == b'\\' {
-                out.push(b'\\');
-            }
-            out.push(byte);
-        }
-        out.extend_from_slice(b"\"]\n");
-    } else {
-        out.push(b'[');
-        out.extend_from_slice(section_key);
-        out.extend_from_slice(b"]\n");
-    }
-}
-
-fn write_pair(
-    out: &mut Vec<u8>,
-    key: &[u8],
-    baselen: usize,
-    value: &[u8],
-    comment: Option<&[u8]>,
-) {
-    let mut quote = false;
-    if value.first() == Some(&b' ') {
-        quote = true;
-    }
-    if value.iter().any(|byte| matches!(byte, b';' | b'#' | b'\r')) {
-        quote = true;
-    }
-    if value.last() == Some(&b' ') {
-        quote = true;
-    }
     out.push(b'\t');
-    if baselen < key.len() {
-        out.extend_from_slice(&key[baselen + 1..]);
-    }
+    out.extend_from_slice(name);
     out.extend_from_slice(b" = ");
-    if quote {
-        out.push(b'"');
-    }
+    out.extend_from_slice(quote);
     for &byte in value {
         match byte {
             b'\n' => out.extend_from_slice(b"\\n"),
             b'\t' => out.extend_from_slice(b"\\t"),
-            b'"' | b'\\' => {
-                out.push(b'\\');
-                out.push(byte);
-            }
+            b'"' | b'\\' => out.extend_from_slice(&[b'\\', byte]),
             _ => out.push(byte),
         }
     }
-    if quote {
-        out.push(b'"');
-    }
-    if let Some(comment) = comment {
-        out.extend_from_slice(comment);
-    }
+    out.extend_from_slice(quote);
+    out.extend_from_slice(comment.unwrap_or_default());
     out.push(b'\n');
 }
 
-fn io_message(action: &str, display: &[u8], error: &std::io::Error) -> Vec<u8> {
-    message([
-        &format!("{action} '") as _,
-        &display as _,
-        &"': " as _,
-        &errno_text(error) as _,
-    ])
-}
-
-fn check_writable(path: &Path, display: &[u8]) -> Result<()> {
-    if let Err(error) = rustix::fs::access(path, rustix::fs::Access::WRITE_OK) {
-        if error == rustix::io::Errno::NOENT || error == rustix::io::Errno::NOTDIR {
-            return Ok(());
-        }
-        let io_error = std::io::Error::from_raw_os_error(error.raw_os_error());
-        return Err(Error::Failed {
-            message: message([
-                &"file " as _,
-                &display as _,
-                &" unwritable: " as _,
-                &errno_text(&io_error) as _,
-            ]),
-            status: 4,
-        });
-    }
-    Ok(())
-}
-
-fn acquire_lock(path: &Path, display: &[u8], timeout: Option<Duration>) -> Result<Lock> {
-    let options = LockOptions {
-        timeout: Some(timeout.unwrap_or(Duration::from_millis(1000))),
-        ..LockOptions::default()
-    };
-    match Lock::try_acquire(path, options) {
-        Ok(lock) => Ok(lock),
-        Err(error) => Err(Error::Failed {
-            message: message([
-                &"could not lock config file " as _,
-                &display as _,
-                &": " as _,
-                &errno_text(&error) as _,
-            ]),
-            status: 1,
-        }),
-    }
-}
-
-fn preserve_permissions(lock: &Lock, path: &Path) {
-    if let Ok(metadata) = fs::metadata(path) {
-        let mode = metadata.permissions().mode() & 0o7777;
-        let _ = fs::set_permissions(lock.path(), fs::Permissions::from_mode(mode));
-    }
-}
-
-fn commit(mut lock: Lock, contents: &[u8], display: &[u8]) -> Result<()> {
-    lock.write_all(contents).map_err(|error| Error::Failed {
-        message: message([
-            &"failed to write new configuration file " as _,
-            &display as _,
-            &": " as _,
-            &errno_text(&error) as _,
-        ]),
-        status: 4,
-    })?;
-    lock.commit().map_err(|error| Error::Failed {
-        message: io_message("could not write config file", display, &error),
-        status: 4,
-    })
-}
-
-/// Renames a section, or removes it when `new_name` is `None`. Returns how many headers
-/// matched.
+/// Renames a section, or removes it when `new_name` is `None`, in the file at `path`, which
+/// messages call `name`. Returns how many headers matched. Upstream
+/// `repo_config_copy_or_rename_section_in_file`.
 pub fn rename_section(
     path: &Path,
-    display: &[u8],
+    name: &Path,
     old_name: &[u8],
     new_name: Option<&[u8]>,
-    timeout: Option<Duration>,
+    options: WriteOptions,
+    notices: &Notices,
 ) -> Result<usize> {
-    if let Some(new_name) = new_name
-        && !section_name_is_ok(new_name)
-    {
-        return Err(Error::Failed {
-            message: message([&"invalid section name: " as _, &new_name as _]),
-            status: 1,
-        });
+    const FAILED: u8 = 255;
+    if let Some(new_name) = new_name.filter(|name| !section_name_is_ok(name)) {
+        return Err(failed(FAILED, [&"invalid section name: " as _, &new_name as _]));
     }
-    check_writable(path, display)?;
-    let lock = acquire_lock(path, display, timeout)?;
-    let contents = match fs::read(path) {
-        Ok(contents) => contents,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(0);
-        }
-        Err(error) => {
-            return Err(Error::Failed {
-                message: io_message("unable to read", display, &error),
-                status: 3,
-            });
-        }
+    let lock = lock(path, options)
+        .map_err(|_| failed(FAILED, [&"could not lock config file " as _, &name as _]))?;
+    let mut contents = Vec::new();
+    let inaccessible = |error: io::Error| {
+        notices.warning(super::paths::inaccessible(name, &error));
+        Error::Status(FAILED)
     };
-    preserve_permissions(&lock, path);
-    let mut out = Vec::new();
-    let mut count = 0usize;
-    let mut remove = false;
-    let mut line_nr = 0u64;
-    for line in contents.split_inclusive(|&byte| byte == b'\n') {
-        line_nr += 1;
-        if line.len() >= 512 * 1024 {
-            return Err(Error::Failed {
-                message: message([
-                    &"refusing to work with overly long line in '" as _,
-                    &display as _,
-                    &format!("' on line {line_nr}") as _,
-                ]),
-                status: 1,
-            });
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            keep_mode(&file, name, &lock).map_err(|error| match error {
+                Error::Failed { message, .. } => Error::Failed { message, status: FAILED },
+                other => other,
+            })?;
+            file.read_to_end(&mut contents).map_err(inaccessible)?;
         }
-        let mut i = 0usize;
-        while i < line.len() && line[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let is_section = line.get(i) == Some(&b'[');
-        let mut output: Vec<u8> = line.to_vec();
-        if is_section {
-            let offset = section_name_match(&line[i..], old_name);
-            remove = false;
-            if offset > 0 {
-                count += 1;
-                if new_name.is_none() {
-                    remove = true;
-                    continue;
-                }
-                let new_name = new_name.unwrap_or_default();
-                write_section(&mut out, new_name, new_name.len());
-                let mut rest = line[i + offset..].to_vec();
-                if !rest.is_empty() {
-                    rest.insert(0, b'\t');
-                }
-                output = rest;
-            }
-        } else if remove {
-            continue;
-        }
-        out.extend_from_slice(&output);
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+        Err(error) => return Err(inaccessible(error)),
     }
-    commit(lock, &out, display)?;
+    if contents.contains(&0) {
+        return Err(Error::unsupported("changing sections of a config file that holds a NUL byte"));
+    }
+    let mut out = Vec::new();
+    let mut count = 0;
+    let mut remove = false;
+    for (number, line) in contents.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        if line.len() >= MAX_LINE {
+            let end = format!("' on line {}", number + 1);
+            let start = "refusing to work with overly long line in '";
+            return Err(failed(FAILED, [&start as _, &name as _, &end as _]));
+        }
+        let blanks = line.iter().take_while(|&&byte| is_space(byte)).count();
+        let text = &line[blanks..];
+        if text.starts_with(b"[") {
+            let matched = section_name_match(text, old_name);
+            count += usize::from(matched > 0);
+            remove = matched > 0 && new_name.is_none();
+            if let Some(new_name) = new_name.filter(|_| matched > 0) {
+                write_section(&mut out, new_name);
+                if matched < text.len() {
+                    out.push(b'\t');
+                    out.extend_from_slice(&text[matched..]);
+                }
+                continue;
+            }
+        }
+        if !remove {
+            out.extend_from_slice(line);
+        }
+    }
+    commit(lock, &out, name, FAILED)?;
     Ok(count)
 }
 
+/// Before a dot, only letters, digits and dashes; after it, anything.
 fn section_name_is_ok(name: &[u8]) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    for &byte in name {
-        if byte == b'.' {
-            break;
-        }
-        if byte != b'-' && !byte.is_ascii_alphanumeric() {
-            return false;
-        }
-    }
-    true
+    let end = name.iter().position(|&byte| byte == b'.').unwrap_or(name.len());
+    !name.is_empty() && name[..end].iter().all(|&byte| byte == b'-' || byte.is_ascii_alphanumeric())
 }
 
+/// The length of the header and the blanks after it when `buf` starts with the header of
+/// section `name`, otherwise 0.
 fn section_name_match(buf: &[u8], name: &[u8]) -> usize {
-    let mut j = 0usize;
+    let mut j = 0;
     let mut dot = false;
     if buf.first() != Some(&b'[') {
         return 0;
     }
-    let mut i = 1usize;
+    let mut i = 1;
     while i < buf.len() && buf[i] != b']' {
-        if !dot && buf[i].is_ascii_whitespace() {
+        if !dot && is_space(buf[i]) {
             dot = true;
             if name.get(j) != Some(&b'.') {
                 break;
             }
             j += 1;
             i += 1;
-            while i < buf.len() && buf[i].is_ascii_whitespace() {
+            while i < buf.len() && is_space(buf[i]) {
                 i += 1;
             }
             if buf.get(i) != Some(&b'"') {
@@ -692,7 +514,7 @@ fn section_name_match(buf: &[u8], name: &[u8]) -> usize {
             }
         } else if buf.get(i) == Some(&b'"') && dot {
             i += 1;
-            while i < buf.len() && buf[i].is_ascii_whitespace() {
+            while i < buf.len() && is_space(buf[i]) {
                 i += 1;
             }
             break;
@@ -705,10 +527,97 @@ fn section_name_match(buf: &[u8], name: &[u8]) -> usize {
     }
     if buf.get(i) == Some(&b']') && name.get(j).is_none() {
         i += 1;
-        while i < buf.len() && buf[i].is_ascii_whitespace() {
+        while i < buf.len() && is_space(buf[i]) {
             i += 1;
         }
         return i;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::odb::tests::Scratch;
+
+    fn change<'a>(key: &'a str, value: Option<&'a str>) -> Change<'a> {
+        Change {
+            key: key.as_bytes(),
+            value: value.map(str::as_bytes),
+            pattern: Pattern::Any,
+            comment: None,
+            replace_all: false,
+        }
+    }
+
+    fn options() -> WriteOptions {
+        WriteOptions { timeout: Some(Duration::ZERO), sharing: Sharing::Umask, utf8: false }
+    }
+
+    fn edited(text: &str, change: &Change<'_>) -> Result<String> {
+        let scratch = Scratch::new("config-write");
+        let path = scratch.path().join("config");
+        fs::write(&path, text).unwrap();
+        set_multivar(&path, Path::new("config"), change, options(), &Notices::default())?;
+        Ok(fs::read_to_string(path).unwrap())
+    }
+
+    #[test]
+    fn changes_leave_other_text_alone() {
+        let text = "; first\n[a] b = 1 ; one\n\tc = 2\n[z]\n";
+        assert_eq!(edited(text, &change("A.C", Some("3"))).unwrap(), "; first\n[a] b = 1 ; one\n\tC = 3\n[z]\n");
+        assert_eq!(edited(text, &change("a.b", Some(" x"))).unwrap(), "; first\n[a]\n\tb = \" x\"\n\tc = 2\n[z]\n");
+        assert_eq!(edited("[a]\n\tb\n[c]\n\td\n", &change("a.b", None)).unwrap(), "[c]\n\td\n");
+        assert_eq!(edited("[a]\n# why\n\tb\n", &change("a.b", None)).unwrap(), "[a]\n# why\n");
+        assert_eq!(edited("", &change("a.b\"c.d", Some("x\ty"))).unwrap(), "[a \"b\\\"c\"]\n\td = x\\ty\n");
+    }
+
+    #[test]
+    fn several_values_need_replace_all() {
+        let text = "[a]\n\tb = 1\n\tb = 2\n";
+        assert_eq!(edited(text, &change("a.b", Some("3"))), Err(Error::Status(NOTHING_SET)));
+        let all = Change { replace_all: true, ..change("a.b", Some("3")) };
+        assert_eq!(edited(text, &all).unwrap(), "[a]\n\tb = 3\n");
+        let one = Change { pattern: Pattern::Regex(b"!^1$"), ..change("a.b", Some("3")) };
+        assert_eq!(edited(text, &one).unwrap(), "[a]\n\tb = 1\n\tb = 3\n");
+    }
+
+    #[test]
+    fn a_change_keeps_the_mode_and_follows_a_symlink() {
+        let scratch = Scratch::new("config-link");
+        fs::create_dir(scratch.path().join("real")).unwrap();
+        let real = scratch.path().join("real/config");
+        fs::write(&real, "[a]\n\tb = 1\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = scratch.path().join("link");
+        symlink("real/config", &link).unwrap();
+        let held = scratch.path().join("real/config.lock");
+        fs::write(&held, "").unwrap();
+        let set = || set_multivar(&link, Path::new("link"), &change("a.b", Some("2")), options(), &Notices::default());
+        let refused = set().unwrap_err();
+        assert_eq!(refused, Error::Failed { message: b"could not lock config file link: File exists".to_vec(), status: NO_LOCK });
+        fs::remove_file(&held).unwrap();
+        set().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "[a]\n\tb = 2\n");
+        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o7777, 0o640);
+    }
+
+    #[test]
+    fn sections_rename_where_the_header_matches() {
+        let scratch = Scratch::new("config-rename");
+        let path = scratch.path().join("config");
+        let rename = |text: &str, old: &str, new: Option<&str>| {
+            fs::write(&path, text).unwrap();
+            let new = new.map(str::as_bytes);
+            let count = rename_section(&path, Path::new("config"), old.as_bytes(), new, options(), &Notices::default());
+            (count.unwrap(), fs::read_to_string(&path).unwrap())
+        };
+        let text = "[a \"B\"] x = 1\n[a.b]\n\ty\n";
+        assert_eq!(rename(text, "a.B", Some("c.D")), (1, "[c \"D\"]\n\tx = 1\n[a.b]\n\ty\n".to_owned()));
+        assert_eq!(rename(text, "a.B", None), (1, "[a.b]\n\ty\n".to_owned()));
+        assert_eq!(rename(text, "z", None), (0, text.to_owned()));
+    }
 }
