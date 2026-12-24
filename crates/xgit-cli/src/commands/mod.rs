@@ -7,9 +7,11 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod get_tar_commit_id;
 mod hash_object;
 mod stripspace;
 mod var;
+mod url_parse;
 mod version;
 
 /// Runs a command on the words after its name and returns the exit status.
@@ -18,9 +20,11 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
     ("stripspace", stripspace::run),
     ("var", var::run),
+    ("url-parse", url_parse::run),
     ("version", version::run),
 ];
 
