@@ -76,6 +76,8 @@ impl World {
     fn variables(&self) -> Vec<(&'static str, String)> {
         vec![
             ("HOME", self.root().display().to_string()),
+            ("XDG_CONFIG_HOME", self.root().join("xdg").display().to_string()),
+            ("GIT_CONFIG_GLOBAL", self.root().join("global-config").display().to_string()),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
             ("GIT_TEMPLATE_DIR", String::new()),
             ("GIT_AUTHOR_NAME", "A U Thor".into()),
