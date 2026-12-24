@@ -19,6 +19,8 @@ pub enum Error {
     Unsupported(Vec<u8>),
     /// The status is the whole answer, as in `git merge-base --is-ancestor`.
     Status(u8),
+    /// The reader of standard output went away: the process dies by SIGPIPE, silently.
+    ClosedOutput,
 }
 
 impl Error {
@@ -47,6 +49,7 @@ impl Error {
             Self::Fatal(_) | Self::Unsupported(_) => 128,
             Self::Usage { .. } => 129,
             Self::Failed { status, .. } | Self::Status(status) => *status,
+            Self::ClosedOutput => 128 + 13,
         }
     }
 }

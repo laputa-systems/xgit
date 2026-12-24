@@ -10,8 +10,12 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 
+use signal_hook::consts::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
+use xgit_core::interrupt::remove_temporaries;
 use xgit_core::{Error, Result};
 
 use crate::commands::{COMMANDS, UPSTREAM};
@@ -27,6 +31,10 @@ usage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]
 ";
 
 fn main() -> ExitCode {
+    if let Err(error) = die_cleanly_on_signals() {
+        report(&Error::fatal(format!("cannot handle signals: {error}")));
+        return ExitCode::from(128);
+    }
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     let result = run(&mut out);
@@ -39,9 +47,24 @@ fn main() -> ExitCode {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
             report(&error);
+            if error == Error::ClosedOutput {
+                let _ = emulate_default_handler(SIGPIPE);
+            }
             ExitCode::from(error.status())
         }
     }
+}
+
+/// Removes lock and temporary files, then lets the signal kill the process as usual.
+fn die_cleanly_on_signals() -> io::Result<()> {
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
+    std::thread::Builder::new().spawn(move || {
+        for signal in signals.forever() {
+            remove_temporaries();
+            let _ = emulate_default_handler(signal);
+        }
+    })?;
+    Ok(())
 }
 
 fn report(error: &Error) {
@@ -54,7 +77,7 @@ fn report(error: &Error) {
             let _ = io::stderr().lock().write_all(text);
             return;
         }
-        Error::Status(_) => return,
+        Error::Status(_) | Error::ClosedOutput => return,
         Error::Fatal(text) => (b"fatal: ", text),
         Error::Failed { message, .. } => (b"error: ", message),
         Error::Unsupported(what) => (b"xgit: unsupported: ", what),

@@ -1,11 +1,13 @@
 //! The Git repository engine behind the `xgit` command line.
 //!
 //! Paths, ref names, config values and messages are bytes, never lossy UTF-8. Nothing
-//! here prints, exits, reads the process environment or keeps global state.
+//! here prints, exits, reads the process environment or keeps global state, except the list
+//! of temporary files a signal must remove.
 
 pub mod config;
 pub mod environment;
 pub mod error;
+pub mod interrupt;
 pub mod lockfile;
 pub mod oid;
 pub mod permissions;

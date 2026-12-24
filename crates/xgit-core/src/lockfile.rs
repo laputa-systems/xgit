@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::error::{errno_text, message};
+use crate::interrupt::{create_temporary, finish_temporary};
 use crate::permissions::Sharing;
 use crate::{Error, Result};
 
@@ -62,8 +63,7 @@ impl Lock {
         let started = Instant::now();
         let mut backoff = Duration::from_millis(1);
         let file = loop {
-            let opened = OpenOptions::new().write(true).create_new(true).mode(options.mode).open(&lock);
-            match opened {
+            match create_temporary(&lock, || create(&lock, options.mode)) {
                 Err(error)
                     if error.kind() == io::ErrorKind::AlreadyExists
                         && options.timeout.is_none_or(|limit| started.elapsed() < limit) =>
@@ -78,8 +78,7 @@ impl Lock {
         options.sharing.apply(&held.lock)?;
         if options.record_pid {
             let pid = suffixed(&held.target, "-pid.lock");
-            let created = OpenOptions::new().write(true).create_new(true).mode(options.mode).open(&pid);
-            if let Ok(mut file) = created {
+            if let Ok(mut file) = create_temporary(&pid, || create(&pid, options.mode)) {
                 held.pid = Some(pid);
                 writeln!(file, "pid {}", std::process::id())?;
             }
@@ -95,7 +94,7 @@ impl Lock {
     /// `core.fsync` covers this kind of file.
     pub fn commit(mut self) -> io::Result<()> {
         self.file = None;
-        fs::rename(&self.lock, &self.target)?;
+        finish_temporary(&self.lock, || fs::rename(&self.lock, &self.target))?;
         self.lock = PathBuf::new();
         Ok(())
     }
@@ -118,12 +117,16 @@ impl Write for Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         if !self.lock.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.lock);
+            let _ = finish_temporary(&self.lock, || fs::remove_file(&self.lock));
         }
         if let Some(pid) = &self.pid {
-            let _ = fs::remove_file(pid);
+            let _ = finish_temporary(pid, || fs::remove_file(pid));
         }
     }
+}
+
+fn create(path: &Path, mode: u32) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).mode(mode).open(path)
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
