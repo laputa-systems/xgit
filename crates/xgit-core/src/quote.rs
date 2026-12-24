@@ -72,6 +72,42 @@ pub fn unquote_c_style(input: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
 }
 
+/// Appends `text` as it is, or in double quotes with C escapes when it holds a quote, a
+/// backslash or a control byte. With `quote_path`, the value of `core.quotePath`, bytes from
+/// 0x80 also count. Upstream `quote_c_style`.
+pub fn quote_c_style(text: &[u8], quote_path: bool, out: &mut Vec<u8>) {
+    let is_plain = |byte: u8| match byte {
+        b'"' | b'\\' => false,
+        b' '..=b'~' => true,
+        0x80.. => !quote_path,
+        _ => false,
+    };
+    if text.iter().all(|&byte| is_plain(byte)) {
+        out.extend_from_slice(text);
+        return;
+    }
+    out.push(b'"');
+    for &byte in text {
+        if is_plain(byte) {
+            out.push(byte);
+            continue;
+        }
+        out.push(b'\\');
+        match byte {
+            0x07 => out.push(b'a'),
+            0x08 => out.push(b'b'),
+            b'\t' => out.push(b't'),
+            b'\n' => out.push(b'n'),
+            0x0b => out.push(b'v'),
+            0x0c => out.push(b'f'),
+            b'\r' => out.push(b'r'),
+            b'"' | b'\\' => out.push(byte),
+            _ => out.extend([byte >> 6, (byte >> 3) & 7, byte & 7].map(|digit| b'0' + digit)),
+        }
+    }
+    out.push(b'"');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +118,21 @@ mod tests {
         for bad in [&b"\"open"[..], b"bare", b"\"\\400\"", b"\"\\q\"", b"\"\\01\""] {
             assert_eq!(unquote_c_style(bad), None);
         }
+    }
+
+    #[test]
+    fn c_style_quotes_only_what_needs_it() {
+        let quoted = |text: &[u8], quote_path| {
+            let mut out = Vec::new();
+            quote_c_style(text, quote_path, &mut out);
+            out
+        };
+        assert_eq!(quoted(b"a b~", true), b"a b~");
+        assert_eq!(quoted(b"\xc3\xa9", false), b"\xc3\xa9");
+        assert_eq!(quoted(b"\xc3\xa9", true), b"\"\\303\\251\"");
+        let odd = b"\x01\x07\x08\t\n\x0b\x0c\r\x7f\"\\z";
+        assert_eq!(quoted(odd, false), b"\"\\001\\a\\b\\t\\n\\v\\f\\r\\177\\\"\\\\z\"");
+        assert_eq!(unquote_c_style(&quoted(odd, true)), Some((odd.to_vec(), 29)));
     }
 
     #[test]
