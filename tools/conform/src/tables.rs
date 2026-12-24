@@ -306,6 +306,57 @@ impl ExcludedCases {
     }
 }
 
+/// Debt that no unit can clear yet.
+#[derive(Debug)]
+pub struct Waiting {
+    pub script: String,
+    pub cases: Cases,
+    /// A command, `coordinator` or `owner`.
+    pub on: String,
+    pub reason: String,
+}
+
+pub fn load_waiting(path: &Path) -> Result<Vec<Waiting>, String> {
+    let mut all = Vec::new();
+    let text = read(path)?;
+    for (line, fields) in rows(&text) {
+        let [script, cases, on, reason] = fields[..] else {
+            return Err(format!("{}:{line}: expected 4 columns", path.display()));
+        };
+        let cases = ranges::parse(cases).map_err(|e| format!("{}:{line}: {e}", path.display()))?;
+        all.push(Waiting { script: script.to_owned(), cases, on: on.to_owned(), reason: reason.to_owned() });
+    }
+    Ok(all)
+}
+
+impl Waiting {
+    pub fn is_open(&self, implemented: &BTreeSet<String>) -> bool {
+        !implemented.contains(&self.on)
+    }
+
+    pub fn problems(&self, commands: &GitCommands, suites: &Suites) -> Vec<String> {
+        let Self { script, cases, on, reason } = self;
+        let mut problems = Vec::new();
+        if !suites.contains_key(script) {
+            problems.push(format!("waiting: {script} is not a script"));
+        }
+        if cases.is_empty() || reason.trim().is_empty() {
+            problems.push(format!("waiting: {script} needs cases and a reason"));
+        }
+        let lands = commands.get(on).is_some_and(|command| command.disposition == Disposition::Required);
+        if !lands && !["coordinator", "owner"].contains(&on.as_str()) {
+            problems.push(format!("waiting: {script} waits for {on}, which nobody will do"));
+        }
+        problems
+    }
+}
+
+/// The cases of `script` that no unit can clear yet.
+pub fn waiting_cases(waiting: &[Waiting], implemented: &BTreeSet<String>, script: &str) -> Cases {
+    let rows = waiting.iter().filter(|row| row.script == script && row.is_open(implemented));
+    rows.flat_map(|row| row.cases.iter().copied()).collect()
+}
+
 /// The hybrid ratchet: required cases that fail because an xgit command is wrong.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Debt {
@@ -461,6 +512,27 @@ mod tests {
             let mut baselines = measured.clone();
             listed.excuse(&commands, &suites, &mut baselines);
             assert_eq!(baselines, measured, "{listed:?}");
+        }
+    }
+
+    #[test]
+    fn debt_waits_until_its_command_lands() {
+        let (commands, suites, _) = fixture();
+        let row = |on: &str| Waiting {
+            script: "t1".into(),
+            cases: Cases::from([1, 2]),
+            on: on.into(),
+            reason: "x".into(),
+        };
+        let rows = [row("log")];
+        assert_eq!(waiting_cases(&rows, &BTreeSet::new(), "t1"), Cases::from([1, 2]));
+        assert!(waiting_cases(&rows, &BTreeSet::new(), "t2").is_empty());
+        assert!(waiting_cases(&rows, &BTreeSet::from(["log".to_owned()]), "t1").is_empty());
+        for on in ["log", "owner", "coordinator"] {
+            assert!(row(on).problems(&commands, &suites).is_empty(), "{on}");
+        }
+        for on in ["bugreport", "nonsense"] {
+            assert_eq!(row(on).problems(&commands, &suites).len(), 1, "{on}");
         }
     }
 

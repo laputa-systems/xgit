@@ -3,7 +3,7 @@ t0000-basic	I	S01	required
 t0001-init	B	S02	required	
 t0002-gitfile	B	S01	required	
 t0003-attributes	C	S07	required	
-t0004-unwritable	I	S01	required	
+t0004-unwritable	I	S01	required		index,loose,odb
 t0005-signals	I	S01	required	
 t0006-date	D	S06	required		date
 t0007-git-var	B	S02	required	
@@ -63,7 +63,7 @@ t0204-gettext-reencode-sanity	I	S18	excluded	gettext and localization: surface.m
 t0210-trace2-normal	I	S01	required	
 t0211-trace2-perf	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs,crates/xgit-cli/tests/trace2.rs
 t0212-trace2-event	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
-t0213-trace2-ancestry	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
+t0213-trace2-ancestry	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs,crates/xgit-core/src/system.rs
 t0300-credentials	F	S12	required	
 t0301-credential-cache	F	S12	excluded	owner decision 2026-12-24: no caller found by source scan or trace: credential-cache
 t0302-credential-store	F	S12	required	
@@ -174,8 +174,8 @@ t1515-rev-parse-outside-repo	B	S01	required
 t1517-outside-repo	B	S01	required	
 t1600-index	C	S07	required	
 t1601-index-bogus	C	S07	required	
-t1700-split-index	C	S07	required	
-t1701-racy-split-index	C	S07	required	
+t1700-split-index	C	S07	required		index
+t1701-racy-split-index	C	S07	required		index
 t1800-hook	B	S02	required	
 t1900-repo-info	B	S02	required	
 t1901-repo-structure	B	S02	required	
@@ -546,7 +546,7 @@ t5312-prune-corruption	G	S17	required
 t5313-pack-bounds-checks	A	S04	required	
 t5314-pack-cycle-detection	A	S04	required	
 t5315-pack-objects-compression	A	S04	required	
-t5316-pack-delta-depth	A	S04	required	
+t5316-pack-delta-depth	A	S04	required		index-pack,crates/xgit-core/src/progress.rs
 t5317-pack-objects-filter-objects	G	S17	required	
 t5318-commit-graph	G	S17	required	
 t5319-multi-pack-index	G	S17	required	
@@ -917,7 +917,7 @@ t8006-blame-textconv	E	S09	required
 t8007-cat-file-textconv	A	S03	required	
 t8008-blame-formats	E	S09	required	
 t8009-blame-vs-topicbranches	E	S09	required	
-t8010-cat-file-filters	A	S03	required	
+t8010-cat-file-filters	A	S03	required		convert
 t8011-blame-split-file	E	S09	required	
 t8012-blame-colors	E	S09	required	
 t8013-blame-ignore-revs	E	S09	required	

@@ -19,6 +19,8 @@ xgit. Nothing you write about your work changes the score.
 7. `make unit UNIT=x` must end in `ACCEPTANCE: met`. It runs your scripts and a sample of the others
    that call your command.
 
+If your brief says `leave alone` for a case, it waits for other work; do not try to fix it.
+
 In these runs, commands xgit has go to xgit and every other command goes to upstream Git, so a
 failure in your script points at your command. If xgit itself starts `git`, the router stops it with
 `conform-router: xgit delegated`: call the xgit function instead.

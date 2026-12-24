@@ -33,6 +33,10 @@ impl Layout {
         self.worktree.join("conformance/excluded-cases.tsv")
     }
 
+    pub fn waiting(&self) -> PathBuf {
+        self.worktree.join("conformance/waiting.tsv")
+    }
+
     pub fn debt(&self, profile: Profile) -> PathBuf {
         self.worktree.join(format!("conformance/debt/{}.{}.tsv", profile.name(), platform()))
     }

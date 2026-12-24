@@ -8,13 +8,13 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). The base profile requires 26,132 cases in 810 scripts, all of which upstream passes on macOS arm64.
 
-**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. First config, the index, pack ingestion, references with reftable, Trace2, dates and checkout conversion; then `compatObjectFormat`, which is done; then commands, which can run about twenty at a time once those have landed. The dependency table needs 14 waves in all.
+**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. Config, the index, pack ingestion, references with reftable, Trace2, dates, checkout conversion and `compatObjectFormat` have landed. Now come commands, as many at a time as `make next` offers and you can review. The dependency table needs 14 waves in all.
 
-**Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out. An open `hill/` or `lane/` branch on origin means that someone has it:
+**Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out. An open `hill/` branch on origin means that someone has it. Failing cases that need something else first are in `conformance/waiting.tsv`:
 
 - Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, and the events of index reading, fsync and packed refs.
 - Reftable: reading, transactions and compaction work. Left are its fsck, migration between formats, and rejecting single refs of a batch.
-- Index features that callers need and xgit refuses before it writes: split and sparse index, the untracked cache, the file system monitor, and the `post-index-change` hook.
+- Index features that callers need and xgit refuses before it writes: the split index (t1700, t1701), sparse index, the untracked cache, the file system monitor, and the `post-index-change` hook. Object transactions of `update-index` (t0004).
 - Configuration: one reader serves every command. Left is the pager of `git config`.
 - Hooks: `xgit_core::hooks` finds them and refuses; nothing runs them yet.
 - Conversion: `xgit_core::convert` works in both directions, with filter processes, and `xgit_core::run_command` and `pktline` serve later commands. Left are `cat-file --filters` (t8010-cat-file-filters), attributes that exist only in the index, streaming filters, and the warnings of `attributes`.
@@ -22,9 +22,10 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Objects that only a `multi-pack-index` covers, and its checks for damaged offsets (t5319 87 and 96). Packs with their own `.idx` work.
 - A running `cat-file --batch` does not notice alternates added after it started (t1006 424).
 - `core.fsync` for references: `xgit_core::durability` exists, and the reference backends do not call it yet.
-- Streaming of blobs that do not fit in memory: t1050 1, and index-pack when it compares a large blob with the copy it has.
+- Streaming of blobs that do not fit in memory, and index-pack when it compares a large blob with the copy it has.
+- Progress as trace2 regions (t5316).
 - Fetching a missing object from the promisor remote. xgit refuses, which ends t5702 at case 37 and hides the 52 cases after it. It needs `fetch`.
-- `extensions.objectStorage` (t5601 20, 21, 25 and 26): xgit refuses such repositories.
+- `extensions.objectStorage` (t0001 97 and 102, t5601 20, 21, 25 and 26, t7427 6): xgit refuses such repositories.
 - `--git-completion-helper`, which shell completion asks of every command (t9902, conditional). It belongs in `options.rs`, once for all.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
 

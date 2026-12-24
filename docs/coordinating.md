@@ -14,7 +14,7 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
 
 1. `make next` lists the units that can start now. A command is ready when the commands it needs have
    landed and no open claim writes its modules. Take debt first if it blocks others, then the commands
-   that unlock the most.
+   that unlock the most. Work that waits for `coordinator` in `conformance/waiting.tsv` is yours.
 2. `make claim UNIT=x` creates `.work/wt/x` on branch `hill/x`, publishes the branch and prints the brief.
 3. Start a worker with that brief, the worktree and `docs/hillclimb.md`. `target/debug/conform scope x`
    prints the same assignment as a `subagent-bridge` scope. Worker tier suits commands
@@ -68,6 +68,7 @@ Work that cuts across commands, such as trace2 output, is a unit too: the script
 | `conformance/modules.tsv` | the one home, sources and contents of each shared concept | freely |
 | `conformance/baseline/` | cases the oracle passes twice, once directly and once through the router | `conform baseline` |
 | `conformance/excluded-cases.tsv` | cases whose subject is an excluded command; [qualification](qualification.md) says what may be listed | with a reason and a measured call |
+| `conformance/waiting.tsv` | debt that needs a later command, you or the owner first; `make next` does not hand it out and a unit is accepted without it | with a reason; delete a row when its reason is gone |
 | `conformance/debt/` | failing cases in scripts that use landed commands | only shrinks, except for a new command |
 | `conformance/passing/` | cases xgit passes with no other Git in reach | only grows |
 | `conformance/donor/` | cases historical grit-git passes, as a guide to its quality | on a new donor pin |

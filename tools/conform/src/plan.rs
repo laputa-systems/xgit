@@ -145,7 +145,11 @@ pub fn next(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, S
         .cases
         .iter()
         .filter(|(script, _)| !claimed.contains(*script))
-        .filter_map(|(script, cases)| Some((cases.len(), script, tables.suites.get(script)?.lane)))
+        .filter_map(|(script, cases)| {
+            let waiting = tables::waiting_cases(&tables.waiting, &debt.implemented, script);
+            let open = cases.difference(&waiting).count();
+            (open > 0).then_some((open, script, tables.suites.get(script)?.lane))
+        })
         .filter(|(_, script, owner)| {
             lane(*owner) && !busy.contains(owner) && writable(tables, &debt, &claimed, script).is_disjoint(&writing)
         })
@@ -155,6 +159,14 @@ pub fn next(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, S
     for (cases, script, owner) in fixes.iter().take(args.limit) {
         println!("  {script:<46} lane {owner}  {cases:>4} cases");
     }
+
+    let waiting = tables.waiting.iter().filter(|row| row.is_open(&debt.implemented));
+    let mut reasons: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for row in waiting {
+        reasons.entry(&row.on).or_default().insert(&row.script);
+    }
+    let reasons: Vec<String> = reasons.iter().map(|(on, scripts)| format!("{on} {}", scripts.len())).collect();
+    println!("waiting, by script count (conformance/waiting.tsv): {}", reasons.join(", "));
 
     let mut ready = Vec::new();
     let mut blocked = 0;
@@ -243,6 +255,9 @@ pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
         let failing = debt.cases.get(unit).cloned().unwrap_or_default();
         println!("UNIT {unit}: fix the landed commands behind these failures (lane {}, {})", suite.lane, suite.row);
         println!("  failing cases: {}", ranges::render(&failing));
+        for row in tables.waiting.iter().filter(|row| row.script == *unit && row.is_open(&debt.implemented)) {
+            println!("  leave alone:   {}, waiting for {}: {}", ranges::render(&row.cases), row.on, row.reason);
+        }
         if let Some(baseline) = tables.baselines.get(unit) {
             let ours: Vec<&str> =
                 baseline.invokes.intersection(&debt.implemented).map(String::as_str).collect();
@@ -254,7 +269,7 @@ pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
         println!("\nRead first:");
         existing("script", vec![format!("git/t/{unit}.sh")]);
         println!("\nInner loop:   make prefix && target/debug/conform run {unit}");
-        println!("Acceptance:   make unit UNIT={unit}   (no failing case left in {unit})");
+        println!("Acceptance:   make unit UNIT={unit}   (no failing case left in {unit}, except those to leave alone)");
     } else {
         return Err(format!("{unit:?} is neither a command nor a script"));
     }
@@ -417,6 +432,7 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
     let measured = tables::load_all_baselines(&layout.baseline(Profile::Base))?;
     let rows = tables.excluded_cases.iter();
     problems.extend(rows.flat_map(|row| row.problems(&tables.commands, &tables.suites, &measured)));
+    problems.extend(tables.waiting.iter().flat_map(|row| row.problems(&tables.commands, &tables.suites)));
     problems.extend(module_problems(layout, tables));
     problems.extend(cycle(tables).map(|name| format!("{name} depends on itself")));
     for profile in Profile::ALL {

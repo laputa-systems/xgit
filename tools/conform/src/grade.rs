@@ -115,6 +115,7 @@ pub fn unit(layout: &Layout, tables: &Tables, args: &mut Args) -> Result<ExitCod
     args.allow_debt = true;
     args.accept &= problems.is_empty();
     let (verdict, credits) = grade(layout, tables, args)?;
+    let landed = tables::load_debt(&layout.debt(args.profile))?.implemented;
     let mut incomplete = false;
     for script in &specified_by {
         let required = &tables.baselines[script].required;
@@ -122,6 +123,11 @@ pub fn unit(layout: &Layout, tables: &Tables, args: &mut Args) -> Result<ExitCod
             Some(passed) => required.difference(passed).copied().collect(),
             None => required.clone(),
         };
+        let waiting = tables::waiting_cases(&tables.waiting, &landed, script);
+        let (excused, missing): (Cases, Cases) = missing.into_iter().partition(|case| waiting.contains(case));
+        if !excused.is_empty() {
+            println!("WAITING {script} {}", ranges::render(&excused));
+        }
         if !missing.is_empty() {
             println!("INCOMPLETE {script} {}", ranges::render(&missing));
             incomplete = true;
@@ -413,6 +419,7 @@ mod tests {
             commands: BTreeMap::new(),
             modules: BTreeMap::new(),
             excluded_cases: Vec::new(),
+            waiting: Vec::new(),
             baselines: Baselines::from([
                 ("t7004-tag".into(), script(5000, 9)),
                 ("t1-long".into(), script(SAMPLE_SECS, 900)),

@@ -16,7 +16,7 @@ use std::process::{Command, ExitCode};
 use confine::Confinement;
 use layout::{Layout, Profile};
 use runner::Subject;
-use tables::{Baselines, Disposition, ExcludedCases, GitCommands, Modules, Suites};
+use tables::{Baselines, Disposition, ExcludedCases, GitCommands, Modules, Suites, Waiting};
 
 const USAGE: &str = "\
 usage: conform COMMAND [OPTIONS] [SELECTOR...]
@@ -70,6 +70,7 @@ pub struct Tables {
     pub commands: GitCommands,
     pub modules: Modules,
     pub excluded_cases: Vec<ExcludedCases>,
+    pub waiting: Vec<Waiting>,
     pub baselines: Baselines,
 }
 
@@ -80,6 +81,7 @@ impl Tables {
             commands: tables::load_commands(&layout.commands())?,
             modules: tables::load_modules(&layout.modules())?,
             excluded_cases: tables::load_excluded_cases(&layout.excluded_cases())?,
+            waiting: tables::load_waiting(&layout.waiting())?,
             baselines: Baselines::new(),
         };
         if layout.baseline(profile).exists() {
