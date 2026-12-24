@@ -1,6 +1,6 @@
 # command	lane	disposition	needs	modules	fleet-repos	note
 version	I	required	-	-	22	
-check-ref-format	B	required	-	refname	2	
+check-ref-format	B	required	cat-file	refname	2	
 stripspace	I	required	-	stripspace	1	
 hash-object	A	required	-	object,loose,convert,attributes	9	
 cat-file	A	required	hash-object	odb,pack,packidx,tree,refs,reflog,index,object-name,mailmap	22	

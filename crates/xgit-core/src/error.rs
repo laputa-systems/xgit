@@ -12,7 +12,8 @@ pub enum Error {
     Fatal(Vec<u8>),
     /// `error: <message>` with a command-specific status. Upstream `return error()`.
     Failed { message: Vec<u8>, status: u8 },
-    /// A malformed command line, status 129. The text is complete, including `usage:`.
+    /// Complete text, including `usage:`. A malformed command line prints it on standard error
+    /// with status 129; `-h` sets `requested` and prints it on standard output with status 0.
     Usage { text: Vec<u8>, requested: bool },
     /// Behavior xgit does not have yet: `xgit: unsupported: <what>`, status 128.
     /// Raised before anything is written, never in place of a wrong answer.
@@ -47,7 +48,8 @@ impl Error {
     pub fn status(&self) -> u8 {
         match self {
             Self::Fatal(_) | Self::Unsupported(_) => 128,
-            Self::Usage { .. } => 129,
+            Self::Usage { requested: true, .. } => 0,
+            Self::Usage { requested: false, .. } => 129,
             Self::Failed { status, .. } | Self::Status(status) => *status,
             Self::ClosedOutput => 128 + 13,
         }
