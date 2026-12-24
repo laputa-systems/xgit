@@ -34,6 +34,9 @@ failure in your script points at your command. If xgit itself starts `git`, the 
   lists the ones you own and the ones already written. Put shared logic in its module, and call modules
   that exist. Never write a small private version of one you lack, and never catch another module's
   refusal to go around it. Unfinished parts of your own module refuse.
+- **Replace, do not add beside.** A better version of shared code takes over every caller and the old
+  code goes in the same change. If a caller is outside your files, stop and report it. A refusal in
+  shared code may become behavior, never silence: other commands rely on it to be told.
 - **Use the harness as it is.** Runs wait for a slot shared by the whole machine; waiting is normal.
   Never wrap, redirect or copy the harness, its slots or the router to get around it.
 - **Implement behavior, not cases.** Code that recognizes a test, its paths, its environment or its
@@ -70,6 +73,9 @@ the logic with unit tests in `crates/xgit-core`.
 | Settings | `xgit_core::config` |
 | `<path>.lock` | `xgit_core::lockfile` |
 | Other temporary files, removed if a signal arrives | `xgit_core::interrupt` |
+| Writing objects: `-w`, new trees, commits, tags | `xgit_core::loose::Writer`, one per invocation |
+| `core.fsync` for any file but a loose object | `xgit_core::durability` |
+| C `strtol` at the start of a text | `xgit_core::number` |
 | `core.sharedRepository` | `xgit_core::permissions` |
 | DEFLATE | `xgit_core::zlib` |
 | Shell and C-style quoting | `xgit_core::quote` |

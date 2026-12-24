@@ -39,15 +39,15 @@ const SYSTEM: &str = "crates/xgit-core/src/system.rs";
 pub const SUBJECT_LIMIT: usize = 72;
 
 pub fn audit(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
-    let problems = problems(layout, tables, args.selectors.first().map(String::as_str))?;
+    let problems = problems(layout, tables, &args.selectors)?;
     for problem in &problems {
         println!("AUDIT {problem}");
     }
     Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-/// With a unit, also checks what the lane changed and how it described its commits.
-pub fn problems(layout: &Layout, tables: &Tables, unit: Option<&str>) -> Result<Vec<String>, String> {
+/// With units, also checks what their lanes changed and how they described their commits.
+pub fn problems(layout: &Layout, tables: &Tables, units: &[String]) -> Result<Vec<String>, String> {
     let root = &layout.worktree;
     let mut problems = Vec::new();
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).map_err(|e| format!("Cargo.lock: {e}"))?;
@@ -76,13 +76,18 @@ pub fn problems(layout: &Layout, tables: &Tables, unit: Option<&str>) -> Result<
             problems.push(format!("{path}: upstream does not read {name}"));
         }
     }
-    if let Some(unit) = unit {
-        let owned = plan::owned_paths(layout, tables, unit)?;
+    if !units.is_empty() {
+        let mut owned = Vec::new();
+        for unit in units {
+            owned.extend(plan::owned_paths(layout, tables, unit)?);
+        }
         for path in changed_paths(root)? {
             if !owned.iter().any(|owned| covers(owned, &path)) {
-                problems.push(format!("{path}: outside the paths unit {unit} owns"));
+                problems.push(format!("{path}: outside the paths that {} may change", units.join(", ")));
             }
         }
+    }
+    for unit in units {
         let branch = format!("hill/{unit}");
         if !git(root, &["for-each-ref", &format!("refs/heads/{branch}")])?.is_empty() {
             for subject in git(root, &["log", "--no-merges", "--format=%s", &format!("main..{branch}")])? {
@@ -153,9 +158,9 @@ fn test_variables(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Everything that differs from where the lane left `main`, committed or not.
+/// Everything that differs from the published `main` this tree started from, committed or not.
 pub fn changed_paths(root: &Path) -> Result<BTreeSet<String>, String> {
-    let base = git(root, &["merge-base", "HEAD", "main"])?;
+    let base = git(root, &["merge-base", "HEAD", "origin/main"])?;
     let base = base.first().ok_or("this branch shares no history with main")?;
     let mut paths: BTreeSet<String> = git(root, &["diff", "--name-only", "--no-renames", base])?.into_iter().collect();
     paths.extend(git(root, &["ls-files", "--others", "--exclude-standard"])?);

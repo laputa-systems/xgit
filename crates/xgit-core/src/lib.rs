@@ -5,18 +5,22 @@
 //! of temporary files a signal must remove.
 
 pub mod attributes;
+pub mod commit_object;
 pub mod config;
 pub mod convert;
 pub mod date;
+pub mod durability;
 pub mod editor;
 pub mod environment;
 pub mod error;
+pub mod fsck_object;
 pub mod index;
 pub mod ident;
 pub mod interrupt;
 pub mod lockfile;
 pub mod loose;
 pub mod mailmap;
+pub mod number;
 pub mod object;
 pub mod object_name;
 pub mod odb;
@@ -24,6 +28,7 @@ pub mod oid;
 pub mod pack;
 pub mod packidx;
 pub mod pager;
+pub mod pathspec;
 pub mod permissions;
 pub mod quote;
 pub mod reflog;
