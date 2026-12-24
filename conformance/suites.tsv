@@ -96,7 +96,7 @@ t1012-read-tree-df	C	S07	required
 t1013-read-tree-submodule	C	S07	required	
 t1014-read-tree-confusing	C	S07	required	
 t1015-read-index-unmerged	C	S07	required	
-t1016-compatObjectFormat	A	S04	conditional	no caller found by source scan or trace: extensions.compatObjectFormat; the setup of t1006 needs it	compat-object,crates/xgit-core/src/repository.rs
+t1016-compatObjectFormat	A	S04	required	the setup of t1006 needs extensions.compatObjectFormat	compat-object,crates/xgit-core/src/repository.rs
 t1017-cat-file-remote-object-info	C	S07	required	
 t1020-subdirectory	B	S01	required	
 t1022-read-tree-partial-clone	C	S07	required	

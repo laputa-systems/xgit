@@ -8,7 +8,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). The base profile requires 26,132 cases in 810 scripts, all of which upstream passes on macOS arm64.
 
-**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. First config, the index, pack ingestion, references with reftable, Trace2, dates and checkout conversion; then `compatObjectFormat`; then commands, which can run about twenty at a time once those have landed. The dependency table needs 14 waves in all.
+**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. First config, the index, pack ingestion, references with reftable, Trace2, dates and checkout conversion; then `compatObjectFormat`, which is done; then commands, which can run about twenty at a time once those have landed. The dependency table needs 14 waves in all.
 
 **Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out. An open `hill/` or `lane/` branch on origin means that someone has it:
 
@@ -18,7 +18,9 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Configuration: one reader serves every command. Left are the pager of `git config`, and `git config` in a repository of doubtful ownership, where xgit refuses the very `safe.directory` command that it recommends.
 - Hooks: `xgit_core::hooks` finds them and refuses; nothing runs them yet.
 - Long-running filter processes and conversion to the worktree form: t0021-conversion, then t8010-cat-file-filters.
-- `extensions.compatObjectFormat`: reading, writing and mapping both hashes. xgit refuses such repositories, which costs 332 cases in t1006-cat-file and 86 in t1016. Start when index-pack has landed, because it changes `loose::Writer`, `odb` and pack ingestion. Expert tier.
+- `extensions.submodulePathConfig` (t7425 7): xgit refuses such repositories.
+- Objects that only a `multi-pack-index` covers, and its checks for damaged offsets (t5319 87 and 96). Packs with their own `.idx` work.
+- A running `cat-file --batch` does not notice alternates added after it started (t1006 424).
 - `core.fsync` for references: `xgit_core::durability` exists, and the reference backends do not call it yet.
 - Streaming of blobs that do not fit in memory: t1050 1, and index-pack when it compares a large blob with the copy it has.
 - Fetching a missing object from the promisor remote. xgit refuses, which ends t5702 at case 37 and hides the 52 cases after it. It needs `fetch`.
@@ -28,7 +30,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 **Decisions for the owner:**
 
 - t5584 9 is skipped unless `git version --build-options` names a libcurl version. xgit has no libcurl and does not claim one. The case needs a waiver, or its behavior a test of our own.
-- 48 scripts are still `conditional` in `conformance/suites.tsv`, because the census found no caller. Each needs a yes or no before G6.
+- 47 scripts are still `conditional` in `conformance/suites.tsv`, because the census found no caller. Each needs a yes or no before G6.
 
 **Not done yet:**
 
