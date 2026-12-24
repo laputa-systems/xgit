@@ -57,7 +57,10 @@ crates/xgit-core/src/refs/files.rs	git	refs/files-backend.c refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/mod.rs	git	refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/name.rs	git	refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/packed.rs	git	refs/packed-backend.c	GPL-2.0-only
+crates/xgit-core/src/refs/reftable.rs	git	refs/reftable-backend.c refs.c	GPL-2.0-only
+crates/xgit-core/src/refs/reftable/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/refs/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/refs/transaction.rs	git	refs.c object.c	GPL-2.0-only
 crates/xgit-core/src/system.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/reftable/mod.rs	git	reftable/error.c	GPL-2.0-only
 crates/xgit-core/src/reftable/codec.rs	git	reftable/basics.c reftable/basics.h reftable/record.c	GPL-2.0-only
