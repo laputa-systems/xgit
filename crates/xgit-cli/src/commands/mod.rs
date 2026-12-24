@@ -9,6 +9,7 @@ use crate::context::Context;
 
 mod check_ref_format;
 mod cat_file;
+mod count_objects;
 mod get_tar_commit_id;
 mod hash_object;
 mod sh_i18n_envsubst;
@@ -25,6 +26,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 pub const COMMANDS: &[(&str, Run)] = &[
     ("check-ref-format", check_ref_format::run),
     ("cat-file", cat_file::run),
+    ("count-objects", count_objects::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),

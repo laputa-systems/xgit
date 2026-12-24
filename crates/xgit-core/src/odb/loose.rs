@@ -137,6 +137,53 @@ impl Stream {
     }
 }
 
+/// Visits every entry under the 256 fan-out directories: a name of the right length and
+/// hex digits is a loose object name, anything else is cruft.
+pub(super) fn files(
+    directory: &Path,
+    display: &Path,
+    hash: HashKind,
+    notices: &Notices,
+    visit: &mut dyn FnMut(&super::LooseFile),
+) {
+    let name_len = hash.hex_len() - 2;
+    'shards: for shard in 0..=u8::MAX {
+        let shard_name = format!("{shard:02x}");
+        let path = directory.join(&shard_name);
+        let display_dir = display.join(&shard_name);
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if is_missing(&e) => continue,
+            Err(e) => {
+                notices.error(message([
+                    &"unable to open " as _,
+                    &display_dir.as_path() as _,
+                    &format!(": {}", errno_text(&e)) as _,
+                ]));
+                break 'shards;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { break };
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            let oid = if bytes.len() == name_len {
+                let mut hex = Vec::with_capacity(hash.hex_len());
+                hex.extend_from_slice(shard_name.as_bytes());
+                hex.extend_from_slice(bytes);
+                Oid::from_hex(hash, &hex)
+            } else {
+                None
+            };
+            let mut actual = path.clone();
+            actual.push(&name);
+            let mut shown = display_dir.clone();
+            shown.push(&name);
+            visit(&super::LooseFile { oid, path: actual, display: shown });
+        }
+    }
+}
+
 /// Appends every loose id that starts with `prefix`.
 pub(super) fn with_prefix(directory: &Path, prefix: &OidPrefix, found: &mut Vec<Oid>) -> ReadResult<()> {
     let first = prefix.low().as_raw()[0];

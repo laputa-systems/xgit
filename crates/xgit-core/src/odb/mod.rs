@@ -12,7 +12,7 @@ mod replace;
 mod stores;
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::environment::Environment;
 use crate::error::message;
@@ -43,6 +43,53 @@ pub struct Object {
 pub struct Info {
     pub kind: ObjectKind,
     pub size: u64,
+}
+
+/// One file in the primary object directory's fan-out tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LooseFile {
+    /// The id its name spells; `None` when the name is not a loose object name.
+    pub oid: Option<Oid>,
+    /// The file's real path.
+    pub path: PathBuf,
+    /// The path as messages name it, relative to the directory the database was opened in.
+    pub display: PathBuf,
+}
+
+/// Why an entry in a pack directory is garbage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GarbageKind {
+    /// Not a pack file or one of a pack's auxiliary files.
+    Garbage,
+    /// A pack-related file whose directory has neither its `.pack` nor its `.idx`.
+    NoPackOrIndex,
+    /// A pack-related file whose directory has its `.pack` but not its `.idx`.
+    NoIndex,
+    /// A pack-related file whose directory has its `.idx` but not its `.pack`.
+    NoPack,
+}
+
+/// One pack directory entry that upstream reports as garbage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackGarbage {
+    pub kind: GarbageKind,
+    /// The entry's real path.
+    pub path: PathBuf,
+    /// The path as messages name it.
+    pub display: PathBuf,
+}
+
+/// A pack file and index that can be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackFile {
+    pub path: PathBuf,
+    pub display: PathBuf,
+    /// Objects the index lists.
+    pub objects: u32,
+    /// Bytes the `.pack` file takes.
+    pub pack_size: u64,
+    /// Bytes the `.idx` file takes.
+    pub index_size: u64,
 }
 
 /// How an object is stored.
@@ -121,9 +168,17 @@ impl Odb {
             Some(path) => directory.join(path),
             None => repository.common_dir.join("objects"),
         };
+        let primary_display = match environment.get("GIT_OBJECT_DIRECTORY") {
+            Some(path) => PathBuf::from(path),
+            None => display(&repository.common_dir, directory).join("objects"),
+        };
         let stores = alternates::directories(&objects, repository, environment, directory, &notices)?
             .into_iter()
-            .map(|path| Store::new(path, repository.format.hash, notices.clone()))
+            .enumerate()
+            .map(|(index, path)| {
+                let shown = if index == 0 { primary_display.clone() } else { path.clone() };
+                Store::new(path, shown, repository.format.hash, notices.clone())
+            })
             .collect();
         let replacements = Replacements::load(repository, environment, refs)?;
         let promised = repository.format.partial_clone.is_some() || has_promisor_remote(repository)?;
@@ -251,6 +306,46 @@ impl Odb {
         Ok(shared.map(|digits| digits + 1).max().unwrap_or(0).max(least).min(self.hash.hex_len()))
     }
 
+    /// Visits every entry in the primary object directory's fan-out tree: a valid loose
+    /// object name carries its id, anything else is cruft. Problems opening a fan-out
+    /// directory go to the notices and stop the walk, as upstream does.
+    pub fn loose_files(&self, visit: &mut dyn FnMut(&LooseFile)) {
+        let Some(store) = self.stores.first() else { return };
+        loose::files(&store.path, &store.display, self.hash, &self.notices, visit);
+    }
+
+    /// Scans every pack directory. Returns the repository's own usable packs, and when
+    /// `garbage` is set, every entry upstream's pack directory scanner reports as garbage.
+    pub fn packs(&self, garbage: bool) -> ReadResult<(Vec<PackFile>, Vec<PackGarbage>)> {
+        let mut packs = Vec::new();
+        let mut found = Vec::new();
+        for (index, store) in self.stores.iter().enumerate() {
+            store.known()?;
+            if garbage {
+                found.extend(store.pack_garbage());
+            }
+            if index == 0 {
+                packs.extend(store.local_packs()?);
+            }
+        }
+        Ok((packs, found))
+    }
+
+    /// Whether any pack, in the repository or an alternate, holds `oid`.
+    pub fn packed(&self, oid: &Oid) -> ReadResult<bool> {
+        for store in &self.stores {
+            if store.packed(oid)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The alternate object directories in search order, after the primary one.
+    pub fn alternates(&self) -> impl Iterator<Item = &Path> {
+        self.stores.iter().skip(1).map(|store| store.display.as_path())
+    }
+
     fn read_stored(&self, oid: &Oid) -> ReadResult<Option<Object>> {
         if self.is_built_in(oid) {
             return Ok(Some(Object { kind: ObjectKind::Tree, data: Vec::new() }));
@@ -298,6 +393,52 @@ impl Odb {
         }
         Ok(found)
     }
+}
+
+/// The path as upstream names it: relative to `directory` when inside it, and `.` for
+/// the directory itself.
+fn display(path: &Path, directory: &Path) -> PathBuf {
+    match path.strip_prefix(directory) {
+        Ok(relative) if relative.as_os_str().is_empty() => PathBuf::from("."),
+        Ok(relative) => relative.to_owned(),
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// Files under a linked worktree's git directory that belong to a shared repository and
+/// are therefore garbage there. Upstream `report_linked_checkout_garbage`.
+pub fn linked_checkout_garbage(repository: &Repository) -> Vec<PathBuf> {
+    if repository.git_dir == repository.common_dir {
+        return Vec::new();
+    }
+    const SHARED: &[&str] = &[
+        "branches",
+        "common",
+        "hooks",
+        "info",
+        "info/sparse-checkout",
+        "logs/refs/bisect",
+        "logs/refs/rewritten",
+        "logs/refs/worktree",
+        "lost-found",
+        "objects",
+        "refs",
+        "refs/bisect",
+        "refs/rewritten",
+        "refs/worktree",
+        "remotes",
+        "worktrees",
+        "rr-cache",
+        "svn",
+        "config",
+        "packed-refs",
+        "shallow",
+    ];
+    SHARED
+        .iter()
+        .map(|name| repository.git_dir.join(name))
+        .filter(|path| std::fs::metadata(path).is_ok())
+        .collect()
 }
 
 fn has_promisor_remote(repository: &Repository) -> crate::Result<bool> {
