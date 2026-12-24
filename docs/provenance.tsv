@@ -3,6 +3,7 @@
 # local	donor	donor path	license
 crates/xgit-cli/src/commands/check_ref_format.rs	git	builtin/check-ref-format.c	GPL-2.0-only
 crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c builtin/ls-tree.c list-objects-filter-options.c strbuf.c	GPL-2.0-only
+crates/xgit-cli/src/commands/config.rs	git	builtin/config.c config.c urlmatch.c color.c date.c	GPL-2.0-only
 crates/xgit-cli/src/commands/get_tar_commit_id.rs	git	builtin/get-tar-commit-id.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
@@ -15,7 +16,12 @@ crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c	GPL-2.0-only
+crates/xgit-core/src/color.rs	git	color.c	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
+crates/xgit-core/src/config/parse.rs	git	config.c	GPL-2.0-only
+crates/xgit-core/src/config/read.rs	git	config.c path.c urlmatch.c	GPL-2.0-only
+crates/xgit-core/src/config/typed.rs	git	config.c parse.c date.c color.c path.c	GPL-2.0-only
+crates/xgit-core/src/config/write.rs	git	config.c lockfile.c	GPL-2.0-only
 crates/xgit-core/src/convert.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c	GPL-2.0-only
 crates/xgit-core/src/editor.rs	git	editor.c	GPL-2.0-only
@@ -49,6 +55,7 @@ crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only
 crates/xgit-core/src/pack/delta.rs	git	patch-delta.c delta.h	GPL-2.0-only
 crates/xgit-core/src/pack/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	packfile.c pack-revindex.c	GPL-2.0-only
+crates/xgit-core/src/regex.rs	git	compat/regex/regex.c compat/regex/regcomp.c compat/regex/regexec.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
 crates/xgit-core/src/refname.rs	git	refs.c builtin/check-ref-format.c	GPL-2.0-only

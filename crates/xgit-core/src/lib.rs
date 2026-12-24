@@ -5,6 +5,7 @@
 //! of temporary files a signal must remove.
 
 pub mod attributes;
+pub mod color;
 pub mod config;
 pub mod convert;
 pub mod date;
@@ -29,6 +30,7 @@ pub mod quote;
 pub mod reflog;
 pub mod refs;
 pub mod refname;
+pub mod regex;
 pub mod repository;
 pub mod stripspace;
 pub mod tree;

@@ -7,6 +7,15 @@ use crate::environment::Environment;
 use crate::error::message;
 use crate::{Error, Result, quote};
 
+mod parse;
+mod read;
+mod typed;
+mod write;
+
+pub use read::{Source, global_config_file, load as load_source};
+pub use typed::{Formatted, ValueType, format_value, normalize_value, parse_expiry_date};
+pub use write::{Change, Pattern, prepare_comment, rename_section, set_multivar};
+
 const MAX_INCLUDE_DEPTH: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,6 +47,8 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
     File { path: Rc<Path>, line: usize },
+    Stdin { line: usize },
+    Blob { name: Rc<[u8]>, line: usize },
     CommandLine,
 }
 
@@ -94,6 +105,10 @@ impl Config {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    pub(crate) fn from_entries(entries: Vec<Entry>) -> Self {
+        Self { entries }
     }
 
     pub fn append(&mut self, other: Self) {
@@ -164,8 +179,11 @@ impl Config {
         let bogus = |what: &str| Error::fatal(format!("{what}\nfatal: unable to parse command-line config"));
         let mut pairs: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         if let Some(count) = environment.get("GIT_CONFIG_COUNT").filter(|count| !count.is_empty()) {
-            let count = count.to_str().and_then(|count| count.parse::<u32>().ok());
+            let count = count.to_str().and_then(|count| count.parse::<u64>().ok());
             let count = count.ok_or_else(|| bogus("bogus count in GIT_CONFIG_COUNT"))?;
+            if count > i64::from(i32::MAX) as u64 {
+                return Err(bogus("too many entries in GIT_CONFIG_COUNT"));
+            }
             for index in 0..count {
                 let read = |kind: &str| {
                     let name = format!("GIT_CONFIG_{}_{index}", kind.to_uppercase());
@@ -213,6 +231,10 @@ impl Entry {
         parse_integer(value).ok_or_else(|| {
             let place = match &self.origin {
                 Origin::File { path, .. } => message([&" in file " as _, &&**path as _]),
+                Origin::Stdin { .. } => b" in standard input".to_vec(),
+                Origin::Blob { name, .. } => {
+                    message([&" in blob " as _, &&**name as _])
+                }
                 Origin::CommandLine => b" in command line".to_vec(),
             };
             Error::Fatal(message([
@@ -235,6 +257,18 @@ impl Entry {
                     &self.key as _,
                     &"' in file '" as _,
                     &&**path as _,
+                    &format!("' at line {line}") as _,
+                ]),
+                Origin::Stdin { line } => message([
+                    &"bad config variable '" as _,
+                    &self.key as _,
+                    &format!("' in standard input at line {line}") as _,
+                ]),
+                Origin::Blob { name, line } => message([
+                    &"bad config variable '" as _,
+                    &self.key as _,
+                    &"' in blob '" as _,
+                    &&**name as _,
                     &format!("' at line {line}") as _,
                 ]),
                 Origin::CommandLine => {
@@ -407,8 +441,7 @@ fn interpolate_path(environment: &Environment, value: &[u8]) -> Result<PathBuf> 
 
 fn include_target(environment: &Environment, entry: &Entry, from: &Path) -> Result<Option<PathBuf>> {
     if entry.key.starts_with(b"includeif.") && entry.key.ends_with(b".path") {
-        let condition = &entry.key[b"includeif.".len()..entry.key.len() - b".path".len()];
-        return Err(Error::Unsupported(message([&"conditional include " as _, &condition as _])));
+        return Ok(None);
     }
     if entry.key != b"include.path" {
         return Ok(None);
@@ -417,7 +450,9 @@ fn include_target(environment: &Environment, entry: &Entry, from: &Path) -> Resu
     if target.is_absolute() {
         return Ok(Some(target));
     }
-    if entry.origin == Origin::CommandLine {
+    if entry.origin == Origin::CommandLine
+        || matches!(entry.origin, Origin::Stdin { .. } | Origin::Blob { .. })
+    {
         return Err(Error::fatal("relative config includes must come from files"));
     }
     Ok(Some(from.with_file_name("").join(target)))
@@ -456,137 +491,13 @@ type Parsed = (usize, Vec<u8>, Option<Vec<u8>>);
 
 /// Parses config file text. The error is the line number upstream reports.
 fn parse(text: &[u8]) -> Result<Vec<Parsed>, usize> {
-    let mut input = Input { rest: text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text), line: 1 };
-    let mut entries = Vec::new();
-    let mut section: Vec<u8> = Vec::new();
-    while let Some(byte) = input.next() {
-        match byte {
-            b'#' | b';' => while input.next().is_some_and(|byte| byte != b'\n') {},
-            b'[' => section = input.section()?,
-            byte if byte.is_ascii_whitespace() => {}
-            byte if byte.is_ascii_alphabetic() && !section.is_empty() => {
-                let line = input.line;
-                let mut key = section.clone();
-                key.push(byte.to_ascii_lowercase());
-                let value = input.variable(&mut key).ok_or(line)?;
-                entries.push((line, key, value));
-            }
-            _ => return Err(input.line),
-        }
-    }
-    Ok(entries)
-}
-
-struct Input<'a> {
-    rest: &'a [u8],
-    line: usize,
-}
-
-impl Input<'_> {
-    /// The next byte, with CRLF read as LF.
-    fn next(&mut self) -> Option<u8> {
-        if self.rest.starts_with(b"\r\n") {
-            self.rest = &self.rest[1..];
-        }
-        let (&byte, rest) = self.rest.split_first()?;
-        self.rest = rest;
-        self.line += usize::from(byte == b'\n');
-        Some(byte)
-    }
-
-    fn section(&mut self) -> Result<Vec<u8>, usize> {
-        let line = self.line;
-        let mut name = Vec::new();
-        loop {
-            match self.next().ok_or(line)? {
-                b']' if name.is_empty() => return Err(line),
-                b']' => break,
-                b' ' | b'\t' => {
-                    self.subsection(&mut name).ok_or(line)?;
-                    break;
-                }
-                byte if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' => {
-                    name.push(byte.to_ascii_lowercase());
-                }
-                _ => return Err(line),
-            }
-        }
-        name.push(b'.');
-        Ok(name)
-    }
-
-    fn subsection(&mut self, name: &mut Vec<u8>) -> Option<()> {
-        while matches!(self.rest.first(), Some(b' ' | b'\t')) {
-            self.next();
-        }
-        if self.next()? != b'"' {
-            return None;
-        }
-        name.push(b'.');
-        loop {
-            match self.next()? {
-                b'\n' => return None,
-                b'"' => return (self.next()? == b']').then_some(()),
-                b'\\' => name.push(self.next().filter(|&byte| byte != b'\n')?),
-                byte => name.push(byte),
-            }
-        }
-    }
-
-    /// Finishes `key` and reads its value; the outer `None` is a syntax error.
-    fn variable(&mut self, key: &mut Vec<u8>) -> Option<Option<Vec<u8>>> {
-        let mut next = self.next();
-        while let Some(byte) = next.filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'-') {
-            key.push(byte.to_ascii_lowercase());
-            next = self.next();
-        }
-        while matches!(next, Some(b' ' | b'\t')) {
-            next = self.next();
-        }
-        match next {
-            None | Some(b'\n') => Some(None),
-            Some(b'=') => self.value().map(Some),
-            Some(_) => None,
-        }
-    }
-
-    fn value(&mut self) -> Option<Vec<u8>> {
-        let mut value = Vec::new();
-        let mut kept = 0;
-        let mut quoted = false;
-        loop {
-            let byte = match self.next() {
-                None | Some(b'\n') if quoted => return None,
-                None | Some(b'\n') => break,
-                Some(byte) => byte,
-            };
-            if byte.is_ascii_whitespace() && !quoted {
-                if !value.is_empty() {
-                    value.push(byte);
-                }
-                continue;
-            }
-            match byte {
-                b'#' | b';' if !quoted => {
-                    while self.next().is_some_and(|byte| byte != b'\n') {}
-                    break;
-                }
-                b'"' => quoted = !quoted,
-                b'\\' => match self.next() {
-                    None | Some(b'\n') => continue,
-                    Some(b't') => value.push(b'\t'),
-                    Some(b'b') => value.push(b'\x08'),
-                    Some(b'n') => value.push(b'\n'),
-                    Some(byte @ (b'\\' | b'"')) => value.push(byte),
-                    Some(_) => return None,
-                },
-                byte => value.push(byte),
-            }
-            kept = value.len();
-        }
-        value.truncate(kept);
-        Some(value)
-    }
+    parse::parse(text).map(|parsed| {
+        parsed
+            .entries
+            .into_iter()
+            .map(|entry| (entry.line, entry.key, entry.value))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -625,7 +536,7 @@ mod tests {
         assert_eq!(parse(b"[a]\nb = \"open\n"), Err(2));
         assert_eq!(parse(b"[a]\nb = 1\n[c\n"), Err(3));
         assert_eq!(parse(b"[a]\nb = \\x\n"), Err(2));
-        assert_eq!(parse(b"b = 1\n"), Err(1));
+        assert_eq!(parse(b"b = 1\n"), Ok(vec![(1, b"b".to_vec(), Some(b"1".to_vec()))]));
     }
 
     #[test]
