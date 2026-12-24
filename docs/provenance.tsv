@@ -39,11 +39,11 @@ crates/xgit-core/src/object_name/short.rs	git	object-name.c	GPL-2.0-only
 crates/xgit-core/src/object_name/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/odb/alternates.rs	git	odb.c	GPL-2.0-only
 crates/xgit-core/src/odb/loose.rs	git	odb/source-loose.c object-file.c	GPL-2.0-only
-crates/xgit-core/src/odb/mod.rs	git	odb.c object-file.c object-name.c	GPL-2.0-only
+crates/xgit-core/src/odb/mod.rs	git	odb.c object-file.c object-name.c path.c	GPL-2.0-only
 crates/xgit-core/src/odb/notices.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/odb/peel.rs	git	odb.c object.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/odb/replace.rs	git	replace-object.c	GPL-2.0-only
-crates/xgit-core/src/odb/stores.rs	git	packfile.c odb/source-files.c	GPL-2.0-only
+crates/xgit-core/src/odb/stores.rs	git	packfile.c odb/source-files.c odb/source-packed.c	GPL-2.0-only
 crates/xgit-core/src/odb/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/oid.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only

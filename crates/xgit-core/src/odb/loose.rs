@@ -153,7 +153,7 @@ pub(super) fn files(
         let display_dir = display.join(&shard_name);
         let entries = match fs::read_dir(&path) {
             Ok(entries) => entries,
-            Err(e) if is_missing(&e) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 notices.error(message([
                     &"unable to open " as _,

@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use crate::config::{Config, Scope};
@@ -398,4 +399,54 @@ fn a_missing_object_that_a_remote_promised_is_refused() {
     assert!(odb.has_promisor_remote());
     assert!(matches!(odb.read(&missing), Err(ReadError::Failed(Error::Unsupported(_)))));
     assert_eq!(odb.exists(&missing), Ok(false));
+}
+
+#[test]
+fn loose_scan_pack_stats_and_garbage_follow_upstream_names() {
+    let fixture = Fixture::new("odb-count", HashKind::Sha1);
+    let loose = fixture.put(ObjectKind::Blob, b"loose");
+    fixture.file("objects/ab/not-an-object", b"");
+    let packed = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"packed").unwrap();
+    let pack_dir = fixture.objects().join("pack");
+    let pack = write(
+        &pack_dir,
+        "a",
+        HashKind::Sha1,
+        &[(packed, Packed::Plain(ObjectKind::Blob, b"packed"))],
+    );
+    fs::write(pack_dir.join("foo"), b"").unwrap();
+    fs::write(pack_dir.join("foo.keep"), b"").unwrap();
+    fs::write(pack_dir.join("foo.pack"), b"").unwrap();
+    let odb = fixture.odb();
+
+    let mut files = Vec::new();
+    odb.loose_files(&mut |file| files.push(file.clone()));
+    let hex = loose.to_string();
+    let loose_display = format!(".git/objects/{}/{}", &hex[..2], &hex[2..]);
+    assert!(files.iter().any(|file| {
+        file.oid == Some(loose) && file.display.as_os_str().as_bytes() == loose_display.as_bytes()
+    }));
+    assert!(files.iter().any(|file| {
+        file.oid.is_none()
+            && file.display.as_os_str().as_bytes() == b".git/objects/ab/not-an-object"
+    }));
+
+    let (packs, garbage) = odb.packs(true).unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].objects, 1);
+    assert!(packs[0].pack_size > 0 && packs[0].index_size > 0);
+    let name = pack.file_name().unwrap().as_bytes();
+    assert!(packs[0].display.as_os_str().as_bytes().starts_with(b".git/objects/pack/"));
+    assert!(packs[0].display.as_os_str().as_bytes().ends_with(name));
+    assert_eq!(
+        garbage.iter().filter(|item| item.kind == GarbageKind::NoIndex).count(),
+        2,
+        "{garbage:?}"
+    );
+    assert!(garbage.iter().any(|item| {
+        item.kind == GarbageKind::Garbage
+            && item.display.as_os_str().as_bytes() == b".git/objects/pack/foo"
+    }));
+    assert_eq!(odb.packed(&packed), Ok(true));
+    assert_eq!(odb.packed(&loose), Ok(false));
 }
