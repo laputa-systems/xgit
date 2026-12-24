@@ -129,7 +129,8 @@ impl Pack {
     }
 
     /// Reads a whole object. A damaged entry is recorded, reported to the notices and
-    /// returned as [`ReadError::Corrupt`]; later reads of it fail at once.
+    /// returned as [`ReadError::Corrupt`]; later reads of it fail at once. An offset past the
+    /// end of the pack, a failed read and a refusal are [`ReadError::Failed`].
     pub fn read(&self, position: u32, elsewhere: Elsewhere<'_>) -> std::result::Result<Object, ReadError> {
         self.guarded(position, |file, offset| self.unpack(file, offset, elsewhere))
     }
@@ -166,7 +167,7 @@ impl Pack {
                 Some(next) => next,
                 None => self.end(file)?,
             };
-            let size = end.checked_sub(offset).ok_or_else(|| self.beyond_end())?;
+            let size = end.checked_sub(offset).ok_or_else(beyond_end)?;
             Ok(Storage { size, delta_base })
         })
     }
@@ -190,10 +191,13 @@ impl Pack {
             return Err(corrupt());
         }
         let result = self.open().and_then(|file| read(&file, self.index.offset(position)?));
-        result.map_err(|problem| {
-            self.notices.report(problem);
-            self.broken.borrow_mut().insert(oid);
-            corrupt()
+        result.map_err(|problem| match problem {
+            Error::Failed { .. } => {
+                self.notices.report(problem);
+                self.broken.borrow_mut().insert(oid);
+                corrupt()
+            }
+            problem => ReadError::Failed(problem),
         })
     }
 
@@ -246,13 +250,16 @@ impl Pack {
     /// The offset of the trailing checksum, where the last entry ends.
     fn end(&self, file: &File) -> Result<u64> {
         let metadata = file.metadata().map_err(|e| Error::io("cannot stat", &self.path, &e))?;
-        metadata.len().checked_sub(self.index.hash().raw_len() as u64).ok_or_else(|| self.beyond_end())
+        metadata.len().checked_sub(self.index.hash().raw_len() as u64).ok_or_else(beyond_end)
     }
 
     fn source<'a>(&self, file: &'a File, offset: u64) -> Result<BufReader<Section<'a>>> {
         let end = self.end(file)?;
-        if offset < HEADER as u64 || offset >= end {
-            return Err(self.beyond_end());
+        if offset < HEADER as u64 {
+            return Err(Error::failed("bad object header"));
+        }
+        if offset >= end {
+            return Err(beyond_end());
         }
         Ok(BufReader::new(Section { file, position: offset, end }))
     }
@@ -274,7 +281,7 @@ impl Pack {
             .read_to_end(&mut data)
             .map_err(|e| inflate_error(&e))?;
         if data.len() as u64 != entry.size || !reader.finished() {
-            return Err(Error::Fatal(message([
+            return Err(Error::failed(message([
                 &format!("entry at offset {} from ", entry.data) as _,
                 &self.path.as_path() as _,
                 &" does not have its declared size" as _,
@@ -355,6 +362,9 @@ impl Pack {
 
     /// Replaces the delta base at `offset`, which this pack cannot give, by another copy.
     fn recover(&self, offset: u64, problem: Error, elsewhere: Elsewhere<'_>) -> Result<Object> {
+        if !matches!(problem, Error::Failed { .. }) {
+            return Err(problem);
+        }
         let position = self.index.position_at(offset)?;
         let Some(oid) = position.and_then(|at| self.index.oid(at)) else { return Err(problem) };
         self.notices.report(problem);
@@ -386,13 +396,10 @@ impl Pack {
             &self.path.as_path() as _,
         ]))
     }
+}
 
-    fn beyond_end(&self) -> Error {
-        Error::failed(message([
-            &"offset beyond end of packfile (truncated pack?) in " as _,
-            &self.path.as_path() as _,
-        ]))
-    }
+fn beyond_end() -> Error {
+    Error::fatal("offset beyond end of packfile (truncated pack?)")
 }
 
 /// The part of a file before `end`, read by position so that readers can share the file.

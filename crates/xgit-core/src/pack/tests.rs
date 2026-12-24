@@ -166,16 +166,20 @@ fn a_pack_cut_at_any_length_never_gives_wrong_content() {
     let located = [(first, offsets[0]), (second, offsets[1])];
     for length in HEADER..whole.len() {
         let pack = open(&write_raw(scratch.path(), "cut", hash, whole[..length].to_vec(), &located), hash);
-        assert!(matches!(read(&pack, &second), Err(ReadError::Corrupt(_))), "{length}");
-        assert!(!errors(&pack).is_empty(), "{length}");
+        let reported = |oid: &Oid| match read(&pack, oid) {
+            Err(ReadError::Corrupt(_)) => !errors(&pack).is_empty(),
+            Err(ReadError::Failed(Error::Fatal(_))) => true,
+            _ => false,
+        };
+        assert!(reported(&second), "{length}");
         if length < usize::try_from(offsets[1]).unwrap() {
-            assert!(matches!(read(&pack, &first), Err(ReadError::Corrupt(_))), "{length}");
+            assert!(reported(&first), "{length}");
         }
     }
 }
 
 #[test]
-fn offsets_outside_the_pack_are_corruption() {
+fn offsets_outside_the_pack_are_errors() {
     let hash = HashKind::Sha1;
     let scratch = Scratch::new("pack-offsets");
     let (oid, other) = (blob(hash, b"x"), blob(hash, b"y"));
@@ -185,10 +189,19 @@ fn offsets_outside_the_pack_are_corruption() {
         let located = [(other, offsets[0]), (oid, offset)];
         let pack = open(&write_raw(scratch.path(), "off", hash, body, &located), hash);
         let position = pack.index().find(&oid).unwrap();
-        assert!(matches!(read(&pack, &oid), Err(ReadError::Corrupt(_))), "{offset}");
-        assert!(matches!(pack.info(position, &nowhere), Err(ReadError::Corrupt(_))), "{offset}");
-        assert!(matches!(pack.storage(position), Err(ReadError::Corrupt(_))), "{offset}");
-        assert!(errors(&pack).starts_with("offset beyond end of packfile"), "{offset}");
+        let problems = [
+            read(&pack, &oid).unwrap_err(),
+            pack.info(position, &nowhere).unwrap_err(),
+            pack.storage(position).unwrap_err(),
+        ];
+        if offset < HEADER as u64 {
+            assert!(problems.iter().all(|problem| matches!(problem, ReadError::Corrupt(_))), "{offset}");
+            assert!(errors(&pack).starts_with("bad object header"), "{offset}");
+        } else {
+            let beyond = Error::fatal("offset beyond end of packfile (truncated pack?)");
+            assert_eq!(problems, [(); 3].map(|()| ReadError::Failed(beyond.clone())), "{offset}");
+            assert_eq!(errors(&pack), "", "{offset}");
+        }
     }
 }
 
@@ -239,6 +252,11 @@ fn a_missing_or_damaged_base_is_taken_from_elsewhere() {
     assert!(errors(&pack).contains(&format!("failed to read delta base object {first}")));
     assert!(matches!(read(&pack, &first), Err(ReadError::Corrupt(_))));
     assert_eq!(errors(&pack), "", "a known problem is not reported again");
+
+    let refusal = ReadError::Failed(Error::unsupported("another place"));
+    let refuse = |_: &Oid| Err(refusal.clone());
+    let pack = open(&path, hash);
+    assert_eq!(pack.read(pack.index().find(&second).unwrap(), &refuse), Err(refusal.clone()));
 }
 
 #[test]
