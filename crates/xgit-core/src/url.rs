@@ -1,10 +1,8 @@
 //! URL decoding, parsing, normalization and matching, ported from upstream
 //! `url.c` and `urlmatch.c`.
 
-mod rewrite;
 mod urlmatch;
 
-pub use rewrite::{rewrite_fetch_url, rewrite_instead_of_url, rewrite_push_url};
 pub use urlmatch::{
     UrlMatchItem, compare_matches, match_urls, url_match_prefix, url_normalize,
     url_normalize_pattern,
