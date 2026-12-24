@@ -234,8 +234,16 @@ pub fn scope(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
     let [unit] = &args.selectors[..] else {
         return Err("scope needs one UNIT: a command or a full script name".into());
     };
-    let output = Command::new("git").args(["rev-parse", "main"]).output().map_err(|e| format!("git: {e}"))?;
-    let base = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    // The bridge starts a worker only at its lane's current commit.
+    let resolve = |name: &str| {
+        let output = Command::new("git").args(["rev-parse", "-q", "--verify", name]).output();
+        let output = output.map_err(|e| format!("git: {e}"))?;
+        Ok::<_, String>(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    };
+    let base = match resolve(&format!("refs/heads/hill/{unit}"))? {
+        Some(base) => base,
+        None => resolve("refs/heads/main")?.ok_or("no main branch")?,
+    };
     let paths: Vec<String> = owned_paths(layout, tables, unit)?.iter().map(|path| format!("{path:?}")).collect();
     println!(
         "{{\"base_revision\": \"{base}\", \"writable_paths\": [{}], \"attempt_limit\": 2, \
