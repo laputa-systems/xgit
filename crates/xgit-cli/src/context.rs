@@ -1,0 +1,72 @@
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use xgit_core::config::Config;
+use xgit_core::environment::Environment;
+use xgit_core::error::errno_text;
+use xgit_core::repository::{Discovery, Repository};
+use xgit_core::{Error, Result};
+
+/// Everything one invocation may use. There is no global state beside it.
+pub struct Context<'a> {
+    pub environment: Environment,
+    /// The current directory, absolute and free of symlinks.
+    pub directory: PathBuf,
+    /// Buffered standard output, flushed when the command ends.
+    pub out: &'a mut dyn Write,
+}
+
+#[allow(dead_code, reason = "setup steps, available to every command")]
+impl Context<'_> {
+    /// The repository, or the error upstream prints when there is none.
+    pub fn repository(&self) -> Result<Repository> {
+        match Repository::discover(&self.environment, &self.directory)? {
+            Discovery::Found(repository) => Ok(repository),
+            Discovery::NotFound(error) => Err(error),
+        }
+    }
+
+    /// For commands that also work outside a repository.
+    pub fn repository_if_any(&self) -> Result<Option<Repository>> {
+        match Repository::discover(&self.environment, &self.directory)? {
+            Discovery::Found(repository) => Ok(Some(repository)),
+            Discovery::NotFound(_) => Ok(None),
+        }
+    }
+
+    /// The settings in effect, with or without a repository.
+    pub fn config(&self) -> Result<Config> {
+        match self.repository_if_any()? {
+            Some(repository) => Ok(repository.config),
+            None => Config::load(&self.environment, None),
+        }
+    }
+
+    /// Moves to the worktree root, where all repository paths are relative, and returns the
+    /// prefix that command-line paths need. Upstream `setup_git_directory` plus
+    /// `setup_work_tree`.
+    pub fn enter_work_tree(&mut self, repository: &Repository) -> Result<OsString> {
+        let Some(root) = &repository.work_tree else {
+            return Err(Error::fatal("this operation must be run in a work tree"));
+        };
+        let prefix = repository.prefix(&self.directory).unwrap_or_default();
+        self.change_directory(root)?;
+        Ok(prefix)
+    }
+
+    pub fn change_directory(&mut self, path: &Path) -> Result<()> {
+        let fail = |e: &std::io::Error| Error::io("cannot change to", path, e);
+        std::env::set_current_dir(path).map_err(|e| fail(&e))?;
+        self.directory = std::env::current_dir().and_then(std::fs::canonicalize).map_err(|e| fail(&e))?;
+        Ok(())
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.out.write_all(bytes).map_err(|e| write_error(&e))
+    }
+}
+
+pub fn write_error(error: &std::io::Error) -> Error {
+    Error::fatal(format!("write failure on standard output: {}", errno_text(error)))
+}

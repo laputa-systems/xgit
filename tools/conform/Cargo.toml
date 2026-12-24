@@ -1,0 +1,10 @@
+[package]
+name = "conform"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+description = "Runs the pinned upstream Git test suite against xgit and ratchets the result"
+
+[lints.rust]
+unsafe_code = "deny"

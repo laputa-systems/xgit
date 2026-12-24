@@ -1,0 +1,1064 @@
+# script	lane	surface-row	disposition	reason
+t0000-basic	I	S01	required	
+t0001-init	B	S02	required	
+t0002-gitfile	B	S01	required	
+t0003-attributes	C	S07	required	
+t0004-unwritable	I	S01	required	
+t0005-signals	I	S01	required	
+t0006-date	D	S06	required	
+t0007-git-var	B	S02	required	
+t0008-ignores	C	S07	required	
+t0009-git-dir-validation	B	S01	required	
+t0010-racy-git	C	S07	required	
+t0012-help	I	S01	required	
+t0013-sha1dc	A	S03	required	
+t0014-alias	B	S02	required	
+t0017-env-helper	I	S01	required	
+t0018-advice	I	S01	required	
+t0019-json-writer	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0020-crlf	C	S08	required	
+t0021-conversion	C	S08	required	
+t0022-crlf-rename	C	S08	required	
+t0023-crlf-am	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t0024-crlf-archive	C	S08	required	
+t0025-crlf-renormalize	C	S08	required	
+t0026-eol-config	C	S08	required	
+t0027-auto-crlf	C	S08	required	
+t0028-working-tree-encoding	C	S08	required	
+t0029-core-unsetenvvars	B	S01	required	
+t0030-stripspace	I	S01	required	
+t0031-lockfile-pid	I	S01	required	
+t0033-safe-directory	B	S01	required	
+t0034-root-safe-directory	B	S01	required	
+t0035-safe-bare-repository	B	S01	required	
+t0040-parse-options	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0041-usage	I	S01	required	
+t0050-filesystem	B	S01	required	
+t0051-windows-named-pipe	I	S01	excluded	Windows only: surface.md exclusion
+t0052-simple-ipc	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0055-beyond-symlinks	B	S01	required	
+t0056-git-C	B	S01	required	
+t0060-path-utils	C	S07	required	
+t0061-run-command	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0062-revision-walking	D	S06	required	
+t0066-dir-iterator	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0067-parse_pathspec_file	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0068-for-each-repo	B	S02	required	
+t0070-fundamental	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0071-sort	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0080-unit-test-output	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0081-find-pack	A	S03	required	
+t0090-cache-tree	C	S07	required	
+t0091-bugreport	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t0092-diagnose	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t0093-verify-cache-df-gap	C	S07	required	
+t0095-bloom	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t0100-previous	D	S06	required	
+t0101-at-syntax	D	S06	required	
+t0200-gettext-basic	I	S18	excluded	gettext and localization: surface.md exclusion
+t0201-gettext-fallbacks	I	S18	excluded	gettext and localization: surface.md exclusion
+t0202-gettext-perl	I	S18	excluded	Perl runtime and email sending: surface.md exclusion
+t0203-gettext-setlocale-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
+t0204-gettext-reencode-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
+t0210-trace2-normal	I	S01	required	
+t0211-trace2-perf	I	S01	required	
+t0212-trace2-event	I	S01	required	
+t0213-trace2-ancestry	I	S01	required	
+t0300-credentials	F	S12	required	
+t0301-credential-cache	F	S12	conditional	credential-cache and credential-store: no fleet caller found by the static census; surface.md conditional list
+t0302-credential-store	F	S12	conditional	credential-cache and credential-store: no fleet caller found by the static census; surface.md conditional list
+t0303-credential-external	F	S12	required	
+t0410-partial-clone	G	S17	required	
+t0411-clone-from-partial	G	S17	required	
+t0450-txt-doc-vs-help	I	S18	conditional	upstream contrib and documentation checks
+t0500-progress-display	I	S01	required	
+t0600-reffiles-backend	B	S05	required	
+t0601-reffiles-pack-refs	B	S05	required	
+t0602-reffiles-fsck	B	S05	required	
+t0610-reftable-basics	B	S05	required	
+t0611-reftable-httpd	B	S05	required	
+t0612-reftable-jgit-compatibility	B	S05	excluded	requires JGit, a third-party Git implementation
+t0613-reftable-write-options	B	S05	required	
+t0614-reftable-fsck	B	S05	required	
+t1000-read-tree-m-3way	C	S07	required	
+t1001-read-tree-m-2way	C	S07	required	
+t1002-read-tree-m-u-2way	C	S07	required	
+t1003-read-tree-prefix	C	S07	required	
+t1004-read-tree-m-u-wf	C	S07	required	
+t1005-read-tree-reset	C	S07	required	
+t1006-cat-file	A	S03	required	
+t1007-hash-object	A	S03	required	
+t1008-read-tree-overlay	C	S07	required	
+t1009-read-tree-new-index	C	S07	required	
+t1010-mktree	A	S03	required	
+t1011-read-tree-sparse-checkout	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t1012-read-tree-df	C	S07	required	
+t1013-read-tree-submodule	C	S07	required	
+t1014-read-tree-confusing	C	S07	required	
+t1015-read-index-unmerged	C	S07	required	
+t1016-compatObjectFormat	A	S04	conditional	compatObjectFormat extension: refuse unless census finds a user
+t1017-cat-file-remote-object-info	C	S07	required	
+t1020-subdirectory	B	S01	required	
+t1022-read-tree-partial-clone	C	S07	required	
+t1050-large	A	S03	required	
+t1051-large-conversion	A	S03	required	
+t1060-object-corruption	A	S03	required	
+t1090-sparse-checkout-scope	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t1091-sparse-checkout-builtin	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t1092-sparse-checkout-compatibility	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t1100-commit-tree-options	C	S08	required	
+t1300-config	B	S02	required	
+t1301-shared-repo	B	S02	required	
+t1302-repo-version	B	S02	required	
+t1303-wacky-config	B	S02	required	
+t1304-default-acl	B	S02	required	
+t1305-config-include	B	S02	required	
+t1306-xdg-files	B	S02	required	
+t1307-config-blob	B	S02	required	
+t1308-config-set	B	S02	required	
+t1309-early-config	B	S02	required	
+t1310-config-default	B	S02	required	
+t1311-config-optional	B	S02	required	
+t1350-config-hooks-path	B	S02	required	
+t1400-update-ref	B	S05	required	
+t1401-symbolic-ref	B	S05	required	
+t1402-check-ref-format	B	S05	required	
+t1403-show-ref	B	S05	required	
+t1404-update-ref-errors	B	S05	required	
+t1405-main-ref-store	B	S05	required	
+t1406-submodule-ref-store	B	S05	required	
+t1407-worktree-ref-store	B	S05	required	
+t1408-packed-refs	B	S05	required	
+t1409-avoid-packing-refs	B	S05	required	
+t1410-reflog	B	S05	required	
+t1411-reflog-show	B	S05	required	
+t1412-reflog-loop	B	S05	required	
+t1413-reflog-detach	B	S05	required	
+t1414-reflog-walk	B	S05	required	
+t1415-worktree-refs	B	S05	required	
+t1416-ref-transaction-hooks	B	S05	required	
+t1417-reflog-updateref	B	S05	required	
+t1418-reflog-exists	B	S05	required	
+t1419-exclude-refs	B	S05	required	
+t1420-lost-found	A	S03	required	
+t1421-reflog-write	B	S05	required	
+t1422-show-ref-exists	B	S05	required	
+t1423-ref-backend	B	S05	required	
+t1430-bad-ref-name	B	S05	required	
+t1450-fsck	A	S03	required	
+t1451-fsck-buffer	A	S03	required	
+t1460-refs-migrate	B	S05	required	
+t1461-refs-list	B	S05	required	
+t1462-refs-exists	B	S05	required	
+t1463-refs-optimize	B	S05	required	
+t1464-refs-delete	B	S05	required	
+t1465-refs-update	B	S05	required	
+t1466-refs-create	B	S05	required	
+t1467-refs-rename	B	S05	required	
+t1500-rev-parse	D	S06	required	
+t1501-work-tree	B	S01	required	
+t1502-rev-parse-parseopt	D	S06	required	
+t1503-rev-parse-verify	D	S06	required	
+t1504-ceiling-dirs	B	S01	required	
+t1505-rev-parse-last	D	S06	required	
+t1506-rev-parse-diagnosis	D	S06	required	
+t1507-rev-parse-upstream	D	S06	required	
+t1508-at-combinations	D	S06	required	
+t1509-root-work-tree	B	S01	required	
+t1510-repo-setup	B	S01	required	
+t1511-rev-parse-caret	D	S06	required	
+t1512-rev-parse-disambiguation	D	S06	required	
+t1513-rev-parse-prefix	D	S06	required	
+t1514-rev-parse-push	D	S06	required	
+t1515-rev-parse-outside-repo	B	S01	required	
+t1517-outside-repo	B	S01	required	
+t1600-index	C	S07	required	
+t1601-index-bogus	C	S07	required	
+t1700-split-index	C	S07	conditional	split index: no fleet caller found by the static census; surface.md conditional list
+t1701-racy-split-index	C	S07	conditional	split index: no fleet caller found by the static census; surface.md conditional list
+t1800-hook	B	S02	required	
+t1900-repo-info	B	S02	required	
+t1901-repo-structure	B	S02	required	
+t2000-conflict-when-checking-files-out	C	S08	required	
+t2002-checkout-cache-u	C	S08	required	
+t2003-checkout-cache-mkdir	C	S08	required	
+t2004-checkout-cache-temp	C	S08	required	
+t2005-checkout-index-symlinks	C	S08	required	
+t2006-checkout-index-basic	C	S08	required	
+t2007-checkout-symlink	C	S08	required	
+t2008-checkout-subdir	C	S08	required	
+t2009-checkout-statinfo	C	S08	required	
+t2010-checkout-ambiguous	C	S08	required	
+t2011-checkout-invalid-head	C	S08	required	
+t2012-checkout-last	C	S08	required	
+t2013-checkout-submodule	C	S08	required	
+t2014-checkout-switch	C	S08	required	
+t2015-checkout-unborn	C	S08	required	
+t2016-checkout-patch	C	S08	required	
+t2017-checkout-orphan	C	S08	required	
+t2018-checkout-branch	C	S08	required	
+t2019-checkout-ambiguous-ref	C	S08	required	
+t2020-checkout-detach	C	S08	required	
+t2021-checkout-overwrite	C	S08	required	
+t2022-checkout-paths	C	S08	required	
+t2023-checkout-m	C	S08	required	
+t2024-checkout-dwim	C	S08	required	
+t2025-checkout-no-overlay	C	S08	required	
+t2026-checkout-pathspec-file	C	S08	required	
+t2027-checkout-track	C	S08	required	
+t2030-unresolve-info	C	S08	required	
+t2050-git-dir-relative	B	S01	required	
+t2060-switch	C	S08	required	
+t2070-restore	C	S08	required	
+t2071-restore-patch	C	S08	required	
+t2072-restore-pathspec-file	C	S08	required	
+t2080-parallel-checkout-basics	C	S08	required	
+t2081-parallel-checkout-collisions	C	S08	required	
+t2082-parallel-checkout-attributes	C	S08	required	
+t2100-update-cache-badpath	C	S07	required	
+t2101-update-index-reupdate	C	S07	required	
+t2102-update-index-symlinks	C	S07	required	
+t2103-update-index-ignore-missing	C	S07	required	
+t2104-update-index-skip-worktree	C	S07	required	
+t2105-update-index-gitfile	C	S07	required	
+t2106-update-index-assume-unchanged	C	S07	required	
+t2107-update-index-basic	C	S07	required	
+t2108-update-index-refresh-racy	C	S07	required	
+t2200-add-update	C	S07	required	
+t2201-add-update-typechange	C	S07	required	
+t2202-add-addremove	C	S07	required	
+t2203-add-intent	C	S07	required	
+t2204-add-ignored	C	S07	required	
+t2205-add-worktree-config	C	S07	required	
+t2206-add-submodule-ignored	C	S07	required	
+t2207-add-resolved	C	S07	required	
+t2300-cd-to-toplevel	C	S10	required	
+t2400-worktree-add	C	S10	required	
+t2401-worktree-prune	C	S10	required	
+t2402-worktree-list	C	S10	required	
+t2403-worktree-move	C	S10	required	
+t2404-worktree-config	C	S10	required	
+t2405-worktree-submodule	C	S10	required	
+t2406-worktree-repair	C	S10	required	
+t2407-worktree-heads	C	S10	required	
+t2500-untracked-overwriting	C	S08	required	
+t2501-cwd-empty	C	S10	required	
+t3000-ls-files-others	C	S07	required	
+t3001-ls-files-others-exclude	C	S07	required	
+t3002-ls-files-dashpath	C	S07	required	
+t3003-ls-files-exclude	C	S07	required	
+t3004-ls-files-basic	C	S07	required	
+t3005-ls-files-relative	C	S07	required	
+t3006-ls-files-long	C	S07	required	
+t3007-ls-files-recurse-submodules	C	S07	required	
+t3008-ls-files-lazy-init-name-hash	C	S07	required	
+t3009-ls-files-others-nonsubmodule	C	S07	required	
+t3010-ls-files-killed-modified	C	S07	required	
+t3011-common-prefixes-and-directory-traversal	C	S07	required	
+t3012-ls-files-dedup	C	S07	required	
+t3013-ls-files-format	C	S07	required	
+t3020-ls-files-error-unmatch	C	S07	required	
+t3040-subprojects-basic	C	S07	required	
+t3050-subprojects-fetch	C	S07	required	
+t3060-ls-files-with-tree	C	S07	required	
+t3070-wildmatch	H	S01	conditional	mostly runs only upstream test-tool C code, never the subject binary; audit cases before excluding
+t3100-ls-tree-restrict	C	S07	required	
+t3101-ls-tree-dirname	C	S07	required	
+t3102-ls-tree-wildcards	C	S07	required	
+t3103-ls-tree-misc	C	S07	required	
+t3104-ls-tree-format	C	S07	required	
+t3105-ls-tree-output	C	S07	required	
+t3200-branch	B	S05	required	
+t3201-branch-contains	B	S05	required	
+t3202-show-branch	D	S06	required	
+t3203-branch-output	B	S05	required	
+t3204-branch-name-interpretation	B	S05	required	
+t3205-branch-color	B	S05	required	
+t3206-range-diff	E	S09	conditional	range-diff: two fleet callers to confirm
+t3207-branch-submodule	B	S05	required	
+t3211-peel-ref	B	S05	required	
+t3300-funny-names	C	S07	required	
+t3301-notes	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3302-notes-index-expensive	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3303-notes-subtrees	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3304-notes-mixed	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3305-notes-fanout	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3306-notes-prune	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3307-notes-man	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3308-notes-merge	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3309-notes-merge-auto-resolve	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3310-notes-merge-manual-resolve	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3311-notes-merge-fanout	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3320-notes-merge-worktrees	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3321-notes-stripspace	D	S06	conditional	notes: no fleet caller found by the static census; surface.md conditional list
+t3400-rebase	E	S11	required	
+t3401-rebase-and-am-rename	E	S11	required	
+t3402-rebase-merge	E	S11	required	
+t3403-rebase-skip	E	S11	required	
+t3404-rebase-interactive	E	S11	required	
+t3405-rebase-malformed	E	S11	required	
+t3406-rebase-message	E	S11	required	
+t3407-rebase-abort	E	S11	required	
+t3408-rebase-multi-line	E	S11	required	
+t3409-rebase-environ	E	S11	required	
+t3412-rebase-root	E	S11	required	
+t3413-rebase-hook	E	S11	required	
+t3415-rebase-autosquash	E	S11	required	
+t3416-rebase-onto-threedots	E	S11	required	
+t3417-rebase-whitespace-fix	E	S11	required	
+t3418-rebase-continue	E	S11	required	
+t3419-rebase-patch-id	E	S11	required	
+t3420-rebase-autostash	E	S11	required	
+t3421-rebase-topology-linear	E	S11	required	
+t3422-rebase-incompatible-options	E	S11	required	
+t3423-rebase-reword	E	S11	required	
+t3424-rebase-empty	E	S11	required	
+t3425-rebase-topology-merges	E	S11	required	
+t3426-rebase-submodule	E	S11	required	
+t3427-rebase-subtree	E	S11	required	
+t3428-rebase-signoff	E	S11	required	
+t3429-rebase-edit-todo	E	S11	required	
+t3430-rebase-merges	E	S11	required	
+t3431-rebase-fork-point	E	S11	required	
+t3432-rebase-fast-forward	E	S11	required	
+t3433-rebase-across-mode-change	E	S11	required	
+t3434-rebase-i18n	E	S11	required	
+t3435-rebase-gpg-sign	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t3436-rebase-more-options	E	S11	required	
+t3437-rebase-fixup-options	E	S11	required	
+t3438-rebase-broken-files	E	S11	required	
+t3440-rebase-trailer	E	S11	required	
+t3450-history	E	S11	conditional	git history and replay: no fleet caller found by the static census; surface.md conditional list
+t3451-history-reword	E	S11	conditional	git history and replay: no fleet caller found by the static census; surface.md conditional list
+t3452-history-split	E	S11	conditional	git history and replay: no fleet caller found by the static census; surface.md conditional list
+t3453-history-fixup	E	S11	conditional	git history and replay: no fleet caller found by the static census; surface.md conditional list
+t3454-history-drop	E	S11	conditional	git history and replay: no fleet caller found by the static census; surface.md conditional list
+t3455-history-squash	E	S11	conditional	git history and replay: no fleet caller found by the static census; surface.md conditional list
+t3500-cherry	D	S06	required	
+t3501-revert-cherry-pick	E	S11	required	
+t3502-cherry-pick-merge	E	S11	required	
+t3503-cherry-pick-root	E	S11	required	
+t3504-cherry-pick-rerere	E	S11	required	
+t3505-cherry-pick-empty	E	S11	required	
+t3506-cherry-pick-ff	E	S11	required	
+t3507-cherry-pick-conflict	E	S11	required	
+t3508-cherry-pick-many-commits	E	S11	required	
+t3509-cherry-pick-merge-df	E	S11	required	
+t3510-cherry-pick-sequence	E	S11	required	
+t3511-cherry-pick-x	E	S11	required	
+t3512-cherry-pick-submodule	E	S11	required	
+t3513-revert-submodule	E	S11	required	
+t3514-cherry-pick-revert-gpg	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t3600-rm	C	S07	required	
+t3601-rm-pathspec-file	C	S07	required	
+t3602-rm-sparse-checkout	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t3650-replay-basics	E	S11	conditional	git history and replay: no fleet caller found by the static census; surface.md conditional list
+t3700-add	C	S07	required	
+t3701-add-interactive	C	S07	required	
+t3702-add-edit	C	S07	required	
+t3703-add-magic-pathspec	C	S07	required	
+t3704-add-pathspec-file	C	S07	required	
+t3705-add-sparse-checkout	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t3800-mktag	A	S03	required	
+t3900-i18n-commit	C	S08	required	
+t3901-i18n-patch	E	S09	required	
+t3902-quoted	E	S11	required	
+t3903-stash	E	S11	required	
+t3904-stash-patch	E	S11	required	
+t3905-stash-include-untracked	E	S11	required	
+t3906-stash-submodule	E	S11	required	
+t3907-stash-show-config	E	S11	required	
+t3908-stash-in-worktree	C	S10	required	
+t3909-stash-pathspec-file	E	S11	required	
+t3910-mac-os-precompose	C	S07	required	
+t3920-crlf-messages	C	S08	required	
+t4000-diff-format	E	S09	required	
+t4001-diff-rename	E	S09	required	
+t4002-diff-basic	E	S09	required	
+t4003-diff-rename-1	E	S09	required	
+t4004-diff-rename-symlink	E	S09	required	
+t4005-diff-rename-2	E	S09	required	
+t4006-diff-mode	E	S09	required	
+t4007-rename-3	E	S09	required	
+t4008-diff-break-rewrite	E	S09	required	
+t4009-diff-rename-4	E	S09	required	
+t4010-diff-pathspec	E	S09	required	
+t4011-diff-symlink	E	S09	required	
+t4012-diff-binary	E	S09	required	
+t4013-diff-various	E	S09	required	
+t4014-format-patch	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4015-diff-whitespace	E	S09	required	
+t4016-diff-quote	E	S09	required	
+t4017-diff-retval	E	S09	required	
+t4018-diff-funcname	E	S09	required	
+t4019-diff-wserror	E	S09	required	
+t4020-diff-external	E	S09	required	
+t4021-format-patch-numbered	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4022-diff-rewrite	E	S09	required	
+t4023-diff-rename-typechange	E	S09	required	
+t4024-diff-optimize-common	E	S09	required	
+t4025-hunk-header	E	S09	required	
+t4026-color	E	S09	required	
+t4027-diff-submodule	E	S09	required	
+t4028-format-patch-mime-headers	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4029-diff-trailing-space	E	S09	required	
+t4030-diff-textconv	E	S09	required	
+t4031-diff-rewrite-binary	E	S09	required	
+t4032-diff-inter-hunk-context	E	S09	required	
+t4033-diff-patience	E	S09	required	
+t4034-diff-words	E	S09	required	
+t4035-diff-quiet	E	S09	required	
+t4036-format-patch-signer-mime	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4037-diff-r-t-dirs	E	S09	required	
+t4038-diff-combined	E	S09	required	
+t4039-diff-assume-unchanged	E	S09	required	
+t4040-whitespace-status	E	S09	required	
+t4041-diff-submodule-option	E	S09	required	
+t4042-diff-textconv-caching	E	S09	required	
+t4043-diff-rename-binary	E	S09	required	
+t4044-diff-index-unique-abbrev	E	S09	required	
+t4045-diff-relative	E	S09	required	
+t4046-diff-unmerged	E	S09	required	
+t4047-diff-dirstat	E	S09	required	
+t4048-diff-combined-binary	E	S09	required	
+t4049-diff-stat-count	E	S09	required	
+t4050-diff-histogram	E	S09	required	
+t4051-diff-function-context	E	S09	required	
+t4052-stat-output	E	S09	required	
+t4053-diff-no-index	E	S09	required	
+t4054-diff-bogus-tree	E	S09	required	
+t4055-diff-context	E	S09	required	
+t4056-diff-order	E	S09	required	
+t4057-diff-combined-paths	E	S09	required	
+t4058-diff-duplicates	E	S09	required	
+t4059-diff-submodule-not-initialized	E	S09	required	
+t4060-diff-submodule-option-diff-format	E	S09	required	
+t4061-diff-indent	E	S09	required	
+t4062-diff-pickaxe	E	S09	required	
+t4063-diff-blobs	E	S09	required	
+t4064-diff-oidfind	E	S09	required	
+t4065-diff-anchored	E	S09	required	
+t4066-diff-emit-delay	E	S09	required	
+t4067-diff-partial-clone	E	S09	required	
+t4068-diff-symmetric-merge-base	E	S09	required	
+t4069-remerge-diff	E	S09	required	
+t4070-diff-pairs	E	S09	required	
+t4071-diff-minimal	E	S09	required	
+t4072-diff-max-depth	E	S09	required	
+t4073-diff-stat-name-width	E	S09	required	
+t4074-diff-shifted-matched-group	E	S09	required	
+t4100-apply-stat	E	S09	required	
+t4101-apply-nonl	E	S09	required	
+t4102-apply-rename	E	S09	required	
+t4103-apply-binary	E	S09	required	
+t4104-apply-boundary	E	S09	required	
+t4105-apply-fuzz	E	S09	required	
+t4106-apply-stdin	E	S09	required	
+t4107-apply-ignore-whitespace	E	S09	required	
+t4108-apply-threeway	E	S09	required	
+t4109-apply-multifrag	E	S09	required	
+t4110-apply-scan	E	S09	required	
+t4111-apply-subdir	E	S09	required	
+t4112-apply-renames	E	S09	required	
+t4113-apply-ending	E	S09	required	
+t4114-apply-typechange	E	S09	required	
+t4115-apply-symlink	E	S09	required	
+t4116-apply-reverse	E	S09	required	
+t4117-apply-reject	E	S09	required	
+t4118-apply-empty-context	E	S09	required	
+t4119-apply-config	E	S09	required	
+t4120-apply-popt	E	S09	required	
+t4121-apply-diffs	E	S09	required	
+t4122-apply-symlink-inside	E	S09	required	
+t4123-apply-shrink	E	S09	required	
+t4124-apply-ws-rule	E	S09	required	
+t4125-apply-ws-fuzz	E	S09	required	
+t4126-apply-empty	E	S09	required	
+t4127-apply-same-fn	E	S09	required	
+t4128-apply-root	E	S09	required	
+t4129-apply-samemode	E	S09	required	
+t4130-apply-criss-cross-rename	E	S09	required	
+t4131-apply-fake-ancestor	E	S09	required	
+t4132-apply-removal	E	S09	required	
+t4133-apply-filenames	E	S09	required	
+t4134-apply-submodule	E	S09	required	
+t4135-apply-weird-filenames	E	S09	required	
+t4136-apply-check	E	S09	required	
+t4137-apply-submodule	E	S09	required	
+t4138-apply-ws-expansion	E	S09	required	
+t4139-apply-escape	E	S09	required	
+t4140-apply-ita	E	S09	required	
+t4141-apply-too-large	E	S09	required	
+t4150-am	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4151-am-abort	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4152-am-subjects	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4153-am-resume-override-opts	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4200-rerere	D	S06	required	
+t4201-shortlog	D	S06	required	
+t4202-log	D	S06	required	
+t4203-mailmap	D	S06	required	
+t4204-patch-id	D	S06	required	
+t4205-log-pretty-formats	D	S06	required	
+t4206-log-follow-harder-copies	D	S06	required	
+t4207-log-decoration-colors	D	S06	required	
+t4208-log-magic-pathspec	D	S06	required	
+t4209-log-pickaxe	D	S06	required	
+t4210-log-i18n	D	S06	required	
+t4211-line-log	D	S06	required	
+t4212-log-corrupt	D	S06	required	
+t4213-log-tabexpand	D	S06	required	
+t4214-log-graph-octopus	D	S06	required	
+t4215-log-skewed-merges	D	S06	required	
+t4216-log-bloom	G	S17	required	
+t4217-log-limit	D	S06	required	
+t4218-log-graph-indentation	D	S06	required	
+t4219-log-follow-merge	D	S06	required	
+t4252-am-options	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4253-am-keep-cr-dos	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4254-am-corrupt	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4255-am-submodule	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4256-am-format-flowed	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4257-am-interactive	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4258-am-quoted-cr	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t4300-merge-tree	E	S11	required	
+t4301-merge-tree-write-tree	E	S11	required	
+t5000-tar-tree	F	S15	required	
+t5001-archive-attr	F	S15	required	
+t5002-archive-attr-pattern	F	S15	required	
+t5003-archive-zip	F	S15	required	
+t5004-archive-corner-cases	F	S15	required	
+t5100-mailinfo	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t5150-request-pull	E	S09	conditional	patch email: three fleet callers of format-patch to confirm
+t5200-update-server-info	F	S15	required	
+t5300-pack-object	A	S04	required	
+t5301-sliding-window	A	S04	required	
+t5302-pack-index	A	S04	required	
+t5303-pack-corruption-resilience	A	S04	required	
+t5304-prune	G	S17	required	
+t5305-include-tag	G	S17	required	
+t5306-pack-nobase	A	S04	required	
+t5307-pack-missing-commit	A	S04	required	
+t5308-pack-detect-duplicates	A	S04	required	
+t5309-pack-delta-cycles	A	S04	required	
+t5310-pack-bitmaps	G	S17	required	
+t5311-pack-bitmaps-shallow	G	S17	required	
+t5312-prune-corruption	G	S17	required	
+t5313-pack-bounds-checks	A	S04	required	
+t5314-pack-cycle-detection	A	S04	required	
+t5315-pack-objects-compression	A	S04	required	
+t5316-pack-delta-depth	A	S04	required	
+t5317-pack-objects-filter-objects	G	S17	required	
+t5318-commit-graph	G	S17	required	
+t5319-multi-pack-index	G	S17	required	
+t5320-delta-islands	G	S17	required	
+t5321-pack-large-objects	A	S04	required	
+t5322-pack-objects-sparse	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t5323-pack-redundant	G	S17	conditional	removed in Git 3.0
+t5324-split-commit-graph	G	S17	required	
+t5325-reverse-index	A	S04	required	
+t5326-multi-pack-bitmaps	G	S17	required	
+t5327-multi-pack-bitmaps-rev	G	S17	required	
+t5328-commit-graph-64bit-time	G	S17	required	
+t5329-pack-objects-cruft	G	S17	required	
+t5330-no-lazy-fetch-with-commit-graph	G	S17	required	
+t5331-pack-objects-stdin	G	S17	required	
+t5332-multi-pack-reuse	G	S17	required	
+t5333-pseudo-merge-bitmaps	G	S17	required	
+t5334-incremental-multi-pack-index	G	S17	required	
+t5335-compact-multi-pack-index	G	S17	required	
+t5351-unpack-large-objects	A	S04	required	
+t5400-send-pack	F	S14	required	
+t5401-update-hooks	F	S14	required	
+t5402-post-merge-hook	C	S08	required	
+t5403-post-checkout-hook	C	S08	required	
+t5404-tracking-branches	F	S14	required	
+t5405-send-pack-rewind	F	S14	required	
+t5406-remote-rejects	F	S14	required	
+t5407-post-rewrite-hook	C	S08	required	
+t5408-send-pack-stdin	F	S14	required	
+t5409-colorize-remote-messages	F	S14	required	
+t5410-receive-pack	F	S14	required	
+t5411-proc-receive-hook	F	S14	required	
+t5412-receive-report-hook	F	S14	required	
+t5413-connectivity-check	F	S14	required	
+t5500-fetch-pack	F	S13	required	
+t5501-fetch-push-alternates	F	S13	required	
+t5502-quickfetch	F	S13	required	
+t5503-tagfollow	F	S13	required	
+t5504-fetch-receive-strict	F	S13	required	
+t5505-remote	F	S12	required	
+t5506-remote-groups	F	S12	required	
+t5507-remote-environment	F	S12	required	
+t5509-fetch-push-namespaces	F	S13	required	
+t5510-fetch	F	S13	required	
+t5511-refspec	F	S13	required	
+t5512-ls-remote	F	S12	required	
+t5513-fetch-track	F	S13	required	
+t5514-fetch-multiple	F	S13	required	
+t5515-fetch-merge-logic	F	S13	required	
+t5516-fetch-push	F	S14	required	
+t5517-push-mirror	F	S14	required	
+t5518-fetch-exit-status	F	S13	required	
+t5519-push-alternates	F	S13	required	
+t5520-pull	F	S13	required	
+t5521-pull-options	F	S13	required	
+t5522-pull-symlink	F	S13	required	
+t5523-push-upstream	F	S14	required	
+t5524-pull-msg	F	S13	required	
+t5525-fetch-tagopt	F	S13	required	
+t5526-fetch-submodules	I	S16	required	
+t5527-fetch-odd-refs	F	S13	required	
+t5528-push-default	F	S14	required	
+t5529-push-errors	F	S14	required	
+t5530-upload-pack-error	F	S13	required	
+t5531-deep-submodule-push	I	S16	required	
+t5532-fetch-proxy	F	S13	required	
+t5533-push-cas	F	S14	required	
+t5534-push-signed	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t5535-fetch-push-symref	F	S14	required	
+t5536-fetch-conflicts	F	S14	required	
+t5537-fetch-shallow	F	S13	required	
+t5538-push-shallow	F	S14	required	
+t5539-fetch-http-shallow	F	S13	required	
+t5540-http-push-webdav	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
+t5541-http-push-smart	F	S14	required	
+t5542-push-http-shallow	F	S14	required	
+t5543-atomic-push	F	S14	required	
+t5544-pack-objects-hook	F	S14	required	
+t5545-push-options	F	S14	required	
+t5546-receive-limits	F	S14	required	
+t5547-push-quarantine	F	S14	required	
+t5548-push-porcelain	F	S14	required	
+t5549-fetch-push-http	F	S14	required	
+t5550-http-fetch-dumb	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
+t5551-http-fetch-smart	F	S13	required	
+t5552-skipping-fetch-negotiator	F	S13	required	
+t5553-set-upstream	F	S12	required	
+t5554-noop-fetch-negotiator	F	S13	required	
+t5555-http-smart-common	F	S13	required	
+t5557-http-get	F	S13	required	
+t5558-clone-bundle-uri	F	S13	conditional	bundle-uri: no fleet caller found by the static census; surface.md conditional list
+t5559-http-fetch-smart-http2	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
+t5560-http-backend-noserver	F	S15	required	
+t5561-http-backend	F	S15	required	
+t5562-http-backend-content-length	F	S15	required	
+t5563-simple-http-auth	F	S13	required	
+t5564-http-proxy	F	S13	required	
+t5565-push-multiple	F	S14	required	
+t5566-push-group	F	S14	required	
+t5567-one-time-script	F	S13	required	
+t5570-git-daemon	F	S14	conditional	git daemon and git:// protocol: no fleet caller found by the static census; surface.md conditional list
+t5571-pre-push-hook	F	S14	required	
+t5572-pull-submodule	I	S16	required	
+t5573-pull-verify-signatures	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t5574-fetch-output	F	S13	required	
+t5580-unc-paths	I	S01	excluded	Windows only: surface.md exclusion
+t5581-http-curl-verbose	F	S13	required	
+t5582-fetch-negative-refspec	F	S13	required	
+t5583-push-branches	F	S14	required	
+t5584-http-429-retry	F	S13	required	
+t5600-clone-fail-cleanup	F	S13	required	
+t5601-clone	F	S13	required	
+t5602-clone-remote-exec	F	S13	required	
+t5603-clone-dirname	F	S13	required	
+t5604-clone-reference	F	S13	required	
+t5605-clone-local	F	S13	required	
+t5606-clone-options	F	S13	required	
+t5607-clone-bundle	F	S13	required	
+t5608-clone-2gb	F	S13	required	
+t5609-clone-branch	F	S13	required	
+t5610-clone-detached	F	S13	required	
+t5611-clone-config	F	S13	required	
+t5612-clone-refspec	F	S13	required	
+t5613-info-alternate	A	S03	required	
+t5614-clone-submodules-shallow	I	S16	required	
+t5615-alternate-env	A	S03	required	
+t5616-partial-clone	F	S13	required	
+t5617-clone-submodules-remote	I	S16	required	
+t5618-alternate-refs	A	S03	required	
+t5619-clone-local-ambiguous-transport	F	S13	required	
+t5620-backfill	F	S13	required	
+t5621-clone-revision	F	S13	required	
+t5700-protocol-v1	F	S13	required	
+t5701-git-serve	F	S15	required	
+t5702-protocol-v2	F	S13	required	
+t5703-upload-pack-ref-in-want	F	S13	required	
+t5704-protocol-violations	F	S13	required	
+t5705-session-id-in-capabilities	F	S13	required	
+t5710-promisor-remote-capability	F	S13	required	
+t5730-protocol-v2-bundle-uri-file	F	S13	conditional	bundle-uri: no fleet caller found by the static census; surface.md conditional list
+t5731-protocol-v2-bundle-uri-git	F	S13	conditional	bundle-uri: no fleet caller found by the static census; surface.md conditional list
+t5732-protocol-v2-bundle-uri-http	F	S13	conditional	bundle-uri: no fleet caller found by the static census; surface.md conditional list
+t5750-bundle-uri-parse	F	S13	conditional	bundle-uri: no fleet caller found by the static census; surface.md conditional list
+t5801-remote-helpers	F	S14	conditional	arbitrary remote helpers: surface.md exclusion, but the -c protocol and file cases may apply
+t5802-connect-helper	F	S13	required	
+t5810-proto-disable-local	F	S13	required	
+t5811-proto-disable-git	F	S14	conditional	git daemon and git:// protocol: no fleet caller found by the static census; surface.md conditional list
+t5812-proto-disable-http	F	S13	required	
+t5813-proto-disable-ssh	F	S13	required	
+t5814-proto-disable-ext	F	S13	required	
+t5815-submodule-protos	I	S16	required	
+t5900-repo-selection	B	S01	required	
+t6000-rev-list-misc	D	S06	required	
+t6001-rev-list-graft	D	S06	conditional	replace refs and grafts: two fleet callers to confirm
+t6002-rev-list-bisect	D	S06	conditional	bisect: no fleet caller found by the static census; surface.md conditional list
+t6003-rev-list-topo-order	D	S06	required	
+t6004-rev-list-path-optim	D	S06	required	
+t6005-rev-list-count	D	S06	required	
+t6006-rev-list-format	D	S06	required	
+t6007-rev-list-cherry-pick-file	D	S06	required	
+t6008-rev-list-submodule	D	S06	required	
+t6009-rev-list-parent	D	S06	required	
+t6010-merge-base	D	S06	required	
+t6011-rev-list-with-bad-commit	D	S06	required	
+t6012-rev-list-simplify	D	S06	required	
+t6013-rev-list-reverse-parents	D	S06	required	
+t6014-rev-list-all	D	S06	required	
+t6016-rev-list-graph-simplify-history	D	S06	required	
+t6017-rev-list-stdin	D	S06	required	
+t6018-rev-list-glob	D	S06	required	
+t6019-rev-list-ancestry-path	D	S06	required	
+t6020-bundle-misc	F	S15	required	
+t6021-rev-list-exclude-hidden	D	S06	required	
+t6022-rev-list-missing	D	S06	required	
+t6030-bisect-porcelain	D	S06	conditional	bisect: no fleet caller found by the static census; surface.md conditional list
+t6040-tracking-info	D	S06	required	
+t6041-bisect-submodule	D	S06	conditional	bisect: no fleet caller found by the static census; surface.md conditional list
+t6050-replace	D	S06	conditional	replace refs and grafts: two fleet callers to confirm
+t6060-merge-index	E	S11	required	
+t6099-merge-base-side-exhaustion	D	S06	required	
+t6100-rev-list-in-order	D	S06	required	
+t6101-rev-parse-parents	D	S06	required	
+t6102-rev-list-unexpected-objects	D	S06	required	
+t6110-rev-list-sparse	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t6111-rev-list-treesame	D	S06	required	
+t6112-rev-list-filters-objects	D	S06	required	
+t6113-rev-list-bitmap-filters	D	S06	required	
+t6114-keep-packs	G	S17	required	
+t6115-rev-list-du	D	S06	required	
+t6120-describe	D	S06	required	
+t6130-pathspec-noglob	C	S07	required	
+t6131-pathspec-icase	C	S07	required	
+t6132-pathspec-exclude	C	S07	required	
+t6133-pathspec-rev-dwim	D	S06	required	
+t6134-pathspec-in-submodule	C	S07	required	
+t6135-pathspec-with-attrs	C	S07	required	
+t6136-pathspec-in-bare	C	S07	required	
+t6137-pathspec-wildcards-literal	C	S07	required	
+t6200-fmt-merge-msg	E	S11	required	
+t6300-for-each-ref	B	S05	required	
+t6301-for-each-ref-errors	B	S05	required	
+t6302-for-each-ref-filter	B	S05	required	
+t6400-merge-df	E	S11	required	
+t6401-merge-criss-cross	E	S11	required	
+t6402-merge-rename	E	S11	required	
+t6403-merge-file	E	S11	required	
+t6404-recursive-merge	E	S11	required	
+t6405-merge-symlinks	E	S11	required	
+t6406-merge-attr	E	S11	required	
+t6407-merge-binary	E	S11	required	
+t6408-merge-up-to-date	E	S11	required	
+t6409-merge-subtree	E	S11	required	
+t6411-merge-filemode	E	S11	required	
+t6412-merge-large-rename	E	S11	required	
+t6413-merge-crlf	E	S11	required	
+t6414-merge-rename-nocruft	E	S11	required	
+t6415-merge-dir-to-symlink	E	S11	required	
+t6416-recursive-corner-cases	E	S11	required	
+t6417-merge-ours-theirs	E	S11	required	
+t6418-merge-text-auto	E	S11	required	
+t6419-merge-ignorecase	E	S11	required	
+t6421-merge-partial-clone	E	S11	required	
+t6422-merge-rename-corner-cases	E	S11	required	
+t6423-merge-rename-directories	E	S11	required	
+t6424-merge-unrelated-index-changes	E	S11	required	
+t6425-merge-rename-delete	E	S11	required	
+t6426-merge-skip-unneeded-updates	E	S11	required	
+t6427-diff3-conflict-markers	E	S11	required	
+t6428-merge-conflicts-sparse	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t6429-merge-sequence-rename-caching	E	S11	required	
+t6430-merge-recursive	E	S11	required	
+t6431-merge-criscross	E	S11	required	
+t6432-merge-recursive-space-options	E	S11	required	
+t6433-merge-toplevel	E	S11	required	
+t6434-merge-recursive-rename-options	E	S11	required	
+t6435-merge-sparse	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t6436-merge-overwrite	E	S11	required	
+t6437-submodule-merge	E	S11	required	
+t6438-submodule-directory-file-conflicts	E	S11	required	
+t6439-merge-co-error-msgs	E	S11	required	
+t6500-gc	G	S17	required	
+t6501-freshen-objects	A	S03	required	
+t6600-test-reach	D	S06	required	
+t6601-path-walk	D	S06	required	
+t6700-tree-depth	A	S03	required	
+t7001-mv	C	S07	required	
+t7002-mv-sparse-checkout	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t7003-filter-branch	E	S11	conditional	filter-branch: no fleet caller found by the static census; surface.md conditional list
+t7004-tag	B	S05	required	
+t7005-editor	C	S08	required	
+t7006-pager	I	S01	required	
+t7007-show	D	S06	required	
+t7008-filter-branch-null-sha1	E	S11	conditional	filter-branch: no fleet caller found by the static census; surface.md conditional list
+t7010-setup	B	S01	required	
+t7011-skip-worktree-reading	C	S07	required	
+t7012-skip-worktree-writing	C	S07	required	
+t7030-verify-tag	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t7031-verify-tag-signed-ssh	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t7060-wtstatus	C	S07	required	
+t7061-wtstatus-ignore	C	S07	required	
+t7062-wtstatus-ignorecase	C	S07	required	
+t7063-status-untracked-cache	C	S07	required	
+t7064-wtstatus-pv2	C	S07	required	
+t7101-reset-empty-subdirs	C	S08	required	
+t7102-reset	C	S08	required	
+t7103-reset-bare	C	S08	required	
+t7104-reset-hard	C	S08	required	
+t7105-reset-patch	C	S08	required	
+t7106-reset-unborn-branch	C	S08	required	
+t7107-reset-pathspec-file	C	S08	required	
+t7110-reset-merge	C	S08	required	
+t7111-reset-table	C	S08	required	
+t7112-reset-submodule	C	S08	required	
+t7113-post-index-change-hook	C	S08	required	
+t7201-co	C	S08	required	
+t7300-clean	C	S08	required	
+t7301-clean-interactive	C	S08	required	
+t7400-submodule-basic	I	S16	required	
+t7401-submodule-summary	I	S16	required	
+t7402-submodule-rebase	I	S16	required	
+t7403-submodule-sync	I	S16	required	
+t7406-submodule-update	I	S16	required	
+t7407-submodule-foreach	I	S16	required	
+t7408-submodule-reference	I	S16	required	
+t7409-submodule-detached-work-tree	I	S16	required	
+t7411-submodule-config	I	S16	required	
+t7412-submodule-absorbgitdirs	I	S16	required	
+t7413-submodule-is-active	I	S16	required	
+t7414-submodule-mistakes	I	S16	required	
+t7416-submodule-dash-url	I	S16	required	
+t7417-submodule-path-url	I	S16	required	
+t7418-submodule-sparse-gitmodules	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t7419-submodule-set-branch	I	S16	required	
+t7420-submodule-set-url	I	S16	required	
+t7421-submodule-summary-add	I	S16	required	
+t7422-submodule-output	I	S16	required	
+t7423-submodule-symlinks	I	S16	required	
+t7424-submodule-mixed-ref-formats	I	S16	required	
+t7425-submodule-gitdir-path-extension	I	S16	required	
+t7426-submodule-get-default-remote	I	S16	required	
+t7427-submodule-object-storage-format	I	S16	required	
+t7450-bad-git-dotfiles	I	S16	required	
+t7500-commit-template-squash-signoff	C	S08	required	
+t7501-commit-basic-functionality	C	S08	required	
+t7502-commit-porcelain	C	S08	required	
+t7503-pre-commit-and-pre-merge-commit-hooks	C	S08	required	
+t7504-commit-msg-hook	C	S08	required	
+t7505-prepare-commit-msg-hook	C	S08	required	
+t7506-status-submodule	C	S08	required	
+t7507-commit-verbose	C	S08	required	
+t7508-status	C	S07	required	
+t7509-commit-authorship	C	S08	required	
+t7510-signed-commit	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t7511-status-index	C	S07	required	
+t7512-status-help	C	S07	required	
+t7513-interpret-trailers	E	S08	conditional	interpret-trailers: no fleet caller found by the static census; surface.md conditional list
+t7514-commit-patch	C	S08	required	
+t7515-status-symlinks	C	S07	required	
+t7516-commit-races	C	S08	required	
+t7517-per-repo-email	B	S02	required	
+t7518-ident-corner-cases	B	S02	required	
+t7519-status-fsmonitor	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t7520-ignored-hook-warning	C	S07	required	
+t7521-ignored-mode	C	S07	required	
+t7524-commit-summary	C	S07	required	
+t7525-status-rename	C	S07	required	
+t7526-commit-pathspec-file	C	S07	required	
+t7527-builtin-fsmonitor	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t7528-signed-commit-ssh	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t7600-merge	E	S11	required	
+t7601-merge-pull-config	E	S11	required	
+t7602-merge-octopus-many	E	S11	required	
+t7603-merge-reduce-heads	E	S11	required	
+t7604-merge-custom-message	E	S11	required	
+t7605-merge-resolve	E	S11	required	
+t7606-merge-custom	E	S11	required	
+t7607-merge-state	E	S11	required	
+t7608-merge-messages	E	S11	required	
+t7609-mergetool--lib	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t7610-mergetool	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t7611-merge-abort	E	S11	required	
+t7612-merge-verify-signatures	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t7614-merge-signoff	E	S11	required	
+t7615-diff-algo-with-mergy-operations	E	S09	required	
+t7700-repack	G	S17	required	
+t7701-repack-unpack-unreachable	G	S17	required	
+t7702-repack-cyclic-alternate	G	S17	required	
+t7703-repack-geometric	G	S17	required	
+t7704-repack-cruft	G	S17	required	
+t7705-repack-incremental-midx	G	S17	required	
+t7706-repack-drop-filtered	G	S17	required	
+t7800-difftool	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t7810-grep	I	S01	required	
+t7811-grep-open	I	S01	required	
+t7812-grep-icase-non-ascii	I	S01	required	
+t7813-grep-icase-iso	I	S01	required	
+t7814-grep-recurse-submodules	I	S16	required	
+t7815-grep-binary	I	S01	required	
+t7816-grep-binary-pattern	I	S01	required	
+t7817-grep-sparse-checkout	C	S07	conditional	sparse checkout or index: two fleet callers to confirm
+t7900-maintenance	G	S17	required	
+t8001-annotate	E	S09	required	
+t8002-blame	E	S09	required	
+t8003-blame-corner-cases	E	S09	required	
+t8004-blame-with-conflicts	E	S09	required	
+t8005-blame-i18n	E	S09	required	
+t8006-blame-textconv	E	S09	required	
+t8007-cat-file-textconv	A	S03	required	
+t8008-blame-formats	E	S09	required	
+t8009-blame-vs-topicbranches	E	S09	required	
+t8010-cat-file-filters	A	S03	required	
+t8011-blame-split-file	E	S09	required	
+t8012-blame-colors	E	S09	required	
+t8013-blame-ignore-revs	E	S09	required	
+t8014-blame-ignore-fuzzy	E	S09	required	
+t8015-blame-diff-algorithm	E	S09	required	
+t8020-last-modified	D	S06	required	
+t9001-send-email	I	S18	excluded	Perl runtime and email sending: surface.md exclusion
+t9002-column	I	S18	required	
+t9003-help-autocorrect	I	S18	required	
+t9100-git-svn-basic	I	S18	excluded	SVN bridge: surface.md exclusion
+t9101-git-svn-props	I	S18	excluded	SVN bridge: surface.md exclusion
+t9102-git-svn-deep-rmdir	I	S18	excluded	SVN bridge: surface.md exclusion
+t9103-git-svn-tracked-directory-removed	I	S18	excluded	SVN bridge: surface.md exclusion
+t9104-git-svn-follow-parent	I	S18	excluded	SVN bridge: surface.md exclusion
+t9105-git-svn-commit-diff	I	S18	excluded	SVN bridge: surface.md exclusion
+t9106-git-svn-commit-diff-clobber	I	S18	excluded	SVN bridge: surface.md exclusion
+t9107-git-svn-migrate	I	S18	excluded	SVN bridge: surface.md exclusion
+t9108-git-svn-glob	I	S18	excluded	SVN bridge: surface.md exclusion
+t9109-git-svn-multi-glob	I	S18	excluded	SVN bridge: surface.md exclusion
+t9110-git-svn-use-svm-props	I	S18	excluded	SVN bridge: surface.md exclusion
+t9111-git-svn-use-svnsync-props	I	S18	excluded	SVN bridge: surface.md exclusion
+t9112-git-svn-md5less-file	I	S18	excluded	SVN bridge: surface.md exclusion
+t9113-git-svn-dcommit-new-file	I	S18	excluded	SVN bridge: surface.md exclusion
+t9114-git-svn-dcommit-merge	I	S18	excluded	SVN bridge: surface.md exclusion
+t9115-git-svn-dcommit-funky-renames	I	S18	excluded	SVN bridge: surface.md exclusion
+t9116-git-svn-log	I	S18	excluded	SVN bridge: surface.md exclusion
+t9117-git-svn-init-clone	I	S18	excluded	SVN bridge: surface.md exclusion
+t9118-git-svn-funky-branch-names	I	S18	excluded	SVN bridge: surface.md exclusion
+t9119-git-svn-info	I	S18	excluded	SVN bridge: surface.md exclusion
+t9120-git-svn-clone-with-percent-escapes	I	S18	excluded	SVN bridge: surface.md exclusion
+t9121-git-svn-fetch-renamed-dir	I	S18	excluded	SVN bridge: surface.md exclusion
+t9122-git-svn-author	I	S18	excluded	SVN bridge: surface.md exclusion
+t9123-git-svn-rebuild-with-rewriteroot	I	S18	excluded	SVN bridge: surface.md exclusion
+t9124-git-svn-dcommit-auto-props	I	S18	excluded	SVN bridge: surface.md exclusion
+t9125-git-svn-multi-glob-branch-names	I	S18	excluded	SVN bridge: surface.md exclusion
+t9126-git-svn-follow-deleted-readded-directory	I	S18	excluded	SVN bridge: surface.md exclusion
+t9127-git-svn-partial-rebuild	I	S18	excluded	SVN bridge: surface.md exclusion
+t9128-git-svn-cmd-branch	I	S18	excluded	SVN bridge: surface.md exclusion
+t9129-git-svn-i18n-commitencoding	I	S18	excluded	SVN bridge: surface.md exclusion
+t9130-git-svn-authors-file	I	S18	excluded	SVN bridge: surface.md exclusion
+t9131-git-svn-empty-symlink	I	S18	excluded	SVN bridge: surface.md exclusion
+t9132-git-svn-broken-symlink	I	S18	excluded	SVN bridge: surface.md exclusion
+t9133-git-svn-nested-git-repo	I	S18	excluded	SVN bridge: surface.md exclusion
+t9134-git-svn-ignore-paths	I	S18	excluded	SVN bridge: surface.md exclusion
+t9135-git-svn-moved-branch-empty-file	I	S18	excluded	SVN bridge: surface.md exclusion
+t9136-git-svn-recreated-branch-empty-file	I	S18	excluded	SVN bridge: surface.md exclusion
+t9137-git-svn-dcommit-clobber-series	I	S18	excluded	SVN bridge: surface.md exclusion
+t9138-git-svn-authors-prog	I	S18	excluded	SVN bridge: surface.md exclusion
+t9139-git-svn-non-utf8-commitencoding	I	S18	excluded	SVN bridge: surface.md exclusion
+t9140-git-svn-reset	I	S18	excluded	SVN bridge: surface.md exclusion
+t9141-git-svn-multiple-branches	I	S18	excluded	SVN bridge: surface.md exclusion
+t9142-git-svn-shallow-clone	I	S18	excluded	SVN bridge: surface.md exclusion
+t9143-git-svn-gc	I	S18	excluded	SVN bridge: surface.md exclusion
+t9144-git-svn-old-rev_map	I	S18	excluded	SVN bridge: surface.md exclusion
+t9145-git-svn-master-branch	I	S18	excluded	SVN bridge: surface.md exclusion
+t9146-git-svn-empty-dirs	I	S18	excluded	SVN bridge: surface.md exclusion
+t9147-git-svn-include-paths	I	S18	excluded	SVN bridge: surface.md exclusion
+t9148-git-svn-propset	I	S18	excluded	SVN bridge: surface.md exclusion
+t9150-svk-mergetickets	I	S18	excluded	SVN bridge: surface.md exclusion
+t9151-svn-mergeinfo	I	S18	excluded	SVN bridge: surface.md exclusion
+t9152-svn-empty-dirs-after-gc	I	S18	excluded	SVN bridge: surface.md exclusion
+t9153-git-svn-rewrite-uuid	I	S18	excluded	SVN bridge: surface.md exclusion
+t9154-git-svn-fancy-glob	I	S18	excluded	SVN bridge: surface.md exclusion
+t9155-git-svn-fetch-deleted-tag	I	S18	excluded	SVN bridge: surface.md exclusion
+t9156-git-svn-fetch-deleted-tag-2	I	S18	excluded	SVN bridge: surface.md exclusion
+t9157-git-svn-fetch-merge	I	S18	excluded	SVN bridge: surface.md exclusion
+t9158-git-svn-mergeinfo	I	S18	excluded	SVN bridge: surface.md exclusion
+t9159-git-svn-no-parent-mergeinfo	I	S18	excluded	SVN bridge: surface.md exclusion
+t9160-git-svn-preserve-empty-dirs	I	S18	excluded	SVN bridge: surface.md exclusion
+t9161-git-svn-mergeinfo-push	I	S18	excluded	SVN bridge: surface.md exclusion
+t9162-git-svn-dcommit-interactive	I	S18	excluded	SVN bridge: surface.md exclusion
+t9163-git-svn-reset-clears-caches	I	S18	excluded	SVN bridge: surface.md exclusion
+t9164-git-svn-dcommit-concurrent	I	S18	excluded	SVN bridge: surface.md exclusion
+t9165-git-svn-fetch-merge-branch-of-branch	I	S18	excluded	SVN bridge: surface.md exclusion
+t9166-git-svn-fetch-merge-branch-of-branch2	I	S18	excluded	SVN bridge: surface.md exclusion
+t9167-git-svn-cmd-branch-subproject	I	S18	excluded	SVN bridge: surface.md exclusion
+t9168-git-svn-partially-globbed-names	I	S18	excluded	SVN bridge: surface.md exclusion
+t9169-git-svn-dcommit-crlf	I	S18	excluded	SVN bridge: surface.md exclusion
+t9200-git-cvsexportcommit	I	S18	excluded	CVS bridge: surface.md exclusion
+t9210-scalar	G	S17	required	
+t9211-scalar-clone	G	S17	required	
+t9300-fast-import	G	S04	conditional	fast-import and fast-export: three fleet callers to confirm
+t9301-fast-import-notes	G	S04	conditional	fast-import and fast-export: three fleet callers to confirm
+t9302-fast-import-unpack-limit	G	S04	conditional	fast-import and fast-export: three fleet callers to confirm
+t9303-fast-import-compression	G	S04	conditional	fast-import and fast-export: three fleet callers to confirm
+t9304-fast-import-marks	G	S04	conditional	fast-import and fast-export: three fleet callers to confirm
+t9305-fast-import-signatures	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t9306-fast-import-signed-tags	E	S08	conditional	signing: no fleet caller found by the static census; surface.md conditional list
+t9350-fast-export	G	S04	conditional	fast-import and fast-export: three fleet callers to confirm
+t9351-fast-export-anonymize	G	S04	conditional	fast-import and fast-export: three fleet callers to confirm
+t9400-git-cvsserver-server	I	S18	excluded	CVS bridge: surface.md exclusion
+t9401-git-cvsserver-crlf	I	S18	excluded	CVS bridge: surface.md exclusion
+t9402-git-cvsserver-refs	I	S18	excluded	CVS bridge: surface.md exclusion
+t9500-gitweb-standalone-no-errors	I	S18	excluded	Gitweb: surface.md exclusion
+t9501-gitweb-standalone-http-status	I	S18	excluded	Gitweb: surface.md exclusion
+t9502-gitweb-standalone-parse-output	I	S18	excluded	Gitweb: surface.md exclusion
+t9600-cvsimport	I	S18	excluded	CVS bridge: surface.md exclusion
+t9601-cvsimport-vendor-branch	I	S18	excluded	CVS bridge: surface.md exclusion
+t9602-cvsimport-branches-tags	I	S18	excluded	CVS bridge: surface.md exclusion
+t9603-cvsimport-patchsets	I	S18	excluded	CVS bridge: surface.md exclusion
+t9604-cvsimport-timestamps	I	S18	excluded	CVS bridge: surface.md exclusion
+t9700-perl-git	I	S18	excluded	Perl runtime and email sending: surface.md exclusion
+t9800-git-p4-basic	I	S18	excluded	P4 bridge: surface.md exclusion
+t9801-git-p4-branch	I	S18	excluded	P4 bridge: surface.md exclusion
+t9802-git-p4-filetype	I	S18	excluded	P4 bridge: surface.md exclusion
+t9803-git-p4-shell-metachars	I	S18	excluded	P4 bridge: surface.md exclusion
+t9804-git-p4-label	I	S18	excluded	P4 bridge: surface.md exclusion
+t9805-git-p4-skip-submit-edit	I	S18	excluded	P4 bridge: surface.md exclusion
+t9806-git-p4-options	I	S18	excluded	P4 bridge: surface.md exclusion
+t9807-git-p4-submit	I	S18	excluded	P4 bridge: surface.md exclusion
+t9808-git-p4-chdir	I	S18	excluded	P4 bridge: surface.md exclusion
+t9809-git-p4-client-view	I	S18	excluded	P4 bridge: surface.md exclusion
+t9810-git-p4-rcs	I	S18	excluded	P4 bridge: surface.md exclusion
+t9811-git-p4-label-import	I	S18	excluded	P4 bridge: surface.md exclusion
+t9812-git-p4-wildcards	I	S18	excluded	P4 bridge: surface.md exclusion
+t9813-git-p4-preserve-users	I	S18	excluded	P4 bridge: surface.md exclusion
+t9814-git-p4-rename	I	S18	excluded	P4 bridge: surface.md exclusion
+t9815-git-p4-submit-fail	I	S18	excluded	P4 bridge: surface.md exclusion
+t9816-git-p4-locked	I	S18	excluded	P4 bridge: surface.md exclusion
+t9817-git-p4-exclude	I	S18	excluded	P4 bridge: surface.md exclusion
+t9818-git-p4-block	I	S18	excluded	P4 bridge: surface.md exclusion
+t9819-git-p4-case-folding	I	S18	excluded	P4 bridge: surface.md exclusion
+t9820-git-p4-editor-handling	I	S18	excluded	P4 bridge: surface.md exclusion
+t9821-git-p4-path-variations	I	S18	excluded	P4 bridge: surface.md exclusion
+t9822-git-p4-path-encoding	I	S18	excluded	P4 bridge: surface.md exclusion
+t9823-git-p4-mock-lfs	I	S18	excluded	P4 bridge: surface.md exclusion
+t9824-git-p4-git-lfs	I	S18	excluded	P4 bridge: surface.md exclusion
+t9825-git-p4-handle-utf16-without-bom	I	S18	excluded	P4 bridge: surface.md exclusion
+t9826-git-p4-keep-empty-commits	I	S18	excluded	P4 bridge: surface.md exclusion
+t9827-git-p4-change-filetype	I	S18	excluded	P4 bridge: surface.md exclusion
+t9828-git-p4-map-user	I	S18	excluded	P4 bridge: surface.md exclusion
+t9829-git-p4-jobs	I	S18	excluded	P4 bridge: surface.md exclusion
+t9830-git-p4-symlink-dir	I	S18	excluded	P4 bridge: surface.md exclusion
+t9831-git-p4-triggers	I	S18	excluded	P4 bridge: surface.md exclusion
+t9832-unshelve	I	S18	excluded	P4 bridge: surface.md exclusion
+t9833-errors	I	S18	excluded	P4 bridge: surface.md exclusion
+t9834-git-p4-file-dir-bug	I	S18	excluded	P4 bridge: surface.md exclusion
+t9835-git-p4-metadata-encoding-python2	I	S18	excluded	P4 bridge: surface.md exclusion
+t9836-git-p4-metadata-encoding-python3	I	S18	excluded	P4 bridge: surface.md exclusion
+t9850-shell	F	S15	required	
+t9901-git-web--browse	I	S18	conditional	auxiliary tool: no fleet caller found by the static census; surface.md conditional list
+t9902-completion	I	S18	conditional	upstream contrib and documentation checks
+t9903-bash-prompt	I	S18	conditional	upstream contrib and documentation checks
+t9904-url-parse	I	S18	required	

@@ -1,0 +1,346 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use crate::layout::Layout;
+use crate::ranges::{self, Cases};
+use crate::runner::{Job, Outcome, Runner, Subject};
+use crate::tables::{self, Baseline, Baselines, Debt, Passing};
+use crate::{Args, Tables, audit, implemented, plan, subject};
+
+/// Every script gets this long relative to the oracle before it counts as hung.
+const TIMEOUT_FACTOR: u64 = 6;
+const TIMEOUT_FLOOR_SECS: u64 = 60;
+/// Before the oracle has been timed.
+const TIMEOUT_UNKNOWN_SECS: u64 = 900;
+/// A changed score on an unchanged tree is noise, so regressions must reproduce.
+const REGRESSION_RETRIES: usize = 2;
+
+pub fn jobs(scripts: &[String], baselines: &Baselines) -> Vec<Job> {
+    let seconds = |script: &String| baselines.get(script).map(|b| b.seconds);
+    let mut scripts = scripts.to_vec();
+    scripts.sort_by_key(|script| std::cmp::Reverse(seconds(script)));
+    scripts
+        .into_iter()
+        .map(|script| Job {
+            timeout: Duration::from_secs(match seconds(&script) {
+                Some(seconds) => (seconds * TIMEOUT_FACTOR).max(TIMEOUT_FLOOR_SECS),
+                None => TIMEOUT_UNKNOWN_SECS,
+            }),
+            script,
+        })
+        .collect()
+}
+
+/// Passes that count: the oracle passes them too and both suites have the same shape.
+pub fn credited(outcome: &Outcome, baseline: &Baseline) -> Cases {
+    if outcome.report.plan.is_some_and(|plan| plan != baseline.plan) {
+        return Cases::new();
+    }
+    outcome.report.passed.intersection(&baseline.required).copied().collect()
+}
+
+pub fn run(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
+    grade(layout, tables, args).map(|(verdict, _)| verdict)
+}
+
+/// The acceptance check for one unit: the audit, no regression in anything the change can
+/// affect, and no failing case in the scripts that specify the unit. Failures of a new
+/// command in other scripts become debt, which is later work and not this unit's.
+pub fn unit(layout: &Layout, tables: &Tables, args: &mut Args) -> Result<ExitCode, String> {
+    let [unit] = &args.selectors[..] else {
+        return Err("unit needs one UNIT: a command or a full script name".into());
+    };
+    let unit = unit.clone();
+    let problems = audit::problems(layout, tables, Some(&unit))?;
+    for problem in &problems {
+        println!("AUDIT {problem}");
+    }
+    let specified_by: Vec<String> = if tables.commands.contains_key(&unit) {
+        if !implemented(layout)?.contains(&unit) {
+            return Err(format!("{unit} is not in the command table of crates/xgit-cli/src/commands/mod.rs"));
+        }
+        args.selectors.clear();
+        args.commands.push(unit.clone());
+        plan::home_scripts(tables, &unit).into_iter().cloned().collect()
+    } else {
+        vec![unit.clone()]
+    };
+    args.commands.extend(audit::affected_commands(layout, tables)?);
+    let waived = args.allow_debt;
+    args.allow_debt = true;
+    args.accept &= problems.is_empty();
+    let (verdict, credits) = grade(layout, tables, args)?;
+    let mut incomplete = false;
+    for script in &specified_by {
+        let required = &tables.baselines[script].required;
+        let missing: Cases = match credits.get(script) {
+            Some(passed) => required.difference(passed).copied().collect(),
+            None => required.clone(),
+        };
+        if !missing.is_empty() {
+            println!("INCOMPLETE {script} {}", ranges::render(&missing));
+            incomplete = true;
+        }
+    }
+    let accepted = verdict == ExitCode::SUCCESS && problems.is_empty() && (waived || !incomplete);
+    println!("ACCEPTANCE: {}", if accepted { "met" } else { "not met" });
+    Ok(if accepted { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn grade(layout: &Layout, tables: &Tables, args: &Args) -> Result<(ExitCode, Passing), String> {
+    let (subject, name) = subject(layout, args)?;
+    let commands: BTreeSet<String> = match &subject {
+        Subject::Routed { commands, .. } => commands.iter().cloned().collect(),
+        Subject::Oracle | Subject::Pure(_) => BTreeSet::new(),
+    };
+    let narrowed = !args.selectors.is_empty() || !args.commands.is_empty() || args.lane.is_some();
+    let scripts: Vec<String> = tables
+        .select(args)?
+        .into_iter()
+        .filter(|script| {
+            tables.baselines.get(script).is_some_and(|b| {
+                narrowed || name != "hybrid" || !b.invokes.is_disjoint(&commands)
+            })
+        })
+        .collect();
+    let logs = layout.results(name, args.profile);
+    let runner = Runner { layout, profile: args.profile, subject, options: Vec::new(), logs };
+    let report = |outcome: &Outcome| {
+        let baseline = &tables.baselines[&outcome.script];
+        let passed = credited(outcome, baseline);
+        let missing: Cases = baseline.required.difference(&passed).copied().collect();
+        if !missing.is_empty() {
+            println!(
+                "{:<46} {:>4}/{:<4} {}missing {}",
+                outcome.script,
+                passed.len(),
+                baseline.required.len(),
+                diagnosis(outcome, baseline),
+                ranges::render(&missing)
+            );
+        }
+    };
+    let run_all = |scripts: &[String], report: &(dyn Fn(&Outcome) + Sync)| -> Result<Passing, String> {
+        let outcomes = runner.run(&jobs(scripts, &tables.baselines), args.jobs, report)?;
+        Ok(outcomes
+            .into_iter()
+            .map(|outcome| {
+                let passed = credited(&outcome, &tables.baselines[&outcome.script]);
+                (outcome.script, passed)
+            })
+            .collect())
+    };
+    let mut credits = run_all(&scripts, &report)?;
+    let done: usize = credits.values().map(Cases::len).sum();
+    let total: usize = scripts.iter().map(|s| tables.baselines[s].required.len()).sum();
+    println!("{name} {}: {done}/{total} required cases in {} scripts", args.profile.name(), scripts.len());
+
+    let mut retry = |expected: &dyn Fn(&Passing) -> BTreeMap<String, Cases>| -> Result<_, String> {
+        for _ in 0..REGRESSION_RETRIES {
+            let suspects: Vec<String> = expected(&credits).into_keys().collect();
+            if suspects.is_empty() {
+                break;
+            }
+            for (script, passed) in run_all(&suspects, &|_| {})? {
+                credits.entry(script).or_default().extend(passed);
+            }
+        }
+        Ok(expected(&credits))
+    };
+    let verdict = match name {
+        "hybrid" => {
+            let path = layout.debt(args.profile);
+            let mut debt = tables::load_debt(&path)?;
+            let introduced: BTreeSet<String> = commands.difference(&debt.implemented).cloned().collect();
+            let removed: Vec<&str> = debt.implemented.difference(&commands).map(String::as_str).collect();
+            if !removed.is_empty() {
+                return Err(format!("commands that had landed are gone: {}", removed.join(" ")));
+            }
+            let failing = retry(&|credits| new_debt(&debt, &tables.baselines, credits))?;
+            let mut verdict = ExitCode::SUCCESS;
+            for (script, cases) in &failing {
+                let excused = !tables.baselines[script].invokes.is_disjoint(&introduced);
+                let label = if excused { "NEW DEBT" } else { "REGRESSION" };
+                println!("{label} {script} {}", ranges::render(cases));
+                if !(excused && args.allow_debt) {
+                    verdict = ExitCode::FAILURE;
+                }
+            }
+            if args.accept && verdict == ExitCode::SUCCESS {
+                let ungraded = tables.baselines.iter().find(|(script, b)| {
+                    !credits.contains_key(*script)
+                        && !b.invokes.is_disjoint(&introduced)
+                        && tables.suites.get(*script).is_some_and(|s| s.disposition != tables::Disposition::Excluded)
+                });
+                if let Some((script, _)) = ungraded {
+                    return Err(format!("{script} invokes a new command and was not graded; use --command"));
+                }
+                for (script, passed) in &credits {
+                    let required = &tables.baselines[script].required;
+                    debt.cases.insert(script.clone(), required.difference(passed).copied().collect());
+                }
+                debt.implemented = commands;
+                tables::save_debt(&path, &debt)?;
+            }
+            verdict
+        }
+        "pure" => {
+            let path = layout.passing(args.profile);
+            let mut passing = tables::load_passing(&path)?;
+            let lost = retry(&|credits| regressions(&passing, credits))?;
+            for (script, cases) in &lost {
+                println!("REGRESSION {script} {}", ranges::render(cases));
+            }
+            if !lost.is_empty() {
+                return Ok((ExitCode::FAILURE, credits));
+            }
+            if args.accept {
+                for (script, cases) in &credits {
+                    passing.entry(script.clone()).or_default().extend(cases);
+                }
+                tables::save_passing(&path, &passing)?;
+            }
+            ExitCode::SUCCESS
+        }
+        "other" if args.accept => {
+            tables::save_passing(&layout.donor(), &credits)?;
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::SUCCESS,
+    };
+    Ok((verdict, credits))
+}
+
+fn diagnosis(outcome: &Outcome, baseline: &Baseline) -> String {
+    if outcome.timed_out {
+        return "TIMEOUT ".to_owned();
+    }
+    match outcome.report.plan {
+        None => "DIED ".to_owned(),
+        Some(plan) if plan != baseline.plan => format!("SHAPE(plan {plan}, oracle {}) ", baseline.plan),
+        Some(_) => String::new(),
+    }
+}
+
+/// Required cases that fail now and were not known to fail.
+fn new_debt(debt: &Debt, baselines: &Baselines, credits: &Passing) -> BTreeMap<String, Cases> {
+    let none = Cases::new();
+    credits
+        .iter()
+        .filter_map(|(script, passed)| {
+            let known = debt.cases.get(script).unwrap_or(&none);
+            let required = &baselines.get(script)?.required;
+            let new: Cases =
+                required.iter().filter(|c| !passed.contains(c) && !known.contains(c)).copied().collect();
+            (!new.is_empty()).then(|| (script.clone(), new))
+        })
+        .collect()
+}
+
+fn regressions(passing: &Passing, credits: &Passing) -> BTreeMap<String, Cases> {
+    credits
+        .iter()
+        .filter_map(|(script, now)| {
+            let lost: Cases = passing.get(script)?.difference(now).copied().collect();
+            (!lost.is_empty()).then(|| (script.clone(), lost))
+        })
+        .collect()
+}
+
+/// The first pass runs the oracle natively; the second runs it through the router, which
+/// proves the router transparent and records which commands each script invokes.
+pub fn baseline(layout: &Layout, mut tables: Tables, args: &Args) -> Result<ExitCode, String> {
+    let scripts = tables.select(args)?;
+    let schedule = jobs(&scripts, &tables.baselines);
+    let runner = |subject, name| Runner {
+        layout,
+        profile: args.profile,
+        subject,
+        options: Vec::new(),
+        logs: layout.results(name, args.profile),
+    };
+    let native = runner(Subject::Oracle, "oracle").run(&schedule, args.jobs, |_| {})?;
+    let routed = Subject::Routed { xgit: Default::default(), commands: Vec::new() };
+    let routed = runner(routed, "routed").run(&schedule, args.jobs, |_| {})?;
+    let traces = layout.results("routed", args.profile);
+    for (first, second) in native.into_iter().zip(routed) {
+        let (a, b) = (&first.report, &second.report);
+        let (Some(plan), Some(again)) = (a.plan, b.plan) else {
+            println!("{}: the oracle did not finish; no case admitted", first.script);
+            continue;
+        };
+        let unstable: Cases = a.passed.symmetric_difference(&b.passed).copied().collect();
+        if plan != again || !unstable.is_empty() {
+            println!("{}: plans {plan} and {again}, unstable {}", first.script, ranges::render(&unstable));
+        }
+        if !a.failed.is_empty() {
+            println!("{}: oracle fails {}", first.script, ranges::render(&a.failed));
+        }
+        let trace = std::fs::read(traces.join(format!("{}.trace", first.script))).unwrap_or_default();
+        let invokes = String::from_utf8_lossy(&trace)
+            .lines()
+            .filter(|command| tables.commands.contains_key(*command))
+            .map(str::to_owned)
+            .collect();
+        tables.baselines.insert(
+            first.script,
+            Baseline {
+                seconds: first.elapsed.max(second.elapsed).as_secs(),
+                plan: again,
+                required: a.passed.intersection(&b.passed).copied().collect(),
+                skipped: a.skipped.clone(),
+                invokes,
+            },
+        );
+    }
+    let path = layout.baseline(args.profile);
+    tables::save_baseline(&path, &tables.baselines)?;
+    println!("wrote {}", path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn count_done(cases: Option<&Cases>, required: &Cases) -> usize {
+    cases.map_or(0, |cases| cases.intersection(required).count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tap::Report;
+
+    fn outcome(passed: &[u32], plan: Option<u32>) -> Outcome {
+        Outcome {
+            script: "t0001-init".into(),
+            report: Report { passed: passed.iter().copied().collect(), plan, ..Default::default() },
+            timed_out: false,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn credit_needs_an_oracle_pass_and_the_oracle_shape() {
+        let baseline = Baseline { plan: 3, required: Cases::from([1, 2]), ..Default::default() };
+        assert_eq!(credited(&outcome(&[1, 3], Some(3)), &baseline), Cases::from([1]));
+        assert_eq!(credited(&outcome(&[1], None), &baseline), Cases::from([1]));
+        assert!(credited(&outcome(&[1, 2], Some(2)), &baseline).is_empty());
+    }
+
+    #[test]
+    fn only_unknown_failures_of_required_cases_are_new_debt() {
+        let baseline = Baseline { plan: 4, required: Cases::from([1, 2, 3]), ..Default::default() };
+        let baselines = Baselines::from([("a".into(), baseline)]);
+        let debt = Debt { cases: BTreeMap::from([("a".into(), Cases::from([2]))]), ..Default::default() };
+        let credits = |passed: &[u32]| Passing::from([("a".into(), passed.iter().copied().collect())]);
+        assert!(new_debt(&debt, &baselines, &credits(&[1, 3])).is_empty());
+        assert_eq!(new_debt(&debt, &baselines, &credits(&[1]))["a"], Cases::from([3]));
+    }
+
+    #[test]
+    fn losing_a_landed_case_is_a_regression_and_an_unrun_script_is_not() {
+        let passing =
+            Passing::from([("a".into(), Cases::from([1, 2])), ("b".into(), Cases::from([1]))]);
+        let now = Passing::from([("a".to_owned(), Cases::from([2, 3]))]);
+        assert_eq!(regressions(&passing, &now), BTreeMap::from([("a".into(), Cases::from([1]))]));
+    }
+}

@@ -1,0 +1,181 @@
+# command	lane	disposition	needs	modules	fleet-repos	note
+version	I	required	-	-	22	
+check-ref-format	B	required	-	refname	2	
+stripspace	I	required	-	stripspace	1	
+hash-object	A	required	-	object,loose,convert	9	
+cat-file	A	required	hash-object	pack,packidx,mailmap	22	
+url-parse	F	required	-	url	0	
+var	B	required	-	config,ident,date	1	
+config	B	required	var	config,wildmatch	36	
+init	B	required	config	repo,template	46	
+init-db	B	required	init	-	0	alias of init
+count-objects	A	required	cat-file	object	2	
+show-index	A	required	cat-file	packidx	0	
+mktree	A	required	hash-object	tree	4	
+mktag	A	required	hash-object	fsck-object	0	
+unpack-file	A	required	cat-file	-	0	
+symbolic-ref	B	required	init	refs	10	
+update-ref	B	required	symbolic-ref,var	refs,reftable,reflog	10	
+show-ref	B	required	update-ref	-	1	
+pack-refs	B	required	update-ref	refs,reftable	1	
+refs	B	required	update-ref,pack-refs,for-each-ref	refs-migrate	6	
+reflog	B	required	update-ref,rev-parse	reflog	1	
+commit-tree	A	required	hash-object,var	commit-object	4	
+rev-parse	D	required	update-ref,cat-file	revparse,parseopts-cmd	94	
+merge-base	D	required	rev-parse	revwalk	4	
+rev-list	D	required	merge-base,ls-tree	revwalk,list-objects,bisect	15	
+name-rev	D	required	merge-base	name-rev	1	
+describe	D	required	merge-base	describe	13	
+cherry	D	required	patch-id,rev-list	-	9	
+for-each-ref	B	required	merge-base,update-ref	reffilter	5	
+tag	B	required	for-each-ref	tag	32	
+branch	B	required	for-each-ref,config	branch	29	
+ls-files	C	required	check-attr,check-ignore,update-index	dir	43	
+ls-tree	C	required	cat-file	pathspec,tree	15	
+check-attr	C	required	update-index	attributes	0	
+check-ignore	C	required	update-index	ignore	21	
+check-mailmap	D	required	cat-file	mailmap	0	
+update-index	C	required	hash-object	index,racy	9	
+write-tree	C	required	update-index,mktree	cache-tree	6	
+read-tree	C	required	write-tree,ls-tree	unpack-trees	4	
+checkout-index	C	required	update-index	entry,convert	0	
+checkout--worker	C	required	checkout-index	parallel-checkout	0	
+add	C	required	ls-files,diff-files	add,interactive	41	
+stage	C	required	add	-	2	alias of add
+rm	C	required	add	rm	9	
+mv	C	required	add	mv	5	
+diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore	2	
+diff-index	E	required	diff-tree,read-tree	diff-lib	1	
+diff-files	E	required	diff-index	diff-lib	0	
+diff	E	required	diff-files	diff-noindex,combined-diff,userdiff	49	
+diff-pairs	E	required	diff-tree	diff	0	
+patch-id	E	required	diff-tree	patch-id	0	
+apply	E	required	diff	apply	23	
+blame	E	required	diff,rev-list	blame	2	
+annotate	E	required	blame	-	0	alias of blame
+status	C	required	diff-index,ls-files	wt-status,untracked-cache	67	
+commit	C	required	status,commit-tree,write-tree,hook	commit,trailer	42	
+hook	B	required	config	hooks	3	
+reset	C	required	read-tree,diff-index	reset	18	
+restore	C	required	checkout	-	6	
+switch	C	required	checkout	-	14	
+checkout	C	required	read-tree,diff-index,branch,merge-file	checkout	56	
+clean	C	required	ls-files	clean	14	
+worktree	C	required	checkout,update-ref	worktree,cow	35	
+log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log	36	
+show	D	required	log	-	43	
+whatchanged	D	required	log	-	0	removed in Git 3.0; keep the profile difference
+shortlog	D	required	log	shortlog	1	
+show-branch	D	required	merge-base	show-branch	0	
+last-modified	D	required	log	last-modified	0	
+grep	D	required	ls-files,rev-parse	grep	25	
+merge-file	E	required	diff-tree	xmerge	0	
+merge-tree	E	required	merge-file,read-tree	merge-ort,merge-dir-rename	0	
+merge-index	E	required	merge-file	-	0	
+merge-one-file	E	required	merge-index,merge-file	merge-strategies	0	shell helper upstream
+merge-resolve	E	required	merge-one-file	merge-strategies	0	shell helper upstream
+merge-octopus	E	required	merge-one-file	merge-strategies	0	shell helper upstream
+merge-ours	E	required	diff-index	-	0	
+merge-recursive	E	required	merge-tree	-	0	
+merge-recursive-ours	E	required	merge-recursive	-	0	
+merge-recursive-theirs	E	required	merge-recursive	-	0	
+merge-subtree	E	required	merge-recursive	-	0	
+fmt-merge-msg	E	required	log	fmt-merge-msg	0	
+merge	E	required	merge-tree,commit,fmt-merge-msg	merge-cmd,autostash	28	
+rerere	E	required	merge-file	rerere	0	
+stash	E	required	merge-tree,commit,reset	stash	10	
+cherry-pick	E	required	merge-tree,commit,rerere	sequencer	0	
+revert	E	required	cherry-pick	sequencer	4	
+rebase	E	required	cherry-pick,stash,merge	sequencer,rebase	8	
+credential	F	required	config	credential	3	
+remote-http	F	required	credential,fetch-pack,send-pack	http	0	the TLS and HTTP/1.1 client
+remote-https	F	required	remote-http	-	0	
+ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28	
+upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
+fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator	0	
+fetch	F	required	fetch-pack,for-each-ref	fetch,remote	40	
+clone	F	required	fetch,checkout,init	clone	53	
+pull	F	required	fetch,merge,rebase	pull	14	
+remote	F	required	config,for-each-ref	remote	26	
+receive-pack	F	required	unpack-objects,index-pack,rev-list	receive-pack,quarantine	1	
+send-pack	F	required	pack-objects,ls-remote	send-pack	0	
+push	F	required	send-pack,remote	push	31	
+http-backend	F	required	upload-pack,receive-pack	http-backend	2	
+update-server-info	F	required	for-each-ref	server-info	1	
+upload-archive	F	required	archive	upload-archive	0	
+upload-archive--writer	F	required	upload-archive	-	0	
+archive	F	required	ls-tree,rev-parse	archive	42	
+bundle	F	required	index-pack,pack-objects	bundle	6	
+shell	F	required	upload-pack,receive-pack	shell	0	
+index-pack	A	required	cat-file	pack,index-pack	0	
+unpack-objects	A	required	cat-file	pack	1	
+verify-pack	A	required	index-pack	-	0	
+pack-objects	G	required	rev-list,index-pack	packwrite,delta,list-filter	2	
+repack	G	required	pack-objects,multi-pack-index	repack	2	
+prune-packed	G	required	cat-file	-	1	
+prune	G	required	rev-list,prune-packed	reachable	1	
+gc	G	required	repack,prune,reflog,commit-graph,pack-refs	gc	6	
+maintenance	G	required	gc	maintenance	0	
+commit-graph	G	required	rev-list	commit-graph,bloom	0	
+multi-pack-index	G	required	pack-objects	midx,bitmap	0	
+backfill	G	required	fetch	promisor	0	partial clone, used by the fleet
+fsck	A	required	rev-list,index-pack	fsck	4	
+fsck-objects	A	required	fsck	-	0	alias of fsck
+scalar	G	required	clone,maintenance	scalar	0	
+submodule--helper	I	required	clone,status	submodule	0	
+submodule	I	required	submodule--helper	submodule	15	shell helper upstream
+sh-i18n--envsubst	I	required	-	-	0	
+help	I	required	config	help	1	
+column	I	required	config	column	0	
+for-each-repo	G	required	config	-	0	
+repo	B	required	rev-parse,for-each-ref	repo-info	14	
+get-tar-commit-id	F	required	-	-	0	
+fast-export	G	conditional	log	fast-export	0	three fleet callers of fast-import to confirm
+fast-import	G	conditional	index-pack	fast-import	3	three fleet callers to confirm
+format-patch	E	conditional	log	format-patch	3	three fleet callers to confirm
+am	E	conditional	apply,commit,mailinfo	am	2	two fleet callers to confirm
+mailinfo	E	conditional	-	mailinfo	0	needed by am
+mailsplit	E	conditional	-	-	0	needed by am
+range-diff	E	conditional	log	range-diff	2	two fleet callers to confirm
+replace	D	conditional	update-ref	replace	2	two fleet callers to confirm
+sparse-checkout	C	conditional	read-tree	sparse	2	two fleet callers to confirm
+bisect	D	conditional	rev-list,checkout	bisect-cmd	4	four fleet callers to confirm
+notes	D	conditional	merge-tree,commit-tree	notes	0	no fleet caller found
+interpret-trailers	C	conditional	commit	trailer	0	no fleet caller found
+verify-commit	D	conditional	log	gpg	0	signing: no fleet caller found
+verify-tag	D	conditional	tag	gpg	1	one fleet caller to confirm
+credential-cache	F	conditional	credential	-	0	no fleet caller found
+credential-cache--daemon	F	conditional	credential-cache	-	0	no fleet caller found
+credential-store	F	conditional	credential	-	0	no fleet caller found
+daemon	F	conditional	upload-pack	daemon	0	no fleet caller found
+fsmonitor--daemon	C	conditional	status	fsmonitor	0	fleet sets core.fsmonitor=false
+filter-branch	E	conditional	-	-	1	one fleet caller to confirm
+history	E	conditional	cherry-pick	history	20	no fleet caller found: census hits are the ordinary word
+replay	E	conditional	cherry-pick	replay	0	no fleet caller found
+difftool	I	conditional	diff	-	0	no fleet caller found
+mergetool	I	conditional	merge	-	0	no fleet caller found
+bugreport	I	conditional	-	-	0	no fleet caller found
+diagnose	I	conditional	-	-	0	no fleet caller found
+format-rev	D	conditional	log	-	0	no fleet caller found
+remote-ext	F	conditional	fetch-pack	-	0	arbitrary transport; refused by default policy
+remote-fd	F	conditional	fetch-pack	-	0	arbitrary transport; refused by default policy
+request-pull	E	conditional	-	-	0	patch email
+pack-redundant	G	excluded	-	-	0	removed in Git 3.0, no fleet caller found
+pickaxe	E	excluded	-	-	0	undocumented alias of blame
+http-fetch	F	excluded	-	-	0	dumb HTTP: surface.md exclusion
+http-push	F	excluded	-	-	0	WebDAV push: surface.md exclusion
+imap-send	E	excluded	-	-	0	email sending: surface.md exclusion
+send-email	E	excluded	-	-	0	email sending: surface.md exclusion
+instaweb	I	excluded	-	-	0	Gitweb: surface.md exclusion
+gui	I	excluded	-	-	0	GUI: surface.md exclusion
+quiltimport	E	excluded	-	-	0	patch email
+archimport	I	excluded	-	-	0	Arch bridge
+cvsexportcommit	I	excluded	-	-	0	CVS bridge: surface.md exclusion
+cvsimport	I	excluded	-	-	0	CVS bridge: surface.md exclusion
+cvsserver	I	excluded	-	-	0	CVS bridge: surface.md exclusion
+svn	I	excluded	-	-	0	SVN bridge: surface.md exclusion
+p4	I	excluded	-	-	0	P4 bridge: surface.md exclusion
+remote-ftp	F	excluded	-	-	0	FTP: surface.md exclusion
+remote-ftps	F	excluded	-	-	0	FTP: surface.md exclusion
+web--browse	I	excluded	-	-	0	helper of excluded commands
+difftool--helper	I	excluded	-	-	0	helper of difftool; reopen with it

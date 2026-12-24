@@ -1,0 +1,367 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::{Command, ExitCode};
+
+use crate::grade::count_done;
+use crate::layout::{self, Layout, Profile};
+use crate::ranges;
+use crate::tables::{self, Debt, Disposition, GitCommand};
+use crate::{Args, Tables};
+
+/// A `hill/<unit>` branch, local or on origin, is the claim. There is no other state.
+fn claims() -> Result<BTreeSet<String>, String> {
+    let output = Command::new("git")
+        .args(["for-each-ref", "--format=%(refname:lstrip=-1)", "refs/heads/hill", "refs/remotes/origin/hill"])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !output.status.success() {
+        return Err("cannot list claim branches".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect())
+}
+
+/// Every lane adds a line here, so a change to them says nothing about what it affects.
+pub const INDEX_FILES: [&str; 2] = ["crates/xgit-cli/src/commands/mod.rs", "crates/xgit-core/src/lib.rs"];
+
+pub fn command_path(command: &str) -> String {
+    format!("crates/xgit-cli/src/commands/{}.rs", command.replace('-', "_"))
+}
+
+/// A module is one file, or a directory once it outgrows that.
+pub fn module_paths(module: &str) -> [String; 2] {
+    let module = module.replace('-', "_");
+    [format!("crates/xgit-core/src/{module}.rs"), format!("crates/xgit-core/src/{module}/")]
+}
+
+/// A command and everything it needs, directly or not.
+pub fn closure<'a>(tables: &'a Tables, command: &'a str) -> BTreeSet<&'a str> {
+    let mut found = BTreeSet::new();
+    let mut open = vec![command];
+    while let Some(name) = open.pop() {
+        if found.insert(name) {
+            let needs = tables.commands.get(name).map_or(&[][..], |command| &command.needs);
+            open.extend(needs.iter().map(String::as_str));
+        }
+    }
+    found
+}
+
+/// The files a lane may change. A debt unit owns the landed commands its script calls,
+/// except modules an open command claim is writing.
+pub fn owned_paths(layout: &Layout, tables: &Tables, unit: &str) -> Result<BTreeSet<String>, String> {
+    let mut owned = BTreeSet::from(["docs/provenance.tsv".to_owned()]);
+    if let Some(command) = tables.commands.get(unit) {
+        owned.insert(command_path(unit));
+        owned.extend(INDEX_FILES.map(str::to_owned));
+        owned.extend(command.modules.iter().flat_map(|module| module_paths(module)));
+        return Ok(owned);
+    }
+    if !tables.suites.contains_key(unit) {
+        return Err(format!("{unit:?} is neither a command nor a full script name"));
+    }
+    let debt = tables::load_debt(&layout.debt(Profile::Base))?;
+    let invokes = tables.baselines.get(unit).map(|b| b.invokes.clone()).unwrap_or_default();
+    for name in debt.implemented.intersection(&invokes) {
+        owned.insert(command_path(name));
+        let modules = tables.commands.get(name).map_or(&[][..], |command| &command.modules);
+        owned.extend(modules.iter().flat_map(|module| module_paths(module)));
+    }
+    for claim in claims()?.iter().filter(|claim| *claim != unit) {
+        for module in tables.commands.get(claim).map_or(&[][..], |command| &command.modules) {
+            for path in module_paths(module) {
+                owned.remove(&path);
+            }
+        }
+    }
+    Ok(owned)
+}
+
+/// Scripts named after a command are where its behavior is specified.
+pub fn home_scripts<'a>(tables: &'a Tables, command: &str) -> Vec<&'a String> {
+    tables
+        .baselines
+        .iter()
+        .filter(|(script, baseline)| {
+            let title = script.split_once('-').map_or("", |(_, title)| title);
+            let named = title.strip_prefix(command).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+            named && baseline.invokes.contains(command) && !baseline.required.is_empty()
+        })
+        .map(|(script, _)| script)
+        .collect()
+}
+
+/// Why a command cannot start yet; empty when it can.
+fn obstacles(tables: &Tables, debt: &Debt, claimed: &BTreeSet<String>, command: &GitCommand) -> Vec<String> {
+    let waiting = command.needs.iter().filter(|need| !debt.implemented.contains(*need));
+    let mut obstacles: Vec<String> = waiting.map(|need| format!("needs {need}")).collect();
+    for unit in claimed {
+        let Some(other) = tables.commands.get(unit) else { continue };
+        for module in command.modules.iter().filter(|module| other.modules.contains(module)) {
+            obstacles.push(format!("{unit} is writing module {module}"));
+        }
+    }
+    obstacles
+}
+
+pub fn next(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
+    let debt = tables::load_debt(&layout.debt(args.profile))?;
+    let claimed = claims()?;
+    let lane = |lane: char| args.lane.is_none_or(|wanted| wanted == lane);
+
+    // Debt in one lane usually has one cause, so one debt unit per lane is open at a time.
+    let busy: BTreeSet<char> =
+        claimed.iter().filter_map(|unit| Some(tables.suites.get(unit)?.lane)).collect();
+    let mut fixes: Vec<(usize, &String, char)> = debt
+        .cases
+        .iter()
+        .filter(|(script, _)| !claimed.contains(*script))
+        .filter_map(|(script, cases)| Some((cases.len(), script, tables.suites.get(script)?.lane)))
+        .filter(|(_, _, owner)| lane(*owner) && !busy.contains(owner))
+        .collect();
+    fixes.sort();
+    println!("debt: landed commands with failing cases ({} scripts)", fixes.len());
+    for (cases, script, owner) in fixes.iter().take(args.limit) {
+        println!("  {script:<46} lane {owner}  {cases:>4} cases");
+    }
+
+    let mut ready = Vec::new();
+    let mut blocked = 0;
+    for (name, command) in &tables.commands {
+        let open = command.disposition == Disposition::Required
+            && lane(command.lane)
+            && !debt.implemented.contains(name)
+            && !claimed.contains(name);
+        if !open {
+            continue;
+        }
+        if !obstacles(tables, &debt, &claimed, command).is_empty() {
+            blocked += 1;
+            continue;
+        }
+        let unlocks = tables.commands.values().filter(|other| other.needs.contains(name)).count();
+        let scripts = tables.baselines.values().filter(|b| b.invokes.contains(name)).count();
+        ready.push((std::cmp::Reverse((unlocks, scripts)), name, command));
+    }
+    ready.sort_by_key(|(rank, name, _)| (*rank, *name));
+    println!("commands: ready to implement ({}; {blocked} more wait on these or on open claims)", ready.len());
+    for (std::cmp::Reverse((unlocks, scripts)), name, command) in ready.iter().take(args.limit) {
+        println!(
+            "  {name:<24} lane {}  unlocks {unlocks:>2}  used by {scripts:>4} scripts  {}",
+            command.lane, command.note
+        );
+    }
+    println!("claimed: {}", if claimed.is_empty() { "none".into() } else { Vec::from_iter(claimed).join(" ") });
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
+    let [unit] = &args.selectors[..] else {
+        return Err("brief needs one UNIT: a command or a full script name".into());
+    };
+    let debt = tables::load_debt(&layout.debt(args.profile))?;
+    let donor = tables::load_passing(&layout.donor())?;
+    let score = |script: &String| {
+        let required = &tables.baselines[script].required;
+        format!("{:<46} {:>4} cases, donor passes {}", script, required.len(), count_done(donor.get(script), required))
+    };
+    let sources = layout.shared.join("src");
+    let existing = |label: &str, paths: Vec<String>| {
+        for path in paths {
+            let full = sources.join(&path);
+            if full.exists() {
+                println!("  {label:<22} {}", full.display());
+            }
+        }
+    };
+
+    if let Some(command) = tables.commands.get(unit) {
+        let source = unit.replace('-', "_");
+        println!("UNIT {unit}: implement `git {unit}` (lane {}) {}", command.lane, command.note);
+        for obstacle in obstacles(tables, &debt, &BTreeSet::new(), command) {
+            println!("  NOT READY: {obstacle}");
+        }
+        print_owned(layout, tables, unit)?;
+        println!("  In mod.rs and lib.rs, add only the `mod` line and the table row for this unit.");
+        println!("\nRead first:");
+        println!("  {:<22} docs/donors.md, lane {} of the mapping table", "donor engine", command.lane);
+        existing("specification", vec![format!("git/Documentation/git-{unit}.adoc")]);
+        existing("upstream behavior", vec![
+            format!("git/builtin/{unit}.c"),
+            format!("git/git-{unit}.sh"),
+            format!("git/{unit}.c"),
+        ]);
+        existing("donor, GPL CLI", vec![format!("grit-git/grit-git/src/commands/{source}.rs")]);
+        let homes = home_scripts(tables, unit);
+        println!("\nHome scripts: all required cases here must pass.");
+        for script in &homes {
+            println!("  {}", score(script));
+        }
+        if homes.is_empty() {
+            println!("  none; the scripts that call it are its specification");
+        }
+        let callers = tables.baselines.values().filter(|b| b.invokes.contains(unit)).count();
+        println!("\nInner loop:   make prefix && target/debug/conform run {}", if homes.is_empty() {
+            format!("--command {unit}")
+        } else {
+            homes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
+        });
+        println!("Acceptance:   make unit UNIT={unit}   ({callers} scripts call it)");
+    } else if let Some(suite) = tables.suites.get(unit) {
+        let failing = debt.cases.get(unit).cloned().unwrap_or_default();
+        println!("UNIT {unit}: fix the landed commands behind these failures (lane {}, {})", suite.lane, suite.row);
+        println!("  failing cases: {}", ranges::render(&failing));
+        if let Some(baseline) = tables.baselines.get(unit) {
+            let ours: Vec<&str> =
+                baseline.invokes.intersection(&debt.implemented).map(String::as_str).collect();
+            println!("  xgit commands it calls: {}", ours.join(" "));
+            println!("  {}", score(unit));
+        }
+        print_owned(layout, tables, unit)?;
+        println!("\nRead first:");
+        existing("script", vec![format!("git/t/{unit}.sh")]);
+        println!("\nInner loop:   make prefix && target/debug/conform run {unit}");
+        println!("Acceptance:   make unit UNIT={unit}   (no failing case left in {unit})");
+    } else {
+        return Err(format!("{unit:?} is neither a command nor a script"));
+    }
+    println!("Diagnose:     target/debug/conform show SCRIPT CASE   (add --subject oracle to compare)");
+    println!("Rules:        docs/hillclimb.md");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_owned(layout: &Layout, tables: &Tables, unit: &str) -> Result<(), String> {
+    println!("\nYou own, and may create or edit, only:");
+    for path in owned_paths(layout, tables, unit)? {
+        println!("  {path}");
+    }
+    Ok(())
+}
+
+pub fn status(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
+    let required: Vec<&String> = tables
+        .commands
+        .iter()
+        .filter(|(_, command)| command.disposition == Disposition::Required)
+        .map(|(name, _)| name)
+        .collect();
+    for profile in Profile::ALL {
+        let debt = tables::load_debt(&layout.debt(profile))?;
+        let landed = required.iter().filter(|name| debt.implemented.contains(**name)).count();
+        let owed: usize = debt.cases.values().map(ranges::Cases::len).sum();
+        println!(
+            "{}: commands {landed}/{} landed, debt {owed} cases in {} scripts",
+            profile.name(),
+            required.len(),
+            debt.cases.len()
+        );
+        pure_score(layout, tables, profile)?;
+    }
+    let undecided = |disposition: Disposition| disposition == Disposition::Conditional;
+    println!(
+        "undecided scope: {} commands, {} scripts",
+        tables.commands.values().filter(|c| undecided(c.disposition)).count(),
+        tables.suites.values().filter(|s| undecided(s.disposition)).count()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn pure_score(layout: &Layout, tables: &Tables, profile: Profile) -> Result<(), String> {
+    let path = layout.baseline(profile);
+    if !path.exists() {
+        println!("  no baseline for {}", layout::platform());
+        return Ok(());
+    }
+    let baselines = tables::load_baseline(&path)?;
+    let passing = tables::load_passing(&layout.passing(profile))?;
+    let mut lanes: BTreeMap<char, [usize; 4]> = BTreeMap::new();
+    for (script, baseline) in &baselines {
+        let Some(suite) = tables.suites.get(script) else { continue };
+        if suite.disposition != Disposition::Required || baseline.required.is_empty() {
+            continue;
+        }
+        let done = count_done(passing.get(script), &baseline.required);
+        for lane in [suite.lane, '*'] {
+            let row = lanes.entry(lane).or_default();
+            row[0] += done;
+            row[1] += baseline.required.len();
+            row[2] += usize::from(done == baseline.required.len());
+            row[3] += 1;
+        }
+    }
+    println!("  pure score, no oracle in reach:");
+    for (lane, [done, total, green, scripts]) in lanes {
+        let percent = 100.0 * done as f64 / total.max(1) as f64;
+        println!("  {lane}  {done:>6}/{total:<6} {percent:>5.1}%  scripts {green}/{scripts}");
+    }
+    Ok(())
+}
+
+pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
+    let mut present = BTreeSet::new();
+    for directory in [layout.oracle_tree(Profile::Base).join("t"), layout.native_tests()] {
+        let entries = std::fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+        for entry in entries {
+            let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
+            let is_script = matches!(name.as_bytes(), [b't' | b'x', b'0'..=b'9', ..]);
+            if let Some(stem) = name.strip_suffix(".sh").filter(|_| is_script) {
+                present.insert(stem.to_owned());
+            }
+        }
+    }
+    let listed: BTreeSet<String> = tables.suites.keys().cloned().collect();
+    let mut problems = Vec::new();
+    problems.extend(present.difference(&listed).map(|s| format!("{s} has no lane or disposition")));
+    problems.extend(listed.difference(&present).map(|s| format!("{s} is listed but does not exist")));
+    for (name, command) in &tables.commands {
+        for need in &command.needs {
+            match tables.commands.get(need) {
+                None => problems.push(format!("{name} needs unknown command {need}")),
+                Some(needed)
+                    if command.disposition == Disposition::Required
+                        && needed.disposition != Disposition::Required =>
+                {
+                    problems.push(format!("{name} is required but needs {need}, which is not"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    problems.extend(cycle(tables).map(|name| format!("{name} depends on itself")));
+    for profile in Profile::ALL {
+        if !layout.baseline(profile).exists() {
+            continue;
+        }
+        let baselines = tables::load_baseline(&layout.baseline(profile))?;
+        let ratchets = [
+            ("pure", tables::load_passing(&layout.passing(profile))?),
+            ("debt", tables::load_debt(&layout.debt(profile))?.cases),
+        ];
+        for (kind, ratchet) in ratchets {
+            for (script, cases) in ratchet {
+                let required = baselines.get(&script).map(|b| &b.required);
+                if required.is_none_or(|required| !cases.is_subset(required)) {
+                    problems.push(format!("{} {kind}: {script} names cases the oracle does not pass", profile.name()));
+                }
+            }
+        }
+    }
+    for problem in &problems {
+        println!("{problem}");
+    }
+    Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// A command left over after repeatedly removing those with no unresolved needs.
+fn cycle(tables: &Tables) -> Option<&String> {
+    let mut resolved: BTreeSet<&String> = BTreeSet::new();
+    loop {
+        let before = resolved.len();
+        for (name, command) in &tables.commands {
+            if command.needs.iter().all(|need| resolved.contains(need) || !tables.commands.contains_key(need)) {
+                resolved.insert(name);
+            }
+        }
+        if resolved.len() == before {
+            return tables.commands.keys().find(|name| !resolved.contains(name));
+        }
+    }
+}
