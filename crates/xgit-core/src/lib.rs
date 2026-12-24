@@ -29,6 +29,7 @@ pub mod quote;
 pub mod reflog;
 pub mod refs;
 pub mod refname;
+pub mod reftable;
 pub mod repository;
 pub mod stripspace;
 pub mod tree;
