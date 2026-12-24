@@ -18,7 +18,7 @@ convert	convert.c	crlf.rs filter_process.rs commit_encoding.rs	line endings, ide
 attributes	attr.c	attributes.rs	which gitattributes a path has
 mailmap	mailmap.c	mailmap.rs	mapping author names and addresses
 refname	refs.c	check_ref_format/	check-ref-format rules
-url	url.c urlmatch.c	url_rewrite.rs	parsing, decoding and matching URLs
+url	url.c urlmatch.c	-	parsing, decoding and matching URLs
 config	config.c	config/	reading, locking and rewriting config files
 regex	compat/regex/	diff/posix_ere.rs	POSIX basic and extended regular expressions, for every option that takes one
 color	color.c	-	color names, escapes and when to use them
@@ -101,7 +101,7 @@ shallow	shallow.c	shallow.rs serve/shallow_upload.rs	shallow and unshallow bound
 fetch-pack	fetch-pack.c connected.c	fetch.rs connectivity.rs	requesting and receiving packs
 negotiator	fetch-negotiator.c negotiator/	fetch_negotiator.rs	have/want strategies
 fetch	builtin/fetch.c	fetch.rs fetch_head.rs fetch_request.rs	updating refs from remotes
-remote	remote.c builtin/remote.c	remote/	remote configuration and tracking
+remote	remote.c builtin/remote.c	remote/ url_rewrite.rs	remote configuration, tracking and insteadOf rewriting
 clone	builtin/clone.c bundle-uri.c	clone.rs bundle_uri.rs	clone
 pull	builtin/pull.c	porcelain/pull.rs	pull
 receive-pack	builtin/receive-pack.c	receive_pack.rs serve/receive_pack.rs	accepting pushes
