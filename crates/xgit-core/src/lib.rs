@@ -5,6 +5,7 @@
 //! of temporary files a signal must remove.
 
 pub mod attributes;
+pub mod commit_object;
 pub mod config;
 pub mod convert;
 pub mod date;
