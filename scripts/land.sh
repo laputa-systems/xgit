@@ -39,13 +39,14 @@ make -s test lint prefix
 target/debug/conform unit "$unit" --accept "$@"
 
 git add conformance/debt
+score=$(target/debug/conform status)
 kind=feat
 case $unit in
 t[0-9]*) kind=fix ;;
 esac
 {
 	printf '%s(units): land %s\n\n' "$kind" "$unit"
-	target/debug/conform status | sed -n '1p'
+	printf '%s\n' "$score" | sed -n '1p'
 	if [ -n "${TRAILER:-}" ]; then
 		printf '\n%s\n' "$TRAILER"
 	fi

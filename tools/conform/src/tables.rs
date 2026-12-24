@@ -59,7 +59,7 @@ pub fn load_commands(path: &Path) -> Result<GitCommands, String> {
     Ok(commands)
 }
 
-fn parse_lane(text: &str) -> Result<char, String> {
+pub fn parse_lane(text: &str) -> Result<char, String> {
     let mut letters = text.chars();
     match (letters.next(), letters.next()) {
         (Some(lane), None) => Ok(lane),
@@ -217,7 +217,10 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    let partial = path.with_extension("tsv.partial");
+    std::fs::write(&partial, text)
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn read(path: &Path) -> Result<String, String> {

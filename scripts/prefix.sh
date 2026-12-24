@@ -13,7 +13,8 @@ ln -s ../../bin/git "$prefix/libexec/git-core/git"
 for name in git-receive-pack git-upload-archive git-upload-pack; do
 	ln -s git "$prefix/bin/$name"
 done
-for command in $("$prefix/bin/git" --list-cmds=builtins); do
+commands=$("$prefix/bin/git" --list-cmds=builtins)
+for command in $commands; do
 	case $command in
 	http-backend | merge-octopus | merge-one-file | merge-resolve | remote-http | remote-https | shell | submodule | submodule--helper)
 		ln -s git "$prefix/libexec/git-core/git-$command"

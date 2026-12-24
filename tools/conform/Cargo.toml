@@ -6,5 +6,8 @@ license = "GPL-2.0-only"
 publish = false
 description = "Runs the pinned upstream Git test suite against xgit and ratchets the result"
 
+[dependencies]
+signal-hook.workspace = true
+
 [lints.rust]
 unsafe_code = "deny"

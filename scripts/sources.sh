@@ -11,10 +11,12 @@ lock=$root/sources.lock.json
 for name in "$@"; do
 	case $name in
 	git | git-next) query='.upstream | "\(.repository) \(.commit)"' ;;
-	*) query=".donors[] | select(.name == \"$name\") | \"https://github.com/\(.repo) \(.commit)\"" ;;
+	*) query='.donors[] | select(.name == $name) | "https://github.com/\(.repo) \(.commit)"' ;;
 	esac
-	pin=$(jaq -r "$query" "$lock")
-	[ -n "$pin" ] || { echo "sources: $name is not in sources.lock.json" >&2; exit 1; }
+	pin=$(jaq -er --arg name "$name" "$query" "$lock") || {
+		echo "sources: $name is not in sources.lock.json" >&2
+		exit 1
+	}
 	url=${pin% *}
 	commit=${pin#* }
 	tree=$shared/src/$name

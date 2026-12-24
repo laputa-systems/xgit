@@ -108,10 +108,16 @@ impl Tables {
 }
 
 fn main() -> ExitCode {
-    let mut raw = std::env::args().skip(1);
+    let raw: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect();
+    let mut raw = raw.unwrap_or_else(|bad| vec![format!("--{}", bad.display())]).into_iter();
     let command = raw.next().unwrap_or_default();
+    if ["-h", "--help", "help"].contains(&command.as_str()) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let result = parse(raw).and_then(|mut args| {
         let layout = Layout::discover()?;
+        runner::stop_on_signals(&layout)?;
         let tables = Tables::load(&layout, args.profile)?;
         match command.as_str() {
             "next" => plan::next(&layout, &tables, &args),
@@ -125,7 +131,7 @@ fn main() -> ExitCode {
             "baseline" => grade::baseline(&layout, tables, &args),
             "show" => diagnose::show(&layout, &tables, &args),
             "blockers" => diagnose::blockers(&layout, &tables, &args),
-            _ => Err(USAGE.to_owned()),
+            other => Err(format!("unknown command {other:?}\n{USAGE}")),
         }
     });
     match result {
@@ -151,13 +157,20 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         selectors: Vec::new(),
     };
     while let Some(arg) = raw.next() {
-        let mut value = || raw.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
+        let (name, attached) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        if attached.is_some() && ["--pure", "--allow-debt", "--accept"].contains(&name) {
+            return Err(format!("{name} takes no value"));
+        }
+        let mut value = || attached.clone().or_else(|| raw.next()).ok_or_else(|| format!("{name} needs a value"));
+        match name {
             "--profile" => args.profile = Profile::parse(&value()?)?,
             "--subject" => args.subject = Some(value()?),
             "--pure" => args.pure = true,
             "--command" => args.commands.push(value()?),
-            "--lane" => args.lane = value()?.chars().next(),
+            "--lane" => args.lane = Some(tables::parse_lane(&value()?)?),
             "--allow-debt" => args.allow_debt = true,
             "--accept" => args.accept = true,
             "-j" => args.jobs = value()?.parse().map_err(|_| "-j needs a number")?,
