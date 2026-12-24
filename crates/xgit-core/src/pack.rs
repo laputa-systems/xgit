@@ -303,19 +303,22 @@ impl Pack {
     }
 
     fn kind(&self, file: &File, start: u64, elsewhere: Elsewhere<'_>) -> Result<ObjectKind> {
+        let mut deltas: Vec<(u64, Entry)> = Vec::new();
         let mut visited = HashSet::new();
         let mut offset = start;
         loop {
             let step = self.entry(file, offset).and_then(|entry| match entry.kind {
-                EntryKind::Object(kind) => Ok((Some(kind), offset)),
-                kind if visited.insert(offset) => Ok((None, self.base(offset, kind)?.unwrap_or(offset))),
+                EntryKind::Object(_) => Ok((entry, offset)),
+                kind if visited.insert(offset) => Ok((entry, self.base(offset, kind)?.unwrap_or(offset))),
                 _ => Err(self.cycle(offset)),
             });
             match step {
-                Ok((Some(kind), _)) => return Ok(kind),
-                Ok((None, base)) => offset = base,
-                Err(problem) if offset == start => return Err(problem),
-                Err(problem) => return Ok(self.recover(offset, problem, elsewhere)?.kind),
+                Ok((Entry { kind: EntryKind::Object(kind), .. }, _)) => return Ok(kind),
+                Ok((entry, base)) => {
+                    deltas.push((offset, entry));
+                    offset = base;
+                }
+                Err(problem) => return Ok(self.recover(&mut deltas, offset, problem, elsewhere)?.kind),
             }
         }
     }
@@ -343,8 +346,7 @@ impl Pack {
                     deltas.push((offset, entry));
                     offset = base;
                 }
-                Err(problem) if offset == start => return Err(problem),
-                Err(problem) => break self.recover(offset, problem, elsewhere)?,
+                Err(problem) => break self.recover(&mut deltas, offset, problem, elsewhere)?,
             }
         };
         while let Some((offset, entry)) = deltas.pop() {
@@ -353,15 +355,35 @@ impl Pack {
                 .and_then(|delta| apply_delta(&object.data, &delta));
             object = match applied {
                 Ok(data) => Object { kind: object.kind, data },
-                Err(problem) if offset == start => return Err(problem),
-                Err(problem) => self.recover(offset, problem, elsewhere)?,
+                Err(problem) => self.recover(&mut deltas, offset, problem, elsewhere)?,
             };
         }
         Ok(object)
     }
 
-    /// Replaces the delta base at `offset`, which this pack cannot give, by another copy.
-    fn recover(&self, offset: u64, problem: Error, elsewhere: Elsewhere<'_>) -> Result<Object> {
+    /// Finds another copy of the object at `offset`, which this pack cannot give, or else of
+    /// the nearest object in `deltas` that builds on it. Leaves the deltas still to apply.
+    /// The object the caller asked for is at the bottom of the chain and is not replaced.
+    fn recover(
+        &self,
+        deltas: &mut Vec<(u64, Entry)>,
+        mut offset: u64,
+        mut problem: Error,
+        elsewhere: Elsewhere<'_>,
+    ) -> Result<Object> {
+        while !deltas.is_empty() {
+            match self.replace(offset, problem, elsewhere) {
+                Err(next @ Error::Failed { .. }) => problem = next,
+                done => return done,
+            }
+            if let Some((above, _)) = deltas.pop() {
+                offset = above;
+            }
+        }
+        Err(problem)
+    }
+
+    fn replace(&self, offset: u64, problem: Error, elsewhere: Elsewhere<'_>) -> Result<Object> {
         if !matches!(problem, Error::Failed { .. }) {
             return Err(problem);
         }

@@ -260,6 +260,37 @@ fn a_missing_or_damaged_base_is_taken_from_elsewhere() {
 }
 
 #[test]
+fn the_nearest_copy_on_a_damaged_chain_is_used() {
+    let hash = HashKind::Sha1;
+    let scratch = Scratch::new("pack-climb");
+    let texts = [&b"base text"[..], b"base text, more", b"base text, more, most"];
+    let ids = texts.map(|text| blob(hash, text));
+    let (whole, offsets) = body(&[
+        Packed::Plain(ObjectKind::Blob, texts[0]),
+        Packed::Offset(0, append(texts[0], b", more")),
+        Packed::Offset(1, append(texts[1], b", most")),
+    ]);
+    let located: Vec<_> = ids.into_iter().zip(offsets.iter().copied()).collect();
+    let middle = |oid: &Oid| {
+        Ok((*oid == ids[1]).then(|| Object { kind: ObjectKind::Blob, data: texts[1].to_vec() }))
+    };
+    for damaged in [0, 1] {
+        let mut data = whole.clone();
+        let at = usize::try_from(offsets[damaged]).unwrap();
+        data[at] &= 0x8f;
+        let path = write_raw(scratch.path(), "climb", hash, data, &located);
+        let pack = open(&path, hash);
+        let top = pack.index().find(&ids[2]).unwrap();
+        let info = Info { kind: ObjectKind::Blob, size: texts[2].len() as u64 };
+        assert_eq!(pack.info(top, &middle), Ok(info), "{damaged}");
+        let pack = open(&path, hash);
+        let object = Object { kind: ObjectKind::Blob, data: texts[2].to_vec() };
+        assert_eq!(pack.read(top, &middle), Ok(object), "{damaged}");
+        assert!(matches!(open(&path, hash).read(top, &nowhere), Err(ReadError::Corrupt(_))), "{damaged}");
+    }
+}
+
+#[test]
 fn a_pack_that_does_not_belong_to_its_index_is_not_read() {
     let hash = HashKind::Sha1;
     let scratch = Scratch::new("pack-header");
