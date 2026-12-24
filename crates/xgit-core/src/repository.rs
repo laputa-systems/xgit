@@ -10,7 +10,7 @@ use crate::environment::Environment;
 use crate::error::message;
 use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
-use crate::{Error, Result};
+use crate::{Error, Result, quote};
 
 /// The longest `.git` file upstream accepts.
 const MAX_GITFILE_LEN: u64 = 1 << 20;
@@ -158,7 +158,9 @@ impl Repository {
             let dot_git = candidate.join(".git");
             if let Some(git_dir) = read_dot_git(environment, &dot_git)? {
                 let gitfile = (git_dir != dot_git).then_some(dot_git.as_path());
-                check_ownership(environment, gitfile, Some(candidate), &git_dir)?;
+                if let Some(refusal) = ownership_refusal(environment, gitfile, Some(candidate), &git_dir)? {
+                    return Ok(Search::NotFound(refusal));
+                }
                 let name = match gitfile {
                     Some(_) => fs::canonicalize(&git_dir).map_err(|e| Error::io("Invalid path", &git_dir, &e))?,
                     None => PathBuf::from(".git"),
@@ -172,8 +174,13 @@ impl Repository {
                 }));
             }
             if is_git_directory(environment, candidate) {
-                check_bare_allowed(environment, candidate)?;
-                check_ownership(environment, None, None, candidate)?;
+                let refusal = match bare_refusal(environment, candidate)? {
+                    None => ownership_refusal(environment, None, None, candidate)?,
+                    refusal => refusal,
+                };
+                if let Some(refusal) = refusal {
+                    return Ok(Search::NotFound(refusal));
+                }
                 return Ok(Search::Found(Location {
                     git_dir: candidate.to_owned(),
                     name: PathBuf::from("."),
@@ -708,7 +715,8 @@ fn ceiling(environment: &Environment, directory: &Path) -> Option<PathBuf> {
         .max_by_key(|entry| entry.components().count())
 }
 
-fn check_bare_allowed(environment: &Environment, path: &Path) -> Result<()> {
+/// Why a bare repository that was found, not named, may not be used.
+fn bare_refusal(environment: &Environment, path: &Path) -> Result<Option<Error>> {
     let config = Config::load_protected(environment)?;
     let policy = config.string("safe.barerepository")?.unwrap_or(b"all");
     let bytes = path.as_os_str().as_bytes();
@@ -717,13 +725,13 @@ fn check_bare_allowed(environment: &Environment, path: &Path) -> Result<()> {
         || contains(b"/.git/worktrees/")
         || contains(b"/.git/modules/");
     match policy {
-        b"all" => Ok(()),
-        b"explicit" if belongs_to_work_tree => Ok(()),
-        b"explicit" => Err(Error::Fatal(message([
+        b"all" => Ok(None),
+        b"explicit" if belongs_to_work_tree => Ok(None),
+        b"explicit" => Ok(Some(Error::Fatal(message([
             &"cannot use bare repository '" as _,
             &path as _,
             &"' (safe.bareRepository is 'explicit')" as _,
-        ]))),
+        ])))),
         _ => Err(Error::Fatal(message([
             &"invalid value for 'safe.bareRepository': '" as _,
             &policy as _,
@@ -733,16 +741,16 @@ fn check_bare_allowed(environment: &Environment, path: &Path) -> Result<()> {
 }
 
 /// Refuses a repository another user could have planted, unless `safe.directory` allows it.
-fn check_ownership(
+fn ownership_refusal(
     environment: &Environment,
     gitfile: Option<&Path>,
     work_tree: Option<&Path>,
     git_dir: &Path,
-) -> Result<()> {
+) -> Result<Option<Error>> {
     let pretend_foreign = environment.flag("GIT_TEST_ASSUME_DIFFERENT_OWNER", false)?;
     let paths = [gitfile, work_tree, Some(git_dir)];
     if !pretend_foreign && paths.into_iter().flatten().all(|path| is_owned(environment, path)) {
-        return Ok(());
+        return Ok(None);
     }
     let named = work_tree.unwrap_or(git_dir);
     let target = fs::canonicalize(named).unwrap_or_else(|_| named.to_owned());
@@ -756,15 +764,17 @@ fn check_ownership(
         };
     }
     if allowed {
-        return Ok(());
+        return Ok(None);
     }
+    let mut word = Vec::new();
+    quote::shell_if_needed(target.as_os_str().as_bytes(), &mut word);
     let target = target.as_path();
-    Err(Error::Fatal(message([
+    Ok(Some(Error::Fatal(message([
         &"detected dubious ownership in repository at '" as _,
         &target as _,
         &"'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory " as _,
-        &target as _,
-    ])))
+        &word as _,
+    ]))))
 }
 
 fn allows(entry: &Path, target: &Path) -> bool {
@@ -941,8 +951,10 @@ mod tests {
 
         let mut environment = isolated();
         environment.set("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
-        let refused = Repository::discover(&environment, &fixture.path("work")).unwrap_err();
-        assert!(matches!(refused, Error::Fatal(text) if text.starts_with(b"detected dubious ownership")));
+        let refused = Repository::discover(&environment, &fixture.path("work")).unwrap();
+        assert!(matches!(refused, Discovery::NotFound(Error::Fatal(text)) if text.starts_with(b"detected dubious ownership")));
+        let for_config = RepositoryForConfig::discover(&environment, &fixture.path("work"), &Notices::default());
+        assert!(for_config.unwrap().is_none());
         environment.push_config(b"safe.directory", Some(fixture.path("work").as_os_str().as_bytes()));
         found(&environment, &fixture.path("work"));
     }

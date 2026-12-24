@@ -11,6 +11,17 @@ pub fn shell(text: &[u8], out: &mut Vec<u8>) {
     out.push(b'\'');
 }
 
+/// Appends `text` as one shell word, quoted only if it needs to be. Upstream
+/// `sq_quote_buf_pretty`.
+pub fn shell_if_needed(text: &[u8], out: &mut Vec<u8>) {
+    let is_plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"+,-./:=@_^".contains(byte);
+    if !text.is_empty() && text.iter().all(is_plain) {
+        out.extend_from_slice(text);
+    } else {
+        shell(text, out);
+    }
+}
+
 /// Reads one word written by [`shell`] and returns it with the text after it.
 pub fn shell_unquote(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut rest = text.strip_prefix(b"'")?;

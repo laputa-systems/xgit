@@ -100,19 +100,9 @@ pub fn missing_value(notices: &Notices, argument: &OsStr) -> Error {
     let Some((name, value)) = split else { return misuse(problem) };
     notices.error(problem);
     let mut hint = b"did you mean:\n\n\tgit config set ".to_vec();
-    quote_if_needed(name, &mut hint);
+    quote::shell_if_needed(name, &mut hint);
     hint.push(b' ');
-    quote_if_needed(value, &mut hint);
+    quote::shell_if_needed(value, &mut hint);
     notices.hint(hint);
     Error::Status(129)
-}
-
-/// Upstream `sq_quote_buf_pretty`.
-fn quote_if_needed(text: &[u8], out: &mut Vec<u8>) {
-    let is_plain = |&byte: &u8| byte.is_ascii_alphanumeric() || b"+,-./:=@_^".contains(&byte);
-    if !text.is_empty() && text.iter().all(is_plain) {
-        out.extend_from_slice(text);
-    } else {
-        quote::shell(text, out);
-    }
 }

@@ -7,10 +7,10 @@ use std::os::unix::ffi::OsStrExt as _;
 use super::session_id::local_timestamp;
 use super::thread::MAX_NAME;
 use super::{
-    Event, Origin, Region, RepositoryId, Value, append, append_word, append_words, exec_error, pid_number,
+    Event, Origin, Region, RepositoryId, Value, append, append_words, exec_error, pid_number,
     scope_name, seconds,
 };
-use crate::VERSION;
+use crate::{VERSION, quote};
 
 const SOURCE_WIDTH: usize = 28;
 const EVENT_WIDTH: usize = 12;
@@ -133,7 +133,7 @@ fn describe<'a>(event: &Event<'a>, out: &mut Vec<u8>) -> Columns<'a> {
             }
             if let Some(directory) = command.directory {
                 out.extend_from_slice(b" cd:");
-                append_word(directory.as_os_str().as_bytes(), out);
+                quote::shell_if_needed(directory.as_os_str().as_bytes(), out);
             }
             out.extend_from_slice(b" argv:[");
             if command.git {
@@ -183,7 +183,7 @@ fn describe<'a>(event: &Event<'a>, out: &mut Vec<u8>) -> Columns<'a> {
         }
         Event::Repository { id, root } => {
             out.extend_from_slice(b"worktree:");
-            append_word(root.as_os_str().as_bytes(), out);
+            quote::shell_if_needed(root.as_os_str().as_bytes(), out);
             Columns { repository: Some(*id), ..Columns::new("def_repo") }
         }
         Event::RegionEnter { elapsed, region } => {

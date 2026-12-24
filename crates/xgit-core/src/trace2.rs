@@ -763,17 +763,7 @@ fn append_words(words: &[Cow<'_, [u8]>], out: &mut Vec<u8>) {
         if index > 0 {
             out.push(b' ');
         }
-        append_word(word, out);
-    }
-}
-
-/// Upstream `sq_quote_buf_pretty`.
-fn append_word(word: &[u8], out: &mut Vec<u8>) {
-    let plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"+,-./:=@_^".contains(byte);
-    if !word.is_empty() && word.iter().all(plain) {
-        out.extend_from_slice(word);
-    } else {
-        quote::shell(word, out);
+        quote::shell_if_needed(word, out);
     }
 }
 

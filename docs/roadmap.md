@@ -15,9 +15,9 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, and the events of index reading, fsync and packed refs.
 - Reftable: reading, transactions and compaction work. Left are its fsck, migration between formats, and rejecting single refs of a batch.
 - Index features that callers need and xgit refuses before it writes: split and sparse index, the untracked cache, the file system monitor, and the `post-index-change` hook.
-- Configuration: one reader serves every command. Left are the pager of `git config`, and `git config` in a repository of doubtful ownership, where xgit refuses the very `safe.directory` command that it recommends.
+- Configuration: one reader serves every command. Left is the pager of `git config`.
 - Hooks: `xgit_core::hooks` finds them and refuses; nothing runs them yet.
-- Long-running filter processes and conversion to the worktree form: t0021-conversion, then t8010-cat-file-filters.
+- Conversion: `xgit_core::convert` works in both directions, with filter processes, and `xgit_core::run_command` and `pktline` serve later commands. Left are `cat-file --filters` (t8010-cat-file-filters), attributes that exist only in the index, streaming filters, and the warnings of `attributes`.
 - `extensions.submodulePathConfig` (t7425 7): xgit refuses such repositories.
 - Objects that only a `multi-pack-index` covers, and its checks for damaged offsets (t5319 87 and 96). Packs with their own `.idx` work.
 - A running `cat-file --batch` does not notice alternates added after it started (t1006 424).

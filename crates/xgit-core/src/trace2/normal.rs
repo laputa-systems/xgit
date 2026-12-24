@@ -3,8 +3,8 @@
 use std::os::unix::ffi::OsStrExt as _;
 
 use super::session_id::local_timestamp;
-use super::{Event, Origin, append, append_word, append_words, exec_error, pid_number, scope_name, seconds};
-use crate::VERSION;
+use super::{Event, Origin, append, append_words, exec_error, pid_number, scope_name, seconds};
+use crate::{VERSION, quote};
 
 /// Where the text begins after the time and the source line.
 const TEXT_COLUMN: usize = 50;
@@ -60,7 +60,7 @@ fn text(event: &Event<'_>, out: &mut Vec<u8>) -> Option<()> {
             append(out, format_args!("child_start[{id}]"));
             if let Some(directory) = command.directory {
                 out.extend_from_slice(b" cd ");
-                append_word(directory.as_os_str().as_bytes(), out);
+                quote::shell_if_needed(directory.as_os_str().as_bytes(), out);
                 out.push(b';');
             }
             out.push(b' ');
@@ -101,7 +101,7 @@ fn text(event: &Event<'_>, out: &mut Vec<u8>) -> Option<()> {
         }
         Event::Repository { root, .. } => {
             out.extend_from_slice(b"worktree ");
-            append_word(root.as_os_str().as_bytes(), out);
+            quote::shell_if_needed(root.as_os_str().as_bytes(), out);
         }
         Event::Printf { message, .. } => out.extend_from_slice(message),
         Event::Timer { timer, times, last } => append(
