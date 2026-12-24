@@ -32,6 +32,38 @@ pub fn module_paths(module: &str) -> [String; 2] {
     [format!("crates/xgit-core/src/{module}.rs"), format!("crates/xgit-core/src/{module}/")]
 }
 
+/// What nobody else may write while `unit` is claimed.
+fn exclusive<'a>(tables: &'a Tables, unit: &str) -> &'a [String] {
+    match (tables.commands.get(unit), tables.suites.get(unit)) {
+        (Some(command), _) => &command.modules,
+        (None, Some(suite)) => &suite.owns,
+        (None, None) => &[],
+    }
+}
+
+/// The modules a unit may write, and other files that its row names by path. A script unit
+/// has the modules of the landed commands it calls, except those of other claims.
+fn writable<'a>(
+    tables: &'a Tables,
+    debt: &Debt,
+    claimed: &BTreeSet<String>,
+    unit: &str,
+) -> BTreeSet<&'a String> {
+    let mut names: BTreeSet<&String> = exclusive(tables, unit).iter().collect();
+    if tables.commands.contains_key(unit) {
+        return names;
+    }
+    let invokes = tables.baselines.get(unit).map(|b| b.invokes.clone()).unwrap_or_default();
+    let commands = debt.implemented.intersection(&invokes).filter_map(|name| tables.commands.get(name));
+    names.extend(commands.flat_map(|command| &command.modules));
+    for claim in claimed.iter().filter(|claim| *claim != unit) {
+        for name in exclusive(tables, claim) {
+            names.remove(name);
+        }
+    }
+    names
+}
+
 /// A command and everything it needs, directly or not.
 pub fn closure<'a>(tables: &'a Tables, command: &'a str) -> BTreeSet<&'a str> {
     let mut found = BTreeSet::new();
@@ -45,31 +77,26 @@ pub fn closure<'a>(tables: &'a Tables, command: &'a str) -> BTreeSet<&'a str> {
     found
 }
 
-/// The files a lane may change. A debt unit owns the landed commands its script calls,
-/// except modules an open command claim is writing.
+/// The files a lane may change. A script unit also owns the landed commands its script calls.
 pub fn owned_paths(layout: &Layout, tables: &Tables, unit: &str) -> Result<BTreeSet<String>, String> {
     let mut owned = BTreeSet::from(["docs/provenance.tsv".to_owned()]);
-    if let Some(command) = tables.commands.get(unit) {
+    let debt = tables::load_debt(&layout.debt(Profile::Base))?;
+    if tables.commands.contains_key(unit) {
         owned.insert(command_path(unit));
-        owned.extend(INDEX_FILES.map(str::to_owned));
-        owned.extend(command.modules.iter().flat_map(|module| module_paths(module)));
-        return Ok(owned);
-    }
-    if !tables.suites.contains_key(unit) {
+    } else if tables.suites.contains_key(unit) {
+        let invokes = tables.baselines.get(unit).map(|b| b.invokes.clone()).unwrap_or_default();
+        owned.extend(debt.implemented.intersection(&invokes).map(|name| command_path(name)));
+    } else {
         return Err(format!("{unit:?} is neither a command nor a full script name"));
     }
-    let debt = tables::load_debt(&layout.debt(Profile::Base))?;
-    let invokes = tables.baselines.get(unit).map(|b| b.invokes.clone()).unwrap_or_default();
-    for name in debt.implemented.intersection(&invokes) {
-        owned.insert(command_path(name));
-        let modules = tables.commands.get(name).map_or(&[][..], |command| &command.modules);
-        owned.extend(modules.iter().flat_map(|module| module_paths(module)));
+    if tables.commands.contains_key(unit) || !exclusive(tables, unit).is_empty() {
+        owned.extend(INDEX_FILES.map(str::to_owned));
     }
-    for claim in claims()?.iter().filter(|claim| *claim != unit) {
-        for module in tables.commands.get(claim).map_or(&[][..], |command| &command.modules) {
-            for path in module_paths(module) {
-                owned.remove(&path);
-            }
+    for name in writable(tables, &debt, &claims()?, unit) {
+        if name.contains('/') {
+            owned.insert(name.clone());
+        } else {
+            owned.extend(module_paths(name));
         }
     }
     Ok(owned)
@@ -94,8 +121,7 @@ fn obstacles(tables: &Tables, debt: &Debt, claimed: &BTreeSet<String>, command: 
     let waiting = command.needs.iter().filter(|need| !debt.implemented.contains(*need));
     let mut obstacles: Vec<String> = waiting.map(|need| format!("needs {need}")).collect();
     for unit in claimed {
-        let Some(other) = tables.commands.get(unit) else { continue };
-        for module in command.modules.iter().filter(|module| other.modules.contains(module)) {
+        for module in command.modules.iter().filter(|module| exclusive(tables, unit).contains(module)) {
             obstacles.push(format!("{unit} is writing module {module}"));
         }
     }
@@ -110,12 +136,19 @@ pub fn next(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, S
     // Debt in one lane usually has one cause, so one debt unit per lane is open at a time.
     let busy: BTreeSet<char> =
         claimed.iter().filter_map(|unit| Some(tables.suites.get(unit)?.lane)).collect();
+    let writing: BTreeSet<&String> = claimed
+        .iter()
+        .filter(|unit| tables.suites.contains_key(*unit))
+        .flat_map(|unit| writable(tables, &debt, &claimed, unit))
+        .collect();
     let mut fixes: Vec<(usize, &String, char)> = debt
         .cases
         .iter()
         .filter(|(script, _)| !claimed.contains(*script))
         .filter_map(|(script, cases)| Some((cases.len(), script, tables.suites.get(script)?.lane)))
-        .filter(|(_, _, owner)| lane(*owner) && !busy.contains(owner))
+        .filter(|(_, script, owner)| {
+            lane(*owner) && !busy.contains(owner) && writable(tables, &debt, &claimed, script).is_disjoint(&writing)
+        })
         .collect();
     fixes.sort();
     println!("debt: landed commands with failing cases ({} scripts)", fixes.len());
@@ -182,7 +215,7 @@ pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
         }
         print_owned(layout, tables, unit)?;
         println!("  In mod.rs and lib.rs, add only the `mod` line and the table row for this unit.");
-        print_modules(layout, tables, command);
+        print_modules(layout, tables, &command.modules.iter().collect());
         println!("\nRead first:");
         existing("specification", vec![format!("git/Documentation/git-{unit}.adoc")]);
         existing("upstream behavior", vec![
@@ -217,6 +250,7 @@ pub fn brief(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
             println!("  {}", score(unit));
         }
         print_owned(layout, tables, unit)?;
+        print_modules(layout, tables, &writable(tables, &debt, &claims()?, unit));
         println!("\nRead first:");
         existing("script", vec![format!("git/t/{unit}.sh")]);
         println!("\nInner loop:   make prefix && target/debug/conform run {unit}");
@@ -255,14 +289,13 @@ pub fn scope(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
 }
 
 /// The modules this unit builds, and the ones already there to call.
-fn print_modules(layout: &Layout, tables: &Tables, command: &GitCommand) {
+fn print_modules(layout: &Layout, tables: &Tables, owned: &BTreeSet<&String>) {
     let written = |module: &str| {
         module_paths(module).into_iter().find(|path| layout.worktree.join(path).exists())
     };
     println!("\nModules you own. Later units call and extend them, so whatever part you write behaves exactly as upstream");
     println!("or refuses; no approximations. Shared concepts go here, not in the command file:");
-    for name in &command.modules {
-        let module = &tables.modules[name];
+    for (name, module) in tables.modules.iter().filter(|(name, _)| owned.contains(name)) {
         let state = if written(name).is_some() { "extend" } else { "create" };
         println!("  {state} {name}: {}", module.holds);
         for path in &module.upstream {
@@ -273,7 +306,7 @@ fn print_modules(layout: &Layout, tables: &Tables, command: &GitCommand) {
         }
     }
     println!("\nModules already written. Call them; never write your own version:");
-    for (name, module) in tables.modules.iter().filter(|(name, _)| !command.modules.contains(name)) {
+    for (name, module) in tables.modules.iter().filter(|(name, _)| !owned.contains(name)) {
         if let Some(path) = written(name) {
             println!("  {path}: {}", module.holds);
         }
@@ -408,13 +441,15 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
 
 fn module_problems(layout: &Layout, tables: &Tables) -> Vec<String> {
     let mut problems = Vec::new();
-    let owned: BTreeSet<&String> = tables.commands.values().flat_map(|command| &command.modules).collect();
+    let by_scripts = tables.suites.values().flat_map(|suite| &suite.owns).filter(|name| !name.contains('/'));
+    let owned: BTreeSet<&String> =
+        tables.commands.values().flat_map(|command| &command.modules).chain(by_scripts).collect();
     problems.extend(
         owned.iter().filter(|name| !tables.modules.contains_key(**name)).map(|name| format!("module {name} is not in modules.tsv")),
     );
     for (name, module) in &tables.modules {
         if !owned.contains(name) {
-            problems.push(format!("no command writes module {name}"));
+            problems.push(format!("no unit writes module {name}"));
         }
         for (root, paths) in [("git", &module.upstream), ("grit/grit-lib/src", &module.donor)] {
             for path in paths.iter().filter(|path| !layout.shared.join("src").join(root).join(path).exists()) {

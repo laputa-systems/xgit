@@ -93,8 +93,9 @@ impl Store {
     }
 
     pub(super) fn known(&self) -> ReadResult<Vec<Rc<Slot>>> {
-        if !self.scanned.replace(true) {
+        if !self.scanned.get() {
             self.scan()?;
+            self.scanned.set(true);
         }
         Ok(self.packs.borrow().clone())
     }

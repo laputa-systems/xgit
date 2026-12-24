@@ -24,6 +24,8 @@ regex	compat/regex/	diff/posix_ere.rs	POSIX basic and extended regular expressio
 color	color.c	-	color names, escapes and when to use them
 ident	ident.c	ident.rs ident_config.rs ident_resolve.rs	author and committer identity
 date	date.c	git_date/	parsing and printing dates, exact and approximate
+trace2	trace2.c trace2/	-	trace2 events, regions, timers and counters in the normal, perf and event formats
+compat-object	object-file-convert.c loose.c	-	extensions.compatObjectFormat: mapping ids between the two hashes and converting objects
 repo	setup.c	repo.rs init_filesystem.rs	creating and reinitializing repositories
 template	setup.c	-	copying init templates
 fsck-object	fsck.c	fsck_standalone.rs fsck_msg_policy.rs	content checks shared by mktag, fsck and transfer.fsckObjects

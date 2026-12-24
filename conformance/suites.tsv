@@ -1,11 +1,11 @@
-# script	lane	surface-row	disposition	reason
+# script	lane	surface-row	disposition	reason	owns
 t0000-basic	I	S01	required	
 t0001-init	B	S02	required	
 t0002-gitfile	B	S01	required	
 t0003-attributes	C	S07	required	
 t0004-unwritable	I	S01	required	
 t0005-signals	I	S01	required	
-t0006-date	D	S06	required	
+t0006-date	D	S06	required		date
 t0007-git-var	B	S02	required	
 t0008-ignores	C	S07	required	
 t0009-git-dir-validation	B	S01	required	
@@ -61,9 +61,9 @@ t0202-gettext-perl	I	S18	excluded	Perl runtime and email sending: surface.md exc
 t0203-gettext-setlocale-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
 t0204-gettext-reencode-sanity	I	S18	excluded	gettext and localization: surface.md exclusion
 t0210-trace2-normal	I	S01	required	
-t0211-trace2-perf	I	S01	required	
-t0212-trace2-event	I	S01	required	
-t0213-trace2-ancestry	I	S01	required	
+t0211-trace2-perf	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
+t0212-trace2-event	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
+t0213-trace2-ancestry	I	S01	required		trace2,crates/xgit-cli/src/main.rs,crates/xgit-cli/src/context.rs
 t0300-credentials	F	S12	required	
 t0301-credential-cache	F	S12	conditional	credential-cache and credential-store: no fleet caller found by the static census; surface.md conditional list
 t0302-credential-store	F	S12	conditional	credential-cache and credential-store: no fleet caller found by the static census; surface.md conditional list
@@ -75,7 +75,7 @@ t0500-progress-display	I	S01	required
 t0600-reffiles-backend	B	S05	required	
 t0601-reffiles-pack-refs	B	S05	required	
 t0602-reffiles-fsck	B	S05	required	
-t0610-reftable-basics	B	S05	required	
+t0610-reftable-basics	B	S05	required		reftable
 t0611-reftable-httpd	B	S05	required	
 t0612-reftable-jgit-compatibility	B	S05	excluded	requires JGit, a third-party Git implementation
 t0613-reftable-write-options	B	S05	required	
@@ -86,7 +86,7 @@ t1002-read-tree-m-u-2way	C	S07	required
 t1003-read-tree-prefix	C	S07	required	
 t1004-read-tree-m-u-wf	C	S07	required	
 t1005-read-tree-reset	C	S07	required	
-t1006-cat-file	A	S03	required	
+t1006-cat-file	A	S03	required		compat-object,crates/xgit-core/src/repository.rs
 t1007-hash-object	A	S03	required	
 t1008-read-tree-overlay	C	S07	required	
 t1009-read-tree-new-index	C	S07	required	
@@ -96,7 +96,7 @@ t1012-read-tree-df	C	S07	required
 t1013-read-tree-submodule	C	S07	required	
 t1014-read-tree-confusing	C	S07	required	
 t1015-read-index-unmerged	C	S07	required	
-t1016-compatObjectFormat	A	S04	conditional	compatObjectFormat extension: refuse unless census finds a user
+t1016-compatObjectFormat	A	S04	conditional	compatObjectFormat extension: the setup of t1006 needs it, the fleet does not as far as known	compat-object,crates/xgit-core/src/repository.rs
 t1017-cat-file-remote-object-info	C	S07	required	
 t1020-subdirectory	B	S01	required	
 t1022-read-tree-partial-clone	C	S07	required	

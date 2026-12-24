@@ -53,11 +53,15 @@ worktree, with the corrections first and the brief after them. When two units wa
 `needs` or `modules` in `conformance/commands.tsv` instead of negotiating. The first unit that needs a
 module writes it; a concept without a row in `conformance/modules.tsv` gets one before anyone writes it.
 
+Work that cuts across commands, such as trace2 output, is a unit too: the script that specifies it.
+`owns` in `conformance/suites.tsv` lets that unit create the module and change `main.rs` or
+`repository.rs`. `make next` hides scripts whose modules another claimed script may write.
+
 ## What the score means
 
 | File | Meaning | May change |
 |---|---|---|
-| `conformance/suites.tsv` | lane, surface row and disposition of every upstream script | with a reason |
+| `conformance/suites.tsv` | lane, surface row and disposition of every upstream script; `owns` gives a script's unit modules or files that no command has | with a reason |
 | `conformance/commands.tsv` | commands, dependencies and exclusive modules | freely |
 | `conformance/modules.tsv` | the one home, sources and contents of each shared concept | freely |
 | `conformance/baseline/` | cases the oracle passes twice, once directly and once through the router | `conform baseline` |
