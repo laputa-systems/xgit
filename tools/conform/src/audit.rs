@@ -82,7 +82,7 @@ pub fn problems(layout: &Layout, tables: &Tables, unit: Option<&str>) -> Result<
         }
         let branch = format!("hill/{unit}");
         if !git(root, &["for-each-ref", &format!("refs/heads/{branch}")])?.is_empty() {
-            for subject in git(root, &["log", "--format=%s", &format!("main..{branch}")])? {
+            for subject in git(root, &["log", "--no-merges", "--format=%s", &format!("main..{branch}")])? {
                 if !conventional(&subject) {
                     problems.push(format!("commit subject {subject:?} is not `type(scope): subject`"));
                 }
