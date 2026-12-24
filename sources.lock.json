@@ -7,8 +7,8 @@
     "archive": "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.xz",
     "signature": "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.sign",
     "license": "GPL-2.0-only",
-    "archive_sha256": null,
-    "verification": "G0: verify signed tag/archive and record verified SHA256 before use; commit identity resolved via GitHub API",
+    "archive_sha256": "e47d8a27b093a7f1c3bb7dd0b11af9a9f187b14b62349033f45e7e3c7ad15725",
+    "verification": "2026-12-23: tag v2.98.0 peels to commit; archive SHA256 equals the kernel.org sha256sums.asc entry over HTTPS. OpenPGP signatures on the tag, archive and sums are not verified yet (lane J, J1)",
     "breaking_changes_oracle": "Build pinned 2.98.0 with WITH_BREAKING_CHANGES=YesPlease; verify build and defaults; re-pin actual 3.0 when released"
   },
   "deployed_oracle": {
@@ -36,36 +36,42 @@
   },
   "donors": [
     {
+      "name": "grit",
       "repo": "gitbutlerapp/grit",
       "commit": "cb6cd5e36e9deaf043229e67dd4c9301b5354aa6",
       "license": "MIT",
       "role": "primary engine and protocol"
     },
     {
+      "name": "grit-git",
       "repo": "gitbutlerapp/grit",
       "commit": "e197103087b1110db2d629c4c269ef9258508169",
       "license": "GPL-2.0-only for grit-git; MIT for grit-lib; verify per-file",
       "role": "historical compatibility CLI before removal"
     },
     {
+      "name": "gitoxide",
       "repo": "GitoxideLabs/gitoxide",
       "commit": "3f41593fd3e43e4860c9c4c35b6e9e58b5ff1392",
       "license": "MIT OR Apache-2.0; elect MIT",
       "role": "primary complementary plumbing and tests"
     },
     {
+      "name": "puregit",
       "repo": "KarpelesLab/puregit",
       "commit": "be47dda148b6356591bd6f5e1b7749b99ee63c26",
       "license": "MIT",
       "role": "secondary protocol tests and algorithms"
     },
     {
+      "name": "gitr",
       "repo": "cNameHitch/gitr",
       "commit": "e7a45704365bcbd4f9f6a5d83c4df07efcd5c59d",
       "license": "MIT",
       "role": "secondary CLI/merge tests"
     },
     {
+      "name": "girt",
       "repo": "joshka/girt",
       "commit": "4eaead6094e3ea59fe6cd1521e8313eff677ac10",
       "license": "MIT OR Apache-2.0; elect MIT",

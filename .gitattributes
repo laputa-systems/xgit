@@ -1,0 +1,5 @@
+# One line per command, module or import, so concurrent lanes never truly conflict.
+crates/xgit-cli/src/commands/mod.rs merge=union
+crates/xgit-core/src/lib.rs merge=union
+docs/provenance.tsv merge=union
+conformance/baseline/*.tsv linguist-generated
