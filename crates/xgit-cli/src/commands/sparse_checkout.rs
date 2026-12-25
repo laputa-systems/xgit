@@ -254,14 +254,13 @@ where
 }
 
 fn read_index(environment: &Env<'_>) -> Result<Index> {
-    let mut index = Index::read(&environment.index_path, environment.odb.hash(), environment.odb.notices())?;
-    sparse::clear_skip_worktree_from_present_files(
+    Index::read_with_sparsity(
         environment.repository,
         &environment.environment,
         &environment.odb,
-        &mut index,
-    )?;
-    Ok(index)
+        &environment.index_path,
+        xgit_core::index::FullIndex::NotRequired,
+    )
 }
 
 enum Mode {

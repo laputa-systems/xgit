@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 
-use super::{Entry, FSMONITOR, Index, SPLIT_INDEX, UNTRACKED_CACHE};
+use super::{FSMONITOR, Index, SPLIT_INDEX, UNTRACKED_CACHE};
 use crate::config::{self, Config};
 use crate::durability::Durability;
 use crate::environment::Environment;
@@ -36,6 +36,7 @@ pub struct WritePolicy<'a> {
     lock: LockOptions,
     drops_untracked_cache: bool,
     drops_split_index: bool,
+    sparse_write: super::sparse::SparseWrite,
 }
 
 impl<'a> WritePolicy<'a> {
@@ -65,10 +66,6 @@ impl<'a> WritePolicy<'a> {
         if wants_fsmonitor(config, environment)? {
             return Err(Error::unsupported("the file system monitor (core.fsmonitor)"));
         }
-        if wants_sparse_index(config, environment)? {
-            return Err(Error::unsupported("writing a sparse index (index.sparse)"));
-        }
-
         let threads = threads(config, environment)?;
         let has_threads = threads.is_some_and(|threads| threads != 1);
         Ok(Self {
@@ -89,7 +86,25 @@ impl<'a> WritePolicy<'a> {
             },
             drops_untracked_cache: untracked_cache == Some(false),
             drops_split_index: split_index == Some(false),
+            sparse_write: super::sparse::SparseWrite::Config,
         })
+    }
+
+    pub(crate) fn repository(&self) -> &'a Repository {
+        self.repository
+    }
+
+    pub(crate) fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    pub(crate) fn sparse_write(&self) -> super::sparse::SparseWrite {
+        self.sparse_write
+    }
+
+    /// Stops the automatic collapse on write; the caller shapes the index itself.
+    pub(crate) fn forbid_sparse_write(&mut self) {
+        self.sparse_write = super::sparse::SparseWrite::Forbidden;
     }
 
     pub fn lock_options(&self) -> LockOptions {
@@ -102,10 +117,6 @@ impl<'a> WritePolicy<'a> {
     ///
     /// [`Error::Unsupported`] for an index that could not be written back.
     pub fn prepare(&self, index: &mut Index) -> Result<()> {
-        let is_directory = |entry: &Entry| entry.mode.is_directory();
-        if index.is_sparse() || index.entries().iter().any(is_directory) {
-            return Err(Error::unsupported("changing a sparse index"));
-        }
         index.remove_extension(FSMONITOR);
         if self.drops_untracked_cache {
             index.remove_extension(UNTRACKED_CACHE);
@@ -207,11 +218,3 @@ fn wants_fsmonitor(config: &Config, environment: &Environment) -> Result<bool> {
     }
 }
 
-/// Whether upstream would try to convert the index. Upstream `is_sparse_index_allowed`, without
-/// reading the patterns.
-fn wants_sparse_index(config: &Config, environment: &Environment) -> Result<bool> {
-    let is_cone = config.flag("core.sparsecheckout")?.unwrap_or(false)
-        && config.flag("core.sparsecheckoutcone")?.unwrap_or(true);
-    let configured = config.flag("index.sparse")?.unwrap_or(false);
-    Ok(environment.flag("GIT_TEST_SPARSE_INDEX", configured)? && is_cone)
-}

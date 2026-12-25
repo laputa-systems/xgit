@@ -63,7 +63,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let policy = WritePolicy::load(&repository, environment, &start, &Notices::default())?;
     let path = Index::path(&repository, environment, directory);
     let lock = Lock::try_acquire(&path, policy.lock_options()).ok();
-    let mut index = match Index::read(&path, odb.hash(), odb.notices()) {
+    let mut index = match Index::read_with_sparsity(
+        &repository,
+        environment,
+        &odb,
+        &path,
+        xgit_core::index::FullIndex::NotRequired,
+    ) {
         Ok(index) => index,
         Err(error) => {
             flush(&odb);

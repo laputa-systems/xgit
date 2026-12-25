@@ -91,6 +91,9 @@ impl Index {
             at += length;
         }
         let mut index = Self { version, entries, ..Self::empty(hash) };
+        if index.entries.iter().any(|entry| entry.mode.is_directory()) {
+            index.sparsity = super::sparse::Sparsity::Collapsed;
+        }
         index.parse_extensions(&body[at..], notices)?;
         Ok(index)
     }
@@ -102,7 +105,11 @@ impl Index {
             let content = rest[4..].get(..size).ok_or_else(corrupt)?;
             data = &rest[4 + size..];
             match *signature {
-                CACHE_TREE | UNTRACKED_CACHE | FSMONITOR | SPARSE_DIRECTORIES => {}
+                CACHE_TREE | UNTRACKED_CACHE | FSMONITOR => {}
+                SPARSE_DIRECTORIES => {
+                    self.sparsity = super::sparse::Sparsity::Collapsed;
+                    continue;
+                }
                 END_OF_ENTRIES | ENTRY_OFFSETS => continue,
                 RESOLVE_UNDO => {
                     self.resolve_undo = resolve_undo::parse(content, self.hash);

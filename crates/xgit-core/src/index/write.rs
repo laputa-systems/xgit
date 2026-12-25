@@ -6,7 +6,7 @@ use std::thread;
 
 use super::{
     ASSUME_VALID, CACHE_TREE, END_OF_ENTRIES, ENTRY_OFFSETS, EXTENDED, Entry, INTENT_TO_ADD, Index, NAME_LENGTH,
-    RESOLVE_UNDO, SKIP_WORKTREE, Stat, UNTRACKED_CACHE, WritePolicy, Worktree, resolve_undo,
+    RESOLVE_UNDO, SKIP_WORKTREE, SPARSE_DIRECTORIES, Stat, UNTRACKED_CACHE, WritePolicy, Worktree, resolve_undo,
 };
 use crate::durability::Component;
 use crate::error::{errno_text, message};
@@ -39,7 +39,18 @@ impl Index {
         notices: &Notices,
         failure: impl FnOnce() -> Error,
     ) -> Result<()> {
-        let data = match self.encode(policy, worktree, notices) {
+        let repository = policy.repository();
+        let environment = policy.environment();
+        let odb = worktree.odb();
+        let was_expanded = self.sparsity == super::sparse::Sparsity::Expanded;
+        if was_expanded {
+            super::sparse::convert_to_sparse(self, repository, environment, odb, policy.sparse_write())?;
+        }
+        let encoded = self.encode(policy, worktree, notices);
+        if was_expanded {
+            super::sparse::ensure_full_index(self, repository, environment, odb)?;
+        }
+        let data = match encoded {
             Ok(data) => data,
             Err(error @ Error::Failed { .. }) => {
                 notices.report(error);
@@ -124,6 +135,9 @@ impl Index {
         }
         if let Some(content) = self.extension(UNTRACKED_CACHE) {
             extensions.push(UNTRACKED_CACHE, content)?;
+        }
+        if self.sparsity != super::sparse::Sparsity::Expanded {
+            extensions.push(SPARSE_DIRECTORIES, &[])?;
         }
         let mut out = extensions.finish()?;
 

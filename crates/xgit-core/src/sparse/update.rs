@@ -16,7 +16,7 @@ use crate::entry::Checkout;
 use crate::environment::Environment;
 use crate::error::errno_text;
 use crate::ignore::IgnoreMatcher;
-use crate::index::{Entry, Flag, Index, Stage, Worktree, is_missing};
+use crate::index::{Entry, Index, Stage, Worktree, WritePolicy, is_missing};
 use crate::odb::{Notice, Notices, Odb};
 use crate::pathspec::{Global, Magic, ParseFlags, ParseOptions, Pathspec};
 use crate::repository::Repository;
@@ -338,8 +338,7 @@ pub fn update_working_directory(
             &loaded
         }
     };
-    super::convert::expand_index(index, odb, None)?;
-    super::convert::ensure_cache_tree(index, repository, environment, odb)?;
+    crate::index::expand_index(index, repository, environment, odb, Some(patterns))?;
 
     let entries = index.entries().to_vec();
     let worktree_state = Worktree::open(repository, environment, odb)?;
@@ -424,7 +423,7 @@ pub fn update_working_directory(
         && patterns.use_cone_patterns()
         && !environment.flag("GIT_TEST_SPLIT_INDEX", false)?;
     let sparse_patterns = if sparse { Some(patterns) } else { None };
-    if let Err(error) = super::convert::write_index(
+    write_index(
         index,
         repository,
         environment,
@@ -434,16 +433,36 @@ pub fn update_working_directory(
         sparse_patterns,
         any_flag_changed,
         notices,
-    ) {
-        if matches!(error, Error::Status(1)) {
-            return Ok(UpdateOutcome::WorktreeFailed);
-        }
-        return Err(error);
-    }
+    )?;
     if allow_sparse_index {
         clean_tracked_sparse_directories(repository, environment, odb, index, settings, patterns)?;
     }
     Ok(UpdateOutcome::Updated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_index(
+    index: &mut Index,
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index_path: &Path,
+    prefix: &OsStr,
+    sparse_patterns: Option<&PatternList>,
+    worktree_updated: bool,
+    notices: &Notices,
+) -> Result<()> {
+    let mut policy = WritePolicy::load(repository, environment, prefix, notices)?;
+    policy.forbid_sparse_write();
+    let lock = crate::lockfile::Lock::acquire(index_path, policy.lock_options())?;
+    let worktree = Worktree::open(repository, environment, odb)?;
+    if let Some(patterns) = sparse_patterns {
+        crate::index::sparse::collapse_with_patterns(index, patterns, repository, environment, odb)?;
+    }
+    if worktree_updated {
+        index.mark_skip_worktree_updated();
+    }
+    index.write(lock, &policy, &worktree, notices, || Error::Status(1))
 }
 
 /// Upstream `clean_tracked_sparse_directories`.
@@ -665,51 +684,6 @@ fn list_every_file(directory: &Path, prefix: &[u8], out: &mut Vec<Vec<u8>>) -> i
         } else {
             out.push(path);
         }
-    }
-    Ok(())
-}
-
-/// Upstream `clear_skip_worktree_from_present_files`: after an index is read, a file that is
-/// marked skip-worktree but exists in the worktree gets its mark cleared, unless
-/// `sparse.expectFilesOutsideOfPatterns` says to keep it.
-///
-/// # Errors
-///
-/// Fails when the settings are invalid or a sparse directory cannot be expanded.
-pub fn clear_skip_worktree_from_present_files(
-    repository: &Repository,
-    environment: &Environment,
-    odb: &Odb,
-    index: &mut Index,
-) -> Result<()> {
-    let settings = SparseSettings::from_config(repository, environment)?;
-    if !settings.apply_sparse_checkout {
-        return Ok(());
-    }
-    if repository.config.flag("sparse.expectfilesoutsideofpatterns")?.unwrap_or(false) {
-        return Ok(());
-    }
-    let Some(root) = repository.work_tree.as_deref() else { return Ok(()) };
-    if index.entries().iter().any(|entry| entry.mode.is_directory()) {
-        let present = index.entries().iter().any(|entry| {
-            entry.mode.is_directory()
-                && entry.path.strip_suffix(b"/").is_some_and(|path| {
-                    fs::symlink_metadata(root.join(OsStr::from_bytes(path))).is_ok()
-                })
-        });
-        if present {
-            super::convert::expand_index(index, odb, None)?;
-        }
-    }
-    let paths: Vec<Vec<u8>> = index
-        .entries()
-        .iter()
-        .filter(|entry| entry.skip_worktree && !entry.mode.is_directory())
-        .filter(|entry| fs::symlink_metadata(root.join(OsStr::from_bytes(&entry.path))).is_ok())
-        .map(|entry| entry.path.clone())
-        .collect();
-    for path in paths {
-        index.set_flag(&path, Flag::SkipWorktree, false);
     }
     Ok(())
 }

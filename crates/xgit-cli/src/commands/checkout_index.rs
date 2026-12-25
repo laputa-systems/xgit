@@ -141,7 +141,13 @@ fn checkout(
     prefix: &[u8],
     arguments: &[OsString],
 ) -> Result<u8> {
-    let mut index = Index::read(index_path, odb.hash(), odb.notices())?;
+    let mut index = Index::read_with_sparsity(
+        &repository,
+        &context.environment,
+        &odb,
+        index_path,
+        xgit_core::index::FullIndex::NotRequired,
+    )?;
 
     let mut options = Options::default();
     let mut words: Vec<OsString> = Vec::new();
@@ -187,7 +193,18 @@ fn checkout(
             return Err(Error::fatal("git checkout-index: don't mix '--stdin' and explicit filenames"));
         }
         let path = path::prefix_path(repository, prefix, word.as_bytes())?;
-        errs |= checkout_file(context, &mut index, &mut state, &options, to_tempfile, prefix, &path, &mut topath)?;
+        errs |= checkout_file(
+            context,
+            repository,
+            odb,
+            &mut index,
+            &mut state,
+            &options,
+            to_tempfile,
+            prefix,
+            &path,
+            &mut topath,
+        )?;
     }
 
     if options.read_from_stdin {
@@ -219,6 +236,8 @@ fn checkout(
             let path = path::prefix_path(repository, prefix, &unquoted)?;
             errs |= checkout_file(
                 context,
+                repository,
+                odb,
                 &mut index,
                 &mut state,
                 &options,
@@ -231,7 +250,17 @@ fn checkout(
     }
 
     if options.all {
-        errs |= checkout_all(context, &mut index, &mut state, &options, to_tempfile, prefix, &mut topath)?;
+        errs |= checkout_all(
+            context,
+            repository,
+            odb,
+            &mut index,
+            &mut state,
+            &options,
+            to_tempfile,
+            prefix,
+            &mut topath,
+        )?;
     }
 
     if errs {
@@ -248,6 +277,8 @@ fn checkout(
 #[allow(clippy::too_many_arguments)]
 fn checkout_file(
     context: &mut Context<'_>,
+    repository: &Repository,
+    odb: &Odb,
     index: &mut Index,
     state: &mut Checkout<'_>,
     options: &Options,
@@ -256,6 +287,8 @@ fn checkout_file(
     name: &[u8],
     topath: &mut [Vec<u8>; 4],
 ) -> Result<bool> {
+    let icase = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+    index.expand_to_path(repository, &context.environment, odb, name, icase)?;
     let start = index.entries().partition_point(|entry| entry.path.as_slice() < name);
     let mut selected: Vec<Entry> = Vec::new();
     let mut has_same_name = false;
@@ -333,6 +366,8 @@ fn checkout_file(
 #[allow(clippy::too_many_arguments)]
 fn checkout_all(
     context: &mut Context<'_>,
+    repository: &Repository,
+    odb: &Odb,
     index: &mut Index,
     state: &mut Checkout<'_>,
     options: &Options,
@@ -354,9 +389,13 @@ fn checkout_all(
                 ])));
             }
             if options.ignore_skip_worktree {
-                return Err(Error::unsupported(
-                    "checking out a sparse index with --ignore-skip-worktree-bits",
-                ));
+                xgit_core::index::ensure_full_index(
+                    index,
+                    repository,
+                    &context.environment,
+                    odb,
+                )?;
+                continue;
             }
         }
         if !options.ignore_skip_worktree && entry.skip_worktree {

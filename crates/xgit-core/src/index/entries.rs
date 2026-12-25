@@ -67,9 +67,6 @@ impl Index {
     /// [`Error::Failed`] for a bad path and for a file where the index has a directory or the
     /// reverse. The index may have lost its cache tree and the stages of a conflict by then.
     pub fn add(&mut self, entry: Entry, options: AddOptions, settings: &Settings) -> Result<bool> {
-        if entry.mode.is_directory() {
-            return Err(Error::unsupported("adding a sparse directory to the index"));
-        }
         let mut position = match self.position(&entry.path, entry.stage) {
             Ok(at) => {
                 self.invalidate_trees(&entry.path);

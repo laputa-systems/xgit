@@ -12,8 +12,8 @@ use std::path::Path;
 use xgit_core::date;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
-use xgit_core::index::Index;
-use xgit_core::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
+use xgit_core::index::{FullIndex, Index, Stage};
+use xgit_core::object_name::{Answer, Hint, Named, ObjectNames, Options as NameOptions};
 use xgit_core::odb::Odb;
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::path::relative_path;
@@ -555,8 +555,13 @@ fn run_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> 
                 any_hash: state.output_algo.is_some(),
                 ..NameOptions::default()
             };
-            let names = names_for(world, &state);
-            let resolved = names.resolve(name, &options)?;
+            let resolved = match resolve_index_spec(world, &state, name, &options)? {
+                Some(answer) => answer,
+                None => {
+                    let names = names_for(world, &state);
+                    names.resolve(name, &options)?
+                }
+            };
             match resolved {
                 Answer::Found(named) => {
                     let oid = translate_output(world, state.output_algo, named.oid);
@@ -875,14 +880,197 @@ fn verify_filename(world: World<'_>, state: &mut State, arg: &[u8], diagnose: bo
     }
     let magic = arg.first() == Some(&b':') && !arg.get(1).is_some_and(u8::is_ascii_alphanumeric);
     if !magic {
-        let names = names_for(world, state);
-        names.explain_failure(arg)?;
+        let options = NameOptions { explain: true, ..NameOptions::default() };
+        if resolve_index_spec(world, state, arg, &options)?.is_none() {
+            let names = names_for(world, state);
+            names.explain_failure(arg)?;
+        }
     }
     Err(Error::Fatal(message([
         &"ambiguous argument '" as _,
         &arg as _,
         &"': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'" as _,
     ])))
+}
+
+fn index_spec(name: &[u8]) -> Option<(Stage, &[u8])> {
+    let rest = name.strip_prefix(b":")?;
+    if rest.is_empty() || matches!(rest[0], b'/' | b'^' | b'!' | b'(' | b'%') {
+        return None;
+    }
+    match rest {
+        [digit @ b'0'..=b'3', b':', path @ ..] => {
+            let stage = match digit {
+                b'0' => Stage::Merged,
+                b'1' => Stage::Base,
+                b'2' => Stage::Ours,
+                _ => Stage::Theirs,
+            };
+            Some((stage, path))
+        }
+        _ => Some((Stage::Merged, rest)),
+    }
+}
+
+fn index_path_from_top(world: World<'_>, state: &State, path: &[u8]) -> Result<Vec<u8>> {
+    if !path.starts_with(b"./") && !path.starts_with(b"../") {
+        return Ok(path.to_vec());
+    }
+    let Some(root) = world.repository.work_tree.as_deref() else {
+        return Err(Error::fatal("relative path syntax can't be used outside working tree"));
+    };
+    let repo_prefix = world.repository.prefix(world.directory);
+    if repo_prefix.is_none() && state.names_prefix.is_none() {
+        return Err(Error::fatal("relative path syntax can't be used outside working tree"));
+    }
+    let prefix = match &state.names_prefix {
+        Some(prefix) => prefix.clone(),
+        None => repo_prefix.map(|prefix| prefix.as_os_str().as_bytes().to_vec()).unwrap_or_default(),
+    };
+    let joined = [&prefix[..], path].concat();
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in joined.split(|&byte| byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                if parts.pop().is_none() {
+                    let root = root.as_os_str().as_bytes();
+                    return Err(Error::fatal(message([&"'" as _, &path as _, &"' is outside repository at '" as _, &root as _, &"'" as _])));
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    let is_directory = [&b"/"[..], b"/.", b"/.."].iter().any(|end| joined.ends_with(end));
+    let mut normal = parts.join(&b'/');
+    if is_directory && !normal.is_empty() {
+        normal.push(b'/');
+    }
+    Ok(normal)
+}
+
+fn index_path_on_disk(world: World<'_>, path: &[u8]) -> Option<bool> {
+    if path.is_empty() {
+        return Some(false);
+    }
+    let root = world.repository.work_tree.as_deref().unwrap_or(world.directory);
+    match fs::symlink_metadata(root.join(OsStr::from_bytes(path))) {
+        Ok(_) => Some(true),
+        Err(error)
+            if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
+fn lookup_index_entry(
+    index: &mut Index,
+    world: World<'_>,
+    path: &[u8],
+    stage: Stage,
+    icase: bool,
+) -> Result<Option<(Oid, Mode)>> {
+    match index.find(path, stage) {
+        Ok(Some(entry)) if !entry.mode.is_directory() => return Ok(Some((entry.oid, entry.mode))),
+        Ok(_) => return Ok(None),
+        Err(Error::Unsupported(_)) => {}
+        Err(error) => return Err(error),
+    }
+    index.expand_to_path(world.repository, world.environment, world.odb, path, icase)?;
+    match index.find(path, stage) {
+        Ok(Some(entry)) if !entry.mode.is_directory() => Ok(Some((entry.oid, entry.mode))),
+        Ok(_) | Err(Error::Unsupported(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn resolve_index_spec(
+    world: World<'_>,
+    state: &State,
+    name: &[u8],
+    options: &NameOptions,
+) -> Result<Option<Answer>> {
+    let Some((stage, raw_path)) = index_spec(name) else { return Ok(None) };
+    let index_path = Index::path(world.repository, world.environment, world.directory);
+    let raw = Index::read(&index_path, world.odb.hash(), world.odb.notices())?;
+    if !raw.has_sparse_directories() {
+        return Ok(None);
+    }
+    let mut index = Index::read_with_sparsity(
+        world.repository,
+        world.environment,
+        world.odb,
+        &index_path,
+        FullIndex::NotRequired,
+    )?;
+    let path = index_path_from_top(world, state, raw_path)?;
+    let icase = world.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+    if let Some((oid, mode)) = lookup_index_entry(&mut index, world, &path, stage, icase)? {
+        return Ok(Some(Answer::Found(Named { oid, mode: Some(mode), path: Some(path) })));
+    }
+    if options.explain {
+        let digit = |stage: Stage| (stage as u8).to_string().into_bytes();
+        if let Some(entry) = index.stages(&path)?.iter().find(|entry| !entry.mode.is_directory()) {
+            return Err(Error::fatal(message([
+                &"path '" as _,
+                &path as _,
+                &"' is in the index, but not at stage " as _,
+                &digit(stage) as _,
+                &"\nhint: Did you mean ':" as _,
+                &digit(entry.stage) as _,
+                &":" as _,
+                &path as _,
+                &"'?" as _,
+            ])));
+        }
+        let prefix = match &state.names_prefix {
+            Some(prefix) => prefix.clone(),
+            None => world
+                .repository
+                .prefix(world.directory)
+                .map(|prefix| prefix.as_os_str().as_bytes().to_vec())
+                .unwrap_or_default(),
+        };
+        let full = [&prefix[..], &path].concat();
+        if let Some(entry) = index.stages(&full)?.iter().find(|entry| !entry.mode.is_directory()) {
+            let found = digit(entry.stage);
+            return Err(Error::fatal(message([
+                &"path '" as _,
+                &full as _,
+                &"' is in the index, but not '" as _,
+                &path as _,
+                &"'\nhint: Did you mean ':" as _,
+                &found as _,
+                &":" as _,
+                &full as _,
+                &"' aka ':" as _,
+                &found as _,
+                &":./" as _,
+                &path as _,
+                &"'?" as _,
+            ])));
+        }
+        match index_path_on_disk(world, &path) {
+            None => return Ok(Some(Answer::Missing)),
+            Some(true) => {
+                return Err(Error::fatal(message([
+                    &"path '" as _,
+                    &path as _,
+                    &"' exists on disk, but not in the index" as _,
+                ])));
+            }
+            Some(false) => {
+                return Err(Error::fatal(message([
+                    &"path '" as _,
+                    &path as _,
+                    &"' does not exist (neither on disk nor in the index)" as _,
+                ])));
+            }
+        }
+    }
+    Ok(Some(Answer::Missing))
 }
 
 fn emit_local_env_vars(output: &mut Vec<u8>) {

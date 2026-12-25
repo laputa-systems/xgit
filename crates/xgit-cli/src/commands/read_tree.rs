@@ -239,7 +239,13 @@ fn read_tree(
 
     let merge_requested = options.merge || options.reset || options.prefix.is_some();
     let mut index = if merge_requested {
-        let index = Index::read(index_path, odb.hash(), odb.notices())?;
+        let index = Index::read_with_sparsity(
+            repository,
+            &context.environment,
+            odb,
+            index_path,
+            xgit_core::index::FullIndex::NotRequired,
+        )?;
         let has_unmerged = index.entries().iter().any(|entry| entry.stage != Stage::Merged);
         if has_unmerged && (options.prefix.is_some() || options.merge) {
             return Err(Error::fatal("You need to resolve your current index first"));
@@ -249,6 +255,9 @@ fn read_tree(
         Index::empty(odb.hash())
     };
 
+    if options.no_sparse_checkout {
+        xgit_core::index::ensure_full_index(&mut index, repository, &context.environment, odb)?;
+    }
     let names = ObjectNames::new(repository, &context.environment, context.directory()?, refs, odb);
     let mut trees: Vec<Oid> = Vec::new();
     let mut stage = usize::from(merge_requested);

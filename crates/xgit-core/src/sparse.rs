@@ -4,7 +4,6 @@
 //! parts of `dir.c`, `unpack-trees.c`, `read-cache.c` and `worktree.c`.
 
 mod config;
-mod convert;
 mod pattern;
 mod update;
 
@@ -12,8 +11,16 @@ pub use config::{
     ConfigFile, config_error, disable_sparse_index_config, enable_sparse_index_config,
     ensure_worktree_config, set_worktree_config, sparse_checkout_file,
 };
+pub(crate) use pattern::Match;
 pub use pattern::PatternList;
+pub(crate) use update::ignore_case;
 pub use update::{
     CleanOptions, SparseSettings, UpdateOptions, UpdateOutcome, clean_directories,
-    clear_skip_worktree_from_present_files, update_working_directory,
+    update_working_directory,
 };
+
+/// Clears upstream's `give_advice_on_expansion` for this process, as `sparse-checkout
+/// disable` does.
+pub fn suppress_expansion_advice() {
+    crate::index::sparse::suppress_expansion_advice();
+}

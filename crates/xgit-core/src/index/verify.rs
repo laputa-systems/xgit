@@ -14,6 +14,13 @@ pub fn verify_path(path: &[u8], mode: u32, settings: &Settings) -> bool {
     check_path(path, mode, settings) == Verdict::Good
 }
 
+/// Like [`verify_path`], but also accepts a directory entry with a trailing slash as sparse
+/// index directories have. Upstream checks `verify_path_internal(...) == PATH_INVALID` in
+/// `add_index_entry`.
+pub fn verify_index_path(path: &[u8], mode: u32, settings: &Settings) -> bool {
+    check_path(path, mode, settings) != Verdict::Bad
+}
+
 /// The mode an entry gets from the mode bits of a file, a tree or the user. Upstream
 /// `create_ce_mode`.
 pub fn entry_mode(bits: u32) -> Mode {

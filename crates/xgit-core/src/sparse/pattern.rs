@@ -465,7 +465,7 @@ impl PatternList {
         })
     }
 
-    fn matches(&self, pathname: &[u8], is_dir: bool, basename: &[u8]) -> Match {
+    pub(crate) fn matches(&self, pathname: &[u8], is_dir: bool, basename: &[u8]) -> Match {
         if !self.use_cone {
             return match self.last_match(pathname, is_dir, basename) {
                 Some(rule) if rule.negative => Match::NotMatched,
@@ -543,8 +543,19 @@ impl PatternList {
 
     /// Upstream `add_path_to_index`: whether expanding into the directory named by a
     /// `dir/-` probe stays inside the cone.
-    pub(crate) fn directory_probe_matches(&self, probe: &[u8]) -> bool {
+    pub(crate) fn probe_matches(&self, probe: &[u8]) -> bool {
         self.matches(probe, false, b"").is_matched()
+    }
+
+    /// Upstream `path_matches_pattern_list` for a sparse directory entry name ending in `/`.
+    /// True when the new cone reaches the directory and it must be expanded.
+    pub(crate) fn sparse_dir_matches(&self, path: &[u8]) -> bool {
+        self.matches(path, true, b"").is_matched()
+    }
+
+    /// Upstream `path_in_cone_mode_sparse_checkout`: a non-cone list accepts every path.
+    pub(crate) fn path_in_cone_mode_sparse_checkout(&self, path: &[u8]) -> bool {
+        !self.use_cone_patterns() || self.path_in_sparse_checkout(path)
     }
 
     /// Upstream `write_cone_to_file`, appending to `out`.

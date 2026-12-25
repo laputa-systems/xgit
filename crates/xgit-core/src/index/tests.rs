@@ -437,7 +437,6 @@ fn settings_for_parts_that_are_missing_are_refused_and_the_others_are_honored() 
         "[core]\nfsmonitor=/a/hook",
         "[feature]\nmanyFiles=true",
         "[feature]\nmanyFiles=true\n[core]\nuntrackedCache=keep",
-        "[index]\nsparse=true\n[core]\nsparseCheckout=true",
     ];
     for text in refused {
         let mut fixture = Fixture::new("index-refused", HashKind::Sha1);
@@ -476,7 +475,7 @@ fn extensions_are_dropped_kept_or_refused_before_a_change() {
     assert!(matches!((added, untracked.remove(b"a")), (Err(Error::Unsupported(_)), Err(Error::Unsupported(_)))));
     let link = [&b"link\0\0\0\x14"[..], &[0; 20]].concat();
     assert!(matches!(keeping.prepare(&mut with(&link)), Err(Error::Unsupported(_))));
-    assert!(matches!(keeping.prepare(&mut with(b"sdir\0\0\0\0")), Err(Error::Unsupported(_))));
+    assert_eq!(keeping.prepare(&mut with(b"sdir\0\0\0\0")), Ok(()));
 
     fixture.configure("[core]\nsplitIndex=false\nuntrackedCache=false");
     let dropping = policy(&fixture).unwrap();

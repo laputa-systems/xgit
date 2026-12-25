@@ -16,7 +16,8 @@ use crate::entry::Checkout;
 use crate::environment::Environment;
 use crate::error::errno_text;
 use crate::ignore::IgnoreMatcher;
-use crate::index::{AddOptions, Entry, Index, Settings, Stage, Trust, Worktree, is_missing, verify_path};
+use crate::sparse::PatternList;
+use crate::index::{AddOptions, Entry, Index, Settings, Stage, Trust, Worktree, is_missing, verify_index_path};
 use crate::loose;
 use crate::odb::{Notices, Odb};
 use crate::oid::Oid;
@@ -211,7 +212,7 @@ pub(super) struct Unpacker<'a> {
     result: Vec<Pending>,
     nontrivial_merge: bool,
     skip_sparse_checkout: bool,
-    patterns: Option<sparse::Patterns>,
+    patterns: Option<PatternList>,
     merge_size: usize,
 }
 
@@ -234,11 +235,38 @@ pub fn unpack_trees(
     } else {
         Some(IgnoreMatcher::new(environment, repository, None, Some(odb), odb.notices())?)
     };
+    if index.sparsity() != crate::index::sparse::Sparsity::Expanded
+        && let Some(prefix) = &options.prefix
+        && !prefix.is_empty()
+    {
+        let cone = repository.config.flag("core.sparsecheckoutcone")?.unwrap_or(false);
+        let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        let prefix_patterns =
+            PatternList::from_repository(&repository.git_dir, cone, ignore_case, odb.notices())?;
+        let mut ce_prefix = prefix.clone();
+        while ce_prefix.last() == Some(&b'/') {
+            ce_prefix.pop();
+        }
+        ce_prefix.push(b'/');
+        let in_cone = match &prefix_patterns {
+            Some(patterns) => patterns.path_in_cone_mode_sparse_checkout(&ce_prefix),
+            None => true,
+        };
+        let inside_sparse = index
+            .entries()
+            .iter()
+            .any(|entry| entry.mode.is_directory() && ce_prefix.starts_with(&entry.path));
+        if !in_cone && inside_sparse {
+            crate::index::ensure_full_index(index, repository, environment, odb)?;
+        }
+    }
     let src_index = index.clone();
     let src = build_sources(&src_index, options, odb.hash());
     let apply_sparse = options.update && repository.config.flag("core.sparsecheckout")?.unwrap_or(false);
     let patterns = if apply_sparse && !options.skip_sparse_checkout {
-        sparse::Patterns::load(repository)?
+        let cone = repository.config.flag("core.sparsecheckoutcone")?.unwrap_or(false);
+        let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        PatternList::from_repository(&repository.git_dir, cone, ignore_case, odb.notices())?
     } else {
         None
     };
@@ -555,6 +583,26 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
+    fn entry_is_new_sparse_dir(&self, info: &traverse::TraverseInfo, p: &traverse::DirEntry) -> bool {
+        if !p.mode.is_directory() {
+            return false;
+        }
+        let mut dirpath = info.path.clone();
+        dirpath.extend_from_slice(&p.name);
+        dirpath.push(b'/');
+        let in_cone = match &self.patterns {
+            Some(patterns) => patterns.path_in_cone_mode_sparse_checkout(&dirpath),
+            None => true,
+        };
+        if in_cone {
+            return false;
+        }
+        if self.src.iter().any(|source| source.entry.path == dirpath) {
+            return false;
+        }
+        !self.src.iter().any(|source| source.entry.path.starts_with(&dirpath))
+    }
+
     fn unpack_single_entry(
         &mut self,
         n: usize,
@@ -563,13 +611,25 @@ impl<'a> Unpacker<'a> {
         src: &mut [StageArg],
         names: &[Option<traverse::DirEntry>],
         info: &traverse::TraverseInfo,
-    ) -> Result<()> {
-        let conflicts = info.df_conflicts | dirmask;
+    ) -> Result<bool> {
+        let mut conflicts = info.df_conflicts | dirmask;
+        let mut is_new_sparse_dir = false;
         if mask == dirmask && !matches!(src[0], StageArg::Entry(_)) {
             if !self.src_index.is_sparse() {
-                return Ok(());
+                return Ok(false);
             }
-            return Err(Error::unsupported("sparse index traversal"));
+            let Some(p) = names.iter().find_map(Option::as_ref) else { return Ok(false) };
+            is_new_sparse_dir = self.entry_is_new_sparse_dir(info, p);
+            if !is_new_sparse_dir {
+                return Ok(false);
+            }
+        }
+        let src0_sparse_dir = matches!(
+            &src[0],
+            StageArg::Entry(arg) if arg.entry.mode.is_directory()
+        );
+        if mask == dirmask && (is_new_sparse_dir || src0_sparse_dir) {
+            conflicts = 0;
         }
         let merge = self.options.merge;
         for i in 0..n {
@@ -593,7 +653,14 @@ impl<'a> Unpacker<'a> {
             let Some(name) = names.get(i).and_then(Option::as_ref) else { continue };
             let mut path = info.path.clone();
             path.extend_from_slice(&name.name);
-            let entry = Entry::new(path, stage, name.mode, name.oid);
+            let is_directory = bit & dirmask != 0;
+            if is_directory {
+                path.push(b'/');
+            }
+            let mut entry = Entry::new(path, stage, name.mode, name.oid);
+            if is_directory {
+                entry.skip_worktree = true;
+            }
             src[i + usize::from(merge)] = StageArg::Entry(Arg {
                 entry,
                 conflicted: false,
@@ -603,14 +670,36 @@ impl<'a> Unpacker<'a> {
         if merge {
             let call: Vec<StageArg> = src.to_vec();
             self.call_merge(&call)?;
-            return Ok(());
+            return Ok(is_new_sparse_dir);
         }
         for slot in src.iter() {
             if let StageArg::Entry(arg) = slot {
                 self.result_add(Pending::plain(arg.entry.clone()))?;
             }
         }
-        Ok(())
+        Ok(is_new_sparse_dir)
+    }
+
+    /// Upstream `merged_sparse_dir`: merge the contents of a sparse directory across the
+    /// stages, using the old sparse directory's tree as the index side.
+    pub(super) fn merged_sparse_dir(&mut self, stages: &[StageArg]) -> Result<()> {
+        let Some(StageArg::Entry(index_entry)) = stages.first() else {
+            return Ok(());
+        };
+        let dir_path = index_entry.entry.path.clone();
+        let mut cursors = Vec::with_capacity(stages.len());
+        for stage in stages {
+            let oid = match stage {
+                StageArg::Entry(arg) if !arg.entry.oid.is_null() => Some(arg.entry.oid),
+                _ => None,
+            };
+            match oid {
+                Some(oid) => cursors.push(traverse::TreeCursor::open(self.odb, oid)?),
+                None => cursors.push(traverse::TreeCursor::empty()),
+            }
+        }
+        let mut info = traverse::TraverseInfo::root(dir_path);
+        self.traverse_trees_with(&mut cursors, &mut info, true)
     }
 
     fn call_merge(&mut self, stages: &[StageArg]) -> Result<()> {
@@ -625,7 +714,7 @@ impl<'a> Unpacker<'a> {
 
     /// Upstream `do_add_entry` and `add_index_entry` into the result index.
     fn result_add(&mut self, mut pending: Pending) -> Result<()> {
-        if !verify_path(&pending.entry.path, pending.entry.mode.bits().into(), self.settings) {
+        if !verify_index_path(&pending.entry.path, pending.entry.mode.bits().into(), self.settings) {
             let mut text = b"invalid path '".to_vec();
             text.extend_from_slice(&pending.entry.path);
             text.push(b'\'');
