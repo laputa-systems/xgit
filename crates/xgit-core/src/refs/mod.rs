@@ -334,20 +334,20 @@ impl Refs {
         self.backend.log_names()
     }
 
-    /// Begins a transaction whose updates the caller adds one at a time. With `allow_failure`,
-    /// preparation skips the updates it can reject and reports them instead of failing.
-    pub fn transaction<'a>(
-        &'a self,
-        context: &'a UpdateContext<'a>,
-        allow_failure: bool,
-    ) -> Transaction<'a> {
-        Transaction::new(self, context, allow_failure)
+    /// Begins a transaction whose updates the caller adds one at a time.
+    pub fn transaction<'a>(&'a self, context: &'a UpdateContext<'a>) -> Transaction<'a> {
+        Transaction::new(self, context, false)
+    }
+
+    /// Begins a transaction that reports the updates it can reject and goes on with the rest.
+    pub fn batch_transaction<'a>(&'a self, context: &'a UpdateContext<'a>) -> Transaction<'a> {
+        Transaction::new(self, context, true)
     }
 
     /// Checks all updates before it makes any. Those that belong to different worktrees are not
     /// made at one time: an error can leave some done. Upstream `ref_transaction_commit`.
     pub fn update(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<()> {
-        let mut transaction = self.transaction(context, false);
+        let mut transaction = self.transaction(context);
         for update in updates {
             if let Err(failure) = transaction.add(update) {
                 return match failure {

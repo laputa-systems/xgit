@@ -182,8 +182,13 @@ fn read_standard_input(context: &mut Context<'_>, settings: Settings) -> Result<
     let update_context = UpdateContext { repository: &repository, environment, odb: &odb };
     let names = ObjectNames::new(&repository, environment, directory.as_path(), &refs, &odb).without_id_warnings();
     let default_flags = if settings.no_deref { NO_DEREF } else { 0 };
+    let transaction = if settings.batch_updates {
+        refs.batch_transaction(&update_context)
+    } else {
+        refs.transaction(&update_context)
+    };
     let mut session = Session {
-        transaction: refs.transaction(&update_context, settings.batch_updates),
+        transaction,
         names: &names,
         out: &mut **out,
         hash: repository.format.hash,

@@ -2,6 +2,7 @@
 //! names can exist together.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use crate::config::Entry;
 use crate::environment::Environment;
@@ -556,6 +557,16 @@ pub struct Transaction<'a> {
     changes: Vec<Change>,
     rejections: Vec<Rejected>,
     prepared: Option<Box<dyn PreparedTransaction + 'a>>,
+}
+
+impl fmt::Debug for Transaction<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction")
+            .field("state", &self.state)
+            .field("updates", &self.changes.len())
+            .field("rejections", &self.rejections.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Transaction<'a> {
