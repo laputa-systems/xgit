@@ -7,6 +7,7 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod archive;
 mod check_ignore;
 mod check_attr;
 mod check_mailmap;
@@ -41,6 +42,7 @@ mod ls_tree;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
+mod name_rev;
 mod pack_refs;
 mod prune_packed;
 mod rev_parse;
@@ -69,6 +71,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("archive", archive::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
@@ -104,6 +107,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
+    ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("prune-packed", prune_packed::run),
     ("rev-parse", rev_parse::run),

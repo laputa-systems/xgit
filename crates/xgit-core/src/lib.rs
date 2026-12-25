@@ -5,6 +5,7 @@
 //! of temporary files a signal must remove, and the trace of this process.
 
 pub mod advice;
+pub mod archive;
 pub mod attributes;
 pub mod cache_tree;
 pub mod clean;
@@ -42,6 +43,7 @@ pub mod lockfile;
 pub mod loose;
 pub mod mailinfo;
 pub mod mailmap;
+pub mod name_rev;
 pub mod negotiator;
 pub mod number;
 pub mod object;

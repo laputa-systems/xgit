@@ -9,6 +9,11 @@ t1092-sparse-checkout-compatibility	33-38,50,52,54,65-66,72,92-93,109-110	sparse
 t1600-index	18	status	the untracked cache
 t3007-ls-files-recurse-submodules	1-24	submodule	reading submodules and their files, in module submodule
 t4202-log	43	grep	reflog show --grep needs the grep pattern matcher
+t4202-log	58	coordinator	diff-tree --graph is not implemented
+t6120-describe	95	commit-graph	name-rev --contains needs commit-graph generation numbers
+t5000-tar-tree	89	coordinator	pathspec :(attr:...) magic is not implemented
+t5000-tar-tree	91	coordinator	streaming odb reads for blobs above bigFileThreshold
+t5003-archive-zip	83	upload-archive	the oracle's upload-archive deflates with system zlib, xgit with zlib-rs; matches once upload-archive serves it
 t5318-commit-graph	109	commit-graph	rev-parse and walkers do not read the commit graph, so GIT_COMMIT_GRAPH_PARANOIA has none to check
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
 t5500-fetch-pack	377-378	pack-objects	index-pack repacks objects from a promisor
