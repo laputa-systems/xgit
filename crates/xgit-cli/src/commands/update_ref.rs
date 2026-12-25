@@ -145,7 +145,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             log: LogPolicy::Configured,
             message,
         };
-        return match refs.update(vec![update], &update_context) {
+        let result = refs.update(vec![update], &update_context);
+        let _ = odb.notices().write_to(&mut io::stderr().lock());
+        return match result {
             Ok(()) => Ok(0),
             Err(Error::Fatal(text)) => Err(Error::Failed { message: text, status: 1 }),
             Err(error) => Err(error),
@@ -159,7 +161,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     };
     let update =
         RefUpdate { name: refname.to_vec(), new: Some(NewValue::Oid(oid)), old, symbolic, log, message };
-    match refs.update(vec![update], &update_context) {
+    let result = refs.update(vec![update], &update_context);
+    let _ = odb.notices().write_to(&mut io::stderr().lock());
+    match result {
         Ok(()) => Ok(0),
         Err(Error::Fatal(text)) => {
             let mut failure = b"update_ref failed for ref '".to_vec();
@@ -198,7 +202,10 @@ fn read_standard_input(context: &mut Context<'_>, settings: Settings) -> Result<
         message: settings.message.as_deref().unwrap_or_default(),
         termination: if settings.end_null { 0 } else { b'\n' },
     };
-    update_refs_stdin(&mut session)
+    let result = update_refs_stdin(&mut session);
+    drop(session);
+    let _ = odb.notices().write_to(&mut io::stderr().lock());
+    result
 }
 
 struct Session<'a, 'o> {
