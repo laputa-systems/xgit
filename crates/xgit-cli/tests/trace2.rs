@@ -2,9 +2,13 @@
 //! command, without `cmd_ancestry`, with times, process ids and the program name masked.
 #![expect(clippy::unwrap_used, reason = "helpers of tests may panic like the tests")]
 
+use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+
+use xgit_core::oid::HashKind;
+use xgit_core::zlib;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_xgit");
 
@@ -276,6 +280,44 @@ fn a_target_that_cannot_be_used_changes_nothing_but_a_malformed_one_is_reported(
     let reason = "warning: trace2: could not open '/nonexistent/trace' for 'GIT_TRACE2' tracing: No such file or directory\n";
     assert_eq!(run("/nonexistent/trace", "1"), reason);
     assert_eq!(run("trace", ""), "warning: trace2: unknown value for 'GIT_TRACE2': 'trace'\n");
+}
+
+fn one_blob_pack() -> Vec<u8> {
+    let data = b"hi";
+    let mut z = zlib::Writer::new(Vec::new(), -1);
+    z.write_all(data).unwrap();
+    let mut pack = b"PACK".to_vec();
+    pack.extend_from_slice(&2_u32.to_be_bytes());
+    pack.extend_from_slice(&1_u32.to_be_bytes());
+    pack.push(0x30 | data.len() as u8);
+    pack.extend(z.finish().unwrap());
+    let mut hasher = HashKind::Sha1.hasher();
+    hasher.update(&pack);
+    pack.extend_from_slice(hasher.finish().unwrap().as_raw());
+    pack
+}
+
+#[test]
+fn verbose_index_pack_traces_each_progress_line_as_a_region() {
+    let fixture = Fixture::new("progress");
+    let mut command = fixture.command(&["index-pack", "-v", "--stdin"]);
+    command.env("GIT_TRACE2_EVENT", fixture.root.join("trace")).stdin(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&one_blob_pack()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let trace = fixture.trace();
+    let lines: Vec<&str> = trace.lines().collect();
+    let count = |event: &str| {
+        lines
+            .iter()
+            .filter(|line| line.contains(event) && line.contains(r#""category":"progress""#))
+            .count()
+    };
+    let enters = count(r#""event":"region_enter""#);
+    assert!(enters > 0, "{trace}");
+    assert_eq!(enters, count(r#""event":"region_leave""#), "{trace}");
+    assert!(trace.contains(r#""event":"data""#) && trace.contains(r#""key":"total_objects""#), "{trace}");
 }
 
 #[test]

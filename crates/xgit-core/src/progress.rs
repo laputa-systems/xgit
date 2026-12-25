@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use crate::environment::Environment;
+use crate::trace2::{self, Region};
 use crate::{Error, Result, config, number};
 
 const TICK: Duration = Duration::from_secs(1);
@@ -16,6 +17,8 @@ const RATE_SAMPLES: usize = 8;
 /// Failed writes are ignored: a command does not fail because no one sees its progress.
 pub struct Progress {
     title: Vec<u8>,
+    trace_label: String,
+    stopped: bool,
     /// 0 when the end is not known.
     total: u64,
     value: Option<u64>,
@@ -53,8 +56,12 @@ impl Progress {
     /// Without a `total`, only the count is shown.
     pub fn start(environment: &Environment, title: impl Into<Vec<u8>>, total: Option<u64>) -> Self {
         let now = Instant::now();
-        Self {
-            title: title.into(),
+        let title = title.into();
+        let trace_label = String::from_utf8_lossy(&title).into_owned();
+        let progress = Self {
+            title,
+            trace_label,
+            stopped: false,
             total: total.unwrap_or(0),
             value: None,
             percent: None,
@@ -66,7 +73,9 @@ impl Progress {
             columns: terminal_columns(environment),
             in_foreground,
             throughput: None,
-        }
+        };
+        trace2::region_enter(&Region::new("progress", &progress.trace_label, None));
+        progress
     }
 
     /// Shows nothing for work that ends within `GIT_PROGRESS_DELAY` seconds, by default one.
@@ -81,7 +90,9 @@ impl Progress {
             }
             None => 1,
         };
-        Ok(Self { delay, ..Self::start(environment, title, total) })
+        let mut progress = Self::start(environment, title, total);
+        progress.delay = delay;
+        Ok(progress)
     }
 
     /// Records how much is done. Upstream `display_progress`.
@@ -126,12 +137,23 @@ impl Progress {
 
     /// Ends the line with a message. Upstream `stop_progress_msg`.
     pub fn stop_with(mut self, stderr: &mut dyn Write, message: &str) {
-        let Some(value) = self.value else { return };
-        if let Some(throughput) = &mut self.throughput {
-            let rate = throughput.total / binary_milliseconds(self.started.elapsed()).max(1);
-            throughput.display = throughput_text(throughput.total, rate);
+        if let Some(value) = self.value {
+            if let Some(throughput) = &mut self.throughput {
+                let rate = throughput.total / binary_milliseconds(self.started.elapsed()).max(1);
+                throughput.display = throughput_text(throughput.total, rate);
+            }
+            self.draw(stderr, value, true, Some(message));
         }
-        self.draw(stderr, value, true, Some(message));
+        self.log_trace2();
+        self.stopped = true;
+    }
+
+    fn log_trace2(&self) {
+        trace2::data_integer("progress", None, "total_objects", self.total as i64);
+        if let Some(throughput) = &self.throughput {
+            trace2::data_integer("progress", None, "total_bytes", throughput.total as i64);
+        }
+        trace2::region_leave(&Region::new("progress", &self.trace_label, None));
     }
 
     fn draw(&mut self, stderr: &mut dyn Write, value: u64, tick: bool, done: Option<&str>) {
@@ -180,6 +202,14 @@ impl Progress {
         }
         let _ = stderr.write_all(&line);
         let _ = stderr.flush();
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if !self.stopped {
+            self.log_trace2();
+        }
     }
 }
 
@@ -268,8 +298,9 @@ mod tests {
     use super::*;
 
     /// Tests can run on a terminal, in the background.
-    fn drawn(progress: Progress) -> Progress {
-        Progress { in_foreground: || true, ..progress }
+    fn drawn(mut progress: Progress) -> Progress {
+        progress.in_foreground = || true;
+        progress
     }
 
     fn environment(columns: &str) -> Environment {
@@ -342,8 +373,8 @@ mod tests {
     #[test]
     fn a_background_process_shows_only_the_end() {
         let mut out = Vec::new();
-        let started = Progress::start(&environment("80"), "T", Some(1));
-        let mut progress = Progress { in_foreground: || false, ..started };
+        let mut progress = Progress::start(&environment("80"), "T", Some(1));
+        progress.in_foreground = || false;
         progress.update(&mut out, 1);
         assert!(out.is_empty());
         progress.stop(&mut out);
