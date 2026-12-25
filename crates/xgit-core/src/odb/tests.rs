@@ -287,8 +287,10 @@ fn alternates_are_relative_nested_and_searched_once() {
     fs::write(stores[1].join("info/alternates"), "../two\n").unwrap();
     fs::write(stores[2].join("info/alternates"), "../one\n../.git/objects\n").unwrap();
     let odb = fixture.odb();
-    let paths: Vec<&Path> = odb.stores.iter().map(|store| store.path.as_path()).collect();
+    let borrowed = odb.stores.borrow();
+    let paths: Vec<&Path> = borrowed.iter().map(|store| store.path.as_path()).collect();
     assert_eq!(paths, [&stores[0], &stores[1], &stores[2], &stores[3]]);
+    drop(borrowed);
     assert_eq!(odb.objects(Order::ById).unwrap().len(), 3);
     assert_eq!(texts(odb.notices()), "");
 
@@ -296,15 +298,17 @@ fn alternates_are_relative_nested_and_searched_once() {
     let list = format!("three:{}:/nonexistent/objects", stores[2].display());
     fixture.environment.set("GIT_ALTERNATE_OBJECT_DIRECTORIES", list);
     let odb = fixture.odb();
-    let paths: Vec<&Path> = odb.stores.iter().map(|store| store.path.as_path()).collect();
+    let borrowed = odb.stores.borrow();
+    let paths: Vec<&Path> = borrowed.iter().map(|store| store.path.as_path()).collect();
     assert_eq!(paths, [&stores[0], &stores[3], &stores[2], &stores[1]]);
+    drop(borrowed);
     assert_eq!(texts(odb.notices()), "error: unable to normalize alternate object path: /nonexistent/objects\n");
 
     fixture.environment.set("GIT_ALTERNATE_OBJECT_DIRECTORIES", "one:gone");
     let refs = Refs::open(&fixture.repository).unwrap();
     let below = fixture.root().join("three");
     let odb = Odb::open(&fixture.repository, &fixture.environment, &below, &refs).unwrap();
-    assert_eq!(odb.stores[1].path, stores[1], "relative to the root of the worktree");
+    assert_eq!(odb.stores.borrow()[1].path, stores[1], "relative to the root of the worktree");
     let gone = fixture.root().join("gone");
     let expected = "does not exist; check .git/objects/info/alternates";
     assert_eq!(texts(odb.notices()), format!("error: object directory {} {expected}\n", gone.display()));
@@ -320,8 +324,27 @@ fn alternates_nest_only_so_deep() {
         fs::write(path.join("info/alternates"), format!("../a{}\n", step + 1)).unwrap();
     }
     let odb = fixture.odb();
-    assert_eq!(odb.stores.len(), 7);
+    assert_eq!(odb.stores.borrow().len(), 7);
     assert!(texts(odb.notices()).ends_with("a5: ignoring alternate object stores, nesting too deep\n"));
+}
+
+#[test]
+fn a_lookup_that_misses_rereads_alternates() {
+    let fixture = Fixture::new("odb-reprepare", HashKind::Sha1);
+    let alternate = fixture.root().join("alt");
+    let oid = put(&alternate, HashKind::Sha1, ObjectKind::Blob, b"late");
+    let odb = fixture.odb();
+    assert_eq!(odb.read(&oid).unwrap(), None);
+    assert_eq!(odb.stores.borrow().len(), 1);
+
+    fixture.file("objects/info/alternates", format!("{}\n", alternate.display()));
+    let object = odb.read(&oid).unwrap().unwrap();
+    assert_eq!((object.kind, object.data), (ObjectKind::Blob, b"late".to_vec()));
+    assert_eq!(odb.stores.borrow().len(), 2);
+    let other = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"never").unwrap();
+    assert_eq!(odb.read(&other).unwrap(), None);
+    assert_eq!(odb.stores.borrow().len(), 2, "an unchanged alternates file adds nothing");
+    assert_eq!(texts(odb.notices()), "");
 }
 
 #[test]

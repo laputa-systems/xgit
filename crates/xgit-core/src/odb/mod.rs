@@ -15,6 +15,7 @@ mod transaction;
 use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::compat_object::{self, Mapping};
 use crate::environment::Environment;
@@ -145,7 +146,10 @@ pub struct Odb {
     hash: HashKind,
     /// Set when every object also has an id in another hash.
     mapping: Option<Mapping>,
-    stores: Vec<Store>,
+    stores: RefCell<Vec<Rc<Store>>>,
+    primary_path: PathBuf,
+    primary_display: PathBuf,
+    alternates: RefCell<alternates::Reload>,
     replacements: Replacements,
     notices: Notices,
     /// Missing objects may be fetched from a promisor remote, which xgit cannot do yet.
@@ -155,7 +159,8 @@ pub struct Odb {
 
 impl fmt::Debug for Odb {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let directories: Vec<_> = self.stores.iter().map(|store| &store.path).collect();
+        let stores = self.stores.borrow();
+        let directories: Vec<_> = stores.iter().map(|store| &store.path).collect();
         f.debug_struct("Odb").field("directories", &directories).finish_non_exhaustive()
     }
 }
@@ -194,10 +199,25 @@ impl Odb {
             Some(compat) => Some(Mapping::new(repository.format.hash, compat, directories, notices.clone())?),
             None => None,
         };
+        let primary = &stores[0];
+        let (primary_path, primary_display) = (primary.path.clone(), primary.display.clone());
+        let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        let alternates = RefCell::new(alternates::Reload::new(primary_path.clone(), ignore_case));
         let replacements = Replacements::load(repository, environment, refs)?;
         let promised = repository.format.partial_clone.is_some() || has_promisor_remote(repository)?;
         let transaction = RefCell::new(None);
-        Ok(Self { hash: repository.format.hash, mapping, stores, replacements, notices, promised, transaction })
+        Ok(Self {
+            hash: repository.format.hash,
+            mapping,
+            stores: RefCell::new(stores.into_iter().map(Rc::new).collect()),
+            primary_path,
+            primary_display,
+            alternates,
+            replacements,
+            notices,
+            promised,
+            transaction,
+        })
     }
 
     /// The same database with every object as it is stored.
@@ -322,7 +342,7 @@ impl Odb {
         if let Some(store) = transaction.as_ref().map(transaction::Transaction::store) {
             store.with_prefix(prefix, &mut found)?;
         }
-        for store in &self.stores {
+        for store in self.stores.borrow().iter() {
             store.with_prefix(prefix, &mut found)?;
         }
         found.sort_unstable();
@@ -333,7 +353,10 @@ impl Odb {
     /// Finds packs that other processes stored since the first look, as upstream does before it
     /// gives up on a name.
     pub fn look_for_new_packs(&self) -> ReadResult<()> {
-        self.stores.iter().try_for_each(Store::rescan)
+        for store in self.stores.borrow().iter() {
+            store.rescan()?;
+        }
+        Ok(())
     }
 
     /// Every stored id, each once.
@@ -343,7 +366,7 @@ impl Odb {
         if let Some(store) = transaction.as_ref().map(transaction::Transaction::store) {
             store.objects(&mut found)?;
         }
-        for store in &self.stores {
+        for store in self.stores.borrow().iter() {
             store.objects(&mut found)?;
         }
         match order {
@@ -362,7 +385,8 @@ impl Odb {
     /// How many digits upstream shows for an id by default: more in larger repositories, and
     /// at least 7. Loose objects do not count, and no pack does when one is damaged.
     pub fn default_digits(&self) -> ReadResult<usize> {
-        let counts = self.stores.iter().map(Store::packed_objects);
+        let stores = self.stores.borrow();
+        let counts = stores.iter().map(|store| store.packed_objects());
         let count: u64 = counts.collect::<ReadResult<Option<Vec<_>>>>()?.map_or(0, |counts| counts.iter().sum());
         let bits = count.checked_ilog2().unwrap_or(0) as usize + 1;
         Ok(bits.div_ceil(2).max(7))
@@ -383,7 +407,8 @@ impl Odb {
     /// object name carries its id, anything else is cruft. Problems opening a fan-out
     /// directory go to the notices and stop the walk, as upstream does.
     pub fn loose_files(&self, visit: &mut dyn FnMut(&LooseFile)) {
-        let Some(store) = self.stores.first() else { return };
+        let stores = self.stores.borrow();
+        let Some(store) = stores.first() else { return };
         loose::files(&store.path, &store.display, self.hash, &self.notices, visit);
     }
 
@@ -392,7 +417,7 @@ impl Odb {
     pub fn packs(&self, garbage: bool) -> ReadResult<(Vec<PackFile>, Vec<PackGarbage>)> {
         let mut packs = Vec::new();
         let mut found = Vec::new();
-        for (index, store) in self.stores.iter().enumerate() {
+        for (index, store) in self.stores.borrow().iter().enumerate() {
             store.known()?;
             if garbage {
                 found.extend(store.pack_garbage());
@@ -406,7 +431,7 @@ impl Odb {
 
     /// Whether any pack, in the repository or an alternate, holds `oid`.
     pub fn packed(&self, oid: &Oid) -> ReadResult<bool> {
-        for store in &self.stores {
+        for store in self.stores.borrow().iter() {
             if store.packed(oid)? {
                 return Ok(true);
             }
@@ -416,8 +441,7 @@ impl Odb {
 
     /// Where new objects go, and how messages name that directory.
     pub fn directory(&self) -> (&Path, &Path) {
-        let primary = &self.stores[0];
-        (&primary.path, &primary.display)
+        (&self.primary_path, &self.primary_display)
     }
 
     /// Renews the time of a file that holds `oid`, so that a concurrent prune keeps it. False
@@ -429,12 +453,12 @@ impl Odb {
         {
             return true;
         }
-        self.stores.iter().any(|store| store.freshen(oid))
+        self.stores.borrow().iter().any(|store| store.freshen(oid))
     }
 
     /// The alternate object directories in search order, after the primary one.
-    pub fn alternates(&self) -> impl Iterator<Item = &Path> {
-        self.stores.iter().skip(1).map(|store| store.display.as_path())
+    pub fn alternates(&self) -> Vec<PathBuf> {
+        self.stores.borrow().iter().skip(1).map(|store| store.display.clone()).collect()
     }
 
     /// The mapping, when `oid` is not in the hash that objects are stored under.
@@ -491,12 +515,28 @@ impl Odb {
         if oid.is_null() {
             return Ok(None);
         }
-        let mut damage = None;
-        let parts = [Part::Packed, Part::Loose, Part::Appeared];
+        let first = self.search_stores(&read);
+        if matches!(first, Ok(Some(_))) {
+            return first;
+        }
+        self.reprepare();
+        match self.search_stores(&read) {
+            Ok(Some(found)) => Ok(Some(found)),
+            Err(error) => Err(error),
+            Ok(None) => first,
+        }
+    }
+
+    fn search_stores<T>(
+        &self,
+        read: &impl Fn(Place<'_>) -> ReadResult<Option<T>>,
+    ) -> ReadResult<Option<T>> {
+        let stores = self.stores.borrow().clone();
         let transaction = self.transaction.borrow();
         let extra = transaction.as_ref().map(transaction::Transaction::store);
-        for part in parts {
-            for store in extra.into_iter().chain(self.stores.iter()) {
+        let mut damage = None;
+        for part in [Part::Packed, Part::Loose, Part::Appeared] {
+            for store in extra.into_iter().chain(stores.iter().map(Rc::as_ref)) {
                 match read(store.part(part)) {
                     Ok(Some(found)) => return Ok(Some(found)),
                     Ok(None) => {}
@@ -507,6 +547,32 @@ impl Odb {
             }
         }
         damage.map_or(Ok(None), Err)
+    }
+
+    /// Re-reads `info/alternates` after a lookup missed, as upstream does before it retries:
+    /// object directories the file now names are added after the ones already known.
+    fn reprepare(&self) {
+        let known: Vec<PathBuf> = self.stores.borrow().iter().map(|store| store.path.clone()).collect();
+        let added = match self.alternates.borrow_mut().added(&known, &self.notices) {
+            Ok(added) => added,
+            Err(error) => {
+                self.notices.report(error);
+                return;
+            }
+        };
+        if added.is_empty() {
+            return;
+        }
+        if let Some(mapping) = &self.mapping {
+            for path in &added {
+                mapping.add_directory(path, path);
+            }
+        }
+        let mut stores = self.stores.borrow_mut();
+        for path in added {
+            let shown = path.clone();
+            stores.push(Rc::new(Store::new(path, shown, self.hash, self.notices.clone())));
+        }
     }
 
     fn or_promised<T>(&self, oid: &Oid, found: Option<T>) -> ReadResult<Option<T>> {

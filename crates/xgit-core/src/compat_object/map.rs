@@ -31,7 +31,7 @@ pub(crate) struct Mapping {
     compat: HashKind,
     built_in: Pairs,
     /// The repository's own file first, then those of its alternates.
-    files: Vec<RefCell<MapFile>>,
+    files: RefCell<Vec<RefCell<MapFile>>>,
     notices: Notices,
 }
 
@@ -73,7 +73,7 @@ impl Mapping {
         let files = directories
             .map(|(path, shown)| RefCell::new(MapFile::new(path.join(FILE), shown.join(FILE))))
             .collect();
-        Ok(Self { native, compat, built_in, files, notices })
+        Ok(Self { native, compat, built_in, files: RefCell::new(files), notices })
     }
 
     pub fn compat(&self) -> HashKind {
@@ -88,9 +88,10 @@ impl Mapping {
         if let Some(found) = self.built_in.get(oid) {
             return Some(found);
         }
+        let files = self.files.borrow();
         let known = |file: &RefCell<MapFile>| file.borrow().pairs.get(oid);
-        self.files.iter().find_map(known).or_else(|| {
-            self.files.iter().find_map(|file| {
+        files.iter().find_map(known).or_else(|| {
+            files.iter().find_map(|file| {
                 self.refresh(&mut file.borrow_mut());
                 known(file)
             })
@@ -103,7 +104,8 @@ impl Mapping {
             pairs.to_native.range(prefix.low()..).map(|(oid, _)| *oid).take_while(|oid| prefix.matches(oid)).collect()
         };
         let mut found = matching(&self.built_in);
-        for file in &self.files {
+        let files = self.files.borrow();
+        for file in files.iter() {
             let file = &mut file.borrow_mut();
             self.refresh(file);
             found.extend(matching(&file.pairs));
@@ -121,9 +123,15 @@ impl Mapping {
 
     /// Fails when a pair that is added now could not be read again.
     pub fn check(&self) -> Result<()> {
-        let file = &mut self.own().borrow_mut();
+        let files = self.files.borrow();
+        let file = &mut files[0].borrow_mut();
         self.refresh(file);
         file.usable()
+    }
+
+    /// Adds the map file of an alternate that appeared after the mapping was opened.
+    pub(crate) fn add_directory(&self, path: &Path, shown: &Path) {
+        self.files.borrow_mut().push(RefCell::new(MapFile::new(path.join(FILE), shown.join(FILE))));
     }
 
     /// Adds the pair to the repository's own file. The object must already be stored: a reader
@@ -132,7 +140,8 @@ impl Mapping {
         if self.built_in.get(&native).is_some() {
             return Ok(());
         }
-        let file = &mut self.own().borrow_mut();
+        let files = self.files.borrow();
+        let file = &mut files[0].borrow_mut();
         let options = LockOptions {
             timeout: Some(LOCK_TIMEOUT),
             sharing: how.sharing,
@@ -165,10 +174,6 @@ impl Mapping {
         })?;
         file.pairs.insert(native, compat);
         Ok(())
-    }
-
-    fn own(&self) -> &RefCell<MapFile> {
-        &self.files[0]
     }
 
     fn refresh(&self, file: &mut MapFile) {

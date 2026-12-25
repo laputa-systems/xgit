@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::config::real_path;
@@ -35,6 +36,72 @@ pub(super) fn directories(
     }
     found.follow(objects, 0)?;
     Ok(found.directories)
+}
+
+/// Tells one state of `info/alternates` from the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Validity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<fs::Metadata> for Validity {
+    fn from(metadata: fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// Rereads `info/alternates` when it changed, as upstream `prepare_alternates` does before a
+/// lookup retries: directories only ever get added to the object database.
+pub(super) struct Reload {
+    objects: PathBuf,
+    ignore_case: bool,
+    validity: Option<Validity>,
+}
+
+impl Reload {
+    pub(super) fn new(objects: PathBuf, ignore_case: bool) -> Self {
+        Self { objects, ignore_case, validity: None }
+    }
+
+    /// The directories the file names that are not already in `known`, in order.
+    pub(super) fn added(&mut self, known: &[PathBuf], notices: &Notices) -> Result<Vec<PathBuf>> {
+        let list = self.objects.join("info/alternates");
+        let validity = fs::metadata(&list)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(Validity::from);
+        if validity == self.validity {
+            return Ok(Vec::new());
+        }
+        let Some(validity) = validity else {
+            self.validity = None;
+            return Ok(Vec::new());
+        };
+        let text = match fs::read(&list) {
+            Ok(text) => text,
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                self.validity = None;
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(Error::io("unable to read", &list, &error)),
+        };
+        let base = fs::canonicalize(&self.objects).map_err(|error| Error::io("cannot access", &self.objects, &error))?;
+        let mut found =
+            Alternates { directories: known.to_vec(), ignore_case: self.ignore_case, notices };
+        found.add_list(&text, b'\n', Base::Objects(&base), 0)?;
+        self.validity = Some(validity);
+        Ok(found.directories[known.len()..].to_vec())
+    }
 }
 
 /// Where the relative paths of a list start.
