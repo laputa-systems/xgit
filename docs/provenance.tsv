@@ -18,6 +18,7 @@ crates/xgit-cli/src/commands/config/show.rs	git	builtin/config.c urlmatch.c	GPL-
 crates/xgit-cli/src/commands/config/subcommands.rs	git	builtin/config.c	GPL-2.0-only
 crates/xgit-cli/src/commands/count_objects.rs	git	builtin/count-objects.c	GPL-2.0-only
 crates/xgit-cli/src/commands/commit_tree.rs	git	builtin/commit-tree.c	GPL-2.0-only
+crates/xgit-cli/src/commands/for_each_repo.rs	git	builtin/for-each-repo.c	GPL-2.0-only
 crates/xgit-cli/src/commands/get_tar_commit_id.rs	git	builtin/get-tar-commit-id.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
 crates/xgit-cli/src/commands/index_pack.rs	git	builtin/index-pack.c	GPL-2.0-only

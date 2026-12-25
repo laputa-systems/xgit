@@ -18,6 +18,7 @@ mod config;
 mod credential;
 mod count_objects;
 mod commit_tree;
+mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
 mod hook;
@@ -59,6 +60,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential", credential::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
+    ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
     ("hook", hook::run),
