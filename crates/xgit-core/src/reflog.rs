@@ -1,4 +1,9 @@
-//! Reading reflogs in the files format. [`crate::refs::Refs::reflog`] finds them.
+//! Reading, walking, appending and expiring reflogs.
+
+pub mod expire;
+pub mod show;
+pub mod walk;
+pub mod write;
 
 use crate::oid::{HashKind, Oid};
 

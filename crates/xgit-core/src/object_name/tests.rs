@@ -156,17 +156,23 @@ fn wrong_types_and_short_logs_are_reported() {
 #[test]
 fn what_needs_a_missing_part_is_refused() {
     let history = History::new("names-refused", HashKind::Sha1);
-    for name in ["@{u}", "main@{upstream}", "main@{PUSH}", ":/a.*b", "HEAD^{/[x]}"] {
+    let [base, side, top] = history.commits;
+    assert_eq!(history.id(":/a.*b"), None);
+    assert_eq!(history.id("HEAD^{/[x]}"), None);
+    assert_eq!(history.id(":/side work"), Some(side));
+    for name in ["@{u}", "main@{upstream}", "main@{PUSH}"] {
         let answer = history.resolve(name, Options::default()).0;
-        assert!(matches!(answer, Err(Error::Unsupported(_))), "{name}: {answer:?}");
+        assert!(matches!(answer, Err(Error::Fatal(_))), "{name}: {answer:?}");
     }
     for step in ["^", "~", "^{}", "^{commit}"] {
         assert!(matches!(history.resolve(&format!("HEAD{}", step.repeat(MAX_STEPS + 1)), Options::default()).0, Err(Error::Unsupported(_))));
     }
-    assert_eq!(history.id(&format!("HEAD{}", "^{commit}".repeat(MAX_STEPS))), Some(history.commits[2]));
-    history.fixture.file("shallow", format!("{}\n", history.commits[0]));
-    assert!(matches!(history.resolve("HEAD^", Options::default()).0, Err(Error::Unsupported(_))));
-    assert_eq!(history.id("HEAD^0"), Some(history.commits[2]));
+    assert_eq!(history.id(&format!("HEAD{}", "^{commit}".repeat(MAX_STEPS))), Some(top));
+    history.fixture.file("shallow", format!("{base}\n"));
+    assert_eq!(history.id("HEAD^"), Some(base));
+    history.fixture.file("shallow", format!("{top}\n"));
+    assert_eq!(history.id("HEAD^"), None);
+    assert_eq!(history.id("HEAD^0"), Some(top));
 }
 
 #[test]
