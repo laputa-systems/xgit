@@ -19,6 +19,8 @@ pub mod ctype;
 pub mod credential;
 pub mod date;
 pub mod describe;
+pub mod diff;
+pub mod diffcore;
 pub mod dir;
 pub mod durability;
 pub mod editor;
@@ -80,6 +82,7 @@ pub mod transport;
 pub mod url;
 pub mod userdiff;
 pub mod wildmatch;
+pub mod xdiff;
 pub mod zlib;
 
 pub use error::{Error, Result};
