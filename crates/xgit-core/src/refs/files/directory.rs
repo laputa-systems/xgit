@@ -58,7 +58,8 @@ pub(super) fn create_file<T>(
                     return Err(error);
                 }
             }
-            ErrorKind::NotFound if attempts > 0 => {
+            // macOS says "invalid argument" when the directory goes away during the call.
+            ErrorKind::NotFound | ErrorKind::InvalidInput if attempts > 0 => {
                 attempts -= 1;
                 if let Err(Obstacle::NotADirectory | Obstacle::Other) = create_parents(path, sharing) {
                     return Err(error);
