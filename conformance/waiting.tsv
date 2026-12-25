@@ -17,5 +17,4 @@ t7425-submodule-gitdir-path-extension	7,9	submodule--helper	extensions.submodule
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36	fsmonitor--daemon	the file system monitor extension of the index
 t7527-builtin-fsmonitor	1-4,7-70	fsmonitor--daemon	the file system monitor
 t7528-signed-commit-ssh	1,4	verify-tag	signing, in module gpg
-t8007-cat-file-textconv	11-12	diff	textconv drivers, in module userdiff
 t9210-scalar	7	fsmonitor--daemon	the file system monitor
