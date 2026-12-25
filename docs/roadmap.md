@@ -8,14 +8,13 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). On macOS arm64 the base profile requires 30,190 cases in 878 scripts and `alt` 30,157; upstream passes them all. The full base run of 2026-12-24 passed 29,819 with 32 of 145 commands native and upstream behind the rest; that number says that nothing landed is broken, not that xgit is nearly done. `make pure` measures that.
 
-**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. Config, the index, pack ingestion, references with reftable, Trace2, dates, checkout conversion, `compatObjectFormat` and `extensions.objectStorage` have landed. Now come commands, as many at a time as `make next` offers and you can review. The dependency table needs 14 waves in all.
+**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. Config, the index, pack ingestion, references with reftable, Trace2, dates, checkout conversion, `compatObjectFormat`, `extensions.objectStorage` and object transactions have landed. Now come commands, as many at a time as `make next` offers and you can review. The dependency table needs 14 waves in all.
 
 **Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out. An open `hill/` branch on origin means that someone has it. Failing cases that need something else first are in `conformance/waiting.tsv`:
 
-- Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, the events of index reading and packed refs, the credential regions, and the `fsync` counters that `durability.rs` and `loose.rs` have to keep (t5351 6).
+- Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, the events of index reading and packed refs, and the credential regions.
 - Reftable: reading, transactions and compaction work. Left are its fsck, migration between formats, and rejecting single refs of a batch.
 - Index features that callers need and xgit refuses before it writes: the split index (t1700, t1701), the sparse index (also in `checkout-index` and `check-attr`), the untracked cache and the file system monitor.
-- Object transactions: `update-index` and `unpack-objects` should write to a temporary object directory and move everything at once (t0004 3 and 7). The place is `odb/`.
 - Configuration: one reader serves every command. Left is the pager of `git config`.
 - Hooks: `xgit_core::hooks` finds and runs them, and `post-index-change` runs after every index write. Left are hooks fed by a pipe or with their own standard output, for `receive-pack`, `reference-transaction` and `push`. Until then xgit refuses to change refs when a `reference-transaction` hook is active.
 - Conversion: `xgit_core::convert` works in both directions, with filter processes and attributes from the index. Left are `cat-file --filters` (t8010-cat-file-filters) and streaming filters.
@@ -24,7 +23,6 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Objects that only a `multi-pack-index` covers, its checks for damaged offsets (t5319 87 and 96), and its part in the length of short ids. Packs with their own `.idx` work.
 - A running `cat-file --batch` does not notice alternates added after it started (t1006 424).
 - Streaming of blobs that do not fit in memory, and index-pack when it compares a large blob with the copy it has.
-- Progress as trace2 regions (t5316).
 - Fetching a missing object from the promisor remote (t5616 35 and 36, and t5702 from case 37 on). It needs `fetch`.
 - `init --separate-git-dir` for a repository with linked worktrees (t0001 44-47). It needs `worktree`.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
@@ -46,7 +44,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 - A run of xgit in the `alt` and `next` profiles. Only base has been swept, so SHA-256 with reftable has unit tests and no score yet.
 - G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); ssh-build uses it, and moving the other consumers needs the owner's approval.
-- The defect review covered every core module and command that has landed except `git config` (`commands/config/`), the tests of `regex`, most of `git var`, `check-mailmap`, and `mktag` with `fsck.*` settings. Nobody has yet tried storage on a full disk, or with a second hash and an interruption at once.
+- The defect review covered every core module and command that has landed except `git config` (`commands/config/`), the tests of `regex`, most of `git var`, `check-mailmap`, and `mktag` with `fsck.*` settings. Storage on a full disk and a killed dual-hash publication are covered by `crates/xgit-cli/tests/storage.rs` and the `odb::transaction` tests.
 - Baselines: `next` on macOS (`target/debug/conform baseline --profile next`), `alt` and `next` on Linux arm64, and everything on amd64.
 - Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
   - Measure on Linux: `make linux LINUX_RUN='baseline t5802 t6120 t6429 t7510 t9210 x5584'`. Until then the 19 cases listed for t6120 (`format-rev`) and t9210 (`scalar diagnose`) still count there, as do those for t6429 and t5802; add both to the run. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
