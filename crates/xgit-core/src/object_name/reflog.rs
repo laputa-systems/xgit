@@ -38,17 +38,18 @@ pub(super) fn split(name: &[u8]) -> Option<Split<'_>> {
 }
 
 impl ObjectNames<'_> {
-    fn substituted(&self, name: &[u8]) -> Result<Vec<u8>> {
-        let found = branch::interpret(self.refs, name, Allowed::Any)?.filter(|found| found.used == name.len());
+    fn substituted(&self, name: &[u8], quiet: bool) -> Result<Vec<u8>> {
+        let found = branch::interpret(self.refs, Some(self.repository), name, Allowed::Any, quiet)?
+            .filter(|found| found.used == name.len());
         Ok(found.map_or_else(|| name.to_vec(), |found| found.name))
     }
 
     /// Every ref that a short name can mean, by precedence: the name of the ref that holds the
     /// id, and the id. Upstream `repo_dwim_ref`.
-    pub(super) fn refs_named(&self, short: &[u8]) -> Result<Vec<(Vec<u8>, Oid)>> {
+    pub(super) fn refs_named(&self, short: &[u8], quiet: bool) -> Result<Vec<(Vec<u8>, Oid)>> {
         let notices = self.refs.notices();
         let mut found = Vec::new();
-        for full in refs::candidates(&self.substituted(short)?) {
+        for full in refs::candidates(&self.substituted(short, quiet)?) {
             match self.refs.resolve(&full)? {
                 Resolution::Found { name, oid } => {
                     found.push((name, oid));
@@ -70,9 +71,9 @@ impl ObjectNames<'_> {
 
     /// Every ref with a log that a short name can mean: the name of the log, and the current id.
     /// Upstream `repo_dwim_log`.
-    pub(super) fn logs_named(&self, short: &[u8]) -> Result<Vec<(Vec<u8>, Oid)>> {
+    pub(super) fn logs_named(&self, short: &[u8], quiet: bool) -> Result<Vec<(Vec<u8>, Oid)>> {
         let mut found = Vec::new();
-        for full in refs::candidates(&self.substituted(short)?) {
+        for full in refs::candidates(&self.substituted(short, quiet)?) {
             let Resolution::Found { name, oid } = self.refs.resolve(&full)? else { continue };
             if self.refs.reflog(&full)?.is_some() {
                 found.push((full, oid));
@@ -117,6 +118,9 @@ impl ObjectNames<'_> {
             if position == Some(0) {
                 return Ok(Some(current));
             }
+            if quiet {
+                return Err(Error::Status(128));
+            }
             return Err(Error::Fatal(message([&"log for " as _, &full as _, &" is empty" as _])));
         };
         if let Some(found) = self.entry_at(&log, full, current, position, time) {
@@ -136,6 +140,9 @@ impl ObjectNames<'_> {
                 Ok(Some(oldest.old))
             }
             _ => {
+                if quiet {
+                    return Err(Error::Status(128));
+                }
                 let text = format!("' only has {} entries", log.entries.len());
                 Err(Error::Fatal(message([&"log for '" as _, &name as _, &text as _])))
             }

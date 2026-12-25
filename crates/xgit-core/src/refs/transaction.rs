@@ -1,14 +1,14 @@
 //! What the backends share about changing refs: which changes are allowed at all, and which
 //! names can exist together.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use crate::config::Entry;
 use crate::environment::Environment;
 use crate::hooks;
 use crate::object::ObjectKind;
-use crate::odb::Odb;
+use crate::odb::{Odb, Tag};
 use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::{Error, Result};
@@ -467,9 +467,39 @@ fn peel_new_value(
     Ok(None)
 }
 
-/// What a tag finally points to. `None` when `oid` is no tag, or leads to a missing object.
+/// What a tag finally points to, without following a tag whose declared type disagrees with
+/// the object it names. `None` when `oid` is no tag, or cannot be peeled consistently.
+/// Upstream `peel_object` with `PEEL_OBJECT_VERIFY_TAGGED_OBJECT_TYPE`.
 pub(super) fn peel(oid: &Oid, odb: &Odb) -> Result<Option<Oid>> {
-    Ok(odb.peel_tags(oid)?.map(|(target, _)| target).filter(|target| target != oid))
+    let Some(info) = odb.info(oid)? else { return Ok(None) };
+    if info.kind != ObjectKind::Tag {
+        return Ok(None);
+    }
+    let mut current = *oid;
+    let mut seen = HashSet::new();
+    while seen.insert(current) {
+        let Some(object) = odb.read_verified(&current)? else { return Ok(None) };
+        if object.kind != ObjectKind::Tag {
+            return Ok(Some(current));
+        }
+        let tag = match Tag::parse(&current, &object.data) {
+            Ok(Some(tag)) => tag,
+            Ok(None) => return Ok(None),
+            Err(Error::Fatal(text)) => {
+                odb.notices().error(text);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        current = tag.target;
+        let Some(info) = odb.info(&current)? else { return Ok(None) };
+        if info.kind != tag.kind {
+            let text = format!("object {current} is a {}, not a {}", tag.kind.name(), info.kind.name());
+            odb.notices().error(text);
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// Upstream `normalize_reflog_message`.

@@ -1,0 +1,1302 @@
+//! Choosing a transport, finding a remote's settings, and driving a ref advertisement.
+//!
+//! Ported from upstream `transport.c`, `remote.c` (the parts `ls-remote` uses) and the
+//! client side of protocol v0 and v2.
+
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
+
+use crate::config::{Config, split_key};
+use crate::connect::{self, Connection, LocalService, ProtocolVersion, Tunnel};
+use crate::environment::Environment;
+use crate::error::message;
+use crate::odb::Odb;
+use crate::oid::{HashKind, Oid};
+use crate::pktline;
+use crate::refs::{Peeled, Reference, Refs, Target};
+use crate::refname::{RefNameOptions, check_refname_format};
+use crate::refspec::Refspec;
+use crate::repository::Repository;
+use crate::url;
+use crate::{BREAKING_CHANGES, Error, Result};
+
+#[derive(Clone, Debug, Default)]
+struct Rewrite {
+    base: Vec<u8>,
+    instead_of: Vec<Vec<u8>>,
+}
+
+/// A remote's settings. The part of upstream `struct remote` that choosing and listing uses.
+#[derive(Clone, Debug)]
+pub struct Remote {
+    pub name: Vec<u8>,
+    pub url: Vec<Vec<u8>>,
+    pub pushurl: Vec<Vec<u8>>,
+    pub uploadpack: Option<Vec<u8>>,
+    pub server_options: Vec<Vec<u8>>,
+    pub fetch: Refspec,
+    pub push: Refspec,
+}
+
+fn remote_named<'a>(remotes: &'a mut Vec<Remote>, name: &[u8], hash: HashKind) -> &'a mut Remote {
+    if let Some(at) = remotes.iter().position(|remote| remote.name == name) {
+        return &mut remotes[at];
+    }
+    remotes.push(Remote {
+        name: name.to_vec(),
+        url: Vec::new(),
+        pushurl: Vec::new(),
+        uploadpack: None,
+        server_options: Vec::new(),
+        fetch: Refspec::new_fetch(hash),
+        push: Refspec::new_push(hash),
+    });
+    let at = remotes.len() - 1;
+    &mut remotes[at]
+}
+
+fn rewrite_named<'a>(rewrites: &'a mut Vec<Rewrite>, base: &[u8]) -> &'a mut Rewrite {
+    if let Some(at) = rewrites.iter().position(|rewrite| rewrite.base == base) {
+        return &mut rewrites[at];
+    }
+    rewrites.push(Rewrite { base: base.to_vec(), instead_of: Vec::new() });
+    let at = rewrites.len() - 1;
+    &mut rewrites[at]
+}
+
+fn alias_url(url: &[u8], rewrites: &[Rewrite]) -> Option<Vec<u8>> {
+    let mut longest: Option<(&Rewrite, &[u8])> = None;
+    for rewrite in rewrites {
+        for instead_of in &rewrite.instead_of {
+            if url.starts_with(instead_of)
+                && longest.is_none_or(|(_, best)| best.len() < instead_of.len())
+            {
+                longest = Some((rewrite, instead_of));
+            }
+        }
+    }
+    let (rewrite, instead_of) = longest?;
+    let mut result = rewrite.base.clone();
+    result.extend_from_slice(&url[instead_of.len()..]);
+    Some(result)
+}
+
+fn add_url(remote: &mut Remote, url: &[u8]) {
+    if url.is_empty() {
+        remote.url.clear();
+    } else {
+        remote.url.push(url.to_vec());
+    }
+}
+
+fn add_pushurl(remote: &mut Remote, url: &[u8]) {
+    if url.is_empty() {
+        remote.pushurl.clear();
+    } else {
+        remote.pushurl.push(url.to_vec());
+    }
+}
+
+fn add_url_alias(remote: &mut Remote, url: &[u8], rewrites: &[Rewrite], push_rewrites: &[Rewrite]) {
+    let alias = alias_url(url, rewrites);
+    add_url(remote, alias.as_deref().unwrap_or(url));
+    if let Some(push) = alias_url(url, push_rewrites) {
+        add_pushurl(remote, &push);
+    }
+}
+
+fn parse_transport_option(remote: &mut Remote, value: Option<&[u8]>, key: &str) -> Result<()> {
+    let Some(value) = value else {
+        return Err(Error::fatal(message([&"missing value for '" as _, &key as _])));
+    };
+    if value.is_empty() {
+        remote.server_options.clear();
+    } else {
+        remote.server_options.push(value.to_vec());
+    }
+    Ok(())
+}
+
+fn string_value(entry: &crate::config::Entry) -> Result<Vec<u8>> {
+    Ok(entry.string()?.to_vec())
+}
+
+struct RemoteReader {
+    remotes: Vec<Remote>,
+    branch_remotes: Vec<(Vec<u8>, Vec<u8>)>,
+    rewrites: Vec<Rewrite>,
+    push_rewrites: Vec<Rewrite>,
+}
+
+impl RemoteReader {
+    fn read(&mut self, config: &Config, hash: HashKind) -> Result<()> {
+        for entry in config.entries() {
+            let key = entry.key.as_slice();
+            if let Some((Some(name), sub)) = split_key(key, "branch") {
+                if name.is_empty() {
+                    continue;
+                }
+                if sub == b"remote" {
+                    let value = string_value(entry)?;
+                    self.branch_remotes.retain(|(branch, _)| branch != name);
+                    self.branch_remotes.push((name.to_vec(), value));
+                }
+                continue;
+            }
+            if let Some((Some(base), sub)) = split_key(key, "url") {
+                if base.is_empty() {
+                    continue;
+                }
+                if sub == b"insteadof" || sub == b"pushinsteadof" {
+                    let value = string_value(entry)?;
+                    let rewrites = if sub == b"insteadof" { &mut self.rewrites } else { &mut self.push_rewrites };
+                    rewrite_named(rewrites, base).instead_of.push(value);
+                }
+                continue;
+            }
+            let Some((Some(name), sub)) = split_key(key, "remote") else { continue };
+            if name.is_empty() || name.first() == Some(&b'/') {
+                continue;
+            }
+            let remote = remote_named(&mut self.remotes, name, hash);
+            match sub {
+                b"url" => {
+                    let value = string_value(entry)?;
+                    add_url(remote, &value);
+                }
+                b"pushurl" => {
+                    let value = string_value(entry)?;
+                    add_pushurl(remote, &value);
+                }
+                b"fetch" => {
+                    let value = string_value(entry)?;
+                    remote.fetch.append(&value)?;
+                }
+                b"push" => {
+                    let value = string_value(entry)?;
+                    remote.push.append(&value)?;
+                }
+                b"uploadpack" => {
+                    let value = string_value(entry)?;
+                    if remote.uploadpack.is_none() {
+                        remote.uploadpack = Some(value);
+                    }
+                }
+                b"serveroption" => {
+                    let value = entry.value.as_deref();
+                    parse_transport_option(remote, value, &String::from_utf8_lossy(key))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn alias_all_urls(&mut self) {
+        for remote in &mut self.remotes {
+            for index in 0..remote.pushurl.len() {
+                if let Some(alias) = alias_url(&remote.pushurl[index], &self.rewrites) {
+                    remote.pushurl[index] = alias;
+                }
+            }
+            let add_pushurl_aliases = remote.pushurl.is_empty();
+            for index in 0..remote.url.len() {
+                if add_pushurl_aliases {
+                    let url = remote.url[index].clone();
+                    if let Some(alias) = alias_url(&url, &self.push_rewrites) {
+                        remote.pushurl.push(alias);
+                    }
+                }
+                if let Some(alias) = alias_url(&remote.url[index], &self.rewrites) {
+                    remote.url[index] = alias;
+                }
+            }
+        }
+    }
+}
+
+fn current_branch(refs: &Refs) -> Result<Option<Vec<u8>>> {
+    let Some(Target::Symbolic(mut name)) = refs.read(b"HEAD")? else { return Ok(None) };
+    for _ in 0..5 {
+        match refs.read(&name)? {
+            Some(Target::Symbolic(next)) => name = next,
+            _ => break,
+        }
+    }
+    Ok(name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec))
+}
+
+fn valid_remote_nick(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name != b"."
+        && name != b".."
+        && !name.contains(&b'/')
+}
+
+fn trim_end_ascii(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|byte| !crate::ctype::is_space(*byte)).map_or(0, |at| at + 1);
+    &text[..end]
+}
+
+fn trim_ascii(text: &[u8]) -> &[u8] {
+    let start = text.iter().position(|byte| !crate::ctype::is_space(*byte)).unwrap_or(text.len());
+    trim_end_ascii(&text[start..])
+}
+
+fn read_remotes_file(
+    repository: &Repository,
+    remote: &mut Remote,
+    rewrites: &[Rewrite],
+    push_rewrites: &[Rewrite],
+) -> Result<()> {
+    let path = repository.git_dir.join("remotes").join(std::ffi::OsStr::from_bytes(&remote.name));
+    let Ok(content) = std::fs::read(&path) else { return Ok(()) };
+    for line in content.split(|&byte| byte == b'\n') {
+        let line = trim_end_ascii(line.strip_suffix(b"\r").unwrap_or(line));
+        if let Some(rest) = line.strip_prefix(b"URL:") {
+            let value = rest.iter().position(|byte| !crate::ctype::is_space(*byte)).map_or(rest, |at| &rest[at..]);
+            add_url_alias(remote, value, rewrites, push_rewrites);
+        } else if let Some(rest) = line.strip_prefix(b"Push:") {
+            let value = rest.iter().position(|byte| !crate::ctype::is_space(*byte)).map_or(rest, |at| &rest[at..]);
+            remote.push.append(value)?;
+        } else if let Some(rest) = line.strip_prefix(b"Pull:") {
+            let value = rest.iter().position(|byte| !crate::ctype::is_space(*byte)).map_or(rest, |at| &rest[at..]);
+            remote.fetch.append(value)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_branches_file(
+    environment: &Environment,
+    config: &Config,
+    repository: &Repository,
+    remote: &mut Remote,
+    rewrites: &[Rewrite],
+    push_rewrites: &[Rewrite],
+) -> Result<()> {
+    let path = repository.git_dir.join("branches").join(std::ffi::OsStr::from_bytes(&remote.name));
+    let Ok(content) = std::fs::read(&path) else { return Ok(()) };
+    let first = content.split(|&byte| byte == b'\n').next().unwrap_or_default();
+    let first = trim_ascii(first);
+    if first.is_empty() {
+        return Ok(());
+    }
+    let (url, branch) = match first.iter().position(|&byte| byte == b'#') {
+        Some(at) => (first[..at].to_vec(), first[at + 1..].to_vec()),
+        None => (first.to_vec(), crate::refname::default_branch(environment, config)?),
+    };
+    add_url_alias(remote, &url, rewrites, push_rewrites);
+    remote.fetch.append(&[b"refs/heads/", &branch[..], b":refs/heads/", &remote.name[..]].concat())?;
+    remote.push.append(&[b"HEAD:refs/heads/", &branch[..]].concat())?;
+    Ok(())
+}
+
+fn validate_remote_url(config: &Config, remote: &Remote) -> Result<()> {
+    let Some(mode) = config.string("transfer.credentialsinurl")? else { return Ok(()) };
+    let warn = if mode == b"warn" {
+        true
+    } else if mode == b"die" {
+        false
+    } else if mode == b"allow" {
+        return Ok(());
+    } else {
+        return Err(Error::fatal(message([
+            &"unrecognized value transfer.credentialsInUrl: '" as _,
+            &mode as _,
+            &"'" as _,
+        ])));
+    };
+    for url in &remote.url {
+        let Ok(info) = url::url_normalize(url) else { continue };
+        if info.passwd_off == 0 {
+            continue;
+        }
+        let mut redacted = info.url[..info.passwd_off].to_vec();
+        redacted.extend_from_slice(b"<redacted>");
+        redacted.extend_from_slice(&info.url[info.passwd_off + info.passwd_len..]);
+        let text = message([&"URL '" as _, &redacted as _, &"' uses plaintext credentials" as _]);
+        if warn {
+            let mut line = b"warning: ".to_vec();
+            line.extend_from_slice(&text);
+            line.push(b'\n');
+            let _ = std::io::stderr().lock().write_all(&line);
+        } else {
+            return Err(Error::Fatal(text));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a remote name or URL as upstream `remote_get`. `None` when nothing is one.
+pub fn remote_get(
+    environment: &Environment,
+    config: &Config,
+    repository: Option<&Repository>,
+    hash: HashKind,
+    name: Option<&[u8]>,
+) -> Result<Option<Remote>> {
+    let mut reader = RemoteReader {
+        remotes: Vec::new(),
+        branch_remotes: Vec::new(),
+        rewrites: Vec::new(),
+        push_rewrites: Vec::new(),
+    };
+    reader.read(config, hash)?;
+    reader.alias_all_urls();
+    let branch = match repository {
+        Some(repository) => current_branch(&Refs::open(repository)?)?,
+        None => None,
+    };
+    let (chosen, name_given) = match name {
+        Some(name) => (name.to_vec(), true),
+        None => {
+            let branch_remote = branch.as_ref().and_then(|branch| {
+                reader.branch_remotes.iter().find(|(candidate, _)| candidate == branch).map(|(_, value)| value.clone())
+            });
+            if let Some(remote) = branch_remote {
+                (remote, true)
+            } else if reader.remotes.len() == 1 {
+                (reader.remotes[0].name.clone(), false)
+            } else {
+                (b"origin".to_vec(), false)
+            }
+        }
+    };
+    let mut remote = remote_named(&mut reader.remotes, &chosen, hash).clone();
+    if !BREAKING_CHANGES
+        && valid_remote_nick(&chosen)
+        && let Some(repository) = repository
+    {
+        if remote.url.is_empty() {
+            read_remotes_file(repository, &mut remote, &reader.rewrites, &reader.push_rewrites)?;
+        }
+        if remote.url.is_empty() {
+            read_branches_file(
+                environment,
+                config,
+                repository,
+                &mut remote,
+                &reader.rewrites,
+                &reader.push_rewrites,
+            )?;
+        }
+    }
+    if name_given && remote.url.is_empty() {
+        let mut alias = Remote { name: chosen.clone(), ..remote.clone() };
+        add_url_alias(&mut alias, &chosen, &reader.rewrites, &reader.push_rewrites);
+        remote = alias;
+    }
+    if remote.url.is_empty() {
+        return Ok(None);
+    }
+    validate_remote_url(config, &remote)?;
+    Ok(Some(remote))
+}
+
+/// What `ls-remote` asks a server for. Upstream `struct transport_ls_refs_options`.
+#[derive(Clone, Debug, Default)]
+pub struct LsRefsOptions {
+    pub ref_prefixes: Vec<Vec<u8>>,
+}
+
+/// One advertised ref, as `ls-remote` prints it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRef {
+    pub name: Vec<u8>,
+    pub oid: Oid,
+    pub symref: Option<Vec<u8>>,
+}
+
+/// The refs a remote advertised, and the object format it uses.
+#[derive(Clone, Debug)]
+pub struct RefsAdvertisement {
+    pub hash: HashKind,
+    pub refs: Vec<RemoteRef>,
+}
+
+fn hide_rules(config: &Config) -> Result<Vec<Vec<u8>>> {
+    let mut rules = Vec::new();
+    for entry in config.entries() {
+        if entry.key != b"transfer.hiderefs" && entry.key != b"uploadpack.hiderefs" {
+            continue;
+        }
+        let value = entry.string()?;
+        let mut end = value.len();
+        while end > 0 && value[end - 1] == b'/' {
+            end -= 1;
+        }
+        rules.push(value[..end].to_vec());
+    }
+    Ok(rules)
+}
+
+fn ref_is_hidden(name: &[u8], name_full: &[u8], rules: &[Vec<u8>]) -> bool {
+    for rule in rules.iter().rev() {
+        let (negative, rule) = match rule.strip_prefix(b"!") {
+            Some(rest) => (true, rest),
+            None => (false, rule.as_slice()),
+        };
+        let (full, rule) = match rule.strip_prefix(b"^") {
+            Some(rest) => (true, rest),
+            None => (false, rule),
+        };
+        let subject = if full { name_full } else { name };
+        if subject.starts_with(rule)
+            && (subject.len() == rule.len() || subject[rule.len()] == b'/')
+        {
+            return !negative;
+        }
+    }
+    false
+}
+
+struct HeadInfo {
+    oid: Oid,
+    symref: Option<Vec<u8>>,
+}
+
+fn resolve_head(refs: &Refs) -> Result<Option<HeadInfo>> {
+    match refs.read(b"HEAD")? {
+        Some(Target::Oid(oid)) if !oid.is_null() => Ok(Some(HeadInfo { oid, symref: None })),
+        Some(Target::Symbolic(_)) => match refs.resolve(b"HEAD")? {
+            crate::refs::Resolution::Found { name, oid } if !oid.is_null() => {
+                Ok(Some(HeadInfo { oid, symref: Some(name) }))
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn follow_ref_name(refs: &Refs, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut current = name.to_vec();
+    for _ in 0..5 {
+        match refs.read(&current)? {
+            Some(Target::Symbolic(next)) => current = next,
+            _ => return Ok(Some(current)),
+        }
+    }
+    Ok(None)
+}
+
+fn peeled_oid(refs: &Refs, odb: &Odb, reference: &Reference) -> Option<Oid> {
+    refs.peel(reference, odb).unwrap_or_default()
+}
+
+fn is_glob_special(byte: u8) -> bool {
+    matches!(byte, b'*' | b'?' | b'[' | b'\\')
+}
+
+fn longest_prefixes(patterns: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    fn walk(out: &mut Vec<Vec<u8>>, prefix: &mut Vec<u8>, patterns: &[&[u8]]) {
+        if patterns.iter().any(|pattern| {
+            pattern.get(prefix.len()).is_none_or(|&byte| is_glob_special(byte))
+        }) {
+            out.push(prefix.clone());
+            return;
+        }
+        let mut at = 0;
+        while at < patterns.len() {
+            let byte = patterns[at][prefix.len()];
+            let mut end = at + 1;
+            while end < patterns.len() && patterns[end][prefix.len()] == byte {
+                end += 1;
+            }
+            prefix.push(byte);
+            walk(out, prefix, &patterns[at..end]);
+            prefix.pop();
+            at = end;
+        }
+    }
+    let mut sorted: Vec<&[u8]> = patterns.iter().map(Vec::as_slice).collect();
+    sorted.sort_unstable();
+    let mut out = Vec::new();
+    let mut prefix = Vec::new();
+    walk(&mut out, &mut prefix, &sorted);
+    out
+}
+
+fn ref_matches(prefixes: &[Vec<u8>], name: &[u8]) -> bool {
+    prefixes.is_empty() || prefixes.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn local_refs(service: &LocalService, version: ProtocolVersion, options: &LsRefsOptions) -> Result<RefsAdvertisement> {
+    let repository = &service.repository;
+    let refs = Refs::open(repository)?;
+    let mut odb_environment = service.environment.clone();
+    odb_environment.set("GIT_NO_REPLACE_OBJECTS", "1");
+    let odb = Odb::open(repository, &odb_environment, &repository.git_dir, &refs)?;
+    let rules = hide_rules(&repository.config)?;
+    let head = resolve_head(&refs)?;
+    let mut advertised = Vec::new();
+
+    if version == ProtocolVersion::V2 {
+        if let Some(head) = &head
+            && !ref_is_hidden(b"HEAD", b"HEAD", &rules)
+            && ref_matches(&options.ref_prefixes, b"HEAD")
+        {
+            advertised.push(RemoteRef {
+                name: b"HEAD".to_vec(),
+                oid: head.oid,
+                symref: head.symref.clone(),
+            });
+            let reference = Reference {
+                name: b"HEAD".to_vec(),
+                oid: head.oid,
+                is_symbolic: head.symref.is_some(),
+                peeled: Peeled::Unknown,
+            };
+            if let Some(peeled) = peeled_oid(&refs, &odb, &reference) {
+                advertised.push(RemoteRef {
+                    name: b"HEAD^{}".to_vec(),
+                    oid: peeled,
+                    symref: None,
+                });
+            }
+        }
+        let mut prefixes = options.ref_prefixes.clone();
+        if prefixes.is_empty() {
+            prefixes.push(Vec::new());
+        }
+        let prefixes = longest_prefixes(&prefixes);
+        let all = refs.list(b"refs/")?;
+        for prefix in &prefixes {
+            for reference in all.iter().filter(|reference| reference.name.starts_with(prefix)) {
+                if ref_is_hidden(&reference.name, &reference.name, &rules) {
+                    continue;
+                }
+                let symref = if reference.is_symbolic {
+                    follow_ref_name(&refs, &reference.name)?
+                } else {
+                    None
+                };
+                advertised.push(RemoteRef {
+                    name: reference.name.clone(),
+                    oid: reference.oid,
+                    symref,
+                });
+                if let Some(peeled) = peeled_oid(&refs, &odb, reference) {
+                    advertised.push(RemoteRef {
+                        name: [reference.name.as_slice(), b"^{}"].concat(),
+                        oid: peeled,
+                        symref: None,
+                    });
+                }
+            }
+        }
+    } else {
+        if let Some(head) = &head
+            && !ref_is_hidden(b"HEAD", b"HEAD", &rules)
+        {
+            advertised.push(RemoteRef {
+                name: b"HEAD".to_vec(),
+                oid: head.oid,
+                symref: head.symref.clone(),
+            });
+            let reference = Reference {
+                name: b"HEAD".to_vec(),
+                oid: head.oid,
+                is_symbolic: head.symref.is_some(),
+                peeled: Peeled::Unknown,
+            };
+            if let Some(peeled) = peeled_oid(&refs, &odb, &reference) {
+                advertised.push(RemoteRef {
+                    name: b"HEAD^{}".to_vec(),
+                    oid: peeled,
+                    symref: None,
+                });
+            }
+        }
+        for reference in refs.list(b"refs/")? {
+            if ref_is_hidden(&reference.name, &reference.name, &rules) {
+                continue;
+            }
+            advertised.push(RemoteRef {
+                name: reference.name.clone(),
+                oid: reference.oid,
+                symref: None,
+            });
+            if let Some(peeled) = peeled_oid(&refs, &odb, &reference) {
+                advertised.push(RemoteRef {
+                    name: [reference.name.as_slice(), b"^{}"].concat(),
+                    oid: peeled,
+                    symref: None,
+                });
+            }
+        }
+    }
+    Ok(RefsAdvertisement { hash: repository.format.hash, refs: advertised })
+}
+
+/// A chosen transport, ready to list a remote's refs. Upstream `struct transport`.
+pub struct Transport {
+    environment: Environment,
+    config: Config,
+    url: Vec<u8>,
+    program: Vec<u8>,
+    cli_server_options: Option<Vec<Vec<u8>>>,
+    remote_server_options: Vec<Vec<u8>>,
+    version: ProtocolVersion,
+    connection: Option<Connection>,
+    hash: HashKind,
+    advertisement: Option<RefsAdvertisement>,
+}
+
+fn is_urlschemechar(first: bool, byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || (!first && matches!(byte, b'+' | b'-' | b'.'))
+}
+
+fn is_bundle_file(url: &[u8]) -> bool {
+    let path = std::ffi::OsStr::from_bytes(url);
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut header = [0u8; 128];
+    let count = std::io::Read::read(&mut file, &mut header).unwrap_or(0);
+    let header = &header[..count];
+    header.starts_with(b"# v2 git bundle\n") || header.starts_with(b"# v3 git bundle\n")
+        || header.starts_with(b"# v2 git bundle\r\n") || header.starts_with(b"# v3 git bundle\r\n")
+}
+
+impl Transport {
+    /// Upstream `transport_get` with the upload-pack and server-option overrides `ls-remote`
+    /// sets. Refuses what xgit does not drive yet.
+    pub fn get(
+        environment: &Environment,
+        config: &Config,
+        remote: &Remote,
+        uploadpack: Option<&[u8]>,
+        server_options: Option<Vec<Vec<u8>>>,
+    ) -> Result<Self> {
+        let url = remote.url[0].clone();
+        let mut p = 0;
+        while p < url.len() && is_urlschemechar(p == 0, url[p]) {
+            p += 1;
+        }
+        if url[p..].starts_with(b"::") {
+            return Err(Error::unsupported(message([
+                &"remote helper '" as _,
+                &&url[..p] as _,
+                &"'" as _,
+            ])));
+        }
+        if url.starts_with(b"rsync:") {
+            return Err(Error::fatal("git-over-rsync is no longer supported"));
+        }
+        if url::url_is_local_not_ssh(&url) && is_bundle_file(&url) {
+            return Err(Error::unsupported("the bundle transport"));
+        }
+        let builtin = !url::is_url(&url)
+            || url.starts_with(b"file://")
+            || url.starts_with(b"git://")
+            || url.starts_with(b"ssh://")
+            || url.starts_with(b"git+ssh://")
+            || url.starts_with(b"ssh+git://");
+        if !builtin {
+            let scheme = match url.iter().position(|&byte| byte == b':') {
+                Some(colon) => &url[..colon],
+                None => &url[..],
+            };
+            return Err(Error::unsupported(message([
+                &"the " as _,
+                &scheme as _,
+                &" transport" as _,
+            ])));
+        }
+        let program = match uploadpack {
+            Some(program) => program.to_vec(),
+            None => remote.uploadpack.clone().unwrap_or_else(|| b"git-upload-pack".to_vec()),
+        };
+        Ok(Self {
+            environment: environment.clone(),
+            config: config.clone(),
+            url,
+            program,
+            cli_server_options: server_options,
+            remote_server_options: remote.server_options.clone(),
+            version: ProtocolVersion::V0,
+            connection: None,
+            hash: HashKind::Sha1,
+            advertisement: None,
+        })
+    }
+
+    pub fn hash(&self) -> HashKind {
+        self.hash
+    }
+
+    /// Lists the remote's refs, connecting on first use. Upstream
+    /// `transport_get_remote_refs`.
+    pub fn get_remote_refs(&mut self, options: &LsRefsOptions) -> Result<RefsAdvertisement> {
+        if let Some(advertisement) = &self.advertisement {
+            return Ok(advertisement.clone());
+        }
+        let version = connect::client_protocol_version(&self.environment, &self.config)?;
+        self.version = version;
+        if self.connection.is_none() {
+            let connection =
+                connect::connect(&self.environment, &self.config, &self.url, &self.program, version)?;
+            self.connection = Some(connection);
+        }
+        let advertisement = match self.connection.as_mut() {
+            Some(Connection::Local(service)) => {
+                if version != ProtocolVersion::V2 {
+                    die_if_server_options(self.cli_server_options.as_deref())?;
+                }
+                if service.environment.get("GIT_NAMESPACE").is_some_and(|namespace| !namespace.as_bytes().is_empty()) {
+                    return Err(Error::unsupported("namespaced refs in the local transport"));
+                }
+                local_refs(service, version, options)?
+            }
+            Some(Connection::Tunnel(tunnel)) => {
+                let cli = self.cli_server_options.as_deref();
+                let remote = &self.remote_server_options;
+                handshake(tunnel, version, options, cli, remote)?
+            }
+            None => return Err(Error::fatal("transport is not connected")),
+        };
+        self.hash = advertisement.hash;
+        self.advertisement = Some(advertisement.clone());
+        Ok(advertisement)
+    }
+
+    /// Upstream `transport_disconnect`: sends the final flush, waits for the child and
+    /// reports whether disconnecting failed.
+    pub fn disconnect(&mut self) -> bool {
+        if let Some(Connection::Tunnel(mut tunnel)) = self.connection.take() {
+            let _ = pktline::write_flush(&mut tunnel);
+            tunnel.close_read();
+            tunnel.close_write();
+            tunnel.finish();
+        } else {
+            self.connection = None;
+        }
+        false
+    }
+}
+
+fn warning(text: &[u8]) {
+    let mut line = b"warning: ".to_vec();
+    line.extend_from_slice(text);
+    line.push(b'\n');
+    let _ = std::io::stderr().lock().write_all(&line);
+}
+
+/// Upstream `next_server_feature_value`: the next value of `feature` in a space-separated
+/// feature list, advancing `offset`.
+fn next_feature_value<'a>(list: &'a [u8], feature: &[u8], offset: &mut usize) -> Option<&'a [u8]> {
+    let mut scan = *offset;
+    loop {
+        if scan >= list.len() {
+            return None;
+        }
+        let rest = &list[scan..];
+        let found = rest.windows(feature.len()).position(|window| window == feature)? + scan;
+        let boundary = found == scan || (found > 0 && crate::ctype::is_space(list[found - 1]));
+        if boundary {
+            let after = found + feature.len();
+            if after == list.len() || crate::ctype::is_space(list[after]) {
+                *offset = after;
+                return Some(&list[after..after]);
+            }
+            if list[after] == b'=' {
+                let start = after + 1;
+                let end = start
+                    + list[start..]
+                        .iter()
+                        .position(|&byte| matches!(byte, b' ' | b'\t' | b'\n'))
+                        .unwrap_or(list.len() - start);
+                *offset = end;
+                return Some(&list[start..end]);
+            }
+        }
+        scan = found + 1;
+    }
+}
+
+fn feature_request(list: &[u8], feature: &[u8]) -> bool {
+    let mut offset = 0;
+    next_feature_value(list, feature, &mut offset).is_some()
+}
+
+fn initial_contact(unexpected: bool) -> Error {
+    if unexpected {
+        return Error::fatal("the remote end hung up upon initial contact");
+    }
+    Error::fatal("Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.")
+}
+
+fn die_unexpected(line: &[u8]) -> Error {
+    Error::fatal(message([
+        &"protocol error: unexpected '" as _,
+        &line as _,
+        &"'" as _,
+    ]))
+}
+
+fn process_dummy_ref(line: &[u8], hash: HashKind) -> bool {
+    let hex_len = hash.hex_len();
+    if line.len() < hex_len || line.get(hex_len) != Some(&b' ') {
+        return false;
+    }
+    let Some(oid) = Oid::from_hex(hash, &line[..hex_len]) else { return false };
+    if !oid.is_null() {
+        return false;
+    }
+    let tail = &line[hex_len + 1..];
+    let name = match tail.iter().position(|&byte| byte == 0) {
+        Some(nul) => &tail[..nul],
+        None => tail,
+    };
+    name == b"capabilities^{}"
+}
+
+fn check_no_capabilities(line: &[u8]) {
+    if let Some(nul) = line.iter().position(|&byte| byte == 0)
+        && nul + 1 < line.len()
+    {
+        warning(&message([
+            &"ignoring capabilities after first line '" as _,
+            &&line[nul + 1..] as _,
+            &"'" as _,
+        ]));
+    }
+}
+
+fn process_v0_ref(line: &[u8], hash: HashKind, refs: &mut Vec<RemoteRef>) -> Result<bool> {
+    let hex_len = hash.hex_len();
+    if line.len() < hex_len {
+        return Ok(false);
+    }
+    let Some(oid) = Oid::from_hex(hash, &line[..hex_len]) else { return Ok(false) };
+    if line.get(hex_len) != Some(&b' ') {
+        return Ok(false);
+    }
+    let rest = &line[hex_len + 1..];
+    let (name, _) = match rest.iter().position(|&byte| byte == 0) {
+        Some(nul) => (&rest[..nul], &rest[nul + 1..]),
+        None => (rest, &rest[rest.len()..]),
+    };
+    if name == b".have" {
+    } else if name == b"capabilities^{}" {
+        return Err(Error::fatal("protocol error: unexpected capabilities^{}"));
+    } else {
+        refs.push(RemoteRef { name: name.to_vec(), oid, symref: None });
+    }
+    if line.contains(&0) {
+        check_no_capabilities(line);
+    }
+    Ok(true)
+}
+
+fn process_shallow(line: &[u8], hash: HashKind) -> Result<bool> {
+    let Some(rest) = line.strip_prefix(b"shallow ") else { return Ok(false) };
+    let (arg, _) = match rest.iter().position(|&byte| byte == 0) {
+        Some(nul) => (&rest[..nul], &rest[nul + 1..]),
+        None => (rest, &rest[rest.len()..]),
+    };
+    let hex_len = hash.hex_len();
+    if arg.len() < hex_len || Oid::from_hex(hash, &arg[..hex_len]).is_none() {
+        return Err(Error::fatal(message([
+            &"protocol error: expected shallow sha-1, got '" as _,
+            &arg as _,
+            &"'" as _,
+        ])));
+    }
+    if line.contains(&0) {
+        check_no_capabilities(line);
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum V0State {
+    First,
+    Ref,
+    Shallow,
+}
+
+fn update_hash_from_caps(caps: &[u8], hash: &mut HashKind) {
+    let mut offset = 0;
+    if let Some(value) = next_feature_value(caps, b"object-format", &mut offset) {
+        if let Some(kind) = HashKind::from_name(value) {
+            *hash = kind;
+        }
+    } else {
+        *hash = HashKind::Sha1;
+    }
+}
+
+fn annotate_symrefs(caps: &[u8], refs: &mut [RemoteRef]) {
+    let mut found: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut offset = 0;
+    while let Some(value) = next_feature_value(caps, b"symref", &mut offset) {
+        if value.is_empty() {
+            continue;
+        }
+        let Some(colon) = value.iter().position(|&byte| byte == b':') else { continue };
+        let (name, target) = (&value[..colon], &value[colon + 1..]);
+        let options = RefNameOptions { allow_onelevel: true, refspec_pattern: false };
+        if !check_refname_format(name, options) || !check_refname_format(target, options) {
+            continue;
+        }
+        found.push((name.to_vec(), target.to_vec()));
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut mapping = std::collections::BTreeMap::new();
+    for (name, target) in found {
+        mapping.entry(name).or_insert(target);
+    }
+    for reference in refs.iter_mut() {
+        if let Some(target) = mapping.get(&reference.name) {
+            reference.symref = Some(target.clone());
+        }
+    }
+}
+
+fn get_remote_heads(
+    reader: &mut pktline::Reader<&mut Tunnel>,
+    hash: &mut HashKind,
+    caps: &mut Option<Vec<u8>>,
+) -> Result<Vec<RemoteRef>> {
+    let mut refs = Vec::new();
+    let mut state = V0State::First;
+    loop {
+        let data = match reader.read()? {
+            pktline::ReadStatus::Normal(data) => data,
+            pktline::ReadStatus::Flush => break,
+            pktline::ReadStatus::Delim | pktline::ReadStatus::ResponseEnd => {
+                return Err(Error::fatal("invalid packet"));
+            }
+            pktline::ReadStatus::Eof => return Err(initial_contact(true)),
+        };
+        let mut line = data.as_slice();
+        if state == V0State::First {
+            if let Some(nul) = line.iter().position(|&byte| byte == 0) {
+                let capabilities = line[nul + 1..].to_vec();
+                let mut current = *hash;
+                update_hash_from_caps(&capabilities, &mut current);
+                *hash = current;
+                reader.hash = current;
+                *caps = Some(capabilities);
+                line = &line[..nul];
+            } else {
+                *hash = HashKind::Sha1;
+                reader.hash = HashKind::Sha1;
+            }
+            if process_dummy_ref(line, *hash) {
+                state = V0State::Shallow;
+                continue;
+            }
+            state = V0State::Ref;
+        }
+        if state == V0State::Ref && process_v0_ref(line, *hash, &mut refs)? {
+            continue;
+        }
+        state = V0State::Shallow;
+        if process_shallow(line, *hash)? {
+            continue;
+        }
+        let shown = match line.iter().position(|&byte| byte == 0) {
+            Some(nul) => &line[..nul],
+            None => line,
+        };
+        return Err(die_unexpected(shown));
+    }
+    Ok(refs)
+}
+
+struct V2Caps {
+    lines: Vec<Vec<u8>>,
+}
+
+impl V2Caps {
+    fn supports(&self, capability: &[u8]) -> bool {
+        self.lines.iter().any(|line| {
+            line.strip_prefix(capability).is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'='))
+        })
+    }
+
+    fn feature_value(&self, capability: &[u8]) -> Option<&[u8]> {
+        self.lines.iter().find_map(|line| {
+            line.strip_prefix(capability).and_then(|rest| rest.strip_prefix(b"="))
+        })
+    }
+
+    fn has_feature(&self, capability: &[u8], feature: &[u8]) -> bool {
+        for line in &self.lines {
+            if let Some(rest) = line.strip_prefix(capability)
+                && (rest.is_empty() || rest.first() == Some(&b'='))
+            {
+                let value = rest.strip_prefix(b"=").unwrap_or(rest);
+                return feature_request(value, feature);
+            }
+        }
+        false
+    }
+}
+
+fn determine_client_version(line: &[u8]) -> Result<ProtocolVersion> {
+    let Some(rest) = line.strip_prefix(b"version ") else { return Ok(ProtocolVersion::V0) };
+    match rest {
+        b"1" => Ok(ProtocolVersion::V1),
+        b"2" => Ok(ProtocolVersion::V2),
+        b"0" => Err(Error::fatal("protocol error: server explicitly said version 0")),
+        _ => Err(Error::fatal("server is speaking an unknown protocol")),
+    }
+}
+
+fn discover_version(
+    reader: &mut pktline::Reader<&mut Tunnel>,
+) -> Result<(ProtocolVersion, Option<V2Caps>)> {
+    let version = match reader.peek()? {
+        pktline::ReadStatus::Eof => return Err(initial_contact(false)),
+        pktline::ReadStatus::Flush | pktline::ReadStatus::Delim | pktline::ReadStatus::ResponseEnd => {
+            ProtocolVersion::V0
+        }
+        pktline::ReadStatus::Normal(line) => determine_client_version(&line)?,
+    };
+    match version {
+        ProtocolVersion::V2 => {
+            let mut lines = Vec::new();
+            loop {
+                match reader.read()? {
+                    pktline::ReadStatus::Normal(line) => lines.push(line),
+                    pktline::ReadStatus::Flush => break,
+                    _ => return Err(Error::fatal("expected flush after capabilities")),
+                }
+            }
+            Ok((ProtocolVersion::V2, Some(V2Caps { lines })))
+        }
+        ProtocolVersion::V1 => {
+            let _ = reader.read()?;
+            Ok((ProtocolVersion::V1, None))
+        }
+        ProtocolVersion::V0 => Ok((ProtocolVersion::V0, None)),
+    }
+}
+
+fn die_if_server_options(server_options: Option<&[Vec<u8>]>) -> Result<()> {
+    if server_options.is_none_or(<[Vec<u8>]>::is_empty) {
+        return Ok(());
+    }
+    let _ = std::io::stderr().lock().write_all(
+        b"hint: see protocol.version in 'git help config' for more details\n",
+    );
+    Err(Error::fatal("server options require protocol version 2 or later"))
+}
+
+fn process_ref_v2(line: &[u8], hash: HashKind, refs: &mut Vec<RemoteRef>) -> Result<bool> {
+    let sections: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
+    if sections.len() < 2 {
+        return Ok(false);
+    }
+    let mut at = 0;
+    if sections[at] == b"unborn" {
+        return Ok(true);
+    }
+    let Some(oid) = Oid::from_hex(hash, sections[at]) else { return Ok(false) };
+    at += 1;
+    let name = sections[at];
+    at += 1;
+    let options = RefNameOptions { allow_onelevel: true, refspec_pattern: false };
+    if !check_refname_format(name, options) {
+        warning(&message([
+            &"remote advertised invalid ref name '" as _,
+            &name as _,
+            &"', ignoring" as _,
+        ]));
+        return Ok(true);
+    }
+    let index = refs.len();
+    refs.push(RemoteRef { name: name.to_vec(), oid, symref: None });
+    for argument in &sections[at..] {
+        if let Some(target) = argument.strip_prefix(b"symref-target:") {
+            if check_refname_format(target, RefNameOptions::default()) {
+                refs[index].symref = Some(target.to_vec());
+            } else {
+                warning(&message([
+                    &"remote advertised invalid symref-target '" as _,
+                    &target as _,
+                    &"', ignoring" as _,
+                ]));
+            }
+        }
+        if let Some(peeled) = argument.strip_prefix(b"peeled:") {
+            let Some(peeled_oid) = Oid::from_hex(hash, peeled) else { return Ok(false) };
+            let peeled_name = [name, b"^{}"].concat();
+            refs.push(RemoteRef { name: peeled_name, oid: peeled_oid, symref: None });
+        }
+    }
+    Ok(true)
+}
+
+fn write_to(reader: &mut pktline::Reader<&mut Tunnel>, data: &[u8]) -> Result<()> {
+    pktline::write(reader.input_mut(), data).map_err(|error| Error::fatal(error.message()))
+}
+
+fn flush_to(reader: &mut pktline::Reader<&mut Tunnel>) -> Result<()> {
+    pktline::write_flush(reader.input_mut()).map_err(|error| Error::fatal(format!("packet write failed: {error}")))
+}
+
+fn delim_to(reader: &mut pktline::Reader<&mut Tunnel>) -> Result<()> {
+    pktline::write_delim(reader.input_mut()).map_err(|error| Error::fatal(format!("packet write failed: {error}")))
+}
+
+fn handshake_v2(
+    caps: &V2Caps,
+    reader: &mut pktline::Reader<&mut Tunnel>,
+    options: &LsRefsOptions,
+    server_options: Option<&[Vec<u8>]>,
+) -> Result<RefsAdvertisement> {
+    if !caps.supports(b"ls-refs") {
+        return Err(Error::fatal("server doesn't support 'ls-refs'"));
+    }
+    if caps.supports(b"agent") {
+        write_to(reader, format!("agent=git/{}\n", crate::COMPATIBLE_WITH).as_bytes())?;
+    }
+    if let Some(name) = caps.feature_value(b"object-format") {
+        let Some(kind) = HashKind::from_name(name) else {
+            return Err(Error::fatal(message([
+                &"unknown object format '" as _,
+                &name as _,
+                &"' specified by server" as _,
+            ])));
+        };
+        reader.hash = kind;
+        write_to(reader, format!("object-format={}\n", kind.name()).as_bytes())?;
+    } else {
+        reader.hash = HashKind::Sha1;
+    }
+    if let Some(server_options) = server_options.filter(|options| !options.is_empty()) {
+        if !caps.supports(b"server-option") {
+            return Err(Error::fatal("server doesn't support 'server-option'"));
+        }
+        for option in server_options {
+            write_to(reader, &[b"server-option=" as &[u8], option, b"\n"].concat())?;
+        }
+    }
+    delim_to(reader)?;
+    write_to(reader, b"peel\n")?;
+    write_to(reader, b"symrefs\n")?;
+    if caps.has_feature(b"ls-refs", b"unborn") {
+        write_to(reader, b"unborn\n")?;
+    }
+    for prefix in &options.ref_prefixes {
+        write_to(reader, &[b"ref-prefix " as &[u8], prefix, b"\n"].concat())?;
+    }
+    flush_to(reader)?;
+
+    let mut refs = Vec::new();
+    loop {
+        match reader.read()? {
+            pktline::ReadStatus::Normal(line) => {
+                if !process_ref_v2(&line, reader.hash, &mut refs)? {
+                    return Err(Error::fatal(message([
+                        &"invalid ls-refs response: " as _,
+                        &line as _,
+                    ])));
+                }
+            }
+            pktline::ReadStatus::Flush => break,
+            _ => return Err(Error::fatal("expected flush after ref listing")),
+        }
+    }
+    Ok(RefsAdvertisement { hash: reader.hash, refs })
+}
+
+fn handshake(
+    tunnel: &mut Tunnel,
+    requested_version: ProtocolVersion,
+    options: &LsRefsOptions,
+    cli_server_options: Option<&[Vec<u8>]>,
+    remote_server_options: &[Vec<u8>],
+) -> Result<RefsAdvertisement> {
+    let _ = requested_version;
+    let mut reader = pktline::Reader::new(tunnel, HashKind::Sha1);
+    reader.die_on_err = true;
+    let (version, caps) = discover_version(&mut reader)?;
+    match version {
+        ProtocolVersion::V2 => {
+            let server_options = match cli_server_options.filter(|options| !options.is_empty()) {
+                Some(options) => Some(options),
+                None if !remote_server_options.is_empty() => Some(remote_server_options),
+                None => None,
+            };
+            let caps = caps.unwrap_or(V2Caps { lines: Vec::new() });
+            handshake_v2(&caps, &mut reader, options, server_options)
+        }
+        ProtocolVersion::V0 | ProtocolVersion::V1 => {
+            die_if_server_options(cli_server_options)?;
+            let mut hash = HashKind::Sha1;
+            let mut captured_caps = None;
+            let mut refs = get_remote_heads(&mut reader, &mut hash, &mut captured_caps)?;
+            if let Some(caps) = &captured_caps {
+                annotate_symrefs(caps, &mut refs);
+            }
+            Ok(RefsAdvertisement { hash, refs })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_refs_follow_the_last_matching_rule() {
+        let rules = vec![
+            b"refs/tags".to_vec(),
+            b"!refs/tags/magic".to_vec(),
+            b"refs/tags/magic/one".to_vec(),
+        ];
+        assert!(ref_is_hidden(b"refs/tags/mark", b"refs/tags/mark", &rules));
+        assert!(!ref_is_hidden(b"refs/tags/magic/two", b"refs/tags/magic/two", &rules));
+        assert!(ref_is_hidden(b"refs/tags/magic/one", b"refs/tags/magic/one", &rules));
+        assert!(!ref_is_hidden(b"refs/heads/main", b"refs/heads/main", &rules));
+        let caret = vec![b"^refs/heads/foo".to_vec()];
+        assert!(ref_is_hidden(b"other", b"refs/heads/foo", &caret));
+        assert!(!ref_is_hidden(b"refs/heads/foo", b"other", &caret));
+    }
+
+    #[test]
+    fn prefixes_are_collapsed_and_ordered() {
+        assert_eq!(longest_prefixes(&[b"refs/tags/".to_vec(), b"refs/heads/".to_vec()]), vec![
+            b"refs/heads/".to_vec(),
+            b"refs/tags/".to_vec(),
+        ]);
+        assert_eq!(longest_prefixes(&[b"refs/heads/".to_vec(), b"refs/".to_vec()]), vec![b"refs/".to_vec()]);
+        assert_eq!(longest_prefixes(&[Vec::new()]), vec![Vec::new()]);
+    }
+
+    #[test]
+    fn v2_capabilities_match_whole_features() {
+        let caps = V2Caps {
+            lines: vec![
+                b"version 2".to_vec(),
+                b"agent=git/2.98.0".to_vec(),
+                b"ls-refs=unborn".to_vec(),
+                b"object-format=sha256".to_vec(),
+                b"server-option".to_vec(),
+            ],
+        };
+        assert!(caps.supports(b"ls-refs"));
+        assert!(caps.supports(b"server-option"));
+        assert!(!caps.supports(b"fetch"));
+        assert!(caps.has_feature(b"ls-refs", b"unborn"));
+        assert!(!caps.has_feature(b"ls-refs", b"peel"));
+        assert_eq!(caps.feature_value(b"object-format"), Some(b"sha256".as_slice()));
+        assert_eq!(caps.feature_value(b"agent"), Some(b"git/2.98.0".as_slice()));
+    }
+
+    #[test]
+    fn feature_values_stop_at_word_boundaries() {
+        let caps = b"some other caps including a-fake-symref-cap symref=HEAD:refs/heads/main symref=refs/remotes/o/HEAD:refs/remotes/o/main";
+        let mut offset = 0;
+        assert_eq!(next_feature_value(caps, b"symref", &mut offset), Some(b"HEAD:refs/heads/main".as_slice()));
+        assert_eq!(
+            next_feature_value(caps, b"symref", &mut offset),
+            Some(b"refs/remotes/o/HEAD:refs/remotes/o/main".as_slice())
+        );
+        assert_eq!(next_feature_value(caps, b"symref", &mut offset), None);
+    }
+}

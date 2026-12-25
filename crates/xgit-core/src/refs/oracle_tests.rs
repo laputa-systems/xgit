@@ -21,8 +21,8 @@ use crate::{Error, Result};
 
 use super::reftable::is_marker;
 use super::{
-    Effort, LogPolicy, NewValue, OldValue, RefUpdate, ReflogExpiry, Refs, Resolution, SymbolicPolicy, Target,
-    UpdateContext, create_storage,
+    Effort, LogPolicy, NewValue, OldValue, OptimizeOptions, RefUpdate, ReflogExpiry, Refs, Resolution,
+    SymbolicPolicy, Target, UpdateContext, create_storage,
 };
 
 pub(super) const FORMATS: [RefFormat; 2] = [RefFormat::Files, RefFormat::Reftable];
@@ -639,11 +639,12 @@ fn both_can_write_to_one_repository() {
         assert_eq!(xgit.refs.reflog(b"HEAD").unwrap().unwrap().entries.len(), 30);
         let state = world.state();
         let head = xgit.refs.reflog(b"HEAD");
-        xgit.refs.optimize(Effort::Full, &xgit.context()).unwrap();
+        let options = OptimizeOptions { effort: Effort::Full, prune: true, includes: &[b"*"], excludes: &[] };
+        xgit.refs.optimize(&options, &xgit.context()).unwrap();
         assert_eq!(xgit.refs.reflog(b"HEAD"), head);
         // Packing loose refs is always possible, even when there are none.
         let is_files = format == RefFormat::Files;
-        assert_eq!(xgit.refs.needs_optimizing(Effort::Full, &xgit.context()), Ok(is_files));
+        assert_eq!(xgit.refs.needs_optimizing(&options, &xgit.context()), Ok(is_files));
         assert_eq!(world.state(), state);
         if is_files {
             assert_eq!(fs::read_dir(world.root().join(".git/refs/heads")).unwrap().count(), 0);
