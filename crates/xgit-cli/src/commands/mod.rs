@@ -36,6 +36,7 @@ mod ls_remote;
 mod ls_tree;
 mod mailinfo;
 mod mailsplit;
+mod pack_refs;
 mod prune_packed;
 mod read_tree;
 mod sh_i18n_envsubst;
@@ -89,6 +90,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-tree", ls_tree::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
+    ("pack-refs", pack_refs::run),
     ("prune-packed", prune_packed::run),
     ("read-tree", read_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),

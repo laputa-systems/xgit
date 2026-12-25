@@ -30,7 +30,10 @@ use super::transaction::{
     Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, Refusal, Rejected, SymbolicPolicy,
     TransactionFailure, UpdateContext, check_available, check_old, fatal, peel, split_head, split_symbolic,
 };
-use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Resolution, Stored, Target, follow, read};
+use super::{
+    Backend, Duplication, Effort, OptimizeOptions, Original, Peeled, ReflogExpiry, Resolution, Stored, Target, follow,
+    read,
+};
 
 type SharedStack = Rc<RefCell<Stack>>;
 
@@ -775,25 +778,25 @@ impl Backend for Reftable {
         finish(&stack, addition, update_index, batch)
     }
 
-    fn optimize(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<()> {
-        let options = Settings::load(context)?.options;
+    fn optimize(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<()> {
+        let settings = Settings::load(context)?.options;
         let stack = self.stack(&self.own)?;
         let mut stack = stack.borrow_mut();
-        let compacted = match effort {
-            Effort::Full => stack.compact_all(options, None),
-            Effort::Auto => stack.auto_compact(options),
+        let compacted = match options.effort {
+            Effort::Full => stack.compact_all(settings, None),
+            Effort::Auto => stack.auto_compact(settings),
         };
         compacted.and_then(|()| stack.clean())
             .map_err(|failure| Error::failed(format!("unable to compact stack: {failure}")))
     }
 
-    fn needs_optimizing(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<bool> {
-        let options = Settings::load(context)?.options;
+    fn needs_optimizing(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<bool> {
+        let settings = Settings::load(context)?.options;
         let stack = self.stack(&self.own)?;
         let stack = stack.borrow();
-        Ok(match effort {
+        Ok(match options.effort {
             Effort::Full => stack.tables().len() > 1,
-            Effort::Auto => stack.needs_auto_compaction(options),
+            Effort::Auto => stack.needs_auto_compaction(settings),
         })
     }
 }
