@@ -2180,7 +2180,8 @@ fn handle_pseudo(
         return Ok(Some(true));
     }
     if arg == b"--alternate-refs" {
-        return Err(Error::unsupported("--alternate-refs"));
+        revision.add_alternate_refs(*flags)?;
+        return Ok(Some(true));
     }
     if arg == b"--not" {
         *flags ^= UNINTERESTING | BOTTOM;

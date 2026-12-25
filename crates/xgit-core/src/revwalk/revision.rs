@@ -5,9 +5,11 @@
 //! output.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, Origin};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::object::ObjectKind;
@@ -16,7 +18,8 @@ use crate::odb::{Odb, ReadError, Tag};
 use crate::oid::Oid;
 use crate::pathspec::Pathspec;
 use crate::refs::{Refs, Resolution};
-use crate::repository::Repository;
+use crate::repository::{Discovery, Repository};
+use crate::run_command::{ChildProcess, Stream};
 use crate::wildmatch;
 use crate::{Error, Result};
 
@@ -902,6 +905,102 @@ impl<'a> Revision<'a> {
         Ok(())
     }
 
+    pub fn add_alternate_refs(&mut self, flags: u32) -> Result<()> {
+        let primary_common = crate::config::real_path(&self.repository.common_dir).ok();
+        let alternates = self.odb.alternates();
+        for alternate in alternates {
+            let bytes = alternate.as_os_str().as_bytes();
+            let Some(base) = bytes.strip_suffix(b"/objects") else { continue };
+            let repo_dir = PathBuf::from(OsStr::from_bytes(base));
+            if !repo_dir.join("refs").is_dir() {
+                continue;
+            }
+            if repo_dir.join("shallow").exists() || repo_dir.join("info/grafts").exists() {
+                continue;
+            }
+            if let Some(primary) = &primary_common
+                && crate::config::real_path(&repo_dir).ok().as_ref() == Some(primary)
+            {
+                continue;
+            }
+            let command = setting_string(self.config, "core.alternaterefscommand", "core.alternateRefsCommand")?;
+            let prefixes = if command.is_none() {
+                setting_string(self.config, "core.alternaterefsprefixes", "core.alternateRefsPrefixes")?
+                    .map(|value| split_whitespace_bytes(&value))
+            } else {
+                None
+            };
+            let oids = match &command {
+                Some(command) => self.read_alternate_refs_command(command, &repo_dir)?,
+                None => self.read_alternate_refs_internal(&repo_dir, prefixes.as_deref())?,
+            };
+            for oid in oids {
+                self.add_pending_oid(b".alternate", oid, flags, None, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_alternate_refs_internal(
+        &self,
+        repo_dir: &Path,
+        prefixes: Option<&[Vec<u8>]>,
+    ) -> Result<Vec<Oid>> {
+        let environment = alternate_environment(self.environment, repo_dir);
+        let repository = match Repository::discover(&environment, repo_dir)? {
+            Discovery::Found(repository) => repository,
+            Discovery::NotFound(_) => return Ok(Vec::new()),
+        };
+        let refs = Refs::open(&repository)?;
+        let mut oids = Vec::new();
+        for reference in refs.list(b"refs/")? {
+            if let Some(prefixes) = prefixes
+                && !prefixes.is_empty()
+                && !for_each_ref_pattern_matches(prefixes, &reference.name)
+            {
+                continue;
+            }
+            oids.push(reference.oid);
+        }
+        Ok(oids)
+    }
+
+    fn read_alternate_refs_command(&self, command: &[u8], repo_dir: &Path) -> Result<Vec<Oid>> {
+        let environment = alternate_environment(self.environment, repo_dir);
+        let arguments = vec![
+            OsString::from_vec(command.to_vec()),
+            OsString::from_vec(repo_dir.as_os_str().as_bytes().to_vec()),
+        ];
+        let mut process = ChildProcess::new(&environment, arguments);
+        process.shell = true;
+        process.stdout = Stream::Pipe;
+        let mut running = match process.start(self.odb.notices()) {
+            Ok(running) => running,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let exchange = running.exchange(b"");
+        let _ = running.finish();
+        let output = exchange.output;
+        let mut oids = Vec::new();
+        let mut at = 0usize;
+        while at < output.len() {
+            let end = output[at..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(output.len(), |offset| at + offset);
+            let line = &output[at..end];
+            at = if end < output.len() { end + 1 } else { end };
+            let Some(oid) = Oid::from_hex(self.odb.hash(), line) else {
+                let mut text = b"invalid line while parsing alternate refs: ".to_vec();
+                text.extend_from_slice(line);
+                self.odb.notices().warning(text);
+                break;
+            };
+            oids.push(oid);
+        }
+        Ok(oids)
+    }
+
     pub fn add_bisect_refs(&mut self, flags: u32) -> Result<()> {
         self.rev_input_given = true;
         let terms_path = self.repository.git_dir.join("BISECT_TERMS");
@@ -1657,6 +1756,100 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
         }
         Ok(())
     }
+}
+
+fn setting_string(config: &Config, key: &str, spelling: &str) -> Result<Option<Vec<u8>>> {
+    let Some(entry) = config.get(key) else { return Ok(None) };
+    if let Some(value) = &entry.value {
+        return Ok(Some(value.clone()));
+    }
+    let refusal = match &entry.origin {
+        Origin::File { path, line } => message([
+            &"bad config variable '" as _,
+            &spelling as _,
+            &"' in file '" as _,
+            &&**path as _,
+            &format!("' at line {line}") as _,
+        ]),
+        Origin::Stdin { line } => message([
+            &"bad config variable '" as _,
+            &spelling as _,
+            &format!("' in standard input at line {line}") as _,
+        ]),
+        Origin::Blob { name, line } => message([
+            &"bad config variable '" as _,
+            &spelling as _,
+            &"' in blob '" as _,
+            &&**name as _,
+            &format!("' at line {line}") as _,
+        ]),
+        Origin::CommandLine => message([
+            &"unable to parse '" as _,
+            &spelling as _,
+            &"' from command-line config" as _,
+        ]),
+    };
+    let text = message([
+        &"missing value for '" as _,
+        &spelling as _,
+        &"'\nfatal: " as _,
+        &refusal as _,
+    ]);
+    Err(Error::Failed { message: text, status: 128 })
+}
+
+fn split_whitespace_bytes(value: &[u8]) -> Vec<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.iter().position(|&byte| !crate::ctype::is_space(byte)) {
+        rest = &rest[start..];
+        let end = rest.iter().position(|&byte| crate::ctype::is_space(byte)).unwrap_or(rest.len());
+        result.push(rest[..end].to_vec());
+        rest = &rest[end..];
+    }
+    result
+}
+
+fn alternate_environment(environment: &Environment, repo_dir: &Path) -> Environment {
+    let mut alternate = environment.clone();
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        alternate.remove(name);
+    }
+    alternate.set("GIT_DIR", repo_dir.as_os_str());
+    alternate
+}
+
+fn for_each_ref_pattern_matches(patterns: &[Vec<u8>], name: &[u8]) -> bool {
+    let flags = wildmatch::Flags { ignore_case: false, pathname: true };
+    for pattern in patterns {
+        let plen = pattern.len();
+        if plen <= name.len()
+            && name.starts_with(pattern)
+            && (name.len() == plen || name[plen] == b'/' || pattern.last() == Some(&b'/'))
+        {
+            return true;
+        }
+        if wildmatch::matches(pattern, name, flags) {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
