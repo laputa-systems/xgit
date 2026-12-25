@@ -341,6 +341,15 @@ crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
+crates/xgit-core/src/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
+crates/xgit-cli/src/commands/describe.rs	git	builtin/describe.c	GPL-2.0-only
+crates/xgit-core/src/describe.rs	git	builtin/describe.c	GPL-2.0-only
+crates/xgit-core/src/describe/names.rs	git	builtin/describe.c	GPL-2.0-only
+crates/xgit-core/src/describe/commit.rs	git	builtin/describe.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/describe/blob.rs	git	builtin/describe.c list-objects.c	GPL-2.0-only
+crates/xgit-core/src/describe/contains.rs	git	builtin/describe.c builtin/name-rev.c	GPL-2.0-only
+crates/xgit-core/src/describe/dirty.rs	git	builtin/describe.c diff-lib.c read-cache.c submodule.c setup.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_branch.rs	git	builtin/show-branch.c	GPL-2.0-only
 crates/xgit-core/src/show_branch.rs	git	builtin/show-branch.c	GPL-2.0-only
 crates/xgit-core/src/show_branch/append.rs	git	builtin/show-branch.c	GPL-2.0-only
