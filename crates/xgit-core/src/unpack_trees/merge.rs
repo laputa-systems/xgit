@@ -295,7 +295,8 @@ impl Unpacker<'_> {
                 update = false;
             } else {
                 self.verify_uptodate(old_arg, Reject::NotUptodateFile)?;
-                update |= old_arg.entry.skip_worktree || old_arg.new_skip_worktree;
+                merge.entry.skip_worktree = old_arg.entry.skip_worktree;
+                merge.new_skip_worktree = old_arg.new_skip_worktree;
                 self.invalidate_ce_path(&old_arg.entry);
             }
         } else if let Some(old_arg) = old {

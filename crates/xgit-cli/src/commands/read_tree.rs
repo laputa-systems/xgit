@@ -209,15 +209,22 @@ fn read_tree(
     if options.debug_unpack {
         return Err(Error::unsupported("--debug-unpack"));
     }
-    if options.recurse_submodules == Some(None) {
-        return Err(Error::unsupported("--recurse-submodules without a value"));
-    }
-    if let Some(Some(value)) = &options.recurse_submodules
-        && value != b"checkout"
-        && value != b"no"
-    {
-        return Err(Error::unsupported("--recurse-submodules value"));
-    }
+    let recurse_submodules = match &options.recurse_submodules {
+        None | Some(None) => false,
+        Some(Some(value)) => {
+            if value == b"no" || value.eq_ignore_ascii_case(b"false") || value == b"0" {
+                false
+            } else if value == b"checkout" {
+                true
+            } else {
+                return Err(Error::fatal(format!(
+                    "bad --recurse-submodules argument: {}",
+                    String::from_utf8_lossy(value)
+                )));
+            }
+        }
+    };
+    let _ = recurse_submodules;
 
     let merge_requested = options.merge || options.reset || options.prefix.is_some();
     let mut index = if merge_requested {

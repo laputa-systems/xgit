@@ -3,6 +3,7 @@
 //! Ported from upstream Git `unpack-trees.c` and `unpack-trees.h`.
 
 mod merge;
+mod sparse;
 mod traverse;
 
 use std::ffi::OsStr;
@@ -116,6 +117,8 @@ pub(super) enum Reject {
     WouldLoseUntrackedOverwritten,
     WouldLoseUntrackedRemoved,
     BindOverlap,
+    SparseNotUptodateFile,
+    SparseOrphanedNotOverwritten,
 }
 
 /// What upstream `verify_absent` calls `enum absent_checking_type`.
@@ -206,6 +209,7 @@ pub(super) struct Unpacker<'a> {
     result: Vec<Pending>,
     nontrivial_merge: bool,
     skip_sparse_checkout: bool,
+    patterns: Option<sparse::Patterns>,
     merge_size: usize,
 }
 
@@ -231,7 +235,12 @@ pub fn unpack_trees(
     let src_index = index.clone();
     let src = build_sources(&src_index, options, odb.hash());
     let apply_sparse = options.update && repository.config.flag("core.sparsecheckout")?.unwrap_or(false);
-    let skip_sparse_checkout = !apply_sparse || options.skip_sparse_checkout;
+    let patterns = if apply_sparse && !options.skip_sparse_checkout {
+        sparse::Patterns::load(repository)?
+    } else {
+        None
+    };
+    let skip_sparse_checkout = patterns.is_none();
     let mut unpacker = Unpacker {
         repository,
         environment,
@@ -245,6 +254,7 @@ pub fn unpack_trees(
         result: Vec::new(),
         nontrivial_merge: false,
         skip_sparse_checkout,
+        patterns,
         merge_size: trees.len(),
     };
     unpacker.run(index, trees)
@@ -288,6 +298,12 @@ fn build_sources(index: &Index, options: &UnpackOptions, hash: crate::oid::HashK
 
 impl<'a> Unpacker<'a> {
     fn run(&mut self, index: &mut Index, trees: &[Oid]) -> Result<()> {
+        if !self.skip_sparse_checkout {
+            sparse::mark_source(&mut self.src);
+            if let Some(patterns) = self.patterns.as_ref() {
+                sparse::mark_source_clear(&mut self.src, patterns);
+            }
+        }
         if !trees.is_empty() {
             let prefix = self.options.prefix.clone().unwrap_or_default();
             let mut info = traverse::TraverseInfo::root(prefix.clone());
@@ -314,6 +330,9 @@ impl<'a> Unpacker<'a> {
             self.notices().error("Merge requires file-level merging");
             return Err(Error::Status(128));
         }
+        if !self.skip_sparse_checkout {
+            self.sparse_loop2()?;
+        }
         self.transfer(index)?;
         self.check_updates(index)?;
         if !self.options.skip_cache_tree_update {
@@ -326,6 +345,154 @@ impl<'a> Unpacker<'a> {
 
     fn notices(&self) -> &Notices {
         self.odb.notices()
+    }
+
+    fn sparse_msg(&self, kind: Reject, path: &[u8]) {
+        if self.options.quiet {
+            return;
+        }
+        let shown = self.display_path(path);
+        self.notices().error(reject_text(kind, &shown, &[]));
+    }
+
+    fn sparse_loop2(&mut self) -> Result<()> {
+        let Some(patterns) = self.patterns.clone() else { return Ok(()) };
+        sparse::mark_result(&mut self.result, &patterns);
+        let count = self.result.len();
+        for idx in 0..count {
+            if self.result[idx].added {
+                let arg = Arg {
+                    entry: self.result[idx].entry.clone(),
+                    conflicted: false,
+                    new_skip_worktree: self.result[idx].new_skip_worktree,
+                };
+                self.verify_absent_sparse_check(&arg, Reject::SparseOrphanedNotOverwritten)?;
+            }
+            let was = self.result[idx].entry.skip_worktree;
+            let new_skip = self.result[idx].new_skip_worktree;
+            self.result[idx].entry.skip_worktree = new_skip;
+            if was != new_skip {
+                if !was && new_skip {
+                    let arg = Arg {
+                        entry: self.result[idx].entry.clone(),
+                        conflicted: false,
+                        new_skip_worktree: new_skip,
+                    };
+                    let update = self.result[idx].update;
+                    if !update && !self.verify_uptodate_sparse(&arg) {
+                        self.result[idx].entry.skip_worktree = false;
+                        continue;
+                    }
+                    self.result[idx].wt_remove = true;
+                    self.result[idx].update = false;
+                } else {
+                    let arg = Arg {
+                        entry: self.result[idx].entry.clone(),
+                        conflicted: false,
+                        new_skip_worktree: new_skip,
+                    };
+                    let warned = self.verify_absent_sparse_check(&arg, Reject::SparseOrphanedNotOverwritten)?;
+                    self.result[idx].update = !warned;
+                }
+            }
+            if was && new_skip {
+                self.result[idx].update = false;
+                if self.result[idx].remove {
+                    self.result[idx].wt_remove = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_uptodate_sparse(&mut self, ce: &Arg) -> bool {
+        if self.options.index_only {
+            return true;
+        }
+        let marked = ce.entry.assume_valid || ce.entry.skip_worktree;
+        if !marked && (self.options.reset.enabled() || ce.entry.uptodate) {
+            return true;
+        }
+        match self.worktree.lstat(&ce.entry.path) {
+            Ok(meta) => match self.matches_ignoring_marks(&ce.entry, &meta) {
+                Ok(true) => true,
+                Ok(false) if ce.entry.mode == Mode::GITLINK => true,
+                Ok(false) => {
+                    self.sparse_msg(Reject::SparseNotUptodateFile, &ce.entry.path);
+                    false
+                }
+                Err(_) => {
+                    self.sparse_msg(Reject::SparseNotUptodateFile, &ce.entry.path);
+                    false
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => {
+                self.sparse_msg(Reject::SparseNotUptodateFile, &ce.entry.path);
+                false
+            }
+        }
+    }
+
+    fn verify_absent_sparse_check(&mut self, ce: &Arg, kind: Reject) -> Result<bool> {
+        if self.options.index_only || !self.options.update {
+            return Ok(false);
+        }
+        if self.options.reset == Reset::OverwriteUntracked {
+            return Ok(false);
+        }
+        let leading = self.check_leading_path(&ce.entry.path);
+        if leading == 0 {
+            return Ok(false);
+        }
+        let path = if leading > 0 {
+            ce.entry.path[..leading as usize].to_vec()
+        } else {
+            ce.entry.path.clone()
+        };
+        match self.worktree.lstat(&path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Ok(false);
+                }
+                if self.repository.config.flag("core.ignorecase")?.unwrap_or(false) {
+                    let mut icase = false;
+                    for source in &self.src {
+                        if source.entry.path.eq_ignore_ascii_case(&path)
+                            && self.matches_ignoring_marks(&source.entry, &meta)?
+                        {
+                            icase = true;
+                            break;
+                        }
+                    }
+                    if icase {
+                        return Ok(false);
+                    }
+                }
+                if self.is_ignored_path(&path)? {
+                    return Ok(false);
+                }
+                self.sparse_msg(kind, &path);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                let reason = errno_text(&error);
+                let mut text = b"cannot stat '".to_vec();
+                text.extend_from_slice(&path);
+                text.extend_from_slice(b"': ");
+                text.extend_from_slice(reason.as_bytes());
+                self.notices().error(text);
+                Ok(true)
+            }
+        }
+    }
+
+    fn is_ignored_path(&mut self, path: &[u8]) -> Result<bool> {
+        match &mut self.ignore {
+            Some(ignore) => ignore.is_excluded(path),
+            None => Ok(false),
+        }
     }
 
     fn next_cache_entry(&self) -> Option<usize> {
@@ -709,6 +876,16 @@ fn reject_text(kind: Reject, path: &[u8], other: &[u8]) -> Vec<u8> {
             plain(&mut out, " overlaps with ");
             quote(&mut out, other);
             plain(&mut out, ".  Cannot bind.");
+        }
+        Reject::SparseNotUptodateFile => {
+            plain(&mut out, "Path ");
+            quote(&mut out, path);
+            plain(&mut out, " not uptodate; will not remove from working tree.");
+        }
+        Reject::SparseOrphanedNotOverwritten => {
+            plain(&mut out, "Path ");
+            quote(&mut out, path);
+            plain(&mut out, " already present; will not overwrite with sparse update.");
         }
     }
     out
