@@ -13,10 +13,13 @@ mod check_mailmap;
 mod check_ref_format;
 mod checkout_index;
 mod cat_file;
+mod clean;
+mod column;
 mod config;
 mod credential;
 mod count_objects;
 mod commit_tree;
+mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
 mod hook;
@@ -54,10 +57,13 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("check-ref-format", check_ref_format::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
+    ("clean", clean::run),
+    ("column", column::run),
     ("config", config::run),
     ("credential", credential::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
+    ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
     ("hook", hook::run),

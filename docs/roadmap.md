@@ -42,10 +42,11 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Not done yet:**
 
-- A run of xgit in the `alt` and `next` profiles. Only base has been swept, so SHA-256 with reftable has unit tests and no score yet.
+- The first full sweeps of the `alt` (SHA-256, reftable) and `next` (Git 3.0 preview) profiles are recorded in `conformance/debt/`: 29,833/30,157 cases in 891 scripts for `alt` and 29,702/30,034 in 891 scripts for `next`. They ran while transactions, Trace2 progress, odb and command work was landing, so their debt rows still name cases that now pass; `make sweep` refreshes the ratchets as a gate on each landing batch.
 - G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); ssh-build uses it, and moving the other consumers needs the owner's approval.
 - The defect review covered every core module and command that has landed except `git config` (`commands/config/`), the tests of `regex`, most of `git var`, `check-mailmap`, and `mktag` with `fsck.*` settings. Storage on a full disk and a killed dual-hash publication are covered by `crates/xgit-cli/tests/storage.rs` and the `odb::transaction` tests.
-- Baselines: `next` on macOS (`target/debug/conform baseline --profile next`), `alt` and `next` on Linux arm64, and everything on amd64.
+- Baselines: `alt` and `next` on Linux arm64, and everything on amd64. On macOS the three profiles have baselines and debt files.
+- Defect review and coding-standards gate over the commits landed since `ffdbe65` (progress regions, odb alternates reload, ancestry, cat-file filters and textconv, ls-files, symbolic-ref, for-each-repo, column) has not had a separate reviewer pass yet.
 - Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
   - Measure on Linux: `make linux LINUX_RUN='baseline t5802 t6120 t6429 t7510 t9210 x5584'`. Until then the 19 cases listed for t6120 (`format-rev`) and t9210 (`scalar diagnose`) still count there, as do those for t6429 and t5802; add both to the run. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
   - These cases stay required, and a command in scope reaches the same behavior. Each group needs a test of our own through that command. The replacements marked * were tried with upstream; the others are read from its source.
