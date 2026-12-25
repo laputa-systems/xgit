@@ -8,6 +8,9 @@ use crate::config::Config;
 use crate::environment::Environment;
 use crate::error::message;
 use crate::odb::Notices;
+#[cfg(target_os = "linux")]
+use crate::system;
+use crate::trace2::{self, Counter};
 use crate::Result;
 
 /// The parts of a repository that `core.fsync` can name.
@@ -44,26 +47,32 @@ const NAMES: &[(&[u8], u8)] = &[
     (b"all", ADDED | DERIVED | Component::ObjectMap as u8),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    Fsync,
+    WriteoutOnly,
+    Batch,
+}
+
 /// How hard one invocation tries to make its files survive a power failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Durability {
     components: u8,
-    /// `writeout-only`: hand the pages to the drive without flushing its cache.
-    writeout_only: bool,
+    method: Method,
 }
 
 impl Durability {
-    /// Warnings about unknown values go to `notices`. `batch` syncs each file by itself, which
-    /// promises no less than upstream's single flush at the end.
+    /// Warnings about unknown values go to `notices`.
     pub fn from_config(config: &Config, environment: &Environment, notices: &Notices) -> Result<Self> {
-        let mut durability = Self { components: DEFAULT, writeout_only: false };
+        let mut durability = Self { components: DEFAULT, method: Method::Fsync };
         let mut every_object = None;
         for entry in config.entries() {
             match entry.key.as_slice() {
                 b"core.fsync" => durability.components = components(entry.string()?, notices),
                 b"core.fsyncmethod" => match entry.string()? {
-                    b"fsync" | b"batch" => durability.writeout_only = false,
-                    b"writeout-only" => durability.writeout_only = true,
+                    b"fsync" => durability.method = Method::Fsync,
+                    b"writeout-only" => durability.method = Method::WriteoutOnly,
+                    b"batch" => durability.method = Method::Batch,
                     other => notices.warning(message([
                         &"ignoring unknown core.fsyncMethod value '" as _,
                         &other as _,
@@ -93,14 +102,77 @@ impl Durability {
         if !self.covers(component) {
             return Ok(());
         }
-        if self.writeout_only && cfg!(target_vendor = "apple") {
-            return Ok(rustix::fs::fsync(file)?);
+        if self.method == Method::WriteoutOnly && writeout_only(file).is_ok() {
+            return Ok(());
         }
-        file.sync_all()
+        hardware_flush(file)
+    }
+
+    /// Syncs a loose object being written. `in_transaction` selects upstream's batched
+    /// writeout, whose hardware barrier is issued when the transaction commits.
+    pub(crate) fn sync_loose(
+        self,
+        file: &File,
+        in_transaction: bool,
+        notices: &Notices,
+    ) -> io::Result<()> {
+        if self.method != Method::Batch || !in_transaction {
+            return self.sync(Component::LooseObject, file);
+        }
+        if !self.covers(Component::LooseObject) {
+            return Ok(());
+        }
+        match writeout_only(file) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if error.raw_os_error() == Some(libc::ENOSYS) {
+                    notices.warning("core.fsyncMethod = batch is unsupported on this platform");
+                }
+                hardware_flush(file)
+            }
+        }
+    }
+
+    pub(crate) fn batch_loose(self) -> bool {
+        self.method == Method::Batch && self.covers(Component::LooseObject)
     }
 
     pub(crate) fn covers(self, component: Component) -> bool {
         self.components & component as u8 != 0
+    }
+}
+
+pub(crate) fn hardware_flush(file: &File) -> io::Result<()> {
+    trace2::counter_add(Counter::FsyncHardwareFlush, 1);
+    #[cfg(target_vendor = "apple")]
+    {
+        retry(|| rustix::fs::fcntl_fullfsync(file))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        retry(|| rustix::fs::fsync(file))
+    }
+}
+
+fn writeout_only(file: &File) -> io::Result<()> {
+    trace2::counter_add(Counter::FsyncWriteoutOnly, 1);
+    #[cfg(target_os = "linux")]
+    {
+        system::writeout(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        retry(|| rustix::fs::fsync(file))
+    }
+}
+
+fn retry(mut operation: impl FnMut() -> rustix::io::Result<()>) -> io::Result<()> {
+    loop {
+        match operation() {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -200,5 +272,22 @@ mod tests {
         assert!(durability.covers(Component::LooseObject));
         assert_eq!(notices.len(), 1);
         assert!(!load(&[]).0.covers(Component::LooseObject));
+    }
+
+    #[test]
+    fn batch_covers_only_loose_objects_when_they_are_enabled() {
+        let (durability, _) = load(&[(b"core.fsync", b"loose-object"), (b"core.fsyncMethod", b"batch")]);
+        assert!(durability.batch_loose());
+        assert_eq!(durability.method, Method::Batch);
+        let (without_loose, _) = load(&[(b"core.fsyncMethod", b"batch")]);
+        assert!(!without_loose.batch_loose());
+        assert_eq!(load(&[(b"core.fsyncMethod", b"writeout-only")]).0.method, Method::WriteoutOnly);
+        let mut environment = Environment::default();
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
+        environment.set("GIT_TEST_FSYNC", "false");
+        let config = Config::load(&environment, None).unwrap();
+        let durability = Durability::from_config(&config, &environment, &Notices::default()).unwrap();
+        assert_eq!(durability.components, 0);
     }
 }

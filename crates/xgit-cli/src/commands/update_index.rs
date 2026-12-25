@@ -160,6 +160,7 @@ fn update(
     let mut index = Index::read(&path, odb.hash(), odb.notices())?;
     index.mark_skip_worktree_updated();
     policy.prepare(&mut index)?;
+    worktree.begin_transaction()?;
     let mut command = Command {
         context,
         repository,
@@ -180,7 +181,14 @@ fn update(
         executable: None,
         has_errors: false,
     };
-    let last = command.follow(&mut steps)?;
+    let last = match command.follow(&mut steps) {
+        Ok(last) => last,
+        Err(error) => {
+            worktree.abort_transaction();
+            return Err(error);
+        }
+    };
+    worktree.commit_transaction()?;
 
     if command.index.is_changed() || last.force_write {
         let lock = match lock {

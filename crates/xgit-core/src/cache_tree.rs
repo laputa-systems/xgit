@@ -229,9 +229,27 @@ impl CacheTree {
         }
         let hash = odb.hash();
         let empty_tree = object::hash_object(hash, ObjectKind::Tree, b"")?;
+        let own_transaction = !writer.transaction_pending() && !flags.repair;
+        if own_transaction {
+            writer.begin_transaction()?;
+        }
         let context = Update { odb, writer, flags, hash, empty_tree, notices: odb.notices() };
         let mut skipped = 0_i64;
-        let consumed = update_one(&context, self, index.entries(), b"", 0, &mut skipped)?;
+        let consumed = update_one(&context, self, index.entries(), b"", 0, &mut skipped);
+        let consumed = match consumed {
+            Ok(consumed) => {
+                if own_transaction {
+                    writer.commit_transaction()?;
+                }
+                consumed
+            }
+            Err(error) => {
+                if own_transaction {
+                    writer.abort_transaction();
+                }
+                return Err(error);
+            }
+        };
         Ok(matches!(consumed, Consumed::Entries(_)))
     }
 }

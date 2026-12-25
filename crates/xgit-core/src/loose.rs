@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::compat_object::{self, Publishing};
 use crate::config::{Config, Entry};
-use crate::durability::{Component, Durability};
+use crate::durability::Durability;
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::interrupt::{create_temporary, finish_temporary};
@@ -41,6 +41,28 @@ impl<'a> Writer<'a> {
             placement: Placement::from_config(config)?,
             publishing: Publishing::from_config(config, durability)?,
         })
+    }
+
+    /// Starts a transaction on the object database. Objects written through this writer or
+    /// any other until the commit are found by lookups at once but stay in a temporary
+    /// directory until the commit publishes them.
+    pub fn begin_transaction(&self) -> Result<()> {
+        self.odb.begin_transaction(self.placement)
+    }
+
+    /// Publishes the objects written since [`Self::begin_transaction`]. When publishing fails,
+    /// objects moved before the failure keep their final names and the rest are discarded.
+    pub fn commit_transaction(&self) -> Result<()> {
+        self.odb.commit_transaction(self.durability)
+    }
+
+    /// Discards the pending transaction and every object not yet published.
+    pub fn abort_transaction(&self) {
+        self.odb.abort_transaction()
+    }
+
+    pub(crate) fn transaction_pending(&self) -> bool {
+        self.odb.transaction_pending()
     }
 
     /// Stores an object and returns its id. One that is already there, loose or packed, only
@@ -80,7 +102,11 @@ impl<'a> Writer<'a> {
         })?;
         mapping.check()?;
         self.store(kind, data, oid)?;
-        mapping.add(oid, compat, self.publishing)
+        if self.odb.stage_mapping(oid, compat, self.publishing) {
+            Ok(())
+        } else {
+            mapping.add(oid, compat, self.publishing)
+        }
     }
 
     /// Records the other id of a stored object if it has none yet. Like upstream, accepts an
@@ -91,23 +117,24 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         match mapping.compat_id(kind, data) {
+            Ok(compat) if self.odb.stage_mapping(oid, compat, self.publishing) => Ok(()),
             Ok(compat) => mapping.add(oid, compat, self.publishing),
             Err(_) => Ok(()),
         }
     }
 
     fn store(&self, kind: ObjectKind, data: &[u8], oid: Oid) -> Result<()> {
-        let (objects, objects_shown) = self.odb.directory();
-        let target = path(objects, oid);
-        let shown = path(objects_shown, oid);
-        let shard = target.parent().unwrap_or(objects);
+        let (objects, objects_shown) = self.odb.write_directory();
+        let target = path(&objects, oid);
+        let shown = path(&objects_shown, oid);
+        let shard = target.parent().unwrap_or(&objects);
         match fs::create_dir(shard) {
             Ok(()) => self.placement.sharing.apply(shard).map_err(|_| permission_error(&shown))?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(create_error(objects_shown, &error)),
+            Err(error) => return Err(create_error(&objects_shown, &error)),
         }
 
-        let (temp_path, file) = create_temp(shard, objects_shown)?;
+        let (temp_path, file) = create_temp(shard, &objects_shown)?;
         let _temporary = Temporary { path: &temp_path };
         let mut writer = zlib::Writer::new(file, self.level);
         let header = format!("{} {}\0", kind.name(), data.len());
@@ -115,7 +142,7 @@ impl<'a> Writer<'a> {
         writer.write_all(data).map_err(|error| write_error(&error))?;
         let file = writer.finish().map_err(|error| write_error(&error))?;
         self.durability
-            .sync(Component::LooseObject, &file)
+            .sync_loose(&file, self.odb.transaction_pending(), self.odb.notices())
             .map_err(|error| Error::io("fsync error on", &temp_path, &error))?;
         drop(file);
 
@@ -154,6 +181,14 @@ pub(crate) struct Placement {
 impl Placement {
     pub fn from_config(config: &Config) -> Result<Self> {
         Ok(Self { sharing: Sharing::from_config(config)?, rename: creates_by_rename(config)? })
+    }
+
+    pub(crate) fn create_directory(self, path: &Path) -> io::Result<()> {
+        match fs::create_dir(path) {
+            Ok(()) => self.sharing.apply(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Moves `temporary` to `target` without ever replacing a file that is there. The

@@ -10,7 +10,9 @@ mod notices;
 mod peel;
 mod replace;
 mod stores;
+mod transaction;
 
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -148,6 +150,7 @@ pub struct Odb {
     notices: Notices,
     /// Missing objects may be fetched from a promisor remote, which xgit cannot do yet.
     promised: bool,
+    transaction: RefCell<Option<transaction::Transaction>>,
 }
 
 impl fmt::Debug for Odb {
@@ -193,7 +196,8 @@ impl Odb {
         };
         let replacements = Replacements::load(repository, environment, refs)?;
         let promised = repository.format.partial_clone.is_some() || has_promisor_remote(repository)?;
-        Ok(Self { hash: repository.format.hash, mapping, stores, replacements, notices, promised })
+        let transaction = RefCell::new(None);
+        Ok(Self { hash: repository.format.hash, mapping, stores, replacements, notices, promised, transaction })
     }
 
     /// The same database with every object as it is stored.
@@ -314,6 +318,10 @@ impl Odb {
             return Ok(mapping.with_prefix(prefix));
         }
         let mut found = Vec::new();
+        let transaction = self.transaction.borrow();
+        if let Some(store) = transaction.as_ref().map(transaction::Transaction::store) {
+            store.with_prefix(prefix, &mut found)?;
+        }
         for store in &self.stores {
             store.with_prefix(prefix, &mut found)?;
         }
@@ -331,6 +339,10 @@ impl Odb {
     /// Every stored id, each once.
     pub fn objects(&self, order: Order) -> ReadResult<Vec<Oid>> {
         let mut found = Vec::new();
+        let transaction = self.transaction.borrow();
+        if let Some(store) = transaction.as_ref().map(transaction::Transaction::store) {
+            store.objects(&mut found)?;
+        }
         for store in &self.stores {
             store.objects(&mut found)?;
         }
@@ -412,6 +424,11 @@ impl Odb {
     /// when no store has the object in a file that can be renewed: the caller then writes it,
     /// and a pack that cannot be searched costs no more than a second copy.
     pub(crate) fn freshen(&self, oid: &Oid) -> bool {
+        if let Some(transaction) = self.transaction.borrow().as_ref()
+            && transaction.store().freshen(oid)
+        {
+            return true;
+        }
         self.stores.iter().any(|store| store.freshen(oid))
     }
 
@@ -476,12 +493,16 @@ impl Odb {
         }
         let mut damage = None;
         let parts = [Part::Packed, Part::Loose, Part::Appeared];
-        for place in parts.iter().flat_map(|part| self.stores.iter().map(|store| store.part(*part))) {
-            match read(place) {
-                Ok(Some(found)) => return Ok(Some(found)),
-                Ok(None) => {}
-                Err(error) => {
-                    damage.get_or_insert(error);
+        let transaction = self.transaction.borrow();
+        let extra = transaction.as_ref().map(transaction::Transaction::store);
+        for part in parts {
+            for store in extra.into_iter().chain(self.stores.iter()) {
+                match read(store.part(part)) {
+                    Ok(Some(found)) => return Ok(Some(found)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        damage.get_or_insert(error);
+                    }
                 }
             }
         }

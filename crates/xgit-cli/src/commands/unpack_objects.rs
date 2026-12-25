@@ -82,10 +82,20 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         progress_title: "Unpacking objects",
     };
 
+    writer.begin_transaction()?;
     let mut stdin = io::stdin().lock();
     let mut stderr = io::stderr().lock();
     let mut out = |bytes: &[u8]| context.write(bytes);
-    unpack::run(&options, &odb, &writer, &mut stdin, &environment, &mut out, &mut stderr)
+    let result = unpack::run(&options, &odb, &writer, &mut stdin, &environment, &mut out, &mut stderr);
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            writer.abort_transaction();
+            return Err(error);
+        }
+    };
+    writer.commit_transaction()?;
+    Ok(status)
 }
 
 fn alloc_limit(environment: &Environment) -> Result<Option<u64>> {

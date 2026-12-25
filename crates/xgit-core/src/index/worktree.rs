@@ -66,6 +66,21 @@ impl<'a> Worktree<'a> {
         &self.settings
     }
 
+    /// Starts an object transaction for the objects staged through this worktree.
+    pub fn begin_transaction(&self) -> Result<()> {
+        self.writer.begin_transaction()
+    }
+
+    /// Publishes the objects staged under the pending transaction all at once.
+    pub fn commit_transaction(&self) -> Result<()> {
+        self.writer.commit_transaction()
+    }
+
+    /// Discards the pending transaction and unpublished objects.
+    pub fn abort_transaction(&self) {
+        self.writer.abort_transaction()
+    }
+
     fn file(&self, path: &[u8]) -> io::Result<PathBuf> {
         let root = self.root.ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
         Ok(root.join(OsStr::from_bytes(path)))

@@ -1,11 +1,18 @@
 //! What only the C library can answer on every platform: the account database, name
-//! resolution, the local time zone and character encodings. The one module with `unsafe` code;
-//! each block is a single call whose inputs and outputs are owned here.
-#![allow(unsafe_code, reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime, mktime and iconv have no safe equivalent")]
+//! resolution, the local time zone, character encodings and page writeback. The one module with
+//! `unsafe` code; each block is a single call whose inputs and outputs are owned here.
+#![expect(
+    unsafe_code,
+    reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime, mktime, iconv and sync_file_range have no safe equivalent"
+)]
 
 use std::ffi::{CStr, CString};
+#[cfg(target_os = "linux")]
+use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd as _;
 use std::ptr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +20,25 @@ pub struct Account {
     pub name: Vec<u8>,
     /// The raw GECOS field: full name, then comma-separated extras.
     pub gecos: Vec<u8>,
+}
+
+/// Hands the file's dirty pages to the device without flushing the device's cache.
+#[cfg(target_os = "linux")]
+pub(crate) fn writeout(file: &File) -> io::Result<()> {
+    // SAFETY: sync_file_range only reads the valid open descriptor and integer flags.
+    let result = unsafe {
+        libc::sync_file_range(
+            file.as_raw_fd(),
+            0,
+            0,
+            libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// The account of the real user, or `None` when the database has no entry for it.
