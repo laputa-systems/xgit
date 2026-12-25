@@ -59,6 +59,9 @@ pub struct Hunk {
     pub lines: Vec<HunkLine>,
 }
 
+/// How the function-context pattern resolves a hunk header.
+pub type FindFunc<'a> = &'a dyn Fn(&[u8]) -> Option<Vec<u8>>;
+
 /// How a hunk is split and labeled. Upstream `xdemitconf_t` and `xemit`.
 #[derive(Clone, Copy)]
 pub struct EmitOptions<'a> {
@@ -66,7 +69,7 @@ pub struct EmitOptions<'a> {
     pub interhunkctxlen: usize,
     pub funcnames: bool,
     pub funccontext: bool,
-    pub find_func: Option<&'a dyn Fn(&[u8]) -> Option<Vec<u8>>>,
+    pub find_func: Option<FindFunc<'a>>,
 }
 
 impl Default for EmitOptions<'_> {

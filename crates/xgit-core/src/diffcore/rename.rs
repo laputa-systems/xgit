@@ -242,10 +242,10 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
         for &src_index in candidates {
             let source_pair = state.srcs[src_index].pair;
             let source = &pairs[source_pair].one;
-            if !is_regular(source.mode) || !is_regular(target.mode) {
-                if source.mode != target.mode {
-                    continue;
-                }
+            if (!is_regular(source.mode) || !is_regular(target.mode))
+                && source.mode != target.mode
+            {
+                continue;
             }
             if state.used[source_pair] > 0 && !want_copies {
                 continue;
@@ -285,11 +285,10 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
         let mut source_names: HashMap<Vec<u8>, i32> = HashMap::new();
         for (index, src) in state.srcs.iter().enumerate() {
             let base = basename(&pairs[src.pair].one.path).to_vec();
-            if source_names.contains_key(&base) {
-                source_names.insert(base, -1);
-            } else {
-                source_names.insert(base, index as i32);
-            }
+            source_names
+                .entry(base)
+                .and_modify(|slot| *slot = -1)
+                .or_insert(index as i32);
         }
         let mut dest_names: HashMap<Vec<u8>, i32> = HashMap::new();
         for (index, dst) in state.dsts.iter().enumerate() {
@@ -297,11 +296,10 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
                 continue;
             }
             let base = basename(&pairs[dst.pair].two.path).to_vec();
-            if dest_names.contains_key(&base) {
-                dest_names.insert(base, -1);
-            } else {
-                dest_names.insert(base, index as i32);
-            }
+            dest_names
+                .entry(base)
+                .and_modify(|slot| *slot = -1)
+                .or_insert(index as i32);
         }
         for index in 0..state.srcs.len() {
             let filename = pairs[state.srcs[index].pair].one.path.clone();
@@ -374,8 +372,8 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
             Score { src: 0, dst: -1, score: 0, name_score: 0 },
             Score { src: 0, dst: -1, score: 0, name_score: 0 },
         ];
-        for src_index in 0..state.srcs.len() {
-            let source_pair = state.srcs[src_index].pair;
+        for (src_index, src) in state.srcs.iter().enumerate() {
+            let source_pair = src.pair;
             if skip_unmodified && diff_unmodified_pair(&pairs[source_pair]) {
                 continue;
             }
@@ -423,9 +421,7 @@ fn write_back(options: &mut Options, pairs: &mut Vec<FilePair>, state: &mut Stat
     for index in 0..pairs.len() {
         let pair = &pairs[index];
         let keep;
-        if pair.is_unmerged {
-            keep = true;
-        } else if !pair.one.is_valid() && pair.two.is_valid() {
+        if pair.is_unmerged || (!pair.one.is_valid() && pair.two.is_valid()) {
             keep = true;
         } else if pair.one.is_valid() && !pair.two.is_valid() {
             if is_broken_delete(pair) {
@@ -440,10 +436,8 @@ fn write_back(options: &mut Options, pairs: &mut Vec<FilePair>, state: &mut Stat
             } else {
                 keep = state.used[index] == 0;
             }
-        } else if !diff_unmodified_pair(pair) {
-            keep = true;
         } else {
-            keep = false;
+            keep = !diff_unmodified_pair(pair);
         }
         if !keep {
             continue;

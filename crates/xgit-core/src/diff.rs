@@ -214,16 +214,10 @@ pub enum PickaxeKind {
 }
 
 /// The `--diff-filter` selection. Upstream keeps two bitmasks, filter and filter_not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     pub include: u32,
     pub exclude: u32,
-}
-
-impl Default for Filter {
-    fn default() -> Self {
-        Self { include: 0, exclude: 0 }
-    }
 }
 
 impl Default for Options {
@@ -324,10 +318,10 @@ impl Options {
         if let Some(value) = config.integer("diff.renamelimit")? {
             self.rename_limit = value;
         }
-        if let Some(entry) = config.get("diff.noprefix") {
-            if entry.flag()? {
-                self.no_prefix = true;
-            }
+        if let Some(entry) = config.get("diff.noprefix")
+            && entry.flag()?
+        {
+            self.no_prefix = true;
         }
         if let Some(value) = config.string("diff.srcprefix")? {
             self.src_prefix = value.to_vec();
@@ -335,10 +329,10 @@ impl Options {
         if let Some(value) = config.string("diff.dstprefix")? {
             self.dst_prefix = value.to_vec();
         }
-        if let Some(entry) = config.get("diff.mnemonicprefix") {
-            if entry.flag()? {
-                self.mnemonic_prefix = true;
-            }
+        if let Some(entry) = config.get("diff.mnemonicprefix")
+            && entry.flag()?
+        {
+            self.mnemonic_prefix = true;
         }
         if let Some(entry) = config.get("diff.indentheuristic") {
             self.indent_heuristic = entry.flag()?;
@@ -348,10 +342,10 @@ impl Options {
                 self.xdl_flags &= !crate::xdiff::XDF_INDENT_HEURISTIC;
             }
         }
-        if let Some(value) = config.string("diff.algorithm")? {
-            if !value.eq_ignore_ascii_case(b"myers") {
-                return Err(Error::unsupported("diff.algorithm other than myers"));
-            }
+        if let Some(value) = config.string("diff.algorithm")?
+            && !value.eq_ignore_ascii_case(b"myers")
+        {
+            return Err(Error::unsupported("diff.algorithm other than myers"));
         }
         Ok(())
     }

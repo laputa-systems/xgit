@@ -48,9 +48,7 @@ impl<'a> Formatting<'a> {
         if abblen < hex_len - 3 {
             let mut out = abbrev;
             if len < abblen && abblen <= len + 2 {
-                for _ in 0..(len + 3 - abblen) {
-                    out.push(b'.');
-                }
+                out.extend(std::iter::repeat_n(b'.', len + 3 - abblen));
             } else {
                 out.extend_from_slice(b"...");
             }

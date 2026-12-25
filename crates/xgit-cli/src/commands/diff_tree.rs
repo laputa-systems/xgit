@@ -137,15 +137,17 @@ fn resolve_one(
 }
 
 fn add_revision(cli: &mut Cli, names: &ObjectNames<'_>, arg: &[u8]) -> Result<bool> {
-    if let Some(rest) = arg.strip_prefix(b"^") {
-        if !rest.is_empty() && !rest.starts_with(b"@") && !rest.starts_with(b"!") && !rest.starts_with(b"-")
-        {
-            if let Some(oid) = resolve_one(names, rest)? {
-                cli.pending.push(Pending { oid, uninteresting: true });
-                return Ok(true);
-            }
-            return Ok(false);
+    if let Some(rest) = arg.strip_prefix(b"^")
+        && !rest.is_empty()
+        && !rest.starts_with(b"@")
+        && !rest.starts_with(b"!")
+        && !rest.starts_with(b"-")
+    {
+        if let Some(oid) = resolve_one(names, rest)? {
+            cli.pending.push(Pending { oid, uninteresting: true });
+            return Ok(true);
         }
+        return Ok(false);
     }
     if let Some(at) = arg.windows(2).position(|window| window == b"..")
         && arg.get(at + 2) != Some(&b'.')
@@ -437,7 +439,7 @@ impl<'a> Runner<'a> {
             return Ok(None);
         };
         let path = commit_oid.to_string().into_bytes();
-        Ok(find_note_in_tree(self.odb, &tree_oid, &path)?)
+        find_note_in_tree(self.odb, &tree_oid, &path)
     }
 
     fn show_commit_header(
@@ -480,11 +482,11 @@ impl<'a> Runner<'a> {
                 out.push(b'\n');
                 out.push(b'\n');
                 append_indented_message(&commit.commit.message, out);
-                if self.cli.show_notes {
-                    if let Some(note) = self.note_for(&commit.oid)? {
-                        out.extend_from_slice(b"\nNotes:\n");
-                        append_indented_lines(&note, 4, out);
-                    }
+                if self.cli.show_notes
+                    && let Some(note) = self.note_for(&commit.oid)?
+                {
+                    out.extend_from_slice(b"\nNotes:\n");
+                    append_indented_lines(&note, 4, out);
                 }
             }
             Pretty::User { format, terminator } => {
@@ -571,20 +573,19 @@ fn find_note_in_tree(odb: &Odb, tree_oid: &Oid, path: &[u8]) -> Result<Option<Ve
     for entry in tree::entries(&object.data, hash) {
         let entry = entry?;
         if entry.name == path {
-            if let Some(blob) = odb.read(&entry.oid)? {
-                if blob.kind == ObjectKind::Blob {
-                    return Ok(Some(blob.data));
-                }
+            if let Some(blob) = odb.read(&entry.oid)?
+                && blob.kind == ObjectKind::Blob
+            {
+                return Ok(Some(blob.data));
             }
             return Ok(None);
         }
         if path.len() > entry.name.len()
             && path.starts_with(entry.name)
             && entry.mode.is_directory()
+            && let Some(found) = find_note_in_tree(odb, &entry.oid, &path[entry.name.len()..])?
         {
-            if let Some(found) = find_note_in_tree(odb, &entry.oid, &path[entry.name.len()..])? {
-                return Ok(Some(found));
-            }
+            return Ok(Some(found));
         }
     }
     Ok(None)
@@ -900,7 +901,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             if !line.ends_with(b"\n") {
                 continue;
             }
-            let oid = Oid::from_hex(hash, &line[..hash.hex_len()]).unwrap();
+            let Some(oid) = Oid::from_hex(hash, &line[..hash.hex_len()]) else { continue };
             let content = &line[..line.len() - 1];
             let rest = &content[hash.hex_len()..];
             let Some(object) = odb.read(&oid)? else { continue };

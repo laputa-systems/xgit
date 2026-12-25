@@ -66,19 +66,16 @@ pub fn check_pair(
     let mut status = 0u32;
     for hunk in &hunks {
         let mut lineno = hunk.new_start as i64 - 1;
-        let mut last_line_kind = 0u8;
         for line in &hunk.lines {
-            let kind = match line.kind {
-                xdiff::LineKind::Context => b' ',
-                xdiff::LineKind::Delete => b'-',
-                xdiff::LineKind::Insert => b'+',
-            };
-            let previous = last_line_kind;
-            last_line_kind = kind;
-            match kind {
-                b'+' => {
+            match line.kind {
+                xdiff::LineKind::Insert => {
                     lineno += 1;
-                    if whitespace::is_conflict_marker_line(&line.text, marker_size) {
+                    let incomplete = line.text.last() != Some(&b'\n');
+                    let mut body = line.text.clone();
+                    if incomplete {
+                        body.push(b'\n');
+                    }
+                    if whitespace::is_conflict_marker_line(&body, marker_size) {
                         status |= 1;
                         emit_error(
                             out,
@@ -88,7 +85,7 @@ pub fn check_pair(
                             b"leftover conflict marker",
                         );
                     }
-                    let bad = whitespace::ws_check(&line.text, ws_rule);
+                    let bad = whitespace::ws_check(&body, ws_rule);
                     if bad != 0 {
                         status |= bad;
                         let message = whitespace::error_string(bad);
@@ -101,22 +98,9 @@ pub fn check_pair(
                         );
                         out.extend_from_slice(&options.line_prefix);
                         out.push(b'+');
-                        out.extend_from_slice(&line.text);
-                        if line.text.last() != Some(&b'\n') {
-                            // The incomplete-line message follows the unfinished line.
-                            if ws_rule & WS_INCOMPLETE_LINE != 0 {
-                                status |= WS_INCOMPLETE_LINE;
-                                let message = whitespace::error_string(WS_INCOMPLETE_LINE);
-                                emit_error(
-                                    out,
-                                    &options.line_prefix,
-                                    &filename,
-                                    lineno,
-                                    &message,
-                                );
-                            }
-                        }
-                    } else if line.text.last() != Some(&b'\n') && ws_rule & WS_INCOMPLETE_LINE != 0 {
+                        out.extend_from_slice(&body);
+                    }
+                    if incomplete && ws_rule & WS_INCOMPLETE_LINE != 0 {
                         status |= WS_INCOMPLETE_LINE;
                         let message = whitespace::error_string(WS_INCOMPLETE_LINE);
                         emit_error(
@@ -128,28 +112,23 @@ pub fn check_pair(
                         );
                     }
                 }
-                b' ' => {
+                xdiff::LineKind::Context => {
                     lineno += 1;
                 }
-                b'-' => {
-                    if line.text.last() != Some(&b'\n') {
-                        let _ = previous;
-                    }
-                }
-                _ => {}
+                xdiff::LineKind::Delete => {}
             }
         }
     }
-    if ws_rule & WS_BLANK_AT_EOF != 0 {
-        if let Some(at) = whitespace::blank_at_eof(&data1, &data2) {
-            out.extend_from_slice(&filename);
-            out.push(b':');
-            out.extend_from_slice(at.to_string().as_bytes());
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(&whitespace::error_string(WS_BLANK_AT_EOF));
-            out.extend_from_slice(b".\n");
-            status = 1;
-        }
+    if ws_rule & WS_BLANK_AT_EOF != 0
+        && let Some(at) = whitespace::blank_at_eof(&data1, &data2)
+    {
+        out.extend_from_slice(&filename);
+        out.push(b':');
+        out.extend_from_slice(at.to_string().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(&whitespace::error_string(WS_BLANK_AT_EOF));
+        out.extend_from_slice(b".\n");
+        status = 1;
     }
     Ok(status != 0)
 }

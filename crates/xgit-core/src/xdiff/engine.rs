@@ -482,6 +482,7 @@ struct Split {
     min_hi: bool,
 }
 
+#[allow(clippy::too_many_arguments, reason = "mirrors upstream xdl_split arguments")]
 fn split(
     file1: &XdfFile,
     off1: isize,
@@ -634,7 +635,7 @@ fn split(
                     && i2 <= lim2 - env.snake_cnt
                 {
                     let mut k = 0isize;
-                    while k <= env.snake_cnt - 1
+                    while k < env.snake_cnt
                         && i1 + k < lim1
                         && i2 + k < lim2
                         && file1.hash_at((i1 + k) as usize) == file2.hash_at((i2 + k) as usize)
@@ -696,6 +697,7 @@ fn split(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "mirrors upstream xdl_recs_cmp arguments")]
 fn recs_cmp(
     file1: &mut XdfFile,
     off1: isize,

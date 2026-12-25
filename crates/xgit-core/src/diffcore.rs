@@ -15,7 +15,7 @@ use crate::odb::Odb;
 use crate::Result;
 
 fn filter_letters() -> [u8; 10] {
-    [b'A', b'C', b'D', b'M', b'R', b'T', b'X', b'U', b'*', b'B']
+    *b"ACDMRTXU*B"
 }
 
 pub fn filter_bit(status: u8) -> u32 {
@@ -119,8 +119,8 @@ fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
     }
     let mut out = Vec::with_capacity(pairs.len());
     out.extend(pairs.drain(at..));
-    if !options.skip_to.is_some() {
-        out.extend(pairs.drain(..));
+    if options.skip_to.is_none() {
+        out.append(pairs);
     }
     *pairs = out;
     Ok(())

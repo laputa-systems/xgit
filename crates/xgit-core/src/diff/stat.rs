@@ -306,8 +306,7 @@ pub fn show_stats(
     let mut extra_shown = false;
     let mut adds: u64 = 0;
     let mut dels: u64 = 0;
-    for i in 0..count {
-        let file = &mut files[i];
+    for file in &mut files[..count] {
         let added = file.added;
         let deleted = file.deleted;
         if !file.is_interesting && added + deleted == 0 {
@@ -341,9 +340,7 @@ pub fn show_stats(
         row.push(b' ');
         row.extend_from_slice(prefix);
         row.extend_from_slice(name);
-        for _ in 0..padding {
-            row.push(b' ');
-        }
+        row.resize(row.len() + padding as usize, b' ');
         row.extend_from_slice(b" | ");
         if file.is_binary {
             let bin = format!("{:>width$}", "Bin", width = number_width);
@@ -392,8 +389,7 @@ pub fn show_stats(
         out.extend_from_slice(&row);
     }
     let mut total_files = nr;
-    for i in 0..nr {
-        let file = &files[i];
+    for (i, file) in files[..nr].iter().enumerate() {
         let added = file.added;
         let deleted = file.deleted;
         if file.is_unmerged || (!file.is_interesting && added + deleted == 0) {

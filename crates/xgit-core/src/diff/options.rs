@@ -172,7 +172,7 @@ fn parse_rename_score_arg(name: &str, value: Option<&[u8]>) -> Result<i32> {
     Ok(score)
 }
 
-fn optional_attached<'a>(value: Option<&'a [u8]>) -> Option<&'a [u8]> {
+fn optional_attached(value: Option<&[u8]>) -> Option<&[u8]> {
     value
 }
 
@@ -312,9 +312,7 @@ pub fn parse_long(
             let value = value.unwrap_or(if negated { b"never" } else { b"always" });
             if value.is_empty() || value.eq_ignore_ascii_case(b"always") {
                 options.color = !negated;
-            } else if value.eq_ignore_ascii_case(b"never") {
-                options.color = false;
-            } else if value.eq_ignore_ascii_case(b"auto") {
+            } else if value.eq_ignore_ascii_case(b"never") || value.eq_ignore_ascii_case(b"auto") {
                 options.color = false;
             } else {
                 return Err(Error::unsupported("diff --color value"));
@@ -742,10 +740,7 @@ impl Options {
             self.detect_rename = 2;
         }
         if self.detect_rename != 0 && self.rename_limit < 0 {
-            self.rename_limit = match config.integer("diff.renamelimit")? {
-                Some(value) => value,
-                None => 1000,
-            };
+            self.rename_limit = config.integer("diff.renamelimit")?.unwrap_or(1000);
         }
         let hex_len = hash.hex_len();
         if self.abbrev > hex_len {

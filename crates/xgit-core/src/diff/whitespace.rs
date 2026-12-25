@@ -72,13 +72,14 @@ pub fn parse_rule(mut text: &[u8]) -> Result<u32> {
                 break;
             }
         }
-        if let Some(arg) = word.strip_prefix(b"tabwidth=") {
-            if let Some((value, used)) = crate::number::leading_decimal(arg) {
-                if used == arg.len() && value > 0 && value < 0o100 {
-                    rule &= !WS_TAB_WIDTH_MASK;
-                    rule |= value as u32;
-                }
-            }
+        if let Some(arg) = word.strip_prefix(b"tabwidth=")
+            && let Some((value, used)) = crate::number::leading_decimal(arg)
+            && used == arg.len()
+            && value > 0
+            && value < 0o100
+        {
+            rule &= !WS_TAB_WIDTH_MASK;
+            rule |= value as u32;
         }
     }
     if rule & WS_TAB_IN_INDENT != 0 && rule & WS_INDENT_WITH_NON_TAB != 0 {
@@ -254,9 +255,6 @@ pub fn is_conflict_marker_line(line: &[u8], marker_size: u32) -> bool {
 }
 
 pub fn count_lines(data: &[u8]) -> usize {
-    if data.is_empty() {
-        return 0;
-    }
     let mut count = data.iter().filter(|&&byte| byte == b'\n').count();
     if data.last() != Some(&b'\n') {
         count += 1;

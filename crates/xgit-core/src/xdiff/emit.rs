@@ -173,18 +173,17 @@ pub(crate) fn hunks(
         }
         let mut line_old = changes[xch].i1 as isize;
         let mut line_new = changes[xch].i2 as isize;
-        for index in xch..=xche {
-            let change = &changes[index];
+        for change in &changes[xch..=xche] {
             while line_old < change.i1 as isize && line_new < change.i2 as isize {
                 full.push(line_of(new_lines[line_new as usize], LineKind::Context));
                 line_old += 1;
                 line_new += 1;
             }
-            for i in change.i1..change.i1 + change.chg1 {
-                full.push(line_of(old_lines[i], LineKind::Delete));
+            for line in &old_lines[change.i1..change.i1 + change.chg1] {
+                full.push(line_of(line, LineKind::Delete));
             }
-            for i in change.i2..change.i2 + change.chg2 {
-                full.push(line_of(new_lines[i], LineKind::Insert));
+            for line in &new_lines[change.i2..change.i2 + change.chg2] {
+                full.push(line_of(line, LineKind::Insert));
             }
             line_old = (change.i1 + change.chg1) as isize;
             line_new = (change.i2 + change.chg2) as isize;

@@ -118,6 +118,7 @@ fn push_pair(pairs: &mut Vec<FilePair>, pair: FilePair, opts: &mut Options) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_path(
     odb: &Odb,
     pairs: &mut Vec<FilePair>,

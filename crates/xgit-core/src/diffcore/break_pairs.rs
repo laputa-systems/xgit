@@ -51,7 +51,7 @@ fn should_break(
         src_copied = src_size;
     }
     if dst_size < literal_added + src_copied {
-        literal_added = if src_copied < dst_size { dst_size - src_copied } else { 0 };
+        literal_added = dst_size.saturating_sub(src_copied);
     }
     let src_removed = src_size - src_copied;
     let merge_score = (src_removed * MAX_SCORE as u64 / src_size) as i32;
@@ -132,15 +132,14 @@ pub fn diffcore_merge_broken(pairs: Vec<FilePair>) -> Vec<FilePair> {
             continue;
         }
         let mut peer_index = None;
-        for j in i + 1..slots.len() {
-            if let Some(pp) = &slots[j] {
-                if pp.broken_pair
-                    && pp.one.path == pp.two.path
-                    && pair.one.path == pp.two.path
-                {
-                    peer_index = Some(j);
-                    break;
-                }
+        for (j, slot) in slots.iter().enumerate().skip(i + 1) {
+            if let Some(pp) = slot
+                && pp.broken_pair
+                && pp.one.path == pp.two.path
+                && pair.one.path == pp.two.path
+            {
+                peer_index = Some(j);
+                break;
             }
         }
         let Some(j) = peer_index else {

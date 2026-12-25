@@ -111,15 +111,14 @@ fn metainfo(
             msg.extend_from_slice(&quoted(name_b, quote_path));
             msg.push(b'\n');
         }
+        super::STATUS_MODIFIED if pair.score != 0 => {
+            msg.extend_from_slice(&options.line_prefix);
+            msg.extend_from_slice(
+                format!("dissimilarity index {}%\n", pair.similarity_index()).as_bytes(),
+            );
+        }
         super::STATUS_MODIFIED => {
-            if pair.score != 0 {
-                msg.extend_from_slice(&options.line_prefix);
-                msg.extend_from_slice(
-                    format!("dissimilarity index {}%\n", pair.similarity_index()).as_bytes(),
-                );
-            } else {
-                must_show_header = false;
-            }
+            must_show_header = false;
         }
         _ => {
             must_show_header = false;
@@ -285,6 +284,7 @@ fn hunk_header_text(hunk: &xdiff::Hunk, out: &mut Vec<u8>) {
     out.push(b'\n');
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_text_diff(
     options: &Options,
     one: &FileSpec,
@@ -427,8 +427,6 @@ pub fn process_pair(
             header_written = true;
         }
         if data1 == data2 {
-            if must_show_header && header_written {
-            }
             return Ok(found_changes);
         }
         if !header_written {
@@ -486,11 +484,7 @@ pub fn process_pair(
         result
     };
     if emitted {
-        if must_show_header {
-            out.extend_from_slice(&header);
-        } else {
-            out.extend_from_slice(&header);
-        }
+        out.extend_from_slice(&header);
         out.extend_from_slice(&pending);
         return Ok(true);
     }
