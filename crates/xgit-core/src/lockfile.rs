@@ -99,6 +99,11 @@ impl Lock {
         Ok(())
     }
 
+    /// Gives the file descriptor back and keeps the claim. Nothing more can be written.
+    pub fn close(&mut self) {
+        self.file = None;
+    }
+
     pub fn sync(&self) -> io::Result<()> {
         self.file.as_ref().map_or(Ok(()), File::sync_all)
     }
@@ -199,6 +204,20 @@ mod tests {
         lock.commit().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_closed_lock_still_commits_what_was_written() {
+        let directory = scratch("close");
+        let path = directory.join("ref");
+        let mut lock = Lock::acquire(&path, LockOptions::default()).unwrap();
+        lock.write_all(b"kept").unwrap();
+        lock.close();
+        assert!(lock.write_all(b"lost").is_err());
+        assert!(Lock::try_acquire(&path, LockOptions::default()).is_err());
+        lock.commit().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"kept");
         fs::remove_dir_all(directory).unwrap();
     }
 
