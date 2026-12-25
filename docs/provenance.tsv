@@ -333,3 +333,12 @@ crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/show_branch.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/append.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/collect.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/graph.rs	git	builtin/show-branch.c commit.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/names.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/reflog.rs	git	builtin/show-branch.c refs.c pretty.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/render.rs	git	builtin/show-branch.c pretty.c color.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/store.rs	git	builtin/show-branch.c commit.c pretty.c	GPL-2.0-only
