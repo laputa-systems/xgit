@@ -1,26 +1,48 @@
 //! `.gitattributes`: which attributes a path has. Files nearer the path win over farther ones,
 //! `info/attributes` over both, and the global and system files come last.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use crate::Result;
 use crate::config::{Config, xdg_config_home};
 use crate::environment::Environment;
-use crate::error::errno_text;
+use crate::error::{errno_text, message};
+use crate::index::{Entry, Index, Stage};
+use crate::object::ObjectKind;
+use crate::odb::{Notice, Odb, ReadError};
+use crate::oid::Oid;
 use crate::quote::unquote_c_style;
+use crate::refs::{Refs, Resolution};
+use crate::repository::{Discovery, Repository};
+use crate::tree::{self, Mode};
 use crate::wildmatch::{self, Flags};
+use crate::{Error, Result};
 
 const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 const MAX_LINE_LENGTH: usize = 2048;
 const MACRO_PREFIX: &[u8] = b"[attr]";
+const BUILTIN: &[u8] = b"[attr]binary -diff -merge -text";
+const INFO_ATTRIBUTES: &str = "info/attributes";
+const GITATTRIBUTES: &str = ".gitattributes";
 
 pub type Values = HashMap<Vec<u8>, Value>;
+pub type QueryItem = (Vec<u8>, Option<Value>);
+
+/// Which side of the index and work tree attributes are read from. Upstream
+/// `enum git_attr_direction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Checkin,
+    Checkout,
+    Index,
+}
 
 /// Where attributes come from in one repository.
 #[derive(Clone, Debug)]
@@ -30,6 +52,41 @@ pub struct Attributes {
     global: Option<PathBuf>,
     work_tree: Option<PathBuf>,
     git_dir: Option<PathBuf>,
+    environment: Environment,
+    direction: Direction,
+    odb: Option<Rc<Odb>>,
+    index: Option<Index>,
+    tree: Option<Oid>,
+    cache: RefCell<HashMap<CacheKey, Cached>>,
+    interned: RefCell<Interned>,
+}
+
+#[derive(Clone, Debug)]
+struct Cached {
+    file: Option<AttrFile>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Interned {
+    order: Vec<Vec<u8>>,
+    seen: HashSet<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CacheKey {
+    File {
+        path: PathBuf,
+        display: Vec<u8>,
+        base: Vec<u8>,
+        allow_macro: bool,
+        nofollow: bool,
+    },
+    Blob {
+        oid: Oid,
+        display: Vec<u8>,
+        base: Vec<u8>,
+        allow_macro: bool,
+    },
 }
 
 impl Attributes {
@@ -48,87 +105,188 @@ impl Attributes {
             },
             work_tree: work_tree.map(Path::to_owned),
             git_dir: git_dir.map(Path::to_owned),
+            environment: environment.clone(),
+            direction: Direction::Checkin,
+            odb: None,
+            index: None,
+            tree: None,
+            cache: RefCell::default(),
+            interned: RefCell::default(),
         })
+    }
+
+    /// The object database and index that [Direction::Index] and source trees read from.
+    pub fn attach(&mut self, odb: Rc<Odb>, index: Option<Index>) {
+        self.odb = Some(odb);
+        self.index = index;
+    }
+
+    /// Upstream `git_attr_set_direction`.
+    pub fn set_direction(&mut self, direction: Direction) {
+        if self.direction != direction {
+            self.cache.borrow_mut().clear();
+        }
+        self.direction = direction;
+    }
+
+    /// Upstream `set_git_attr_source`.
+    pub fn set_source(&mut self, tree: Oid) {
+        self.tree = Some(tree);
+    }
+
+    fn intern(&self, name: &[u8]) {
+        let mut interned = self.interned.borrow_mut();
+        if interned.seen.insert(name.to_vec()) {
+            interned.order.push(name.to_vec());
+        }
     }
 
     /// Every attribute set for `path`, which is relative to the worktree root.
     pub fn get(&self, path: &[u8]) -> Values {
-        self.get_with_warnings(path).0
+        self.collect(path).0
     }
 
     /// Like [`Self::get`], also returning the warning payloads that upstream prints while
     /// reading attribute files (unreadable files, symlinks, and files that are too large).
     pub fn get_with_warnings(&self, path: &[u8]) -> (Values, Vec<Vec<u8>>) {
-        let mut stack: Vec<AttrFile> = Vec::new();
-        let mut macros: HashMap<Vec<u8>, Vec<Assignment>> = HashMap::new();
-        let mut warnings = Vec::new();
-        let builtin = parse(b"[attr]binary -diff -merge -text", b"", true);
-        for (name, states) in &builtin.macros {
-            macros.insert(name.clone(), states.clone());
+        let (values, notices) = self.collect(path);
+        let warnings = notices
+            .into_iter()
+            .filter_map(|notice| match notice {
+                Notice::Warning(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        (values, warnings)
+    }
+
+    /// Everything reading attributes for `path` reported, including plain messages.
+    pub fn get_with_notices(&self, path: &[u8]) -> (Values, Vec<Notice>) {
+        self.collect(path)
+    }
+
+    /// The values of the named attributes, in the order asked. `None` is `unspecified`.
+    /// Upstream `git_check_attr` plus `output_attr`'s value.
+    pub fn query(
+        &self,
+        path: &[u8],
+        names: &[Vec<u8>],
+    ) -> Result<(Vec<QueryItem>, Vec<Notice>)> {
+        let (values, notices) = self.collect(path);
+        let mut items = Vec::with_capacity(names.len());
+        for name in names {
+            let value = match values.get(name) {
+                Some(value) => Some(value.clone()),
+                None if name == b"builtin_objectmode" => self.builtin_object_mode(path)?,
+                None => None,
+            };
+            items.push((name.clone(), value));
         }
-        stack.push(builtin);
-        if self.system
-            && let Some(file) = read_file(
-                Path::new("/etc/gitattributes"),
-                Path::new("/etc/gitattributes").as_os_str().as_bytes(),
-                b"",
-                true,
-                false,
-                &mut warnings,
-            )
-        {
-            add_attr_file(&mut stack, &mut macros, file);
-        }
-        if let Some(path) = &self.global
-            && let Some(file) = read_file(path, path.as_os_str().as_bytes(), b"", true, false, &mut warnings)
-        {
-            add_attr_file(&mut stack, &mut macros, file);
-        }
-        if let Some(work_tree) = &self.work_tree {
-            let root = work_tree.join(".gitattributes");
-            if let Some(file) = read_file(&root, b".gitattributes", b"", true, true, &mut warnings) {
-                add_attr_file(&mut stack, &mut macros, file);
-            }
-            let mut dirlen = 0;
-            for (index, &byte) in path.iter().enumerate() {
-                if byte == b'/' && index + 1 < path.len() {
-                    dirlen = index;
-                }
-            }
-            let mut directory: Vec<u8> = Vec::new();
-            while directory.len() < dirlen {
-                let mut end = directory.len();
-                if end < dirlen && path.get(end) == Some(&b'/') {
-                    end += 1;
-                }
-                while end < dirlen && path.get(end) != Some(&b'/') {
-                    end += 1;
-                }
-                if !directory.is_empty() {
-                    directory.push(b'/');
-                }
-                let start = directory.len();
-                if end > start {
-                    directory.extend_from_slice(&path[start..end]);
-                }
-                let relative = OsStr::from_bytes(&directory);
-                let file_path = work_tree.join(relative).join(".gitattributes");
-                let mut display = directory.clone();
-                display.extend_from_slice(b"/.gitattributes");
-                let base = directory.clone();
-                if let Some(file) =
-                    read_file(&file_path, &display, &base, false, true, &mut warnings)
-                {
-                    add_attr_file(&mut stack, &mut macros, file);
-                }
-            }
-        }
-        if let Some(git_dir) = &self.git_dir {
-            let info = git_dir.join("info/attributes");
-            if let Some(file) =
-                read_file(&info, info.as_os_str().as_bytes(), b"", true, false, &mut warnings)
+        Ok((items, notices))
+    }
+
+    /// Every attribute set for `path`, in the order the names were first seen. Upstream
+    /// `git_all_attrs`.
+    pub fn query_all(&self, path: &[u8]) -> (Vec<(Vec<u8>, Value)>, Vec<Notice>) {
+        let (values, notices) = self.collect(path);
+        let interned = self.interned.borrow();
+        let mut items = Vec::new();
+        for name in &interned.order {
+            if let Some(value) = values.get(name)
+                && !matches!(value, Value::Unset)
             {
-                add_attr_file(&mut stack, &mut macros, file);
+                items.push((name.clone(), value.clone()));
+            }
+        }
+        (items, notices)
+    }
+
+    fn collect(&self, path: &[u8]) -> (Values, Vec<Notice>) {
+        let mut notices = Vec::new();
+
+        let builtin = self.parse(BUILTIN, b"[builtin]", b"", true, false, &mut notices);
+
+        let mut system = None;
+        if self.system {
+            let path = Path::new("/etc/gitattributes");
+            let (file, more) =
+                self.read_file(path, b"/etc/gitattributes", b"", true, false);
+            notices.extend(more);
+            system = file;
+        }
+
+        let mut global = None;
+        if let Some(path) = &self.global {
+            let (file, more) = self.read_file(path, path.as_os_str().as_bytes(), b"", true, false);
+            notices.extend(more);
+            global = file;
+        }
+
+        let (root, more) = self.read_attr(GITATTRIBUTES.as_bytes(), b"", true, true);
+        notices.extend(more);
+
+        let info = if let Some(git_dir) = &self.git_dir {
+            let path = git_dir.join(INFO_ATTRIBUTES);
+            let (file, more) = self.read_file(&path, path.as_os_str().as_bytes(), b"", true, false);
+            notices.extend(more);
+            file
+        } else {
+            None
+        };
+
+        let dirlen = path_dir_length(path);
+        let mut dir_files = Vec::new();
+        let mut directory: Vec<u8> = Vec::new();
+        while directory.len() < dirlen {
+            let mut end = directory.len();
+            if end < dirlen && path.get(end) == Some(&b'/') {
+                end += 1;
+            }
+            while end < dirlen && path.get(end) != Some(&b'/') {
+                end += 1;
+            }
+            if !directory.is_empty() {
+                directory.push(b'/');
+            }
+            let start = directory.len();
+            if end > start {
+                directory.extend_from_slice(&path[start..end]);
+            }
+            let mut attr_path = directory.clone();
+            attr_path.push(b'/');
+            attr_path.extend_from_slice(GITATTRIBUTES.as_bytes());
+            let (file, more) = self.read_attr(&attr_path, &directory, false, true);
+            notices.extend(more);
+            dir_files.push(file);
+            if directory.len() > end {
+                directory.truncate(end);
+            }
+        }
+
+        let mut stack: Vec<AttrFile> = Vec::new();
+        stack.push(builtin);
+        if let Some(file) = system {
+            stack.push(file);
+        }
+        if let Some(file) = global {
+            stack.push(file);
+        }
+        if let Some(file) = root {
+            stack.push(file);
+        }
+        for file in dir_files.into_iter().flatten() {
+            stack.push(file);
+        }
+        if let Some(file) = info {
+            stack.push(file);
+        }
+
+        let mut macros: HashMap<Vec<u8>, Vec<Assignment>> = HashMap::new();
+        for file in stack.iter().rev() {
+            for (name, states) in file.macros.iter().rev() {
+                if !macros.contains_key(name) {
+                    macros.insert(name.clone(), states.clone());
+                }
             }
         }
 
@@ -140,19 +298,364 @@ impl Attributes {
                 }
             }
         }
-        (values, warnings)
+        (values, notices)
+    }
+
+    fn read_attr(
+        &self,
+        path: &[u8],
+        base: &[u8],
+        allow_macro: bool,
+        nofollow: bool,
+    ) -> (Option<AttrFile>, Vec<Notice>) {
+        if self.direction == Direction::Index {
+            return self.read_index(path, base, allow_macro);
+        }
+        if let Some(tree) = self.tree {
+            return self.read_tree(&tree, path, path, base, allow_macro);
+        }
+        let Some(work_tree) = &self.work_tree else {
+            return (None, Vec::new());
+        };
+        let file_path = work_tree.join(OsStr::from_bytes(path));
+        match self.direction {
+            Direction::Checkin => {
+                let (file, notices) =
+                    self.read_file(&file_path, path, base, allow_macro, nofollow);
+                if file.is_some() {
+                    return (file, notices);
+                }
+                let (from_index, more) = self.read_index(path, base, allow_macro);
+                let mut notices = notices;
+                notices.extend(more);
+                (from_index, notices)
+            }
+            Direction::Checkout => {
+                let (from_index, mut notices) = self.read_index(path, base, allow_macro);
+                if from_index.is_some() {
+                    return (from_index, notices);
+                }
+                let (file, more) = self.read_file(&file_path, path, base, allow_macro, nofollow);
+                notices.extend(more);
+                (file, notices)
+            }
+            Direction::Index => unreachable!(),
+        }
+    }
+
+    fn read_index(
+        &self,
+        path: &[u8],
+        base: &[u8],
+        allow_macro: bool,
+    ) -> (Option<AttrFile>, Vec<Notice>) {
+        let Some(index) = &self.index else {
+            return (None, Vec::new());
+        };
+        let entries = index.entries();
+        let at = entries.partition_point(|entry| entry.path.as_slice() < path);
+        if at > 0 {
+            let entry = &entries[at - 1];
+            if entry.mode.is_directory() && entry.stage == Stage::Merged {
+                let prefix: Vec<u8> = if entry.path.ends_with(b"/") {
+                    entry.path.clone()
+                } else {
+                    [entry.path.as_slice(), b"/"].concat()
+                };
+                if let Some(relative) = path.strip_prefix(prefix.as_slice()) {
+                    return self.read_tree(&entry.oid, relative, path, base, allow_macro);
+                }
+            }
+        }
+        let start = entries.partition_point(|entry| entry.path.as_slice() < path);
+        let mut found = None;
+        for entry in &entries[start..] {
+            if entry.path.as_slice() != path {
+                break;
+            }
+            if entry.stage == Stage::Merged {
+                found = Some(entry);
+                break;
+            }
+            if entry.stage == Stage::Ours && found.is_none() {
+                found = Some(entry);
+            }
+        }
+        match found {
+            Some(entry) => self.read_blob(&entry.oid, path, base, allow_macro),
+            None => (None, Vec::new()),
+        }
+    }
+
+    fn read_tree(
+        &self,
+        tree_oid: &Oid,
+        relative: &[u8],
+        display: &[u8],
+        base: &[u8],
+        allow_macro: bool,
+    ) -> (Option<AttrFile>, Vec<Notice>) {
+        let Some(odb) = &self.odb else { return (None, Vec::new()) };
+        match tree::find(odb, tree_oid, relative) {
+            Ok(Some(located)) => self.read_blob(&located.oid, display, base, allow_macro),
+            _ => (None, Vec::new()),
+        }
+    }
+
+    fn read_blob(
+        &self,
+        oid: &Oid,
+        display: &[u8],
+        base: &[u8],
+        allow_macro: bool,
+    ) -> (Option<AttrFile>, Vec<Notice>) {
+        let key = CacheKey::Blob {
+            oid: *oid,
+            display: display.to_vec(),
+            base: base.to_vec(),
+            allow_macro,
+        };
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return (hit.file.clone(), Vec::new());
+        }
+        let Some(odb) = &self.odb else { return (None, Vec::new()) };
+        let mut notices = Vec::new();
+        let file = match odb.read(oid) {
+            Ok(Some(object)) if object.kind == ObjectKind::Blob => {
+                if object.data.len() as u64 >= MAX_FILE_SIZE {
+                    notices.push(Notice::Warning(path_message(
+                        b"ignoring overly large gitattributes blob '",
+                        display,
+                        b"'",
+                    )));
+                    None
+                } else {
+                    let mut parse_notices = Vec::new();
+                    let parsed =
+                        self.parse(&object.data, display, base, allow_macro, false, &mut parse_notices);
+                    notices.extend(parse_notices);
+                    Some(parsed)
+                }
+            }
+            Ok(_) => None,
+            Err(ReadError::Corrupt(text)) => {
+                notices.push(Notice::Error(text));
+                None
+            }
+            Err(ReadError::Failed(_)) => None,
+        };
+        self.cache.borrow_mut().insert(key, Cached { file: file.clone() });
+        (file, notices)
+    }
+
+    fn read_file(
+        &self,
+        path: &Path,
+        display: &[u8],
+        base: &[u8],
+        allow_macro: bool,
+        nofollow: bool,
+    ) -> (Option<AttrFile>, Vec<Notice>) {
+        let key = CacheKey::File {
+            path: path.to_owned(),
+            display: display.to_vec(),
+            base: base.to_vec(),
+            allow_macro,
+            nofollow,
+        };
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return (hit.file.clone(), Vec::new());
+        }
+        let mut notices = Vec::new();
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        if nofollow {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match options.open(path) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) {
+                    None
+                } else {
+                    let reason = format!(": {}", errno_text(&error));
+                    notices.push(Notice::Warning([
+                        b"unable to access '".as_slice(),
+                        display,
+                        format!("'{}", reason).as_bytes(),
+                    ]
+                    .concat()));
+                    None
+                }
+            }
+        };
+        let file = match file {
+            Some(file) => {
+                let metadata = match file.metadata() {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) => {
+                        let reason = format!(": {}", errno_text(&error));
+                        notices.push(Notice::Warning([
+                            b"cannot fstat gitattributes file '".as_slice(),
+                            display,
+                            format!("'{}", reason).as_bytes(),
+                        ]
+                        .concat()));
+                        None
+                    }
+                };
+                match metadata {
+                    Some(metadata) if !metadata.is_file() => None,
+                    Some(metadata) if metadata.len() >= MAX_FILE_SIZE => {
+                        notices.push(Notice::Warning(path_message(
+                            b"ignoring overly large gitattributes file '",
+                            display,
+                            b"'",
+                        )));
+                        None
+                    }
+                    Some(_) => {
+                        let mut file = file;
+                        let mut bytes = Vec::new();
+                        match file.read_to_end(&mut bytes) {
+                            Ok(_) => {
+                                let mut parse_notices = Vec::new();
+                                let parsed = self.parse(
+                                    &bytes,
+                                    display,
+                                    base,
+                                    allow_macro,
+                                    true,
+                                    &mut parse_notices,
+                                );
+                                notices.extend(parse_notices);
+                                Some(parsed)
+                            }
+                            Err(error) => {
+                                let reason = format!(": {}", errno_text(&error));
+                                notices.push(Notice::Warning([
+                                    b"unable to access '".as_slice(),
+                                    display,
+                                    format!("'{}", reason).as_bytes(),
+                                ]
+                                .concat()));
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        self.cache.borrow_mut().insert(key, Cached { file: file.clone() });
+        (file, notices)
+    }
+
+    fn builtin_object_mode(&self, path: &[u8]) -> Result<Option<Value>> {
+        let mode = if self.direction == Direction::Checkin {
+            let full = match &self.work_tree {
+                Some(root) => root.join(OsStr::from_bytes(path)),
+                None => PathBuf::from(OsStr::from_bytes(path)),
+            };
+            let metadata = fs::symlink_metadata(&full).map_err(|error| {
+                Error::Fatal(path_message(
+                    b"unable to stat '",
+                    path,
+                    format!("': {}", errno_text(&error)).as_bytes(),
+                ))
+            })?;
+            let mut mode = Mode::from_bits(metadata.mode() as u16);
+            if mode.is_directory() {
+                let entry = match &self.index {
+                    Some(index) => lookup_index_entry(index, path)?,
+                    None => None,
+                };
+                match entry {
+                    Some(entry) => {
+                        if entry.mode == Mode::GITLINK {
+                            mode = entry.mode;
+                        }
+                    }
+                    None if self.resolve_gitlink_head(path) => mode = Mode::GITLINK,
+                    None => {}
+                }
+            }
+            mode
+        } else {
+            let Some(index) = &self.index else { return Ok(None) };
+            match lookup_index_entry(index, path)? {
+                Some(entry) => entry.mode,
+                None => return Ok(None),
+            }
+        };
+        Ok(Some(Value::Value(format!("{:06o}", mode.bits()).into_bytes())))
+    }
+
+    fn resolve_gitlink_head(&self, path: &[u8]) -> bool {
+        let Some(root) = &self.work_tree else { return false };
+        let submodule = root.join(OsStr::from_bytes(path));
+        let dot_git = submodule.join(".git");
+        if fs::symlink_metadata(&dot_git).is_err() {
+            return false;
+        }
+        let mut environment = self.environment.clone();
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+            environment.remove(name);
+        }
+        let Ok(Discovery::Found(repository)) = Repository::discover(&environment, &submodule)
+        else {
+            return false;
+        };
+        let Ok(refs) = Refs::open(&repository) else { return false };
+        match refs.resolve(b"HEAD") {
+            Ok(Resolution::Found { oid, .. }) => !oid.is_null(),
+            _ => false,
+        }
     }
 }
 
-fn add_attr_file(
-    stack: &mut Vec<AttrFile>,
-    macros: &mut HashMap<Vec<u8>, Vec<Assignment>>,
-    file: AttrFile,
-) {
-    for (name, states) in &file.macros {
-        macros.insert(name.clone(), states.clone());
+fn lookup_index_entry<'a>(index: &'a Index, path: &[u8]) -> Result<Option<&'a Entry>> {
+    let entries = index.entries();
+    let at = entries.partition_point(|entry| entry.path.as_slice() < path);
+    if at > 0 {
+        let entry = &entries[at - 1];
+        if entry.mode.is_directory() && entry.stage == Stage::Merged {
+            let prefix: Vec<u8> = if entry.path.ends_with(b"/") {
+                entry.path.clone()
+            } else {
+                [entry.path.as_slice(), b"/"].concat()
+            };
+            if path.starts_with(&prefix) {
+                return Err(Error::unsupported(
+                    "looking up a path inside a sparse index directory",
+                ));
+            }
+        }
     }
-    stack.push(file);
+    for entry in &entries[at..] {
+        if entry.path.as_slice() != path {
+            break;
+        }
+        if entry.stage == Stage::Merged {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
+/// The directory part of `path` that contains its last real slash, ignoring a trailing slash.
+fn path_dir_length(path: &[u8]) -> usize {
+    let mut last_slash = None;
+    for (at, &byte) in path.iter().enumerate() {
+        if byte == b'/' && at + 1 < path.len() {
+            last_slash = Some(at);
+        }
+    }
+    last_slash.unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +664,18 @@ pub enum Value {
     False,
     Unset,
     Value(Vec<u8>),
+}
+
+impl Value {
+    /// As `check-attr` prints it.
+    pub fn display(&self) -> &[u8] {
+        match self {
+            Self::True => b"set",
+            Self::False => b"unset",
+            Self::Unset => b"unspecified",
+            Self::Value(value) => value,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +705,19 @@ struct AttrFile {
     macros: Vec<(Vec<u8>, Vec<Assignment>)>,
 }
 
+/// Whether `name` may be queried or defined at all: `-A-Za-z0-9_.`, not empty, not leading `-`.
+pub fn valid_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name[0] != b'-'
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+}
+
+fn reserved_name(name: &[u8]) -> bool {
+    name.starts_with(b"builtin_")
+}
+
 fn path_message(prefix: &[u8], path: &[u8], suffix: &[u8]) -> Vec<u8> {
     let mut text = Vec::with_capacity(prefix.len() + path.len() + suffix.len());
     text.extend_from_slice(prefix);
@@ -198,123 +726,17 @@ fn path_message(prefix: &[u8], path: &[u8], suffix: &[u8]) -> Vec<u8> {
     text
 }
 
-fn read_file(
-    path: &Path,
-    display: &[u8],
-    base: &[u8],
-    allow_macro: bool,
-    nofollow: bool,
-    warnings: &mut Vec<Vec<u8>>,
-) -> Option<AttrFile> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    if nofollow {
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            if !matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) {
-                let reason = format!(": {}", errno_text(&error));
-                warnings.push(path_message(b"unable to access '", display, format!("'{}", reason).as_bytes()));
-            }
-            return None;
-        }
-    };
-    let metadata = match file.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            let reason = format!(": {}", errno_text(&error));
-            warnings.push(path_message(
-                b"cannot fstat gitattributes file '",
-                display,
-                format!("'{}", reason).as_bytes(),
-            ));
-            return None;
-        }
-    };
-    if !metadata.is_file() {
-        return None;
-    }
-    if metadata.len() >= MAX_FILE_SIZE {
-        warnings.push(path_message(b"ignoring overly large gitattributes file '", display, b"'"));
-        return None;
-    }
-    let mut bytes = Vec::new();
-    if let Err(error) = file.read_to_end(&mut bytes) {
-        let reason = format!(": {}", errno_text(&error));
-        warnings.push(path_message(b"unable to access '", display, format!("'{}", reason).as_bytes()));
-        return None;
-    }
-    Some(parse(&bytes, base, allow_macro))
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-fn parse(bytes: &[u8], base: &[u8], allow_macro: bool) -> AttrFile {
-    let mut rules = Vec::new();
-    let mut macros = Vec::new();
-    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    for line in text.split(|&byte| byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.len() >= MAX_LINE_LENGTH {
-            continue;
-        }
-        let start = line.iter().position(|byte| !is_blank(*byte)).unwrap_or(line.len());
-        let line = &line[start..];
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        let (token, rest) = if line[0] == b'"' {
-            match unquote_c_style(line) {
-                Some((pattern, end)) => (pattern, &line[end..]),
-                None => {
-                    let end = line.iter().position(|byte| is_blank(*byte)).unwrap_or(line.len());
-                    (line[..end].to_vec(), &line[end..])
-                }
-            }
-        } else {
-            let end = line.iter().position(|byte| is_blank(*byte)).unwrap_or(line.len());
-            (line[..end].to_vec(), &line[end..])
-        };
-        let starts_macro = token.len() > MACRO_PREFIX.len() && token.starts_with(MACRO_PREFIX);
-        if starts_macro {
-            if !allow_macro {
-                continue;
-            }
-            let remainder = &token[MACRO_PREFIX.len()..];
-            let start = remainder.iter().position(|byte| !is_blank(*byte)).unwrap_or(remainder.len());
-            let remainder = &remainder[start..];
-            let end = remainder.iter().position(|byte| is_blank(*byte)).unwrap_or(remainder.len());
-            let name = &remainder[..end];
-            if !valid_attr_name(name) {
-                continue;
-            }
-            let Some(states) = parse_states(rest) else { continue };
-            macros.push((name.to_vec(), states));
-            continue;
-        }
-        let Some(pattern) = parse_pattern(&token) else { continue };
-        let Some(states) = parse_states(rest) else { continue };
-        rules.push(Rule { pattern, states });
-    }
-    AttrFile { base: base.to_vec(), rules, macros }
+fn trim_start_blank(text: &[u8]) -> &[u8] {
+    let start = text.iter().position(|byte| !is_blank(*byte)).unwrap_or(text.len());
+    &text[start..]
 }
 
-fn parse_pattern(token: &[u8]) -> Option<Pattern> {
-    if token.first() == Some(&b'!') {
-        return None;
-    }
-    let mut text = token;
-    let mut must_be_dir = false;
-    if text.last() == Some(&b'/') {
-        text = &text[..text.len() - 1];
-        must_be_dir = true;
-    }
-    let nodir = !text.contains(&b'/');
-    let endswith = text.first() == Some(&b'*') && no_wildcard(&text[1..]);
-    Some(Pattern { text: text.to_vec(), nodir, must_be_dir, endswith })
+fn first_blank(text: &[u8]) -> usize {
+    text.iter().position(|byte| is_blank(*byte)).unwrap_or(text.len())
 }
 
 fn no_wildcard(text: &[u8]) -> bool {
@@ -325,20 +747,28 @@ fn simple_length(text: &[u8]) -> usize {
     text.iter().position(|byte| matches!(byte, b'*' | b'?' | b'[' | b'\\')).unwrap_or(text.len())
 }
 
-fn valid_attr_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name[0] != b'-'
-        && !name.starts_with(b"builtin_")
-        && name
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+fn parse_pattern(token: &[u8]) -> Pattern {
+    let mut text = token;
+    let mut must_be_dir = false;
+    if text.last() == Some(&b'/') {
+        text = &text[..text.len() - 1];
+        must_be_dir = true;
+    }
+    let nodir = !text.contains(&b'/');
+    let endswith = text.first() == Some(&b'*') && no_wildcard(&text[1..]);
+    Pattern { text: text.to_vec(), nodir, must_be_dir, endswith }
 }
 
-fn parse_states(rest: &[u8]) -> Option<Vec<Assignment>> {
-    let mut rest = trim_start_blank(rest);
+fn parse_states(
+    rest: &[u8],
+    src: &[u8],
+    lineno: usize,
+    notices: &mut Vec<Notice>,
+) -> Option<Vec<Assignment>> {
     let mut states = Vec::new();
+    let mut rest = trim_start_blank(rest);
     while !rest.is_empty() {
-        let end = rest.iter().position(|byte| is_blank(*byte)).unwrap_or(rest.len());
+        let end = first_blank(rest);
         let token = &rest[..end];
         let equals = token.iter().position(|&byte| byte == b'=');
         let base = match equals {
@@ -353,7 +783,14 @@ fn parse_states(rest: &[u8]) -> Option<Vec<Assignment>> {
                 None => (base, Value::True),
             },
         };
-        if !valid_attr_name(name) {
+        if !valid_name(name) || reserved_name(name) {
+            let text = message([
+                &name as _,
+                &" is not a valid attribute name: " as _,
+                &src as _,
+                &format!(":{lineno}") as _,
+            ]);
+            notices.push(Notice::Plain(text));
             return None;
         }
         states.push(Assignment { name: name.to_vec(), value });
@@ -362,13 +799,150 @@ fn parse_states(rest: &[u8]) -> Option<Vec<Assignment>> {
     Some(states)
 }
 
-fn trim_start_blank(text: &[u8]) -> &[u8] {
-    let start = text.iter().position(|byte| !is_blank(*byte)).unwrap_or(text.len());
-    &text[start..]
-}
+impl Attributes {
+    fn parse(
+        &self,
+        bytes: &[u8],
+        src: &[u8],
+        base: &[u8],
+        allow_macro: bool,
+        from_file: bool,
+        notices: &mut Vec<Notice>,
+    ) -> AttrFile {
+        let mut rules = Vec::new();
+        let mut macros = Vec::new();
+        let mut lineno = 0usize;
+        let mut parse_line = |line: &[u8], lineno: usize| {
+            self.parse_line(line, lineno, src, allow_macro, &mut rules, &mut macros, notices);
+        };
+        if from_file {
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let end = bytes[pos..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |at| pos + at);
+                let has_newline = end < bytes.len();
+                let mut line = &bytes[pos..end];
+                if has_newline {
+                    if line.last() == Some(&b'\r') {
+                        line = &line[..line.len() - 1];
+                    }
+                    pos = end + 1;
+                } else {
+                    pos = end;
+                }
+                lineno += 1;
+                if lineno == 1
+                    && let Some(rest) = line.strip_prefix(b"\xef\xbb\xbf")
+                {
+                    line = rest;
+                }
+                parse_line(line, lineno);
+            }
+        } else {
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let end = bytes[pos..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(bytes.len(), |at| pos + at);
+                let line = &bytes[pos..end];
+                lineno += 1;
+                parse_line(line, lineno);
+                if end >= bytes.len() {
+                    break;
+                }
+                pos = end + 1;
+            }
+        }
+        AttrFile { base: base.to_vec(), rules, macros }
+    }
 
-fn is_blank(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+    #[allow(clippy::too_many_arguments)]
+    fn parse_line(
+        &self,
+        line: &[u8],
+        lineno: usize,
+        src: &[u8],
+        allow_macro: bool,
+        rules: &mut Vec<Rule>,
+        macros: &mut Vec<(Vec<u8>, Vec<Assignment>)>,
+        notices: &mut Vec<Notice>,
+    ) {
+        let cp = trim_start_blank(line);
+        if cp.is_empty() || cp[0] == b'#' {
+            return;
+        }
+        if line.len() >= MAX_LINE_LENGTH {
+            notices.push(Notice::Warning(
+                format!("ignoring overly long attributes line {lineno}").into_bytes(),
+            ));
+            return;
+        }
+        let (name, states) = if cp[0] == b'"' {
+            match unquote_c_style(cp) {
+                Some((pattern, used)) => (pattern, &cp[used..]),
+                None => {
+                    let end = first_blank(cp);
+                    (cp[..end].to_vec(), &cp[end..])
+                }
+            }
+        } else {
+            let end = first_blank(cp);
+            (cp[..end].to_vec(), &cp[end..])
+        };
+        let is_macro = name.len() > MACRO_PREFIX.len() && name.starts_with(MACRO_PREFIX);
+        if is_macro && !allow_macro {
+            let text = message([
+                &name as _,
+                &" not allowed: " as _,
+                &src as _,
+                &format!(":{lineno}") as _,
+            ]);
+            notices.push(Notice::Plain(text));
+            return;
+        }
+        if is_macro {
+            let remainder = &name[MACRO_PREFIX.len()..];
+            let remainder = trim_start_blank(remainder);
+            let end = first_blank(remainder);
+            let macro_name = &remainder[..end];
+            if !valid_name(macro_name) || reserved_name(macro_name) {
+                let text = message([
+                    &macro_name as _,
+                    &" is not a valid attribute name: " as _,
+                    &src as _,
+                    &format!(":{lineno}") as _,
+                ]);
+                notices.push(Notice::Plain(text));
+                return;
+            }
+            let Some(assignments) = parse_states(states, src, lineno, notices) else {
+                return;
+            };
+            self.intern(macro_name);
+            for state in &assignments {
+                self.intern(&state.name);
+            }
+            macros.push((macro_name.to_vec(), assignments));
+            return;
+        }
+        let Some(assignments) = parse_states(states, src, lineno, notices) else {
+            return;
+        };
+        if name.first() == Some(&b'!') {
+            notices.push(Notice::Warning(
+                b"Negative patterns are ignored in git attributes\nUse '\\!' for literal leading exclamation."
+                    .to_vec(),
+            ));
+            return;
+        }
+        for state in &assignments {
+            self.intern(&state.name);
+        }
+        rules.push(Rule { pattern: parse_pattern(&name), states: assignments });
+    }
 }
 
 fn fill_rule(
@@ -455,13 +1029,14 @@ mod tests {
         fs::write(root.join("git/info/attributes"), "[attr]kind color=red\n").unwrap();
         fs::write(root.join(".gitattributes"), "*.c size=1 -text\n/top only\n").unwrap();
         fs::write(root.join("sub/.gitattributes"), "[a-c]*.c size=2\n").unwrap();
-        let attributes = Attributes {
-            ignore_case: false,
-            system: false,
-            global: Some(root.join("global")),
-            work_tree: Some(root.clone()),
-            git_dir: Some(root.join("git")),
-        };
+        let mut attributes = Attributes::load(
+            &Environment::default(),
+            &Config::default(),
+            Some(&root),
+            Some(&root.join("git")),
+        )
+        .unwrap();
+        attributes.global = Some(root.join("global"));
         let value = |path: &str, name: &str| attributes.get(path.as_bytes()).remove(name.as_bytes());
         let text = |value: &str| Some(Value::Value(value.as_bytes().to_vec()));
         assert_eq!(value("a.c", "color"), text("red"));
@@ -480,13 +1055,13 @@ mod tests {
         fs::create_dir_all(root.join("git/info")).unwrap();
         fs::write(root.join("real"), "*.c color=red\n").unwrap();
         symlink(root.join("real"), root.join(".gitattributes")).unwrap();
-        let attributes = Attributes {
-            ignore_case: false,
-            system: false,
-            global: None,
-            work_tree: Some(root.clone()),
-            git_dir: Some(root.join("git")),
-        };
+        let attributes = Attributes::load(
+            &Environment::default(),
+            &Config::default(),
+            Some(&root),
+            Some(&root.join("git")),
+        )
+        .unwrap();
         let (values, warnings) = attributes.get_with_warnings(b"a.c");
         assert!(!values.contains_key(b"color".as_slice()));
         assert_eq!(warnings.len(), 1);
@@ -502,13 +1077,13 @@ mod tests {
         fs::create_dir_all(root.join("git/info")).unwrap();
         let file = fs::File::create(root.join(".gitattributes")).unwrap();
         file.set_len(MAX_FILE_SIZE).unwrap();
-        let attributes = Attributes {
-            ignore_case: false,
-            system: false,
-            global: None,
-            work_tree: Some(root.clone()),
-            git_dir: Some(root.join("git")),
-        };
+        let attributes = Attributes::load(
+            &Environment::default(),
+            &Config::default(),
+            Some(&root),
+            Some(&root.join("git")),
+        )
+        .unwrap();
         let (values, warnings) = attributes.get_with_warnings(b"a.c");
         assert!(values.is_empty());
         assert_eq!(warnings.len(), 1);
@@ -517,3 +1092,4 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+

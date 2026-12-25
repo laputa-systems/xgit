@@ -2,6 +2,7 @@
 # sources.lock.json under the donor's name. `original` means no code was adapted.
 # local	donor	donor path	license
 crates/xgit-cli/src/commands/check_ignore.rs	git	builtin/check-ignore.c quote.c	GPL-2.0-only
+crates/xgit-cli/src/commands/check_attr.rs	git	builtin/check-attr.c	GPL-2.0-only
 crates/xgit-cli/src/commands/check_mailmap.rs	git	builtin/check-mailmap.c	GPL-2.0-only
 crates/xgit-cli/src/commands/check_ref_format.rs	git	builtin/check-ref-format.c	GPL-2.0-only
 crates/xgit-cli/src/commands/checkout_index.rs	git	builtin/checkout-index.c path.c quote.c	GPL-2.0-only
