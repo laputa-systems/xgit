@@ -1,0 +1,762 @@
+//! Starting and talking to the services behind a URL: a local repository, an upload-pack
+//! program, ssh, or the `git://` daemon.
+//!
+//! Ported from upstream `connect.c`.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
+use std::process::ChildStdin;
+use std::process::ChildStdout;
+
+use crate::config::Config;
+use crate::environment::Environment;
+use crate::error::message;
+use crate::odb::Notices;
+use crate::quote;
+use crate::repository::{Discovery, Repository};
+use crate::run_command::{ChildProcess, Running, Stream};
+use crate::url::{self, UrlScheme};
+use crate::{Error, Result};
+
+/// Which protocol version the client asks for. Upstream `enum protocol_version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProtocolVersion {
+    V0,
+    V1,
+    V2,
+}
+
+impl ProtocolVersion {
+    pub fn number(self) -> u8 {
+        match self {
+            Self::V0 => 0,
+            Self::V1 => 1,
+            Self::V2 => 2,
+        }
+    }
+}
+
+fn parse_protocol_version(value: &[u8]) -> Option<ProtocolVersion> {
+    match value {
+        b"0" => Some(ProtocolVersion::V0),
+        b"1" => Some(ProtocolVersion::V1),
+        b"2" => Some(ProtocolVersion::V2),
+        _ => None,
+    }
+}
+
+/// Upstream `get_protocol_version_config`.
+pub fn client_protocol_version(environment: &Environment, config: &Config) -> Result<ProtocolVersion> {
+    if let Some(value) = config.string("protocol.version")? {
+        return parse_protocol_version(value).ok_or_else(|| {
+            Error::fatal(message([
+                &"unknown value for config 'protocol.version': " as _,
+                &value as _,
+            ]))
+        });
+    }
+    if let Some(value) = environment.get("GIT_TEST_PROTOCOL_VERSION").filter(|value| !value.is_empty()) {
+        return parse_protocol_version(value.as_bytes()).ok_or_else(|| {
+            Error::fatal(message([
+                &"unknown value for GIT_TEST_PROTOCOL_VERSION: " as _,
+                &value as _,
+            ]))
+        });
+    }
+    Ok(ProtocolVersion::V2)
+}
+
+fn protocol_config(value: &[u8], key: &str) -> Result<bool> {
+    if value.eq_ignore_ascii_case(b"always") {
+        return Ok(true);
+    }
+    if value.eq_ignore_ascii_case(b"never") {
+        return Ok(false);
+    }
+    if value.eq_ignore_ascii_case(b"user") {
+        return Ok(true);
+    }
+    Err(Error::fatal(message([
+        &"unknown value for config '" as _,
+        &key as _,
+        &"': " as _,
+        &value as _,
+    ])))
+}
+
+/// Whether the transport named `kind` is allowed. Upstream `is_transport_allowed`.
+pub fn transport_allowed(environment: &Environment, config: &Config, kind: &str) -> Result<bool> {
+    if let Some(list) = environment.get("GIT_ALLOW_PROTOCOL") {
+        return Ok(list.as_bytes().split(|&byte| byte == b':').any(|entry| entry == kind.as_bytes()));
+    }
+    let specific = format!("protocol.{kind}.allow");
+    if let Some(value) = config.string(&specific)? {
+        if value.eq_ignore_ascii_case(b"user") {
+            return environment.flag("GIT_PROTOCOL_FROM_USER", true);
+        }
+        return protocol_config(value, &specific);
+    }
+    if let Some(value) = config.string("protocol.allow")? {
+        if value.eq_ignore_ascii_case(b"user") {
+            return environment.flag("GIT_PROTOCOL_FROM_USER", true);
+        }
+        return protocol_config(value, "protocol.allow");
+    }
+    match kind {
+        "http" | "https" | "git" | "ssh" => Ok(true),
+        "ext" => Ok(false),
+        _ => environment.flag("GIT_PROTOCOL_FROM_USER", true),
+    }
+}
+
+/// Upstream `transport_check_allowed`.
+pub fn check_transport_allowed(environment: &Environment, config: &Config, kind: &str) -> Result<()> {
+    if transport_allowed(environment, config, kind)? {
+        return Ok(());
+    }
+    Err(Error::fatal(message([
+        &"transport '" as _,
+        &kind as _,
+        &"' not allowed" as _,
+    ])))
+}
+
+/// A URL split the way upstream `parse_connect_url` splits it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedUrl {
+    pub scheme: UrlScheme,
+    pub host: Vec<u8>,
+    pub path: Vec<u8>,
+}
+
+fn host_end(host: &[u8]) -> usize {
+    let mut start = 0;
+    if let Some(at) = host.windows(2).position(|window| window == b"@[") {
+        start = at + 1;
+    }
+    if host.get(start) == Some(&b'[')
+        && let Some(end) = host[start + 1..].iter().position(|&byte| byte == b']')
+    {
+        return start + 1 + end;
+    }
+    start
+}
+
+/// Upstream `parse_connect_url`.
+pub fn parse_connect_url(original: &[u8]) -> Result<ParsedUrl> {
+    let decoded;
+    let url = if url::is_url(original) {
+        decoded = url::url_decode(original);
+        decoded.as_slice()
+    } else {
+        original
+    };
+    let mut scheme = UrlScheme::Local;
+    let mut separator = b'/';
+    let host_start = if let Some(at) = url.windows(3).position(|window| window == b"://") {
+        let name = &url[..at];
+        scheme = url::url_get_scheme(name);
+        if scheme == UrlScheme::Unknown {
+            return Err(Error::fatal(message([
+                &"protocol '" as _,
+                &name as _,
+                &"' is not supported" as _,
+            ])));
+        }
+        at + 3
+    } else {
+        if !url::url_is_local_not_ssh(url) {
+            scheme = UrlScheme::Ssh;
+            separator = b':';
+        }
+        0
+    };
+    let host = &url[host_start..];
+    let end = host_start + host_end(host);
+    let path_at = if scheme == UrlScheme::Local {
+        Some(end)
+    } else if scheme == UrlScheme::File && host.first() != Some(&b'/') && offset_first_component(&url[host_start - 2..]) > 1 {
+        Some(host_start - 2)
+    } else {
+        url[end..].iter().position(|&byte| byte == separator).map(|at| end + at)
+    };
+    let Some(path_at) = path_at.filter(|&at| at < url.len() && !url[at..].is_empty()) else {
+        return Err(Error::fatal("no path specified; see 'git help pull' for valid url syntax"));
+    };
+    let mut path_start = path_at;
+    if separator == b':' {
+        path_start += 1;
+    }
+    let mut path = url.get(path_start..).unwrap_or_default().to_vec();
+    if matches!(scheme, UrlScheme::Git | UrlScheme::Ssh) && path.get(1) == Some(&b'~') {
+        path.remove(0);
+    }
+    let host = url[host_start..path_at].to_vec();
+    if path.is_empty() {
+        return Err(Error::fatal("no path specified; see 'git help pull' for valid url syntax"));
+    }
+    Ok(ParsedUrl { scheme, host, path })
+}
+
+/// Upstream `offset_1st_component` on Unix.
+fn offset_first_component(path: &[u8]) -> usize {
+    usize::from(path.first() == Some(&b'/'))
+}
+
+/// The variables upstream clears for a local service, so the child repository is the
+/// one at the path and not the one this process is in.
+const LOCAL_REPO_ENV: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+pub fn service_environment(environment: &Environment, version: ProtocolVersion) -> Environment {
+    let mut clean = environment.clone();
+    for name in LOCAL_REPO_ENV {
+        clean.remove(name);
+    }
+    if version.number() > 0 {
+        clean.set("GIT_PROTOCOL", format!("version={}", version.number()));
+    }
+    clean
+}
+
+/// A local repository serving the connection in place of a spawned `git-upload-pack`.
+pub struct LocalService {
+    pub repository: Repository,
+    pub environment: Environment,
+}
+
+/// One end of a connection to another process or socket.
+pub enum Connection {
+    Local(LocalService),
+    Tunnel(Tunnel),
+}
+
+/// A bidirectional pipe to a child or a socket.
+pub struct Tunnel {
+    read: Option<ReadEnd>,
+    write: Option<WriteEnd>,
+    child: Option<Running>,
+}
+
+enum ReadEnd {
+    Child(ChildStdout),
+    Socket(TcpStream),
+}
+
+enum WriteEnd {
+    Child(ChildStdin),
+    Socket(TcpStream),
+}
+
+impl Read for Tunnel {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match &mut self.read {
+            Some(ReadEnd::Child(child)) => child.read(buffer),
+            Some(ReadEnd::Socket(socket)) => socket.read(buffer),
+            None => Ok(0),
+        }
+    }
+}
+
+impl Write for Tunnel {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match &mut self.write {
+            Some(WriteEnd::Child(child)) => child.write(bytes),
+            Some(WriteEnd::Socket(socket)) => socket.write(bytes),
+            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.write {
+            Some(WriteEnd::Child(child)) => child.flush(),
+            Some(WriteEnd::Socket(socket)) => socket.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Tunnel {
+    fn from_child(mut child: Running) -> Self {
+        Self {
+            read: child.stdout.take().map(ReadEnd::Child),
+            write: child.stdin.take().map(WriteEnd::Child),
+            child: Some(child),
+        }
+    }
+
+    pub fn close_write(&mut self) {
+        if let Some(write) = &mut self.write {
+            let _ = match write {
+                WriteEnd::Child(child) => child.flush(),
+                WriteEnd::Socket(socket) => socket.flush(),
+            };
+        }
+        self.write = None;
+    }
+
+    pub fn close_read(&mut self) {
+        self.read = None;
+    }
+
+    /// Closes what is left and waits, returning the child's status (0 for a socket).
+    pub fn finish(mut self) -> i32 {
+        self.read = None;
+        self.write = None;
+        self.child.take().map_or(0, Running::finish)
+    }
+}
+
+fn local_missing(path: &[u8]) -> Error {
+    Error::Fatal(message([
+        &"'" as _,
+        &path as _,
+        &"' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists." as _,
+    ]))
+}
+
+fn interpolate(environment: &Environment, path: &[u8]) -> Option<Vec<u8>> {
+    if path.first() != Some(&b'~') {
+        return Some(path.to_vec());
+    }
+    let slash = path.iter().position(|&byte| byte == b'/').unwrap_or(path.len());
+    let user = &path[1..slash];
+    let home = if user.is_empty() {
+        environment.get("HOME").map(|home| home.as_bytes().to_vec())
+    } else {
+        crate::system::home_directory(user)
+    }?;
+    let mut out = home;
+    out.extend_from_slice(&path[slash..]);
+    Some(out)
+}
+
+/// Whether `candidate` itself is a git directory, with no search through its parents.
+fn repository_at(environment: &Environment, candidate: &Path) -> Result<Option<Repository>> {
+    let Ok(canonical) = fs::canonicalize(candidate) else { return Ok(None) };
+    let mut scoped = environment.clone();
+    if let Some(parent) = canonical.parent() {
+        scoped.set("GIT_CEILING_DIRECTORIES", parent.as_os_str());
+    }
+    match Repository::discover(&scoped, &canonical)? {
+        Discovery::Found(repository) if repository.git_dir == canonical => Ok(Some(repository)),
+        _ => Ok(None),
+    }
+}
+
+/// Opens the repository at `path` as `enter_repo` does for a local service.
+pub fn open_local_repository(environment: &Environment, path: &[u8]) -> Result<Repository> {
+    let Some(expanded) = interpolate(environment, path) else { return Err(local_missing(path)) };
+    let mut end = expanded.len();
+    while end > 1 && expanded[end - 1] == b'/' {
+        end -= 1;
+    }
+    let base = &expanded[..end];
+    for suffix in [b"/.git" as &[u8], b"", b".git/.git", b".git"] {
+        let mut candidate = base.to_vec();
+        candidate.extend_from_slice(suffix);
+        let path = PathBuf::from(OsString::from_vec(candidate));
+        let Ok(metadata) = fs::metadata(&path) else { continue };
+        if metadata.is_file() {
+            if let Some(gitfile) = crate::repository::read_dot_git(environment, &path)?
+                && let Some(repository) = repository_at(environment, &gitfile)?
+            {
+                return Ok(repository);
+            }
+        } else if metadata.is_dir() && let Some(repository) = repository_at(environment, &path)? {
+            return Ok(repository);
+        }
+    }
+    Err(local_missing(path))
+}
+
+/// Refuses to start another Git as a local upload-pack.
+fn refuse_another_git(program: &[u8]) -> Result<()> {
+    let first = program.split(|byte| byte.is_ascii_whitespace()).find(|word| !word.is_empty()).unwrap_or_default();
+    let name = first.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+    if name == b"git" || name == b"git-upload-pack" || name == b"git-upload-pack.exe" {
+        return Err(Error::unsupported(message([
+            &"starting another Git as upload-pack: " as _,
+            &program as _,
+        ])));
+    }
+    Ok(())
+}
+
+fn start_child(environment: &Environment, arguments: Vec<OsString>, shell: bool, class: &str) -> Result<Tunnel> {
+    let mut child = ChildProcess::new(environment, arguments);
+    child.shell = shell;
+    child.stdin = Stream::Pipe;
+    child.stdout = Stream::Pipe;
+    child.stderr = Stream::Inherit;
+    child.class = Some(class);
+    let notices = Notices::default();
+    match child.start(&notices) {
+        Ok(running) => Ok(Tunnel::from_child(running)),
+        Err(_) => {
+            let _ = notices.write_to(&mut io::stderr().lock());
+            Err(Error::fatal("unable to fork"))
+        }
+    }
+}
+
+fn spawn_upload_pack(environment: &Environment, program: &[u8], path: &[u8], version: ProtocolVersion) -> Result<Tunnel> {
+    refuse_another_git(program)?;
+    let mut command = program.to_vec();
+    command.push(b' ');
+    quote::shell(path, &mut command);
+    let clean = service_environment(environment, version);
+    start_child(&clean, vec![OsString::from_vec(command)], true, "transport/file")
+}
+
+fn split_port(host: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    if let Some(colon) = host.iter().position(|&byte| byte == b':') {
+        let after = &host[colon + 1..];
+        if !after.is_empty()
+            && after.len() <= 5
+            && after.iter().all(u8::is_ascii_digit)
+            && after.iter().fold(0u32, |port, &digit| port * 10 + u32::from(digit - b'0')) < 65536
+        {
+            return (host[..colon].to_vec(), Some(after.to_vec()));
+        }
+        if after.is_empty() {
+            return (host[..colon].to_vec(), None);
+        }
+    }
+    (host.to_vec(), None)
+}
+
+fn strip_brackets(host: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let at = host.windows(2).position(|window| window == b"@[").map_or(0, |at| at + 1);
+    if host.get(at) == Some(&b'[')
+        && let Some(close) = host[at + 1..].iter().position(|&byte| byte == b']')
+    {
+        let close = at + 1 + close;
+        let mut inner = host[..at].to_vec();
+        inner.extend_from_slice(&host[at + 1..close]);
+        let rest = &host[close + 1..];
+        if rest.first() == Some(&b':') {
+            let port = &rest[1..];
+            if !port.is_empty() && port.iter().all(u8::is_ascii_digit) {
+                return (inner, Some(port.to_vec()));
+            }
+        }
+        return (inner, None);
+    }
+    split_port(host)
+}
+
+/// Upstream `looks_like_command_line_option`.
+fn looks_like_option(value: &[u8]) -> bool {
+    value.first() == Some(&b'-')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SshVariant {
+    Auto,
+    Simple,
+    Ssh,
+    Plink,
+    Putty,
+    TortoisePlink,
+}
+
+fn override_ssh_variant(environment: &Environment, config: &Config) -> Result<SshVariant> {
+    let value = match environment.get("GIT_SSH_VARIANT") {
+        Some(value) => Some(value.as_bytes().to_vec()),
+        None => config.string("ssh.variant")?.map(<[u8]>::to_vec),
+    };
+    let Some(value) = value else { return Ok(SshVariant::Auto) };
+    let variant = match value.as_slice() {
+        b"auto" => SshVariant::Auto,
+        b"plink" => SshVariant::Plink,
+        b"putty" => SshVariant::Putty,
+        b"tortoiseplink" => SshVariant::TortoisePlink,
+        b"simple" => SshVariant::Simple,
+        _ => SshVariant::Ssh,
+    };
+    Ok(variant)
+}
+
+fn first_command_word(command: &[u8]) -> Vec<u8> {
+    let command = command.iter().copied().skip_while(|byte| byte.is_ascii_whitespace()).collect::<Vec<_>>();
+    if command.first() == Some(&b'\'')
+        && let Some((word, _)) = quote::shell_unquote(&command)
+    {
+        return word;
+    }
+    command.into_iter().take_while(|byte| !byte.is_ascii_whitespace()).collect()
+}
+
+fn determine_ssh_variant(environment: &Environment, config: &Config, ssh: &[u8], is_cmdline: bool) -> Result<SshVariant> {
+    let variant = override_ssh_variant(environment, config)?;
+    if variant != SshVariant::Auto {
+        return Ok(variant);
+    }
+    let first = if is_cmdline { first_command_word(ssh) } else { ssh.to_vec() };
+    let name = first.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+    Ok(match name.to_ascii_lowercase().as_slice() {
+        b"ssh" | b"ssh.exe" => SshVariant::Ssh,
+        b"plink" | b"plink.exe" => SshVariant::Plink,
+        b"tortoiseplink" | b"tortoiseplink.exe" => SshVariant::TortoisePlink,
+        _ => SshVariant::Auto,
+    })
+}
+
+fn push_ssh_options(
+    arguments: &mut Vec<OsString>,
+    environment: &mut Environment,
+    variant: SshVariant,
+    port: Option<&[u8]>,
+    version: ProtocolVersion,
+) -> Result<()> {
+    if variant == SshVariant::Ssh && version.number() > 0 {
+        arguments.push("-o".into());
+        arguments.push("SendEnv=GIT_PROTOCOL".into());
+        environment.set("GIT_PROTOCOL", format!("version={}", version.number()));
+    }
+    if variant == SshVariant::TortoisePlink {
+        arguments.push("-batch".into());
+    }
+    if let Some(port) = port {
+        match variant {
+            SshVariant::Simple => {
+                return Err(Error::fatal("ssh variant 'simple' does not support setting port"));
+            }
+            SshVariant::Ssh => arguments.push("-p".into()),
+            SshVariant::Plink | SshVariant::Putty | SshVariant::TortoisePlink => arguments.push("-P".into()),
+            SshVariant::Auto => {
+                return Err(Error::fatal("ssh variant 'auto' cannot set the port"));
+            }
+        }
+        arguments.push(OsString::from_vec(port.to_vec()));
+    }
+    Ok(())
+}
+
+fn detect_ssh_variant(
+    environment: &Environment,
+    ssh: &[u8],
+    port: Option<&[u8]>,
+    version: ProtocolVersion,
+    host: &[u8],
+    use_shell: bool,
+) -> SshVariant {
+    let mut arguments = vec![OsString::from_vec(ssh.to_vec()), "-G".into()];
+    let mut probe_environment = environment.clone();
+    let _ = push_ssh_options(&mut arguments, &mut probe_environment, SshVariant::Ssh, port, version);
+    arguments.push(OsString::from_vec(host.to_vec()));
+    let mut child = ChildProcess::new(&probe_environment, arguments);
+    child.shell = use_shell;
+    child.stdin = Stream::Null;
+    child.stdout = Stream::Null;
+    child.stderr = Stream::Null;
+    let notices = Notices::default();
+    if child.run(&notices) == 0 { SshVariant::Ssh } else { SshVariant::Simple }
+}
+
+fn spawn_ssh(
+    environment: &Environment,
+    config: &Config,
+    host: &[u8],
+    path: &[u8],
+    program: &[u8],
+    version: ProtocolVersion,
+) -> Result<Tunnel> {
+    let (host, mut port) = strip_brackets(host);
+    if port.is_none() {
+        port = split_port(&host).1;
+    }
+    let mut clean = environment.clone();
+    for name in LOCAL_REPO_ENV {
+        clean.remove(name);
+    }
+    let ssh_command = match environment.get("GIT_SSH_COMMAND") {
+        Some(command) => Some(command.as_bytes().to_vec()),
+        None => config.string("core.sshcommand")?.map(<[u8]>::to_vec),
+    };
+    let ssh_is_command = ssh_command.is_some();
+    let (ssh, use_shell) = match ssh_command {
+        Some(command) => (command, true),
+        None => (
+            environment.get("GIT_SSH").map_or_else(|| b"ssh".to_vec(), |ssh| ssh.as_bytes().to_vec()),
+            false,
+        ),
+    };
+    let mut variant = determine_ssh_variant(environment, config, &ssh, ssh_is_command)?;
+    if variant == SshVariant::Auto {
+        variant = detect_ssh_variant(&clean, &ssh, port.as_deref(), version, &host, use_shell);
+    }
+    if looks_like_option(&host) {
+        return Err(Error::fatal(message([
+            &"strange hostname '" as _,
+            &host as _,
+            &"' blocked" as _,
+        ])));
+    }
+    let mut arguments = vec![OsString::from_vec(ssh)];
+    push_ssh_options(&mut arguments, &mut clean, variant, port.as_deref(), version)?;
+    arguments.push(OsString::from_vec(host));
+    let mut command = program.to_vec();
+    command.push(b' ');
+    quote::shell(path, &mut command);
+    arguments.push(OsString::from_vec(command));
+    start_child(&clean, arguments, use_shell, "transport/ssh")
+}
+
+fn spawn_git_daemon(
+    environment: &Environment,
+    config: &Config,
+    host: &[u8],
+    path: &[u8],
+    program: &[u8],
+    version: ProtocolVersion,
+) -> Result<Tunnel> {
+    if environment.get("GIT_PROXY_COMMAND").is_some()
+        || config.string("core.gitproxy")?.is_some_and(|value| !value.is_empty())
+    {
+        return Err(Error::unsupported("a proxy for the git:// protocol"));
+    }
+    let target_host = environment
+        .get("GIT_OVERRIDE_VIRTUAL_HOST")
+        .map_or_else(|| host.to_vec(), |host| host.as_bytes().to_vec());
+    if target_host.contains(&b'\n') || path.contains(&b'\n') {
+        return Err(Error::fatal("newline is forbidden in git:// hosts and repo paths"));
+    }
+    let (name, port) = strip_brackets(host);
+    let port = port.unwrap_or_else(|| b"9418".to_vec());
+    let port: u16 = port.iter().fold(0u16, |value, &digit| value * 10 + u16::from(digit - b'0'));
+    let name = String::from_utf8(name).map_err(|_| {
+        Error::fatal(message([&"unable to look up " as _, &host as _]))
+    })?;
+    let address = format!("{name}:{port}");
+    let socket = TcpStream::connect(&address).map_err(|_| {
+        Error::fatal(message([&"unable to connect to " as _, &host as _]))
+    })?;
+    let writer = socket.try_clone().map_err(|_| Error::fatal("unable to connect"))?;
+    let mut request = Vec::new();
+    request.extend_from_slice(program);
+    request.push(b' ');
+    request.extend_from_slice(path);
+    request.push(0);
+    request.extend_from_slice(b"host=");
+    request.extend_from_slice(&target_host);
+    request.push(0);
+    if version.number() > 0 {
+        request.push(0);
+        request.extend_from_slice(format!("version={}", version.number()).as_bytes());
+        request.push(0);
+    }
+    let mut tunnel = Tunnel {
+        read: Some(ReadEnd::Socket(socket)),
+        write: Some(WriteEnd::Socket(writer)),
+        child: None,
+    };
+    if crate::pktline::write(&mut tunnel, &request).is_err() {
+        return Err(Error::fatal("the remote end hung up unexpectedly"));
+    }
+    Ok(tunnel)
+}
+
+/// Starts the service behind `url`. Upstream `git_connect`.
+pub fn connect(
+    environment: &Environment,
+    config: &Config,
+    url: &[u8],
+    program: &[u8],
+    version: ProtocolVersion,
+) -> Result<Connection> {
+    let parsed = parse_connect_url(url)?;
+    match parsed.scheme {
+        UrlScheme::Local | UrlScheme::File => {
+            check_transport_allowed(environment, config, "file")?;
+            if program == b"git-upload-pack" {
+                let clean = service_environment(environment, version);
+                let repository = open_local_repository(&clean, &parsed.path)?;
+                Ok(Connection::Local(LocalService { repository, environment: clean }))
+            } else {
+                Ok(Connection::Tunnel(spawn_upload_pack(environment, program, &parsed.path, version)?))
+            }
+        }
+        UrlScheme::Ssh => {
+            check_transport_allowed(environment, config, "ssh")?;
+            if looks_like_option(&parsed.path) {
+                return Err(Error::fatal(message([
+                    &"strange pathname '" as _,
+                    &parsed.path as _,
+                    &"' blocked" as _,
+                ])));
+            }
+            Ok(Connection::Tunnel(spawn_ssh(environment, config, &parsed.host, &parsed.path, program, version)?))
+        }
+        UrlScheme::Git => {
+            check_transport_allowed(environment, config, "git")?;
+            Ok(Connection::Tunnel(spawn_git_daemon(environment, config, &parsed.host, &parsed.path, program, version)?))
+        }
+        UrlScheme::Unknown => Err(Error::fatal(message([
+            &"protocol '" as _,
+            &url as _,
+            &"' is not supported" as _,
+        ]))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_urls_parse() {
+        let local = parse_connect_url(b"other.git").unwrap();
+        assert_eq!(local.scheme, UrlScheme::Local);
+        assert_eq!(local.path, b"other.git");
+        assert_eq!(local.host, b"");
+
+        let file = parse_connect_url(b"file:///tmp/repo").unwrap();
+        assert_eq!(file.scheme, UrlScheme::File);
+        assert_eq!(file.host, b"");
+        assert_eq!(file.path, b"/tmp/repo");
+
+        let ssh = parse_connect_url(b"ssh://user@host:2222/srv/repo").unwrap();
+        assert_eq!(ssh.scheme, UrlScheme::Ssh);
+        assert_eq!(ssh.host, b"user@host:2222");
+        assert_eq!(ssh.path, b"/srv/repo");
+
+        let scp = parse_connect_url(b"user@host:repo").unwrap();
+        assert_eq!(scp.scheme, UrlScheme::Ssh);
+        assert_eq!(scp.host, b"user@host");
+        assert_eq!(scp.path, b"repo");
+
+        let git = parse_connect_url(b"git://host.example/repo").unwrap();
+        assert_eq!(git.scheme, UrlScheme::Git);
+        assert_eq!(git.host, b"host.example");
+        assert_eq!(git.path, b"/repo");
+    }
+
+    #[test]
+    fn hosts_lose_only_a_numeric_port() {
+        assert_eq!(split_port(b"host:22"), (b"host".to_vec(), Some(b"22".to_vec())));
+        assert_eq!(split_port(b"host:abc"), (b"host:abc".to_vec(), None));
+        assert_eq!(strip_brackets(b"[::1]:22"), (b"::1".to_vec(), Some(b"22".to_vec())));
+        assert_eq!(strip_brackets(b"user@host"), (b"user@host".to_vec(), None));
+    }
+}

@@ -9,7 +9,7 @@ use crate::odb::tests::Fixture;
 use crate::oid::{HashKind, Oid};
 use crate::reflog::Reflog;
 use crate::refs::oracle_tests::{HASHES, Opened, Pair, World, in_parallel, point, set, text};
-use crate::refs::{Effort, RefUpdate, Resolution, Target, create_storage};
+use crate::refs::{Effort, OptimizeOptions, RefUpdate, Resolution, Target, create_storage};
 use crate::reftable::Stack;
 use crate::repository::RefFormat;
 
@@ -145,7 +145,8 @@ fn a_linked_worktree_has_a_stack_of_its_own() {
         assert_eq!(git(&["rev-parse", "refs/bisect/good"]), format!("{one}\n"));
         let logs = xgit.refs.reflog_names().unwrap();
         assert_eq!(logs, [&b"HEAD"[..], b"refs/heads/main", b"refs/heads/more", b"refs/heads/side"]);
-        xgit.refs.optimize(Effort::Full, &xgit.context()).unwrap();
+        let options = OptimizeOptions { effort: Effort::Full, prune: true, includes: &[b"*"], excludes: &[] };
+        xgit.refs.optimize(&options, &xgit.context()).unwrap();
         assert_eq!(names(&xgit), git(&["for-each-ref", "--format=%(refname)"]));
         world.git(&["refs", "verify", "--strict"]);
         world.git(&["fsck", "--strict"]);

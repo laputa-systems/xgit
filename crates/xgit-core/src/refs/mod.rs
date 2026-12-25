@@ -119,8 +119,8 @@ pub(crate) trait Backend {
     fn create_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
     fn delete_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
     fn expire_log(&self, name: &[u8], expiry: ReflogExpiry<'_>, context: &UpdateContext<'_>) -> Result<()>;
-    fn optimize(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<()>;
-    fn needs_optimizing(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<bool>;
+    fn optimize(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<()>;
+    fn needs_optimizing(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<bool>;
 }
 
 /// A ref that gets another name, or one more.
@@ -168,6 +168,18 @@ pub enum Effort {
     Full,
     /// What is worth its cost.
     Auto,
+}
+
+/// What `Refs::optimize` packs. Upstream `refs_optimize_opts`.
+#[derive(Clone, Copy, Debug)]
+pub struct OptimizeOptions<'a> {
+    pub effort: Effort,
+    /// Remove the loose refs that were packed.
+    pub prune: bool,
+    /// Glob patterns a ref must match to be packed.
+    pub includes: &'a [&'a [u8]],
+    /// Glob patterns that keep a ref from being packed, taking precedence over `includes`.
+    pub excludes: &'a [&'a [u8]],
 }
 
 /// Creates the empty ref storage of a new repository, without `HEAD`.
@@ -405,12 +417,12 @@ impl Refs {
     }
 
     /// Stores the refs of this worktree more compactly. Upstream `refs_optimize`.
-    pub fn optimize(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<()> {
-        self.backend.optimize(effort, context)
+    pub fn optimize(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<()> {
+        self.backend.optimize(options, context)
     }
 
-    pub fn needs_optimizing(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<bool> {
-        self.backend.needs_optimizing(effort, context)
+    pub fn needs_optimizing(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<bool> {
+        self.backend.needs_optimizing(options, context)
     }
 }
 
