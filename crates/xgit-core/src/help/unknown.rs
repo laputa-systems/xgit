@@ -200,7 +200,7 @@ pub fn unknown_command(
                     &assumed as _,
                     &"'.\n" as _,
                 ]));
-                std::thread::sleep(Duration::from_millis(u64::try_from(delay * 100).unwrap_or(0)));
+                std::thread::sleep(Duration::from_millis(u64::from(delay.cast_unsigned()) * 100));
             }
             Autocorrect::Never | Autocorrect::Show => {}
         }

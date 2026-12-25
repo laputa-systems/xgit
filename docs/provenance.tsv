@@ -25,6 +25,7 @@ crates/xgit-cli/src/commands/index_pack.rs	git	builtin/index-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hook.rs	git	builtin/hook.c	GPL-2.0-only
 crates/xgit-cli/src/commands/init.rs	git	builtin/init-db.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_files.rs	git	builtin/ls-files.c read-cache.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_base.rs	git	builtin/merge-base.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktag.rs	git	builtin/mktag.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktree.rs	git	builtin/mktree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_tree.rs	git	builtin/ls-tree.c	GPL-2.0-only
@@ -176,8 +177,17 @@ crates/xgit-core/src/pathspec.rs	git	pathspec.c dir.c tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	builtin/show-index.c packfile.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
+crates/xgit-core/src/revwalk.rs	git	commit-reach.c commit.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/fork_point.rs	git	commit.c commit-reach.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/merge_base.rs	git	commit-reach.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/prio_queue.rs	git	prio-queue.c	GPL-2.0-only
 crates/xgit-core/src/refname.rs	git	refs.c builtin/check-ref-format.c	GPL-2.0-only
-crates/xgit-core/src/reflog.rs	git	refs/files-backend.c	GPL-2.0-only
+crates/xgit-core/src/reflog.rs	git	refs/files-backend.c reflog.c reflog-walk.c builtin/reflog.c	GPL-2.0-only
+crates/xgit-cli/src/commands/reflog.rs	git	builtin/reflog.c reflog.c reflog-walk.c parse-options.c	GPL-2.0-only
+crates/xgit-core/src/reflog/expire.rs	git	reflog.c reflog.h refs/files-backend.c reachable.c	GPL-2.0-only
+crates/xgit-core/src/reflog/show.rs	git	reflog-walk.c reflog-walk.h pretty.c log-tree.c builtin/log.c	GPL-2.0-only
+crates/xgit-core/src/reflog/walk.rs	git	reflog-walk.c refs.c object-name.c	GPL-2.0-only
+crates/xgit-core/src/reflog/write.rs	git	refs/files-backend.c refs.c ident.c	GPL-2.0-only
 crates/xgit-core/src/refs/files.rs	git	refs/files-backend.c refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/files/directory.rs	git	path.c dir.c refs/files-backend.c	GPL-2.0-only
 crates/xgit-core/src/refs/files/log.rs	git	refs/files-backend.c	GPL-2.0-only
@@ -294,6 +304,42 @@ crates/xgit-core/src/help/lists.rs	git	help.c git.c	GPL-2.0-only
 crates/xgit-core/src/help/table.rs	git	command-list.h git.c	GPL-2.0-only
 crates/xgit-core/src/help/unknown.rs	git	help.c levenshtein.c	GPL-2.0-only
 crates/xgit-core/src/help/width.rs	git	utf8.c unicode-width.h	GPL-2.0-only
+crates/xgit-core/src/archive.rs	git	archive.c	GPL-2.0-only
+crates/xgit-core/src/archive/pretty.rs	git	pretty.c builtin/archive.c describe.c	GPL-2.0-only
+crates/xgit-core/src/archive/run_local.rs	git	archive.c	GPL-2.0-only
+crates/xgit-core/src/archive/tar.rs	git	archive-tar.c tar.h	GPL-2.0-only
+crates/xgit-core/src/archive/zip.rs	git	archive-zip.c xdiff-interface.c userdiff.c	GPL-2.0-only
+crates/xgit-cli/src/commands/archive.rs	git	builtin/archive.c	GPL-2.0-only
+crates/xgit-core/src/archive/remote.rs	git	builtin/archive.c sideband.c connect.c transport.c	GPL-2.0-only
+crates/xgit-core/src/archive/http.rs	git	remote-curl.c http.c credential.c	GPL-2.0-only
+crates/xgit-cli/src/commands/diff_tree.rs	git	builtin/diff-tree.c revision.c diff-lib.c log-tree.c pretty.c	GPL-2.0-only
+crates/xgit-core/src/diff.rs	git	diff.c ws.c tree-diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/check.rs	git	diff.c ws.c	GPL-2.0-only
+crates/xgit-core/src/diff/format.rs	git	diff.c quote.c	GPL-2.0-only
+crates/xgit-core/src/diff/options.rs	git	diff.c parse-options.c	GPL-2.0-only
+crates/xgit-core/src/diff/patch.rs	git	diff.c base85.c	GPL-2.0-only
+crates/xgit-core/src/diff/stat.rs	git	diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/tree.rs	git	tree-diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/whitespace.rs	git	ws.c diff.c merge-ll.c	GPL-2.0-only
+crates/xgit-core/src/diffcore.rs	git	diffcore.h diff.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/break_pairs.rs	git	diffcore-break.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/delta.rs	git	diffcore-delta.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/pickaxe.rs	git	diffcore-pickaxe.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/rename.rs	git	diffcore-rename.c	GPL-2.0-only
+crates/xgit-core/src/xdiff.rs	git	xdiff-interface.c xdiff/xutils.c xdiff/xemit.c	GPL-2.0-only
+crates/xgit-core/src/xdiff/emit.rs	git	xdiff/xemit.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-core/src/xdiff/engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-core/src/diff/combine.rs	git	combine-diff.c diffcore.h	GPL-2.0-only
+crates/xgit-cli/src/commands/fetch_pack.rs	git	builtin/fetch-pack.c fetch-pack.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack.rs	git	fetch-pack.c connected.c upload-pack.c connect.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/client.rs	git	fetch-pack.c connect.c remote.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/server.rs	git	upload-pack.c serve.c ls-refs.c connect.c shallow.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/diag.rs	git	connect.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/receive.rs	git	fetch-pack.c pkt-line.c sideband.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/shallow.rs	git	shallow.c fetch-pack.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/link.rs	git	connect.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/packgen.rs	git	pack-objects.c pack-write.c list-objects-filter.c	GPL-2.0-only
+crates/xgit-core/src/negotiator.rs	git	fetch-negotiator.c negotiator/default.c negotiator/skipping.c negotiator/noop.c	GPL-2.0-only
 crates/xgit-cli/src/commands/replace.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/edit.rs	git	builtin/replace.c object-file.c editor.c	GPL-2.0-only
@@ -301,3 +347,21 @@ crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
+crates/xgit-core/src/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
+crates/xgit-cli/src/commands/describe.rs	git	builtin/describe.c	GPL-2.0-only
+crates/xgit-core/src/describe.rs	git	builtin/describe.c	GPL-2.0-only
+crates/xgit-core/src/describe/names.rs	git	builtin/describe.c	GPL-2.0-only
+crates/xgit-core/src/describe/commit.rs	git	builtin/describe.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/describe/blob.rs	git	builtin/describe.c list-objects.c	GPL-2.0-only
+crates/xgit-core/src/describe/contains.rs	git	builtin/describe.c builtin/name-rev.c	GPL-2.0-only
+crates/xgit-core/src/describe/dirty.rs	git	builtin/describe.c diff-lib.c read-cache.c submodule.c setup.c	GPL-2.0-only
+crates/xgit-cli/src/commands/show_branch.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/append.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/collect.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/graph.rs	git	builtin/show-branch.c commit.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/names.rs	git	builtin/show-branch.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/reflog.rs	git	builtin/show-branch.c refs.c pretty.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/render.rs	git	builtin/show-branch.c pretty.c color.c	GPL-2.0-only
+crates/xgit-core/src/show_branch/store.rs	git	builtin/show-branch.c commit.c pretty.c	GPL-2.0-only

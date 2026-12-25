@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use xgit_core::date;
 use xgit_core::environment::Environment;
@@ -945,26 +945,63 @@ fn emit_local_env_vars(output: &mut Vec<u8>) {
     }
 }
 
-fn looks_like_git_dir(path: &Path) -> bool {
-    if !path.is_dir() {
+fn looks_like_git_dir(path: &Path, environment: &Environment) -> bool {
+    if !path.is_dir() || !valid_head(&path.join("HEAD")) {
         return false;
     }
-    let head = path.join("HEAD");
-    let valid_head = fs::read(&head).is_ok_and(|data| {
-        let data = data.strip_suffix(b"\n").unwrap_or(&data);
-        data.starts_with(b"ref: ") || Oid::from_hex(HashKind::Sha1, data).is_some() || Oid::from_hex(HashKind::Sha256, data).is_some()
-    });
-    if !valid_head {
+    let common = common_dir(path);
+    let objects = match environment.get("GIT_OBJECT_DIRECTORY") {
+        Some(dir) => Path::new(dir).is_dir(),
+        None => common.join("objects").is_dir(),
+    };
+    let reftable = common.join("reftable").is_dir();
+    (objects || reftable) && (common.join("refs").is_dir() || reftable)
+}
+
+/// Upstream `validate_headref`: a `refs/` symlink, a `ref: refs/...` or a detached id.
+fn valid_head(path: &Path) -> bool {
+    if let Ok(target) = fs::read_link(path) {
+        return target.as_os_str().as_bytes().starts_with(b"refs/");
+    }
+    let mut text = Vec::new();
+    let read = fs::File::open(path).and_then(|file| file.take(255).read_to_end(&mut text));
+    if read.is_err() {
         return false;
     }
-    let objects = path.join("objects");
-    let refs = path.join("refs");
-    (objects.is_dir() || path.join("reftable").is_dir()) && (refs.is_dir() || path.join("reftable").is_dir())
+    if let Some(rest) = text.strip_prefix(b"ref:") {
+        let rest = rest.iter().position(|byte| !byte.is_ascii_whitespace()).map_or(&[][..], |at| &rest[at..]);
+        if rest.starts_with(b"refs/") {
+            return true;
+        }
+    }
+    [HashKind::Sha256, HashKind::Sha1]
+        .into_iter()
+        .any(|kind| text.get(..kind.hex_len()).is_some_and(|hex| Oid::from_hex(kind, hex).is_some()))
+}
+
+/// Upstream `get_common_dir_noenv`: the shared directory that `commondir` names.
+fn common_dir(git_dir: &Path) -> PathBuf {
+    let Ok(text) = fs::read(git_dir.join("commondir")) else {
+        return git_dir.to_owned();
+    };
+    let mut end = text.len();
+    while end > 0 && matches!(text[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if end == 0 {
+        return git_dir.to_owned();
+    }
+    let named = Path::new(OsStr::from_bytes(&text[..end]));
+    if named.is_absolute() {
+        named.to_owned()
+    } else {
+        git_dir.join(named)
+    }
 }
 
 fn resolve_git_dir(environment: &Environment, suspect: &[u8]) -> Result<Vec<u8>> {
     let path = Path::new(OsStr::from_bytes(suspect));
-    if looks_like_git_dir(path) {
+    if looks_like_git_dir(path, environment) {
         return Ok(suspect.to_vec());
     }
     let fail = || Error::Fatal(message([&"not a gitdir '" as _, &suspect as _, &"'" as _]));
@@ -994,8 +1031,7 @@ fn resolve_git_dir(environment: &Environment, suspect: &[u8]) -> Result<Vec<u8>>
     } else {
         path.parent().unwrap_or_else(|| Path::new("")).join(target_path)
     };
-    let _ = environment;
-    if !looks_like_git_dir(&resolved) {
+    if !looks_like_git_dir(&resolved, environment) {
         return Err(fail());
     }
     let real = fs::canonicalize(&resolved).map_err(|_| fail())?;
@@ -1634,10 +1670,10 @@ fn show_refs_filtered(
         {
             continue;
         }
-        if ref_excluded(&state.exclusions, &reference.name) {
+        let name = reference.name.get(trim..).unwrap_or(&reference.name).to_vec();
+        if ref_excluded(&state.exclusions, &name) {
             continue;
         }
-        let name = reference.name.get(trim..).unwrap_or(&reference.name).to_vec();
         show_rev(world, state, output, NORMAL, &reference.oid, Some(&name))?;
     }
     Ok(())
