@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use xgit_core::attributes::Sources;
+use xgit_core::attributes::{Attributes, Sources};
 use xgit_core::convert::{CheckoutMetadata, Converter};
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
@@ -18,6 +18,7 @@ use xgit_core::oid::Oid;
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
 use xgit_core::tree::{self, Mode};
+use xgit_core::userdiff::{Textconv, UserDiff};
 use xgit_core::{Error, Result, config, quote};
 
 use crate::context::{Context, write_error};
@@ -153,7 +154,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         odb: &odb,
         names,
         mailmap: None,
-        converter: None,
+        conversion: None,
         out: &mut **out,
     };
     let result = session.answer(&request, flags.use_mailmap);
@@ -508,9 +509,15 @@ struct Session<'a> {
     names: ObjectNames<'a>,
     /// Set while identities are rewritten.
     mailmap: Option<Mailmap>,
-    /// Loaded when a blob is converted to its worktree form.
-    converter: Option<Converter>,
+    /// Loaded when an object is converted for `--filters` or `--textconv`.
+    conversion: Option<ConversionContext>,
     out: &'a mut dyn Write,
+}
+
+struct ConversionContext {
+    converter: Converter,
+    attributes: Attributes,
+    userdiff: UserDiff,
 }
 
 impl Session<'_> {
@@ -610,8 +617,16 @@ impl Session<'_> {
             }
             Query::Convert(Conversion::Filters) => self.filtered(&named, path),
             Query::Convert(Conversion::Textconv) => {
-                if named.mode.is_none_or(is_regular) {
-                    self.refuse_textconv()?;
+                let conversion_path = path.or(named.path.as_deref()).unwrap_or_default();
+                let is_regular_file = named.mode.is_none_or(is_regular);
+                if is_regular_file && !conversion_path.is_empty() && self.has_textconv(conversion_path)? {
+                    let Some(object) = self.object(&named.oid)? else {
+                        let text = message([&"cannot read data blob for " as _, &conversion_path as _]);
+                        return Err(Error::fatal(text));
+                    };
+                    if let Some(content) = self.textconv(conversion_path, named.oid, object)? {
+                        return self.write(&content);
+                    }
                 }
                 self.pretty(&named.oid, name)
             }
@@ -640,6 +655,49 @@ impl Session<'_> {
         Ok(())
     }
 
+    fn conversion(&mut self) -> Result<&mut ConversionContext> {
+        if let Some(context) = &mut self.conversion {
+            return Ok(context);
+        }
+        let repository = self.repository;
+        let environment = self.environment;
+        let config = &repository.config;
+        let converter = Converter::load(environment, config, Some(repository), self.odb.notices())?;
+        let attributes = Attributes::load(environment, config, repository.work_tree.as_deref(), Some(repository.common_dir.as_path()))?;
+        let userdiff = UserDiff::load(config)?;
+        Ok(self.conversion.insert(ConversionContext { converter, attributes, userdiff }))
+    }
+
+    fn convert_worktree(&mut self, path: &[u8], oid: Oid, data: Vec<u8>) -> Result<Vec<u8>> {
+        let (repository, odb) = (self.repository, self.odb);
+        let sources = Sources { repository: Some(repository), odb: Some(odb), index: None };
+        let metadata = CheckoutMetadata { blob: Some(oid), ..CheckoutMetadata::default() };
+        self.conversion()?.converter.convert_to_worktree(sources, path, data, &metadata)
+    }
+
+    fn has_textconv(&mut self, path: &[u8]) -> Result<bool> {
+        let (repository, odb) = (self.repository, self.odb);
+        let sources = Sources { repository: Some(repository), odb: Some(odb), index: None };
+        let context = self.conversion()?;
+        context.userdiff.has_textconv(&context.attributes, sources, path)
+    }
+
+    fn textconv(&mut self, path: &[u8], oid: Oid, object: Object) -> Result<Option<Vec<u8>>> {
+        let (repository, odb) = (self.repository, self.odb);
+        let environment = self.environment;
+        let notices = odb.notices().clone();
+        let sources = Sources { repository: Some(repository), odb: Some(odb), index: None };
+        let context = self.conversion()?;
+        let request = Textconv {
+            attributes: &context.attributes,
+            sources,
+            environment,
+            converter: &context.converter,
+            notices: &notices,
+        };
+        context.userdiff.textconv(&request, path, oid, object.data)
+    }
+
     /// Only a regular file is converted; anything else has the same content in a worktree.
     fn filtered(&mut self, named: &Named, path: Option<&[u8]>) -> Result<()> {
         let path = path.or(named.path.as_deref()).unwrap_or_default();
@@ -650,33 +708,8 @@ impl Session<'_> {
         if object.kind != ObjectKind::Blob || named.mode.is_some_and(|mode| !is_regular(mode)) {
             return self.write(&object.data);
         }
-        let content = {
-            let converter = match &self.converter {
-                Some(converter) => converter,
-                None => {
-                    let loaded = Converter::load(
-                        self.environment,
-                        &self.repository.config,
-                        Some(self.repository),
-                        self.odb.notices(),
-                    )?;
-                    self.converter.insert(loaded)
-                }
-            };
-            let metadata = CheckoutMetadata { blob: Some(named.oid), ..CheckoutMetadata::default() };
-            let sources = Sources { repository: Some(self.repository), odb: Some(self.odb), index: None };
-            converter.convert_to_worktree(sources, path, object.data, &metadata)?
-        };
+        let content = self.convert_worktree(path, named.oid, object.data)?;
         self.write(&content)
-    }
-
-    /// Without a configured driver `--textconv` changes nothing.
-    fn refuse_textconv(&self) -> Result<()> {
-        let is_driver = |key: &[u8]| key.starts_with(b"diff.") && key.ends_with(b".textconv");
-        if self.repository.config.entries().iter().any(|entry| is_driver(&entry.key)) {
-            return Err(Error::unsupported("--textconv with a configured diff.<driver>.textconv"));
-        }
-        Ok(())
     }
 
     fn typed(&mut self, kind: &[u8], name: &[u8]) -> Result<()> {
@@ -690,11 +723,6 @@ impl Session<'_> {
     }
 
     fn batch(&mut self, batch: &Batch) -> Result<()> {
-        match batch.conversion {
-            Some(Conversion::Filters) => return Err(Error::unsupported(WORKTREE_CONVERSION)),
-            Some(Conversion::Textconv) => self.refuse_textconv()?,
-            None => {}
-        }
         if batch.all_objects {
             return self.batch_all(batch);
         }
@@ -843,16 +871,35 @@ impl Session<'_> {
                     format!("object {hex} disappeared")
                 })
             };
-            let object = self.object(&row.oid)?.ok_or_else(lost)?;
-            let content = self.content(object);
+            let content = match batch.conversion {
+                Some(Conversion::Filters) if is_blob => {
+                    let object = self.object(&row.oid)?.ok_or_else(lost)?;
+                    self.convert_worktree(row.rest.unwrap_or_default(), row.oid, object.data)?
+                }
+                Some(Conversion::Textconv) if is_blob => {
+                    let path = row.rest.unwrap_or_default();
+                    if self.has_textconv(path)? {
+                        let object = self.object(&row.oid)?.ok_or_else(lost)?;
+                        match self.textconv(path, row.oid, object)? {
+                            Some(content) => content,
+                            None => self.content(self.object(&row.oid)?.ok_or_else(lost)?),
+                        }
+                    } else {
+                        let object = self.object(&row.oid)?.ok_or_else(lost)?;
+                        self.content(object)
+                    }
+                }
+                _ => {
+                    let object = self.object(&row.oid)?.ok_or_else(lost)?;
+                    self.content(object)
+                }
+            };
             self.write(&content)?;
             self.write(&[batch.output_end])?;
         }
         if batch.buffered { Ok(()) } else { self.flush() }
     }
 }
-
-const WORKTREE_CONVERSION: &str = "--filters --batch, which needs conversion to the worktree form";
 
 fn is_regular(mode: Mode) -> bool {
     mode.object_kind() == ObjectKind::Blob && !mode.is_symlink()

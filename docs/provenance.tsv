@@ -222,6 +222,7 @@ crates/xgit-core/src/tree/mod.rs	git	tree-walk.c tree-walk.h read-cache.c	GPL-2.
 crates/xgit-core/src/tree/walk.rs	git	tree.c tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/url.rs	git	url.c	GPL-2.0-only
 crates/xgit-core/src/url/urlmatch.rs	git	urlmatch.c	GPL-2.0-only
+crates/xgit-core/src/userdiff.rs	git	userdiff.c diff.c	GPL-2.0-only
 crates/xgit-core/src/wildmatch.rs	git	wildmatch.c t/t3070-wildmatch.sh	GPL-2.0-only
 crates/xgit-core/src/credential.rs	git	credential.c	GPL-2.0-only
 crates/xgit-core/src/credential/config.rs	git	credential.c urlmatch.c	GPL-2.0-only

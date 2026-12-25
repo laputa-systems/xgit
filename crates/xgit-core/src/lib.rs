@@ -61,6 +61,7 @@ pub mod system;
 pub mod tempfile;
 pub mod trace2;
 pub mod url;
+pub mod userdiff;
 pub mod wildmatch;
 pub mod zlib;
 
