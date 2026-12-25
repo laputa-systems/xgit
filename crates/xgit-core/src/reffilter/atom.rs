@@ -413,6 +413,13 @@ impl Format {
         if kind == AtomType::Symref {
             self.need_symref = true;
         }
+        let cmp_type = match (&kind, &spec) {
+            (AtomType::Raw, Spec::Raw(RawOption::Length))
+            | (AtomType::Contents, Spec::Contents(ContentsSpec { option: ContentsOption::Length, .. })) => {
+                CmpType::Ulong
+            }
+            _ => cmp_type,
+        };
         self.atoms.push(UsedAtom {
             kind,
             name: atom.to_vec(),
@@ -582,7 +589,7 @@ fn oid_spec(name: &[u8], arg: Option<&[u8]>) -> Result<OidSpec> {
     let spec = OidSpec { option: OidOption::Full };
     let Some(arg) = arg else { return Ok(spec) };
     if arg == b"short" {
-        return Ok(OidSpec { option: OidOption::Short, ..spec });
+        return Ok(OidSpec { option: OidOption::Short });
     }
     if let Some(rest) = arg.strip_prefix(b"short=") {
         let Some(mut length) = parse_u32(rest).filter(|&value| value != 0) else {
@@ -596,7 +603,7 @@ fn oid_spec(name: &[u8], arg: Option<&[u8]>) -> Result<OidSpec> {
         if length < 4 {
             length = 4;
         }
-        return Ok(OidSpec { option: OidOption::Length(length as usize), ..spec });
+        return Ok(OidSpec { option: OidOption::Length(length as usize) });
     }
     Err(err_bad_arg(name, arg))
 }

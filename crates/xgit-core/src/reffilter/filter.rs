@@ -244,20 +244,16 @@ fn root_ref_candidates(workspace: &Workspace) -> Result<Vec<Candidate>> {
             Some(crate::refs::Target::Symbolic(target)) => Some(target),
             _ => None,
         };
-        match workspace.refs().resolve(name_bytes)? {
-            Resolution::Found { oid, .. } => {
-                if oid.is_null() {
-                    continue;
-                }
-                found.push(Candidate {
-                    name: name_bytes.to_vec(),
-                    oid,
-                    peeled: None,
-                    is_symbolic: raw_target.is_some(),
-                    symref: raw_target,
-                });
-            }
-            _ => {}
+        if let Resolution::Found { oid, .. } = workspace.refs().resolve(name_bytes)?
+            && !oid.is_null()
+        {
+            found.push(Candidate {
+                name: name_bytes.to_vec(),
+                oid,
+                peeled: None,
+                is_symbolic: raw_target.is_some(),
+                symref: raw_target,
+            });
         }
     }
     Ok(found)
@@ -423,7 +419,7 @@ fn reach_filter(workspace: &Workspace, items: &mut Vec<RefItem>, bases: &[Oid], 
     }
     let tips: Vec<Oid> = items
         .iter()
-        .map(|item| item.commit.unwrap_or_else(|| item.objectname))
+        .map(|item| item.commit.unwrap_or(item.objectname))
         .collect();
     let reached = graph::tips_reachable_from_bases(workspace, bases, &tips)?;
     let mut kept = Vec::with_capacity(items.len());
@@ -560,18 +556,14 @@ pub fn filter_and_format_refs(
     if let Some(sorting) = sorting {
         super::sort::sort_items(format, workspace, sorting, &mut items)?;
     }
-    let mut printed = 0i32;
-    for item in items.iter_mut() {
-        if max != 0 && printed >= max {
-            break;
-        }
+    let limit = if max > 0 { max as usize } else { usize::MAX };
+    for item in items.iter_mut().take(limit) {
         let mut buffer = Vec::new();
         format_ref_array_item(workspace, format, item, &mut buffer)?;
         if !buffer.is_empty() || !format.omit_empty {
             write_all(out, &buffer)?;
             write_all(out, b"\n")?;
         }
-        printed += 1;
     }
     Ok(())
 }

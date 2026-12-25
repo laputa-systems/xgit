@@ -94,6 +94,8 @@ impl RefItem {
 }
 
 /// One repository opened for ref filtering: refs, objects and the per-run caches.
+pub type WorktreeList = Vec<(Vec<u8>, PathBuf)>;
+
 pub struct Workspace<'a> {
     pub repository: &'a Repository,
     pub environment: &'a Environment,
@@ -101,7 +103,7 @@ pub struct Workspace<'a> {
     refs: Refs,
     odb: Odb,
     mailmap: RefCell<Option<Mailmap>>,
-    worktrees: RefCell<Option<Vec<(Vec<u8>, PathBuf)>>>,
+    worktrees: RefCell<Option<WorktreeList>>,
     diagnostics: RefCell<Vec<Vec<u8>>>,
     pub stdout_is_terminal: bool,
 }
@@ -162,7 +164,7 @@ impl<'a> Workspace<'a> {
         *self.mailmap.borrow_mut() = Some(map);
     }
 
-    fn worktree_entries(&self) -> Vec<(Vec<u8>, PathBuf)> {
+    fn worktree_entries(&self) -> WorktreeList {
         if let Some(entries) = self.worktrees.borrow().as_ref() {
             return entries.clone();
         }

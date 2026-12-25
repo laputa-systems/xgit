@@ -39,9 +39,7 @@ fn parse_abbrev(value: &[u8]) -> std::result::Result<u32, Error> {
         message.extend_from_slice(value);
         return Err(Error::fatal(message));
     }
-    if digit_len != digits.len() || digit_len == 0 || trimmed.len() != value.len()
-        || trimmed.as_bytes().len() != value.len()
-    {
+    if digit_len != digits.len() || digit_len == 0 {
         if negative && digit_len > 0 {
             let mut message = b"positive value expected describe:abbrev=".to_vec();
             message.extend_from_slice(value);
@@ -59,8 +57,7 @@ fn parse_abbrev(value: &[u8]) -> std::result::Result<u32, Error> {
 pub fn parse_atom_args(arg: Option<&[u8]>) -> Result<DescribeArgs> {
     let mut args = Vec::new();
     let mut rest = arg;
-    loop {
-        let Some(current) = rest else { break };
+    while let Some(current) = rest {
         if current.is_empty() {
             break;
         }
@@ -227,11 +224,7 @@ pub fn describe(workspace: &Workspace, oid: Oid, args: &DescribeArgs) -> Option<
                 if existing.prio < prio {
                     true
                 } else if existing.prio == 2 && prio == 2 {
-                    if existing.date < date {
-                        true
-                    } else {
-                        false
-                    }
+                    existing.date < date
                 } else {
                     false
                 }
@@ -333,10 +326,8 @@ pub fn describe(workspace: &Workspace, oid: Oid, args: &DescribeArgs) -> Option<
                 break;
             }
         }
-        let parents = match commits.load(c) {
-            Some(entry) => entry.parents.clone(),
-            None => return None,
-        };
+        let entry = commits.load(c)?;
+        let parents = entry.parents.clone();
         for parent in parents {
             let parent_entry = commits.load(parent)?.clone();
             let seen = flags.contains_key(&parent);
@@ -382,10 +373,8 @@ pub fn describe(workspace: &Workspace, oid: Oid, args: &DescribeArgs) -> Option<
                 unflagged.remove(&c);
                 best.depth += 1;
             }
-            let parents = match commits.load(c) {
-                Some(entry) => entry.parents.clone(),
-                None => return None,
-            };
+            let entry = commits.load(c)?;
+            let parents = entry.parents.clone();
             for parent in parents {
                 let parent_entry = commits.load(parent)?.clone();
                 let seen = flags.contains_key(&parent);

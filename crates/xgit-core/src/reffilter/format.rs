@@ -48,6 +48,11 @@ impl State {
     }
 }
 
+fn top(stack: &mut [Frame]) -> &mut Frame {
+    let index = stack.len().saturating_sub(1);
+    &mut stack[index]
+}
+
 fn pop(stack: &mut Vec<Frame>) -> Option<Frame> {
     let frame = stack.pop()?;
     if let Some(parent) = stack.last_mut() {
@@ -126,13 +131,13 @@ fn quote_formatting(out: &mut Vec<u8>, bytes: &[u8], size: Option<usize>, quote_
 fn append_atom(state: &mut State, value: &AtomValue) {
     if state.stack.len() == 1 {
         let quote_style = state.quote_style;
-        let top = state.stack.last_mut().expect("stack");
-        quote_formatting(&mut top.output, &value.bytes, value.size, quote_style);
+        let frame = top(&mut state.stack);
+        quote_formatting(&mut frame.output, &value.bytes, value.size, quote_style);
     } else {
-        let top = state.stack.last_mut().expect("stack");
+        let frame = top(&mut state.stack);
         match value.size {
-            Some(size) => top.output.extend_from_slice(&value.bytes[..size.min(value.bytes.len())]),
-            None => top.output.extend_from_slice(&value.bytes),
+            Some(size) => frame.output.extend_from_slice(&value.bytes[..size.min(value.bytes.len())]),
+            None => frame.output.extend_from_slice(&value.bytes),
         }
     }
 }
@@ -176,7 +181,7 @@ fn then_handler(state: &mut State) -> Result<()> {
         satisfied
     };
     let _ = satisfied;
-    state.stack.last_mut().expect("frame").output.clear();
+    top(&mut state.stack).output.clear();
     Ok(())
 }
 
@@ -218,19 +223,19 @@ fn run_at_end(stack: &mut Vec<Frame>) -> Result<()> {
                 drop(borrowed);
                 if else_seen {
                     if satisfied {
-                        stack.last_mut().expect("frame").output.clear();
-                        if let Some(else_frame) = stack.pop() {
-                            if let Some(prev) = stack.last_mut() {
-                                prev.output.extend_from_slice(&else_frame.output);
-                            }
+                        top(stack).output.clear();
+                        if let Some(else_frame) = stack.pop()
+                            && let Some(prev) = stack.last_mut()
+                        {
+                            prev.output.extend_from_slice(&else_frame.output);
                         }
                     } else {
-                        let else_frame = stack.pop().expect("frame");
-                        let prev = stack.last_mut().expect("frame");
+                        let Some(else_frame) = stack.pop() else { return Ok(()) };
+                        let Some(prev) = stack.last_mut() else { return Ok(()) };
                         prev.output = else_frame.output;
                     }
                 } else if !satisfied {
-                    stack.last_mut().expect("frame").output.clear();
+                    top(stack).output.clear();
                 }
                 None
             }
@@ -238,7 +243,7 @@ fn run_at_end(stack: &mut Vec<Frame>) -> Result<()> {
         None => None,
     };
     if let Some((Some(position), width)) = end {
-        let frame = stack.last_mut().expect("frame");
+        let frame = top(stack);
         let width = width as usize;
         let display = display_width(&frame.output);
         if display < width {
@@ -269,16 +274,16 @@ fn run_at_end(stack: &mut Vec<Frame>) -> Result<()> {
 }
 
 fn end_handler(state: &mut State) -> Result<()> {
-    let Some(top) = state.stack.last() else {
+    let Some(current) = state.stack.last() else {
         return Err(Error::fatal("format: %(end) atom used without corresponding atom"));
     };
-    if matches!(top.end, FrameEnd::None) {
+    if matches!(current.end, FrameEnd::None) {
         return Err(Error::fatal("format: %(end) atom used without corresponding atom"));
     }
     run_at_end(&mut state.stack)?;
     if state.stack.len() == 2 {
         let quote_style = state.quote_style;
-        let frame = state.stack.last_mut().expect("frame");
+        let frame = top(&mut state.stack);
         let mut quoted = Vec::new();
         quote_formatting(&mut quoted, &frame.output, None, quote_style);
         frame.output = quoted;
@@ -331,12 +336,12 @@ fn append_literal(state: &mut State, bytes: &[u8]) {
             if bytes.get(at + 1) == Some(&b'%') {
                 at += 1;
             } else if let Some(byte) = hex2chr(&bytes[at + 1..]) {
-                state.stack.last_mut().expect("stack").output.push(byte);
+                top(&mut state.stack).output.push(byte);
                 at += 3;
                 continue;
             }
         }
-        state.stack.last_mut().expect("stack").output.push(bytes[at]);
+        top(&mut state.stack).output.push(bytes[at]);
         at += 1;
     }
 }
@@ -365,7 +370,7 @@ pub fn format_ref_array_item(
             return Err(Error::fatal(["unknown field name: ", &String::from_utf8_lossy(atom_name)].concat()));
         };
         values::ensure_values(workspace, format, item)?;
-        let value = item.values.as_ref().expect("values")[atom_index].clone();
+        let value = item.values.as_ref().map(|values| values[atom_index].clone()).unwrap_or_default();
         let atom = &format.atoms[atom_index];
         match atom.kind {
             AtomType::Align => {

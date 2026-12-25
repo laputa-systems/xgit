@@ -194,8 +194,10 @@ fn compare_items(
     let _ = (format, workspace);
     for key in &sorting.keys {
         let atom = &format.atoms[key.atom];
-        let va = &a.values.as_ref().expect("populated")[key.atom];
-        let vb = &b.values.as_ref().expect("populated")[key.atom];
+        let (Some(values_a), Some(values_b)) = (a.values.as_ref(), b.values.as_ref()) else {
+            continue;
+        };
+        let (va, vb) = (&values_a[key.atom], &values_b[key.atom]);
         let mut cmp = if key.flags.detached_head_first
             && ((a.kind | b.kind) & super::FILTER_REFS_DETACHED_HEAD) != 0
         {

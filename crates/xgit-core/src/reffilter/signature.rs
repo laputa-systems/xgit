@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::date::{self, DateMode, DateModeType};
@@ -153,13 +153,8 @@ fn parse_ssh_output(sigc: &mut SignatureCheck) {
     if line.starts_with(b"Good \"git\" signature for ") {
         let principal = rest;
         let mut line = rest;
-        loop {
-            match find_subslice(line, b" with ") {
-                Some(at) => {
-                    line = &line[at + 1..];
-                }
-                None => break,
-            }
+        while let Some(at) = find_subslice(line, b" with ") {
+            line = &line[at + 1..];
         }
         if line.as_ptr() != principal.as_ptr() {
             let end = rest.len().saturating_sub(line.len() + 1);
@@ -211,11 +206,8 @@ pub fn check_commit_signature(workspace: &Workspace, content: &[u8]) -> Signatur
         return sigc;
     };
     let Some(temp) = temp_signature_file(workspace, &signature) else { return sigc };
-    let result = verify_ssh(workspace, &allowed, &temp, &payload, &mut sigc);
+    let _ = verify_ssh(workspace, &allowed, &temp, &payload, &mut sigc);
     let _ = std::fs::remove_file(&temp);
-    if result {
-        sigc.result = sigc.result.max(b'B');
-    }
     sigc
 }
 
@@ -265,8 +257,8 @@ fn verify_time_args(workspace: &Workspace, payload: &[u8]) -> Vec<OsString> {
 
 fn verify_ssh(
     workspace: &Workspace,
-    allowed: &PathBuf,
-    temp: &PathBuf,
+    allowed: &Path,
+    temp: &Path,
     payload: &[u8],
     sigc: &mut SignatureCheck,
 ) -> bool {

@@ -448,6 +448,7 @@ fn fill_common(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "mirrors upstream grab_values arguments")]
 fn grab_values(
     workspace: &Workspace,
     atoms: &[UsedAtom],

@@ -117,17 +117,14 @@ pub fn ahead_behind(
         if sets[base_index].is_none() {
             sets[base_index] = Some(ancestor_set(workspace, &mut cache, commits[base_index])?);
         }
-        let tip = sets[tip_index].as_ref().expect("set");
-        let base = sets[base_index].as_ref().expect("set");
-        let ahead = tip.difference(base).count()
-            + tip.iter().filter(|oid| !base.contains(*oid)).count() * 0;
-        let _ = ahead;
-        let ahead = tip.iter().filter(|oid| !base.contains(*oid)).count();
-        let behind = base.iter().filter(|oid| !tip.contains(*oid)).count();
-        result[index] = AheadBehind {
-            ahead: ahead as u32,
-            behind: behind as u32,
-        };
+        if let (Some(tip), Some(base)) = (sets[tip_index].as_ref(), sets[base_index].as_ref()) {
+            let ahead = tip.iter().filter(|oid| !base.contains(*oid)).count();
+            let behind = base.iter().filter(|oid| !tip.contains(*oid)).count();
+            result[index] = AheadBehind {
+                ahead: ahead as u32,
+                behind: behind as u32,
+            };
+        }
     }
     Ok(result)
 }
@@ -182,13 +179,13 @@ pub fn get_branch_base_for_tip(
         counter += 1;
     }
     for (index, &base) in bases.iter().enumerate() {
-        if let Some(&value) = best.get(&base) {
-            if value != 0 {
-                if value == -1 {
-                    return Ok(Some(index));
-                }
-                continue;
+        if let Some(&value) = best.get(&base)
+            && value != 0
+        {
+            if value == -1 {
+                return Ok(Some(index));
             }
+            continue;
         }
         best.insert(base, (index + 1) as i32);
         if let Some(entry) = load_commit(workspace, &mut cache, base)? {
@@ -221,10 +218,8 @@ pub fn get_branch_base_for_tip(
             continue;
         }
         let positive = if best_for_c < 0 { best_for_p } else { best_for_c };
-        if best_index.is_none_or(|current| (positive as usize) < current + 1) {
-            if positive > 0 {
-                best_index = Some(positive as usize - 1);
-            }
+        if best_index.is_none_or(|current| (positive as usize) < current + 1) && positive > 0 {
+            best_index = Some(positive as usize - 1);
         }
         best.insert(parent, -1);
         branch_point = Some(parent);

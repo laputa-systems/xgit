@@ -93,10 +93,10 @@ fn apply_refspecs(items: &[RefspecItem], name: &[u8]) -> Option<Vec<u8>> {
         }
         if item.pattern {
             let key = item.dst.as_deref().unwrap_or(&item.src);
-            if key.contains(&b'*') {
-                if let Some(Some(expanded)) = match_pattern(key, name, Some(&item.src)) {
-                    return Some(expanded);
-                }
+            if key.contains(&b'*')
+                && let Some(Some(expanded)) = match_pattern(key, name, Some(&item.src))
+            {
+                return Some(expanded);
             }
         } else if item.src == name {
             return item.dst.clone().or_else(|| Some(name.to_vec()));
@@ -283,9 +283,7 @@ pub(crate) fn push_for(workspace: &Workspace, model: &Model, name: &[u8]) -> Opt
             let mut up = None;
             if remote.name == model.remote_for_branch(branch).0 {
                 up = upstream_for(workspace, model, name);
-                if up.is_none() {
-                    return None;
-                }
+                up.as_ref()?;
             }
             let cur = apply_refspecs(&remote.fetch, &refname)?;
             if let Some(up) = up
@@ -312,7 +310,7 @@ fn remote_ref_for_branch(model: &Model, name: &[u8], for_push: bool) -> Option<V
     apply_refspecs(&remote.push, &refname)
 }
 
-fn tracking_remote<'m>(model: &'m Model, branch: &[u8], for_push: bool) -> (Vec<u8>, bool) {
+fn tracking_remote(model: &Model, branch: &[u8], for_push: bool) -> (Vec<u8>, bool) {
     let branch = model.branch(branch);
     if for_push {
         model.pushremote_for_branch(branch)
