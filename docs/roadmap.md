@@ -6,27 +6,38 @@ Tier 2, campaign-led. The harness, scoring and work allocation are ready, and co
 
 The owner asked on 2026-12-24 for this roadmap to be carried to completion. The coordinator works through the gates in order without asking between units; G8 and the decisions listed below still need the owner.
 
-**Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). On macOS arm64 the base profile requires 29,949 cases in 858 scripts and `alt` 29,916; upstream passes them all.
+**Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). On macOS arm64 the base profile requires 30,190 cases in 878 scripts and `alt` 30,157; upstream passes them all. The full base run of 2026-12-24 passed 29,819 with 32 of 145 commands native and upstream behind the rest; that number says that nothing landed is broken, not that xgit is nearly done. `make pure` measures that.
 
 **Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. Config, the index, pack ingestion, references with reftable, Trace2, dates, checkout conversion and `compatObjectFormat` have landed. Now come commands, as many at a time as `make next` offers and you can review. The dependency table needs 14 waves in all.
 
 **Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out. An open `hill/` branch on origin means that someone has it. Failing cases that need something else first are in `conformance/waiting.tsv`:
 
-- Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, and the events of index reading, fsync and packed refs.
+- Trace2 output: `xgit_core::trace2` writes it. Left are t0213 (process ancestry, in `system.rs`), child processes, the events of index reading and packed refs, the credential regions, and the `fsync` counters that `durability.rs` and `loose.rs` have to keep (t5351 6).
 - Reftable: reading, transactions and compaction work. Left are its fsck, migration between formats, and rejecting single refs of a batch.
-- Index features that callers need and xgit refuses before it writes: the split index (t1700, t1701), sparse index, the untracked cache, the file system monitor, and the `post-index-change` hook. Object transactions of `update-index` (t0004).
+- Index features that callers need and xgit refuses before it writes: the split index (t1700, t1701), the sparse index (also in `checkout-index` and `check-attr`), the untracked cache and the file system monitor.
+- Object transactions: `update-index` and `unpack-objects` should write to a temporary object directory and move everything at once (t0004 3 and 7). The place is `odb/`.
 - Configuration: one reader serves every command. Left is the pager of `git config`.
-- Hooks: `xgit_core::hooks` finds them and refuses; nothing runs them yet.
-- Conversion: `xgit_core::convert` works in both directions, with filter processes, and `xgit_core::run_command` and `pktline` serve later commands. Left are `cat-file --filters` (t8010-cat-file-filters), attributes that exist only in the index, streaming filters, and the warnings of `attributes`.
-- `extensions.submodulePathConfig` (t7425 7): xgit refuses such repositories.
-- Objects that only a `multi-pack-index` covers, and its checks for damaged offsets (t5319 87 and 96). Packs with their own `.idx` work.
+- Hooks: `xgit_core::hooks` finds and runs them, and `post-index-change` runs after every index write. Left are hooks fed by a pipe or with their own standard output, for `receive-pack`, `reference-transaction` and `push`. Until then xgit refuses to change refs when a `reference-transaction` hook is active.
+- Conversion: `xgit_core::convert` works in both directions, with filter processes and attributes from the index. Left are `cat-file --filters` (t8010-cat-file-filters) and streaming filters.
+- Child processes: only hooks get the `GIT_PREFIX` and `GIT_DIR` that upstream's setup exports; helpers and filters do not. The exec path is not at the front of `PATH` for any child.
+- `extensions.submodulePathConfig` (t7425 7) and `init.defaultSubmodulePathConfig`: xgit refuses both.
+- Objects that only a `multi-pack-index` covers, its checks for damaged offsets (t5319 87 and 96), and its part in the length of short ids. Packs with their own `.idx` work.
 - A running `cat-file --batch` does not notice alternates added after it started (t1006 424).
-- `core.fsync` for references: `xgit_core::durability` exists, and the reference backends do not call it yet.
 - Streaming of blobs that do not fit in memory, and index-pack when it compares a large blob with the copy it has.
 - Progress as trace2 regions (t5316).
-- Fetching a missing object from the promisor remote. xgit refuses, which ends t5702 at case 37 and hides the 52 cases after it. It needs `fetch`.
-- `extensions.objectStorage` (t0001 97 and 102, t5601 20, 21, 25 and 26, t7427 6): xgit refuses such repositories.
+- Fetching a missing object from the promisor remote (t5616 35 and 36, and t5702 from case 37 on). It needs `fetch`.
+- `extensions.objectStorage` (t0001 97 and 102, t5601 20, 21, 25 and 26, t7427 6): `init` creates such a repository, and `Inspection::new` in `repository.rs` refuses it for every other command.
+- `init --separate-git-dir` for a repository with linked worktrees (t0001 44-47). It needs `worktree`.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
+
+**Small known differences** that no case shows. Fix one when you are in the file:
+
+- A warning about configuration or a `replace` ref can appear twice when a command reads the source twice, and once where upstream repeats a warning about `.gitattributes` for each directory it enters. That warning names `info/attributes` by its absolute path.
+- `git config` with a directory as its file exits 1, not 128; `git config -f ''` exits 4, not 3.
+- `ls-tree -r` reports a missing subtree after other entries instead of before.
+- `init --shared=maybe` names `core.sharedrepository` in its error, not `arg`; `init --ref=` counts as ambiguous; a wrong `GIT_DIR` gets another text.
+- A password prompt that a signal ends leaves the terminal without echo.
+- `hook run -j` words a bad number differently. `checkout-index` refuses `submodule.recurse`.
 
 **Decisions for the owner:**
 
@@ -34,10 +45,10 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Not done yet:**
 
+- A run of xgit in the `alt` and `next` profiles. Only base has been swept, so SHA-256 with reftable has unit tests and no score yet.
 - G0: the oracle for the deployed git-build 2.56.0. git-build 2.98.0 is released ([lane J](git-build-upgrade.md)); ssh-build uses it, and moving the other consumers needs the owner's approval.
-- A full sweep of the tree that merged the foundation lanes. Until `make sweep` has run, `conformance/debt/` marks those commands as not in a full run yet.
-- The defect review of the foundation lanes covered refs, reftable, the index, index-pack, conversion, `run_command`, `compat_object` and `system.rs`. Still to review: `odb/`, `pack.rs`, `packidx.rs`, `object_name`, config reading, `trace2`, the small core modules, and the commands in `xgit-cli`.
-- Baselines: `next` on macOS, `alt` and `next` on Linux arm64, and everything on amd64.
+- The defect review covered every core module and command that has landed except `git config` (`commands/config/`), the tests of `regex`, most of `git var`, `check-mailmap`, and `mktag` with `fsck.*` settings. Nobody has yet tried storage on a full disk, or with a second hash and an interruption at once.
+- Baselines: `next` on macOS (`target/debug/conform baseline --profile next`), `alt` and `next` on Linux arm64, and everything on amd64.
 - Required scripts that call an excluded command. [Qualification](qualification.md) describes the list of cases that do not count and the `git daemon` fixture of pure runs. No upstream test is edited and no assertion is weakened for this. What is left before G6:
   - Measure on Linux: `make linux LINUX_RUN='baseline t5802 t6120 t6429 t7510 t9210 x5584'`. Until then the 19 cases listed for t6120 (`format-rev`) and t9210 (`scalar diagnose`) still count there, as do those for t6429 and t5802; add both to the run. Then list t7510 1 (`verify-commit -h`): only Linux has gpg, so no baseline shows the call yet.
   - These cases stay required, and a command in scope reaches the same behavior. Each group needs a test of our own through that command. The replacements marked * were tried with upstream; the others are read from its source.

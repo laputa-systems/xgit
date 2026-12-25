@@ -22,7 +22,9 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    anything that failed twice for reasoning rather than for a missing interface.
 4. When it stops, read `git diff main...hill/x` and its report. The checks cannot see everything. Look for:
    refusals that should be behavior, output that does not depend on input, ignored options, removed or
-   weakened Rust tests, unbounded reads, writes before validation, and wrong provenance. Look hardest for
+   weakened Rust tests, unbounded reads, standard input read to its end before the first answer, code
+   bent to satisfy the router or a test, writes before validation, and wrong provenance. The quickest
+   check finds the most: run a hundred random inputs through xgit and `.work/src/git/git` and compare. Look hardest for
    private copies of a concept in `conformance/modules.tsv`: a lane that lacks a module writes a
    simplified one, its own cases pass, and the simplification is silent. Move such code to its module
    before landing, or give the lane that module. When a lane extends shared code, check that every
@@ -34,13 +36,16 @@ variants. Worktrees share them. A run refuses to start if the upstream tree diff
    need commands that do not exist yet, and say so in the roadmap if they are not obvious.
    To give up a claim, delete its branch on origin and run `worktree-retire .work/wt/x --into main`. If the
    branch has commits worth keeping, start the next worker in the same worktree instead.
-6. After about ten landings, or any landing that touched a shared module, run `make sweep` in its own
-   worktree and commit the ratchets. Run `make pure` when a gate is close.
+6. After about ten landings, or any landing that touched a shared module, sweep the base profile in its own
+   worktree with `make -s prefix && target/debug/conform run --allow-debt --accept` and commit the ratchet.
+   It takes about an hour of the whole machine, so start it when no worker needs the slots. New failures
+   it prints are yours: fix them or give them a row in `conformance/waiting.tsv`. `make sweep` does all
+   three profiles and takes three times as long; a gate needs it. Run `make pure` when a gate is close.
 
 Acceptance and landing run the scripts that specify the unit and a bounded sample of its other callers,
 because some commands are called by every script. `make sweep` runs everything. Until then the debt file
 lists the command as not in a full run yet, and new failures in scripts that call it count as debt, not
-as regressions. A sweep takes over an hour of the whole machine and leaves half of the slots to lanes. Runs of up to five scripts, an agent's inner loop, always have a
+as regressions. A sweep leaves half of the slots to lanes. Runs of up to five scripts, an agent's inner loop, always have a
 quarter of the slots to themselves.
 
 Keep as many workers as there are ready units you can review. Conform limits running scripts to one

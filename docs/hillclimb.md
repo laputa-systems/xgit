@@ -14,7 +14,10 @@ xgit. Nothing you write about your work changes the score.
 4. `target/debug/conform show SCRIPT CASE`: replays the script up to that case and prints its body
    and output. Add `--subject oracle` to see what upstream prints. Fix the lowest failing case
    first, because later cases often fail for the same reason.
-5. `target/debug/conform blockers SCRIPT`: ranks error messages when many cases fail.
+   Write files in steps of under 200 lines; a longer single write can exceed your output limit.
+5. `target/debug/conform blockers SCRIPT`: ranks error messages when many cases fail. When your output
+   differs from upstream's in ways no case shows, run the same command line with `.work/src/git/git`
+   and compare.
 6. Commit each step that raises the score and builds. Push your branch.
 7. `make unit UNIT=x` must end in `ACCEPTANCE: met`. It runs your scripts and a sample of the others
    that call your command.
@@ -56,6 +59,8 @@ failure in your script points at your command. If xgit itself starts `git`, the 
   `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` to paths under `.work/tmp`, and `GIT_CONFIG_NOSYSTEM=1`.
   Setting only `HOME` is not enough. Before each commit, `git config user.name` must print the owner's
   name.
+- **Answer as you read.** A command that takes a list on standard input answers each line before it
+  waits for the next one. Upstream does, and a program that talks to it would hang otherwise.
 - **Correct first.** No caching, threads or tuning beyond what the behavior needs.
 - **Record every source.** Each new file needs a row in `docs/provenance.tsv`. Port from Grit,
   Gitoxide (MIT) or historical grit-git and upstream (GPL-2.0-only). Check the donor file's own
@@ -79,6 +84,7 @@ the logic with unit tests in `crates/xgit-core`.
 | Settings | `xgit_core::config` |
 | `<path>.lock` | `xgit_core::lockfile` |
 | Other temporary files, removed if a signal arrives | `xgit_core::interrupt` |
+| New files with random names that stay | `xgit_core::tempfile` |
 | Writing objects: `-w`, new trees, commits, tags | `xgit_core::loose::Writer`, one per invocation |
 | `core.fsync` for any file but a loose object | `xgit_core::durability` |
 | C `strtol` at the start of a text | `xgit_core::number` |
@@ -87,7 +93,16 @@ the logic with unit tests in `crates/xgit-core`.
 | Progress lines | `xgit_core::progress` |
 | Approximate dates and date formats | `xgit_core::date` |
 | Extended and basic regular expressions | `xgit_core::regex` |
-| Finding a hook | `xgit_core::hooks` |
+| Finding and running hooks | `xgit_core::hooks` |
+| `.gitattributes` and `.gitignore` | `xgit_core::attributes`, `xgit_core::ignore` |
+| Path arguments as seen from the worktree root, relative paths | `xgit_core::path` |
+| Pathspecs | `xgit_core::pathspec` |
+| Turning revision text into an id | `xgit_core::object_name` |
+| Writing index entries to the worktree | `xgit_core::entry` |
+| Trees from the index | `xgit_core::cache_tree` |
+| Usernames and passwords | `xgit_core::credential` |
+| Hints and `advice.*` | `xgit_core::advice` |
+| What C calls a space, trimming, control characters in messages | `xgit_core::ctype`, never `is_ascii_whitespace` |
 | Starting any other program: SSH, filters, editors, helpers | `xgit_core::run_command` |
 | Files to blobs and back: line endings, filters, encodings | `xgit_core::convert` |
 | Entries, `stat` checks and writing `.git/index` | `xgit_core::index` |

@@ -31,4 +31,3 @@ t8010-cat-file-filters	4-6,9
 t9210-scalar	7
 t9305-fast-import-signatures	9
 t9350-fast-export	72
-t9902-completion	235
