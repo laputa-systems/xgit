@@ -131,7 +131,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if settings.delete {
         let old = match arguments.get(1).map(|value| value.as_bytes()) {
             None => None,
-            Some(value) if value.is_empty() => None,
+            Some([]) => None,
             Some(value) => {
                 let oid = resolve(value, true)?;
                 (!oid.is_null()).then_some(OldValue::Oid(oid))
@@ -154,7 +154,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let oid = resolve(arguments[1].as_bytes(), false)?;
     let old = match arguments.get(2).map(|value| value.as_bytes()) {
         None => None,
-        Some(value) if value.is_empty() => Some(OldValue::Missing),
+        Some([]) => Some(OldValue::Missing),
         Some(value) => Some(OldValue::Oid(resolve(value, true)?)),
     };
     let update =
@@ -213,13 +213,23 @@ impl Session<'_, '_> {
         if self.update_flags & NO_DEREF != 0 { SymbolicPolicy::Replace } else { SymbolicPolicy::Follow }
     }
 
-    fn apply(&mut self, name: Vec<u8>, new: Option<NewValue>, old: Option<OldValue>) -> Result<()> {
+    fn apply(
+        &mut self,
+        name: Vec<u8>,
+        new: Option<NewValue>,
+        old: Option<OldValue>,
+        create_reflog: bool,
+    ) -> Result<()> {
         let update = RefUpdate {
             name,
             new,
             old,
             symbolic: self.symbolic(),
-            log: if self.create_reflog { LogPolicy::Always } else { LogPolicy::Configured },
+            log: if create_reflog && self.create_reflog {
+                LogPolicy::Always
+            } else {
+                LogPolicy::Configured
+            },
             message: self.message.to_vec(),
         };
         let result = match self.transaction.add(update) {
@@ -690,7 +700,7 @@ impl Session<'_, '_> {
             .ok_or_else(|| Error::fatal(ref_message("update", &refname, b": missing <new-oid>")))?;
         let old_oid = parse_next_oid(self, reader, "update", &refname, true, false)?;
         extra_input(self, reader, "update", Some(&refname))?;
-        self.apply(refname, Some(NewValue::Oid(new_oid)), old_oid.map(OldValue::Oid))
+        self.apply(refname, Some(NewValue::Oid(new_oid)), old_oid.map(OldValue::Oid), true)
     }
 
     fn parse_symref_update(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -730,7 +740,7 @@ impl Session<'_, '_> {
             (Some(oid), _) => Some(OldValue::Oid(oid)),
             (None, target) => target.map(OldValue::Symbolic),
         };
-        self.apply(refname, Some(NewValue::Symbolic(new_target)), old)
+        self.apply(refname, Some(NewValue::Symbolic(new_target)), old, true)
     }
 
     fn parse_create(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -741,7 +751,7 @@ impl Session<'_, '_> {
             return Err(Error::fatal(ref_message("create", &refname, b": zero <new-oid>")));
         }
         extra_input(self, reader, "create", Some(&refname))?;
-        self.apply(refname, Some(NewValue::Oid(new_oid)), Some(OldValue::Missing))
+        self.apply(refname, Some(NewValue::Oid(new_oid)), Some(OldValue::Missing), true)
     }
 
     fn parse_symref_create(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -750,7 +760,7 @@ impl Session<'_, '_> {
             .parse_next_refname()?
             .ok_or_else(|| Error::fatal(ref_message("symref-create", &refname, b": missing <new-target>")))?;
         extra_input(self, reader, "symref-create", Some(&refname))?;
-        self.apply(refname, Some(NewValue::Symbolic(new_target)), Some(OldValue::Missing))
+        self.apply(refname, Some(NewValue::Symbolic(new_target)), Some(OldValue::Missing), true)
     }
 
     fn parse_delete(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -760,7 +770,7 @@ impl Session<'_, '_> {
             return Err(Error::fatal(ref_message("delete", &refname, b": zero <old-oid>")));
         }
         extra_input(self, reader, "delete", Some(&refname))?;
-        self.apply(refname, Some(NewValue::Deleted), old_oid.map(OldValue::Oid))
+        self.apply(refname, Some(NewValue::Deleted), old_oid.map(OldValue::Oid), false)
     }
 
     fn parse_symref_delete(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -770,7 +780,7 @@ impl Session<'_, '_> {
         let refname = reader.parse_refname()?.ok_or_else(|| Error::fatal("symref-delete: missing <ref>"))?;
         let old_target = reader.parse_next_refname()?;
         extra_input(self, reader, "symref-delete", Some(&refname))?;
-        self.apply(refname, Some(NewValue::Deleted), old_target.map(OldValue::Symbolic))
+        self.apply(refname, Some(NewValue::Deleted), old_target.map(OldValue::Symbolic), false)
     }
 
     fn parse_verify(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -778,7 +788,7 @@ impl Session<'_, '_> {
         let old_oid = parse_next_oid(self, reader, "verify", &refname, true, false)?
             .unwrap_or_else(|| Oid::null(self.hash));
         extra_input(self, reader, "verify", Some(&refname))?;
-        self.apply(refname, None, Some(OldValue::Oid(old_oid)))
+        self.apply(refname, None, Some(OldValue::Oid(old_oid)), false)
     }
 
     fn parse_symref_verify(&mut self, reader: &mut Reader<'_>) -> Result<()> {
@@ -792,7 +802,7 @@ impl Session<'_, '_> {
             Some(target) => OldValue::Symbolic(target),
             None => OldValue::Missing,
         };
-        self.apply(refname, None, Some(old))
+        self.apply(refname, None, Some(old), false)
     }
 
     fn parse_option(&mut self, reader: &mut Reader<'_>) -> Result<()> {
