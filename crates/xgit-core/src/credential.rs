@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::parse_bool;
 use crate::error::message;
+use crate::number::{Radix, strtoul};
 use crate::odb::Notices;
 use crate::{Error, Result};
 
@@ -173,35 +174,13 @@ fn bool_value(key: &[u8], value: &[u8]) -> Result<bool> {
     })
 }
 
-/// Upstream `parse_timestamp(value, NULL, 10)` into a `timestamp_t`.
+/// Upstream `parse_timestamp(value, NULL, 10)`, where neither 0 nor a number that is too large says
+/// anything.
 fn parse_expiry(value: &[u8]) -> u64 {
-    let mut i = 0;
-    while i < value.len() && value[i].is_ascii_whitespace() {
-        i += 1;
+    match strtoul(value, Radix::Decimal) {
+        (0, _) => TIME_MAX,
+        (number, _) => number,
     }
-    let mut negative = false;
-    if i < value.len() && (value[i] == b'+' || value[i] == b'-') {
-        negative = value[i] == b'-';
-        i += 1;
-    }
-    let start = i;
-    while i < value.len() && value[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == start {
-        return TIME_MAX;
-    }
-    let mut number: u64 = 0;
-    for &byte in &value[start..i] {
-        let Some(next) = number.checked_mul(10).and_then(|n| n.checked_add(u64::from(byte - b'0'))) else {
-            return TIME_MAX;
-        };
-        number = next;
-    }
-    if negative {
-        number = number.wrapping_neg();
-    }
-    if number == 0 { TIME_MAX } else { number }
 }
 
 /// Upstream `credential_read`. `Ok(false)` is a malformed line, already warned about.
@@ -209,11 +188,10 @@ pub fn read(c: &mut Credential, input: &[u8], op_type: OpType, notices: &Notices
     let mut rest = input;
     while !rest.is_empty() {
         let (line, next) = match rest.iter().position(|&byte| byte == b'\n') {
-            Some(end) => (&rest[..end], &rest[end + 1..]),
-            None => (rest, &rest[rest.len()..]),
+            Some(end) => (rest[..end].strip_suffix(b"\r").unwrap_or(&rest[..end]), &rest[end + 1..]),
+            None => (rest, &[][..]),
         };
         rest = next;
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             break;
         }

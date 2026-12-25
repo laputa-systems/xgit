@@ -62,13 +62,7 @@ fn do_helper(
     }
     command.push(b' ');
     command.extend_from_slice(operation.as_bytes());
-    // A subshell keeps the shell as the helper's parent; sh execs a lone simple command,
-    // which would make a helper that is itself `git credential-X` a direct child of xgit.
-    let mut script = Vec::with_capacity(command.len() + 2);
-    script.push(b'(');
-    script.extend_from_slice(&command);
-    script.push(b')');
-    run_credential_helper(c, &script, operation == "get", environment, notices)
+    run_credential_helper(c, &command, operation == "get", environment, notices)
 }
 
 /// Upstream `credential_fill`.

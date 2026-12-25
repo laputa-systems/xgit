@@ -1,7 +1,7 @@
 //! Reading `credential.*` settings, including URL-matched subsections.
 //! Ported from upstream `credential.c` and `urlmatch.c`.
 
-use crate::config::{Config, parse_bool};
+use crate::config::{Config, Entry, parse_bool};
 use crate::error::message;
 use crate::odb::Notices;
 use crate::url;
@@ -36,45 +36,20 @@ fn entry_matches(config_url: &[u8], c: &Credential, normalized: Option<&url::Url
     }
 }
 
-/// Upstream `git_config_bool` for a named key.
-fn boolean(key: &[u8], value: &[u8]) -> Result<bool> {
-    parse_bool(value).ok_or_else(|| {
-        Error::fatal(message([
-            &"bad boolean config value '" as _,
-            &value as _,
-            &"' for '" as _,
-            &key as _,
-            &"'" as _,
-        ]))
-    })
-}
-
-/// Upstream `credential_config_callback`; `false` stops reading configuration.
-fn apply_one(c: &mut Credential, key_name: &[u8], full_key: &[u8], value: Option<&[u8]>, notices: &Notices) -> Result<bool> {
-    let Some(value) = value else {
-        let key = [&b"credential."[..], key_name].concat();
-        notices.error(message([&"missing value for '" as _, &key as _, &"'" as _]));
-        return Ok(false);
-    };
-    match key_name {
-        b"helper" => {
-            if value.is_empty() {
-                c.helpers.clear();
-            } else {
-                c.helpers.push(value.to_vec());
-            }
-        }
-        b"username" => {
-            if !c.username_from_proto {
-                c.username = Some(value.to_vec());
-            }
-        }
-        b"usehttppath" => c.use_http_path = boolean(full_key, value)?,
-        b"sanitizeprompt" => c.sanitize_prompt = boolean(full_key, value)?,
-        b"protectprotocol" => c.protect_protocol = boolean(full_key, value)?,
+/// Upstream `credential_config_callback`. The key is `credential.<name>` without a URL.
+fn apply_one(c: &mut Credential, name: &[u8], entry: &Entry) -> Result<()> {
+    let named = Entry { key: [b"credential.", name].concat(), ..entry.clone() };
+    let value = entry.string()?;
+    match name {
+        b"helper" if value.is_empty() => c.helpers.clear(),
+        b"helper" => c.helpers.push(value.to_vec()),
+        b"username" if !c.username_from_proto => c.username = Some(value.to_vec()),
+        b"usehttppath" => c.use_http_path = named.flag()?,
+        b"sanitizeprompt" => c.sanitize_prompt = named.flag()?,
+        b"protectprotocol" => c.protect_protocol = named.flag()?,
         _ => {}
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Upstream `credential_apply_config`.
@@ -106,10 +81,7 @@ pub fn apply_config(c: &mut Credential, config: &Config, notices: &Notices) -> R
         if !matched {
             continue;
         }
-        let full_key = [&b"credential."[..], key_name].concat();
-        if !apply_one(c, key_name, &full_key, entry.value.as_deref(), notices)? {
-            break;
-        }
+        apply_one(c, key_name, entry)?;
     }
 
     c.configured = true;

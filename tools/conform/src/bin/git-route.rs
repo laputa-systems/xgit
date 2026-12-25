@@ -52,7 +52,10 @@ fn main() {
         (false, Some(_)) => Path::new(oracle).with_file_name(Path::new(&zero).file_name().unwrap_or_default()),
         (false, None) => PathBuf::from(oracle),
     };
-    if !implemented && std::env::var_os(INSIDE).is_some() && started_by(Path::new(xgit)) {
+    // A shell replaces itself with a helper that a setting names, so xgit is then its parent.
+    let is_credential_helper =
+        command.as_ref().is_some_and(|command| command.as_encoded_bytes().starts_with(b"credential-"));
+    if !implemented && !is_credential_helper && std::env::var_os(INSIDE).is_some() && started_by(Path::new(xgit)) {
         let name = command.unwrap_or_default();
         fail(&format!("xgit delegated `git {}` instead of implementing it", name.display()));
     }
