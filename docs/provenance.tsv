@@ -306,6 +306,7 @@ crates/xgit-core/src/archive/zip.rs	git	archive-zip.c xdiff-interface.c userdiff
 crates/xgit-cli/src/commands/archive.rs	git	builtin/archive.c	GPL-2.0-only
 crates/xgit-core/src/archive/remote.rs	git	builtin/archive.c sideband.c connect.c transport.c	GPL-2.0-only
 crates/xgit-core/src/archive/http.rs	git	remote-curl.c http.c credential.c	GPL-2.0-only
+crates/xgit-cli/src/commands/diff_index.rs	git	builtin/diff-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/diff_tree.rs	git	builtin/diff-tree.c revision.c diff-lib.c log-tree.c pretty.c	GPL-2.0-only
 crates/xgit-core/src/diff.rs	git	diff.c ws.c tree-diff.c	GPL-2.0-only
 crates/xgit-core/src/diff/check.rs	git	diff.c ws.c	GPL-2.0-only
@@ -315,6 +316,7 @@ crates/xgit-core/src/diff/patch.rs	git	diff.c base85.c	GPL-2.0-only
 crates/xgit-core/src/diff/stat.rs	git	diff.c	GPL-2.0-only
 crates/xgit-core/src/diff/tree.rs	git	tree-diff.c	GPL-2.0-only
 crates/xgit-core/src/diff/whitespace.rs	git	ws.c diff.c merge-ll.c	GPL-2.0-only
+crates/xgit-core/src/diff_lib.rs	git	diff-lib.c read-cache.c	GPL-2.0-only
 crates/xgit-core/src/diffcore.rs	git	diffcore.h diff.c	GPL-2.0-only
 crates/xgit-core/src/diffcore/break_pairs.rs	git	diffcore-break.c	GPL-2.0-only
 crates/xgit-core/src/diffcore/delta.rs	git	diffcore-delta.c	GPL-2.0-only

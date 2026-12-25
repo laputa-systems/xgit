@@ -1,0 +1,841 @@
+//! Comparing the index and worktree with trees, ported from upstream `diff-lib.c` and the
+//! stat-matching parts of `read-cache.c`.
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
+
+use crate::diff::{
+    self, DiffEnv, FilePair, FileSpec, Ignores, Options as DiffOptions,
+};
+use crate::environment::Environment;
+use crate::index::{Entry, Index, Stage, Storage, Trust, Worktree, is_missing};
+use crate::object::ObjectKind;
+use crate::odb::Odb;
+use crate::oid::{HashKind, Oid};
+use crate::pathspec::{Interesting, Pathspec};
+use crate::repository::Repository;
+use crate::tree::{self, Mode};
+use crate::{Error, Result};
+
+/// Options of `git diff-index` beyond the common diff options.
+#[derive(Clone, Debug, Default)]
+pub struct DiffIndexOptions {
+    pub cached: bool,
+    pub match_missing: bool,
+    pub ita_invisible_in_index: bool,
+    pub combine_merges: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TreeLeaf {
+    path: Vec<u8>,
+    mode: Mode,
+    oid: Oid,
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn collect_at(
+    odb: &Odb,
+    oid: &Oid,
+    data: &[u8],
+    base: &mut Vec<u8>,
+    depth: i64,
+    pathspec: &Pathspec,
+    max_depth: i64,
+    out: &mut Vec<TreeLeaf>,
+) -> Result<()> {
+    if depth > max_depth {
+        return Err(Error::fatal("exceeded maximum allowed tree depth"));
+    }
+    let mut state = Interesting::EntryNotInteresting;
+    for entry in tree::entries(data, oid.kind()) {
+        let entry = entry?;
+        if state != Interesting::AllEntriesInteresting {
+            state = pathspec.tree_entry_interesting(entry.name, entry.mode, base);
+            if state == Interesting::AllEntriesNotInteresting {
+                break;
+            }
+            if state == Interesting::EntryNotInteresting {
+                continue;
+            }
+        }
+        let base_len = base.len();
+        base.extend_from_slice(entry.name);
+        if entry.mode == Mode::DIRECTORY {
+            base.push(b'/');
+            let Some((child_oid, child)) = odb.read_peeled(&entry.oid, ObjectKind::Tree)? else {
+                return Err(Error::fatal(format!("unable to read tree ({})", entry.oid)));
+            };
+            collect_at(
+                odb,
+                &child_oid,
+                &child.data,
+                base,
+                depth + 1,
+                pathspec,
+                max_depth,
+                out,
+            )?;
+            base.truncate(base_len);
+        } else {
+            out.push(TreeLeaf {
+                path: base.clone(),
+                mode: entry.mode,
+                oid: entry.oid,
+            });
+            base.truncate(base_len);
+        }
+    }
+    Ok(())
+}
+
+struct Queue<'a> {
+    options: &'a mut DiffOptions,
+    hash: HashKind,
+    pairs: Vec<FilePair>,
+}
+
+impl<'a> Queue<'a> {
+    fn new(options: &'a mut DiffOptions, hash: HashKind) -> Self {
+        Self { options, hash, pairs: Vec::new() }
+    }
+
+    fn prefix_ok(&self, path: &[u8]) -> bool {
+        match &self.options.prefix {
+            Some(prefix) if self.options.prefix_length > 0 => {
+                path.len() >= self.options.prefix_length
+                    && path[..self.options.prefix_length] == prefix[..self.options.prefix_length]
+            }
+            _ => true,
+        }
+    }
+
+    fn submodule_ignored(&self, path: &[u8], mode: Mode) -> bool {
+        let _ = path;
+        mode == Mode::GITLINK
+            && self.options.ignore_submodule_set
+            && self.options.ignore_submodules == Ignores::All
+    }
+
+    fn spec(&self, path: &[u8], mode: Mode, oid: Oid, valid: bool) -> FileSpec {
+        if mode.bits() == 0 {
+            return FileSpec::absent(path.to_vec(), self.hash);
+        }
+        FileSpec {
+            path: path.to_vec(),
+            mode: mode.bits(),
+            oid,
+            oid_valid: valid,
+            rename_used: Default::default(),
+        }
+    }
+
+    fn push(&mut self, mut pair: FilePair) {
+        if self.options.reverse {
+            std::mem::swap(&mut pair.one, &mut pair.two);
+        }
+        self.pairs.push(pair);
+    }
+
+    fn addremove(&mut self, sign: u8, path: &[u8], mode: Mode, oid: Oid, oid_valid: bool) {
+        if self.submodule_ignored(path, mode) || !self.prefix_ok(path) {
+            return;
+        }
+        let absent = FileSpec::absent(path.to_vec(), self.hash);
+        let present = self.spec(path, mode, oid, oid_valid);
+        let (one, two) = if sign == b'+' {
+            (absent, present)
+        } else {
+            (present, absent)
+        };
+        let pair = FilePair::new(one, two);
+        self.push(pair);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn change(
+        &mut self,
+        old_mode: Mode,
+        new_mode: Mode,
+        old_oid: Oid,
+        new_oid: Oid,
+        old_valid: bool,
+        new_valid: bool,
+        path: &[u8],
+    ) {
+        if old_mode == Mode::GITLINK
+            && new_mode == Mode::GITLINK
+            && self.submodule_ignored(path, old_mode)
+        {
+            return;
+        }
+        if !self.prefix_ok(path) {
+            return;
+        }
+        let one = self.spec(path, old_mode, old_oid, old_valid);
+        let two = self.spec(path, new_mode, new_oid, new_valid);
+        let pair = FilePair::new(one, two);
+        self.push(pair);
+    }
+
+    fn same(&mut self, path: &[u8], mode: Mode, oid: Oid) {
+        if self.submodule_ignored(path, mode) || !self.prefix_ok(path) {
+            return;
+        }
+        let one = self.spec(path, mode, oid, true);
+        let two = one.clone();
+        let pair = FilePair::new(one, two);
+        self.push(pair);
+    }
+
+    fn unmerged(&mut self, path: &[u8], tree: Option<&TreeLeaf>) {
+        if !self.prefix_ok(path) {
+            return;
+        }
+        let two = FileSpec::absent(path.to_vec(), self.hash);
+        let one = match tree {
+            Some(tree) => self.spec(path, tree.mode, tree.oid, true),
+            None => FileSpec::absent(path.to_vec(), self.hash),
+        };
+        let mut pair = FilePair::new(one, two);
+        pair.is_unmerged = true;
+        self.push(pair);
+    }
+}
+
+struct StatData {
+    oid: Oid,
+    mode: Mode,
+}
+
+enum Removed {
+    Present(std::fs::Metadata),
+    Gone,
+    Failed,
+}
+
+fn check_removed(worktree: &Worktree<'_>, entry: &Entry) -> Result<Removed> {
+    let meta = match worktree.lstat(&entry.path) {
+        Ok(meta) => meta,
+        Err(error) if is_missing(&error) => return Ok(Removed::Gone),
+        Err(_) => return Ok(Removed::Failed),
+    };
+    if worktree.is_beyond_symlink(&entry.path) {
+        return Ok(Removed::Gone);
+    }
+    if meta.is_dir()
+        && entry.mode != Mode::GITLINK
+        && worktree.checked_out_commit(&entry.path)?.is_none()
+    {
+        return Ok(Removed::Gone);
+    }
+    Ok(Removed::Present(meta))
+}
+
+fn match_stat_with_submodule(
+    worktree: &Worktree<'_>,
+    index: &Index,
+    entry: &Entry,
+    meta: &std::fs::Metadata,
+    options: &DiffOptions,
+) -> Result<bool> {
+    let mut changed = !worktree.matches(index, entry, meta, Trust::Marks)?;
+    if entry.mode == Mode::GITLINK
+        && options.ignore_submodule_set
+        && options.ignore_submodules == Ignores::All
+    {
+        changed = false;
+    }
+    Ok(changed)
+}
+
+fn get_stat_data(
+    worktree: Option<&Worktree<'_>>,
+    index: &Index,
+    entry: &Entry,
+    cached: bool,
+    match_missing: bool,
+    options: &DiffOptions,
+) -> Result<Option<StatData>> {
+    let mut oid = entry.oid;
+    let mut mode = entry.mode;
+    if !cached && !entry.uptodate {
+        let Some(worktree) = worktree else { return Ok(None) };
+        let meta = match check_removed(worktree, entry)? {
+            Removed::Present(meta) => meta,
+            Removed::Gone => {
+                if match_missing {
+                    return Ok(Some(StatData { oid, mode }));
+                }
+                return Ok(None);
+            }
+            Removed::Failed => return Ok(None),
+        };
+        if match_stat_with_submodule(worktree, index, entry, &meta, options)? {
+            mode = worktree.mode(Some(entry), &meta);
+            oid = Oid::null(oid.kind());
+        }
+    }
+    Ok(Some(StatData { oid, mode }))
+}
+
+fn prefix_matches(options: &DiffOptions, path: &[u8]) -> bool {
+    match &options.prefix {
+        Some(prefix) if options.prefix_length > 0 => {
+            path.len() >= options.prefix_length
+                && path[..options.prefix_length] == prefix[..options.prefix_length]
+        }
+        _ => true,
+    }
+}
+
+fn strip_prefix(path: &[u8], prefix: &[u8]) -> Vec<u8> {
+    if path.starts_with(prefix) {
+        let mut start = prefix.len();
+        if path.get(start) == Some(&b'/') {
+            start += 1;
+        }
+        return path[start..].to_vec();
+    }
+    path.to_vec()
+}
+
+fn strip_output_prefix(options: &DiffOptions, pairs: &mut [FilePair]) {
+    if !options.relative_name || options.prefix_length == 0 {
+        return;
+    }
+    let Some(prefix) = options.prefix.as_deref() else { return };
+    for pair in pairs {
+        pair.one.path = strip_prefix(&pair.one.path, prefix);
+        pair.two.path = strip_prefix(&pair.two.path, prefix);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn do_oneway_diff(
+    queue: &mut Queue<'_>,
+    index: &Index,
+    worktree: Option<&Worktree<'_>>,
+    idx: Option<&Entry>,
+    tree: Option<&TreeLeaf>,
+    flags: &DiffIndexOptions,
+) -> Result<()> {
+    let mut idx = idx;
+    if flags.cached && flags.ita_invisible_in_index && idx.is_some_and(|entry| entry.intent_to_add)
+    {
+        idx = None;
+        if tree.is_none() {
+            return Ok(());
+        }
+    }
+    let cached = flags.cached
+        || idx.is_some_and(|entry| entry.assume_valid || entry.skip_worktree);
+    let match_missing = flags.match_missing;
+    if cached && let Some(entry) = idx && entry.stage != Stage::Merged {
+        queue.unmerged(&entry.path, tree);
+        return Ok(());
+    }
+    let Some(tree) = tree else {
+        let Some(entry) = idx else { return Ok(()) };
+        let Some(data) =
+            get_stat_data(worktree, index, entry, cached, match_missing, queue.options)?
+        else {
+            return Ok(());
+        };
+        let valid = !data.oid.is_null();
+        let path = entry.path.clone();
+        queue.addremove(b'+', &path, data.mode, data.oid, valid);
+        return Ok(());
+    };
+    let Some(entry) = idx else {
+        queue.addremove(b'-', &tree.path, tree.mode, tree.oid, true);
+        return Ok(());
+    };
+    let Some(data) = get_stat_data(worktree, index, entry, cached, match_missing, queue.options)?
+    else {
+        queue.addremove(b'-', &tree.path, tree.mode, tree.oid, true);
+        return Ok(());
+    };
+    if data.mode != tree.mode || data.oid != tree.oid {
+        queue.change(
+            tree.mode,
+            data.mode,
+            tree.oid,
+            data.oid,
+            true,
+            !data.oid.is_null(),
+            &tree.path,
+        );
+    } else if queue.options.find_copies_harder {
+        let path = tree.path.clone();
+        queue.same(&path, data.mode, data.oid);
+    }
+    Ok(())
+}
+
+/// Upstream `run_diff_index`: compare `tree_oid` with the index, or with the worktree when not
+/// cached, then run diffcore and write the diff in the configured formats.
+#[allow(clippy::too_many_arguments)]
+pub fn run_diff_index(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &Index,
+    tree_oid: &Oid,
+    tree_label: &[u8],
+    flags: &DiffIndexOptions,
+    options: &mut DiffOptions,
+    diff_env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if flags.combine_merges {
+        return Err(Error::unsupported("combined diff for diff-index"));
+    }
+    if options.max_depth_valid {
+        return Err(Error::fatal("max-depth is not supported for index diffs"));
+    }
+    let Some((root_oid, root_object)) = odb.read_peeled(tree_oid, ObjectKind::Tree)? else {
+        let mut message = b"bad tree object ".to_vec();
+        message.extend_from_slice(tree_label);
+        return Err(Error::Failed { message, status: 128 });
+    };
+    options.pathspec.recursive = true;
+    let max_depth = repository
+        .config
+        .integer("core.maxtreedepth")?
+        .unwrap_or(diff::DEFAULT_MAX_TREE_DEPTH);
+    let mut leaves = Vec::new();
+    let mut base = Vec::new();
+    collect_at(
+        odb,
+        &root_oid,
+        &root_object.data,
+        &mut base,
+        0,
+        &options.pathspec,
+        max_depth,
+        &mut leaves,
+    )?;
+    leaves.retain(|leaf| prefix_matches(options, &leaf.path));
+
+    let worktree = if flags.cached {
+        None
+    } else {
+        Some(Worktree::open(repository, environment, odb)?)
+    };
+
+    let expanded = expand_index(odb, index)?;
+    let entries = expanded.as_slice();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while at < entries.len() {
+        let path = &entries[at].path;
+        let mut end = at + 1;
+        while end < entries.len() && entries[end].path == *path {
+            end += 1;
+        }
+        if prefix_matches(options, path)
+            && options.pathspec.match_pathspec(path, 0, None, false).is_matched()
+        {
+            groups.push((at, end));
+        }
+        at = end;
+    }
+    let mut queue = Queue::new(options, odb.hash());
+    let mut ti = 0usize;
+    let mut ii = 0usize;
+    loop {
+        match (leaves.get(ti), groups.get(ii)) {
+            (None, None) => break,
+            (Some(leaf), None) => {
+                do_oneway_diff(&mut queue, index, worktree.as_ref(), None, Some(leaf), flags)?;
+                ti += 1;
+            }
+            (None, Some(&(start, _))) => {
+                let entry = &entries[start];
+                do_oneway_diff(
+                    &mut queue,
+                    index,
+                    worktree.as_ref(),
+                    Some(entry),
+                    None,
+                    flags,
+                )?;
+                ii += 1;
+            }
+            (Some(leaf), Some(&(start, _))) => {
+                let entry = &entries[start];
+                match leaf.path.cmp(&entry.path) {
+                    std::cmp::Ordering::Less => {
+                        do_oneway_diff(
+                            &mut queue,
+                            index,
+                            worktree.as_ref(),
+                            None,
+                            Some(leaf),
+                            flags,
+                        )?;
+                        ti += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        do_oneway_diff(
+                            &mut queue,
+                            index,
+                            worktree.as_ref(),
+                            Some(entry),
+                            None,
+                            flags,
+                        )?;
+                        ii += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        do_oneway_diff(
+                            &mut queue,
+                            index,
+                            worktree.as_ref(),
+                            Some(entry),
+                            Some(leaf),
+                            flags,
+                        )?;
+                        ti += 1;
+                        ii += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut pairs = queue.pairs;
+    pairs.sort_by(|a, b| a.one.path.cmp(&b.one.path));
+    let mut materializer = worktree.as_ref().map(|worktree| Materializer {
+        worktree,
+        index,
+        started: false,
+    });
+    if options.detect_rename != 0 {
+        let has_source = options.detect_rename == 2
+            || options.find_copies_harder
+            || pairs.iter().any(|pair| pair.one.is_valid() && !pair.two.is_valid());
+        if has_source
+            && let Some(materializer) = &mut materializer
+        {
+            for pair in &mut pairs {
+                if !pair.one.is_valid() && pair.two.is_valid() && !pair.two.oid_valid {
+                    materializer.materialize(&mut pair.two)?;
+                }
+            }
+        }
+    }
+    crate::diffcore::standard(options, &mut pairs, odb)?;
+    let content_needed = output_needs_content(options);
+    let mut content_pairs = None;
+    if content_needed
+        && pairs
+            .iter()
+            .any(|pair| has_materializable(&pair.one) || has_materializable(&pair.two))
+        && let Some(materializer) = &mut materializer
+    {
+        let mut cloned = pairs.clone();
+        for pair in &mut cloned {
+            materializer.materialize(&mut pair.one)?;
+            materializer.materialize(&mut pair.two)?;
+        }
+        content_pairs = Some(cloned);
+    }
+    strip_output_prefix(options, &mut pairs);
+    if let Some(content) = &mut content_pairs {
+        strip_output_prefix(options, content);
+    }
+    let result = match content_pairs {
+        Some(content) => flush_layered(options, &pairs, &content, diff_env, out),
+        None => {
+            let has_unmerged_patch = options.output_format & diff::DIFF_FORMAT_PATCH != 0
+                && pairs.iter().any(|pair| pair.is_unmerged);
+            if has_unmerged_patch {
+                flush_layered(options, &pairs, &pairs, diff_env, out)
+            } else {
+                diff::flush(options, &pairs, diff_env, out)
+            }
+        }
+    };
+    drop(materializer);
+    result
+}
+
+struct Materializer<'w, 'repo> {
+    worktree: &'w Worktree<'repo>,
+    index: &'w Index,
+    started: bool,
+}
+
+impl Drop for Materializer<'_, '_> {
+    fn drop(&mut self) {
+        if self.started {
+            self.worktree.abort_transaction();
+        }
+    }
+}
+
+impl Materializer<'_, '_> {
+    fn materialize(&mut self, spec: &mut FileSpec) -> Result<()> {
+        if spec.mode == 0 || spec.oid_valid || !spec.oid.is_null() {
+            return Ok(());
+        }
+        if !self.started {
+            self.worktree.begin_transaction()?;
+            self.started = true;
+        }
+        let path = Path::new(OsStr::from_bytes(&spec.path));
+        let meta = self
+            .worktree
+            .lstat(&spec.path)
+            .map_err(|error| Error::io("stat", path, &error))?;
+        let oid = self
+            .worktree
+            .hash_file(self.index, &spec.path, &meta, Storage::Write)?;
+        spec.oid = oid;
+        Ok(())
+    }
+}
+
+fn has_materializable(spec: &FileSpec) -> bool {
+    spec.mode != 0 && !spec.oid_valid && spec.oid.is_null()
+}
+
+fn output_needs_content(options: &DiffOptions) -> bool {
+    let fmt = options.output_format;
+    fmt & (diff::DIFF_FORMAT_PATCH
+        | diff::DIFF_FORMAT_DIFFSTAT
+        | diff::DIFF_FORMAT_NUMSTAT
+        | diff::DIFF_FORMAT_SHORTSTAT
+        | diff::DIFF_FORMAT_CHECKDIFF)
+        != 0
+        || (fmt & diff::DIFF_FORMAT_NO_OUTPUT != 0
+            && options.exit_with_status
+            && options.diff_from_contents)
+        || (options.diff_from_contents
+            && fmt
+                & (diff::DIFF_FORMAT_RAW
+                    | diff::DIFF_FORMAT_NAME
+                    | diff::DIFF_FORMAT_NAME_STATUS)
+                != 0)
+}
+
+fn content_differs(
+    options: &DiffOptions,
+    pair: &FilePair,
+    env: &DiffEnv<'_>,
+) -> Result<bool> {
+    if pair.is_unmerged {
+        return Ok(true);
+    }
+    let mut probe = options.clone();
+    probe.output_format = diff::DIFF_FORMAT_PATCH;
+    probe.diff_from_contents = false;
+    let mut sink = Vec::new();
+    crate::diff::patch::process_pair(&mut probe, pair, env, &mut sink)
+}
+
+fn flush_patch_with_unmerged(
+    options: &DiffOptions,
+    pairs: &[FilePair],
+    env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    let mut found = false;
+    let mut start = 0usize;
+    for (at, pair) in pairs.iter().enumerate() {
+        if !pair.is_unmerged {
+            continue;
+        }
+        if start < at {
+            let mut sub = options.clone();
+            sub.output_format = diff::DIFF_FORMAT_PATCH;
+            sub.diff_from_contents = false;
+            sub.found_changes = false;
+            diff::flush(&mut sub, &pairs[start..at], env, out)?;
+        }
+        out.extend_from_slice(&options.line_prefix);
+        out.extend_from_slice(b"* Unmerged path ");
+        out.extend_from_slice(&pair.one.path);
+        out.push(b'\n');
+        found = true;
+        start = at + 1;
+    }
+    if start < pairs.len() {
+        let mut sub = options.clone();
+        sub.output_format = diff::DIFF_FORMAT_PATCH;
+        sub.diff_from_contents = false;
+        sub.found_changes = false;
+        diff::flush(&mut sub, &pairs[start..], env, out)?;
+        found |= sub.found_changes;
+    }
+    Ok(found)
+}
+
+fn flush_layered(
+    options: &mut DiffOptions,
+    meta: &[FilePair],
+    content: &[FilePair],
+    env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let fmt = options.output_format;
+    let raw_bits = fmt & (diff::DIFF_FORMAT_RAW | diff::DIFF_FORMAT_NAME | diff::DIFF_FORMAT_NAME_STATUS);
+    let check_bits = fmt & diff::DIFF_FORMAT_CHECKDIFF;
+    let stat_bits = fmt
+        & (diff::DIFF_FORMAT_DIFFSTAT
+            | diff::DIFF_FORMAT_NUMSTAT
+            | diff::DIFF_FORMAT_SHORTSTAT);
+    let sum_bits = fmt & diff::DIFF_FORMAT_SUMMARY;
+    let patch_bits = fmt & diff::DIFF_FORMAT_PATCH;
+    let no_output = fmt & diff::DIFF_FORMAT_NO_OUTPUT;
+    let diff_from_contents = options.diff_from_contents;
+    let original_found = options.found_changes;
+    let original_check_failed = options.check_failed;
+    let mut found = original_found;
+    let mut check_failed = original_check_failed;
+    let mut separator = false;
+    if raw_bits != 0 {
+        let selected: Vec<FilePair> = if diff_from_contents {
+            let mut filtered = Vec::new();
+            for (m, c) in meta.iter().zip(content.iter()) {
+                if content_differs(options, c, env)? {
+                    filtered.push(m.clone());
+                }
+            }
+            filtered
+        } else {
+            meta.to_vec()
+        };
+        let mut sub = options.clone();
+        sub.output_format = raw_bits;
+        sub.diff_from_contents = false;
+        diff::flush(&mut sub, &selected, env, out)?;
+        found |= sub.found_changes;
+        separator = !meta.is_empty();
+    }
+    if check_bits != 0 {
+        let selected: Vec<FilePair> = if diff_from_contents {
+            let mut filtered = Vec::new();
+            for c in content {
+                if content_differs(options, c, env)? {
+                    filtered.push(c.clone());
+                }
+            }
+            filtered
+        } else {
+            content.to_vec()
+        };
+        let mut sub = options.clone();
+        sub.output_format = check_bits;
+        sub.diff_from_contents = false;
+        diff::flush(&mut sub, &selected, env, out)?;
+        check_failed |= sub.check_failed;
+        separator = !meta.is_empty() || !content.is_empty();
+    }
+    if stat_bits != 0 {
+        let mut sub = options.clone();
+        sub.output_format = stat_bits;
+        sub.diff_from_contents = false;
+        sub.found_changes = false;
+        diff::flush(&mut sub, content, env, out)?;
+        found |= sub.found_changes;
+        separator = !content.is_empty();
+    }
+    if sum_bits != 0 {
+        let before = out.len();
+        let mut sub = options.clone();
+        sub.output_format = sum_bits;
+        sub.diff_from_contents = false;
+        sub.found_changes = false;
+        diff::flush(&mut sub, meta, env, out)?;
+        if out.len() != before {
+            separator = true;
+        }
+    }
+    if patch_bits != 0 {
+        if separator {
+            out.extend_from_slice(&options.line_prefix);
+            out.push(options.line_termination);
+        }
+        if flush_patch_with_unmerged(options, content, env, out)? {
+            found = true;
+        }
+    }
+    if no_output != 0 && options.exit_with_status && diff_from_contents {
+        for pair in content {
+            if content_differs(options, pair, env)? {
+                found = true;
+                break;
+            }
+        }
+    }
+    options.found_changes = found;
+    options.check_failed = check_failed;
+    if diff_from_contents {
+        options.has_changes = found;
+    }
+    Ok(())
+}
+
+fn expand_index(odb: &Odb, index: &Index) -> Result<Vec<Entry>> {
+    let entries = index.entries();
+    if !entries.iter().any(|entry| entry.mode.is_directory()) {
+        return Ok(entries.to_vec());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !entry.mode.is_directory() {
+            out.push(entry.clone());
+            continue;
+        }
+        let mut base = entry.path.clone();
+        if !base.ends_with(b"/") {
+            base.push(b'/');
+        }
+        let Some((root, object)) = odb.read_peeled(&entry.oid, ObjectKind::Tree)? else {
+            return Err(Error::fatal(format!("unable to read tree ({})", entry.oid)));
+        };
+        expand_sparse_tree(
+            odb,
+            &root,
+            &object.data,
+            &mut base,
+            entry,
+            &mut out,
+        )?;
+    }
+    out.sort_by(|a, b| (a.path.as_slice(), a.stage).cmp(&(b.path.as_slice(), b.stage)));
+    Ok(out)
+}
+
+fn expand_sparse_tree(
+    odb: &Odb,
+    oid: &Oid,
+    data: &[u8],
+    base: &mut Vec<u8>,
+    sparse: &Entry,
+    out: &mut Vec<Entry>,
+) -> Result<()> {
+    for child in tree::entries(data, oid.kind()) {
+        let child = child?;
+        let base_len = base.len();
+        base.extend_from_slice(child.name);
+        if child.mode == Mode::DIRECTORY {
+            base.push(b'/');
+            let Some((child_oid, object)) = odb.read_peeled(&child.oid, ObjectKind::Tree)? else {
+                return Err(Error::fatal(format!("unable to read tree ({})", child.oid)));
+            };
+            expand_sparse_tree(odb, &child_oid, &object.data, base, sparse, out)?;
+        } else {
+            let mut entry = Entry::new(base.clone(), sparse.stage, child.mode, child.oid);
+            entry.skip_worktree = true;
+            entry.assume_valid = sparse.assume_valid;
+            out.push(entry);
+        }
+        base.truncate(base_len);
+    }
+    Ok(())
+}
