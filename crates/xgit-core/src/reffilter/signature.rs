@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::date::{self, DateMode, DateModeType};
 use crate::run_command::{ChildProcess, Stream};
+use crate::{Error, Result};
 
 use super::Workspace;
 
@@ -180,18 +181,17 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-pub fn check_commit_signature(workspace: &Workspace, content: &[u8]) -> SignatureCheck {
+pub fn check_commit_signature(workspace: &Workspace, content: &[u8]) -> Result<SignatureCheck> {
     let mut sigc = SignatureCheck::default();
     let sha256 = workspace.hash() == crate::oid::HashKind::Sha256;
     let Some((payload, signature)) = parse_signed_by_header(content, sha256) else {
-        return sigc;
+        return Ok(sigc);
     };
-    if signature.starts_with(b"-----BEGIN PGP") || signature.starts_with(b"-----BEGIN SIGNED") {
-        sigc.output = Vec::new();
-        return sigc;
-    }
-    if !signature.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
-        return sigc;
+    if signature.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
+    } else if signature.starts_with(b"-----BEGIN ") {
+        return Err(Error::unsupported("OpenPGP and X.509 signature verification"));
+    } else {
+        return Ok(sigc);
     }
     let allowed = workspace
         .repository
@@ -204,12 +204,12 @@ pub fn check_commit_signature(workspace: &Workspace, content: &[u8]) -> Signatur
             b"error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification"
                 .to_vec(),
         );
-        return sigc;
+        return Ok(sigc);
     };
-    let Some(temp) = temp_signature_file(workspace, &signature) else { return sigc };
+    let Some(temp) = temp_signature_file(workspace, &signature) else { return Ok(sigc) };
     let _ = verify_ssh(workspace, &allowed, &temp, &payload, &mut sigc);
     let _ = std::fs::remove_file(&temp);
-    sigc
+    Ok(sigc)
 }
 
 fn payload_timestamp(payload: &[u8]) -> Option<i64> {

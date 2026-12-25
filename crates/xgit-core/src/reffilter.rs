@@ -110,6 +110,7 @@ pub struct RefItem {
 }
 
 impl RefItem {
+    /// A ref item with no atom values filled yet.
     pub fn new(refname: Vec<u8>, objectname: crate::oid::Oid) -> Self {
         let peeled_oid = crate::oid::Oid::null(objectname.kind());
         Self {
@@ -330,6 +331,7 @@ pub(crate) enum Peeled {
     Malformed,
 }
 
+/// Maps a write failure on standard output to the command error.
 pub fn write_error(error: &std::io::Error) -> crate::Error {
     if error.kind() == std::io::ErrorKind::BrokenPipe {
         return crate::Error::ClosedOutput;

@@ -520,7 +520,7 @@ fn grab_values(
             grab_sub_body_contents(atoms, vals, deref, kind, data);
             grab_person(workspace, atoms, vals, deref, b"author", data)?;
             grab_person(workspace, atoms, vals, deref, b"committer", data)?;
-            grab_signature(workspace, atoms, vals, deref, data);
+            grab_signature(workspace, atoms, vals, deref, data)?;
             grab_describe_values(workspace, atoms, vals, deref, oid);
         }
         ObjectKind::Tree | ObjectKind::Blob => {
@@ -797,7 +797,7 @@ fn grab_signature(
     vals: &mut [Option<AtomValue>],
     deref: bool,
     data: &[u8],
-) {
+) -> Result<()> {
     let mut check: Option<super::signature::SignatureCheck> = None;
     for (index, atom) in atoms.iter().enumerate() {
         if atom.deref != deref || atom.kind != AtomType::Signature {
@@ -807,7 +807,10 @@ fn grab_signature(
             Spec::Signature(option) => *option,
             _ => SignatureOption::Bare,
         };
-        let check = check.get_or_insert_with(|| super::signature::check_commit_signature(workspace, data));
+        if check.is_none() {
+            check = Some(super::signature::check_commit_signature(workspace, data)?);
+        }
+        let Some(check) = check.as_ref() else { continue };
         let value = match option {
             SignatureOption::Bare => check.output.clone(),
             SignatureOption::Grade => {
@@ -829,6 +832,7 @@ fn grab_signature(
         };
         vals[index] = Some(text_value(value));
     }
+    Ok(())
 }
 
 fn find_wholine<'a>(who: &[u8], buf: &'a [u8]) -> &'a [u8] {
