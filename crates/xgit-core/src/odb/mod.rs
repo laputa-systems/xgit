@@ -519,8 +519,11 @@ impl Odb {
         if matches!(first, Ok(Some(_))) {
             return first;
         }
-        self.reprepare();
-        match self.search_stores(&read) {
+        let added = self.reprepare();
+        if added.is_empty() {
+            return first;
+        }
+        match self.search_stores_in(&added, &read) {
             Ok(Some(found)) => Ok(Some(found)),
             Err(error) => Err(error),
             Ok(None) => first,
@@ -534,9 +537,27 @@ impl Odb {
         let stores = self.stores.borrow().clone();
         let transaction = self.transaction.borrow();
         let extra = transaction.as_ref().map(transaction::Transaction::store);
+        let all: Vec<&Store> = extra.into_iter().chain(stores.iter().map(Rc::as_ref)).collect();
+        self.search_in(&all, read)
+    }
+
+    fn search_stores_in<T>(
+        &self,
+        stores: &[Rc<Store>],
+        read: &impl Fn(Place<'_>) -> ReadResult<Option<T>>,
+    ) -> ReadResult<Option<T>> {
+        let all: Vec<&Store> = stores.iter().map(Rc::as_ref).collect();
+        self.search_in(&all, read)
+    }
+
+    fn search_in<T>(
+        &self,
+        stores: &[&Store],
+        read: &impl Fn(Place<'_>) -> ReadResult<Option<T>>,
+    ) -> ReadResult<Option<T>> {
         let mut damage = None;
         for part in [Part::Packed, Part::Loose, Part::Appeared] {
-            for store in extra.into_iter().chain(stores.iter().map(Rc::as_ref)) {
+            for store in stores {
                 match read(store.part(part)) {
                     Ok(Some(found)) => return Ok(Some(found)),
                     Ok(None) => {}
@@ -550,18 +571,19 @@ impl Odb {
     }
 
     /// Re-reads `info/alternates` after a lookup missed, as upstream does before it retries:
-    /// object directories the file now names are added after the ones already known.
-    fn reprepare(&self) {
+    /// object directories the file now names are added after the ones already known, and a
+    /// retry asks only them, so a damaged object already reported is not reported again.
+    fn reprepare(&self) -> Vec<Rc<Store>> {
         let known: Vec<PathBuf> = self.stores.borrow().iter().map(|store| store.path.clone()).collect();
         let added = match self.alternates.borrow_mut().added(&known, &self.notices) {
             Ok(added) => added,
             Err(error) => {
                 self.notices.report(error);
-                return;
+                return Vec::new();
             }
         };
         if added.is_empty() {
-            return;
+            return Vec::new();
         }
         if let Some(mapping) = &self.mapping {
             for path in &added {
@@ -569,10 +591,14 @@ impl Odb {
             }
         }
         let mut stores = self.stores.borrow_mut();
+        let mut pushed = Vec::with_capacity(added.len());
         for path in added {
             let shown = path.clone();
-            stores.push(Rc::new(Store::new(path, shown, self.hash, self.notices.clone())));
+            let store = Rc::new(Store::new(path, shown, self.hash, self.notices.clone()));
+            stores.push(store.clone());
+            pushed.push(store);
         }
+        pushed
     }
 
     fn or_promised<T>(&self, oid: &Oid, found: Option<T>) -> ReadResult<Option<T>> {
