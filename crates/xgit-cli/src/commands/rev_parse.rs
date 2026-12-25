@@ -1632,10 +1632,10 @@ fn show_refs_filtered(
         {
             continue;
         }
-        if ref_excluded(&state.exclusions, &reference.name) {
+        let name = reference.name.get(trim..).unwrap_or(&reference.name).to_vec();
+        if ref_excluded(&state.exclusions, &name) {
             continue;
         }
-        let name = reference.name.get(trim..).unwrap_or(&reference.name).to_vec();
         show_rev(world, state, output, NORMAL, &reference.oid, Some(&name))?;
     }
     Ok(())
