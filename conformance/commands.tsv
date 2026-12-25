@@ -7,7 +7,7 @@ cat-file	A	required	hash-object	odb,pack,packidx,tree,refs,reflog,index,object-n
 url-parse	F	required	-	url	0	
 var	B	required	-	config,ident,date	1	
 config	B	required	var	config,regex,color	36	
-init	B	required	config,cat-file	repo,template	46	
+init	B	required	config,cat-file	repo,template,advice	46	
 init-db	B	required	init	-	0	alias of init
 count-objects	A	required	cat-file	odb	2	
 show-index	A	required	cat-file	packidx	0	

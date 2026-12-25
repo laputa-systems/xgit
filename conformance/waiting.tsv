@@ -2,6 +2,7 @@
 # out and does not ask a unit for it. A row ends by itself when its command lands. Otherwise delete it
 # when the reason is gone.
 # script	cases	waits for: a command, coordinator or owner	reason
+t0001-init	44-47	worktree	moving a repository that has linked worktrees
 t0001-init	97,102	coordinator	extensions.objectStorage, in repository.rs
 t0090-cache-tree	6	write-tree	keeping the cache tree of unchanged directories
 t0210-trace2-normal	1-10,12-13	coordinator	upstream's helper programs report a version without xgit
@@ -11,7 +12,6 @@ t0410-partial-clone	11,13-17,34,41	fetch	fetching missing objects from the promi
 t1017-cat-file-remote-object-info	2-14,16-21,23-35	fetch-pack	remote-object-info asks a server
 t1092-sparse-checkout-compatibility	33-38,50,65-66,72,92-93,109-110	sparse-checkout	the sparse index
 t1600-index	18	status	the untracked cache
-t1800-hook	56	hook	running post-index-change
 t4013-diff-various	139-152,154-155	coordinator	upstream's helper programs report a version without xgit
 t4014-format-patch	89,197	coordinator	upstream's helper programs report a version without xgit
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
@@ -20,7 +20,6 @@ t5601-clone	20-21,25-26	coordinator	extensions.objectStorage, in repository.rs
 t5616-partial-clone	15,17,20,23,45,49	fetch	fetching missing objects from the promisor remote
 t5702-protocol-v2	37-89	fetch	fetching missing objects from the promisor remote
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47	status	the untracked cache
-t7113-post-index-change-hook	2,4	hook	running post-index-change
 t7425-submodule-gitdir-path-extension	7	submodule--helper	extensions.submodulePathConfig
 t7427-submodule-object-storage-format	6	coordinator	extensions.objectStorage, in repository.rs
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36	fsmonitor--daemon	the file system monitor extension of the index

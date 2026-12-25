@@ -155,3 +155,4 @@ ctype	ctype.c strbuf.c usage.c	-	Git's own character classes, trimming, control 
 stripspace	strbuf.c builtin/stripspace.c	stripspace.rs	message cleanup: blank lines, trailing space and comments
 path	path.c setup.c abspath.c	-	paths as text: normalizing, relative paths, and arguments seen from the worktree root (prefix_path)
 tempfile	wrapper.c	-	new files with random names, as mkstemp makes them
+advice	advice.c	-	hints and the advice.* settings that turn them off

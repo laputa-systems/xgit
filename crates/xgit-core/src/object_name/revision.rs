@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 
+use crate::advice::{Advice, Topic};
 use crate::error::message;
 use crate::object::ObjectKind;
 use crate::odb::{Commit, Notice, Object, ReadError, ReadResult, Tag};
@@ -273,8 +274,8 @@ impl ObjectNames<'_> {
             if self.warns_about_ids && self.warns_about_refs()? && !self.refs_named(name)?.is_empty() {
                 let notices = self.refs.notices();
                 notices.warning(ambiguous());
-                let advises = self.repository.config.flag("advice.objectnamewarning")?.unwrap_or(true);
-                if advises && self.environment.flag("GIT_ADVICE", true)? {
+                let advice = Advice::load(self.environment, &self.repository.config)?;
+                if advice.is_enabled(Topic::ObjectNameWarning) {
                     notices.push(Notice::Plain(OBJECT_NAME_WARNING.into()));
                 }
             }
