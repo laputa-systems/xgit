@@ -83,6 +83,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
 }
 
+/// Upstream `refs.h`: how many symbolic refs `refs_resolve_ref_unsafe` follows.
+const SYMREF_MAXDEPTH: usize = 5;
+
 fn no_such(name: &[u8]) -> Error {
     Error::Fatal(message([&"No such ref: " as _, &name as _]))
 }
@@ -107,7 +110,7 @@ fn read_symbolic(
     };
     let mut current = name.to_vec();
     let mut is_symbolic = false;
-    for step in 0..5 {
+    for step in 0..SYMREF_MAXDEPTH {
         let target = match refs.read(&current) {
             Ok(target) => target,
             Err(_) => return Err(no_such(name)),
