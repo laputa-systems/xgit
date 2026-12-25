@@ -1,5 +1,5 @@
-# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout-index commit-tree config count-objects credential for-each-repo get-tar-commit-id hash-object hook index-pack init init-db ls-files ls-tree mailsplit mktag mktree prune-packed sh-i18n--envsubst show-index stripspace symbolic-ref unpack-file unpack-objects update-index url-parse var verify-pack version write-tree
-# not in a full run yet: for-each-repo ls-files symbolic-ref
+# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout-index column commit-tree config count-objects credential for-each-repo get-tar-commit-id hash-object hook index-pack init init-db ls-files ls-tree mailsplit mktag mktree prune-packed sh-i18n--envsubst show-index stripspace symbolic-ref unpack-file unpack-objects update-index url-parse var verify-pack version write-tree
+# not in a full run yet: column for-each-repo ls-files symbolic-ref
 # script	failing
 t0001-init	44-47
 t0090-cache-tree	22
