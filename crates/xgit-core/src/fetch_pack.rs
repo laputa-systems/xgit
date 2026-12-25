@@ -1,0 +1,366 @@
+//! `git fetch-pack`: requesting and receiving a pack from another repository.
+//!
+//! Ported from upstream `builtin/fetch-pack.c`, `fetch-pack.c`, `connected.c`,
+//! `fetch-negotiator.c`, `upload-pack.c` and `connect.c`.
+
+pub mod diag;
+mod client;
+mod link;
+mod packgen;
+mod receive;
+mod server;
+mod shallow;
+
+use std::io::Write;
+use std::path::Path;
+
+use crate::config::Config;
+use crate::error::message;
+use crate::connect::{self, ProtocolVersion};
+use crate::environment::Environment;
+use crate::odb::Odb;
+use crate::oid::{HashKind, Oid};
+use crate::pktline;
+use crate::refs::Refs;
+use crate::repository::Repository;
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchStatus {
+    NotMatched,
+    Matched,
+    UnadvertisedNotAllowed,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sought {
+    pub name: Vec<u8>,
+    pub oid: Oid,
+    pub status: MatchStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ref {
+    pub name: Vec<u8>,
+    pub oid: Oid,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    None,
+    BlobNone,
+    BlobLimit(u64),
+}
+
+impl Filter {
+    pub fn parse(spec: &[u8]) -> Result<Self> {
+        if spec == b"blob:none" {
+            return Ok(Self::BlobNone);
+        }
+        if let Some(value) = spec.strip_prefix(b"blob:limit=") {
+            if let Some(limit) = parse_ulong(value) {
+                return Ok(Self::BlobLimit(limit));
+            }
+            return Err(Error::fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _])));
+        }
+        if spec == b"auto"
+            || spec.starts_with(b"tree:")
+            || spec.starts_with(b"sparse:oid=")
+            || spec.starts_with(b"object:type=")
+            || spec.starts_with(b"combine:")
+        {
+            return Err(Error::unsupported(message([&"filter '" as _, &spec as _, &"'" as _])));
+        }
+        Err(Error::fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _])))
+    }
+
+    pub fn spec(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::None => None,
+            Self::BlobNone => Some(b"blob:none".to_vec()),
+            Self::BlobLimit(limit) => Some(format!("blob:limit={limit}").into_bytes()),
+        }
+    }
+
+    pub fn config_name(&self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::BlobNone => Some("blob:none"),
+            Self::BlobLimit(_) => Some("blob:limit"),
+        }
+    }
+
+    pub fn omits_blob(&self, size: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::BlobNone => true,
+            Self::BlobLimit(limit) => size >= *limit,
+        }
+    }
+}
+
+fn parse_ulong(text: &[u8]) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut at = 0;
+    while at < text.len() && text[at].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add(u64::from(text[at] - b'0'))?;
+        at += 1;
+    }
+    if at == 0 {
+        return None;
+    }
+    let rest = &text[at..];
+    if rest.is_empty() {
+        return Some(value);
+    }
+    if rest.len() == 1 {
+        match rest[0].to_ascii_lowercase() {
+            b'k' => return value.checked_mul(1024),
+            b'm' => return value.checked_mul(1024 * 1024),
+            b'g' => return value.checked_mul(1024 * 1024 * 1024),
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct Args {
+    pub uploadpack: Vec<u8>,
+    pub quiet: bool,
+    pub lock_pack: bool,
+    pub keep_pack: bool,
+    pub use_thin_pack: bool,
+    pub include_tag: bool,
+    pub fetch_all: bool,
+    pub stdin_refs: bool,
+    pub diag_url: bool,
+    pub verbose: bool,
+    pub depth: i64,
+    pub deepen_since: Option<Vec<u8>>,
+    pub deepen_not: Vec<Vec<u8>>,
+    pub deepen_relative: bool,
+    pub no_progress: bool,
+    pub stateless_rpc: bool,
+    pub pack_lockfiles: bool,
+    pub check_self_contained_and_connected: bool,
+    pub cloning: bool,
+    pub update_shallow: bool,
+    pub from_promisor: bool,
+    pub refetch: bool,
+    pub filter: Filter,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            uploadpack: b"git-upload-pack".to_vec(),
+            quiet: false,
+            lock_pack: false,
+            keep_pack: false,
+            use_thin_pack: false,
+            include_tag: false,
+            fetch_all: false,
+            stdin_refs: false,
+            diag_url: false,
+            verbose: false,
+            depth: 0,
+            deepen_since: None,
+            deepen_not: Vec::new(),
+            deepen_relative: false,
+            no_progress: false,
+            stateless_rpc: false,
+            pack_lockfiles: false,
+            check_self_contained_and_connected: false,
+            cloning: false,
+            update_shallow: false,
+            from_promisor: false,
+            refetch: false,
+            filter: Filter::None,
+        }
+    }
+}
+
+pub fn add_sought_entry(sought: &mut Vec<Sought>, hash: HashKind, name: &[u8]) {
+    let mut entry_name = name.to_vec();
+    let mut oid = Oid::null(hash);
+    let hex_len = hash.hex_len();
+    if let Some(head) = name.get(..hex_len)
+        && let Some(parsed) = Oid::from_hex(hash, head)
+    {
+        let rest = &name[hex_len..];
+        if rest.first() == Some(&b' ') {
+            entry_name = rest[1..].to_vec();
+            oid = parsed;
+        } else if rest.is_empty() {
+            oid = parsed;
+        }
+    }
+    sought.push(Sought { name: entry_name, oid, status: MatchStatus::NotMatched });
+}
+
+pub fn parse_sought_lines(sought: &mut Vec<Sought>, hash: HashKind, input: &[u8]) {
+    let mut at = 0;
+    while at < input.len() {
+        let end = input[at..].iter().position(|&byte| byte == b'\n').map_or(input.len(), |offset| at + offset);
+        add_sought_entry(sought, hash, &input[at..end]);
+        at = end + 1;
+    }
+}
+
+fn report_unmatched_refs(sought: &[Sought], err: &mut dyn Write) -> u8 {
+    let mut ret = 0u8;
+    for entry in sought {
+        match entry.status {
+            MatchStatus::Matched => continue,
+            MatchStatus::NotMatched => {
+                let _ = err.write_all(b"error: no such remote ref ");
+                let _ = err.write_all(&entry.name);
+                let _ = err.write_all(b"\n");
+                ret = 1;
+            }
+            MatchStatus::UnadvertisedNotAllowed => {
+                let _ = err.write_all(b"error: Server does not allow request for unadvertised object ");
+                let _ = err.write_all(&entry.name);
+                let _ = err.write_all(b"\n");
+                ret = 1;
+            }
+        }
+    }
+    ret
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    args: &Args,
+    environment: &Environment,
+    repository: &Repository,
+    directory: &Path,
+    dest: &[u8],
+    mut sought: Vec<Sought>,
+    out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    err: &mut dyn Write,
+) -> Result<u8> {
+    if args.diag_url {
+        let text = diag::diag_url(environment, &repository.config, dest)?;
+        out(&text)?;
+        return Ok(0);
+    }
+    if args.stateless_rpc {
+        return Err(Error::unsupported("--stateless-rpc"));
+    }
+    if args.deepen_since.is_some() {
+        return Err(Error::unsupported("--shallow-since"));
+    }
+    if !args.deepen_not.is_empty() {
+        return Err(Error::unsupported("--shallow-exclude"));
+    }
+    if args.deepen_relative {
+        return Err(Error::unsupported("--deepen-relative"));
+    }
+    if args.from_promisor {
+        return Err(Error::unsupported("--from-promisor"));
+    }
+    if args.update_shallow {
+        return Err(Error::unsupported("--update-shallow"));
+    }
+    let config: &Config = &repository.config;
+    let refs = Refs::open(repository)?;
+    let odb = Odb::open(repository, environment, directory, &refs)?;
+    let version_requested = connect::client_protocol_version(environment, config)?;
+    let mut link = link::Link::connect(environment, config, dest, &args.uploadpack, version_requested)?;
+    let outcome = {
+        let mut reader = pktline::Reader::new(&mut link, HashKind::Sha1);
+        reader.die_on_err = true;
+        (|| -> Result<client::FetchResult> {
+            let (version, mut caps) = client::discover_version(&mut reader)?;
+            let (remote_refs, server_shallow) = match version {
+                ProtocolVersion::V2 => (client::get_remote_refs_v2(&mut reader, &caps, &mut *err)?, Vec::new()),
+                _ => {
+                    let mut refs = Vec::new();
+                    let mut shallow = Vec::new();
+                    client::get_remote_heads(&mut reader, &mut caps, &mut refs, &mut shallow)?;
+                    (refs, shallow)
+                }
+            };
+            let hash = reader.hash;
+            let mut client = client::Client::new(
+                args,
+                environment,
+                config,
+                repository,
+                directory,
+                &refs,
+                &odb,
+                err,
+                caps,
+                hash,
+            )?;
+            client.fetch(&mut reader, version, remote_refs, &mut sought, server_shallow)
+        })()
+    };
+    let result = match outcome {
+        Ok(result) => result,
+        Err(error) => {
+            return Err(link.take_error().unwrap_or(error));
+        }
+    };
+    let mut ret = u8::from(result.fetched.is_empty());
+    if !result.lockfiles.is_empty() {
+        let mut line = b"lock ".to_vec();
+        line.extend_from_slice(&result.lockfiles[0]);
+        line.push(b'\n');
+        out(&line)?;
+        for extra in &result.lockfiles[1..] {
+            let _ = err.write_all(b"warning: Lockfile created but not reported: ");
+            let _ = err.write_all(extra);
+            let _ = err.write_all(b"\n");
+        }
+    }
+    if args.check_self_contained_and_connected && result.self_contained {
+        out(b"connectivity-ok\n")?;
+    }
+    if link.finish() != 0 {
+        return Ok(1);
+    }
+    ret |= report_unmatched_refs(&sought, err);
+    for reference in &result.fetched {
+        let mut line = format!("{} ", reference.oid).into_bytes();
+        line.extend_from_slice(&reference.name);
+        line.push(b'\n');
+        out(&line)?;
+    }
+    Ok(ret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_limits_follow_upstream() {
+        assert!(!Filter::None.omits_blob(0));
+        assert!(Filter::BlobNone.omits_blob(0));
+        assert!(Filter::BlobLimit(0).omits_blob(0));
+        assert!(!Filter::BlobLimit(5).omits_blob(4));
+        assert!(Filter::BlobLimit(5).omits_blob(5));
+    }
+
+    #[test]
+    fn sought_entries_split_oid_and_ref() {
+        let hash = HashKind::Sha1;
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let mut sought = Vec::new();
+        add_sought_entry(&mut sought, hash, format!("{oid} refs/heads/main").as_bytes());
+        assert_eq!(sought[0].name, b"refs/heads/main");
+        assert_eq!(sought[0].oid.to_string(), oid);
+        add_sought_entry(&mut sought, hash, oid.as_bytes());
+        assert_eq!(sought[1].name, oid.as_bytes());
+        assert_eq!(sought[1].oid.to_string(), oid);
+        add_sought_entry(&mut sought, hash, b"0123456789abcdef0123456789abcdef0123456x");
+        assert!(sought[2].oid.is_null());
+        add_sought_entry(&mut sought, hash, b"refs/heads/main");
+        assert!(sought[3].oid.is_null());
+    }
+}

@@ -630,6 +630,7 @@ fn local_refs(service: &LocalService, version: ProtocolVersion, options: &LsRefs
 }
 
 /// A chosen transport, ready to list a remote's refs. Upstream `struct transport`.
+#[derive(Debug)]
 pub struct Transport {
     environment: Environment,
     config: Config,

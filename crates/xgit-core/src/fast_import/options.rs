@@ -47,6 +47,7 @@ pub(crate) enum Whenspec {
     Now,
 }
 
+#[derive(Debug)]
 pub struct Options {
     pub(crate) max_depth: u64,
     pub(crate) max_packsize: u64,

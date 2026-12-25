@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::advice::{Advice, Topic};
 use crate::ctype;
 use crate::environment::Environment;
-use crate::error::errno_text;
+use crate::error::{errno_text, message};
 use crate::odb::{Commit, Notices};
 use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
@@ -93,8 +93,12 @@ fn read_grafts(context: &Context<'_>, path: &Path, loaded: &mut Loaded) -> Resul
             return Ok(());
         }
         Err(error) => {
-            let text = format!("unable to open '{}': {}", path.display(), errno_text(&error));
-            context.notices.warning(text);
+            context.notices.warning(message([
+                &"unable to open '" as _,
+                &path as _,
+                &"': " as _,
+                &errno_text(&error) as _,
+            ]));
             return Ok(());
         }
     };

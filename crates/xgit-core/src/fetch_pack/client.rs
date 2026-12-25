@@ -1,0 +1,1651 @@
+//! The asking half of fetch-pack: reading an advertisement, choosing refs, negotiating
+//! common commits and receiving the pack.
+//!
+//! Ported from upstream `fetch-pack.c`, the client side of `connect.c`, and the
+//! `get_remote_refs` / `process_ack` paths of protocol v2.
+
+use std::collections::{BinaryHeap, HashSet};
+use std::io::{Read, Write};
+use std::path::Path;
+
+use crate::config::Config;
+use crate::connect::ProtocolVersion;
+use crate::environment::Environment;
+use crate::error::message;
+use crate::negotiator::{self, Negotiator};
+use crate::object::ObjectKind;
+use crate::odb::{Odb, Tag};
+use crate::oid::{HashKind, Oid};
+use crate::pktline::{self, ReadStatus};
+use crate::refname::{self, RefNameOptions};
+use crate::refs::Refs;
+use crate::repository::Repository;
+use crate::tree;
+use crate::{Error, Result};
+
+use super::link::Transport;
+use super::receive;
+use super::shallow::ClientShallow;
+use super::{Args, Filter, MatchStatus, Ref, Sought};
+
+const ALLOW_TIP_SHA1: u8 = 0x01;
+const ALLOW_REACHABLE_SHA1: u8 = 0x02;
+const MAX_IN_VAIN: i64 = 256;
+const INITIAL_FLUSH: i64 = 16;
+const PIPESAFE_FLUSH: i64 = 32;
+const LARGE_FLUSH: i64 = 16384;
+
+#[derive(Clone, Debug, Default)]
+pub struct Caps {
+    v1: Vec<u8>,
+    v2: Vec<Vec<u8>>,
+}
+
+fn feature_tokens(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    list.split(|&byte| byte == b' ' || byte == b'\t' || byte == b'\n').filter(|token| !token.is_empty())
+}
+
+/// Upstream `parse_feature_value`.
+fn feature_value<'a>(list: &'a [u8], feature: &[u8]) -> Option<&'a [u8]> {
+    for token in feature_tokens(list) {
+        if token == feature {
+            return Some(&[]);
+        }
+        if let Some(value) = token.strip_prefix(feature).and_then(|rest| rest.strip_prefix(b"=")) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+impl Caps {
+    pub fn supports(&self, feature: &[u8]) -> bool {
+        feature_value(&self.v1, feature).is_some()
+    }
+
+    pub fn value(&self, feature: &[u8]) -> Option<&[u8]> {
+        feature_value(&self.v1, feature)
+    }
+
+    pub fn v2_supports(&self, name: &[u8]) -> bool {
+        self.v2.iter().any(|line| {
+            line.strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'='))
+        })
+    }
+
+    pub fn v2_value(&self, name: &[u8]) -> Option<&[u8]> {
+        self.v2.iter().find_map(|line| line.strip_prefix(name)?.strip_prefix(b"="))
+    }
+
+    pub fn supports_feature(&self, capability: &[u8], feature: &[u8]) -> bool {
+        for line in &self.v2 {
+            if let Some(rest) = line.strip_prefix(capability) {
+                if rest.is_empty() || rest.first() == Some(&b'=') {
+                    let value = rest.strip_prefix(b"=").unwrap_or(rest);
+                    if feature_value(value, feature).is_some() {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+        false
+    }
+
+    fn supports_hash(&self, hash: HashKind) -> bool {
+        match self.value(b"object-format") {
+            Some(name) => name == hash.name().as_bytes(),
+            None => hash == HashKind::Sha1,
+        }
+    }
+}
+
+fn parse_hex_oid(hash: HashKind, text: &[u8]) -> Option<(Oid, &[u8])> {
+    let hex_len = hash.hex_len();
+    let (head, rest) = text.split_at_checked(hex_len)?;
+    Some((Oid::from_hex(hash, head)?, rest))
+}
+
+pub fn discover_version<R: Read>(reader: &mut pktline::Reader<R>) -> Result<(ProtocolVersion, Caps)> {
+    let first = reader.peek()?;
+    let version = match first {
+        ReadStatus::Eof => {
+            return Err(Error::fatal(
+                "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.",
+            ));
+        }
+        ReadStatus::Flush | ReadStatus::Delim | ReadStatus::ResponseEnd => ProtocolVersion::V0,
+        ReadStatus::Normal(line) => match line.strip_prefix(b"version ") {
+            Some(b"1") => ProtocolVersion::V1,
+            Some(b"2") => ProtocolVersion::V2,
+            Some(b"0") => return Err(Error::fatal("protocol error: server explicitly said version 0")),
+            Some(_) => return Err(Error::fatal("server is speaking an unknown protocol")),
+            None => ProtocolVersion::V0,
+        },
+    };
+    let mut caps = Caps::default();
+    match version {
+        ProtocolVersion::V2 => loop {
+            match reader.read()? {
+                ReadStatus::Normal(line) => caps.v2.push(line),
+                ReadStatus::Flush => break,
+                _ => return Err(Error::fatal("expected flush after capabilities")),
+            }
+        },
+        ProtocolVersion::V1 => {
+            let _ = reader.read()?;
+        }
+        ProtocolVersion::V0 => {}
+    }
+    Ok((version, caps))
+}
+
+fn is_dummy_ref(line: &[u8], hash: HashKind) -> bool {
+    let Some((oid, rest)) = parse_hex_oid(hash, line) else { return false };
+    if oid.is_null() && rest == b" capabilities^{}" { return true; }
+    if rest.first() != Some(&b' ') {
+        return false;
+    }
+    oid.is_null() && &rest[1..] == b"capabilities^{}"
+}
+
+pub fn get_remote_heads<R: Read>(
+    reader: &mut pktline::Reader<R>,
+    caps: &mut Caps,
+    refs: &mut Vec<Ref>,
+    shallow: &mut Vec<Oid>,
+) -> Result<()> {
+    let mut first = true;
+    loop {
+        match reader.read()? {
+            ReadStatus::Normal(data) => {
+                let mut line = data.as_slice();
+                if first {
+                    first = false;
+                    let mut hash = HashKind::Sha1;
+                    if let Some(nul) = line.iter().position(|&byte| byte == 0) {
+                        caps.v1 = line[nul + 1..].to_vec();
+                        if let Some(name) = feature_value(&caps.v1, b"object-format")
+                            && let Some(kind) = HashKind::from_name(name)
+                        {
+                            hash = kind;
+                        }
+                        line = &line[..nul];
+                    }
+                    reader.hash = hash;
+                    if is_dummy_ref(line, hash) {
+                        continue;
+                    }
+                }
+                let hash = reader.hash;
+                if let Some(arg) = line.strip_prefix(b"shallow ") {
+                    let Some(head) = arg.get(..hash.hex_len()) else {
+                        return Err(Error::fatal(message([
+                            &"protocol error: expected shallow sha-1, got '" as _,
+                            &arg as _,
+                            &"'" as _,
+                        ])));
+                    };
+                    let Some(oid) = Oid::from_hex(hash, head) else {
+                        return Err(Error::fatal(message([
+                            &"protocol error: expected shallow sha-1, got '" as _,
+                            &arg as _,
+                            &"'" as _,
+                        ])));
+                    };
+                    if !shallow.contains(&oid) {
+                        shallow.push(oid);
+                    }
+                    continue;
+                }
+                if let Some((oid, rest)) = parse_hex_oid(hash, line)
+                    && rest.first() == Some(&b' ')
+                {
+                    let name = &rest[1..];
+                    if name == b".have" || name == b"capabilities^{}" {
+                        if name == b"capabilities^{}" {
+                            return Err(Error::fatal("protocol error: unexpected capabilities^{}"));
+                        }
+                        continue;
+                    }
+                    refs.push(Ref { name: name.to_vec(), oid });
+                    continue;
+                }
+                let shown = match line.iter().position(|&byte| byte == 0) {
+                    Some(nul) => &line[..nul],
+                    None => line,
+                };
+                return Err(Error::fatal(message([
+                    &"protocol error: unexpected '" as _,
+                    &shown as _,
+                    &"'" as _,
+                ])));
+            }
+            ReadStatus::Flush => break,
+            ReadStatus::Delim | ReadStatus::ResponseEnd => return Err(Error::fatal("invalid packet")),
+            ReadStatus::Eof => return Err(Error::fatal("the remote end hung up upon initial contact")),
+        }
+    }
+    Ok(())
+}
+
+fn write_flush_to<W: Write>(out: &mut W) -> Result<()> {
+    pktline::write_flush(out).map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))
+}
+
+fn push_line(buffer: &mut Vec<u8>, line: &[u8]) {
+    let mut with_newline = line.to_vec();
+    with_newline.push(b'\n');
+    let _ = pktline::write(buffer, &with_newline);
+}
+
+fn push_flush(buffer: &mut Vec<u8>) {
+    buffer.extend_from_slice(b"0000");
+}
+
+fn push_delim(buffer: &mut Vec<u8>) {
+    buffer.extend_from_slice(b"0001");
+}
+
+fn send_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
+    out.write_all(buffer).map_err(|error| Error::fatal(format!("unable to write to remote: {}", crate::error::errno_text(&error))))
+}
+
+fn split_sections(line: &[u8]) -> Vec<&[u8]> {
+    line.split(|&byte| byte == b' ').collect()
+}
+
+pub fn get_remote_refs_v2<R: Read + Write>(
+    reader: &mut pktline::Reader<R>,
+    caps: &Caps,
+    err: &mut dyn Write,
+) -> Result<Vec<Ref>> {
+    if !caps.v2_supports(b"ls-refs") {
+        return Err(Error::fatal("server doesn't support 'ls-refs'"));
+    }
+    let mut request = Vec::new();
+    push_line(&mut request, b"command=ls-refs");
+    if caps.v2_supports(b"agent") {
+        push_line(&mut request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
+    }
+    if let Some(name) = caps.v2_value(b"object-format") {
+        let Some(kind) = HashKind::from_name(name) else {
+            return Err(Error::fatal(message([
+                &"unknown object format '" as _,
+                &name as _,
+                &"' specified by server" as _,
+            ])));
+        };
+        reader.hash = kind;
+        push_line(&mut request, format!("object-format={}", kind.name()).as_bytes());
+    } else {
+        reader.hash = HashKind::Sha1;
+    }
+    push_delim(&mut request);
+    push_line(&mut request, b"peel");
+    push_line(&mut request, b"symrefs");
+    if caps.supports_feature(b"ls-refs", b"unborn") {
+        push_line(&mut request, b"unborn");
+    }
+    push_flush(&mut request);
+    send_request(reader.input_mut(), &request)?;
+
+    let mut refs = Vec::new();
+    loop {
+        match reader.read()? {
+            ReadStatus::Normal(line) => {
+                let sections = split_sections(&line);
+                if sections.len() < 2 {
+                    return Err(Error::fatal(message([
+                        &"invalid ls-refs response: " as _,
+                        &line as _,
+                    ])));
+                }
+                if sections[0] == b"unborn" {
+                    continue;
+                }
+                let Some((oid, rest)) = parse_hex_oid(reader.hash, sections[0]) else {
+                    return Err(Error::fatal(message([
+                        &"invalid ls-refs response: " as _,
+                        &line as _,
+                    ])));
+                };
+                if !rest.is_empty() {
+                    return Err(Error::fatal(message([
+                        &"invalid ls-refs response: " as _,
+                        &line as _,
+                    ])));
+                }
+                let name = sections[1];
+                let options = RefNameOptions { allow_onelevel: true, refspec_pattern: false };
+                if !refname::check_refname_format(name, options) {
+                    let _ = err.write_all(
+                        &message([
+                            &"warning: remote advertised invalid ref name '" as _,
+                            &name as _,
+                            &"', ignoring\n" as _,
+                        ]),
+                    );
+                    continue;
+                }
+                refs.push(Ref { name: name.to_vec(), oid });
+                for argument in &sections[2..] {
+                    if let Some(target) = argument.strip_prefix(b"symref-target:")
+                        && !refname::check_refname_format(target, RefNameOptions::default())
+                    {
+                        let _ = err.write_all(&message([
+                            &"warning: remote advertised invalid symref-target '" as _,
+                            &target as _,
+                            &"', ignoring\n" as _,
+                        ]));
+                    }
+                    if let Some(peeled) = argument.strip_prefix(b"peeled:") {
+                        let Some((peeled_oid, rest)) = parse_hex_oid(reader.hash, peeled) else {
+                            return Err(Error::fatal(message([
+                                &"invalid ls-refs response: " as _,
+                                &line as _,
+                            ])));
+                        };
+                        if !rest.is_empty() {
+                            return Err(Error::fatal(message([
+                                &"invalid ls-refs response: " as _,
+                                &line as _,
+                            ])));
+                        }
+                        let mut peeled_name = name.to_vec();
+                        peeled_name.extend_from_slice(b"^{}");
+                        refs.push(Ref { name: peeled_name, oid: peeled_oid });
+                    }
+                }
+            }
+            ReadStatus::Flush => break,
+            _ => return Err(Error::fatal("expected flush after ref listing")),
+        }
+    }
+    Ok(refs)
+}
+
+pub struct Client<'a> {
+    pub args: &'a Args,
+    pub environment: &'a Environment,
+    pub config: &'a Config,
+    pub repository: &'a Repository,
+    pub directory: &'a Path,
+    pub refs: &'a Refs,
+    pub odb: &'a Odb,
+    pub err: &'a mut dyn Write,
+    pub caps: Caps,
+    pub hash: HashKind,
+    pub client_hash: HashKind,
+    pub shallow: ClientShallow,
+    pub complete: HashSet<Oid>,
+    multi_ack: u8,
+    no_done: bool,
+    use_sideband: usize,
+    allow_unadvertised: u8,
+    server_supports_filtering: bool,
+    agent_supported: bool,
+    prefer_ofs_delta: bool,
+    deepen_since_ok: bool,
+    deepen_not_ok: bool,
+    deepen: bool,
+    use_thin_pack: bool,
+    no_progress: bool,
+    include_tag: bool,
+    recent_sequence: u64,
+}
+
+pub struct FetchResult {
+    pub fetched: Vec<Ref>,
+    pub lockfiles: Vec<Vec<u8>>,
+    pub self_contained: bool,
+}
+
+impl<'a> Client<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        args: &'a Args,
+        environment: &'a Environment,
+        config: &'a Config,
+        repository: &'a Repository,
+        directory: &'a Path,
+        refs: &'a Refs,
+        odb: &'a Odb,
+        err: &'a mut dyn Write,
+        caps: Caps,
+        hash: HashKind,
+    ) -> Result<Self> {
+        let client_hash = repository.format.hash;
+        let shallow = ClientShallow::load(repository, client_hash)?;
+        Ok(Self {
+            args,
+            environment,
+            config,
+            repository,
+            directory,
+            refs,
+            odb,
+            err,
+            caps,
+            hash,
+            client_hash,
+            shallow,
+            complete: HashSet::new(),
+            multi_ack: 0,
+            no_done: false,
+            use_sideband: 0,
+            allow_unadvertised: 0,
+            server_supports_filtering: false,
+            agent_supported: false,
+            prefer_ofs_delta: true,
+            deepen_since_ok: false,
+            deepen_not_ok: false,
+            deepen: false,
+            use_thin_pack: args.use_thin_pack,
+            no_progress: args.no_progress,
+            include_tag: args.include_tag,
+            recent_sequence: 0,
+        })
+    }
+
+    fn verbose(&mut self, text: &[u8]) {
+        if self.args.verbose {
+            let _ = self.err.write_all(text);
+            let _ = self.err.write_all(b"\n");
+        }
+    }
+
+    fn warning(&mut self, text: &[u8]) {
+        let _ = self.err.write_all(b"warning: ");
+        let _ = self.err.write_all(text);
+        let _ = self.err.write_all(b"\n");
+    }
+
+    fn object_exists(&self, oid: &Oid) -> Result<bool> {
+        self.odb.exists(oid).map_err(Error::from)
+    }
+
+    fn read_object(&self, oid: &Oid) -> Result<Option<crate::odb::Object>> {
+        self.odb.read(oid).map_err(Error::from)
+    }
+
+    fn deref_commit(&mut self, oid: &Oid, mark_tags: bool) -> Result<Option<Oid>> {
+        let mut current = *oid;
+        let mut expected: Option<ObjectKind> = None;
+        for _ in 0..100 {
+            let Some(object) = self.read_object(&current)? else { return Ok(None) };
+            if let Some(kind) = expected
+                && kind != object.kind
+            {
+                return Ok(None);
+            }
+            match object.kind {
+                ObjectKind::Tag => {
+                    let Some(tag) = Tag::parse(&current, &object.data)? else { return Ok(None) };
+                    if mark_tags {
+                        self.complete.insert(current);
+                    }
+                    expected = Some(tag.kind);
+                    current = tag.target;
+                }
+                ObjectKind::Commit => {
+                    if self.odb.commit(&current).map_err(Error::from)?.is_none() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(current));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn mark_complete(&mut self, oid: &Oid, mark_tags: bool, queue: &mut BinaryHeap<Recent>) -> Result<()> {
+        let Some(commit) = self.deref_commit(oid, mark_tags)? else { return Ok(()) };
+        if self.complete.insert(commit) {
+            let date = self.odb.commit(&commit).map_err(Error::from)?.map_or(0, |headers| headers.date);
+            self.recent_sequence += 1;
+            queue.push(Recent { date, sequence: self.recent_sequence, oid: commit });
+        }
+        Ok(())
+    }
+
+    fn mark_recent(&mut self, cutoff: i64, queue: &mut BinaryHeap<Recent>) -> Result<()> {
+        while let Some(top) = queue.peek().copied() {
+            if top.date < cutoff {
+                break;
+            }
+            let item = queue.pop().ok_or_else(|| Error::fatal("empty queue"))?;
+            let Some(headers) = self.odb.commit(&item.oid).map_err(Error::from)? else { continue };
+            for parent in headers.parents {
+                if self.complete.contains(&parent) {
+                    continue;
+                }
+                let Some(parent_headers) = self.odb.commit(&parent).map_err(Error::from)? else { continue };
+                self.complete.insert(parent);
+                self.recent_sequence += 1;
+                queue.push(Recent { date: parent_headers.date, sequence: self.recent_sequence, oid: parent });
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_complete_and_common_ref(&mut self, negotiator: &mut Negotiator<'_>, refs: &[Ref]) -> Result<()> {
+        if self.args.refetch {
+            return Ok(());
+        }
+        let mut cutoff: i64 = 0;
+        for r in refs {
+            let Some(object) = self.read_object(&r.oid)? else { continue };
+            if object.kind != ObjectKind::Commit {
+                continue;
+            }
+            let Ok(headers) = crate::commit_object::Headers::parse(&r.oid, &object.data) else { continue };
+            if cutoff == 0 || cutoff < headers.date {
+                cutoff = headers.date;
+            }
+        }
+        if !self.deepen {
+            let local: Vec<Oid> = self.refs.list(b"refs/")?.into_iter().map(|reference| reference.oid).collect();
+            let mut queue = BinaryHeap::new();
+            for oid in local {
+                self.mark_complete(&oid, true, &mut queue)?;
+            }
+            if cutoff != 0 {
+                self.mark_recent(cutoff, &mut queue)?;
+            }
+        }
+        for r in refs {
+            if let Some(commit) = self.deref_commit(&r.oid, false)?
+                && self.complete.contains(&commit)
+            {
+                negotiator.known_common(commit);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_unmatched_ref(&self, sought: &Sought) -> bool {
+        if sought.status != MatchStatus::NotMatched {
+            return false;
+        }
+        let hex_len = self.client_hash.hex_len();
+        if sought.name.len() != hex_len {
+            return false;
+        }
+        Oid::from_hex(self.client_hash, &sought.name) == Some(sought.oid)
+    }
+
+    fn filter_refs(&mut self, refs: &mut Vec<Ref>, sought: &mut [Sought]) -> Result<()> {
+        let strict = (self.allow_unadvertised & (ALLOW_TIP_SHA1 | ALLOW_REACHABLE_SHA1)) == 0;
+        let options = RefNameOptions { allow_onelevel: false, refspec_pattern: false };
+        let mut newlist: Vec<Ref> = Vec::new();
+        let mut unmatched: Vec<Ref> = Vec::new();
+        let mut i = 0;
+        for reference in refs.drain(..) {
+            let mut keep = false;
+            if reference.name.starts_with(b"refs/") && !refname::check_refname_format(&reference.name, options) {
+                continue;
+            }
+            while i < sought.len() {
+                let cmp = reference.name.as_slice().cmp(sought[i].name.as_slice());
+                if cmp.is_lt() {
+                    break;
+                } else if cmp.is_eq() {
+                    keep = true;
+                    sought[i].status = MatchStatus::Matched;
+                }
+                i += 1;
+            }
+            if !keep
+                && self.args.fetch_all
+                && (!self.deepen || !reference.name.starts_with(b"refs/tags/"))
+            {
+                keep = true;
+            }
+            if keep {
+                newlist.push(reference);
+            } else {
+                unmatched.push(reference);
+            }
+        }
+        let unmatched_sought = sought.iter().any(|entry| self.is_unmatched_ref(entry));
+        let mut tips: HashSet<Oid> = HashSet::new();
+        if strict && unmatched_sought {
+            for reference in &unmatched {
+                tips.insert(reference.oid);
+            }
+            for reference in &newlist {
+                tips.insert(reference.oid);
+            }
+        }
+        for entry in sought.iter_mut() {
+            if !self.is_unmatched_ref(entry) {
+                continue;
+            }
+            if !strict || tips.contains(&entry.oid) {
+                entry.status = MatchStatus::Matched;
+                newlist.push(Ref { name: entry.name.clone(), oid: entry.oid });
+            } else {
+                entry.status = MatchStatus::UnadvertisedNotAllowed;
+            }
+        }
+        *refs = newlist;
+        Ok(())
+    }
+
+    fn everything_local(&mut self, refs: &[Ref]) -> Result<bool> {
+        let mut retval = true;
+        for reference in refs {
+            let mut text = Vec::new();
+            if !self.complete.contains(&reference.oid) {
+                retval = false;
+                text.extend_from_slice(format!("want {} (", reference.oid).as_bytes());
+            } else {
+                text.extend_from_slice(format!("already have {} (", reference.oid).as_bytes());
+            }
+            text.extend_from_slice(&reference.name);
+            text.push(b')');
+            self.verbose(&text);
+        }
+        Ok(retval)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Recent {
+    date: i64,
+    sequence: u64,
+    oid: Oid,
+}
+
+impl Ord for Recent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.date
+            .cmp(&other.date)
+            .then_with(|| other.sequence.cmp(&self.sequence))
+            .then_with(|| self.oid.cmp(&other.oid))
+    }
+}
+
+impl PartialOrd for Recent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn remove_duplicates_in_refs(sought: &mut Vec<Sought>) {
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    sought.retain(|entry| seen.insert(entry.name.clone()));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ack {
+    Nak,
+    Single,
+    Continue,
+    Common,
+    Ready,
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+fn get_ack<R: Read>(reader: &mut pktline::Reader<R>, hash: HashKind) -> Result<(Ack, Oid)> {
+    match reader.read()? {
+        ReadStatus::Normal(line) => {
+            if line == b"NAK" {
+                return Ok((Ack::Nak, Oid::null(hash)));
+            }
+            if let Some(arg) = line.strip_prefix(b"ACK ")
+                && let Some((oid, rest)) = parse_hex_oid(hash, arg)
+            {
+                let kind = if rest.is_empty() {
+                    Ack::Single
+                } else if contains_bytes(rest, b"continue") {
+                    Ack::Continue
+                } else if contains_bytes(rest, b"common") {
+                    Ack::Common
+                } else if contains_bytes(rest, b"ready") {
+                    Ack::Ready
+                } else {
+                    Ack::Single
+                };
+                return Ok((kind, oid));
+            }
+            Err(Error::fatal(message([
+                &"git fetch-pack: expected ACK/NAK, got '" as _,
+                &line as _,
+                &"'" as _,
+            ])))
+        }
+        _ => Err(Error::fatal("git fetch-pack: expected ACK/NAK, got a flush packet")),
+    }
+}
+
+fn next_flush(stateless_rpc: bool, count: i64) -> i64 {
+    if stateless_rpc {
+        if count < LARGE_FLUSH {
+            count << 1
+        } else {
+            count * 11 / 10
+        }
+    } else if count < PIPESAFE_FLUSH {
+        count << 1
+    } else {
+        count + PIPESAFE_FLUSH
+    }
+}
+
+impl Client<'_> {
+    pub fn fetch<R: Transport>(
+        &mut self,
+        reader: &mut pktline::Reader<R>,
+        version: ProtocolVersion,
+        remote_refs: Vec<Ref>,
+        sought: &mut Vec<Sought>,
+        server_shallow: Vec<Oid>,
+    ) -> Result<FetchResult> {
+        if !sought.is_empty() {
+            remove_duplicates_in_refs(sought);
+        }
+        if version != ProtocolVersion::V2 && remote_refs.is_empty() {
+            write_flush_to(reader.input_mut())?;
+            return Err(Error::fatal("no matching remote head"));
+        }
+        let mut lockfiles = Vec::new();
+        let (fetched, self_contained) = if version == ProtocolVersion::V2 {
+            let (fetched, self_contained) = self.do_fetch_pack_v2(reader, remote_refs, sought, &mut lockfiles)?;
+            (fetched, self_contained)
+        } else {
+            let (fetched, self_contained) =
+                self.do_fetch_pack(reader, remote_refs, sought, &server_shallow, &mut lockfiles)?;
+            (fetched, self_contained)
+        };
+        self.odb.look_for_new_packs().map_err(Error::from)?;
+        if !self.args.cloning && self.deepen && !self.check_connected(&fetched)? {
+            self.shallow.rollback();
+            return Err(Error::failed("remote did not send all necessary objects"));
+        }
+        if self.deepen {
+            self.shallow.update()?;
+        }
+        Ok(FetchResult { fetched, lockfiles, self_contained })
+    }
+
+    fn v0_capabilities(&mut self) -> Result<()> {
+        if let Some(agent) = self.caps.value(b"agent").map(<[u8]>::to_vec) {
+            self.agent_supported = true;
+            if !agent.is_empty() {
+                let mut text = b"Server version is ".to_vec();
+                text.extend_from_slice(&agent);
+                self.verbose(&text);
+            }
+        }
+        if self.caps.supports(b"shallow") {
+            self.verbose(b"Server supports shallow");
+        } else if self.args.depth > 0 || !self.shallow.is_empty() {
+            return Err(Error::fatal("Server does not support shallow clients"));
+        }
+        if self.args.depth > 0 || self.args.deepen_since.is_some() || !self.args.deepen_not.is_empty() {
+            self.deepen = true;
+        }
+        if self.caps.supports(b"multi_ack_detailed") {
+            self.verbose(b"Server supports multi_ack_detailed");
+            self.multi_ack = 2;
+            if self.caps.supports(b"no-done") {
+                self.verbose(b"Server supports no-done");
+                if self.args.stateless_rpc {
+                    self.no_done = true;
+                }
+            }
+        } else if self.caps.supports(b"multi_ack") {
+            self.verbose(b"Server supports multi_ack");
+            self.multi_ack = 1;
+        }
+        if self.caps.supports(b"side-band-64k") {
+            self.verbose(b"Server supports side-band-64k");
+            self.use_sideband = 2;
+        } else if self.caps.supports(b"side-band") {
+            self.verbose(b"Server supports side-band");
+            self.use_sideband = 1;
+        }
+        if self.caps.supports(b"allow-tip-sha1-in-want") {
+            self.verbose(b"Server supports allow-tip-sha1-in-want");
+            self.allow_unadvertised |= ALLOW_TIP_SHA1;
+        }
+        if self.caps.supports(b"allow-reachable-sha1-in-want") {
+            self.verbose(b"Server supports allow-reachable-sha1-in-want");
+            self.allow_unadvertised |= ALLOW_REACHABLE_SHA1;
+        }
+        if self.caps.supports(b"thin-pack") {
+            self.verbose(b"Server supports thin-pack");
+        } else {
+            self.use_thin_pack = false;
+        }
+        if self.caps.supports(b"no-progress") {
+            self.verbose(b"Server supports no-progress");
+        } else {
+            self.no_progress = false;
+        }
+        if self.caps.supports(b"include-tag") {
+            self.verbose(b"Server supports include-tag");
+        } else {
+            self.include_tag = false;
+        }
+        if self.caps.supports(b"ofs-delta") {
+            self.verbose(b"Server supports ofs-delta");
+        } else {
+            self.prefer_ofs_delta = false;
+        }
+        if self.caps.supports(b"filter") {
+            self.server_supports_filtering = true;
+            self.verbose(b"Server supports filter");
+        } else if self.args.filter != Filter::None {
+            self.warning(b"filtering not recognized by server, ignoring");
+        }
+        if self.caps.supports(b"deepen-since") {
+            self.verbose(b"Server supports deepen-since");
+            self.deepen_since_ok = true;
+        } else if self.args.deepen_since.is_some() {
+            return Err(Error::fatal("Server does not support --shallow-since"));
+        }
+        if self.caps.supports(b"deepen-not") {
+            self.verbose(b"Server supports deepen-not");
+            self.deepen_not_ok = true;
+        } else if !self.args.deepen_not.is_empty() {
+            return Err(Error::fatal("Server does not support --shallow-exclude"));
+        }
+        if self.caps.supports(b"deepen-relative") {
+            self.verbose(b"Server supports deepen-relative");
+        } else if self.args.deepen_relative {
+            return Err(Error::fatal("Server does not support --deepen"));
+        }
+        if !self.caps.supports_hash(self.client_hash) {
+            return Err(Error::fatal("Server does not support this repository's object format"));
+        }
+        Ok(())
+    }
+
+    fn do_fetch_pack<R: Transport>(
+        &mut self,
+        reader: &mut pktline::Reader<R>,
+        mut remote_refs: Vec<Ref>,
+        sought: &mut [Sought],
+        server_shallow: &[Oid],
+        lockfiles: &mut Vec<Vec<u8>>,
+    ) -> Result<(Vec<Ref>, bool)> {
+        self.v0_capabilities()?;
+        if !server_shallow.is_empty() && !self.deepen {
+            return Err(Error::unsupported("fetching from a shallow repository"));
+        }
+        let mut negotiator = if self.args.refetch {
+            Negotiator::noop()
+        } else {
+            Negotiator::new(self.odb, negotiator::algorithm(self.config)?)
+        };
+        for oid in self.shallow.oids().copied().collect::<Vec<_>>() {
+            negotiator.register_shallow(oid);
+        }
+        remote_refs.sort_by(|left, right| left.name.cmp(&right.name));
+        sought.sort_by(|left, right| left.name.cmp(&right.name));
+        self.mark_complete_and_common_ref(&mut negotiator, &remote_refs)?;
+        self.filter_refs(&mut remote_refs, sought)?;
+        let mut self_contained = false;
+        if !self.args.refetch && self.everything_local(&remote_refs)? {
+            write_flush_to(reader.input_mut())?;
+        } else {
+            let outcome = self.find_common(&mut negotiator, reader, &remote_refs)?;
+            if outcome < 0 && !self.args.keep_pack {
+                self.warning(b"no common commits");
+            }
+            if self.deepen {
+                self.shallow.setup_alternate()?;
+            }
+            self_contained = self.get_pack(reader, lockfiles)?;
+        }
+        Ok((remote_refs, self_contained))
+    }
+
+    fn send_filter(&mut self, request: &mut Vec<u8>, server_supports_filter: bool) -> Result<()> {
+        if let Some(spec) = self.args.filter.spec() {
+            if server_supports_filter {
+                self.verbose(b"Server supports filter");
+                let mut line = b"filter ".to_vec();
+                line.extend_from_slice(&spec);
+                push_line(request, &line);
+                if let Some(id) = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository)) {
+                    crate::trace2::data("fetch", Some(id), "filter/effective", &spec);
+                }
+            } else {
+                self.warning(b"filtering not recognized by server, ignoring");
+                if let Some(id) = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository)) {
+                    crate::trace2::data("fetch", Some(id), "filter/unsupported", &spec);
+                }
+            }
+        } else if let Some(id) = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository)) {
+            crate::trace2::data("fetch", Some(id), "filter/none", b"");
+        }
+        Ok(())
+    }
+
+    fn mark_tips(&mut self, negotiator: &mut Negotiator<'_>) -> Result<()> {
+        let local: Vec<Oid> = self.refs.list(b"refs/")?.into_iter().map(|reference| reference.oid).collect();
+        for oid in local {
+            if let Some(commit) = self.deref_commit(&oid, false)? {
+                negotiator.add_tip(commit);
+            }
+        }
+        Ok(())
+    }
+
+    fn find_common<R: Transport>(
+        &mut self,
+        negotiator: &mut Negotiator<'_>,
+        reader: &mut pktline::Reader<R>,
+        refs: &[Ref],
+    ) -> Result<i32> {
+        let advertise_sid = self.config.flag("transfer.advertisesid")?.unwrap_or(false);
+        if self.args.stateless_rpc && self.multi_ack == 1 {
+            return Err(Error::fatal("the option '--stateless-rpc' requires 'multi_ack_detailed'"));
+        }
+        self.mark_tips(negotiator)?;
+        let mut request: Vec<u8> = Vec::new();
+        let mut fetching = 0usize;
+        for reference in refs {
+            if !self.args.refetch && self.complete.contains(&reference.oid) {
+                continue;
+            }
+            if fetching == 0 {
+                let mut caps = String::new();
+                if self.multi_ack == 2 {
+                    caps.push_str(" multi_ack_detailed");
+                }
+                if self.multi_ack == 1 {
+                    caps.push_str(" multi_ack");
+                }
+                if self.no_done {
+                    caps.push_str(" no-done");
+                }
+                if self.use_sideband == 2 {
+                    caps.push_str(" side-band-64k");
+                } else if self.use_sideband == 1 {
+                    caps.push_str(" side-band");
+                }
+                if self.args.deepen_relative {
+                    caps.push_str(" deepen-relative");
+                }
+                if self.use_thin_pack {
+                    caps.push_str(" thin-pack");
+                }
+                if self.no_progress {
+                    caps.push_str(" no-progress");
+                }
+                if self.include_tag {
+                    caps.push_str(" include-tag");
+                }
+                if self.prefer_ofs_delta {
+                    caps.push_str(" ofs-delta");
+                }
+                if self.deepen_since_ok {
+                    caps.push_str(" deepen-since");
+                }
+                if self.deepen_not_ok {
+                    caps.push_str(" deepen-not");
+                }
+                if self.agent_supported {
+                    caps.push_str(&format!(" agent=git/{}", crate::COMPATIBLE_WITH));
+                }
+                if advertise_sid && self.caps.supports(b"session-id") {
+                    caps.push_str(" session-id=00000000000000000000000000000000");
+                }
+                if self.args.filter != Filter::None {
+                    caps.push_str(" filter");
+                }
+                let mut line = format!("want {}", reference.oid).into_bytes();
+                line.extend_from_slice(caps.as_bytes());
+                push_line(&mut request, &line);
+            } else {
+                push_line(&mut request, format!("want {}", reference.oid).as_bytes());
+            }
+            fetching += 1;
+        }
+        if fetching == 0 {
+            write_flush_to(reader.input_mut())?;
+            return Ok(1);
+        }
+        for oid in self.shallow.oids().copied().collect::<Vec<_>>() {
+            push_line(&mut request, format!("shallow {oid}").as_bytes());
+        }
+        if self.args.depth > 0 {
+            push_line(&mut request, format!("deepen {}", self.args.depth).as_bytes());
+        }
+        if let Some(since) = self.args.deepen_since.clone() {
+            let date = crate::date::approxidate(&since, crate::date::now(self.environment));
+            push_line(&mut request, format!("deepen-since {date}").as_bytes());
+        }
+        for name in self.args.deepen_not.clone() {
+            let mut line = b"deepen-not ".to_vec();
+            line.extend_from_slice(&name);
+            push_line(&mut request, &line);
+        }
+        let supports_v0 = self.server_supports_filtering;
+        self.send_filter(&mut request, supports_v0)?;
+        push_flush(&mut request);
+        if self.deepen {
+            send_request(reader.input_mut(), &request)?;
+            while let ReadStatus::Normal(line) = reader.read()? {
+                {
+                    {
+                        if let Some(arg) = line.strip_prefix(b"shallow ") {
+                            let Some((oid, _)) = parse_hex_oid(self.hash, arg) else {
+                                return Err(Error::fatal(message([
+                                    &"invalid shallow line: " as _,
+                                    &line as _,
+                                ])));
+                            };
+                            self.shallow.register(oid);
+                            negotiator.register_shallow(oid);
+                        } else if let Some(arg) = line.strip_prefix(b"unshallow ") {
+                            let Some((oid, _)) = parse_hex_oid(self.hash, arg) else {
+                                return Err(Error::fatal(message([
+                                    &"invalid unshallow line: " as _,
+                                    &line as _,
+                                ])));
+                            };
+                            if !self.object_exists(&oid)? {
+                                return Err(Error::fatal(message([
+                                    &"object not found: " as _,
+                                    &line as _,
+                                ])));
+                            }
+                            if self.read_object(&oid)?.is_none() {
+                                return Err(Error::fatal(message([
+                                    &"error in object: " as _,
+                                    &line as _,
+                                ])));
+                            }
+                            if !self.shallow.unregister(&oid) {
+                                return Err(Error::fatal(message([
+                                    &"no shallow found: " as _,
+                                    &line as _,
+                                ])));
+                            }
+                            negotiator.unregister_shallow(&oid);
+                        } else {
+                            return Err(Error::fatal(message([
+                                &"expected shallow/unshallow, got " as _,
+                                &line as _,
+                            ])));
+                        }
+                    }
+                }
+            }
+        } else {
+            send_request(reader.input_mut(), &request)?;
+        }
+        request.clear();
+        let mut count: i64 = 0;
+        let mut flushes: i64 = 0;
+        let mut flush_at: i64 = INITIAL_FLUSH;
+        let mut retval: i32 = -1;
+        let mut negotiation_round: i64 = 0;
+        let mut in_vain: i64 = 0;
+        let mut got_continue = false;
+        let mut got_ready = false;
+        'negotiation: while let Some(oid) = negotiator.next() {
+            push_line(&mut request, format!("have {oid}").as_bytes());
+            self.verbose(format!("have {oid}").as_bytes());
+            in_vain += 1;
+            count += 1;
+            if flush_at <= count {
+                negotiation_round += 1;
+                push_flush(&mut request);
+                send_request(reader.input_mut(), &request)?;
+                request.clear();
+                flushes += 1;
+                flush_at = next_flush(false, count);
+                if count == INITIAL_FLUSH {
+                    continue;
+                }
+                loop {
+                    let (ack, ack_oid) = get_ack(reader, self.hash)?;
+                    if ack != Ack::Nak {
+                        let code = match ack {
+                            Ack::Nak => 0,
+                            Ack::Single => 1,
+                            Ack::Continue => 2,
+                            Ack::Common => 3,
+                            Ack::Ready => 4,
+                        };
+                        self.verbose(format!("got ack {code} {ack_oid}").as_bytes());
+                    }
+                    match ack {
+                        Ack::Nak => break,
+                        Ack::Single => {
+                            flushes = 0;
+                            self.multi_ack = 0;
+                            retval = 0;
+                            break 'negotiation;
+                        }
+                        Ack::Continue | Ack::Common | Ack::Ready => {
+                            if self.odb.commit(&ack_oid).map_err(Error::from)?.is_none() {
+                                return Err(Error::fatal(format!("invalid commit {ack_oid}")));
+                            }
+                            let _ = negotiator.ack(ack_oid)?;
+                            in_vain = 0;
+                            retval = 0;
+                            got_continue = true;
+                            if ack == Ack::Ready {
+                                got_ready = true;
+                            }
+                        }
+                    }
+                }
+                flushes -= 1;
+                if got_continue && MAX_IN_VAIN < in_vain {
+                    self.verbose(b"giving up");
+                    break;
+                }
+                if got_ready {
+                    break;
+                }
+            }
+        }
+        if !got_ready || !self.no_done {
+            push_line(&mut request, b"done");
+            send_request(reader.input_mut(), &request)?;
+        }
+        self.verbose(b"done");
+        if retval != 0 {
+            self.multi_ack = 0;
+            flushes += 1;
+        }
+        request.clear();
+        let _ = negotiation_round;
+        while flushes != 0 || self.multi_ack != 0 {
+            let (ack, ack_oid) = get_ack(reader, self.hash)?;
+            if ack != Ack::Nak {
+                let code = match ack {
+                    Ack::Nak => 0,
+                    Ack::Single => 1,
+                    Ack::Continue => 2,
+                    Ack::Common => 3,
+                    Ack::Ready => 4,
+                };
+                self.verbose(format!("got ack {} {ack_oid}", code).as_bytes());
+                if ack == Ack::Single {
+                    return Ok(0);
+                }
+                self.multi_ack = 1;
+                continue;
+            }
+            flushes -= 1;
+        }
+        Ok(if count != 0 { retval } else { 0 })
+    }
+
+    fn get_pack<R: Read + Write>(
+        &mut self,
+        reader: &mut pktline::Reader<R>,
+        lockfiles: &mut Vec<Vec<u8>>,
+    ) -> Result<bool> {
+        let shallow_path = self.shallow.alternate_path().map(|path| path.to_path_buf());
+        let args = self.args;
+        let environment = self.environment;
+        let config = self.config;
+        let repository = self.repository;
+        let directory = self.directory;
+        let odb = self.odb;
+        let use_sideband = self.use_sideband;
+        let mut intake = receive::Intake {
+            environment,
+            config,
+            repository,
+            directory,
+            args,
+            odb,
+            err: &mut *self.err,
+        };
+        receive::receive_pack(&mut intake, reader, use_sideband, shallow_path.as_deref(), lockfiles)
+    }
+
+    fn do_fetch_pack_v2<R: Transport>(
+        &mut self,
+        reader: &mut pktline::Reader<R>,
+        mut remote_refs: Vec<Ref>,
+        sought: &mut [Sought],
+        lockfiles: &mut Vec<Vec<u8>>,
+    ) -> Result<(Vec<Ref>, bool)> {
+        if self.caps.supports_feature(b"fetch", b"sideband-all")
+            && self.environment.flag("GIT_TEST_SIDEBAND_ALL", true)?
+        {
+            return Err(Error::unsupported("sideband-all"));
+        }
+        self.allow_unadvertised |= ALLOW_REACHABLE_SHA1;
+        self.use_sideband = 2;
+        if self.args.depth > 0 || self.args.deepen_since.is_some() || !self.args.deepen_not.is_empty() {
+            self.deepen = true;
+        }
+        let mut negotiator = if self.args.refetch {
+            Negotiator::noop()
+        } else {
+            Negotiator::new(self.odb, negotiator::algorithm(self.config)?)
+        };
+        for oid in self.shallow.oids().copied().collect::<Vec<_>>() {
+            negotiator.register_shallow(oid);
+        }
+        remote_refs.sort_by(|left, right| left.name.cmp(&right.name));
+        sought.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut common_order: Vec<Oid> = Vec::new();
+        let mut common_set: HashSet<Oid> = HashSet::new();
+        let mut in_vain: i64 = 0;
+        let mut haves_to_send: i64 = INITIAL_FLUSH;
+        let mut seen_ack = false;
+        let mut state = 0u8;
+        let mut self_contained = false;
+        loop {
+            match state {
+                0 => {
+                    self.mark_complete_and_common_ref(&mut negotiator, &remote_refs)?;
+                    self.filter_refs(&mut remote_refs, sought)?;
+                    if !self.args.refetch && self.everything_local(&remote_refs)? {
+                        state = 4;
+                    } else {
+                        state = 1;
+                    }
+                    self.mark_tips(&mut negotiator)?;
+                }
+                1 => {
+                    let done_sent = self.send_fetch_request(
+                        reader,
+                        &mut negotiator,
+                        &remote_refs,
+                        &common_order,
+                        &mut haves_to_send,
+                        &mut in_vain,
+                        seen_ack,
+                    )?;
+                    state = if done_sent { 3 } else { 2 };
+                }
+                2 => {
+                    process_section_header(reader, b"acknowledgments", false)?;
+                    let mut received_ready = false;
+                    while let Some(oid) = process_ack(reader, &mut negotiator, self.hash, &mut received_ready)? {
+                        in_vain = 0;
+                        seen_ack = true;
+                        if common_set.insert(oid) {
+                            common_order.push(oid);
+                        }
+                    }
+                    state = if received_ready { 3 } else { 1 };
+                }
+                3 => {
+                    if process_section_header(reader, b"shallow-info", true)? {
+                        self.receive_shallow_info(reader, &mut negotiator)?;
+                    }
+                    if process_section_header(reader, b"wanted-refs", true)? {
+                        receive_wanted_refs(reader, sought, self.hash)?;
+                    }
+                    if process_section_header(reader, b"packfile-uris", true)? {
+                        return Err(Error::unsupported("packfile-uris"));
+                    }
+                    process_section_header(reader, b"packfile", false)?;
+                    reader.input_mut().half_close();
+                    self_contained = self.get_pack(reader, lockfiles)?;
+                    state = 4;
+                }
+                _ => break,
+            }
+        }
+        Ok((remote_refs, self_contained))
+    }
+
+    fn write_command_and_capabilities(&mut self, request: &mut Vec<u8>, command: &[u8]) -> Result<()> {
+        let mut line = b"command=".to_vec();
+        line.extend_from_slice(command);
+        push_line(request, &line);
+        if self.caps.v2_supports(b"agent") {
+            push_line(request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
+        }
+        if let Some(name) = self.caps.v2_value(b"object-format").map(<[u8]>::to_vec) {
+            if HashKind::from_name(&name) != Some(self.client_hash) {
+                return Err(Error::fatal(message([
+                    &"mismatched algorithms: client " as _,
+                    &self.client_hash.name() as _,
+                    &"; server " as _,
+                    &name as _,
+                ])));
+            }
+            push_line(request, format!("object-format={}", self.client_hash.name()).as_bytes());
+        } else if self.client_hash != HashKind::Sha1 {
+            return Err(Error::fatal(message([
+                &"the server does not support algorithm '" as _,
+                &self.client_hash.name() as _,
+                &"'" as _,
+            ])));
+        }
+        push_delim(request);
+        Ok(())
+    }
+
+    fn add_shallow_requests(&mut self, request: &mut Vec<u8>) -> Result<()> {
+        for oid in self.shallow.oids().copied().collect::<Vec<_>>() {
+            push_line(request, format!("shallow {oid}").as_bytes());
+        }
+        if self.args.depth > 0 {
+            push_line(request, format!("deepen {}", self.args.depth).as_bytes());
+        }
+        if let Some(since) = self.args.deepen_since.clone() {
+            let date = crate::date::approxidate(&since, crate::date::now(self.environment));
+            push_line(request, format!("deepen-since {date}").as_bytes());
+        }
+        for name in self.args.deepen_not.clone() {
+            let mut line = b"deepen-not ".to_vec();
+            line.extend_from_slice(&name);
+            push_line(request, &line);
+        }
+        if self.args.deepen_relative {
+            push_line(request, b"deepen-relative");
+        }
+        Ok(())
+    }
+
+    fn add_wants(&mut self, refs: &[Ref], request: &mut Vec<u8>) {
+        let use_ref_in_want = self.caps.supports_feature(b"fetch", b"ref-in-want");
+        for reference in refs {
+            if !self.args.refetch && self.complete.contains(&reference.oid) {
+                continue;
+            }
+            if use_ref_in_want {
+                let mut line = b"want-ref ".to_vec();
+                line.extend_from_slice(&reference.name);
+                push_line(request, &line);
+            } else {
+                push_line(request, format!("want {}", reference.oid).as_bytes());
+            }
+        }
+    }
+
+    fn add_haves(&mut self, negotiator: &mut Negotiator<'_>, request: &mut Vec<u8>, haves_to_send: &mut i64) -> i64 {
+        let mut added = 0;
+        while let Some(oid) = negotiator.next() {
+            push_line(request, format!("have {oid}").as_bytes());
+            added += 1;
+            if added >= *haves_to_send {
+                break;
+            }
+        }
+        *haves_to_send = next_flush(true, *haves_to_send);
+        added
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_fetch_request<R: Transport>(
+        &mut self,
+        reader: &mut pktline::Reader<R>,
+        negotiator: &mut Negotiator<'_>,
+        refs: &[Ref],
+        common: &[Oid],
+        haves_to_send: &mut i64,
+        in_vain: &mut i64,
+        seen_ack: bool,
+    ) -> Result<bool> {
+        let mut request = Vec::new();
+        self.write_command_and_capabilities(&mut request, b"fetch")?;
+        if self.use_thin_pack {
+            push_line(&mut request, b"thin-pack");
+        }
+        if self.no_progress {
+            push_line(&mut request, b"no-progress");
+        }
+        if self.include_tag {
+            push_line(&mut request, b"include-tag");
+        }
+        if self.prefer_ofs_delta {
+            push_line(&mut request, b"ofs-delta");
+        }
+        if self.caps.supports_feature(b"fetch", b"shallow") {
+            self.add_shallow_requests(&mut request)?;
+        } else if !self.shallow.is_empty() || self.deepen {
+            return Err(Error::fatal("Server does not support shallow requests"));
+        }
+        let supports = self.caps.supports_feature(b"fetch", b"filter");
+        self.send_filter(&mut request, supports)?;
+        self.add_wants(refs, &mut request);
+        for oid in common {
+            push_line(&mut request, format!("have {oid}").as_bytes());
+        }
+        let haves_added = self.add_haves(negotiator, &mut request, haves_to_send);
+        *in_vain += haves_added;
+        let done_sent = if haves_added == 0 || (seen_ack && *in_vain >= MAX_IN_VAIN) {
+            push_line(&mut request, b"done");
+            true
+        } else {
+            false
+        };
+        push_flush(&mut request);
+        send_request(reader.input_mut(), &request)?;
+        Ok(done_sent)
+    }
+
+    fn receive_shallow_info<R: Read>(
+        &mut self,
+        reader: &mut pktline::Reader<R>,
+        negotiator: &mut Negotiator<'_>,
+    ) -> Result<()> {
+        process_section_header(reader, b"shallow-info", false)?;
+        let mut unshallow_received = false;
+        let mut collected = Vec::new();
+        let status = loop {
+            match reader.read()? {
+                ReadStatus::Normal(line) => {
+                    if let Some(arg) = line.strip_prefix(b"shallow ") {
+                        let Some((oid, _)) = parse_hex_oid(self.hash, arg) else {
+                            return Err(Error::fatal(message([
+                                &"invalid shallow line: " as _,
+                                &line as _,
+                            ])));
+                        };
+                        collected.push(oid);
+                    } else if let Some(arg) = line.strip_prefix(b"unshallow ") {
+                        let Some((oid, _)) = parse_hex_oid(self.hash, arg) else {
+                            return Err(Error::fatal(message([
+                                &"invalid unshallow line: " as _,
+                                &line as _,
+                            ])));
+                        };
+                        if !self.object_exists(&oid)? {
+                            return Err(Error::fatal(message([
+                                &"object not found: " as _,
+                                &line as _,
+                            ])));
+                        }
+                        if self.read_object(&oid)?.is_none() {
+                            return Err(Error::fatal(message([
+                                &"error in object: " as _,
+                                &line as _,
+                            ])));
+                        }
+                        if !self.shallow.unregister(&oid) {
+                            return Err(Error::fatal(message([
+                                &"no shallow found: " as _,
+                                &line as _,
+                            ])));
+                        }
+                        negotiator.unregister_shallow(&oid);
+                        unshallow_received = true;
+                    } else {
+                        return Err(Error::fatal(message([
+                            &"expected shallow/unshallow, got " as _,
+                            &line as _,
+                        ])));
+                    }
+                }
+                other => break other,
+            }
+        };
+        if !matches!(status, ReadStatus::Flush | ReadStatus::Delim) {
+            return Err(Error::fatal("error processing shallow info"));
+        }
+        if self.deepen || unshallow_received {
+            for oid in collected {
+                self.shallow.register(oid);
+                negotiator.register_shallow(oid);
+            }
+            self.shallow.setup_alternate()?;
+            self.deepen = true;
+        } else if !collected.is_empty() {
+            return Err(Error::unsupported("fetching from a shallow repository"));
+        }
+        Ok(())
+    }
+
+    fn check_connected(&self, fetched: &[Ref]) -> Result<bool> {
+        let mut stack: Vec<Oid> = fetched.iter().map(|reference| reference.oid).collect();
+        let mut seen = HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !seen.insert(oid) {
+                continue;
+            }
+            let Some(object) = self.odb.read(&oid).map_err(Error::from)? else { return Ok(false) };
+            match object.kind {
+                ObjectKind::Commit => {
+                    let Ok(headers) = crate::commit_object::Headers::parse(&oid, &object.data) else {
+                        return Ok(false);
+                    };
+                    stack.push(headers.tree);
+                    if !self.shallow.contains(&oid) {
+                        stack.extend(headers.parents);
+                    }
+                }
+                ObjectKind::Tree => {
+                    for entry in tree::entries(&object.data, self.client_hash) {
+                        let Ok(entry) = entry else { return Ok(false) };
+                        if entry.mode != tree::Mode::GITLINK {
+                            stack.push(entry.oid);
+                        }
+                    }
+                }
+                ObjectKind::Tag => {
+                    let Ok(Some(tag)) = Tag::parse(&oid, &object.data) else { return Ok(false) };
+                    stack.push(tag.target);
+                }
+                ObjectKind::Blob => {}
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn process_section_header<R: Read>(reader: &mut pktline::Reader<R>, section: &[u8], peek: bool) -> Result<bool> {
+    let status = reader.peek()?;
+    let matched = matches!(&status, ReadStatus::Normal(line) if line == section);
+    if !peek {
+        if !matched {
+            return Err(match status {
+                ReadStatus::Normal(line) => Error::fatal(message([
+                    &"expected '" as _,
+                    &section as _,
+                    &"', received '" as _,
+                    &line as _,
+                    &"'" as _,
+                ])),
+                _ => Error::fatal(message([&"expected '" as _, &section as _, &"'" as _])),
+            });
+        }
+        let _ = reader.read()?;
+    }
+    Ok(matched)
+}
+
+fn process_ack<R: Read>(
+    reader: &mut pktline::Reader<R>,
+    negotiator: &mut Negotiator<'_>,
+    hash: HashKind,
+    received_ready: &mut bool,
+) -> Result<Option<Oid>> {
+    loop {
+        match reader.read()? {
+            ReadStatus::Normal(line) => {
+                if line == b"NAK" {
+                    continue;
+                }
+                if line == b"ready" {
+                    *received_ready = true;
+                    continue;
+                }
+                if let Some(arg) = line.strip_prefix(b"ACK ")
+                    && let Some((oid, _)) = parse_hex_oid(hash, arg)
+                {
+                    let _ = negotiator.ack(oid)?;
+                    return Ok(Some(oid));
+                }
+                return Err(Error::fatal(message([
+                    &"unexpected acknowledgment line: '" as _,
+                    &line as _,
+                    &"'" as _,
+                ])));
+            }
+            ReadStatus::Flush => {
+                if *received_ready {
+                    return Err(Error::fatal("expected packfile to be sent after 'ready'"));
+                }
+                return Ok(None);
+            }
+            ReadStatus::Delim => {
+                if !*received_ready {
+                    return Err(Error::fatal("expected no other sections to be sent after no 'ready'"));
+                }
+                return Ok(None);
+            }
+            _ => return Err(Error::fatal("error processing acks")),
+        }
+    }
+}
+
+fn receive_wanted_refs<R: Read>(
+    reader: &mut pktline::Reader<R>,
+    sought: &mut [Sought],
+    hash: HashKind,
+) -> Result<()> {
+    process_section_header(reader, b"wanted-refs", false)?;
+    let status = loop {
+        match reader.read()? {
+            ReadStatus::Normal(line) => {
+                let Some((oid, rest)) = parse_hex_oid(hash, &line) else {
+                    return Err(Error::fatal(message([
+                        &"expected wanted-ref, got '" as _,
+                        &line as _,
+                        &"'" as _,
+                    ])));
+                };
+                if rest.first() != Some(&b' ') {
+                    return Err(Error::fatal(message([
+                        &"expected wanted-ref, got '" as _,
+                        &line as _,
+                        &"'" as _,
+                    ])));
+                }
+                let name = &rest[1..];
+                match sought.binary_search_by(|entry| entry.name.as_slice().cmp(name)) {
+                    Ok(at) => sought[at].oid = oid,
+                    Err(_) => {
+                        return Err(Error::fatal(message([
+                            &"unexpected wanted-ref: '" as _,
+                            &line as _,
+                            &"'" as _,
+                        ])));
+                    }
+                }
+            }
+            other => break other,
+        }
+    };
+    if !matches!(status, ReadStatus::Delim) {
+        return Err(Error::fatal("error processing wanted refs"));
+    }
+    Ok(())
+}
