@@ -351,7 +351,7 @@ pub(super) fn check_old(
                     [&b"expected symref with target '"[..], &expected[..], &b"': but is a regular ref"[..]].concat(),
                 ),
                 Some(target) if target == expected => Ok(()),
-                Some(target) => refuse(
+                Some(target) => Err(TransactionFailure::refused(
                     Refusal::IncorrectOldValue,
                     [
                         &b"verifying symref target: '"[..],
@@ -362,7 +362,7 @@ pub(super) fn check_old(
                         expected,
                     ]
                     .concat(),
-                ),
+                )),
             };
         }
         None => return Ok(()),
