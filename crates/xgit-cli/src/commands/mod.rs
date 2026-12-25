@@ -23,6 +23,7 @@ mod count_objects;
 mod commit_tree;
 mod describe;
 mod fast_import;
+mod fetch_pack;
 mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
@@ -45,6 +46,7 @@ mod reflog;
 mod read_tree;
 mod replace;
 mod sh_i18n_envsubst;
+mod show_branch;
 mod show_index;
 mod show_ref;
 mod stripspace;
@@ -81,6 +83,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("commit-tree", commit_tree::run),
     ("describe", describe::run),
     ("fast-import", fast_import::run),
+    ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
@@ -104,6 +107,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("reflog", reflog::run),
     ("replace", replace::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
+    ("show-branch", show_branch::run),
     ("show-index", show_index::run),
     ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
