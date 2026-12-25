@@ -1,6 +1,6 @@
 //! Object publication under a full disk and when the process is killed, with a second hash.
 
-#![allow(clippy::unwrap_used, reason = "the lint exempts only functions marked as tests")]
+#![expect(clippy::unwrap_used, reason = "the lint exempts only functions marked as tests")]
 
 use std::fs;
 use std::io::Write as _;

@@ -76,10 +76,12 @@ impl Reload {
     /// The directories the file names that are not already in `known`, in order.
     pub(super) fn added(&mut self, known: &[PathBuf], notices: &Notices) -> Result<Vec<PathBuf>> {
         let list = self.objects.join("info/alternates");
-        let validity = fs::metadata(&list)
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .map(Validity::from);
+        let validity = match fs::metadata(&list) {
+            Ok(metadata) if metadata.is_file() => Some(Validity::from(metadata)),
+            Ok(_) => None,
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => None,
+            Err(error) => return Err(Error::io("unable to read", &list, &error)),
+        };
         if validity == self.validity {
             return Ok(Vec::new());
         }

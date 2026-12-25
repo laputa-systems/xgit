@@ -130,6 +130,7 @@ enum Loaded {
 
 /// Evaluates exclude rules for paths relative to one worktree, with the three groups of
 /// pattern lists and the per-directory state upstream `dir_struct` keeps.
+#[derive(Debug)]
 pub(crate) struct Excludes<'a> {
     work_tree: Option<PathBuf>,
     ignore_case: bool,
@@ -266,9 +267,7 @@ impl<'a> Excludes<'a> {
             if matches {
                 break;
             }
-            if self.exclude_stack.pop().is_none() {
-                break;
-            }
+            self.exclude_stack.pop();
             self.pattern = None;
             if self.lists.dirs.len() > stk.exclude_ix {
                 self.lists.dirs.truncate(stk.exclude_ix);

@@ -71,14 +71,8 @@ pub struct DirEntry {
     pub name: Vec<u8>,
 }
 
-impl DirEntry {
-    /// Path relative to the worktree root.
-    pub fn name(&self) -> &[u8] {
-        &self.name
-    }
-}
-
 /// A directory traversal over one worktree, with the exclude rules in effect.
+#[derive(Debug)]
 pub struct Dir<'a> {
     pub flags: Flags,
     entries: Vec<DirEntry>,
@@ -257,7 +251,7 @@ impl<'a> Dir<'a> {
     }
 
     /// Upstream `read_directory`.
-    pub fn read_directory(
+    fn read_directory(
         &mut self,
         path: &[u8],
         len: usize,
@@ -654,13 +648,14 @@ fn read_gitfile_gently(path: &Path) -> std::result::Result<PathBuf, GitfileError
 
 /// Upstream `read_gitfile_raw`: the path after `gitdir: `, without resolving or checking it.
 fn read_gitfile_raw(path: &Path) -> std::result::Result<Vec<u8>, GitfileError> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Err(GitfileError::Missing);
         }
-        Err(_) => return Err(GitfileError::StatFailed),
+        Err(_) => return Err(GitfileError::OpenFailed),
     };
+    let metadata = file.metadata().map_err(|_| GitfileError::StatFailed)?;
     if metadata.is_dir() {
         return Err(GitfileError::IsADirectory);
     }
@@ -670,7 +665,6 @@ fn read_gitfile_raw(path: &Path) -> std::result::Result<Vec<u8>, GitfileError> {
     if metadata.len() > 1 << 20 {
         return Err(GitfileError::TooLarge);
     }
-    let mut file = fs::File::open(path).map_err(|_| GitfileError::OpenFailed)?;
     let mut buffer = Vec::new();
     if file.read_to_end(&mut buffer).is_err() {
         return Err(GitfileError::ReadFailed);

@@ -624,7 +624,7 @@ impl Session<'_> {
                         let text = message([&"cannot read data blob for " as _, &conversion_path as _]);
                         return Err(Error::fatal(text));
                     };
-                    if let Some(content) = self.textconv(conversion_path, named.oid, object)? {
+                    if let Some(content) = self.textconv(conversion_path, named.oid, &object.data)? {
                         return self.write(&content);
                     }
                 }
@@ -682,7 +682,7 @@ impl Session<'_> {
         context.userdiff.has_textconv(&context.attributes, sources, path)
     }
 
-    fn textconv(&mut self, path: &[u8], oid: Oid, object: Object) -> Result<Option<Vec<u8>>> {
+    fn textconv(&mut self, path: &[u8], oid: Oid, data: &[u8]) -> Result<Option<Vec<u8>>> {
         let (repository, odb) = (self.repository, self.odb);
         let environment = self.environment;
         let notices = odb.notices().clone();
@@ -695,7 +695,7 @@ impl Session<'_> {
             converter: &context.converter,
             notices: &notices,
         };
-        context.userdiff.textconv(&request, path, oid, object.data)
+        context.userdiff.textconv(&request, path, oid, data)
     }
 
     /// Only a regular file is converted; anything else has the same content in a worktree.
@@ -878,14 +878,13 @@ impl Session<'_> {
                 }
                 Some(Conversion::Textconv) if is_blob => {
                     let path = row.rest.unwrap_or_default();
+                    let object = self.object(&row.oid)?.ok_or_else(lost)?;
                     if self.has_textconv(path)? {
-                        let object = self.object(&row.oid)?.ok_or_else(lost)?;
-                        match self.textconv(path, row.oid, object)? {
+                        match self.textconv(path, row.oid, &object.data)? {
                             Some(content) => content,
-                            None => self.content(self.object(&row.oid)?.ok_or_else(lost)?),
+                            None => object.data,
                         }
                     } else {
-                        let object = self.object(&row.oid)?.ok_or_else(lost)?;
                         self.content(object)
                     }
                 }

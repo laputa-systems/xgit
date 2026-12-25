@@ -17,6 +17,7 @@ mod clean;
 mod column;
 mod config;
 mod credential;
+mod credential_store;
 mod count_objects;
 mod commit_tree;
 mod for_each_repo;
@@ -31,6 +32,7 @@ mod ls_files;
 mod ls_tree;
 mod mailsplit;
 mod prune_packed;
+mod read_tree;
 mod sh_i18n_envsubst;
 mod show_index;
 mod stripspace;
@@ -61,6 +63,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("column", column::run),
     ("config", config::run),
     ("credential", credential::run),
+    ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
     ("for-each-repo", for_each_repo::run),
@@ -76,6 +79,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-tree", ls_tree::run),
     ("mailsplit", mailsplit::run),
     ("prune-packed", prune_packed::run),
+    ("read-tree", read_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
     ("stripspace", stripspace::run),

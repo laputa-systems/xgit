@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::compat_object::Publishing;
 use crate::durability::{self, Durability};
 use crate::error::{errno_text, message};
+use crate::interrupt::{create_temporary, create_temporary_directory, finish_temporary, finish_temporary_directory};
 use crate::loose::{Existing, Named, Placement};
 use crate::oid::Oid;
 use crate::tempfile::random_suffix;
@@ -40,10 +41,11 @@ impl Transaction {
         for _ in 0..ATTEMPTS {
             let name = format!("tmp_objdir-transaction-{}", random_suffix());
             let path = objects.join(&name);
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
+            let created = create_temporary_directory(&path, || fs::DirBuilder::new().mode(0o700).create(&path));
+            match created {
                 Ok(()) => {
                     if let Err(error) = fs::DirBuilder::new().mode(0o777).create(path.join("pack")) {
-                        let _ = fs::remove_dir_all(&path);
+                        let _ = finish_temporary_directory(&path, || fs::remove_dir_all(&path));
                         return Err(odb.failed_to_begin(objects_shown, &error));
                     }
                     let shown = objects_shown.join(&name);
@@ -61,7 +63,7 @@ impl Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ = finish_temporary_directory(&self.path, || fs::remove_dir_all(&self.path));
     }
 }
 
@@ -123,11 +125,15 @@ impl Odb {
         options.write(true).create_new(true);
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
-        let file = options.open(&path).map_err(|error| Error::io("unable to create", &shown_path, &error))?;
+        let file = create_temporary(&path, || options.open(&path))
+            .map_err(|error| Error::io("unable to create", &shown_path, &error))?;
         let result =
             durability::hardware_flush(&file).map_err(|error| Error::io("fsync error on", &shown_path, &error));
         drop(file);
-        let _ = fs::remove_file(&path);
+        let _ = finish_temporary(&path, || match fs::remove_file(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        });
         result
     }
 
