@@ -23,6 +23,7 @@ pub mod editor;
 pub mod entry;
 pub mod environment;
 pub mod error;
+pub mod fast_import;
 pub mod fsck_object;
 pub mod help;
 pub mod hooks;

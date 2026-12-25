@@ -21,6 +21,7 @@ mod credential;
 mod credential_store;
 mod count_objects;
 mod commit_tree;
+mod fast_import;
 mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
@@ -71,6 +72,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
+    ("fast-import", fast_import::run),
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
