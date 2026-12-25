@@ -20,8 +20,8 @@ use crate::options::{usage, usage_if_asked};
 const USAGE: &str = "git unpack-objects [-n] [-q] [-r] [--strict]";
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
-    let repository = context.repository()?;
     usage_if_asked(arguments, USAGE)?;
+    let repository = context.repository()?;
     let directory = context.directory()?.to_path_buf();
     let hash = repository.format.hash;
     let mut dry_run = false;
