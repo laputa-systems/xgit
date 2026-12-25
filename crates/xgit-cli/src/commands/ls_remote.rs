@@ -9,6 +9,7 @@ use xgit_core::error::message;
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::refname::{RefNameOptions, check_refname_format};
 use xgit_core::transport::{LsRefsOptions, Transport, remote_get};
+use xgit_core::trace;
 use xgit_core::wildmatch::{self, Flags as WildFlags};
 use xgit_core::{Error, Result};
 
@@ -134,6 +135,7 @@ struct Item {
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
+    trace::packet_trace_identity("ls-remote");
     let mut flags = Flags::default();
     fold(&mut flags, &parsed.events);
 

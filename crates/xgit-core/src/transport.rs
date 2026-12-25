@@ -14,6 +14,7 @@ use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
 use crate::pktline;
 use crate::refs::{Peeled, Reference, Refs, Target};
+use crate::trace;
 use crate::refname::{RefNameOptions, check_refname_format};
 use crate::refspec::Refspec;
 use crate::repository::Repository;
@@ -521,7 +522,76 @@ fn ref_matches(prefixes: &[Vec<u8>], name: &[u8]) -> bool {
     prefixes.is_empty() || prefixes.iter().any(|prefix| name.starts_with(prefix))
 }
 
-fn local_refs(service: &LocalService, version: ProtocolVersion, options: &LsRefsOptions) -> Result<RefsAdvertisement> {
+fn trace_local_v2_offer(
+    service: &LocalService,
+    options: &LsRefsOptions,
+    server_options: Option<&[Vec<u8>]>,
+) {
+    if !trace::PACKET.want() {
+        return;
+    }
+    let hash = service.repository.format.hash;
+    let Ok(lines) = crate::fetch_pack::diag::v2_advertisement_lines(&service.repository.config, &service.environment, hash)
+    else {
+        return;
+    };
+    for line in &lines {
+        trace::packet_trace(line, false);
+    }
+    trace::packet_trace(b"0000", false);
+    let write = |data: &[u8]| trace::packet_trace(data, true);
+    write(b"command=ls-refs\n");
+    write(format!("agent=git/{}\n", crate::COMPATIBLE_WITH).as_bytes());
+    write(format!("object-format={}\n", hash.name()).as_bytes());
+    if let Some(server_options) = server_options {
+        for option in server_options {
+            write(&[b"server-option=" as &[u8], option, b"\n"].concat());
+        }
+    }
+    write(b"0001");
+    write(b"peel\n");
+    write(b"symrefs\n");
+    if lines.iter().any(|line| line.as_slice() == b"ls-refs=unborn") {
+        write(b"unborn\n");
+    }
+    for prefix in &options.ref_prefixes {
+        write(&[b"ref-prefix " as &[u8], prefix, b"\n"].concat());
+    }
+    write(b"0000");
+}
+
+fn trace_local_v2_refs(advertisement: &RefsAdvertisement) {
+    if !trace::PACKET.want() {
+        return;
+    }
+    for reference in &advertisement.refs {
+        if reference.name.ends_with(b"^{}") {
+            continue;
+        }
+        let mut line = format!("{} ", reference.oid).into_bytes();
+        line.extend_from_slice(&reference.name);
+        if let Some(target) = &reference.symref {
+            line.extend_from_slice(b" symref-target:");
+            line.extend_from_slice(target);
+        }
+        let peeled_name = [reference.name.as_slice(), b"^{}"].concat();
+        if let Some(peeled) = advertisement.refs.iter().find(|entry| entry.name == peeled_name) {
+            line.extend_from_slice(format!(" peeled:{}", peeled.oid).as_bytes());
+        }
+        trace::packet_trace(&line, false);
+    }
+    trace::packet_trace(b"0000", false);
+}
+
+fn local_refs(
+    service: &LocalService,
+    version: ProtocolVersion,
+    options: &LsRefsOptions,
+    server_options: Option<&[Vec<u8>]>,
+) -> Result<RefsAdvertisement> {
+    if version == ProtocolVersion::V2 {
+        trace_local_v2_offer(service, options, server_options);
+    }
     let repository = &service.repository;
     let refs = Refs::open(repository)?;
     let mut odb_environment = service.environment.clone();
@@ -626,7 +696,11 @@ fn local_refs(service: &LocalService, version: ProtocolVersion, options: &LsRefs
             }
         }
     }
-    Ok(RefsAdvertisement { hash: repository.format.hash, refs: advertised })
+    let advertisement = RefsAdvertisement { hash: repository.format.hash, refs: advertised };
+    if version == ProtocolVersion::V2 {
+        trace_local_v2_refs(&advertisement);
+    }
+    Ok(advertisement)
 }
 
 /// A chosen transport, ready to list a remote's refs. Upstream `struct transport`.
@@ -746,7 +820,12 @@ impl Transport {
                 if service.environment.get("GIT_NAMESPACE").is_some_and(|namespace| !namespace.as_bytes().is_empty()) {
                     return Err(Error::unsupported("namespaced refs in the local transport"));
                 }
-                local_refs(service, version, options)?
+                let server_options = match self.cli_server_options.as_deref().filter(|options| !options.is_empty()) {
+                    Some(options) => Some(options),
+                    None if !self.remote_server_options.is_empty() => Some(self.remote_server_options.as_slice()),
+                    None => None,
+                };
+                local_refs(service, version, options, server_options)?
             }
             Some(Connection::Tunnel(tunnel)) => {
                 let cli = self.cli_server_options.as_deref();
@@ -763,13 +842,15 @@ impl Transport {
     /// Upstream `transport_disconnect`: sends the final flush, waits for the child and
     /// reports whether disconnecting failed.
     pub fn disconnect(&mut self) -> bool {
-        if let Some(Connection::Tunnel(mut tunnel)) = self.connection.take() {
-            let _ = pktline::write_flush(&mut tunnel);
-            tunnel.close_read();
-            tunnel.close_write();
-            tunnel.finish();
-        } else {
-            self.connection = None;
+        match self.connection.take() {
+            Some(Connection::Tunnel(mut tunnel)) => {
+                let _ = pktline::write_flush(&mut tunnel);
+                tunnel.close_read();
+                tunnel.close_write();
+                tunnel.finish();
+            }
+            Some(Connection::Local(_)) => trace::packet_trace(b"0000", true),
+            None => {}
         }
         false
     }

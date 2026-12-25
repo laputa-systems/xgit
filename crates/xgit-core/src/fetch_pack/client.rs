@@ -241,11 +241,11 @@ fn push_line(buffer: &mut Vec<u8>, line: &[u8]) {
 }
 
 fn push_flush(buffer: &mut Vec<u8>) {
-    buffer.extend_from_slice(b"0000");
+    let _ = pktline::write_flush(buffer);
 }
 
 fn push_delim(buffer: &mut Vec<u8>) {
-    buffer.extend_from_slice(b"0001");
+    let _ = pktline::write_delim(buffer);
 }
 
 fn send_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
