@@ -4,14 +4,11 @@
 t0001-init	44-47
 t0090-cache-tree	22
 t0410-partial-clone	11,13-17,34,41
-t0600-reffiles-backend	10,12,32
-t0601-reffiles-pack-refs	47
 t1013-read-tree-submodule	1-7,10-13,15,19-27,30-36,38-40
 t1017-cat-file-remote-object-info	2-14,16-21,23-35
 t1022-read-tree-partial-clone	1
 t1091-sparse-checkout-builtin	18,41-43,45-48
 t1092-sparse-checkout-compatibility	33-38,50,52,54,65-66,72,92-93,109-110
-t1430-bad-ref-name	23
 t1600-index	18
 t1700-split-index	2-3,5-10,13-14,16-21,23-25,27-29
 t1701-racy-split-index	2-31
