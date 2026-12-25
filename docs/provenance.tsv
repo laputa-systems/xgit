@@ -293,3 +293,10 @@ crates/xgit-core/src/help/lists.rs	git	help.c git.c	GPL-2.0-only
 crates/xgit-core/src/help/table.rs	git	command-list.h git.c	GPL-2.0-only
 crates/xgit-core/src/help/unknown.rs	git	help.c levenshtein.c	GPL-2.0-only
 crates/xgit-core/src/help/width.rs	git	utf8.c unicode-width.h	GPL-2.0-only
+crates/xgit-cli/src/commands/replace.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace/edit.rs	git	builtin/replace.c object-file.c editor.c	GPL-2.0-only
+crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
+crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only
