@@ -21,6 +21,7 @@ mod credential;
 mod credential_store;
 mod count_objects;
 mod commit_tree;
+mod fast_import;
 mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
@@ -31,6 +32,7 @@ mod init;
 mod mktag;
 mod mktree;
 mod ls_files;
+mod ls_remote;
 mod ls_tree;
 mod mailinfo;
 mod mailsplit;
@@ -72,6 +74,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
+    ("fast-import", fast_import::run),
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
@@ -83,6 +86,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mktag", mktag::run),
     ("mktree", mktree::run),
     ("ls-files", ls_files::run),
+    ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
