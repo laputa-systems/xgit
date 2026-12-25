@@ -6,6 +6,8 @@ use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use xgit_core::attributes::Sources;
+use xgit_core::convert::{CheckoutMetadata, Converter};
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
 use xgit_core::mailmap::Mailmap;
@@ -144,8 +146,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if matches!(request, Request::Batch(_)) {
         names = names.without_id_warnings();
     }
-    let mut session =
-        Session { repository: &repository, environment, directory, odb: &odb, names, mailmap: None, out: &mut **out };
+    let mut session = Session {
+        repository: &repository,
+        environment,
+        directory,
+        odb: &odb,
+        names,
+        mailmap: None,
+        converter: None,
+        out: &mut **out,
+    };
     let result = session.answer(&request, flags.use_mailmap);
     session.print_notices();
     result
@@ -498,6 +508,8 @@ struct Session<'a> {
     names: ObjectNames<'a>,
     /// Set while identities are rewritten.
     mailmap: Option<Mailmap>,
+    /// Loaded when a blob is converted to its worktree form.
+    converter: Option<Converter>,
     out: &'a mut dyn Write,
 }
 
@@ -635,10 +647,27 @@ impl Session<'_> {
             let text = format!("cannot read object {} '", named.oid);
             return Err(Error::Failed { message: message([&text as _, &path as _, &"'" as _]), status: 255 });
         };
-        if object.kind == ObjectKind::Blob && named.mode.is_none_or(is_regular) {
-            return Err(Error::unsupported(WORKTREE_CONVERSION));
+        if object.kind != ObjectKind::Blob || named.mode.is_some_and(|mode| !is_regular(mode)) {
+            return self.write(&object.data);
         }
-        self.write(&object.data)
+        let content = {
+            let converter = match &self.converter {
+                Some(converter) => converter,
+                None => {
+                    let loaded = Converter::load(
+                        self.environment,
+                        &self.repository.config,
+                        Some(self.repository),
+                        self.odb.notices(),
+                    )?;
+                    self.converter.insert(loaded)
+                }
+            };
+            let metadata = CheckoutMetadata { blob: Some(named.oid), ..CheckoutMetadata::default() };
+            let sources = Sources { repository: Some(self.repository), odb: Some(self.odb), index: None };
+            converter.convert_to_worktree(sources, path, object.data, &metadata)?
+        };
+        self.write(&content)
     }
 
     /// Without a configured driver `--textconv` changes nothing.
@@ -823,7 +852,7 @@ impl Session<'_> {
     }
 }
 
-const WORKTREE_CONVERSION: &str = "--filters, which needs conversion to the worktree form";
+const WORKTREE_CONVERSION: &str = "--filters --batch, which needs conversion to the worktree form";
 
 fn is_regular(mode: Mode) -> bool {
     mode.object_kind() == ObjectKind::Blob && !mode.is_symlink()
