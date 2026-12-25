@@ -946,7 +946,8 @@ impl<'a> Revision<'a> {
         repo_dir: &Path,
         prefixes: Option<&[Vec<u8>]>,
     ) -> Result<Vec<Oid>> {
-        let environment = alternate_environment(self.environment, repo_dir);
+        let mut environment = alternate_environment(self.environment);
+        environment.set("GIT_DIR", repo_dir.as_os_str());
         let repository = match Repository::discover(&environment, repo_dir)? {
             Discovery::Found(repository) => repository,
             Discovery::NotFound(_) => return Ok(Vec::new()),
@@ -966,7 +967,7 @@ impl<'a> Revision<'a> {
     }
 
     fn read_alternate_refs_command(&self, command: &[u8], repo_dir: &Path) -> Result<Vec<Oid>> {
-        let environment = alternate_environment(self.environment, repo_dir);
+        let environment = alternate_environment(self.environment);
         let arguments = vec![
             OsString::from_vec(command.to_vec()),
             OsString::from_vec(repo_dir.as_os_str().as_bytes().to_vec()),
@@ -1810,7 +1811,7 @@ fn split_whitespace_bytes(value: &[u8]) -> Vec<Vec<u8>> {
     result
 }
 
-fn alternate_environment(environment: &Environment, repo_dir: &Path) -> Environment {
+fn alternate_environment(environment: &Environment) -> Environment {
     let mut alternate = environment.clone();
     for name in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -1831,7 +1832,6 @@ fn alternate_environment(environment: &Environment, repo_dir: &Path) -> Environm
     ] {
         alternate.remove(name);
     }
-    alternate.set("GIT_DIR", repo_dir.as_os_str());
     alternate
 }
 
