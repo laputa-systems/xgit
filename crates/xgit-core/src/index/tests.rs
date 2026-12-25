@@ -6,7 +6,9 @@ use super::verify::{Verdict, check_path};
 use super::*;
 use crate::config::Config;
 use crate::error::Error;
+use crate::cache_tree::{Answer, CacheTree, WriteFlags};
 use crate::lockfile::Lock;
+use crate::loose::Writer;
 use crate::object::ObjectKind;
 use crate::odb::tests::Fixture;
 use crate::odb::{Notice, Notices, Odb};
@@ -269,6 +271,54 @@ fn what_is_written_reads_back_and_a_changed_entry_drops_the_cache_tree() {
                 assert_eq!(index.extension(CACHE_TREE), None);
             }
         }
+    }
+}
+
+#[test]
+fn a_changed_entry_invalidates_only_the_cache_tree_of_its_own_path() {
+    let hash = HashKind::Sha1;
+    let fixture = Fixture::new("index-cache-tree-path", hash);
+    let odb = fixture.odb();
+    let blob = fixture.put(ObjectKind::Blob, b"x");
+    let build = |paths: &[&str]| {
+        let mut builder = Builder::new(2, hash);
+        for path in paths {
+            builder = builder.add(path, 0, Mode::FILE, blob);
+        }
+        parse(&builder.build(), hash).unwrap()
+    };
+    let writer = Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+    let mut index = build(&["dir1/a", "dir2/b", "top"]);
+    let answer = crate::cache_tree::write_tree(&mut index, &odb, &writer, WriteFlags::default(), None);
+    assert!(matches!(answer, Ok(Answer::Tree(_))));
+    let tree = |index: &Index| {
+        let data = index.extension(CACHE_TREE).unwrap();
+        CacheTree::read(data, hash).unwrap().unwrap()
+    };
+    let valid = tree(&index);
+    assert!(valid.entry_count() >= 0 && valid.find(b"dir2/").is_some_and(|dir| dir.entry_count() >= 0));
+
+    let mut added = index.clone();
+    assert_eq!(added.add(entry("dir1/new", Stage::Merged, hash), ADD, &settings()), Ok(true));
+    let after = tree(&added);
+    assert!(after.entry_count() < 0);
+    assert!(after.find(b"dir1/").is_some_and(|dir| dir.entry_count() < 0));
+    assert!(after.find(b"dir2/").is_some_and(|dir| dir.entry_count() >= 0));
+
+    let changes: [fn(&mut Index); 3] = [
+        |index| assert!(index.remove(b"dir2/b").is_ok()),
+        |index| assert!(index.set_flag(b"dir2/b", Flag::AssumeValid, true)),
+        |index| assert!(index.set_executable(b"dir2/b", true)),
+    ];
+    for change in changes {
+        let mut index = build(&["dir1/a", "dir2/b", "top"]);
+        let answer = crate::cache_tree::write_tree(&mut index, &odb, &writer, WriteFlags::default(), None);
+        assert!(matches!(answer, Ok(Answer::Tree(_))));
+        change(&mut index);
+        let after = tree(&index);
+        assert!(after.entry_count() < 0);
+        assert!(after.find(b"dir2/").is_some_and(|dir| dir.entry_count() < 0));
+        assert!(after.find(b"dir1/").is_some_and(|dir| dir.entry_count() >= 0));
     }
 }
 

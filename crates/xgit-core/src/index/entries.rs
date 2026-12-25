@@ -72,7 +72,7 @@ impl Index {
         }
         let mut position = match self.position(&entry.path, entry.stage) {
             Ok(at) => {
-                self.invalidate_trees();
+                self.invalidate_trees(&entry.path);
                 self.entries[at] = entry;
                 self.changed = true;
                 return Ok(true);
@@ -80,7 +80,7 @@ impl Index {
             Err(at) => at,
         };
         self.check_paths_may_change()?;
-        self.invalidate_trees();
+        self.invalidate_trees(&entry.path);
         let mut may_add = options.add;
         if entry.stage == Stage::Merged {
             let count = self.entries[position..].iter().take_while(|other| other.path == entry.path).count();
@@ -147,7 +147,7 @@ impl Index {
     /// Removes every stage of a path. Upstream `remove_file_from_index`.
     pub fn remove(&mut self, path: &[u8]) -> Result<()> {
         self.check_paths_may_change()?;
-        self.invalidate_trees();
+        self.invalidate_trees(path);
         let start = self.entries.partition_point(|entry| entry.path.as_slice() < path);
         let count = self.entries[start..].iter().take_while(|entry| entry.path == path).count();
         self.remove_range(start..start + count, |_| true);
@@ -162,6 +162,7 @@ impl Index {
         let removed: Vec<Entry> = self.entries.extract_if(range, |entry| is_removed(entry)).collect();
         for entry in &removed {
             self.record_resolved(entry);
+            self.invalidate_trees(&entry.path);
         }
         self.changed |= !removed.is_empty();
     }
@@ -173,7 +174,7 @@ impl Index {
             Flag::AssumeValid => self.entries[at].assume_valid = value,
             Flag::SkipWorktree => self.entries[at].skip_worktree = value,
         }
-        self.invalidate_trees();
+        self.invalidate_trees(path);
         self.changed = true;
         true
     }
@@ -186,14 +187,25 @@ impl Index {
             return false;
         }
         self.entries[at].mode = if executable { Mode::EXECUTABLE } else { Mode::FILE };
-        self.invalidate_trees();
+        self.invalidate_trees(path);
         self.changed = true;
         true
     }
 
-    /// Forgets the tree ids cached for the entries, none of which may outlive a changed entry.
-    /// Upstream keeps those of the directories that did not change.
-    fn invalidate_trees(&mut self) {
-        self.remove_extension(CACHE_TREE);
+    /// Makes stale the cache-tree entries of every directory on the way to `path`, keeping
+    /// those of the directories that did not change. Upstream `cache_tree_invalidate_path`.
+    fn invalidate_trees(&mut self, path: &[u8]) {
+        let Some(data) = self.extension(CACHE_TREE) else { return };
+        let Ok(Some(mut tree)) = crate::cache_tree::CacheTree::read(data, self.hash) else {
+            self.remove_extension(CACHE_TREE);
+            return;
+        };
+        tree.invalidate_path(path);
+        let mut data = Vec::new();
+        if tree.write(&mut data).is_err() {
+            self.remove_extension(CACHE_TREE);
+            return;
+        }
+        self.set_cache_tree(data);
     }
 }
