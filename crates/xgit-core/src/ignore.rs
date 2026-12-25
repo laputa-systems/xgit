@@ -528,6 +528,7 @@ fn partition_point(entries: &[crate::index::Entry], path: &[u8]) -> usize {
 
 /// Evaluates ignore rules for paths relative to one worktree, caching per-directory files.
 /// `check-ignore` reads paths through this wrapper.
+#[derive(Debug)]
 pub struct IgnoreMatcher<'a> {
     excludes: Excludes<'a>,
 }

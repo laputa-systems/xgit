@@ -160,6 +160,7 @@ pub enum ReadStatus {
 }
 
 /// Reads packets as lines, remembering one peeked packet. Upstream `struct packet_reader`.
+#[derive(Debug)]
 pub struct Reader<R: Read> {
     input: R,
     cached: Option<Result<ReadStatus, crate::Error>>,
