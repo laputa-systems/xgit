@@ -28,6 +28,7 @@ mod show_index;
 mod stripspace;
 mod update_index;
 mod unpack_file;
+mod unpack_objects;
 mod var;
 mod url_parse;
 mod version;
@@ -60,6 +61,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("stripspace", stripspace::run),
     ("update-index", update_index::run),
     ("unpack-file", unpack_file::run),
+    ("unpack-objects", unpack_objects::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("version", version::run),

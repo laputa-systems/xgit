@@ -5,6 +5,7 @@
 
 mod delta;
 mod hash_file;
+pub mod unpack;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
