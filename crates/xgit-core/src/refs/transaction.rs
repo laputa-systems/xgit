@@ -455,7 +455,16 @@ fn peel_new_value(
         let start = format!("trying to write non-commit object {oid} to branch '");
         return Err(TransactionFailure::new(Refusal::InvalidNewValue, &[start.as_bytes(), name, b"'"]));
     }
-    if object.kind == ObjectKind::Tag { peel(oid, odb).map_err(TransactionFailure::generic) } else { Ok(None) }
+    if object.kind == ObjectKind::Tag {
+        // Upstream ignores a tag that does not peel cleanly here: the ref is still written,
+        // just without a peeled value, after the peeling error reaches the notices.
+        return match peel(oid, odb) {
+            Ok(peeled) => Ok(peeled),
+            Err(Error::Fatal(_)) | Err(Error::Failed { .. }) => Ok(None),
+            Err(error) => Err(TransactionFailure::generic(error)),
+        };
+    }
+    Ok(None)
 }
 
 /// What a tag finally points to. `None` when `oid` is no tag, or leads to a missing object.
