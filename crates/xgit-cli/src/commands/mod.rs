@@ -19,6 +19,7 @@ mod index_pack;
 mod mktag;
 mod mktree;
 mod ls_tree;
+mod mailsplit;
 mod prune_packed;
 mod sh_i18n_envsubst;
 mod show_index;
@@ -47,6 +48,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mktag", mktag::run),
     ("mktree", mktree::run),
     ("ls-tree", ls_tree::run),
+    ("mailsplit", mailsplit::run),
     ("prune-packed", prune_packed::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
