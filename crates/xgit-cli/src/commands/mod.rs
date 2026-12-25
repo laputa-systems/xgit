@@ -13,6 +13,7 @@ mod check_ref_format;
 mod checkout_index;
 mod cat_file;
 mod config;
+mod credential;
 mod count_objects;
 mod commit_tree;
 mod get_tar_commit_id;
@@ -48,6 +49,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
     ("config", config::run),
+    ("credential", credential::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
