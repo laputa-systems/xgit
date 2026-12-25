@@ -122,10 +122,11 @@ impl Files {
 
     fn packed(&self) -> Result<Rc<PackedRefs>> {
         let path = self.common_dir.join("packed-refs");
+        let shown = self.shown_path("", b"packed-refs");
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(e) if is_missing(&e) => return Ok(Rc::default()),
-            Err(e) => return Err(Error::io("couldn't stat", &path, &e)),
+            Err(e) => return Err(Error::io("couldn't stat", &shown, &e)),
         };
         let stamp = Stamp::of(&metadata);
         if let Some((known, packed)) = &*self.packed.borrow() && *known == stamp {
@@ -134,9 +135,9 @@ impl Files {
         let text = match fs::read(&path) {
             Ok(text) => text,
             Err(e) if is_missing(&e) => return Ok(Rc::default()),
-            Err(e) => return Err(Error::io("couldn't read", &path, &e)),
+            Err(e) => return Err(Error::io("couldn't read", &shown, &e)),
         };
-        let packed = Rc::new(PackedRefs::parse(&path, text, self.hash)?);
+        let packed = Rc::new(PackedRefs::parse(&shown, text, self.hash)?);
         self.packed.replace(Some((stamp, packed.clone())));
         Ok(packed)
     }
