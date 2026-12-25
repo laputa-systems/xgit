@@ -5,7 +5,8 @@ use std::io::Write;
 use crate::error::message;
 use crate::object::ObjectKind;
 use crate::oid::Oid;
-use crate::refs::{Peeled, Resolution};
+use crate::refname::{RefNameOptions, check_refname_format};
+use crate::refs::{Peeled, Resolution, Target, Unresolved};
 use crate::wildmatch::{matches as wildmatch, Flags as WildFlags};
 use crate::{Error, Result};
 
@@ -281,6 +282,39 @@ fn root_ref_candidates(workspace: &Workspace) -> Result<Vec<Candidate>> {
     Ok(found)
 }
 
+
+/// Upstream `apply_ref_filter`: a ref whose name is ill-formed warns about its name, an
+/// unresolvable symbolic ref is left out silently, and unresolvable content warns as broken.
+fn warn_unresolved(workspace: &Workspace, unresolved: &Unresolved) -> Result<()> {
+    let name = &unresolved.name;
+    let allow_onelevel = RefNameOptions { allow_onelevel: true, refspec_pattern: false };
+    if !check_refname_format(name, allow_onelevel) {
+        workspace.refs().notices().warning(message([
+            &"ignoring ref with broken name " as _,
+            name as _,
+        ]));
+        return Ok(());
+    }
+    match workspace.refs().read(name)? {
+        Some(Target::Symbolic(_)) => Ok(()),
+        Some(Target::Oid(oid)) if oid.is_null() => {
+            workspace.refs().notices().warning(message([
+                &"ignoring broken ref " as _,
+                name as _,
+            ]));
+            Ok(())
+        }
+        _ if unresolved.reason == Resolution::Broken => {
+            workspace.refs().notices().warning(message([
+                &"ignoring broken ref " as _,
+                name as _,
+            ]));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn collect_candidates(workspace: &Workspace, filter: &Filter) -> Result<Vec<Candidate>> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let single = match filter.kind {
@@ -316,14 +350,7 @@ fn collect_candidates(workspace: &Workspace, filter: &Filter) -> Result<Vec<Cand
                         symref: raw_target,
                     });
                 }
-                Err(unresolved) => {
-                    if unresolved.reason == Resolution::Broken {
-                        workspace.refs().notices().warning(message([
-                            &"ignoring broken ref " as _,
-                            &unresolved.name as _,
-                        ]));
-                    }
-                }
+                Err(unresolved) => warn_unresolved(workspace, &unresolved)?,
             }
         }
     }
