@@ -77,6 +77,7 @@ crates/xgit-core/src/convert/line_endings.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/convert/process.rs	git	convert.c sub-process.c	GPL-2.0-only
 crates/xgit-core/src/convert/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c strbuf.c	GPL-2.0-only
+crates/xgit-core/src/dir.rs	git	dir.c setup.c	GPL-2.0-only
 crates/xgit-core/src/editor.rs	git	editor.c	GPL-2.0-only
 crates/xgit-core/src/entry.rs	git	entry.c symlinks.c	GPL-2.0-only
 crates/xgit-core/src/pager.rs	git	pager.c	GPL-2.0-only

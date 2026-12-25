@@ -15,6 +15,7 @@ pub mod convert;
 pub mod ctype;
 pub mod credential;
 pub mod date;
+pub mod dir;
 pub mod durability;
 pub mod editor;
 pub mod entry;
