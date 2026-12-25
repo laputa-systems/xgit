@@ -182,7 +182,12 @@ crates/xgit-core/src/revwalk/fork_point.rs	git	commit.c commit-reach.c	GPL-2.0-o
 crates/xgit-core/src/revwalk/merge_base.rs	git	commit-reach.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/prio_queue.rs	git	prio-queue.c	GPL-2.0-only
 crates/xgit-core/src/refname.rs	git	refs.c builtin/check-ref-format.c	GPL-2.0-only
-crates/xgit-core/src/reflog.rs	git	refs/files-backend.c	GPL-2.0-only
+crates/xgit-core/src/reflog.rs	git	refs/files-backend.c reflog.c reflog-walk.c builtin/reflog.c	GPL-2.0-only
+crates/xgit-cli/src/commands/reflog.rs	git	builtin/reflog.c reflog.c reflog-walk.c parse-options.c	GPL-2.0-only
+crates/xgit-core/src/reflog/expire.rs	git	reflog.c reflog.h refs/files-backend.c reachable.c	GPL-2.0-only
+crates/xgit-core/src/reflog/show.rs	git	reflog-walk.c reflog-walk.h pretty.c log-tree.c builtin/log.c	GPL-2.0-only
+crates/xgit-core/src/reflog/walk.rs	git	reflog-walk.c refs.c object-name.c	GPL-2.0-only
+crates/xgit-core/src/reflog/write.rs	git	refs/files-backend.c refs.c ident.c	GPL-2.0-only
 crates/xgit-core/src/refs/files.rs	git	refs/files-backend.c refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/files/directory.rs	git	path.c dir.c refs/files-backend.c	GPL-2.0-only
 crates/xgit-core/src/refs/files/log.rs	git	refs/files-backend.c	GPL-2.0-only
@@ -293,3 +298,10 @@ crates/xgit-core/src/help/lists.rs	git	help.c git.c	GPL-2.0-only
 crates/xgit-core/src/help/table.rs	git	command-list.h git.c	GPL-2.0-only
 crates/xgit-core/src/help/unknown.rs	git	help.c levenshtein.c	GPL-2.0-only
 crates/xgit-core/src/help/width.rs	git	utf8.c unicode-width.h	GPL-2.0-only
+crates/xgit-cli/src/commands/replace.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace/edit.rs	git	builtin/replace.c object-file.c editor.c	GPL-2.0-only
+crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
+crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
+crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only

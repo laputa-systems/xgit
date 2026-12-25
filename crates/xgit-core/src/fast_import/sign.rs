@@ -7,7 +7,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
-use crate::error::message;
+use crate::error::{errno_text, message};
 use crate::oid::HashKind;
 use crate::run_command::{ChildProcess, Stream};
 use crate::{Error, Result, tempfile};
@@ -161,12 +161,13 @@ impl Engine<'_> {
         let prefix = self.repository.git_dir.join(prefix);
         let bytes = [prefix.as_os_str().as_bytes(), b""].concat();
         let (name, mut file) = tempfile::create(&bytes)
-            .map_err(|error| Error::fatal(format!("could not create temporary file: {error}")))?;
-        file.write_all(contents)
-            .map_err(|error| Error::fatal(format!("failed writing temporary file: {error}")))?;
-        drop(file);
+            .map_err(|error| Error::fatal(format!("could not create temporary file: {}", errno_text(&error))))?;
         let path = PathBuf::from(OsStr::from_bytes(&name));
-        Ok((TempFile { path: path.clone() }, path))
+        let guard = TempFile { path: path.clone() };
+        file.write_all(contents)
+            .map_err(|error| Error::fatal(format!("failed writing temporary file: {}", errno_text(&error))))?;
+        drop(file);
+        Ok((guard, path))
     }
 
     fn run_ssh_keygen(

@@ -180,7 +180,25 @@ pub fn write_pc_item(
         return Ok(());
     };
     let sources = Sources { repository: Some(repository), odb: Some(odb), index: None };
-    let data = converter.convert_to_worktree(sources, &item.name, blob, &CheckoutMetadata::default())?;
+    let data = match converter.convert_to_worktree(sources, &item.name, blob, &CheckoutMetadata::default()) {
+        Ok(data) => data,
+        Err(error) => {
+            let reason = match error {
+                Error::Fatal(text) | Error::Failed { message: text, .. } | Error::Unsupported(text) => text,
+                other => format!("exit status {}", other.status()).into_bytes(),
+            };
+            odb.notices().error(message([
+                &"unable to convert file '" as _,
+                &path as _,
+                &"': " as _,
+                &reason as _,
+            ]));
+            drop(file);
+            let _ = fs::remove_file(Path::new(os_str(&path)));
+            item.status = PcItemStatus::Failed;
+            return Ok(());
+        }
+    };
     if let Err(error) = file.write_all(&data) {
         let _ = error;
         odb.notices().error(message([&"unable to write file '" as _, &path as _, &"'" as _]));

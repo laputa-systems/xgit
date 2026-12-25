@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 
+use crate::error::message;
 use crate::object::ObjectKind;
 use crate::oid::Oid;
 use crate::tree::{Mode, entries as tree_entries};
@@ -366,10 +367,10 @@ impl Engine<'_> {
             }
             let mut leaf = Leaf::default();
             if !self.tree_content_remove(root, &note.fullpath, Some(&mut leaf), false)? {
-                return Err(Error::fatal(format!(
-                    "failed to remove path {}",
-                    String::from_utf8_lossy(&note.fullpath)
-                )));
+                return Err(Error::fatal(message([
+                    &"failed to remove path " as _,
+                    &note.fullpath as _,
+                ])));
             }
             let oid = leaf.oid.or(Some(note.oid));
             self.tree_content_set(root, &real, oid, leaf.mode, leaf.tree)?;
