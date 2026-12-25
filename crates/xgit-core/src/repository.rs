@@ -379,7 +379,10 @@ impl Inspection {
         } else {
             default_work_tree
         };
-        let work_tree = work_tree.map(|path| fs::canonicalize(&path).unwrap_or(path));
+        let work_tree = match work_tree {
+            Some(path) => Some(real_path_die_on_error(&path)?),
+            None => None,
+        };
         let is_configured = configured.is_some() || named.is_some();
         let name = if root == directory { name } else { git_dir.clone() };
         let setup = if is_explicit || is_configured {
@@ -729,6 +732,31 @@ pub(crate) fn common_dir(environment: &Environment, git_dir: &Path) -> Result<Pa
         return real_path(Path::new(common));
     }
     named_common_dir(git_dir)
+}
+
+/// Upstream `real_pathdup(path, 1)`: the canonical path, or the first component that does not
+/// exist named in the error. A missing last component is allowed.
+fn real_path_die_on_error(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) => {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                if let Ok(resolved) = fs::canonicalize(parent) {
+                    if !parent.as_os_str().is_empty() {
+                        return Ok(resolved.join(name));
+                    }
+                }
+            }
+            let mut missing = path.to_owned();
+            while let Some(parent) = missing.parent() {
+                if parent.as_os_str().is_empty() || parent == missing || parent.exists() {
+                    break;
+                }
+                missing = parent.to_owned();
+            }
+            Err(Error::io("Invalid path", &missing, &error))
+        }
+    }
 }
 
 /// The shared directory that a git directory itself names. Upstream `get_common_dir_noenv`.

@@ -20,7 +20,9 @@ mod config;
 mod credential;
 mod credential_store;
 mod count_objects;
+mod diff_tree;
 mod commit_tree;
+mod describe;
 mod fast_import;
 mod fetch_pack;
 mod for_each_repo;
@@ -46,6 +48,7 @@ mod reflog;
 mod read_tree;
 mod replace;
 mod sh_i18n_envsubst;
+mod show_branch;
 mod show_index;
 mod show_ref;
 mod stripspace;
@@ -79,7 +82,9 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential", credential::run),
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
+    ("diff-tree", diff_tree::run),
     ("commit-tree", commit_tree::run),
+    ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
@@ -106,6 +111,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("reflog", reflog::run),
     ("replace", replace::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
+    ("show-branch", show_branch::run),
     ("show-index", show_index::run),
     ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
