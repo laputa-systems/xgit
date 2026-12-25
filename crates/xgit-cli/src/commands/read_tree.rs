@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use xgit_core::cache_tree::{self, Answer, WriteFlags};
-use xgit_core::index::{Index, Settings, WritePolicy, Worktree};
+use xgit_core::index::{Index, Settings, Stage, WritePolicy, Worktree};
 use xgit_core::lockfile::Lock;
 use xgit_core::loose;
 use xgit_core::object::ObjectKind;
@@ -16,7 +16,8 @@ use xgit_core::object_name::{Answer as NameAnswer, ObjectNames, Options as NameO
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
 use xgit_core::refs::Refs;
-use xgit_core::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
+use xgit_core::repository::Repository;
+use xgit_core::unpack_trees::{MAX_UNPACK_TREES, Merge, Reset, UnpackOptions, unpack_trees};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -176,17 +177,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let index_path = Index::path(&repository, &context.environment, &original_directory);
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &original_directory, &refs)?;
-    let result = read_tree(context, &repository, &refs, &odb, &index_path, arguments);
+    let result = read_tree(context, &repository, &refs, &odb, &index_path, &original_directory, arguments);
     let _ = odb.notices().write_to(&mut io::stderr().lock());
     result
 }
 
 fn read_tree(
     context: &mut Context<'_>,
-    repository: &xgit_core::repository::Repository,
+    repository: &Repository,
     refs: &Refs,
     odb: &Odb,
     index_path: &Path,
+    original_directory: &Path,
     arguments: &[OsString],
 ) -> Result<u8> {
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
@@ -201,48 +203,11 @@ fn read_tree(
     if options.prefix.as_deref().is_some_and(|prefix| prefix.first() == Some(&b'/')) {
         return Err(Error::fatal("Invalid prefix, prefix cannot start with '/'"));
     }
-
-    let names = ObjectNames::new(repository, &context.environment, context.directory()?, refs, odb);
-    let mut trees: Vec<Oid> = Vec::new();
-    for argument in &parsed.arguments {
-        let bytes = argument.as_bytes();
-        let oid = match names.resolve(
-            bytes,
-            &NameOptions { any_hash: true, ..NameOptions::default() },
-        )? {
-            NameAnswer::Found(named) => named.oid,
-            _ => return Err(Error::fatal(format!("Not a valid object name {}", String::from_utf8_lossy(bytes)))),
-        };
-        if trees.len() >= xgit_core::unpack_trees::MAX_UNPACK_TREES {
-            return Err(Error::fatal(format!(
-                "I cannot read more than {} trees",
-                xgit_core::unpack_trees::MAX_UNPACK_TREES
-            )));
-        }
-        let Some((tree_oid, _object)) = odb.read_peeled(&oid, ObjectKind::Tree)? else {
-            return Err(Error::fatal(format!(
-                "failed to unpack tree object {}",
-                String::from_utf8_lossy(bytes)
-            )));
-        };
-        trees.push(tree_oid);
+    if options.index_output.is_some() {
+        return Err(Error::unsupported("--index-output"));
     }
-    if trees.is_empty() && !options.empty && !options.merge {
-        odb.notices().warning(
-            "read-tree: emptying the index with no arguments is deprecated; use --empty",
-        );
-    } else if !trees.is_empty() && options.empty {
-        return Err(Error::fatal("passing trees as arguments contradicts --empty"));
-    }
-    if options.index_only && options.update {
-        return Err(Error::fatal("-u and -i at the same time makes no sense"));
-    }
-    if (options.update || options.index_only) && !options.merge {
-        let flag = if options.update { "-u" } else { "-i" };
-        return Err(Error::fatal(format!("{flag} is meaningless without -m, --reset, or --prefix")));
-    }
-    if options.merge && !options.index_only {
-        context.enter_work_tree(repository)?;
+    if options.debug_unpack {
+        return Err(Error::unsupported("--debug-unpack"));
     }
     if options.recurse_submodules == Some(None) {
         return Err(Error::unsupported("--recurse-submodules without a value"));
@@ -254,113 +219,127 @@ fn read_tree(
         return Err(Error::unsupported("--recurse-submodules value"));
     }
 
-    let hold_worktree = options.merge || options.reset || options.prefix.is_some();
-    let mut stage = 0_u32;
-    let mut merge = options.merge || options.reset || options.prefix.is_some();
-    if hold_worktree {
-        let mut index = Index::read(index_path, odb.hash(), odb.notices())?;
-        let has_unmerged = index.entries().iter().any(|entry| entry.stage != xgit_core::index::Stage::Merged);
+    let merge_requested = options.merge || options.reset || options.prefix.is_some();
+    let mut index = if merge_requested {
+        let index = Index::read(index_path, odb.hash(), odb.notices())?;
+        let has_unmerged = index.entries().iter().any(|entry| entry.stage != Stage::Merged);
         if has_unmerged && (options.prefix.is_some() || options.merge) {
             return Err(Error::fatal("You need to resolve your current index first"));
         }
-        stage = 1;
-        if options.reset {
-            merge = true;
+        index
+    } else {
+        Index::empty(odb.hash())
+    };
+
+    let names = ObjectNames::new(repository, &context.environment, context.directory()?, refs, odb);
+    let mut trees: Vec<Oid> = Vec::new();
+    let mut stage = usize::from(merge_requested);
+    for argument in &parsed.arguments {
+        let bytes = argument.as_bytes();
+        if trees.len() >= MAX_UNPACK_TREES {
+            return Err(Error::fatal(format!("I cannot read more than {MAX_UNPACK_TREES} trees")));
         }
-        let prefix = context.directory()?.to_owned();
-        let prefix_os = repository.prefix(prefix.as_path()).unwrap_or_default();
-        let policy = WritePolicy::load(repository, &context.environment, &prefix_os, &Notices::default())?;
-        let lock = Lock::acquire(index_path, policy.lock_options())?;
-        policy.prepare(&mut index)?;
-        let worktree = Worktree::open(repository, &context.environment, odb)?;
-        let settings = Settings::from_config(&repository.config)?;
-        let initial_checkout = index.entries().is_empty();
-        for _tree in &trees {
-            stage += 1;
-        }
-        let kind = if !merge {
-            Merge::None
-        } else if stage <= 1 {
-            return Err(Error::fatal("you must specify at least one tree to merge"));
-        } else if stage == 2 {
-            if options.prefix.is_some() {
-                Merge::Bind
-            } else {
-                Merge::OneWay
-            }
-        } else if stage == 3 {
-            Merge::TwoWay
-        } else {
-            Merge::ThreeWay
+        let oid = match names.resolve(
+            bytes,
+            &NameOptions { any_hash: true, ..NameOptions::default() },
+        )? {
+            NameAnswer::Found(named) => named.oid,
+            _ => return Err(Error::fatal(format!("Not a valid object name {}", String::from_utf8_lossy(bytes)))),
         };
-        let head_idx = if stage >= 4 { (stage - 2) as i32 } else { 1 };
-        let unpack_options = UnpackOptions {
-            merge,
-            update: options.update,
-            preserve_ignored: options.update && !options.reset,
-            clone: false,
-            index_only: options.index_only,
-            trivial_merges_only: options.trivial,
-            verbose_update: options.verbose,
-            aggressive: options.aggressive,
-            skip_unmerged: false,
-            initial_checkout,
-            diff_index_cached: false,
-            skip_sparse_checkout: options.no_sparse_checkout,
-            quiet: options.quiet,
-            exiting_early: false,
-            dry_run: options.dry_run,
-            skip_cache_tree_update: trees.len() == 1 && options.prefix.is_none(),
-            reset: if options.reset { Reset::OverwriteUntracked } else { Reset::None },
-            prefix: options.prefix.clone(),
-            head_idx,
-            kind,
+        let Some((tree_oid, _object)) = odb.read_peeled(&oid, ObjectKind::Tree)? else {
+            return Err(Error::fatal(format!(
+                "failed to unpack tree object {}",
+                String::from_utf8_lossy(bytes)
+            )));
         };
-        index.clear_resolve_undo();
-        unpack_trees(odb, &mut index, &trees, &unpack_options, &settings)?;
-        if options.debug_unpack || options.dry_run {
-            return Ok(0);
-        }
-        if trees.len() == 1 && options.prefix.is_none() {
-            let writer = loose::Writer::open(odb, &repository.config, &context.environment)?;
-            let flags = WriteFlags { missing_ok: true, ..WriteFlags::default() };
-            match cache_tree::write_tree(&mut index, odb, &writer, flags, None)? {
-                Answer::Tree(_) => {}
-                Answer::UnmergedIndex => return Err(Error::fatal("unable to write new index file")),
-                Answer::PrefixNotFound => return Err(Error::fatal("unable to write new index file")),
-            }
-        }
-        index.write(lock, &policy, &worktree, odb.notices(), || {
-            Error::fatal("unable to write new index file")
-        })?;
-        return Ok(0);
+        trees.push(tree_oid);
+        stage += 1;
     }
-    let _ = (merge, stage);
-    let _ = options.index_output;
-    let _ = options.super_prefix;
-    let mut index = Index::read(index_path, odb.hash(), odb.notices())?;
-    let index_prefix = repository.prefix(context.directory()?).unwrap_or_default();
-    let policy = WritePolicy::load(repository, &context.environment, &index_prefix, &Notices::default())?;
+    if trees.is_empty() && !options.empty && !options.merge {
+        odb.notices().warning(
+            "read-tree: emptying the index with no arguments is deprecated; use --empty",
+        );
+    } else if !trees.is_empty() && options.empty {
+        return Err(Error::fatal("passing trees as arguments contradicts --empty"));
+    }
+    if options.index_only && options.update {
+        return Err(Error::fatal("-u and -i at the same time makes no sense"));
+    }
+    if (options.update || options.index_only) && !merge_requested {
+        let flag = if options.update { "-u" } else { "-i" };
+        return Err(Error::fatal(format!("{flag} is meaningless without -m, --reset, or --prefix")));
+    }
+    let prefix_os = repository
+        .prefix(original_directory)
+        .map(|prefix| prefix.as_os_str().to_os_string())
+        .unwrap_or_default();
+    if merge_requested && !options.index_only {
+        context.enter_work_tree(repository)?;
+    }
+
+    let mut kind = Merge::None;
+    let mut head_idx = -1_i32;
+    let mut initial_checkout = false;
+    if merge_requested {
+        kind = match stage - 1 {
+            0 => return Err(Error::fatal("you must specify at least one tree to merge")),
+            1 => {
+                if options.prefix.is_some() {
+                    Merge::Bind
+                } else {
+                    Merge::OneWay
+                }
+            }
+            2 => {
+                initial_checkout = index.entries().is_empty() && index.version() == 0;
+                Merge::TwoWay
+            }
+            _ => Merge::ThreeWay,
+        };
+        head_idx = if stage >= 4 { (stage - 2) as i32 } else { 1 };
+    }
+
+    let policy = WritePolicy::load(repository, &context.environment, &prefix_os, &Notices::default())?;
     let lock = Lock::acquire(index_path, policy.lock_options())?;
     policy.prepare(&mut index)?;
     let worktree = Worktree::open(repository, &context.environment, odb)?;
     let settings = Settings::from_config(&repository.config)?;
     let unpack_options = UnpackOptions {
-        dry_run: options.dry_run,
-        quiet: options.quiet,
+        merge: merge_requested,
+        update: options.update,
+        preserve_ignored: false,
+        clone: false,
+        index_only: options.index_only,
+        trivial_merges_only: options.trivial,
         verbose_update: options.verbose,
+        aggressive: options.aggressive,
+        skip_unmerged: false,
+        initial_checkout,
+        diff_index_cached: false,
         skip_sparse_checkout: options.no_sparse_checkout,
-        ..UnpackOptions::default()
+        quiet: options.quiet,
+        exiting_early: false,
+        dry_run: options.dry_run,
+        skip_cache_tree_update: trees.len() == 1 && options.prefix.is_none(),
+        reset: if options.reset { Reset::OverwriteUntracked } else { Reset::None },
+        prefix: options.prefix.clone(),
+        head_idx,
+        kind,
+        super_prefix: options.super_prefix.clone(),
     };
     index.clear_resolve_undo();
-    unpack_trees(odb, &mut index, &trees, &unpack_options, &settings)?;
-    if options.debug_unpack || options.dry_run {
+    unpack_trees(repository, &context.environment, odb, &mut index, &trees, &unpack_options, &settings)?;
+    if options.dry_run {
         return Ok(0);
     }
-    if trees.len() == 1 {
+    if trees.len() == 1 && options.prefix.is_none() {
         let writer = loose::Writer::open(odb, &repository.config, &context.environment)?;
         let flags = WriteFlags { missing_ok: true, ..WriteFlags::default() };
-        let _ = cache_tree::write_tree(&mut index, odb, &writer, flags, None)?;
+        match cache_tree::write_tree(&mut index, odb, &writer, flags, None)? {
+            Answer::Tree(_) => {}
+            Answer::UnmergedIndex => return Err(Error::fatal("unable to write new index file")),
+            Answer::PrefixNotFound => return Err(Error::fatal("unable to write new index file")),
+        }
     }
     index.write(lock, &policy, &worktree, odb.notices(), || {
         Error::fatal("unable to write new index file")

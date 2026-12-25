@@ -222,6 +222,8 @@ crates/xgit-core/src/tree/mktree.rs	git	builtin/mktree.c tree.c	GPL-2.0-only
 crates/xgit-core/src/tree/mod.rs	git	tree-walk.c tree-walk.h read-cache.c	GPL-2.0-only
 crates/xgit-core/src/tree/walk.rs	git	tree.c tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/unpack_trees.rs	git	unpack-trees.c unpack-trees.h	GPL-2.0-only
+crates/xgit-core/src/unpack_trees/merge.rs	git	unpack-trees.c	GPL-2.0-only
+crates/xgit-core/src/unpack_trees/traverse.rs	git	unpack-trees.c tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/url.rs	git	url.c	GPL-2.0-only
 crates/xgit-core/src/url/urlmatch.rs	git	urlmatch.c	GPL-2.0-only
 crates/xgit-core/src/userdiff.rs	git	userdiff.c diff.c	GPL-2.0-only
