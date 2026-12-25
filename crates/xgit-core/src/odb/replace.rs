@@ -26,6 +26,7 @@ impl Replacements {
             let name = reference.name;
             let hex = name.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
             let Some(original) = Oid::from_hex(repository.format.hash, hex) else {
+                let name = name.strip_prefix(base).unwrap_or(&name);
                 refs.notices().warning(message([&"bad replace ref name: " as _, &name as _]));
                 continue;
             };

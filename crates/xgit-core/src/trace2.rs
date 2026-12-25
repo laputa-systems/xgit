@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
+use crate::ctype;
 use crate::config::{Config, Scope, parse_bool};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
@@ -746,7 +747,7 @@ fn redact(word: &[u8]) -> Cow<'_, [u8]> {
 }
 
 fn split_list(text: &[u8]) -> Vec<Vec<u8>> {
-    text.split(|&byte| byte == b',').map(|item| item.trim_ascii().to_vec()).collect()
+    text.split(|&byte| byte == b',').map(|item| ctype::trim(item).to_vec()).collect()
 }
 
 /// Upstream `warning`, for the few problems with a target that the user hears about.

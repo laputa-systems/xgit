@@ -1,6 +1,6 @@
 //! Numbers and truth values as settings spell them. Ported from upstream `parse.c`.
 
-use super::parse::is_space;
+use crate::number::skip_blanks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NumberError {
@@ -20,7 +20,7 @@ impl NumberError {
 /// C `strtoimax` with base 0: the value and where it stops. Digits past the range of `i64`
 /// are consumed before the error is reported.
 fn integer_prefix(text: &[u8]) -> Result<(i64, usize), NumberError> {
-    let mut at = text.iter().take_while(|&&byte| is_space(byte)).count();
+    let mut at = text.len() - skip_blanks(text).len();
     let negative = text.get(at) == Some(&b'-');
     if matches!(text.get(at), Some(b'-' | b'+')) {
         at += 1;

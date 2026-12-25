@@ -1,6 +1,9 @@
+use std::cmp::Ordering;
+
 use crate::object::ObjectKind;
 use crate::odb::{Odb, ReadResult};
 use crate::oid::{HashKind, Oid};
+use crate::Result;
 
 use super::{entries, Entry, Mode};
 
@@ -47,23 +50,26 @@ pub fn find(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult<Option<Located>> {
     }
 }
 
-/// The entry for the first component of `path`, and what follows its slash. `None` also when a
-/// path goes on below something that is no directory.
+/// The entry that `path` starts with, and what follows its slash. `None` also when a path goes
+/// on below something that is no directory. Relies on the order of entries, and takes a name with
+/// a slash as it is, like upstream `find_tree_entry`.
 #[expect(clippy::type_complexity, reason = "an entry and the unread part of the path")]
 fn step<'t, 'p>(
     data: &'t [u8],
     path: &'p [u8],
     hash: HashKind,
-) -> ReadResult<Option<(Entry<'t>, Option<&'p [u8]>)>> {
-    let end = path.iter().position(|&byte| byte == b'/');
-    let (name, rest) = match end {
-        Some(end) => (&path[..end], Some(&path[end + 1..])),
-        None => (path, None),
-    };
+) -> Result<Option<(Entry<'t>, Option<&'p [u8]>)>> {
     for entry in entries(data, hash) {
         let entry = entry?;
-        if entry.name == name {
-            return Ok((rest.is_none() || entry.mode.is_directory()).then_some((entry, rest)));
+        let Some((start, rest)) = path.split_at_checked(entry.name.len()) else { continue };
+        match (start.cmp(entry.name), rest.split_first()) {
+            (Ordering::Greater, _) => {}
+            (Ordering::Less, _) => return Ok(None),
+            (Ordering::Equal, None) => return Ok(Some((entry, None))),
+            (Ordering::Equal, Some((b'/', rest))) => {
+                return Ok(entry.mode.is_directory().then_some((entry, Some(rest))));
+            }
+            (Ordering::Equal, Some(_)) => {}
         }
     }
     Ok(None)
@@ -77,7 +83,18 @@ pub fn find_following_symlinks(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult
     let mut path = path.to_vec();
     let mut links = 0;
     let failed = |links: usize| if links == 0 { Outcome::Missing } else { Outcome::Dangling };
+    let mut is_new = true;
     loop {
+        if std::mem::take(&mut is_new)
+            && !path.is_empty()
+            && let Some((oid, data)) = directories.last()
+        {
+            match entries(data, oid.kind()).ahead {
+                None => return Ok(failed(links)),
+                Some(Err(error)) => return Err(error.into()),
+                Some(Ok(_)) => {}
+            }
+        }
         let slashes = path.iter().take_while(|&&byte| byte == b'/').count();
         path.drain(..slashes);
         let Some((current, data)) = directories.last() else { return Ok(failed(links)) };
@@ -94,14 +111,7 @@ pub fn find_following_symlinks(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult
             path.drain(..end);
             continue;
         }
-        let mut found = None;
-        for entry in entries(data, current.kind()) {
-            let entry = entry?;
-            if entry.name == &path[..end] {
-                found = Some((entry.oid, entry.mode));
-                break;
-            }
-        }
+        let found = step(data, &path[..end], current.kind())?.map(|(entry, _)| (entry.oid, entry.mode));
         let is_last = end == path.len();
         match found {
             Some((oid, mode)) if mode.is_directory() => {
@@ -112,6 +122,7 @@ pub fn find_following_symlinks(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult
                     return Ok(failed(links));
                 };
                 directories.push((oid, object.data));
+                is_new = true;
                 path.drain(..=end);
             }
             Some((oid, mode)) if mode.is_symlink() => {
@@ -148,7 +159,7 @@ mod tests {
             let file = fixture.put(ObjectKind::Blob, b"file");
             let link = |target: &str| fixture.put(ObjectKind::Blob, target.as_bytes());
             let deep = fixture.tree(&[("100644", "f", file), ("120000", "up", link("../../top"))]);
-            let directory = fixture.tree(&[("40000", "deep", deep), ("120000", "back", link("deep/up"))]);
+            let directory = fixture.tree(&[("120000", "back", link("deep/up")), ("40000", "deep", deep)]);
             let root = fixture.tree(&[
                 ("120000", "absolute", link("/etc/x")),
                 ("120000", "away", link("dir/../../out/x")),
@@ -180,6 +191,28 @@ mod tests {
             assert_eq!(follow("top/x"), Outcome::NotDirectory);
             assert_eq!(follow("none"), Outcome::Missing);
         }
+    }
+
+    #[test]
+    fn names_are_found_by_order_and_may_hold_a_slash() {
+        let hash = HashKind::Sha1;
+        let raw = |names: &[(&str, &str)]| {
+            let entry = |(mode, name): &(&str, &str)| [mode.as_bytes(), b" ", name.as_bytes(), b"\0", &[7; 20]].concat();
+            names.iter().flat_map(entry).collect::<Vec<u8>>()
+        };
+        let found = |data: &[u8], path: &str| {
+            step(data, path.as_bytes(), hash).map(|found| found.map(|(entry, rest)| (entry.name.to_vec(), rest.map(<[u8]>::to_vec))))
+        };
+        let data = raw(&[("100644", "b"), ("100644", "a"), ("40000", "c"), ("100644", "d/e")]);
+        assert_eq!(found(&data, "a"), Ok(None));
+        assert_eq!(found(&data, "b"), Ok(Some((b"b".to_vec(), None))));
+        assert_eq!(found(&data, "b/x"), Ok(None));
+        assert_eq!(found(&data, "c/x/y"), Ok(Some((b"c".to_vec(), Some(b"x/y".to_vec())))));
+        assert_eq!(found(&data, "d/e"), Ok(Some((b"d/e".to_vec(), None))));
+        assert_eq!(found(&data, "c2"), Ok(None));
+        let bad = [data, raw(&[("1o", "z")])].concat();
+        assert_eq!(found(&bad, "c"), Ok(Some((b"c".to_vec(), None))));
+        assert!(found(&bad, "d/e").is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::object::{self, ObjectKind};
 use crate::odb::{Commit, Notices, Odb, Tag};
-use crate::oid::{HashKind, Oid};
+use crate::oid::Oid;
 use crate::packidx::PackIndex;
 use crate::fsck_object::RawEntries;
 use crate::{Error, Result};
@@ -78,8 +78,7 @@ impl Graph {
                 }
             }
             ObjectKind::Tag => {
-                let silent = !names_unknown_type(oid.kind(), data);
-                let tag = Tag::parse(oid, data).map_err(|error| if silent { invalid() } else { report(error) })?;
+                let tag = Tag::parse(oid, data).map_err(report)?.ok_or_else(invalid)?;
                 if self.node(&tag.target, tag.kind, notices).is_none() {
                     return refuse(format!("bad tag pointer to {} in {oid}", tag.target));
                 }
@@ -151,7 +150,7 @@ impl Graph {
                 std::iter::once((commit.tree, ObjectKind::Tree)).chain(parents).collect()
             }
             ObjectKind::Tag => {
-                let tag = Tag::parse(oid, data)?;
+                let Some(tag) = Tag::parse(oid, data)? else { return Ok(None) };
                 vec![(tag.target, tag.kind)]
             }
             ObjectKind::Tree => {
@@ -177,14 +176,6 @@ impl Graph {
             }
         }))
     }
-}
-
-/// The one problem of a tag's headers that upstream describes. Upstream `parse_tag_buffer`.
-fn names_unknown_type(hash: HashKind, tag: &[u8]) -> bool {
-    const LIMIT: usize = 20;
-    let line = tag.get(b"object \n".len() + hash.hex_len()..).and_then(|rest| rest.strip_prefix(b"type "));
-    let name = line.and_then(|line| line.split_inclusive(|byte| *byte == b'\n').next()?.strip_suffix(b"\n"));
-    name.is_some_and(|name| name.len() < LIMIT && ObjectKind::from_name(name).is_none())
 }
 
 /// Upstream packs local objects that a promisor pack refers to into a promisor pack of their

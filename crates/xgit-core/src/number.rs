@@ -1,10 +1,19 @@
 //! Numbers at the start of a text, read as C's `strtol` does.
 
+/// C `isspace` in the C locale, which the number readers of the C library skip.
+pub fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// `text` without the blanks that the C library skips before a number.
+pub fn skip_blanks(text: &[u8]) -> &[u8] {
+    &text[text.iter().take_while(|&&byte| is_blank(byte)).count()..]
+}
+
 /// A decimal number after optional blanks and sign, held to the range of `i64`, and the
 /// index where it stops. `None` when there are no digits.
 pub fn leading_decimal(text: &[u8]) -> Option<(i64, usize)> {
-    let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
-    let mut at = text.iter().take_while(|&byte| blank(byte)).count();
+    let mut at = text.len() - skip_blanks(text).len();
     let negative = text.get(at) == Some(&b'-');
     if matches!(text.get(at), Some(b'-' | b'+')) {
         at += 1;

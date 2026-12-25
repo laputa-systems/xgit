@@ -84,7 +84,11 @@ impl Sharing {
             Self::Exact(_) => (mode & !0o777) | tweak,
             _ => mode | tweak,
         };
-        if directory { shared | ((shared & 0o444) >> 2) | SET_GID } else { shared }
+        if !directory {
+            return shared;
+        }
+        let shared = shared | ((shared & 0o444) >> 2);
+        if shared & 0o060 != 0 { shared | SET_GID } else { shared }
     }
 }
 
@@ -109,5 +113,6 @@ mod tests {
         assert_eq!(Sharing::Widen(0o660).adjusted(0o644, false), 0o664);
         assert_eq!(Sharing::Exact(0o640).adjusted(0o644, false), 0o640);
         assert_eq!(Sharing::Widen(0o660).adjusted(0o755, true), 0o2775);
+        assert_eq!(Sharing::Exact(0o600).adjusted(0o755, true), 0o700);
     }
 }

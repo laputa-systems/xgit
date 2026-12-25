@@ -1,5 +1,6 @@
 //! Building tree objects from non-recursive `ls-tree` text, as `git mktree` does.
 
+use crate::number;
 use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::Oid;
@@ -51,12 +52,7 @@ fn fatal(parts: &[&[u8]]) -> Error {
 
 /// One `strtoul(text, &end, 8)` conversion, returning `(value as unsigned, end)`.
 fn parse_octal_prefix(bytes: &[u8]) -> Option<(u32, usize)> {
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at)
-        && matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-    {
-        at += 1;
-    }
+    let mut at = bytes.len() - number::skip_blanks(bytes).len();
     let mut negative = false;
     match bytes.get(at).copied() {
         Some(b'+') => at += 1,

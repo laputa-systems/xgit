@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
 
+use crate::ctype;
 use crate::Error;
 
 /// One message for standard error that does not end the command.
@@ -73,6 +74,7 @@ impl Notices {
                 }
             };
             out.write_all(prefix.as_bytes())?;
+            let text = if prefix.is_empty() { text } else { &ctype::without_controls(text) };
             out.write_all(text)?;
             out.write_all(b"\n")?;
         }

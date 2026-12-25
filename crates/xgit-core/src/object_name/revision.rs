@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 
 use crate::error::message;
 use crate::object::ObjectKind;
-use crate::odb::{Commit, Notice, Tag};
+use crate::odb::{Commit, Notice, Object, ReadError, ReadResult, Tag};
 use crate::oid::Oid;
 use crate::refs;
 use crate::{Error, Result};
@@ -98,7 +99,7 @@ impl ObjectNames<'_> {
         };
         for step in 0..count {
             if step > 0 {
-                let Some(next) = self.commit(&oid)? else { return Ok(Lookup::Missing) };
+                let Some(next) = self.odb.commit(&oid)? else { return Ok(Lookup::Missing) };
                 commit = next;
             }
             let Some(parent) = self.parents(&commit)?.first() else { return Ok(Lookup::Missing) };
@@ -107,27 +108,89 @@ impl ObjectNames<'_> {
         Ok(Lookup::Found(oid))
     }
 
+    /// Resolves a name to a commit, through tags. Upstream `lookup_commit_reference`.
     fn committish(&self, name: &[u8], how: How) -> Result<std::result::Result<(Oid, Commit), Lookup>> {
         let oid = match self.revision(name, How { hint: Hint::Committish, quiet: false, ..how })? {
             Lookup::Found(oid) => oid,
             failed => return Ok(Err(failed)),
         };
-        let Some((peeled, object)) = self.odb.peel_tags(&oid)? else { return Ok(Err(Lookup::Missing)) };
-        if object.kind != ObjectKind::Commit {
-            let text = format!("object {oid} is a {}, not a commit", object.kind.name());
-            self.refs.notices().error(text);
+        let Some(info) = unless_damaged(self.odb.info(&oid))? else { return Ok(Err(Lookup::Missing)) };
+        let (mut peeled, mut kind) = (oid, info.kind);
+        let mut seen = HashSet::new();
+        while kind == ObjectKind::Tag {
+            let tag = if self.is_new(&mut seen, &peeled) { self.parsed(&peeled, Some(kind))? } else { None };
+            let Some(tag) = tag.map(|tag| Tag::parse(&peeled, &tag.data)).transpose()?.flatten() else {
+                return Ok(Err(Lookup::Missing));
+            };
+            (peeled, kind) = (tag.target, tag.kind);
+        }
+        if kind != ObjectKind::Commit {
+            self.refs.notices().error(format!("object {oid} is a {}, not a commit", kind.name()));
             return Ok(Err(Lookup::Missing));
         }
-        Ok(Ok((peeled, Commit::parse(&peeled, &object.data)?)))
+        Ok(self.odb.commit(&peeled)?.map(|commit| (peeled, commit)).ok_or(Lookup::Missing))
     }
 
-    /// Reads a commit, with a notice when it is missing.
-    pub(super) fn commit(&self, oid: &Oid) -> Result<Option<Commit>> {
-        let commit = self.odb.commit(oid)?;
-        if commit.is_none() {
-            self.refs.notices().error(format!("Could not read {oid}"));
+    /// Replacements can make a chain of tags lead back to its start.
+    fn is_new(&self, seen: &mut HashSet<Oid>, oid: &Oid) -> bool {
+        let is_new = seen.insert(*oid);
+        if !is_new {
+            self.refs.notices().error(format!("object {oid} leads back to itself"));
         }
-        Ok(commit)
+        is_new
+    }
+
+    /// Reads an object whose type a name depends on. `None` when it is missing, malformed, not
+    /// what its id or its referrer says. Upstream `parse_object`.
+    fn parsed(&self, oid: &Oid, expected: Option<ObjectKind>) -> Result<Option<Object>> {
+        let Some(object) = self.odb.read(oid)? else { return Ok(None) };
+        if !self.odb.is_intact(oid, &object)? {
+            return Ok(None);
+        }
+        let problem = match (expected, object.kind) {
+            (Some(expected), kind) if expected != kind => {
+                Some(Error::fatal(format!("object {oid} is a {}, not a {}", expected.name(), kind.name())))
+            }
+            (_, ObjectKind::Tag) => match Tag::parse(oid, &object.data) {
+                Ok(None) => return Ok(None),
+                parsed => parsed.err(),
+            },
+            (_, ObjectKind::Commit) => Commit::parse(oid, &object.data).err(),
+            (_, ObjectKind::Tree | ObjectKind::Blob) => None,
+        };
+        match problem {
+            None => return Ok(Some(object)),
+            Some(Error::Fatal(text)) => self.refs.notices().error(text),
+            Some(error) => return Err(error),
+        }
+        Ok(None)
+    }
+
+    /// The first object that is no tag, or the first one of type `wanted`, on the way from `oid`
+    /// through tags and from a commit to its tree. The object may have another type than `wanted`
+    /// when the way ends there.
+    pub(super) fn peel(&self, oid: &Oid, wanted: Option<ObjectKind>) -> Result<Option<(Oid, Object)>> {
+        let (mut current, mut expected) = (*oid, None);
+        let mut seen = HashSet::new();
+        loop {
+            if !self.is_new(&mut seen, &current) {
+                return Ok(None);
+            }
+            let Some(object) = self.parsed(&current, expected)? else { return Ok(None) };
+            if wanted == Some(object.kind) {
+                return Ok(Some((current, object)));
+            }
+            (current, expected) = match object.kind {
+                ObjectKind::Tag => {
+                    let Some(tag) = Tag::parse(&current, &object.data)? else { return Ok(None) };
+                    (tag.target, Some(tag.kind))
+                }
+                ObjectKind::Commit if wanted.is_some() => {
+                    (Commit::parse(&current, &object.data)?.tree, Some(ObjectKind::Tree))
+                }
+                _ => return Ok(Some((current, object))),
+            };
+        }
     }
 
     /// The commit's parents. Refuses a repository whose history is cut or rewritten by shallow
@@ -165,11 +228,14 @@ impl ObjectNames<'_> {
         };
         let Lookup::Found(oid) = self.revision(base, How { hint, ..how })? else { return Ok(None) };
         match peel {
-            Peel::Anything => Ok(self.odb.read_verified(&oid)?.map(|_| oid)),
+            Peel::Anything => Ok(self.parsed(&oid, None)?.map(|_| oid)),
             Peel::To(kind) => self.peel_to(name, oid, kind),
             Peel::Tags => {
-                let found = self.odb.peel_tags(&oid)?;
-                if found.is_none() && self.odb.exists(&oid)? {
+                if self.parsed(&oid, None)?.is_none() {
+                    return Ok(None);
+                }
+                let found = self.peel(&oid, None)?;
+                if found.is_none() {
                     let text = "missing object referenced by '";
                     self.refs.notices().error(message([&text as _, &base as _, &"'" as _]));
                 }
@@ -187,24 +253,17 @@ impl ObjectNames<'_> {
 
     /// Upstream `repo_peel_to_type`.
     fn peel_to(&self, name: &[u8], oid: Oid, wanted: ObjectKind) -> Result<Option<Oid>> {
-        let mut current = oid;
-        loop {
-            let Some(object) = self.odb.read_verified(&current)? else { return Ok(None) };
-            current = match object.kind {
-                kind if kind == wanted => return Ok(Some(current)),
-                ObjectKind::Tag => Tag::parse(&current, &object.data)?.target,
-                ObjectKind::Commit => Commit::parse(&current, &object.data)?.tree,
-                ObjectKind::Tree | ObjectKind::Blob => {
-                    let text = format!(
-                        ": expected {} type, but the object dereferences to {} type",
-                        wanted.name(),
-                        object.kind.name()
-                    );
-                    self.refs.notices().error(message([&name as _, &text as _]));
-                    return Ok(None);
-                }
-            };
+        let Some((found, object)) = self.peel(&oid, Some(wanted))? else { return Ok(None) };
+        if object.kind == wanted {
+            return Ok(Some(found));
         }
+        let text = format!(
+            ": expected {} type, but the object dereferences to {} type",
+            wanted.name(),
+            object.kind.name()
+        );
+        self.refs.notices().error(message([&name as _, &text as _]));
+        Ok(None)
     }
 
     /// A full id, a ref, or a reflog entry. Upstream `get_oid_basic`.
@@ -252,6 +311,14 @@ impl ObjectNames<'_> {
 
     pub(super) fn warns_about_refs(&self) -> Result<bool> {
         Ok(self.repository.config.flag("core.warnambiguousrefs")?.unwrap_or(true))
+    }
+}
+
+/// Takes an object with no readable copy, which has been reported, for a missing one.
+pub(super) fn unless_damaged<T>(read: ReadResult<Option<T>>) -> Result<Option<T>> {
+    match read {
+        Err(ReadError::Corrupt(_)) => Ok(None),
+        read => Ok(read?),
     }
 }
 

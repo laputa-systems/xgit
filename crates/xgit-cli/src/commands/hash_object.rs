@@ -7,10 +7,11 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use xgit_core::config::Config;
 use xgit_core::convert::Converter;
-use xgit_core::error::errno_text;
+use xgit_core::error::{errno_text, message};
+use xgit_core::fsck_object::{Checker, Options as FsckOptions, Problem};
 use xgit_core::index::Storage;
 use xgit_core::object::{self, ObjectKind};
-use xgit_core::oid::HashKind;
+use xgit_core::oid::{HashKind, Oid};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::refs::Refs;
 use xgit_core::{Error, Result, loose, quote};
@@ -135,7 +136,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(SYNTAX.misuse(Some(text.as_bytes())));
     }
 
-    let refs = repository.as_ref().filter(|_| write).map(Refs::open).transpose()?;
+    let refs = repository.as_ref().map(Refs::open).transpose()?;
     let odb = match (&repository, &refs) {
         (Some(repository), Some(refs)) => {
             Some(Odb::open(repository, &context.environment, context.directory()?, refs)?)
@@ -143,7 +144,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         _ => None,
     };
     let writer =
-        odb.as_ref().map(|odb| loose::Writer::open(odb, &config, &context.environment)).transpose()?;
+        odb.as_ref().filter(|_| write).map(|odb| loose::Writer::open(odb, &config, &context.environment)).transpose()?;
 
     let notices = odb.as_ref().map_or_else(Notices::default, |odb| odb.notices().clone());
     let session = Session {
@@ -151,6 +152,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         hash,
         type_name,
         writer,
+        odb: odb.as_ref(),
         format_check,
         converter: Converter::load(&context.environment, &config, repository.as_ref(), &notices)?,
         no_filters,
@@ -233,6 +235,7 @@ struct Session<'a> {
     hash: HashKind,
     type_name: Vec<u8>,
     writer: Option<loose::Writer<'a>>,
+    odb: Option<&'a Odb>,
     format_check: bool,
     converter: Converter,
     no_filters: bool,
@@ -241,6 +244,30 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    /// Upstream `index_mem` with `INDEX_FORMAT_CHECK`: every message counts, whatever its severity,
+    /// but what the files that a tree names contain is only reported.
+    fn check_format(&self, object: ObjectKind, data: &[u8]) -> Result<()> {
+        let mut report = |problem: &Problem<'_>| {
+            let name = problem.id.name();
+            self.notices.error(message([
+                &"object fails fsck: " as _,
+                &name as _,
+                &": " as _,
+                &problem.message as _,
+            ]));
+            true
+        };
+        let mut checker = Checker::new(FsckOptions::new(self.hash, true), self.notices.clone());
+        if checker.check(&Oid::null(self.hash), object, Some(data), &mut report)? {
+            return Err(Error::fatal("refusing to create malformed object"));
+        }
+        let mut read = |oid: &Oid| match self.odb {
+            Some(odb) => Ok(odb.read(oid)?),
+            None => Ok(None),
+        };
+        checker.finish(&mut read, &mut report).map(|_| ())
+    }
+
     fn object_kind(&self) -> Result<ObjectKind> {
         ObjectKind::from_name(&self.type_name).ok_or_else(|| {
             let mut text = b"invalid object type \"".to_vec();
@@ -296,11 +323,7 @@ impl Session<'_> {
             data = converted?;
         }
         if self.format_check {
-            let messages = object::format_check(self.hash, object, &data);
-            if !messages.is_empty() {
-                messages.into_iter().for_each(|text| self.notices.error(text));
-                return Err(Error::fatal("refusing to create malformed object"));
-            }
+            self.check_format(object, &data)?;
         }
         let oid = match &self.writer {
             None => object::hash_object(self.hash, object, &data)?,

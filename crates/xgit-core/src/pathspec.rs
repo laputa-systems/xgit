@@ -1073,7 +1073,7 @@ fn match_entry(
         if pattern.get(pathlen) != Some(&b'/') {
             return false;
         }
-        if !mode.is_directory() && !(mode == Mode::GITLINK && pattern.len() > pathlen + 1) {
+        if !mode.is_directory() && !(mode == Mode::GITLINK && pattern.len() <= pathlen + 1) {
             return false;
         }
     }
