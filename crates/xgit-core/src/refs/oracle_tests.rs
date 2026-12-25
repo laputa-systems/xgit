@@ -22,7 +22,7 @@ use crate::{Error, Result};
 use super::reftable::is_marker;
 use super::{
     Effort, LogPolicy, NewValue, OldValue, RefUpdate, ReflogExpiry, Refs, Resolution, SymbolicPolicy, Target,
-    UpdateContext,
+    UpdateContext, create_storage,
 };
 
 pub(super) const FORMATS: [RefFormat; 2] = [RefFormat::Files, RefFormat::Reftable];
@@ -557,6 +557,63 @@ fn renames_and_reflog_changes_do_what_upstream_does() {
 }
 
 /// Both write to one repository in turn.
+/// The refs of a repository can be in a directory of their own, which each worktree has a part of.
+#[test]
+fn refs_in_another_place_are_shared_with_upstream() {
+    in_every_format(|format, hash| {
+        for is_relative in [true, false] {
+            check_other_place(format, hash, is_relative);
+        }
+    });
+}
+
+fn check_other_place(format: RefFormat, hash: HashKind, is_relative: bool) {
+    let world = World::new("elsewhere", format, hash);
+    let (sub, linked) = (world.root().join("sub"), world.root().join("linked"));
+    let place = if is_relative { sub.join(".git/refdir") } else { world.root().join("refdir") };
+    let location = if is_relative { Path::new("refdir") } else { &place };
+    let storage = format!("--ref-storage-format={}://{}", format.name(), location.display());
+    world.git(&["init", "-q", &storage, "--object-format", hash.name(), "-b", "main", "sub"]);
+    let snapshot = || {
+        let files = ["sub/.git/HEAD", "sub/.git/refs/heads"];
+        let files = files.map(|name| fs::read_to_string(world.root().join(name)).unwrap());
+        let mut names: Vec<_> = fs::read_dir(&place).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        (files, names)
+    };
+    let expected = snapshot();
+    let xgit = world.open_at(&sub);
+    fs::remove_dir_all(&place).unwrap();
+    fs::remove_dir_all(sub.join(".git/refs")).unwrap();
+    create_storage(&xgit.repository).unwrap();
+    let xgit = world.open_at(&sub);
+    xgit.update(&[point("HEAD", "refs/heads/main")]).unwrap();
+    assert_eq!(snapshot(), expected);
+
+    let git = |directory: &str, arguments: &[&str]| world.git(&[&["-C", directory], arguments].concat());
+    let tree = git("sub", &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let ids = ["one", "two"].map(|text| git("sub", &["commit-tree", "-m", text, tree.trim()]));
+    let [one, two] = ids.map(|id| Oid::from_hex(hash, id.trim().as_bytes()).unwrap());
+    let xgit = world.open_at(&sub);
+    xgit.update(&[set("refs/heads/main", one)]).unwrap();
+    git("sub", &["worktree", "add", "-q", "--detach", "../linked"]);
+    let xgit = world.open_at(&linked);
+    xgit.update(&[set("HEAD", two), set("refs/bisect/bad", one), set("refs/heads/new", two)]).unwrap();
+    assert_eq!(git("linked", &["rev-parse", "HEAD", "refs/bisect/bad"]), format!("{two}\n{one}\n"));
+    assert_eq!(git("sub", &["rev-parse", "HEAD", "refs/heads/new"]), format!("{one}\n{two}\n"));
+    git("linked", &["update-ref", "HEAD", &one.to_string()]);
+    git("sub", &["pack-refs", "--all"]);
+    let found = |opened: &Opened, name: &str| match opened.refs.resolve(name.as_bytes()).unwrap() {
+        Resolution::Found { oid, .. } => Some(oid),
+        _ => None,
+    };
+    let (xgit, main) = (world.open_at(&linked), world.open_at(&sub));
+    assert_eq!(["HEAD", "refs/bisect/bad", "refs/heads/new"].map(|name| found(&xgit, name)), [one, one, two].map(Some));
+    assert_eq!(found(&main, "refs/bisect/bad"), None);
+    assert_eq!(found(&main, "worktrees/linked/refs/bisect/bad"), Some(one));
+    git("sub", &["refs", "verify", "--strict"]);
+}
+
 #[test]
 fn both_can_write_to_one_repository() {
     in_every_format(|format, hash| {

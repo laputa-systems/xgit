@@ -30,7 +30,7 @@ use super::transaction::{
     Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, SymbolicPolicy, UpdateContext, check_available, check_old,
     fatal, peel, split_head, split_symbolic,
 };
-use super::{Backend, Duplication, create_directory, Effort, Original, Peeled, ReflogExpiry, Resolution, Stored, Target, follow, read};
+use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Resolution, Stored, Target, follow, read};
 
 type SharedStack = Rc<RefCell<Stack>>;
 
@@ -43,20 +43,6 @@ pub(super) struct Reftable {
     worktrees: PathBuf,
     hash: HashKind,
     stacks: RefCell<BTreeMap<PathBuf, SharedStack>>,
-}
-
-/// Creates the directory for the main stack, and the files without which older versions of Git
-/// do not take the directory for a repository.
-pub(super) fn create(git_dir: &Path, sharing: Sharing) -> Result<()> {
-    let directory = |path: PathBuf| create_directory(&path, sharing);
-    let file = |path: PathBuf, text: &str| {
-        let written = fs::write(&path, text).and_then(|()| sharing.apply(&path));
-        written.map_err(|error| Error::io("could not write to", &path, &error))
-    };
-    directory(git_dir.join("reftable"))?;
-    file(git_dir.join("HEAD"), "ref: refs/heads/.invalid\n")?;
-    directory(git_dir.join("refs"))?;
-    file(git_dir.join("refs/heads"), "this repository uses the reftable format\n")
 }
 
 #[derive(Clone, Copy, Debug)]

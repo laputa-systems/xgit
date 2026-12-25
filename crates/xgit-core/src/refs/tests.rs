@@ -113,6 +113,7 @@ fn a_linked_worktree_has_its_own_head_and_shares_branches() {
     fixture.file("refs/heads/main", format!("{a}\n"));
     fixture.file("refs/bisect/bad", format!("{a}\n"));
     fixture.file("worktrees/w/HEAD", format!("{b}\n"));
+    fixture.file("worktrees/w/commondir", "../..\n");
     fixture.file("worktrees/w/refs/bisect/bad", format!("{c}\n"));
     fixture.file("worktrees/w/logs/HEAD", format!("{a} {b} A <a> 1 +0000\tmoved\n"));
     let main = fixture.refs();

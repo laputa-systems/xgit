@@ -161,11 +161,34 @@ pub enum Effort {
 
 /// Creates the empty ref storage of a new repository, without `HEAD`.
 pub fn create_storage(repository: &Repository) -> Result<()> {
-    let (git_dir, sharing) = (&repository.git_dir, Sharing::from_config(&repository.config)?);
-    match repository.format.refs {
-        RefFormat::Files => files::create(git_dir, sharing),
-        RefFormat::Reftable => reftable::create(git_dir, sharing),
+    let sharing = Sharing::from_config(&repository.config)?;
+    let (directory, _) = repository.ref_directories()?;
+    fs::create_dir_all(&directory).map_err(|error| Error::io("could not create directory", &directory, &error))?;
+    let format = repository.format.refs;
+    match format {
+        RefFormat::Files => files::create(&directory, sharing)?,
+        RefFormat::Reftable => create_directory(&directory.join("reftable"), sharing)?,
     }
+    if repository.format.ref_location.is_some() {
+        return create_stubs(&repository.git_dir, "repository uses alternate refs storage", sharing);
+    }
+    match format {
+        RefFormat::Files => Ok(()),
+        RefFormat::Reftable => create_stubs(&directory, "this repository uses the reftable format", sharing),
+    }
+}
+
+/// Creates the files without which older versions of Git do not take the directory for a
+/// repository. Upstream `refs_create_refdir_stubs`.
+fn create_stubs(git_dir: &Path, notice: &str, sharing: Sharing) -> Result<()> {
+    let write = |name: &str, text: &str| {
+        let path = git_dir.join(name);
+        let written = fs::write(&path, format!("{text}\n")).and_then(|()| sharing.apply(&path));
+        written.map_err(|error| Error::io("could not write to", &path, &error))
+    };
+    write("HEAD", "ref: refs/heads/.invalid")?;
+    create_directory(&git_dir.join("refs"), sharing)?;
+    write("refs/heads", notice)
 }
 
 /// Makes a directory of a new ref storage, which may exist.
@@ -213,7 +236,7 @@ impl fmt::Debug for Refs {
 impl Refs {
     pub fn open(repository: &Repository) -> Result<Self> {
         let hash = repository.format.hash;
-        let (git_dir, common_dir) = (repository.git_dir.clone(), repository.common_dir.clone());
+        let (git_dir, common_dir) = repository.ref_directories()?;
         let backend: Box<dyn Backend> = match repository.format.refs {
             RefFormat::Files => Box::new(files::Files::new(git_dir, common_dir, hash)),
             RefFormat::Reftable => Box::new(reftable::Reftable::new(&git_dir, &common_dir, hash)),
