@@ -109,6 +109,14 @@ fn parse_args(cli: &mut Cli, arguments: &[OsString]) -> Result<()> {
                     Some(at) => (&word[..at], Some(&word[at + 1..])),
                     None => (word, None),
                 };
+                if name == b"--submodule" {
+                    let requested = value.unwrap_or(b"log");
+                    if requested == b"log" || requested == b"diff" {
+                        let mut what = b"--submodule=".to_vec();
+                        what.extend_from_slice(requested);
+                        return Err(Error::unsupported(what));
+                    }
+                }
                 match name {
                     b"--cached" => cli.cached = true,
                     b"--merge-base" => cli.merge_base = true,

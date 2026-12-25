@@ -436,10 +436,16 @@ pub fn run_diff_index(
         while end < entries.len() && entries[end].path == *path {
             end += 1;
         }
-        if prefix_matches(options, path)
-            && options.pathspec.match_pathspec(path, 0, None, false).is_matched()
-        {
-            groups.push((at, end));
+        let selected = prefix_matches(options, path)
+            && options.pathspec.match_pathspec(path, 0, None, false).is_matched();
+        if selected {
+            if entries[at..end].iter().any(|entry| entry.stage != Stage::Merged) {
+                groups.push((at, end));
+            } else {
+                for index in at..end {
+                    groups.push((index, index + 1));
+                }
+            }
         }
         at = end;
     }
