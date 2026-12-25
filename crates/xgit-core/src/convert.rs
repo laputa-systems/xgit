@@ -15,18 +15,22 @@ mod tests;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use crate::attributes::{Attributes, Sources};
 use crate::config::Config;
 use crate::environment::Environment;
 use crate::error::message;
-use crate::index::Storage;
-use crate::odb::Notices;
+use crate::index::{Index, Stage, Storage};
+use crate::object::ObjectKind;
+use crate::odb::{Notices, Odb};
 use crate::oid::HashKind;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
 use actions::Actions;
+#[doc(inline)]
+pub use actions::EolAttr;
 #[doc(inline)]
 pub use delayed::DelayedCheckout;
 use filter::{Direction, Filters, Outcome};
@@ -189,6 +193,12 @@ impl Converter {
         self.filters.available_blobs(command)
     }
 
+    /// Upstream `get_convert_attr_ascii`: the line-ending attributes of `path` as `git ls-files
+    /// --eol` prints them.
+    pub fn convert_attr_ascii(&self, sources: Sources<'_>, path: &[u8]) -> Result<&'static str> {
+        Ok(self.actions(sources, path)?.attr.ascii())
+    }
+
     /// Upstream `convert_attrs`.
     fn actions(&self, sources: Sources<'_>, path: &[u8]) -> Result<Actions<'_>> {
         let (values, warnings) = self.attributes.get_with_warnings(sources, path)?;
@@ -198,5 +208,42 @@ impl Converter {
             }
         }
         Actions::resolve(&values, &self.line_endings, &self.filters)
+    }
+}
+
+/// Upstream `gather_convert_stats_ascii`: how the line endings of this content look.
+pub fn convert_stats_ascii(data: &[u8]) -> &'static str {
+    let statistics = line_endings::Statistics::of(data);
+    if statistics.is_binary() {
+        return "-text";
+    }
+    match (statistics.crlf > 0, statistics.lone_lf > 0) {
+        (false, true) => "lf",
+        (true, false) => "crlf",
+        (true, true) => "mixed",
+        (false, false) => "none",
+    }
+}
+
+/// Upstream `get_cached_convert_stats_ascii`: the stats of the blob the index holds for `path`,
+/// which is the merged entry or, in a conflict, ours. Anything but a readable blob is `none`.
+pub fn cached_convert_stats_ascii(index: &Index, odb: &Odb, path: &[u8]) -> &'static str {
+    let Ok(stages) = index.stages(path) else { return "none" };
+    let entry = stages
+        .iter()
+        .find(|entry| entry.stage == Stage::Merged)
+        .or_else(|| stages.iter().find(|entry| entry.stage == Stage::Ours));
+    let Some(entry) = entry else { return "none" };
+    match odb.read(&entry.oid) {
+        Ok(Some(object)) if object.kind == ObjectKind::Blob => convert_stats_ascii(&object.data),
+        _ => "none",
+    }
+}
+
+/// Upstream `get_wt_convert_stats_ascii`: `""` when the file cannot be read.
+pub fn worktree_convert_stats_ascii(path: &Path) -> &'static str {
+    match std::fs::read(path) {
+        Ok(data) => convert_stats_ascii(&data),
+        Err(_) => "",
     }
 }
