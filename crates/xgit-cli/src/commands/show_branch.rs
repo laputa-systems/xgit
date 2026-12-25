@@ -9,11 +9,9 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use xgit_core::color::ColorBool;
 use xgit_core::date;
-use xgit_core::environment::Environment;
 use xgit_core::object_name::ObjectNames;
 use xgit_core::odb::Odb;
 use xgit_core::refs::Refs;
-use xgit_core::repository::Repository;
 use xgit_core::show_branch::{self, Options as ShowOptions};
 use xgit_core::{Error, Result};
 
@@ -68,47 +66,32 @@ static SYNTAX: Syntax<Id> = Syntax {
 };
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
-    let repository = context.repository()?;
-    let directory = context.directory()?.to_owned();
-    let directory = directory.as_path();
-    let Context { environment, out, .. } = context;
-    let refs = Refs::open(&repository)?;
-    let odb = Odb::open(&repository, environment, directory, &refs)?;
-    let names = ObjectNames::new(&repository, environment, directory, &refs, &odb);
-    let result = execute(&repository, environment, &refs, &odb, &names, arguments, &mut **out);
-    let _ = refs.notices().write_to(&mut std::io::stderr().lock());
-    result
-}
-
-fn execute(
-    repository: &Repository,
-    environment: &Environment,
-    refs: &Refs,
-    odb: &Odb,
-    names: &ObjectNames<'_>,
-    arguments: &[OsString],
-    out: &mut dyn Write,
-) -> Result<u8> {
+    let help = matches!(arguments, [word] if word == "-h" || word == "--help-all");
+    let repository = if help { None } else { Some(context.repository()?) };
+    let config = match &repository {
+        Some(repository) => repository.config.clone(),
+        None => context.config()?,
+    };
     let mut default_values: Vec<OsString> = Vec::new();
+    let mut config_notices: Vec<Vec<u8>> = Vec::new();
     let mut color_ui: Option<ColorBool> = None;
     let mut color_showbranch: Option<ColorBool> = None;
-    for entry in repository.config.entries() {
+    for entry in config.entries() {
         match entry.key.as_slice() {
             b"showbranch.default" => match &entry.value {
                 Some(value) => default_values.push(OsString::from_vec(value.clone())),
-                None => refs.notices().error("missing value for 'showbranch.default'"),
+                None => {
+                    config_notices.push(b"missing value for 'showbranch.default'".to_vec());
+                }
             },
             b"color.showbranch" => color_showbranch = Some(ColorBool::from_entry(entry)?),
             b"color.ui" => color_ui = Some(ColorBool::from_entry(entry)?),
             _ => {}
         }
     }
-    if repository.config.get("i18n.logoutputencoding").is_some() {
-        return Err(Error::unsupported("i18n.logOutputEncoding"));
-    }
     let words: &[OsString] =
         if arguments.is_empty() && !default_values.is_empty() { &default_values } else { arguments };
-    let parsed = SYNTAX.parse(environment, words)?;
+    let parsed = SYNTAX.parse(&context.environment, words)?;
     let mut all_heads = false;
     let mut all_remotes = false;
     let mut color: Option<ColorBool> = None;
@@ -167,8 +150,9 @@ fn execute(
             Id::Topics => topics = !event.negated,
             Id::Sparse => sparse = !event.negated,
             Id::Reflog => {
-                let (count, base) =
-                    show_branch::reflog_parameter(event.value.as_deref().map(|value| value.as_bytes()))?;
+                let (count, base) = show_branch::reflog_parameter(
+                    event.value.as_deref().map(|value| value.as_bytes()),
+                )?;
                 reflog = count;
                 reflog_base = base;
             }
@@ -192,8 +176,12 @@ fn execute(
             "options '--reflog' and '--current' cannot be used together",
         ));
     }
+    if config.get("i18n.logoutputencoding").is_some() {
+        return Err(Error::unsupported("i18n.logOutputEncoding"));
+    }
     let color_bool = color.or(color_showbranch).unwrap_or(color_ui.unwrap_or(ColorBool::Auto));
-    let colored = color_bool.wants_color(environment, std::io::stdout().is_terminal())?;
+    let colored =
+        color_bool.wants_color(&context.environment, std::io::stdout().is_terminal())?;
     let rev_arguments: Vec<Vec<u8>> =
         parsed.arguments.iter().map(|argument| argument.as_bytes().to_vec()).collect();
     let options = ShowOptions {
@@ -213,8 +201,26 @@ fn execute(
         colored,
         arguments: rev_arguments,
     };
+    let repository = match repository {
+        Some(repository) => repository,
+        None => context.repository()?,
+    };
+    let directory = context.directory()?.to_owned();
+    let directory = directory.as_path();
+    let Context { environment, out, .. } = context;
+    let refs = Refs::open(&repository)?;
+    for notice in config_notices {
+        refs.notices().error(notice);
+    }
+    let odb = Odb::open(&repository, environment, directory, &refs)?;
+    let names = ObjectNames::new(&repository, environment, directory, &refs, &odb);
     let now = date::now(environment);
-    let (status, bytes) = show_branch::run(&options, refs, odb, names, now)?;
-    out.write_all(&bytes).map_err(|error| crate::context::write_error(&error))?;
-    Ok(status)
+    let result = match show_branch::run(&options, &refs, &odb, &names, now) {
+        Ok((status, bytes)) => {
+            out.write_all(&bytes).map_err(|error| crate::context::write_error(&error)).map(|()| status)
+        }
+        Err(error) => Err(error),
+    };
+    let _ = refs.notices().write_to(&mut std::io::stderr().lock());
+    result
 }
