@@ -78,6 +78,7 @@ pub struct UnpackOptions {
     pub head_idx: i32,
     pub kind: Merge,
     pub super_prefix: Option<Vec<u8>>,
+    pub recurse_submodules: bool,
 }
 
 impl Default for UnpackOptions {
@@ -104,6 +105,7 @@ impl Default for UnpackOptions {
             head_idx: -1,
             kind: Merge::None,
             super_prefix: None,
+            recurse_submodules: false,
         }
     }
 }

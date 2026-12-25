@@ -474,6 +474,9 @@ impl Unpacker<'_> {
 
     fn verify_clean_subdirectory(&mut self, ce: &Arg) -> Result<()> {
         if ce.entry.mode == Mode::GITLINK {
+            if !self.options.recurse_submodules {
+                return Ok(());
+            }
             return Err(Error::unsupported("updating a submodule work tree"));
         }
         let name = ce.entry.path.clone();

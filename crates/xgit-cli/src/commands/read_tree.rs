@@ -224,7 +224,6 @@ fn read_tree(
             }
         }
     };
-    let _ = recurse_submodules;
 
     let merge_requested = options.merge || options.reset || options.prefix.is_some();
     let mut index = if merge_requested {
@@ -333,6 +332,7 @@ fn read_tree(
         head_idx,
         kind,
         super_prefix: options.super_prefix.clone(),
+        recurse_submodules,
     };
     index.clear_resolve_undo();
     unpack_trees(repository, &context.environment, odb, &mut index, &trees, &unpack_options, &settings)?;
