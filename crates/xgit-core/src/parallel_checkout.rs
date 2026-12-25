@@ -98,20 +98,18 @@ pub struct WorkerState {
 
 /// Runs the worker dialogue on one stream pair: reads items until a flush, writes each one,
 /// answers every item as it is done, and ends with a flush. Upstream `worker_loop`.
-pub fn worker_loop(
-    input: &mut dyn Read,
-    output: &mut dyn Write,
+pub fn worker_loop<I: Read + ?Sized, O: Write + ?Sized>(
+    mut input: &mut I,
+    mut output: &mut O,
     state: &WorkerState,
     repository: &Repository,
     odb: &Odb,
     converter: &Converter,
 ) -> Result<()> {
-    let mut input = input;
-    let mut output = output;
     let mut items: Vec<Item> = Vec::new();
     loop {
         match pktline::read(&mut input) {
-            Ok(pktline::Packet::Data(data)) => items.push(protocol::parse_item(&data, odb.hash())?),
+            Ok(pktline::Packet::Data(data)) => items.push(protocol::parse_item(&data)?),
             Ok(pktline::Packet::Flush | pktline::Packet::Delim | pktline::Packet::ResponseEnd) => break,
             Err(error) => {
                 return Err(Error::fatal(message([
@@ -131,7 +129,7 @@ pub fn worker_loop(
     write_flush_now(output)
 }
 
-fn write_flush_now(output: &mut dyn Write) -> Result<()> {
+fn write_flush_now<O: Write + ?Sized>(output: &mut O) -> Result<()> {
     output
         .flush()
         .map_err(|error| Error::fatal(format!("write failure on standard output: {}", errno_text(&error))))

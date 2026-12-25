@@ -67,7 +67,7 @@ fn corrupt() -> Error {
 
 /// Reads one `struct pc_item_fixed_portion` and the two strings after it. Upstream
 /// `packet_to_pc_item`.
-pub fn parse_item(data: &[u8], fallback_hash: HashKind) -> Result<Item> {
+pub fn parse_item(data: &[u8]) -> Result<Item> {
     if data.len() < FIXED_SIZE {
         return Err(Error::fatal(format!(
             "BUG: checkout worker received too short item (got {}B, exp {}B)",
@@ -81,7 +81,7 @@ pub fn parse_item(data: &[u8], fallback_hash: HashKind) -> Result<Item> {
     let kind = match algo {
         1 => HashKind::Sha1,
         2 => HashKind::Sha256,
-        _ => fallback_hash,
+        _ => return Err(corrupt()),
     };
     let oid = Oid::from_raw(kind, &hash[..kind.raw_len()]).ok_or_else(corrupt)?;
     let ce_mode = u32::from_ne_bytes(bytes(data, CE_MODE_OFFSET, "checkout worker item mode")?);
