@@ -172,25 +172,6 @@ impl Options {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
-    let repository = context.repository()?;
-    let original_directory = context.directory()?.to_owned();
-    let index_path = Index::path(&repository, &context.environment, &original_directory);
-    let refs = Refs::open(&repository)?;
-    let odb = Odb::open(&repository, &context.environment, &original_directory, &refs)?;
-    let result = read_tree(context, &repository, &refs, &odb, &index_path, &original_directory, arguments);
-    let _ = odb.notices().write_to(&mut io::stderr().lock());
-    result
-}
-
-fn read_tree(
-    context: &mut Context<'_>,
-    repository: &Repository,
-    refs: &Refs,
-    odb: &Odb,
-    index_path: &Path,
-    original_directory: &Path,
-    arguments: &[OsString],
-) -> Result<u8> {
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
     let mut options = Options::default();
     for event in &parsed.events {
@@ -209,6 +190,39 @@ fn read_tree(
     if options.debug_unpack {
         return Err(Error::unsupported("--debug-unpack"));
     }
+    let repository = context.repository()?;
+    let original_directory = context.directory()?.to_owned();
+    let index_path = Index::path(&repository, &context.environment, &original_directory);
+    let refs = Refs::open(&repository)?;
+    let odb = Odb::open(&repository, &context.environment, &original_directory, &refs)?;
+    let result = read_tree(
+        context,
+        &repository,
+        &refs,
+        &odb,
+        &index_path,
+        &original_directory,
+        Request { arguments: &parsed.arguments, options },
+    );
+    let _ = odb.notices().write_to(&mut io::stderr().lock());
+    result
+}
+
+struct Request<'a> {
+    arguments: &'a [OsString],
+    options: Options,
+}
+
+fn read_tree(
+    context: &mut Context<'_>,
+    repository: &Repository,
+    refs: &Refs,
+    odb: &Odb,
+    index_path: &Path,
+    original_directory: &Path,
+    request: Request<'_>,
+) -> Result<u8> {
+    let Request { arguments, options } = request;
     let recurse_submodules = match &options.recurse_submodules {
         None => repository.config.flag("submodule.recurse")?.unwrap_or(false),
         Some(None) => true,
@@ -238,7 +252,7 @@ fn read_tree(
     let names = ObjectNames::new(repository, &context.environment, context.directory()?, refs, odb);
     let mut trees: Vec<Oid> = Vec::new();
     let mut stage = usize::from(merge_requested);
-    for argument in &parsed.arguments {
+    for argument in arguments {
         let bytes = argument.as_bytes();
         if trees.len() >= MAX_UNPACK_TREES {
             return Err(Error::fatal(format!("I cannot read more than {MAX_UNPACK_TREES} trees")));
