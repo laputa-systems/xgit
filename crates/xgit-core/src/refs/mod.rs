@@ -242,7 +242,11 @@ impl Refs {
         let hash = repository.format.hash;
         let (git_dir, common_dir) = repository.ref_directories()?;
         let backend: Box<dyn Backend> = match repository.format.refs {
-            RefFormat::Files => Box::new(files::Files::new(git_dir, common_dir, hash)),
+            RefFormat::Files => {
+                let shown = (repository.format.ref_location.is_none())
+                    .then(|| (repository.setup.git_dir.clone(), repository.setup.common_dir.clone()));
+                Box::new(files::Files::new(git_dir, common_dir, hash, shown))
+            }
             RefFormat::Reftable => Box::new(reftable::Reftable::new(&git_dir, &common_dir, hash)),
         };
         Ok(Self { backend, hash, notices: Notices::default() })
