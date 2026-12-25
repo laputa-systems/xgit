@@ -179,6 +179,8 @@ crates/xgit-core/src/refs/reftable.rs	git	refs/reftable-backend.c refs.c	GPL-2.0
 crates/xgit-core/src/refs/reftable/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/refs/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/refs/transaction.rs	git	refs.c object.c	GPL-2.0-only
+crates/xgit-core/src/parallel_checkout.rs	git	parallel-checkout.c parallel-checkout.h builtin/checkout--worker.c	GPL-2.0-only
+crates/xgit-core/src/parallel_checkout/protocol.rs	git	parallel-checkout.h parallel-checkout.c builtin/checkout--worker.c	GPL-2.0-only
 crates/xgit-core/src/pktline.rs	git	pkt-line.c	GPL-2.0-only
 crates/xgit-core/src/repo.rs	git	setup.c refs.c path.c odb/source-files.c compat/precompose_utf8.c	GPL-2.0-only
 crates/xgit-core/src/repo/tests.rs	original	-	GPL-2.0-only
@@ -245,4 +247,5 @@ crates/xgit-core/src/clean.rs	git	builtin/clean.c dir.c setup.c	GPL-2.0-only
 crates/xgit-core/src/clean/interactive.rs	git	builtin/clean.c column.c	GPL-2.0-only
 crates/xgit-core/src/clean/nested.rs	git	dir.c setup.c	GPL-2.0-only
 crates/xgit-cli/src/commands/clean.rs	git	builtin/clean.c	GPL-2.0-only
+crates/xgit-cli/src/commands/checkout_worker.rs	git	builtin/checkout--worker.c	GPL-2.0-only
 crates/xgit-cli/src/commands/credential_store.rs	git	builtin/credential-store.c strbuf.c	GPL-2.0-only
