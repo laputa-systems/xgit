@@ -1105,12 +1105,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         .get("GIT_NOTES_REF")
         .map(|value| value.as_bytes().to_vec())
         .unwrap_or_else(|| b"refs/notes/commits".to_vec());
-    let attributes = Attributes::load(
+    let mut attributes = Attributes::load(
         &context.environment,
         &repository.config,
         repository.work_tree.as_deref(),
         Some(&repository.common_dir),
     )?;
+    if repository.work_tree.is_none() && !repository.config.flag("core.bare")?.unwrap_or(false) {
+        attributes.set_direction(xgit_core::attributes::Direction::Index);
+    }
     let index_path = Index::path(&repository, &context.environment, &directory);
     let index = Index::read(&index_path, repository.format.hash, odb.notices())?;
     let mut runner = Runner {

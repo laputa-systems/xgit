@@ -88,9 +88,7 @@ fn record_if_better(m: &mut [Score; 4], candidate: Score) {
 struct State {
     srcs: Vec<Src>,
     dsts: Vec<Dst>,
-    used: Vec<i32>,
-    matches: Vec<Vec<usize>>,
-    dst_source: HashMap<usize, usize>,
+    break_idx: HashMap<Vec<u8>, usize>,
 }
 
 impl State {
@@ -106,21 +104,18 @@ impl State {
         }
         let dst_pair_idx = self.dsts[dst_index].pair;
         let src_pair_idx = self.srcs[src_index].pair;
-        self.used[src_pair_idx] += 1;
         let source_one = pairs[src_pair_idx].one.clone();
-        {
-            let dst_pair = &mut pairs[dst_pair_idx];
-            dst_pair.one = source_one;
-            dst_pair.renamed_pair = true;
-            dst_pair.score = if dst_pair.one.path == dst_pair.two.path {
-                self.srcs[src_index].score
-            } else {
-                score
-            };
-        }
+        source_one.rename_used.set(source_one.rename_used.get() + 1);
+        let dst_score = if source_one.path == pairs[dst_pair_idx].two.path {
+            self.srcs[src_index].score
+        } else {
+            score
+        };
+        let dst_pair = &mut pairs[dst_pair_idx];
+        dst_pair.one = source_one;
+        dst_pair.renamed_pair = true;
+        dst_pair.score = dst_score;
         self.dsts[dst_index].is_rename = true;
-        self.matches[src_pair_idx].push(dst_pair_idx);
-        self.dst_source.insert(dst_pair_idx, src_pair_idx);
     }
 
     fn cull_sources(&mut self, copies: bool, keep_breaks: bool, pairs: &[FilePair]) {
@@ -130,7 +125,7 @@ impl State {
         let mut new_srcs = Vec::new();
         for src in std::mem::take(&mut self.srcs) {
             let _ = pairs;
-            if self.used[src.pair] > 0 {
+            if pairs[src.pair].one.rename_used.get() != 0 {
                 continue;
             }
             new_srcs.push(src);
@@ -180,10 +175,6 @@ pub(crate) fn diff_unmodified_pair(pair: &FilePair) -> bool {
     !pair.one.oid_valid && !pair.two.oid_valid
 }
 
-fn is_broken_delete(pair: &FilePair) -> bool {
-    pair.broken_pair && pair.one.is_valid() && !pair.two.is_valid()
-}
-
 pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
     let want_copies = options.detect_rename == 2;
     let mut minimum_score = options.rename_score;
@@ -191,13 +182,7 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
         minimum_score = DEFAULT_RENAME_SCORE;
     }
     let empty_oid = crate::object::hash_object(odb.hash(), crate::object::ObjectKind::Blob, b"")?;
-    let mut state = State {
-        srcs: Vec::new(),
-        dsts: Vec::new(),
-        used: vec![0; pairs.len()],
-        matches: vec![Vec::new(); pairs.len()],
-        dst_source: HashMap::new(),
-    };
+    let mut state = State { srcs: Vec::new(), dsts: Vec::new(), break_idx: HashMap::new() };
     for (index, pair) in pairs.iter().enumerate() {
         if !pair.one.is_valid() {
             if !pair.two.is_valid() {
@@ -210,12 +195,15 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
         } else if !options.rename_empty && pair.one.oid == empty_oid {
             continue;
         } else if !pair.is_unmerged && !pair.two.is_valid() {
-            if pair.broken_pair && pair.score == 0 {
-                state.used[index] += 1;
+            if pair.broken_pair {
+                if pair.score == 0 {
+                    pair.one.rename_used.set(pair.one.rename_used.get() + 1);
+                }
+                state.break_idx.insert(pair.one.path.clone(), state.dsts.len());
             }
             state.srcs.push(Src { pair: index, score: pair.score });
         } else if want_copies {
-            state.used[index] += 1;
+            pair.one.rename_used.set(pair.one.rename_used.get() + 1);
             state.srcs.push(Src { pair: index, score: pair.score });
         }
     }
@@ -247,10 +235,11 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
             {
                 continue;
             }
-            if state.used[source_pair] > 0 && !want_copies {
+            let used = pairs[source_pair].one.rename_used.get();
+            if used != 0 && !want_copies {
                 continue;
             }
-            let mut score = if state.used[source_pair] == 0 { 1 } else { 0 };
+            let mut score = i32::from(used == 0);
             if basename_same(&source.path, &target.path) {
                 score += 1;
             }
@@ -402,7 +391,7 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
                 continue;
             }
             let source_pair = state.srcs[src_index].pair;
-            if !copies && state.used[source_pair] > 0 {
+            if !copies && pairs[source_pair].one.rename_used.get() != 0 {
                 continue;
             }
             if copies && !want_copies {
@@ -417,39 +406,23 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
 fn write_back(options: &mut Options, pairs: &mut Vec<FilePair>, state: &mut State) -> Result<()> {
     let _ = options;
     let mut outq: Vec<FilePair> = Vec::new();
-    let mut rank: HashMap<usize, i32> = HashMap::new();
-    for index in 0..pairs.len() {
-        let pair = &pairs[index];
+    for pair in pairs.iter() {
         let keep;
-        if pair.is_unmerged || (!pair.one.is_valid() && pair.two.is_valid()) {
+        if pair.is_unmerged || !pair.one.is_valid() {
             keep = true;
-        } else if pair.one.is_valid() && !pair.two.is_valid() {
-            if is_broken_delete(pair) {
-                let counterpart = state.dsts.iter().find(|dst| {
-                    let other = &pairs[dst.pair];
-                    other.broken_pair
-                        && !other.one.is_valid()
-                        && other.two.is_valid()
-                        && other.two.path == pair.one.path
-                });
-                keep = !counterpart.is_some_and(|dst| dst.is_rename);
+        } else if !pair.two.is_valid() {
+            if pair.broken_pair {
+                let dst = state.break_idx.get(&pair.one.path).map(|&index| &state.dsts[index]);
+                keep = !dst.is_some_and(|dst| dst.is_rename);
             } else {
-                keep = state.used[index] == 0;
+                keep = pair.one.rename_used.get() == 0;
             }
         } else {
             keep = !diff_unmodified_pair(pair);
         }
-        if !keep {
-            continue;
+        if keep {
+            outq.push(pair.clone());
         }
-        let mut pair = pairs[index].clone();
-        if let Some(&src_pair) = state.dst_source.get(&index) {
-            let position = *rank.get(&src_pair).unwrap_or(&0);
-            let total = state.used[src_pair];
-            pair.one.rename_used = total - position;
-            rank.insert(src_pair, position + 1);
-        }
-        outq.push(pair);
     }
     *pairs = outq;
     Ok(())

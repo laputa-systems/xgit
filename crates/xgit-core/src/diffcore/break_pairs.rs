@@ -156,7 +156,7 @@ pub fn diffcore_merge_broken(pairs: Vec<FilePair>) -> Vec<FilePair> {
         {
             let mut merged = FilePair::new(delete.one.clone(), create.two.clone());
             merged.score = delete.score;
-            merged.one.rename_used = delete.one.rename_used + 1;
+            merged.one.rename_used.set(merged.one.rename_used.get() + 1);
             out.push(merged);
         } else {
             out.push(delete);

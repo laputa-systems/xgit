@@ -67,7 +67,9 @@ pub struct FileSpec {
     pub mode: u16,
     pub oid: Oid,
     pub oid_valid: bool,
-    pub rename_used: i32,
+    /// Shared between clones, as upstream shares one `diff_filespec` between a rename's two
+    /// sides and the broken pair it came from.
+    pub rename_used: std::rc::Rc<std::cell::Cell<i32>>,
 }
 
 impl FileSpec {
@@ -77,12 +79,12 @@ impl FileSpec {
             mode: 0,
             oid: Oid::null(hash),
             oid_valid: false,
-            rename_used: 0,
+            rename_used: Default::default(),
         }
     }
 
     pub fn present(path: Vec<u8>, mode: Mode, oid: Oid) -> Self {
-        Self { path, mode: mode.bits(), oid, oid_valid: true, rename_used: 0 }
+        Self { path, mode: mode.bits(), oid, oid_valid: true, rename_used: Default::default() }
     }
 
     pub fn is_valid(&self) -> bool {

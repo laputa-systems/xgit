@@ -43,8 +43,9 @@ pub fn resolve_rename_copy(pairs: &mut [FilePair]) {
             if pair.one.path == pair.two.path {
                 pair.status = STATUS_MODIFIED;
             } else {
-                pair.one.rename_used -= 1;
-                if pair.one.rename_used > 0 {
+                let used = pair.one.rename_used.get() - 1;
+                pair.one.rename_used.set(used);
+                if used > 0 {
                     pair.status = STATUS_COPIED;
                 } else {
                     pair.status = STATUS_RENAMED;
