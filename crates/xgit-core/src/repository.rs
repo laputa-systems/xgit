@@ -5,6 +5,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::ctype;
 use crate::config::{Config, Entry, Origin, Scope, real_path};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
@@ -657,7 +658,7 @@ fn is_valid_head(path: &Path) -> bool {
         return false;
     }
     if let Some(target) = text.strip_prefix(b"ref:") {
-        return target.trim_ascii_start().starts_with(b"refs/");
+        return ctype::trim_start(target).starts_with(b"refs/");
     }
     [HashKind::Sha256, HashKind::Sha1]
         .into_iter()

@@ -6,6 +6,7 @@ use std::io::{self, BufRead as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 
+use xgit_core::number;
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::{
     AddOptions, Entry, Flag, Index, Reason, RefreshOptions, Stage, Storage, Trust, Worktree, WritePolicy, entry_mode,
@@ -678,7 +679,7 @@ fn flush(notices: &Notices) {
 
 /// An octal number after optional blanks and what follows it. `None` beyond 32 bits.
 fn octal(text: &[u8]) -> Option<(u32, &[u8])> {
-    let text = text.trim_ascii_start();
+    let text = number::skip_blanks(text);
     let text = text.strip_prefix(b"+").unwrap_or(text);
     let end = text.iter().position(|byte| !matches!(byte, b'0'..=b'7')).unwrap_or(text.len());
     let number = std::str::from_utf8(&text[..end]).ok()?;

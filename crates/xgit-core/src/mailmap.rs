@@ -8,6 +8,7 @@ use std::path::Path;
 
 use rustix::fs::OFlags;
 
+use crate::ctype;
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::ident::split_ident_line;
@@ -202,37 +203,9 @@ impl Mailmap {
     fn rewrite_person(&self, person: &[u8]) -> Option<Vec<u8>> {
         let start = person.iter().position(|&byte| byte == b'<')?;
         let end = start + person[start..].iter().position(|&byte| byte == b'>')?;
-        let (name, email) = self.map(trim_space_end(&person[..start]), &person[start + 1..end])?;
+        let (name, email) = self.map(ctype::trim_end(&person[..start]), &person[start + 1..end])?;
         Some([name, b" <", email, &person[end..]].concat())
     }
-}
-
-/// Upstream `isspace`: ASCII whitespace, including vertical tab, which `[u8]::trim_ascii`
-/// does not treat as space.
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
-
-fn trim_space_start(mut text: &[u8]) -> &[u8] {
-    while let [first, rest @ ..] = text
-        && is_space(*first)
-    {
-        text = rest;
-    }
-    text
-}
-
-fn trim_space_end(mut text: &[u8]) -> &[u8] {
-    while let [rest @ .., last] = text
-        && is_space(*last)
-    {
-        text = rest;
-    }
-    text
-}
-
-fn trim_space(text: &[u8]) -> &[u8] {
-    trim_space_end(trim_space_start(text))
 }
 
 /// `name <address> rest`, where the name may be missing.
@@ -246,7 +219,7 @@ impl<'a> Person<'a> {
     fn parse(text: &'a [u8]) -> Option<Self> {
         let start = text.iter().position(|&byte| byte == b'<')?;
         let end = start + text[start..].iter().position(|&byte| byte == b'>')?;
-        let name = Some(trim_space(&text[..start])).filter(|name| !name.is_empty());
+        let name = Some(ctype::trim(&text[..start])).filter(|name| !name.is_empty());
         Some(Self { name, email: &text[start + 1..end], rest: &text[end + 1..] })
     }
 }

@@ -9,6 +9,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::ctype;
 use crate::environment::Environment;
 use crate::error::message;
 use crate::number::leading_decimal;
@@ -189,15 +190,17 @@ struct Tm {
     min: i32,
     sec: i32,
     wday: i32,
+    /// C `tm_isdst`: negative when the C library has to find out.
+    isdst: i32,
 }
 
 impl Tm {
     fn empty() -> Self {
-        Self { year: -1, mon: -1, mday: -1, hour: -1, min: -1, sec: -1, wday: 0 }
+        Self { year: -1, mon: -1, mday: -1, hour: -1, min: -1, sec: -1, wday: 0, isdst: -1 }
     }
 
     fn zero() -> Self {
-        Self { year: 0, mon: 0, mday: 0, hour: 0, min: 0, sec: 0, wday: 0 }
+        Self { year: 0, mon: 0, mday: 0, hour: 0, min: 0, sec: 0, wday: 0, isdst: 0 }
     }
 
     /// Broken-down UTC fields for an epoch, as `gmtime_r`. `None` when unrepresentable.
@@ -214,6 +217,7 @@ impl Tm {
             min: ((secs % 3600) / 60) as i32,
             sec: (secs % 60) as i32,
             wday: (days + 4).rem_euclid(7) as i32,
+            isdst: 0,
         })
     }
 }
@@ -307,6 +311,7 @@ fn from_local_time(local: system::LocalTime) -> Option<Tm> {
         min: local.minute,
         sec: local.second,
         wday: local.weekday,
+        isdst: local.daylight,
     })
 }
 
@@ -323,6 +328,7 @@ fn mktime_tm(tm: &Tm) -> Option<i64> {
         minute: tm.min,
         second: tm.sec,
         weekday: 0,
+        daylight: tm.isdst,
     };
     system::from_local_time(&time)
 }
@@ -463,7 +469,7 @@ pub fn show_date_relative(time: i64, now: i64) -> String {
 }
 
 fn rtrim(mut text: Vec<u8>) -> Vec<u8> {
-    while text.last().is_some_and(|byte| byte.is_ascii_whitespace()) {
+    while text.last().is_some_and(|byte| ctype::is_space(*byte)) {
         text.pop();
     }
     text

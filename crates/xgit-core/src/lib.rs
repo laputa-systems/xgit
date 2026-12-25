@@ -10,6 +10,7 @@ pub mod commit_object;
 pub mod compat_object;
 pub mod config;
 pub mod convert;
+pub mod ctype;
 pub mod date;
 pub mod durability;
 pub mod editor;

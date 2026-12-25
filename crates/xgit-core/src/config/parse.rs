@@ -2,6 +2,7 @@
 //! `config.c`. It reports settings and the spans of the text they came from while it reads,
 //! so what stands before a syntax error is still seen. CRLF is read as LF.
 
+use crate::ctype::is_space;
 use std::convert::Infallible;
 
 /// Upstream refuses to look at more of a file than this.
@@ -41,10 +42,6 @@ pub(crate) enum Stop<E> {
     Entry(usize, E),
     /// The visitor's error for a span.
     Span(E),
-}
-
-pub(super) fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
 pub(super) fn is_key_char(byte: u8) -> bool {
@@ -413,6 +410,12 @@ mod tests {
         assert_eq!(error, Some(4));
         assert_eq!(parse_text(b""), (vec![], None));
         assert_eq!(parse_text(b"\xef\xbb[a]"), (vec![], Some(1)));
+    }
+
+    #[test]
+    fn a_form_feed_is_part_of_a_value() {
+        assert_eq!(parse_text(b"[a]\nb = x \x0c\n"), (vec![entry(2, "a.b", Some("x \x0c"))], None));
+        assert_eq!(parse_text(b"[a]\n\x0c\n"), (vec![], Some(2)));
     }
 
     #[test]

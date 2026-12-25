@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use crate::ctype::{self, is_space};
 use crate::config::Config;
 use crate::date;
 use crate::environment::Environment;
@@ -368,10 +369,6 @@ pub fn split_ident_line(line: &[u8]) -> Option<IdentSplit<'_>> {
     })
 }
 
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
-
 fn is_crud(byte: u8) -> bool {
     byte <= 32
         || matches!(
@@ -398,16 +395,6 @@ fn without_crud(source: &[u8]) -> Vec<u8> {
         .copied()
         .filter(|byte| !matches!(byte, b'\n' | b'<' | b'>'))
         .collect()
-}
-
-fn trim_space(mut bytes: &[u8]) -> &[u8] {
-    while bytes.first().is_some_and(|&byte| is_space(byte)) {
-        bytes = &bytes[1..];
-    }
-    while bytes.last().is_some_and(|&byte| is_space(byte)) {
-        bytes = &bytes[..bytes.len() - 1];
-    }
-    bytes
 }
 
 struct Passwd {
@@ -445,7 +432,7 @@ fn default_name(passwd: &Passwd, settings: &IdentSettings, bogus: &mut bool) -> 
     if !settings.name_from_config && configured.is_empty() {
         *bogus |= passwd.bogus;
         let gecos = copy_gecos(passwd);
-        return trim_space(&gecos).to_vec();
+        return ctype::trim(&gecos).to_vec();
     }
     configured
 }
@@ -461,17 +448,17 @@ fn default_email(
         return configured;
     }
     if let Some(email) = environment.get("EMAIL").map(OsStr::as_bytes).filter(|value| !value.is_empty()) {
-        return trim_space(email).to_vec();
+        return ctype::trim(email).to_vec();
     }
     *bogus |= passwd.bogus;
     let mut email = passwd.name.clone();
     email.push(b'@');
     if let Some(mailname) = mailname_host() {
         email.extend_from_slice(&mailname);
-        return trim_space(&email).to_vec();
+        return ctype::trim(&email).to_vec();
     }
     add_domainname(&mut email, bogus);
-    trim_space(&email).to_vec()
+    ctype::trim(&email).to_vec()
 }
 
 fn add_domainname(out: &mut Vec<u8>, bogus: &mut bool) {

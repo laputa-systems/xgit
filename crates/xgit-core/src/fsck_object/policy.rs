@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use crate::ctype;
 use crate::config::{parse_integer, Config};
 use crate::environment::Environment;
 use crate::error::message;
@@ -286,7 +287,7 @@ impl Options {
                 Some(at) => &raw[..at],
                 None => raw,
             };
-            let line = trim_ascii_whitespace(line);
+            let line = ctype::trim(line);
             if line.is_empty() {
                 continue;
             }
@@ -321,16 +322,6 @@ fn invalid_object_name(line: &[u8]) -> Error {
     let mut text = b"invalid object name: ".to_vec();
     text.extend_from_slice(line);
     Error::Fatal(text)
-}
-
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
-        bytes = &bytes[1..];
-    }
-    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
-        bytes = &bytes[..bytes.len() - 1];
-    }
-    bytes
 }
 
 #[cfg(test)]

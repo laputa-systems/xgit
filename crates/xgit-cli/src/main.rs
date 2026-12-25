@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 use signal_hook::low_level::emulate_default_handler;
+use xgit_core::ctype;
 use xgit_core::config::Config;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
@@ -130,7 +131,7 @@ fn report(error: &Error) {
         Error::Failed { message, .. } => (b"error: ", message),
         Error::Unsupported(what) => (b"xgit: unsupported: ", what),
     };
-    let _ = io::stderr().lock().write_all(&[prefix, text, b"\n"].concat());
+    let _ = io::stderr().lock().write_all(&[prefix, &ctype::without_controls(text), b"\n"].concat());
 }
 
 fn run(context: &mut Context<'_>, words: &[OsString]) -> Result<u8> {

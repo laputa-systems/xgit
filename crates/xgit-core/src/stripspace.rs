@@ -1,3 +1,4 @@
+use crate::ctype;
 use crate::config::Config;
 use crate::error::message;
 use crate::{Error, Result};
@@ -11,7 +12,7 @@ pub fn strip(text: &[u8], comment: Option<&[u8]>) -> Vec<u8> {
         if comment.is_some_and(|comment| line.starts_with(comment)) {
             continue;
         }
-        let kept = line.trim_ascii_end();
+        let kept = ctype::trim_end(line);
         if kept.is_empty() {
             blank_pending = !out.is_empty();
             continue;

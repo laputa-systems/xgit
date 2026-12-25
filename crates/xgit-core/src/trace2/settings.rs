@@ -2,6 +2,7 @@
 
 use std::os::unix::ffi::OsStrExt as _;
 
+use crate::number;
 use crate::config::Config;
 use crate::environment::Environment;
 
@@ -91,7 +92,7 @@ impl Settings {
 }
 
 fn leading_number(text: &[u8]) -> Option<usize> {
-    let text = text.trim_ascii_start();
+    let text = number::skip_blanks(text);
     let digits = text.strip_prefix(b"+").or_else(|| text.strip_prefix(b"-")).unwrap_or(text);
     let digits = digits.iter().take_while(|byte| byte.is_ascii_digit());
     let number = digits.fold(0_usize, |sum, byte| sum.saturating_mul(10).saturating_add(usize::from(byte - b'0')));

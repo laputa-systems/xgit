@@ -11,7 +11,9 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::parse::{Item, Stop, is_space, parse};
+use crate::number::skip_blanks;
+use crate::ctype::is_space;
+use super::parse::{Item, Stop, parse};
 use super::paths::{self, Denied, Home};
 use super::{Entry, Origin, Scope, canonical_key, split_key};
 use crate::environment::Environment;
@@ -574,8 +576,7 @@ fn unsigned_long(text: &[u8]) -> Option<u64> {
     if text.is_empty() {
         return Some(0);
     }
-    let blanks = text.iter().take_while(|&&byte| is_space(byte)).count();
-    let text = &text[blanks..];
+    let text = skip_blanks(text);
     let (negative, digits) = match text.first()? {
         b'-' => (true, &text[1..]),
         b'+' => (false, &text[1..]),

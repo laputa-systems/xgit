@@ -3,6 +3,7 @@
 //! Ported from upstream `color.c`, including the exact byte sequence for any combination
 //! of reset, foreground, background and attributes.
 
+use crate::ctype::is_space;
 use crate::Result;
 use crate::config::Entry;
 use crate::environment::Environment;
@@ -90,10 +91,6 @@ impl Color {
 const COLOR_NAMES: [&[u8]; 8] =
     [b"black", b"red", b"green", b"yellow", b"blue", b"magenta", b"cyan", b"white"];
 
-/// `whitespace` as C `isspace` defines it.
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
 
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {

@@ -7,6 +7,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
+use xgit_core::number;
 use xgit_core::config::Config;
 use xgit_core::error::{errno_text, message};
 use xgit_core::fsck_object;
@@ -289,9 +290,7 @@ enum Radix {
 
 /// C `strtoul`: the number and what follows it, or 0 and the whole text without a number.
 fn strtoul(text: &[u8], radix: Radix) -> (u64, &[u8]) {
-    let space = |byte: &u8| byte.is_ascii_whitespace() || *byte == 0x0b;
-    let start = text.iter().position(|byte| !space(byte)).unwrap_or(text.len());
-    let (negative, unsigned) = match &text[start..] {
+    let (negative, unsigned) = match number::skip_blanks(text) {
         [b'-', rest @ ..] => (true, rest),
         [b'+', rest @ ..] => (false, rest),
         rest => (false, rest),

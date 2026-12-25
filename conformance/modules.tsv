@@ -151,4 +151,5 @@ daemon	daemon.c	-	conditional scope; see commands.tsv
 fsmonitor	fsmonitor.c builtin/fsmonitor--daemon.c	fsmonitor.rs	conditional scope; see commands.tsv
 history	builtin/history.c	-	conditional scope; see commands.tsv
 replay	replay.c	-	conditional scope; see commands.tsv
+ctype	ctype.c strbuf.c usage.c	-	Git's own character classes, trimming, control characters in messages
 stripspace	strbuf.c builtin/stripspace.c	stripspace.rs	message cleanup: blank lines, trailing space and comments

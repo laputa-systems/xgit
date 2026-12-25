@@ -7,7 +7,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
-use super::parse::{EventType, Item, Stop, is_space, parse};
+use crate::ctype::is_space;
+use super::parse::{EventType, Item, Stop, parse};
 use super::{Config, Entry, canonical_key};
 use crate::environment::Environment;
 use crate::error::{AsBytes, errno_text, message};

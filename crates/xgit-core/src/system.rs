@@ -122,6 +122,8 @@ pub struct LocalTime {
     pub second: i32,
     /// Days since Sunday. Ignored by [`from_local_time`].
     pub weekday: i32,
+    /// Whether daylight saving time applies: positive, zero, or negative when unknown.
+    pub daylight: i32,
 }
 
 pub fn to_local_time(epoch: i64) -> Option<LocalTime> {
@@ -142,6 +144,7 @@ pub fn to_local_time(epoch: i64) -> Option<LocalTime> {
         minute: fields.tm_min,
         second: fields.tm_sec,
         weekday: fields.tm_wday,
+        daylight: fields.tm_isdst,
     })
 }
 
@@ -183,7 +186,7 @@ pub fn format_time(epoch: i64, local: bool, format: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// `mktime`, letting the C library decide whether daylight saving time applies.
+/// `mktime`.
 pub fn from_local_time(time: &LocalTime) -> Option<i64> {
     // SAFETY: `tm` is plain data; the zone name pointer is output only.
     let mut fields: libc::tm = unsafe { MaybeUninit::zeroed().assume_init() };
@@ -193,7 +196,7 @@ pub fn from_local_time(time: &LocalTime) -> Option<i64> {
     fields.tm_hour = time.hour;
     fields.tm_min = time.minute;
     fields.tm_sec = time.second;
-    fields.tm_isdst = -1;
+    fields.tm_isdst = time.daylight;
     // SAFETY: `fields` is valid for reads and writes for the call.
     let epoch = unsafe { libc::mktime(&raw mut fields) };
     (epoch != -1).then_some(epoch)
