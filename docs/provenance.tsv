@@ -177,7 +177,12 @@ crates/xgit-core/src/packidx.rs	git	builtin/show-index.c packfile.c pack-revinde
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
 crates/xgit-core/src/refname.rs	git	refs.c builtin/check-ref-format.c	GPL-2.0-only
-crates/xgit-core/src/reflog.rs	git	refs/files-backend.c	GPL-2.0-only
+crates/xgit-core/src/reflog.rs	git	refs/files-backend.c reflog.c reflog-walk.c builtin/reflog.c	GPL-2.0-only
+crates/xgit-cli/src/commands/reflog.rs	git	builtin/reflog.c reflog.c reflog-walk.c parse-options.c	GPL-2.0-only
+crates/xgit-core/src/reflog/expire.rs	git	reflog.c reflog.h refs/files-backend.c reachable.c	GPL-2.0-only
+crates/xgit-core/src/reflog/show.rs	git	reflog-walk.c reflog-walk.h pretty.c log-tree.c builtin/log.c	GPL-2.0-only
+crates/xgit-core/src/reflog/walk.rs	git	reflog-walk.c refs.c object-name.c	GPL-2.0-only
+crates/xgit-core/src/reflog/write.rs	git	refs/files-backend.c refs.c ident.c	GPL-2.0-only
 crates/xgit-core/src/refs/files.rs	git	refs/files-backend.c refs.c	GPL-2.0-only
 crates/xgit-core/src/refs/files/directory.rs	git	path.c dir.c refs/files-backend.c	GPL-2.0-only
 crates/xgit-core/src/refs/files/log.rs	git	refs/files-backend.c	GPL-2.0-only

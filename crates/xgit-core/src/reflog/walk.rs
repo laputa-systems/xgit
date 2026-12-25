@@ -1,0 +1,162 @@
+//! Finding reflogs by short name and taking a reflog name apart into the ref and `@{...}`
+//! selector, as upstream `reflog-walk.c` does.
+
+use crate::date;
+use crate::environment::Environment;
+use crate::refs::{self, Refs, Resolution};
+use crate::{Error, Result};
+
+use super::{Reflog, ReflogEntry};
+
+/// Upstream `normalize_reflog_message`: runs of white space become one space.
+pub fn normalize_message(message: &[u8]) -> Vec<u8> {
+    let is_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+    let words: Vec<&[u8]> = message.split(is_space).filter(|word| !word.is_empty()).collect();
+    words.join(&b' ')
+}
+
+/// The first log a short name can mean, as upstream `repo_dwim_log` finds it.
+pub fn dwim_log(refs: &Refs, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    for full in refs::candidates(name) {
+        let Resolution::Found { name: resolved, .. } = refs.resolve(&full)? else { continue };
+        if refs.reflog(&full)?.is_some() {
+            return Ok(Some(full));
+        }
+        if resolved != full && refs.reflog(&resolved)?.is_some() {
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
+}
+
+/// What a name with an `@{...}` suffix asks a reflog to start at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selector {
+    None,
+    Index(i64),
+    Date { text: Vec<u8>, timestamp: i64 },
+}
+
+/// The ref and selector in a `<ref>@{<selector>}` argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitName {
+    pub branch: Vec<u8>,
+    pub selector: Selector,
+}
+
+/// Upstream `add_reflog_for_walk`'s reading of a name.
+pub fn split_name(name: &[u8], now: i64) -> SplitName {
+    let Some(at) = name.iter().position(|&byte| byte == b'@') else {
+        return SplitName { branch: name.to_vec(), selector: Selector::None };
+    };
+    if name.get(at + 1) != Some(&b'{') {
+        return SplitName { branch: name.to_vec(), selector: Selector::None };
+    }
+    let branch = name[..at].to_vec();
+    let rest = &name[at + 2..];
+    if let Some(close) = rest.iter().position(|&byte| byte == b'}') {
+        let prefix = &rest[..close];
+        let trimmed = prefix.strip_prefix(b" ").unwrap_or(prefix);
+        let trimmed = trimmed.strip_prefix(b"+").unwrap_or(trimmed);
+        if trimmed.iter().all(u8::is_ascii_digit) {
+            let value = trimmed.iter().fold(0i64, |value, &digit| {
+                value.saturating_mul(10).saturating_add(i64::from(digit - b'0'))
+            });
+            return SplitName { branch, selector: Selector::Index(value) };
+        }
+    }
+    let timestamp = date::approxidate(rest, now);
+    SplitName { branch, selector: Selector::Date { text: rest.to_vec(), timestamp } }
+}
+
+/// The log of one ref as a walk shows it, with the ref name printed in `%gD`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkLog {
+    pub display: Vec<u8>,
+    pub entries: Vec<ReflogEntry>,
+}
+
+impl WalkLog {
+    /// The entry to start a walk at, or `None` when there is none.
+    pub fn start(&self, selector: &Selector) -> Option<usize> {
+        let length = self.entries.len();
+        match selector {
+            Selector::None => length.checked_sub(1),
+            Selector::Index(index) => {
+                let start = i64::try_from(length).ok()?.checked_sub(1)?.checked_sub(*index)?;
+                usize::try_from(start).ok()
+            }
+            Selector::Date { timestamp, .. } => {
+                (0..length).rev().find(|&at| *timestamp >= self.entries[at].time)
+            }
+        }
+    }
+}
+
+/// Upstream `read_complete_reflog` plus the `repo_dwim_log` fallback of `add_reflog_for_walk`.
+pub fn read_for_walk(refs: &Refs, branch: &[u8]) -> Result<WalkLog> {
+    let branch = if branch.is_empty() {
+        match refs.resolve(b"HEAD")? {
+            Resolution::Found { name, .. } => name,
+            _ => return Err(Error::fatal("no current branch")),
+        }
+    } else {
+        branch.to_vec()
+    };
+    let mut candidates = vec![branch.clone()];
+    if let Resolution::Found { name, .. } = refs.resolve(&branch)?
+        && name != branch
+    {
+        candidates.push(name);
+    }
+    candidates.push([&b"refs/"[..], &branch].concat());
+    candidates.push([&b"refs/heads/"[..], &branch].concat());
+    let mut empty: Option<Reflog> = None;
+    for candidate in candidates {
+        if let Some(log) = refs.reflog(&candidate)? {
+            if !log.entries.is_empty() {
+                return Ok(WalkLog { display: branch, entries: log.entries });
+            }
+            empty.get_or_insert(log);
+        }
+    }
+    if let Some(name) = dwim_log(refs, &branch)? {
+        let entries = refs.reflog(&name)?.map_or_else(Vec::new, |log| log.entries);
+        return Ok(WalkLog { display: name, entries });
+    }
+    Ok(WalkLog { display: branch, entries: empty.map_or_else(Vec::new, |log| log.entries) })
+}
+
+/// The time a selector's text means, when it is a date.
+pub fn now(environment: &Environment) -> i64 {
+    date::now(environment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_split_into_ref_and_selector() {
+        let now = 1_000_000_000;
+        assert_eq!(
+            split_name(b"HEAD@{2}", now),
+            SplitName { branch: b"HEAD".to_vec(), selector: Selector::Index(2) }
+        );
+        assert_eq!(
+            split_name(b"main", now),
+            SplitName { branch: b"main".to_vec(), selector: Selector::None }
+        );
+        assert!(matches!(split_name(b"HEAD@{now}", now).selector, Selector::Date { .. }));
+        assert_eq!(
+            split_name(b"HEAD@U", now),
+            SplitName { branch: b"HEAD@U".to_vec(), selector: Selector::None }
+        );
+    }
+
+    #[test]
+    fn messages_become_one_line() {
+        assert_eq!(normalize_message(b"  a\n b\t c  "), b"a b c");
+        assert_eq!(normalize_message(b""), b"");
+    }
+}

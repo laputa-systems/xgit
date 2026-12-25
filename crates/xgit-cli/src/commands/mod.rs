@@ -39,6 +39,7 @@ mod mailsplit;
 mod pack_refs;
 mod prune_packed;
 mod rev_parse;
+mod reflog;
 mod read_tree;
 mod sh_i18n_envsubst;
 mod show_index;
@@ -95,6 +96,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("prune-packed", prune_packed::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
+    ("reflog", reflog::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
     ("show-ref", show_ref::run),
