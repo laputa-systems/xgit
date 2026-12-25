@@ -4,13 +4,15 @@
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -20,6 +22,8 @@ use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::odb::{Notice, Notices};
 use crate::trace2;
+
+pub mod parallel;
 
 /// Upstream `SHELL_PATH`.
 const SHELL: &str = "/bin/sh";
@@ -82,7 +86,11 @@ pub struct ChildProcess<'a> {
     /// Where the child starts, from `base`.
     pub directory: Option<&'a Path>,
     pub stdin: Stream,
+    /// An open file that the child reads instead of `stdin`.
+    pub stdin_file: Option<Rc<File>>,
     pub stdout: Stream,
+    /// Whether standard output goes where standard error goes, whatever `stdout` says.
+    pub stdout_to_stderr: bool,
     pub stderr: Stream,
     /// Whether a signal that ends this process also goes to the child.
     pub clean_on_exit: bool,
@@ -101,7 +109,9 @@ impl<'a> ChildProcess<'a> {
             base: None,
             directory: None,
             stdin: Stream::default(),
+            stdin_file: None,
             stdout: Stream::default(),
+            stdout_to_stderr: false,
             stderr: Stream::default(),
             clean_on_exit: false,
             class: None,
@@ -205,10 +215,29 @@ impl<'a> ChildProcess<'a> {
         let (program, arguments) = words.split_first().ok_or(io::ErrorKind::InvalidInput)?;
         let mut command = self.environment.command(program);
         command.args(arguments).stdin(self.stdin).stdout(self.stdout).stderr(self.stderr);
+        if let Some(file) = &self.stdin_file {
+            command.stdin(file.try_clone()?);
+        }
+        let mut merged = None;
+        if self.stdout_to_stderr {
+            match self.stderr {
+                Stream::Inherit => command.stdout(io::stderr()),
+                Stream::Null => command.stdout(Stream::Null),
+                Stream::Pipe => {
+                    let (reader, writer) = io::pipe()?;
+                    merged = Some(reader);
+                    command.stdout(writer.try_clone()?).stderr(writer)
+                }
+            };
+        }
         if let Some(directory) = self.start_directory() {
             command.current_dir(directory);
         }
-        if self.clean_on_exit { spawn_registered(&mut command) } else { command.spawn() }
+        let mut child = if self.clean_on_exit { spawn_registered(&mut command)? } else { command.spawn()? };
+        if let Some(reader) = merged {
+            child.stderr = Some(OwnedFd::from(reader).into());
+        }
+        Ok(child)
     }
 
     fn start_directory(&self) -> Option<PathBuf> {
