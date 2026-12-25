@@ -44,7 +44,7 @@ pub struct Format {
     pub compat: Option<HashKind>,
     pub refs: RefFormat,
     /// Where the refs are if not in the repository. A relative path starts at the shared
-    /// directory. See [`Repository::ref_directories`].
+    /// directory. See `Repository::ref_directories`.
     pub ref_location: Option<PathBuf>,
     /// The same for objects. A repository that [`Repository::discover`] found has none: xgit cannot
     /// read objects from there.
