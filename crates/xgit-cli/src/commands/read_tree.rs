@@ -201,9 +201,6 @@ fn read_tree(
     if options.prefix.as_deref().is_some_and(|prefix| prefix.first() == Some(&b'/')) {
         return Err(Error::fatal("Invalid prefix, prefix cannot start with '/'"));
     }
-    if options.prefix.is_some() && options.update {
-        // prefix merges have no worktree update in read-tree itself; upstream accepts -u.
-    }
 
     let names = ObjectNames::new(repository, &context.environment, context.directory()?, refs, odb);
     let mut trees: Vec<Oid> = Vec::new();
@@ -222,13 +219,13 @@ fn read_tree(
                 xgit_core::unpack_trees::MAX_UNPACK_TREES
             )));
         }
-        let Some((_tree_oid, _object)) = odb.read_peeled(&oid, ObjectKind::Tree)? else {
+        let Some((tree_oid, _object)) = odb.read_peeled(&oid, ObjectKind::Tree)? else {
             return Err(Error::fatal(format!(
                 "failed to unpack tree object {}",
                 String::from_utf8_lossy(bytes)
             )));
         };
-        trees.push(oid);
+        trees.push(tree_oid);
     }
     if trees.is_empty() && !options.empty && !options.merge {
         odb.notices().warning(
@@ -240,14 +237,12 @@ fn read_tree(
     if options.index_only && options.update {
         return Err(Error::fatal("-u and -i at the same time makes no sense"));
     }
-    if (options.update || options.index_only) && !options.merge && !options.reset && options.prefix.is_none() {
+    if (options.update || options.index_only) && !options.merge {
         let flag = if options.update { "-u" } else { "-i" };
         return Err(Error::fatal(format!("{flag} is meaningless without -m, --reset, or --prefix")));
     }
-    if options.merge && !options.index_only || options.reset && options.update || options.prefix.is_some() && options.update {
-        if options.merge && !options.index_only {
-            context.enter_work_tree(repository)?;
-        }
+    if options.merge && !options.index_only {
+        context.enter_work_tree(repository)?;
     }
     if options.recurse_submodules == Some(None) {
         return Err(Error::unsupported("--recurse-submodules without a value"));
