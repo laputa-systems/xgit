@@ -124,7 +124,7 @@ fn bad_includes_stop_every_command() {
     }
 }
 
-const EXTENDED: &str = "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 1\n[extensions]\n\tobjectStorage = files\n";
+const EXTENDED: &str = "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 1\n[extensions]\n\tobjectStorage = files://objs\n";
 const LACKS_EXTENSION: &str = "xgit: unsupported: repository extension objectstorage\n";
 
 #[test]

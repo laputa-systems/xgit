@@ -259,6 +259,7 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 }
             }
             ("--bare", false) => {
+                context.is_forced_bare = true;
                 if context.environment.get("GIT_DIR").is_none() {
                     let directory = context.directory()?.to_owned();
                     context.environment.set("GIT_DIR", directory);

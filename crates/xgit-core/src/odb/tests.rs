@@ -56,6 +56,8 @@ impl Fixture {
                 version: 1,
                 hash,
                 refs: RefFormat::Files,
+                ref_location: None,
+                object_location: None,
                 worktree_config: false,
                 precious_objects: false,
                 partial_clone: None,

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::config::{Config, Entry};
+use crate::config::Config;
 use crate::environment::Environment;
 use crate::ident::{self, IdentFlags, IdentSettings, Role};
 use crate::oid::{HashKind, Oid};
@@ -27,7 +27,8 @@ use crate::{Error, Result};
 use super::files::{is_missing, parse_loose};
 use super::name::{self, Owner};
 use super::transaction::{
-    Change, LogPolicy, NewValue, OldValue, SymbolicPolicy, UpdateContext, check_available, fatal, peel,
+    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, SymbolicPolicy, UpdateContext, check_available, check_old,
+    fatal, peel, split_head, split_symbolic,
 };
 use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Resolution, Stored, Target, follow, read};
 
@@ -42,31 +43,6 @@ pub(super) struct Reftable {
     worktrees: PathBuf,
     hash: HashKind,
     stacks: RefCell<BTreeMap<PathBuf, SharedStack>>,
-}
-
-/// Creates the directory for the main stack, and the files without which older versions of Git
-/// do not take the directory for a repository.
-pub(super) fn create(git_dir: &Path, sharing: Sharing) -> Result<()> {
-    let directory = |path: PathBuf| match fs::create_dir(&path).and_then(|()| sharing.apply(&path)) {
-        Err(error) if !path.is_dir() => Err(Error::io("could not create directory", &path, &error)),
-        _ => Ok(()),
-    };
-    let file = |path: PathBuf, text: &str| {
-        let written = fs::write(&path, text).and_then(|()| sharing.apply(&path));
-        written.map_err(|error| Error::io("could not write to", &path, &error))
-    };
-    directory(git_dir.join("reftable"))?;
-    file(git_dir.join("HEAD"), "ref: refs/heads/.invalid\n")?;
-    directory(git_dir.join("refs"))?;
-    file(git_dir.join("refs/heads"), "this repository uses the reftable format\n")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LogRefs {
-    Existing,
-    /// Also the logs of `HEAD`, branches, remote-tracking branches and notes.
-    Usual,
-    All,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,13 +86,7 @@ impl Settings {
             sharing: Sharing::from_config(config)?,
             ..default
         };
-        let log_refs = match config.get("core.logallrefupdates") {
-            None if context.repository.is_bare() => LogRefs::Existing,
-            None => LogRefs::Usual,
-            Some(Entry { value: Some(value), .. }) if value.eq_ignore_ascii_case(b"always") => LogRefs::All,
-            Some(entry) => if entry.flag()? { LogRefs::Usual } else { LogRefs::Existing },
-        };
-        Ok(Self { options, log_refs })
+        Ok(Self { options, log_refs: LogRefs::load(context.repository)? })
     }
 }
 
@@ -173,18 +143,6 @@ struct Queued {
     is_symbolic: bool,
 }
 
-/// A change on its way through `Transaction::prepare`.
-#[derive(Clone, Debug)]
-struct Pending {
-    change: Change,
-    /// Only write the reflog, because another change has the ref itself.
-    log_only: bool,
-    /// Comes from an update of `HEAD`, which already has its log entry.
-    via_head: bool,
-    /// The name the caller used, for messages.
-    origin: Vec<u8>,
-}
-
 struct Locked {
     directory: PathBuf,
     stack: SharedStack,
@@ -205,7 +163,7 @@ struct Transaction<'a> {
     head: Option<Vec<u8>>,
 }
 
-fn is_marker(update: &LogUpdate) -> bool {
+pub(super) fn is_marker(update: &LogUpdate) -> bool {
     update.old.is_null() && update.new.is_null()
 }
 
@@ -302,13 +260,7 @@ impl Reftable {
 
     /// Upstream `should_write_log`.
     fn wants_log(&self, name: &[u8], log_refs: LogRefs) -> Result<bool> {
-        let is_usual = name == b"HEAD"
-            || [&b"refs/heads/"[..], b"refs/remotes/", b"refs/notes/"].iter().any(|start| name.starts_with(start));
-        match log_refs {
-            LogRefs::All => Ok(true),
-            LogRefs::Usual if is_usual => Ok(true),
-            LogRefs::Usual | LogRefs::Existing => self.log_exists(name),
-        }
+        Ok(log_refs.creates(name) || self.log_exists(name)?)
     }
 
     /// The records for the changes queued for one stack. Upstream `write_transaction_table`.
@@ -381,18 +333,7 @@ impl Transaction<'_> {
         let local = self.refs.locate(&name).1;
 
         if self.head.as_deref() == Some(local) && !pending.log_only && !pending.via_head {
-            if self.names.contains(&b"HEAD"[..]) {
-                let start = b"multiple updates for 'HEAD' (including one via its referent '";
-                return Err(fatal(&[start, &name, b"') are not allowed"]));
-            }
-            let new = change.new.clone().map(|new| match new {
-                NewValue::Symbolic(_) => NewValue::Deleted,
-                new => new,
-            });
-            let symbolic = SymbolicPolicy::Replace;
-            let head = Change { name: b"HEAD".to_vec(), new, old: None, symbolic, ..change.clone() };
-            let origin = b"HEAD".to_vec();
-            self.pending.push_back(Pending { change: head, log_only: true, via_head: false, origin });
+            self.pending.push_back(split_head(&mut self.names, &pending)?);
         }
 
         // Upstream reads first, so another process can still change a ref in a second stack.
@@ -431,18 +372,7 @@ impl Transaction<'_> {
                 if !name::is_valid(target) {
                     return Err(refuse(b"error reading reference"));
                 }
-                if !self.names.insert(target.clone()) {
-                    let middle = b"' (including one via symref '";
-                    return Err(fatal(&[b"multiple updates for '", target, middle, &name, b"') are not allowed"]));
-                }
-                self.pending.push_back(Pending {
-                    change: Change { name: target.clone(), ..change.clone() },
-                    log_only: pending.log_only,
-                    via_head: pending.via_head || local == b"HEAD",
-                    origin: origin.clone(),
-                });
-                pending.log_only = true;
-                pending.change.symbolic = SymbolicPolicy::Replace;
+                self.pending.push_back(split_symbolic(&mut self.names, &mut pending, target, local == b"HEAD")?);
             }
         }
 
@@ -457,40 +387,6 @@ impl Transaction<'_> {
             self.queue(pending, current, referent.is_some())?;
         }
         Ok(())
-    }
-}
-
-/// Compares the ref with what the caller expects it to be.
-fn check_old(pending: &Pending, current: &Oid, referent: Option<&[u8]>) -> Result<()> {
-    let Pending { change, log_only, origin, .. } = pending;
-    let refuse = |reason: &[u8]| Err(fatal(&[b"cannot lock ref '", origin, b"': ", reason]));
-    let expected = match &change.old {
-        Some(OldValue::Symbolic(expected)) => {
-            return match referent {
-                None => {
-                    refuse(&[b"expected symref with target '", &expected[..], b"': but is a regular ref"].concat())
-                }
-                Some(target) if target == expected => Ok(()),
-                Some(target) => Err(fatal(&[
-                    b"verifying symref target: '", origin, b"': is at ", target, b" but expected ", expected,
-                ])),
-            };
-        }
-        None => return Ok(()),
-        Some(_) if *log_only => return Ok(()),
-        Some(OldValue::Missing) => None,
-        Some(OldValue::Oid(expected)) => Some(expected),
-    };
-    match expected {
-        // Creating a ref must not replace a symbolic one that leads nowhere.
-        None if current.is_null() && referent.is_some() => refuse(b"dangling symref already exists"),
-        None if current.is_null() => Ok(()),
-        None => refuse(b"reference already exists"),
-        Some(expected) if expected == current => Ok(()),
-        Some(expected) if current.is_null() => {
-            refuse(format!("reference is missing but expected {expected}").as_bytes())
-        }
-        Some(expected) => refuse(format!("is at {current} but expected {expected}").as_bytes()),
     }
 }
 
@@ -632,9 +528,7 @@ impl Backend for Reftable {
     fn update(&self, changes: Vec<Change>, names: BTreeSet<Vec<u8>>, context: &UpdateContext<'_>) -> Result<()> {
         let settings = Settings::load(context)?;
         let committer = Committer::load(context)?;
-        let pending = changes.into_iter().map(|change| {
-            Pending { origin: change.name.clone(), change, log_only: false, via_head: false }
-        }).collect();
+        let pending = changes.into_iter().map(Pending::from).collect();
         let mut transaction = Transaction {
             refs: self,
             options: settings.options,

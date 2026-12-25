@@ -69,6 +69,7 @@ fn symbolic_refs_end_somewhere_or_say_why_not() {
         ("junk", "not an id\n".into()),
         ("empty", String::new()),
         ("long", format!("{oid}0\n")),
+        ("feed", format!("{oid}\x0c\n")),
         ("null", format!("{}\n", Oid::null(HashKind::Sha1))),
     ] {
         fixture.file(&format!("refs/heads/{name}"), content);
@@ -80,7 +81,7 @@ fn symbolic_refs_end_somewhere_or_say_why_not() {
     assert_eq!(resolve("dangling"), Resolution::Dangling);
     assert_eq!(resolve("escape"), Resolution::Dangling);
     assert_eq!(resolve("loop"), Resolution::TooDeep);
-    for name in ["junk", "empty", "long"] {
+    for name in ["junk", "empty", "long", "feed"] {
         assert_eq!(resolve(name), Resolution::Broken, "{name}");
     }
     assert_eq!(names(&refs, "refs/heads/").len(), 5);
@@ -89,7 +90,7 @@ fn symbolic_refs_end_somewhere_or_say_why_not() {
         let failures = all.iter().filter_map(|listed| listed.as_ref().err());
         failures.into_iter().find(|failed| failed.name == name).map(|failed| failed.reason.clone())
     };
-    assert_eq!(all.len(), 14);
+    assert_eq!(all.len(), 15);
     assert_eq!(reason(b"refs/heads/null"), Some(Resolution::Broken));
     assert_eq!(reason(b"refs/heads/loop"), Some(Resolution::TooDeep));
     assert!(refs.list(b"refs/heads/1").unwrap()[0].is_symbolic);
@@ -113,6 +114,7 @@ fn a_linked_worktree_has_its_own_head_and_shares_branches() {
     fixture.file("refs/heads/main", format!("{a}\n"));
     fixture.file("refs/bisect/bad", format!("{a}\n"));
     fixture.file("worktrees/w/HEAD", format!("{b}\n"));
+    fixture.file("worktrees/w/commondir", "../..\n");
     fixture.file("worktrees/w/refs/bisect/bad", format!("{c}\n"));
     fixture.file("worktrees/w/logs/HEAD", format!("{a} {b} A <a> 1 +0000\tmoved\n"));
     let main = fixture.refs();

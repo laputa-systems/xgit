@@ -22,6 +22,19 @@ pub enum RefFormat {
     Reftable,
 }
 
+impl RefFormat {
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        [Self::Files, Self::Reftable].into_iter().find(|format| format.name().as_bytes() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Reftable => "reftable",
+        }
+    }
+}
+
 /// The parts of the on-disk format that every reader and writer must respect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Format {
@@ -30,6 +43,12 @@ pub struct Format {
     /// `extensions.compatObjectFormat`: the other hash, in which every object also has an id.
     pub compat: Option<HashKind>,
     pub refs: RefFormat,
+    /// Where the refs are if not in the repository. A relative path starts at the shared
+    /// directory. See `Repository::ref_directories`.
+    pub ref_location: Option<PathBuf>,
+    /// The same for objects. A repository that [`Repository::discover`] found has none: xgit cannot
+    /// read objects from there.
+    pub object_location: Option<PathBuf>,
     /// `extensions.worktreeConfig`: each worktree also reads `config.worktree`.
     pub worktree_config: bool,
     /// `extensions.preciousObjects`: objects may never be pruned or repacked away.
@@ -123,7 +142,7 @@ impl Repository {
         let setup = SetupPaths { directory: directory.to_owned(), git_dir, common_dir };
         let layout = Config::from_named_file(environment, directory, &setup.config(), Scope::Local)?;
         match Format::read(&layout)? {
-            Verdict::Supported(_) => Ok(Some(setup)),
+            Verdict::Unversioned | Verdict::Supported(_) => Ok(Some(setup)),
             Verdict::Rejected(reason) => {
                 let name = setup.git_dir.as_path();
                 let notices = Notices::default();
@@ -243,6 +262,19 @@ impl Repository {
         Ok(repository)
     }
 
+    /// The directory with the refs of this worktree, and the one with those that all worktrees
+    /// share. `GIT_COMMON_DIR` does not count here. Upstream `refs_compute_filesystem_location`.
+    pub(crate) fn ref_directories(&self) -> Result<(PathBuf, PathBuf)> {
+        let common = named_common_dir(&self.git_dir)?;
+        let Some(location) = &self.format.ref_location else { return Ok((self.git_dir.clone(), common)) };
+        let shared = real_path(&common.join(location))?;
+        let own = match self.git_dir.file_name() {
+            Some(id) if common != self.git_dir => shared.join("worktrees").join(id),
+            _ => shared.clone(),
+        };
+        Ok((own, shared))
+    }
+
     pub fn is_bare(&self) -> bool {
         self.work_tree.is_none()
     }
@@ -276,6 +308,7 @@ struct Place {
     worktree_config: bool,
 }
 
+#[expect(clippy::large_enum_variant, reason = "one value exists at a time")]
 enum Inspection {
     /// The format is an error when upstream can use the repository but xgit cannot.
     Accepted(Place, Result<Format>),
@@ -299,6 +332,7 @@ impl Inspection {
         let read = |name: &Path, scope| Config::from_named_file(environment, &root, name, scope);
         let mut layout = read(&early.config(), Scope::Local)?;
         let (format, worktree_config) = match Format::read(&layout)? {
+            Verdict::Unversioned => (Ok(Format::UNVERSIONED), false),
             Verdict::Supported(format) => {
                 let worktree_config = format.worktree_config;
                 (Ok(format), worktree_config)
@@ -309,12 +343,17 @@ impl Inspection {
         if worktree_config {
             layout.append(read(&early.worktree_config(), Scope::Worktree)?);
         }
-        let refs = ref_format_from(environment)?;
-        let format = format.and_then(|format| {
-            if environment.get("GIT_OBJECT_STORAGE_FORMAT").is_some() {
-                return Err(Error::unsupported("GIT_OBJECT_STORAGE_FORMAT"));
+        let refs = ref_storage_from(environment)?;
+        let objects = object_storage_from(environment)?;
+        let format = format.and_then(|mut format| {
+            if let Some((refs, location)) = refs {
+                (format.refs, format.ref_location) = (refs, location);
             }
-            Ok(Format { refs: refs.unwrap_or(format.refs), ..format })
+            let (location, setting) = match objects {
+                Some(location) => (location, "a location in GIT_OBJECT_STORAGE_FORMAT"),
+                None => (format.object_location.take(), "repository extension objectstorage"),
+            };
+            if location.is_some() { Err(Error::unsupported(setting)) } else { Ok(format) }
         });
 
         // The shared file speaks for the main worktree only, unless each worktree has its own.
@@ -444,6 +483,7 @@ impl<'a> From<&'a Repository> for RepositoryView<'a> {
 
 /// The result of looking for a repository.
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "one value exists at a time")]
 pub enum Discovery {
     Found(Repository),
     /// Holds the error to report when the command cannot run without a repository.
@@ -451,7 +491,9 @@ pub enum Discovery {
 }
 
 /// What the configuration file of a repository says about its format.
-enum Verdict {
+pub(crate) enum Verdict {
+    /// There is no version. Upstream then ignores the extensions too.
+    Unversioned,
     Supported(Format),
     /// Upstream can use the repository, xgit cannot.
     Unsupported { reason: Error, worktree_config: bool },
@@ -467,20 +509,23 @@ enum Extension {
 }
 
 impl Format {
+    pub(crate) const UNVERSIONED: Self = Self {
+        version: 0,
+        hash: HashKind::Sha1,
+        compat: None,
+        refs: RefFormat::Files,
+        ref_location: None,
+        object_location: None,
+        worktree_config: false,
+        precious_objects: false,
+        partial_clone: None,
+        relative_worktrees: false,
+    };
+
     /// Reads the format and judges every extension.
-    fn read(config: &Config) -> Result<Verdict> {
+    pub(crate) fn read(config: &Config) -> Result<Verdict> {
         let version = config.integer("core.repositoryformatversion")?;
-        let unversioned = Self {
-            version: 0,
-            hash: HashKind::Sha1,
-            compat: None,
-            refs: RefFormat::Files,
-            worktree_config: false,
-            precious_objects: false,
-            partial_clone: None,
-            relative_worktrees: false,
-        };
-        let mut format = unversioned.clone();
+        let mut format = Self::UNVERSIONED;
         let mut unknown: Vec<&[u8]> = Vec::new();
         let mut needs_v1: Vec<&[u8]> = Vec::new();
         let mut missing = None;
@@ -500,14 +545,11 @@ impl Format {
                 let problem = "'extensions.compatobjectformat' already specified as '";
                 return Err(bad_line(entry, message([&problem as _, &first as _, &"'" as _])));
             }
-            if !matches!(name, b"noop" | b"preciousobjects" | b"partialclone" | b"worktreeconfig") {
+            if is_for_version_1(name) {
                 needs_v1.push(name);
             }
         }
-        // Upstream takes back what the extensions said when there is no version.
-        let Some(version) = version.filter(|&version| version >= 0) else {
-            return Ok(Verdict::Supported(unversioned));
-        };
+        let Some(version) = version.filter(|&version| version >= 0) else { return Ok(Verdict::Unversioned) };
         format.version = version;
         if version > 1 {
             let reason = format!("Expected git repo version <= 1, found {version}");
@@ -563,11 +605,7 @@ impl Format {
             }
             b"refstorage" => {
                 let value = entry.string()?;
-                let (name, location) = split_uri(value);
-                self.refs = ref_format(name).ok_or_else(|| invalid(value))?;
-                if location.is_some() {
-                    return Ok(Extension::Missing);
-                }
+                (self.refs, self.ref_location) = ref_storage(value).ok_or_else(|| invalid(value))?;
             }
             b"compatobjectformat" => {
                 let value = entry.string()?;
@@ -575,10 +613,7 @@ impl Format {
             }
             b"objectstorage" => {
                 let value = entry.string()?;
-                if split_uri(value).0 != b"files" {
-                    return Err(invalid(value));
-                }
-                return Ok(Extension::Missing);
+                self.object_location = object_storage(value).ok_or_else(|| invalid(value))?;
             }
             b"submodulepathconfig" => {
                 entry.flag()?;
@@ -601,35 +636,59 @@ fn bad_line(entry: &Entry, problem: Vec<u8>) -> Error {
     Error::Failed { message: [problem, place].concat(), status: 128 }
 }
 
+/// Whether a configuration with a version has a known extension that only version 1 allows.
+pub(crate) fn needs_version_1(config: &Config) -> Result<bool> {
+    if config.integer("core.repositoryformatversion")?.is_none_or(|version| version < 0) {
+        return Ok(false);
+    }
+    let mut format = Format::UNVERSIONED;
+    for entry in config.entries() {
+        let Some(name) = entry.key.strip_prefix(b"extensions.") else { continue };
+        if is_for_version_1(name) && !matches!(format.apply_extension(name, entry)?, Extension::Unknown) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether upstream refuses a repository below version 1 that has the extension.
+fn is_for_version_1(extension: &[u8]) -> bool {
+    !matches!(extension, b"noop" | b"preciousobjects" | b"partialclone" | b"worktreeconfig")
+}
+
 /// A storage format and the location after `://`, if there is one.
-fn split_uri(value: &[u8]) -> (&[u8], Option<&[u8]>) {
+fn split_uri(value: &[u8]) -> (&[u8], Option<PathBuf>) {
     match value.windows(3).position(|window| window == b"://") {
-        Some(at) => (&value[..at], Some(&value[at + 3..])),
+        Some(at) => (&value[..at], Some(PathBuf::from(OsStr::from_bytes(&value[at + 3..])))),
         None => (value, None),
     }
 }
 
-/// The ref format that the environment chooses over the configured one.
-fn ref_format_from(environment: &Environment) -> Result<Option<RefFormat>> {
-    let backend = ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"]
-        .into_iter()
-        .find_map(|name| environment.get(name));
-    let Some(name) = backend else { return Ok(None) };
-    let unknown = || Error::Fatal(message([&"unknown ref storage format: '" as _, &name as _, &"'" as _]));
-    let (format, location) = split_uri(name.as_bytes());
-    let format = ref_format(format).ok_or_else(unknown)?;
-    match location {
-        Some(_) => Err(Error::unsupported("a ref storage location in the environment")),
-        None => Ok(Some(format)),
-    }
+/// The ref format and location that a setting names. `None` for an unknown format.
+pub(crate) fn ref_storage(value: &[u8]) -> Option<(RefFormat, Option<PathBuf>)> {
+    let (name, location) = split_uri(value);
+    Some((RefFormat::from_name(name)?, location))
 }
 
-fn ref_format(name: &[u8]) -> Option<RefFormat> {
-    match name {
-        b"files" => Some(RefFormat::Files),
-        b"reftable" => Some(RefFormat::Reftable),
-        _ => None,
-    }
+/// The object location that a setting names. `None` for an unknown format.
+pub(crate) fn object_storage(value: &[u8]) -> Option<Option<PathBuf>> {
+    let (name, location) = split_uri(value);
+    (name == b"files").then(|| location.filter(|location| !location.as_os_str().is_empty()))
+}
+
+/// The ref storage that the environment chooses over the configured one.
+fn ref_storage_from(environment: &Environment) -> Result<Option<(RefFormat, Option<PathBuf>)>> {
+    let chosen = ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"].into_iter().find_map(|name| environment.get(name));
+    let Some(name) = chosen else { return Ok(None) };
+    let unknown = || Error::Fatal(message([&"unknown ref storage format: '" as _, &name as _, &"'" as _]));
+    ref_storage(name.as_bytes()).ok_or_else(unknown).map(Some)
+}
+
+/// The object location that the environment chooses over the configured one.
+fn object_storage_from(environment: &Environment) -> Result<Option<Option<PathBuf>>> {
+    let Some(name) = environment.get("GIT_OBJECT_STORAGE_FORMAT") else { return Ok(None) };
+    let unknown = || Error::Fatal(message([&"unknown object storage format: '" as _, &name as _, &"'" as _]));
+    object_storage(name.as_bytes()).ok_or_else(unknown).map(Some)
 }
 
 /// Upstream `is_git_directory`: a plausible `HEAD`, an object store and `refs`.
@@ -665,10 +724,15 @@ fn is_valid_head(path: &Path) -> bool {
         .any(|kind| text.get(..kind.hex_len()).is_some_and(|hex| Oid::from_hex(kind, hex).is_some()))
 }
 
-fn common_dir(environment: &Environment, git_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn common_dir(environment: &Environment, git_dir: &Path) -> Result<PathBuf> {
     if let Some(common) = environment.get("GIT_COMMON_DIR") {
         return real_path(Path::new(common));
     }
+    named_common_dir(git_dir)
+}
+
+/// The shared directory that a git directory itself names. Upstream `get_common_dir_noenv`.
+fn named_common_dir(git_dir: &Path) -> Result<PathBuf> {
     let pointer = git_dir.join("commondir");
     let text = match fs::read(&pointer) {
         Ok(text) if text.is_empty() => {
@@ -693,8 +757,20 @@ fn common_dir(environment: &Environment, git_dir: &Path) -> Result<PathBuf> {
     real_path(&common)
 }
 
+/// The shared directory of the linked worktree whose `.git` file `path` is. `None` when it is
+/// anything else, valid or not.
+pub fn shared_directory(environment: &Environment, path: &Path) -> Result<Option<PathBuf>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let Ok(Some(git_dir)) = read_dot_git(environment, path) else { return Ok(None) };
+    let git_dir = real_path(&git_dir)?;
+    let common = common_dir(environment, &git_dir)?;
+    Ok((common != git_dir).then_some(common))
+}
+
 /// Resolves `.git`: a repository directory, or a file that names one. `None` when neither.
-fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf>> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
@@ -949,11 +1025,7 @@ mod tests {
         let open = |fixture: &Fixture, notices: &Notices| {
             RepositoryForConfig::discover(&environment, &fixture.path("work"), notices)
         };
-        for extension in [
-            "objectstorage = files",
-            "submodulepathconfig = true",
-            "refstorage = files://elsewhere",
-        ] {
+        for extension in ["objectstorage = files://elsewhere", "submodulepathconfig = true"] {
             let fixture = Fixture::new("missing", &format!("{v1}{extension}\n[a]\nb = 1\n"));
             let name = extension.split(' ').next().unwrap();
             let reason = Error::unsupported(format!("repository extension {name}"));
@@ -970,6 +1042,36 @@ mod tests {
 
         let fixture = Fixture::new("invalid", &format!("{v1}compatobjectformat = md5\n"));
         assert!(matches!(open(&fixture, &notices), Err(Error::Failed { status: 128, .. })));
+    }
+
+    #[test]
+    fn storage_settings_name_a_format_and_a_location() {
+        let v1 = "[core]\nrepositoryformatversion = 1\n[extensions]\n";
+        for value in ["files", "files://"] {
+            let fixture = Fixture::new("objects", &format!("{v1}objectstorage = {value}\n"));
+            assert_eq!(found(&isolated(), &fixture.path("work")).format.object_location, None);
+        }
+        let fixture = Fixture::new("storage", &format!("{v1}refstorage = reftable://first\n"));
+        let open = |name: &str, value: &str| {
+            let mut environment = isolated();
+            environment.set(name, value);
+            Repository::discover(&environment, &fixture.path("work"))
+        };
+        let format = found(&isolated(), &fixture.path("work")).format;
+        assert_eq!((format.refs, format.ref_location), (RefFormat::Reftable, Some("first".into())));
+        for name in ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"] {
+            let format = |value| match open(name, value).unwrap() {
+                Discovery::Found(repository) => (repository.format.refs, repository.format.ref_location),
+                Discovery::NotFound(error) => panic!("not found: {error:?}"),
+            };
+            assert_eq!(format("files"), (RefFormat::Files, None));
+            assert_eq!(format("files:///second"), (RefFormat::Files, Some("/second".into())));
+            assert_eq!(open(name, "no://x").unwrap_err(), Error::fatal("unknown ref storage format: 'no://x'"));
+        }
+        let name = "GIT_OBJECT_STORAGE_FORMAT";
+        assert!(matches!(open(name, "files"), Ok(Discovery::Found(_))));
+        assert!(matches!(open(name, "files://x"), Err(Error::Unsupported(_))));
+        assert_eq!(open(name, "no").unwrap_err(), Error::fatal("unknown object storage format: 'no'"));
     }
 
     #[test]

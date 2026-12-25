@@ -16,6 +16,18 @@ pub struct ReflogEntry {
     pub message: Vec<u8>,
 }
 
+impl ReflogEntry {
+    /// Adds the line that [`Reflog::parse`] reads.
+    pub(crate) fn write_to(&self, text: &mut Vec<u8>) {
+        let Self { old, new, committer, time, zone, message } = self;
+        text.extend_from_slice(format!("{old} {new} ").as_bytes());
+        text.extend_from_slice(committer);
+        text.extend_from_slice(format!(" {time} {zone:+05}\t").as_bytes());
+        text.extend_from_slice(message);
+        text.push(b'\n');
+    }
+}
+
 /// The history of one ref, oldest change first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reflog {
@@ -90,6 +102,9 @@ mod tests {
             assert_eq!((first.time, first.zone), (1_112_911_993, -730));
             assert_eq!((&first.committer[..], &first.message[..]), (&b"A U <a@u>"[..], &b"commit: one"[..]));
             assert_eq!(log.entries[1].message, b"");
+            let mut written = Vec::new();
+            first.write_to(&mut written);
+            assert_eq!(written, text.split_inclusive('\n').next().unwrap().as_bytes());
         }
     }
 }

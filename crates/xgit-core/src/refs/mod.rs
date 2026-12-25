@@ -1,8 +1,7 @@
-//! Reading refs: one name, by the short-name rules, or all below a prefix. Names are full names
+//! Reading and changing refs: one name, by the short-name rules, or all below a prefix. Names are full names
 //! such as `refs/heads/main` or `HEAD` unless a function says otherwise.
 //!
-//! [`Refs`] hides the storage behind the `Backend` trait. Only the reftable backend can change
-//! refs so far.
+//! [`Refs`] hides the storage behind the `Backend` trait.
 
 mod files;
 mod name;
@@ -12,14 +11,16 @@ mod transaction;
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 
 use crate::error::message;
-use crate::hooks;
 use crate::object::ObjectKind;
 use crate::odb::{Notices, Odb};
 use crate::oid::{HashKind, Oid};
 use crate::permissions::Sharing;
 use crate::reflog::{Reflog, ReflogEntry};
+use crate::repo::{create_directory, create_parents};
 use crate::repository::{RefFormat, Repository};
 use crate::{Error, Result};
 
@@ -98,44 +99,18 @@ pub(crate) trait Backend {
     fn list(&self, prefix: &[u8]) -> Result<Vec<Stored>>;
     fn read_log(&self, name: &[u8]) -> Result<Option<Reflog>>;
 
-    /// Every name with a reflog, sorted.
-    fn log_names(&self) -> Result<Vec<Vec<u8>>> {
-        Err(Error::unsupported("listing reflogs in the files format"))
-    }
+    /// Every name with a reflog, in the order of upstream.
+    fn log_names(&self) -> Result<Vec<Vec<u8>>>;
 
     /// Makes all `changes` or, on an error before the first is stored, none. Each has its own
     /// name, and `names` holds them all.
-    fn update(&self, _changes: Vec<Change>, _names: BTreeSet<Vec<u8>>, _context: &UpdateContext<'_>) -> Result<()> {
-        Err(files_are_read_only())
-    }
-
-    fn duplicate(&self, _change: Duplication<'_>, _context: &UpdateContext<'_>) -> Result<()> {
-        Err(files_are_read_only())
-    }
-
-    fn create_log(&self, _name: &[u8], _context: &UpdateContext<'_>) -> Result<()> {
-        Err(files_are_read_only())
-    }
-
-    fn delete_log(&self, _name: &[u8], _context: &UpdateContext<'_>) -> Result<()> {
-        Err(files_are_read_only())
-    }
-
-    fn expire_log(&self, _name: &[u8], _expiry: ReflogExpiry<'_>, _context: &UpdateContext<'_>) -> Result<()> {
-        Err(files_are_read_only())
-    }
-
-    fn optimize(&self, _effort: Effort, _context: &UpdateContext<'_>) -> Result<()> {
-        Err(files_are_read_only())
-    }
-
-    fn needs_optimizing(&self, _effort: Effort, _context: &UpdateContext<'_>) -> Result<bool> {
-        Err(files_are_read_only())
-    }
-}
-
-fn files_are_read_only() -> Error {
-    Error::unsupported("changing refs in the files format")
+    fn update(&self, changes: Vec<Change>, names: BTreeSet<Vec<u8>>, context: &UpdateContext<'_>) -> Result<()>;
+    fn duplicate(&self, change: Duplication<'_>, context: &UpdateContext<'_>) -> Result<()>;
+    fn create_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
+    fn delete_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
+    fn expire_log(&self, name: &[u8], expiry: ReflogExpiry<'_>, context: &UpdateContext<'_>) -> Result<()>;
+    fn optimize(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<()>;
+    fn needs_optimizing(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<bool>;
 }
 
 /// A ref that gets another name, or one more.
@@ -186,11 +161,36 @@ pub enum Effort {
 }
 
 /// Creates the empty ref storage of a new repository, without `HEAD`.
-pub fn create_storage(repository: &Repository) -> Result<()> {
-    match repository.format.refs {
-        RefFormat::Files => Err(files_are_read_only()),
-        RefFormat::Reftable => reftable::create(&repository.git_dir, Sharing::from_config(&repository.config)?),
+pub fn create_storage(repository: &Repository, notices: &Notices) -> Result<()> {
+    let sharing = Sharing::from_config(&repository.config)?;
+    let (directory, shared) = repository.ref_directories()?;
+    // Whatever is wrong shows up when the directory itself is made.
+    let _ = create_parents(&directory.join("refs"), Sharing::Umask);
+    let format = repository.format.refs;
+    match format {
+        RefFormat::Files => files::create(&directory, &shared, sharing, notices)?,
+        RefFormat::Reftable => create_directory(&directory.join("reftable"), sharing, notices)?,
     }
+    if repository.format.ref_location.is_some() {
+        return create_stubs(&repository.git_dir, "repository uses alternate refs storage", sharing, notices);
+    }
+    match format {
+        RefFormat::Files => Ok(()),
+        RefFormat::Reftable => create_stubs(&directory, "this repository uses the reftable format", sharing, notices),
+    }
+}
+
+/// Creates the files without which older versions of Git do not take the directory for a
+/// repository. Upstream `refs_create_refdir_stubs`.
+fn create_stubs(git_dir: &Path, notice: &str, sharing: Sharing, notices: &Notices) -> Result<()> {
+    let write = |name: &str, text: &str| {
+        let path = git_dir.join(name);
+        let written = fs::write(&path, format!("{text}\n")).and_then(|()| sharing.apply(&path));
+        written.map_err(|error| Error::io("could not write to", &path, &error))
+    };
+    write("HEAD", "ref: refs/heads/.invalid")?;
+    create_directory(&git_dir.join("refs"), sharing, notices)?;
+    write("refs/heads", notice)
 }
 
 fn read(backend: &dyn Backend, name: &[u8]) -> Result<Option<Target>> {
@@ -230,7 +230,7 @@ impl fmt::Debug for Refs {
 impl Refs {
     pub fn open(repository: &Repository) -> Result<Self> {
         let hash = repository.format.hash;
-        let (git_dir, common_dir) = (repository.git_dir.clone(), repository.common_dir.clone());
+        let (git_dir, common_dir) = repository.ref_directories()?;
         let backend: Box<dyn Backend> = match repository.format.refs {
             RefFormat::Files => Box::new(files::Files::new(git_dir, common_dir, hash)),
             RefFormat::Reftable => Box::new(reftable::Reftable::new(&git_dir, &common_dir, hash)),
@@ -318,7 +318,8 @@ impl Refs {
         self.backend.read_log(name)
     }
 
-    /// Every name with a reflog, sorted.
+    /// Every name with a reflog. In the files format the logs below a directory come before those
+    /// next to it, so `a/b` is before `a-b`.
     pub fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
         self.backend.log_names()
     }
@@ -326,10 +327,7 @@ impl Refs {
     /// Checks all updates before it makes any. Those that belong to different worktrees are not
     /// made at one time: an error can leave some done. Upstream `ref_transaction_commit`.
     pub fn update(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<()> {
-        if context.environment.get("GIT_QUARANTINE_PATH").is_some() {
-            return Err(Error::fatal("ref updates forbidden inside quarantine environment"));
-        }
-        hooks::refuse(context.repository, context.environment, "reference-transaction")?;
+        transaction::permit(context)?;
         let changes = updates.into_iter().map(|update| transaction::check(update, context));
         let changes: Vec<Change> = changes.collect::<Result<_>>()?;
         let names = transaction::distinct_names(&changes)?;
@@ -400,5 +398,7 @@ fn bad_name(name: &[u8]) -> Error {
     Error::Fatal(message([&"refusing to update ref with bad name '" as _, &name as _, &"'" as _]))
 }
 
+#[cfg(test)]
+pub(crate) mod oracle_tests;
 #[cfg(test)]
 mod tests;
