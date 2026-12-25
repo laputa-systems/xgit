@@ -1,6 +1,7 @@
 # Every Rust file under crates/ except the two index files (commands/mod.rs, lib.rs), its source, and the license it is used under. Revisions are in
 # sources.lock.json under the donor's name. `original` means no code was adapted.
 # local	donor	donor path	license
+crates/xgit-cli/src/commands/check_ignore.rs	git	builtin/check-ignore.c quote.c	GPL-2.0-only
 crates/xgit-cli/src/commands/check_mailmap.rs	git	builtin/check-mailmap.c	GPL-2.0-only
 crates/xgit-cli/src/commands/check_ref_format.rs	git	builtin/check-ref-format.c	GPL-2.0-only
 crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c builtin/ls-tree.c list-objects-filter-options.c strbuf.c	GPL-2.0-only
@@ -70,6 +71,7 @@ crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/fsck_object.rs	git	fsck.c	GPL-2.0-only
 crates/xgit-core/src/fsck_object/policy.rs	git	fsck.c fsck.h	GPL-2.0-only
+crates/xgit-core/src/ignore.rs	git	dir.c	GPL-2.0-only
 crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h	GPL-2.0-only
 crates/xgit-core/src/index/entries.rs	git	read-cache.c builtin/update-index.c	GPL-2.0-only
 crates/xgit-core/src/index/policy.rs	git	read-cache.c repo-settings.c config.c fsmonitor-settings.c sparse-index.c hook.c	GPL-2.0-only

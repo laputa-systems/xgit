@@ -18,6 +18,7 @@ pub mod environment;
 pub mod error;
 pub mod fsck_object;
 pub mod hooks;
+pub mod ignore;
 pub mod index;
 pub mod index_pack;
 pub mod ident;
