@@ -2,10 +2,12 @@
 //! entries, `^`, `~`, `^{type}`, message searches, and paths in a tree or in the index.
 
 mod branch;
+mod grafts;
 mod reflog;
 mod revision;
 mod search;
 mod short;
+mod tracking;
 
 use std::cell::OnceCell;
 use std::fmt;
@@ -56,6 +58,8 @@ pub struct Options {
     pub explain: bool,
     /// Also accept ids in the repository's other hash. The answer is then in that hash.
     pub any_hash: bool,
+    /// Leave out warnings and make unresolved branch marks fail without a diagnostic.
+    pub quiet: bool,
 }
 
 /// An object found by name.
@@ -102,6 +106,8 @@ pub struct ObjectNames<'a> {
     odb: &'a Odb,
     refs: &'a Refs,
     index: OnceCell<Index>,
+    grafts: grafts::Grafts,
+    prefix: Option<Vec<u8>>,
     warns_about_ids: bool,
 }
 
@@ -120,7 +126,17 @@ impl<'a> ObjectNames<'a> {
         refs: &'a Refs,
         odb: &'a Odb,
     ) -> Self {
-        Self { repository, environment, directory, odb, refs, index: OnceCell::new(), warns_about_ids: true }
+        Self {
+            repository,
+            environment,
+            directory,
+            odb,
+            refs,
+            index: OnceCell::new(),
+            grafts: grafts::Grafts::default(),
+            prefix: None,
+            warns_about_ids: true,
+        }
     }
 
     /// Stops looking for refs that are named like a full id. For commands that read many ids.
@@ -128,17 +144,49 @@ impl<'a> ObjectNames<'a> {
         Self { warns_about_ids: false, ..self }
     }
 
+    /// Resolves relative paths as if the command ran in this subdirectory of the worktree.
+    pub fn with_prefix(mut self, prefix: Vec<u8>) -> Self {
+        self.prefix = Some(prefix);
+        self
+    }
+
+    /// Every ref that a name can be read as, in rule order, with the full ref name and its id.
+    pub fn dwim_ref(&self, name: &[u8]) -> Result<Vec<(Vec<u8>, Oid)>> {
+        self.refs_named(name, false)
+    }
+
+    /// Every stored object whose id starts with `prefix`, sorted and without duplicates.
+    pub fn objects_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Oid>> {
+        let Some(prefix) = crate::packidx::OidPrefix::from_hex(self.odb.hash(), prefix) else {
+            return Ok(Vec::new());
+        };
+        let found = self.odb.with_prefix(&prefix).map_err(Error::from)?;
+        Ok(found)
+    }
+
     /// The object that `name` means. Upstream `get_oid_with_context`.
     pub fn resolve(&self, name: &[u8], options: &Options) -> Result<Answer> {
-        self.resolve_with(name, options, b"", false)
+        let prefix = self.effective_prefix();
+        self.resolve_with(name, options, &prefix, false)
     }
 
     /// The error that says why `name` names nothing, once a lookup has failed. `Ok` when there
     /// is nothing to add. Upstream `maybe_die_on_misspelt_object_name`.
     pub fn explain_failure(&self, name: &[u8]) -> Result<()> {
         let options = Options { explain: true, ..Options::default() };
-        let prefix = self.repository.prefix(self.directory).unwrap_or_default();
-        self.resolve_with(name, &options, prefix.as_bytes(), true).map(|_| ())
+        let prefix = self.effective_prefix();
+        self.resolve_with(name, &options, &prefix, true).map(|_| ())
+    }
+
+    fn effective_prefix(&self) -> Vec<u8> {
+        match &self.prefix {
+            Some(prefix) => prefix.clone(),
+            None => self
+                .repository
+                .prefix(self.directory)
+                .map(|prefix| prefix.as_os_str().as_bytes().to_vec())
+                .unwrap_or_default(),
+        }
     }
 
     fn resolve_with(&self, name: &[u8], options: &Options, prefix: &[u8], quiet: bool) -> Result<Answer> {
@@ -146,7 +194,7 @@ impl<'a> ObjectNames<'a> {
         if revision.iter().filter(|byte| matches!(byte, b'^' | b'~')).count() > MAX_STEPS {
             return Err(Error::unsupported(format!("an object name with more than {MAX_STEPS} of ^ and ~")));
         }
-        let how = revision::How { hint: options.hint, quiet, any_hash: options.any_hash };
+        let how = revision::How { hint: options.hint, quiet: quiet || options.quiet, any_hash: options.any_hash };
         let lookup = self.revision(name, how)?;
         if let Lookup::Found(oid) = lookup {
             if options.require_path {
@@ -296,10 +344,13 @@ impl<'a> ObjectNames<'a> {
             return Ok(path.to_vec());
         }
         let root = self.repository.work_tree.as_deref();
-        let (Some(root), Some(prefix)) = (root, self.repository.prefix(self.directory)) else {
+        let Some(root) = root else {
             return Err(Error::fatal("relative path syntax can't be used outside working tree"));
         };
-        let joined = [prefix.as_bytes(), path].concat();
+        if self.repository.prefix(self.directory).is_none() && self.prefix.is_none() {
+            return Err(Error::fatal("relative path syntax can't be used outside working tree"));
+        }
+        let joined = [&self.effective_prefix()[..], path].concat();
         let mut parts: Vec<&[u8]> = Vec::new();
         for part in joined.split(|&byte| byte == b'/') {
             match part {

@@ -1,6 +1,5 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fs;
-use std::io::ErrorKind;
 
 use crate::advice::{Advice, Topic};
 use crate::error::message;
@@ -89,7 +88,7 @@ impl ObjectNames<'_> {
             Err(failed) => return Ok(failed),
         };
         let Some(at) = (count as usize).checked_sub(1) else { return Ok(Lookup::Found(oid)) };
-        Ok(self.parents(&commit)?.get(at).map_or(Lookup::Missing, |parent| Lookup::Found(*parent)))
+        Ok(self.parents(&oid, &commit)?.get(at).map_or(Lookup::Missing, |parent| Lookup::Found(*parent)))
     }
 
     /// `base~count`.
@@ -103,8 +102,8 @@ impl ObjectNames<'_> {
                 let Some(next) = self.odb.commit(&oid)? else { return Ok(Lookup::Missing) };
                 commit = next;
             }
-            let Some(parent) = self.parents(&commit)?.first() else { return Ok(Lookup::Missing) };
-            oid = *parent;
+            let Some(parent) = self.parents(&oid, &commit)?.first().copied() else { return Ok(Lookup::Missing) };
+            oid = parent;
         }
         Ok(Lookup::Found(oid))
     }
@@ -194,26 +193,16 @@ impl ObjectNames<'_> {
         }
     }
 
-    /// The commit's parents. Refuses a repository whose history is cut or rewritten by shallow
-    /// boundaries or grafts.
-    pub(super) fn parents<'c>(&self, commit: &'c Commit) -> Result<&'c [Oid]> {
-        for name in ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"] {
-            if self.environment.get(name).is_some_and(|value| !value.is_empty()) {
-                return Err(Error::unsupported(format!("commit parents with {name}")));
-            }
-        }
-        for name in ["shallow", "info/grafts"] {
-            let path = self.repository.common_dir.join(name);
-            match fs::metadata(&path) {
-                Ok(metadata) if metadata.len() > 0 => {
-                    return Err(Error::unsupported(format!("commit parents in a repository with {name}")));
-                }
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-                Err(e) => return Err(Error::io("cannot stat", &path, &e)),
-            }
-        }
-        Ok(&commit.parents)
+    /// The commit's parents, with shallow boundaries and `info/grafts` applied.
+    pub(super) fn parents<'c>(&self, oid: &Oid, commit: &'c Commit) -> Result<Cow<'c, [Oid]>> {
+        let context = super::grafts::Context {
+            repository: self.repository,
+            environment: self.environment,
+            directory: self.directory,
+            hash: self.odb.hash(),
+            notices: self.refs.notices(),
+        };
+        self.grafts.parents(&context, oid, commit)
     }
 
     /// `base^{what}`. Upstream `peel_onion`.
@@ -271,7 +260,7 @@ impl ObjectNames<'_> {
     fn basic(&self, name: &[u8], how: How) -> Result<Option<Oid>> {
         let ambiguous = || message([&"refname '" as _, &name as _, &"' is ambiguous." as _]);
         if let Some(oid) = Oid::from_hex(self.odb.hash(), name) {
-            if self.warns_about_ids && self.warns_about_refs()? && !self.refs_named(name)?.is_empty() {
+            if self.warns_about_ids && self.warns_about_refs()? && !self.refs_named(name, false)?.is_empty() {
                 let notices = self.refs.notices();
                 notices.warning(ambiguous());
                 let advice = Advice::load(self.environment, &self.repository.config)?;
@@ -292,9 +281,9 @@ impl ObjectNames<'_> {
             return Ok(Some(oid));
         }
         let found = match split.entry {
-            Some(_) if split.name.is_empty() => self.refs_named(b"HEAD")?,
-            Some(_) => self.logs_named(split.name)?,
-            None => self.refs_named(split.name)?,
+            Some(_) if split.name.is_empty() => self.refs_named(b"HEAD", how.quiet)?,
+            Some(_) => self.logs_named(split.name, how.quiet)?,
+            None => self.refs_named(split.name, how.quiet)?,
         };
         let Some((full, oid)) = found.first() else { return Ok(None) };
         if self.warns_about_refs()? && !how.quiet {
@@ -336,6 +325,93 @@ fn described_id(name: &[u8]) -> Option<&[u8]> {
     let count = rest.iter().rev().take_while(|byte| byte.is_ascii_hexdigit()).count();
     let base = rest[..rest.len() - count].strip_suffix(b"-")?;
     (count > 0 && refs::is_valid(base)).then_some(id)
+}
+
+
+impl ObjectNames<'_> {
+    /// The commit at the end of a tag chain, when the chain leads to one.
+    pub fn peel_to_commit(&self, oid: &Oid) -> Result<Option<Oid>> {
+        Ok(match self.peel(oid, Some(ObjectKind::Commit))? {
+            Some((found, object)) if object.kind == ObjectKind::Commit => Some(found),
+            _ => None,
+        })
+    }
+
+    /// The parents of a commit, after shallow boundaries and grafts.
+    pub fn commit_parents(&self, oid: &Oid) -> Result<Option<Vec<Oid>>> {
+        let Some(commit) = self.odb.commit(oid)? else { return Ok(None) };
+        Ok(Some(self.parents(oid, &commit)?.into_owned()))
+    }
+
+    /// The best common ancestors of two commits, with grafts and shallow boundaries applied.
+    pub fn merge_bases(&self, one: &Oid, two: &Oid) -> Result<Vec<Oid>> {
+        let mut ancestors = HashSet::new();
+        let mut stack = vec![*one];
+        while let Some(oid) = stack.pop() {
+            if !ancestors.insert(oid) {
+                continue;
+            }
+            if let Some(parents) = self.commit_parents(&oid)? {
+                stack.extend(parents);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut queue = std::collections::BinaryHeap::new();
+        let mut order = 0_u64;
+        let mut push = |oid: Oid, queue: &mut std::collections::BinaryHeap<(i64, std::cmp::Reverse<u64>, Oid)>| -> Result<()> {
+            let date = self.odb.commit(&oid)?.map_or(0, |commit| commit.date);
+            queue.push((date, std::cmp::Reverse(order), oid));
+            order += 1;
+            Ok(())
+        };
+        push(*two, &mut queue)?;
+        let mut candidates: Vec<Oid> = Vec::new();
+        while let Some((_, _, oid)) = queue.pop() {
+            if !seen.insert(oid) {
+                continue;
+            }
+            if ancestors.contains(&oid) {
+                if !candidates.contains(&oid) {
+                    candidates.push(oid);
+                }
+                continue;
+            }
+            if let Some(parents) = self.commit_parents(&oid)? {
+                for parent in parents {
+                    if !seen.contains(&parent) {
+                        push(parent, &mut queue)?;
+                    }
+                }
+            }
+        }
+        let mut best = candidates.clone();
+        for &candidate in &candidates {
+            for &other in &candidates {
+                if candidate != other && self.is_ancestor(&candidate, &other)? {
+                    best.retain(|&item| item != candidate);
+                    break;
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![*descendant];
+        while let Some(oid) = stack.pop() {
+            if oid == *ancestor {
+                return Ok(true);
+            }
+            if !seen.insert(oid) {
+                continue;
+            }
+            if let Some(parents) = self.commit_parents(&oid)? {
+                stack.extend(parents);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

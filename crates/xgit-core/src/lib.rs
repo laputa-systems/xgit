@@ -42,6 +42,7 @@ pub mod oid;
 pub mod pack;
 pub mod packidx;
 pub mod pager;
+pub mod parseopts_cmd;
 pub mod path;
 pub mod pathspec;
 pub mod permissions;
