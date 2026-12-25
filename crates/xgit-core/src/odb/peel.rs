@@ -20,19 +20,25 @@ pub struct Tag {
 }
 
 impl Tag {
-    /// Parses the content of the tag `oid`. Upstream `parse_tag_buffer`.
-    pub fn parse(oid: &Oid, data: &[u8]) -> Result<Self> {
-        let corrupt = || Error::fatal(format!("bogus tag object {oid}"));
-        let Some((Some(target), rest)) = id_line(data, b"object ", oid.kind()) else { return Err(corrupt()) };
-        let (kind, rest) = line(rest, b"type ").ok_or_else(corrupt)?;
+    /// Parses the content of the tag `oid`. `None` when it is malformed, which upstream does not
+    /// explain, and an error when its target has an unknown type. Upstream `parse_tag_buffer`.
+    pub fn parse(oid: &Oid, data: &[u8]) -> Result<Option<Self>> {
+        const MIN_LEN_AFTER_ID: usize = 24;
+        const TYPE_LIMIT: usize = 20;
+        if data.len() < oid.kind().hex_len() + MIN_LEN_AFTER_ID {
+            return Ok(None);
+        }
+        let Some((Some(target), rest)) = id_line(data, b"object ", oid.kind()) else { return Ok(None) };
+        let kind = line(rest, b"type ").filter(|(kind, _)| kind.len() < TYPE_LIMIT);
+        let Some((kind, rest)) = kind else { return Ok(None) };
         let unknown = || Error::Fatal(message([&"unknown tag type '" as _, &kind as _, &format!("' in {oid}") as _]));
         let kind = ObjectKind::from_name(kind).ok_or_else(unknown)?;
-        let (name, rest) = line(rest, b"tag ").ok_or_else(corrupt)?;
+        let Some((name, rest)) = line(rest, b"tag ") else { return Ok(None) };
         let date = line(rest, b"tagger ").and_then(|(tagger, _)| {
             let end = tagger.iter().position(|&byte| byte == b'>')?;
             Some(timestamp(&tagger[end + 1..]))
         });
-        Ok(Self { target, kind, name: name.to_vec(), date: date.unwrap_or(0) })
+        Ok(Some(Self { target, kind, name: name.to_vec(), date: date.unwrap_or(0) }))
     }
 }
 
@@ -54,12 +60,15 @@ impl Odb {
                 return Ok(Some((current, object)));
             }
             let tag = Tag::parse(&current, &object.data).map_err(|e| self.damaged(e))?;
+            let malformed = || self.damaged(Error::fatal(format!("bogus tag object {current}")));
+            let tag = tag.ok_or_else(malformed)?;
             (current, expected) = (tag.target, Some(tag.kind));
         }
     }
 
     /// Reads the first object of type `wanted` that `oid` leads to through tags and from a
-    /// commit to its tree. Upstream `odb_read_object_peeled`; hashes are not checked.
+    /// commit to its tree. `None` also when one on the way is malformed. Upstream
+    /// `odb_read_object_peeled`; hashes are not checked.
     pub fn read_peeled(&self, oid: &Oid, wanted: ObjectKind) -> ReadResult<Option<(Oid, Object)>> {
         let mut current = *oid;
         let mut seen = HashSet::new();
@@ -74,31 +83,26 @@ impl Odb {
                 ObjectKind::Tag => b"object ",
                 ObjectKind::Tree | ObjectKind::Blob => return Ok(None),
             };
-            let next = id_line(&object.data, key, current.kind()).and_then(|(oid, _)| oid);
-            current = next.ok_or_else(|| {
-                self.damaged(Error::fatal(format!("bogus {} object {current}", object.kind.name())))
-            })?;
+            let id = object.data.strip_prefix(key).and_then(|rest| rest.get(..current.kind().hex_len()));
+            let Some(next) = id.and_then(|id| Oid::from_hex(current.kind(), id)) else { return Ok(None) };
+            current = next;
         }
     }
 
-    /// Reads and parses a commit. `None` when it is missing or has another type.
+    /// Reads and parses a commit. `None`, with a notice, when it is missing, malformed or of
+    /// another type. Upstream `repo_parse_commit`.
     pub fn commit(&self, oid: &Oid) -> ReadResult<Option<Commit>> {
-        match self.read(oid)? {
-            Some(object) if object.kind == ObjectKind::Commit => {
-                Commit::parse(oid, &object.data).map(Some).map_err(|e| self.damaged(e))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Reads and parses a tag. `None` when it is missing or has another type.
-    pub fn tag(&self, oid: &Oid) -> ReadResult<Option<Tag>> {
-        match self.read(oid)? {
-            Some(object) if object.kind == ObjectKind::Tag => {
-                Tag::parse(oid, &object.data).map(Some).map_err(|e| self.damaged(e))
-            }
-            _ => Ok(None),
-        }
+        let problem = match self.read(oid)? {
+            None => format!("Could not read {oid}").into_bytes(),
+            Some(object) if object.kind != ObjectKind::Commit => format!("Object {oid} not a commit").into_bytes(),
+            Some(object) => match Commit::parse(oid, &object.data) {
+                Ok(commit) => return Ok(Some(commit)),
+                Err(Error::Fatal(text)) => text,
+                Err(error) => return Err(error.into()),
+            },
+        };
+        self.notices.error(problem);
+        Ok(None)
     }
 
     /// Replacements can make a chain of tags lead back to its start.
@@ -136,11 +140,13 @@ mod tests {
                 assert!(matches!(Commit::parse(&oid, bad.as_bytes()), Err(Error::Fatal(_))));
             }
             let tag = format!("object {hex}\ntype commit\ntag v1\ntagger T <t> 9 +0000\n\nhi\n");
-            let parsed = Tag::parse(&oid, tag.as_bytes()).unwrap();
+            let parsed = Tag::parse(&oid, tag.as_bytes()).unwrap().unwrap();
             assert_eq!((parsed.kind, &parsed.name[..], parsed.date), (ObjectKind::Commit, &b"v1"[..], 9));
-            for bad in [tag.replace("type commit", "type commits"), tag.replace("tag v1\n", ""), "object".into()] {
-                assert!(matches!(Tag::parse(&oid, bad.as_bytes()), Err(Error::Fatal(_))));
+            for bad in [tag.replace("tag v1\n", ""), "object".into()] {
+                assert_eq!(Tag::parse(&oid, bad.as_bytes()), Ok(None));
             }
+            let unknown = tag.replace("type commit", "type commits");
+            assert!(matches!(Tag::parse(&oid, unknown.as_bytes()), Err(Error::Fatal(_))));
         }
     }
 }

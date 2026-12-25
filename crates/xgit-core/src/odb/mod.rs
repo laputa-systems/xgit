@@ -284,11 +284,20 @@ impl Odb {
     /// Reads an object and checks that its content has the id it is stored under.
     pub fn read_verified(&self, oid: &Oid) -> ReadResult<Option<Object>> {
         let Some(object) = self.read(oid)? else { return Ok(None) };
-        let stored = self.replacement(oid)?;
-        if object::hash_object(oid.kind(), object.kind, &object.data)? != stored {
-            return Err(self.damaged(Error::fatal(format!("hash mismatch {stored}"))));
+        if !self.is_intact(oid, &object)? {
+            return Err(ReadError::Corrupt(format!("hash mismatch {}", self.replacement(oid)?).into_bytes()));
         }
         Ok(Some(object))
+    }
+
+    /// Whether the object that was read for `oid` hashes to its id, with a notice when not.
+    pub fn is_intact(&self, oid: &Oid, object: &Object) -> crate::Result<bool> {
+        let stored = self.replacement(oid)?;
+        let is_intact = object::hash_object(oid.kind(), object.kind, &object.data)? == stored;
+        if !is_intact {
+            self.notices.error(format!("hash mismatch {stored}"));
+        }
+        Ok(is_intact)
     }
 
     /// The object that is read in place of `oid`, usually `oid` itself.
@@ -312,6 +321,12 @@ impl Odb {
         Ok(found)
     }
 
+    /// Finds packs that other processes stored since the first look, as upstream does before it
+    /// gives up on a name.
+    pub fn look_for_new_packs(&self) -> ReadResult<()> {
+        self.stores.iter().try_for_each(Store::rescan)
+    }
+
     /// Every stored id, each once.
     pub fn objects(&self, order: Order) -> ReadResult<Vec<Oid>> {
         let mut found = Vec::new();
@@ -332,12 +347,10 @@ impl Odb {
     }
 
     /// How many digits upstream shows for an id by default: more in larger repositories, and
-    /// at least 7. The object count is an estimate from one loose directory and the packs.
+    /// at least 7. Loose objects do not count, and no pack does when one is damaged.
     pub fn default_digits(&self) -> ReadResult<usize> {
-        let mut count = 0_u64;
-        for store in &self.stores {
-            count += store.estimate()?;
-        }
+        let counts = self.stores.iter().map(Store::packed_objects);
+        let count: u64 = counts.collect::<ReadResult<Option<Vec<_>>>>()?.map_or(0, |counts| counts.iter().sum());
         let bits = count.checked_ilog2().unwrap_or(0) as usize + 1;
         Ok(bits.div_ceil(2).max(7))
     }

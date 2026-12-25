@@ -278,6 +278,9 @@ impl<'a> ObjectNames<'a> {
 
     /// Whether a path from the worktree root exists. `None` when that cannot be told.
     fn is_on_disk(&self, path: &[u8]) -> Option<bool> {
+        if path.is_empty() {
+            return Some(false);
+        }
         let root = self.repository.work_tree.as_deref().unwrap_or(self.directory);
         match fs::symlink_metadata(root.join(std::ffi::OsStr::from_bytes(path))) {
             Ok(_) => Some(true),

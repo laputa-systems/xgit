@@ -87,16 +87,19 @@ impl Store {
         Ok(())
     }
 
-    /// Counts packed objects, and loose ones as if every directory were as full as one.
-    pub fn estimate(&self) -> ReadResult<u64> {
-        const SAMPLE: u8 = 0x17;
-        let mut loose = Vec::new();
-        loose::list(&self.path, self.hash, SAMPLE, &mut loose)?;
-        let mut count = loose.len() as u64 * 256;
+    /// Counts the objects of every pack. `None` when a pack is damaged.
+    pub fn packed_objects(&self) -> ReadResult<Option<u64>> {
+        let mut count = 0;
         for slot in self.known()? {
-            count += u64::from(self.pack(&slot)?.index().len());
+            let Some(pack) = self.usable_pack(&slot)? else { return Ok(None) };
+            count += u64::from(pack.index().len());
         }
-        Ok(count)
+        Ok(Some(count))
+    }
+
+    pub fn rescan(&self) -> ReadResult<()> {
+        self.scanned.set(true);
+        self.scan().map(|_| ())
     }
 
     pub(super) fn known(&self) -> ReadResult<Vec<Rc<Slot>>> {
@@ -159,17 +162,18 @@ impl Store {
         let pack = slot.pack.get_or_init(|| {
             let actual = slot.path.with_extension("idx");
             let display = slot.display.with_extension("idx");
-            let data = fs::read(&actual)
-                .map_err(|e| Error::io("unable to read pack index", &display, &e));
+            let unusable = || ReadError::Corrupt(message([&"cannot use pack index " as _, &display.as_path() as _]));
+            let data = match fs::read(&actual) {
+                // Another process has repacked: the objects are in a pack that is not known yet.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(unusable()),
+                data => data.map_err(|e| Error::io("unable to read pack index", &display, &e)),
+            };
             let parsed = data.and_then(|data| PackIndex::parse(&display, data, self.hash));
             match parsed {
                 Ok(index) => Ok(Pack::new(slot.path.clone(), index, self.notices.clone())),
                 Err(problem) => {
                     self.notices.report(problem);
-                    Err(ReadError::Corrupt(message([
-                        &"cannot use pack index " as _,
-                        &display.as_path() as _,
-                    ])))
+                    Err(unusable())
                 }
             }
         });

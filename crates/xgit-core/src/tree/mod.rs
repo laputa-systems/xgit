@@ -77,32 +77,54 @@ pub struct Entry<'a> {
     pub oid: Oid,
 }
 
-/// The entries of the tree with content `data`, as stored. A malformed entry is an error and
-/// ends the iteration.
+/// The entries of the tree with content `data`, as stored. A malformed entry is an error that
+/// ends the iteration, and that takes the place of the entry before it as in upstream, which
+/// reads one entry ahead.
 pub fn entries(data: &[u8], hash: HashKind) -> Entries<'_> {
-    Entries { rest: data, hash }
+    Entries { rest: data, hash, ahead: ahead(data, hash) }
 }
 
 #[derive(Clone, Debug)]
 pub struct Entries<'a> {
     rest: &'a [u8],
     hash: HashKind,
+    ahead: Option<Result<Header<'a>>>,
+}
+
+/// The part of an entry before its id.
+#[derive(Clone, Copy, Debug)]
+struct Header<'a> {
+    mode: Mode,
+    name: &'a [u8],
+    len: usize,
 }
 
 impl<'a> Iterator for Entries<'a> {
     type Item = Result<Entry<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
+        let header = match self.ahead.take()? {
+            Ok(header) => header,
+            Err(error) => return Some(Err(error)),
+        };
+        let id = self.rest[header.len..].split_at_checked(self.hash.raw_len());
+        let Some((oid, rest)) = id.and_then(|(raw, rest)| Some((Oid::from_raw(self.hash, raw)?, rest))) else {
+            return Some(Err(Error::fatal("too-short tree file")));
+        };
+        self.rest = rest;
+        self.ahead = ahead(rest, self.hash);
+        if let Some(error) = self.ahead.take_if(|ahead| ahead.is_err()).and_then(Result::err) {
+            return Some(Err(error));
         }
-        let result = parse(self.rest, self.hash);
-        self.rest = result.as_ref().map_or(&[], |(_, rest)| rest);
-        Some(result.map(|(entry, _)| entry))
+        Some(Ok(Entry { mode: header.mode, name: header.name, oid }))
     }
 }
 
-fn parse(data: &[u8], hash: HashKind) -> Result<(Entry<'_>, &[u8])> {
+fn ahead(data: &[u8], hash: HashKind) -> Option<Result<Header<'_>>> {
+    (!data.is_empty()).then(|| header(data, hash))
+}
+
+fn header(data: &[u8], hash: HashKind) -> Result<Header<'_>> {
     let too_short = || Error::fatal("too-short tree object");
     let malformed = || Error::fatal("malformed mode in tree entry");
     if data.len() < hash.raw_len() + 3 || data[data.len() - hash.raw_len() - 1] != 0 {
@@ -121,9 +143,7 @@ fn parse(data: &[u8], hash: HashKind) -> Result<(Entry<'_>, &[u8])> {
     if end == 0 {
         return Err(Error::fatal("empty filename in tree entry"));
     }
-    let (raw, tail) = rest[end + 1..].split_at_checked(hash.raw_len()).ok_or_else(too_short)?;
-    let oid = Oid::from_raw(hash, raw).ok_or_else(too_short)?;
-    Ok((Entry { mode: Mode::from_bits(bits), name: &rest[..end], oid }, tail))
+    Ok(Header { mode: Mode::from_bits(bits), name: &rest[..end], len: space + end + 2 })
 }
 
 /// The order of entries in a tree: by bytes, a directory as if its name ended in a slash.
@@ -176,6 +196,19 @@ mod tests {
         assert_eq!(message(entry("1008", "a", hash)), Error::fatal("malformed mode in tree entry"));
         assert_eq!(message(entry("100644", "", hash)), Error::fatal("empty filename in tree entry"));
         assert_eq!(message(vec![b'1'; 30]), Error::fatal("too-short tree object"));
+    }
+
+    #[test]
+    fn a_malformed_entry_takes_the_place_of_the_one_before() {
+        let hash = HashKind::Sha1;
+        let good = [entry("100644", "a", hash), entry("100644", "b", hash)].concat();
+        let read = |last: &[u8]| {
+            let data = [&good, last].concat();
+            entries(&data, hash).map(|entry| entry.map(|entry| entry.name.to_vec())).collect::<Vec<_>>()
+        };
+        let error = |text: &str| Err(Error::fatal(text));
+        assert_eq!(read(&entry("1o", "c", hash)), [Ok(b"a".to_vec()), error("malformed mode in tree entry")]);
+        assert_eq!(read(b""), [Ok(b"a".to_vec()), Ok(b"b".to_vec())]);
     }
 
     #[test]

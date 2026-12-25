@@ -2,6 +2,7 @@ use crate::index::tests::Builder;
 use crate::object::ObjectKind;
 use crate::odb::tests::Fixture;
 use crate::oid::HashKind;
+use crate::pack::tests::{Packed, write};
 
 use super::*;
 
@@ -273,8 +274,48 @@ fn short_ids_use_the_hint_and_list_the_candidates() {
     assert!(notices.contains("commit 1970-01-01 - merge side\n"));
     assert!(notices.trim_end().ends_with("blob"));
     assert_eq!(history.id(&commit[..3]), None, "an id needs four digits");
-    assert!(matches!(ask(&format!("{commit}0"), Hint::Any).0, Err(Error::Unsupported(_))));
+    assert_eq!(history.id(&format!("{commit}00")), Some(top), "zeros pad the id of a loose object");
+    assert_eq!(history.id(&format!("{commit}01")), None);
     assert_eq!(history.id(&format!("{}0", "1".repeat(hash.hex_len()))), None);
+}
+
+#[test]
+fn objects_that_are_not_what_they_seem_give_no_name() {
+    let history = History::new("names-damaged", HashKind::Sha1);
+    let fixture = &history.fixture;
+    let [_, _, top] = history.commits;
+    let lying = fixture.tag(top, ObjectKind::Blob, "lying");
+    let bogus = fixture.put(ObjectKind::Tag, b"object junk");
+    let commit = fixture.put(ObjectKind::Commit, b"tree junk");
+    let gone = fixture.tag(Oid::null(HashKind::Sha1), ObjectKind::Commit, "gone");
+    let ask = |name: String| {
+        let (answer, notices) = history.resolve(&name, Options::default());
+        assert_eq!(answer, Ok(Answer::Missing), "{name}");
+        notices
+    };
+    assert_eq!(ask(format!("{lying}^0")), format!("error: object {lying} is a blob, not a commit\n"));
+    let mismatch = format!("error: object {top} is a blob, not a commit\n");
+    assert_eq!(ask(format!("{lying}^{{commit}}")), mismatch);
+    for suffix in ["^0", "~1", "^{}", "^{object}", "^{commit}", ":file"] {
+        assert_eq!(ask(format!("{bogus}{suffix}")), "", "{suffix}");
+    }
+    assert_eq!(ask(format!("{commit}:file")), "");
+    assert_eq!(ask(format!("{commit}^0")), format!("error: bogus commit object {commit}\n"));
+    assert_eq!(ask(format!("{gone}~1")), format!("error: Could not read {}\n", Oid::null(HashKind::Sha1)));
+}
+
+#[test]
+fn a_pack_that_appears_later_is_found_by_a_short_id() {
+    let history = History::new("names-rescan", HashKind::Sha1);
+    let (oid, text) = fixture_blob(HashKind::Sha1, 77);
+    let short = oid.to_string()[..12].to_string();
+    history.with("", |names| {
+        let ask = || names.resolve(short.as_bytes(), &Options::default()).unwrap();
+        assert_eq!(ask(), Answer::Missing);
+        let packs = history.fixture.objects().join("pack");
+        write(&packs, "late", HashKind::Sha1, &[(oid, Packed::Plain(ObjectKind::Blob, &text))]);
+        assert_eq!(ask(), Answer::Found(Named { oid, mode: None, path: None }));
+    });
 }
 
 fn fixture_blob(hash: HashKind, number: u32) -> (Oid, Vec<u8>) {

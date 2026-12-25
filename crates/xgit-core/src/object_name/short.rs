@@ -1,12 +1,13 @@
+use crate::ctype;
 use crate::date;
 use crate::error::message;
 use crate::object::ObjectKind;
-use crate::odb::{Commit, Object, Tag};
+use crate::odb::{Commit, Object, ReadResult, Tag};
 use crate::oid::{HashKind, Oid};
 use crate::packidx::OidPrefix;
 use crate::{Error, Result};
 
-use super::revision::How;
+use super::revision::{How, unless_damaged};
 use super::{Hint, Lookup, ObjectNames};
 
 /// The fewest digits that can name an object.
@@ -19,12 +20,22 @@ impl ObjectNames<'_> {
         if name.len() < MIN_DIGITS {
             return Ok(Lookup::Missing);
         }
-        self.refuse_more_than_an_id(name)?;
-        let hashes = [Some(self.odb.hash()), self.odb.compat().filter(|_| how.any_hash)];
-        let mut candidates = Vec::new();
-        for prefix in hashes.into_iter().flatten().filter_map(|hash| OidPrefix::from_hex(hash, name)) {
-            candidates.extend(self.odb.with_prefix(&prefix)?);
+        if let Some(oid) = self.longer_than_an_id(name)? {
+            return Ok(Lookup::Found(oid));
         }
+        let hashes = [Some(self.odb.hash()), self.odb.compat().filter(|_| how.any_hash)];
+        let prefixes = hashes.into_iter().flatten().filter_map(|hash| OidPrefix::from_hex(hash, name));
+        let prefixes: Vec<OidPrefix> = prefixes.collect();
+        let candidates = || -> Result<Vec<Oid>> {
+            let found = prefixes.iter().map(|prefix| self.odb.with_prefix(prefix));
+            Ok(found.collect::<ReadResult<Vec<_>>>()?.concat())
+        };
+        let mut found = candidates()?;
+        if found.is_empty() && !prefixes.is_empty() {
+            self.odb.look_for_new_packs()?;
+            found = candidates()?;
+        }
+        let candidates = found;
         match candidates[..] {
             [] => return Ok(Lookup::Missing),
             [only] => return Ok(Lookup::Found(only)),
@@ -47,19 +58,18 @@ impl ObjectNames<'_> {
         Ok(Lookup::Ambiguous)
     }
 
-    /// Upstream takes some digits after a full id for padding, depending on how the object is
-    /// stored.
-    fn refuse_more_than_an_id(&self, name: &[u8]) -> Result<()> {
-        let Some((id, more)) = name.split_at_checked(self.odb.hash().hex_len()) else { return Ok(()) };
+    /// Upstream ignores digits after the full id of a packed object, and zeros after that of a
+    /// loose one.
+    fn longer_than_an_id(&self, name: &[u8]) -> Result<Option<Oid>> {
+        let Some((id, more)) = name.split_at_checked(self.odb.hash().hex_len()) else { return Ok(None) };
         let is_longer = !more.is_empty() && name.len() <= HashKind::Sha256.hex_len();
-        if is_longer
-            && more.iter().all(u8::is_ascii_hexdigit)
-            && let Some(oid) = Oid::from_hex(self.odb.hash(), id)
-            && self.odb.exists(&oid)?
-        {
-            return Err(Error::unsupported("the id of an object followed by more digits"));
+        if !is_longer || !more.iter().all(u8::is_ascii_hexdigit) {
+            return Ok(None);
         }
-        Ok(())
+        let Some(oid) = Oid::from_hex(self.odb.hash(), id) else { return Ok(None) };
+        let is_padded = more.iter().all(|&digit| digit == b'0');
+        let is_found = self.odb.packed(&oid)? || (is_padded && self.odb.exists(&oid)?);
+        Ok(is_found.then_some(oid))
     }
 
     fn default_hint(&self) -> Result<Hint> {
@@ -79,11 +89,11 @@ impl ObjectNames<'_> {
         if hint == Hint::Any {
             return Ok(true);
         }
-        let Some(info) = self.odb.info(oid)? else { return Ok(false) };
+        let Some(info) = unless_damaged(self.odb.info(oid))? else { return Ok(false) };
         let through_tags = matches!(hint, Hint::Committish | Hint::Treeish);
         let mut kind = info.kind;
         if kind == ObjectKind::Tag && through_tags {
-            let Some((_, object)) = self.odb.peel_tags(oid)? else { return Ok(false) };
+            let Some((_, object)) = self.peel(oid, None)? else { return Ok(false) };
             kind = object.kind;
         }
         Ok(match hint {
@@ -99,7 +109,7 @@ impl ObjectNames<'_> {
     fn explain_ambiguity(&self, name: &[u8], candidates: Vec<Oid>) -> Result<()> {
         let mut lines = Vec::new();
         for oid in candidates {
-            let kind = self.odb.info(&oid)?.map(|info| info.kind);
+            let kind = unless_damaged(self.odb.info(&oid))?.map(|info| info.kind);
             let rank = match kind {
                 None => 0,
                 Some(ObjectKind::Tag) => 1,
@@ -163,8 +173,8 @@ impl ObjectNames<'_> {
 fn describe(oid: &Oid, object: &Object) -> Result<Vec<u8>> {
     if object.kind == ObjectKind::Tag {
         return Ok(match Tag::parse(oid, &object.data) {
-            Ok(tag) => message([&format!("tag {} - ", date::show_short(tag.date, 0)) as _, &tag.name as _]),
-            Err(_) => b"[bad tag, could not parse it]".to_vec(),
+            Ok(Some(tag)) => message([&format!("tag {} - ", date::show_short(tag.date, 0)) as _, &tag.name as _]),
+            Ok(None) | Err(_) => b"[bad tag, could not parse it]".to_vec(),
         });
     }
     Commit::parse(oid, &object.data)?;
@@ -191,7 +201,7 @@ fn author_date(author: &[u8]) -> Option<String> {
 
 /// The first paragraph of a message on one line.
 fn subject(body: &[u8]) -> Vec<u8> {
-    let lines = body.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii_end);
+    let lines = body.split(|&byte| byte == b'\n').map(ctype::trim_end);
     let lines: Vec<&[u8]> = lines.skip_while(|line| line.is_empty()).take_while(|line| !line.is_empty()).collect();
     lines.join(&b' ')
 }

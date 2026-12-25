@@ -332,7 +332,7 @@ fn replacements_apply_to_reads_and_their_loops_are_errors() {
     }
     fixture.file("refs/replace/other", format!("{new}\n"));
     let odb = fixture.odb();
-    assert_eq!(texts(odb.notices()), "warning: bad replace ref name: refs/replace/other\n");
+    assert_eq!(texts(odb.notices()), "warning: bad replace ref name: other\n");
     assert_eq!(odb.read(&old), Ok(Some(blob(b"new"))));
     assert_eq!(odb.replacement(&old), Ok(new));
     let expected = Error::fatal(format!("replacement {missing} not found for {dead}"));
@@ -362,13 +362,14 @@ fn tags_and_commits_peel_and_wrong_ones_are_corrupt() {
         assert_eq!(odb.read_peeled(&outer, ObjectKind::Tree).unwrap().unwrap().0, tree);
         assert_eq!(odb.read_peeled(&outer, ObjectKind::Blob), Ok(None));
         assert_eq!(odb.commit(&commit).unwrap().unwrap().date, 9);
-        assert_eq!((odb.commit(&outer), odb.tag(&commit)), (Ok(None), Ok(None)));
-        assert_eq!(odb.tag(&outer).unwrap().unwrap().target, inner);
-        let problems = [odb.peel_tags(&lying), odb.peel_tags(&bogus), odb.read_peeled(&bogus, ObjectKind::Tree)];
+        assert_eq!((odb.commit(&outer), odb.commit(&Oid::null(hash))), (Ok(None), Ok(None)));
+        assert_eq!(odb.read_peeled(&bogus, ObjectKind::Tree), Ok(None));
+        let problems = [odb.peel_tags(&lying), odb.peel_tags(&bogus)];
         assert!(problems.iter().all(|problem| matches!(problem, Err(ReadError::Corrupt(_)))));
         let expected = format!(
-            "error: object {commit} is a commit, not what its tag says\n\
-             error: bogus tag object {bogus}\nerror: bogus tag object {bogus}\n"
+            "error: Object {outer} not a commit\nerror: Could not read {}\n\
+             error: object {commit} is a commit, not what its tag says\nerror: bogus tag object {bogus}\n",
+            Oid::null(hash)
         );
         assert_eq!(texts(odb.notices()), expected);
     }

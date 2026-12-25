@@ -62,7 +62,7 @@ impl ObjectNames<'_> {
         }
         let mut commits = Vec::new();
         for tip in tips {
-            let peeled = self.odb.peel_tags(&tip)?;
+            let peeled = self.peel(&tip, None)?;
             commits.extend(peeled.filter(|(_, object)| object.kind == ObjectKind::Commit).map(|(oid, _)| oid));
         }
         commits.reverse();
@@ -79,7 +79,7 @@ impl ObjectNames<'_> {
         let mut queue = BinaryHeap::new();
         let mut order = 0_u64;
         let mut push = |oid: Oid, queue: &mut BinaryHeap<_>| -> Result<()> {
-            if let Some(commit) = self.commit(&oid)? {
+            if let Some(commit) = self.odb.commit(&oid)? {
                 queue.push((commit.date, Reverse(order), oid));
                 order += 1;
             }
@@ -93,7 +93,7 @@ impl ObjectNames<'_> {
             if pattern.matches(&object.data) {
                 return Ok(Some(oid));
             }
-            let Some(commit) = self.commit(&oid)? else { continue };
+            let Some(commit) = self.odb.commit(&oid)? else { continue };
             for parent in self.parents(&commit)? {
                 if seen.insert(*parent) {
                     push(*parent, &mut queue)?;
