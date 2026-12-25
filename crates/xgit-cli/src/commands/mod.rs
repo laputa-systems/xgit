@@ -24,6 +24,7 @@ mod index_pack;
 mod init;
 mod mktag;
 mod mktree;
+mod ls_files;
 mod ls_tree;
 mod mailsplit;
 mod prune_packed;
@@ -64,6 +65,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("init-db", init::run),
     ("mktag", mktag::run),
     ("mktree", mktree::run),
+    ("ls-files", ls_files::run),
     ("ls-tree", ls_tree::run),
     ("mailsplit", mailsplit::run),
     ("prune-packed", prune_packed::run),
