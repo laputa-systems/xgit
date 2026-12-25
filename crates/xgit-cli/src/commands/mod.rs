@@ -7,6 +7,7 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod archive;
 mod check_ignore;
 mod check_attr;
 mod check_mailmap;
@@ -20,9 +21,12 @@ mod config;
 mod credential;
 mod credential_store;
 mod count_objects;
+mod diff_tree;
 mod commit_tree;
+mod describe;
 mod fast_import;
 mod for_each_ref;
+mod fetch_pack;
 mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
@@ -38,6 +42,7 @@ mod ls_tree;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
+mod name_rev;
 mod pack_refs;
 mod prune_packed;
 mod rev_parse;
@@ -45,6 +50,7 @@ mod reflog;
 mod read_tree;
 mod replace;
 mod sh_i18n_envsubst;
+mod show_branch;
 mod show_index;
 mod show_ref;
 mod stripspace;
@@ -65,6 +71,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("archive", archive::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
@@ -78,9 +85,12 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential", credential::run),
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
+    ("diff-tree", diff_tree::run),
     ("commit-tree", commit_tree::run),
+    ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
+    ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
@@ -97,6 +107,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
+    ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("prune-packed", prune_packed::run),
     ("rev-parse", rev_parse::run),
@@ -104,6 +115,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("reflog", reflog::run),
     ("replace", replace::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
+    ("show-branch", show_branch::run),
     ("show-index", show_index::run),
     ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
