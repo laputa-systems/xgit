@@ -29,12 +29,14 @@ crates/xgit-cli/src/commands/unpack_file.rs	git	builtin/unpack-file.c wrapper.c	
 crates/xgit-cli/src/commands/var.rs	git	builtin/var.c config.c pager.c editor.c refs.c	GPL-2.0-only
 crates/xgit-cli/src/commands/url_parse.rs	git	builtin/url-parse.c	GPL-2.0-only
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
+crates/xgit-cli/src/commands/write_tree.rs	git	builtin/write-tree.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/config.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c wrapper.c	GPL-2.0-only
+crates/xgit-core/src/cache_tree.rs	git	cache-tree.c cache-tree.h	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c	GPL-2.0-only
 crates/xgit-cli/tests/trace2.rs	original	-	GPL-2.0-only

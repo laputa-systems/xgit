@@ -5,6 +5,7 @@
 //! of temporary files a signal must remove, and the trace of this process.
 
 pub mod attributes;
+pub mod cache_tree;
 pub mod color;
 pub mod commit_object;
 pub mod compat_object;
