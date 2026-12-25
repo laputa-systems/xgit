@@ -17,6 +17,7 @@ mod clean;
 mod column;
 mod config;
 mod credential;
+mod credential_store;
 mod count_objects;
 mod commit_tree;
 mod for_each_repo;
@@ -60,6 +61,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("column", column::run),
     ("config", config::run),
     ("credential", credential::run),
+    ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
     ("for-each-repo", for_each_repo::run),
