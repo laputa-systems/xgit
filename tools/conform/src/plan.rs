@@ -462,8 +462,12 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
 fn module_problems(layout: &Layout, tables: &Tables) -> Vec<String> {
     let mut problems = Vec::new();
     let by_scripts = tables.suites.values().flat_map(|suite| &suite.owns).filter(|name| !name.contains('/'));
-    let owned: BTreeSet<&String> =
-        tables.commands.values().flat_map(|command| &command.modules).chain(by_scripts).collect();
+    let by_commands = tables
+        .commands
+        .values()
+        .flat_map(|command| &command.modules)
+        .filter(|name| !name.contains('/'));
+    let owned: BTreeSet<&String> = by_commands.chain(by_scripts).collect();
     problems.extend(
         owned.iter().filter(|name| !tables.modules.contains_key(**name)).map(|name| format!("module {name} is not in modules.tsv")),
     );
