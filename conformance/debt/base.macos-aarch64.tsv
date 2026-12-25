@@ -2,7 +2,7 @@
 # not in a full run yet: symbolic-ref
 # script	failing
 t0001-init	44-47
-t0090-cache-tree	6,22
+t0090-cache-tree	22
 t0213-trace2-ancestry	2-5
 t0410-partial-clone	11,13-17,34,41
 t1006-cat-file	424
