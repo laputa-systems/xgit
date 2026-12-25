@@ -45,6 +45,7 @@ pub mod oid;
 pub mod pack;
 pub mod packidx;
 pub mod pager;
+pub mod parseopts_cmd;
 pub mod parallel_checkout;
 pub mod path;
 pub mod pathspec;

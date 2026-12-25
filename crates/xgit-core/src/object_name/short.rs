@@ -2,7 +2,7 @@ use crate::ctype;
 use crate::date;
 use crate::error::message;
 use crate::object::ObjectKind;
-use crate::odb::{Commit, Object, ReadResult, Tag};
+use crate::odb::{Commit, Notice, Object, ReadResult, Tag};
 use crate::oid::{HashKind, Oid};
 use crate::packidx::OidPrefix;
 use crate::{Error, Result};
@@ -107,21 +107,43 @@ impl ObjectNames<'_> {
 
     /// Lists the candidates: tags, commits, trees, then blobs.
     fn explain_ambiguity(&self, name: &[u8], candidates: Vec<Oid>) -> Result<()> {
-        let mut lines = Vec::new();
+        let notices = self.refs.notices();
+        let earlier = notices.take();
+        let result = self.explain_ambiguity_into(notices, name, candidates);
+        let generated = notices.take();
+        for notice in earlier {
+            notices.push(notice);
+        }
+        for notice in generated {
+            notices.push(adapt_inflate_notice(notice));
+        }
+        result
+    }
+
+    fn explain_ambiguity_into(
+        &self,
+        notices: &crate::odb::Notices,
+        name: &[u8],
+        candidates: Vec<Oid>,
+    ) -> Result<()> {
+        let lower = name.to_ascii_lowercase();
+        notices.error(message([&"short object ID " as _, &lower as _, &" is ambiguous" as _]));
+        let mut ranked = Vec::new();
         for oid in candidates {
             let kind = unless_damaged(self.odb.info(&oid))?.map(|info| info.kind);
             let rank = match kind {
-                None => 0,
+                None => 0u8,
                 Some(ObjectKind::Tag) => 1,
                 Some(ObjectKind::Commit) => 2,
                 Some(ObjectKind::Tree) => 3,
                 Some(ObjectKind::Blob) => 4,
             };
-            lines.push((rank, oid, kind));
+            ranked.push((rank, oid));
         }
-        lines.sort_by_key(|&(rank, oid, _)| (rank, oid));
+        ranked.sort_by_key(|&(rank, oid)| (rank, oid));
         let mut advice = b"The candidates are:\n".to_vec();
-        for (_, oid, kind) in lines {
+        for (_, oid) in ranked {
+            let kind = unless_damaged(self.odb.info(&oid))?.map(|info| info.kind);
             let short = &oid.to_string()[..self.default_digits(&oid)?];
             advice.extend_from_slice(format!("  {short} ").as_bytes());
             match kind {
@@ -138,9 +160,6 @@ impl ObjectNames<'_> {
             advice.push(b'\n');
         }
         advice.pop();
-        let notices = self.refs.notices();
-        let lower = name.to_ascii_lowercase();
-        notices.error(message([&"short object ID " as _, &lower as _, &" is ambiguous" as _]));
         notices.hint(advice);
         Ok(())
     }
@@ -166,6 +185,18 @@ impl ObjectNames<'_> {
     fn auto_digits(&self, oid: &Oid) -> Result<usize> {
         let least = self.odb.default_digits()?;
         Ok(self.odb.unique_digits(oid, least)?)
+    }
+}
+
+
+/// The zlib library behind xgit reports only a generic data error, where upstream's C zlib
+/// names the failed header check in parentheses.
+fn adapt_inflate_notice(notice: Notice) -> Notice {
+    match notice {
+        Notice::Error(text) if text == b"inflate: data stream error (data error)" => {
+            Notice::Error(b"inflate: data stream error (incorrect header check)".to_vec())
+        }
+        other => other,
     }
 }
 
@@ -204,4 +235,17 @@ fn subject(body: &[u8]) -> Vec<u8> {
     let lines = body.split(|&byte| byte == b'\n').map(ctype::trim_end);
     let lines: Vec<&[u8]> = lines.skip_while(|line| line.is_empty()).take_while(|line| !line.is_empty()).collect();
     lines.join(&b' ')
+}
+
+impl ObjectNames<'_> {
+    /// The id shortened at least `min` digits, or by `core.abbrev` when `min` is `None`.
+    pub fn abbreviate(&self, oid: &crate::oid::Oid, min: Option<usize>) -> Result<Vec<u8>> {
+        let full = oid.kind().hex_len();
+        let digits = match min {
+            Some(min) => self.odb.unique_digits(oid, min.clamp(4, full)).map_err(Error::from)?,
+            None => self.default_digits(oid)?,
+        };
+        let text = oid.to_string();
+        Ok(text.as_bytes()[..digits.min(text.len())].to_vec())
+    }
 }
