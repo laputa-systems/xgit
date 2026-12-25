@@ -54,6 +54,7 @@ pub mod packidx;
 pub mod pager;
 pub mod parseopts_cmd;
 pub mod parallel_checkout;
+pub mod patch_id;
 pub mod path;
 pub mod pathspec;
 pub mod permissions;
