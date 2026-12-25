@@ -30,6 +30,7 @@ mod prune_packed;
 mod sh_i18n_envsubst;
 mod show_index;
 mod stripspace;
+mod symbolic_ref;
 mod update_index;
 mod unpack_file;
 mod unpack_objects;
@@ -69,6 +70,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
     ("stripspace", stripspace::run),
+    ("symbolic-ref", symbolic_ref::run),
     ("update-index", update_index::run),
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),

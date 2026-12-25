@@ -31,6 +31,7 @@ crates/xgit-cli/src/commands/prune_packed.rs	git	builtin/prune-packed.c prune-pa
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_index.rs	git	builtin/show-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
+crates/xgit-cli/src/commands/symbolic_ref.rs	git	builtin/symbolic-ref.c	GPL-2.0-only
 crates/xgit-cli/src/commands/update_index.rs	git	builtin/update-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/unpack_file.rs	git	builtin/unpack-file.c	GPL-2.0-only
 crates/xgit-cli/src/commands/unpack_objects.rs	git	builtin/unpack-objects.c	GPL-2.0-only
