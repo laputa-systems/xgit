@@ -19,7 +19,6 @@ t5500-fetch-pack	377-378
 t5616-partial-clone	15,17,20,23,35-36,45,49
 t5702-protocol-v2	37-89
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58
-t7300-clean	43,45
 t7425-submodule-gitdir-path-extension	7,9
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36
 t7527-builtin-fsmonitor	1-4,7-70
