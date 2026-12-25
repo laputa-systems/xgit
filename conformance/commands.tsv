@@ -30,7 +30,7 @@ cherry	D	required	patch-id,rev-list	-	9
 for-each-ref	B	required	merge-base,update-ref,config	reffilter,date	5	
 tag	B	required	for-each-ref	tag	32	
 branch	B	required	for-each-ref,config	branch	29	
-ls-files	C	required	check-attr,check-ignore,update-index	dir	43	
+ls-files	C	required	check-attr,check-ignore,update-index	dir,convert,pathspec,ignore,index	43	
 ls-tree	C	required	cat-file	pathspec,path,tree	15	
 check-attr	C	required	update-index	attributes	0	
 check-ignore	C	required	update-index	ignore	21	
