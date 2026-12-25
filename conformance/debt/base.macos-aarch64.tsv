@@ -3,9 +3,7 @@
 # script	failing
 t0001-init	44-47
 t0090-cache-tree	22
-t0213-trace2-ancestry	2-5
 t0410-partial-clone	11,13-17,34,41
-t1006-cat-file	424
 t1017-cat-file-remote-object-info	2-14,16-21,23-35
 t1092-sparse-checkout-compatibility	33-38,50,52,54,65-66,72,92-93,109-110
 t1600-index	18
