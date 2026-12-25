@@ -31,6 +31,7 @@ mod ls_files;
 mod ls_tree;
 mod mailsplit;
 mod prune_packed;
+mod read_tree;
 mod sh_i18n_envsubst;
 mod show_index;
 mod stripspace;
@@ -75,6 +76,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-tree", ls_tree::run),
     ("mailsplit", mailsplit::run),
     ("prune-packed", prune_packed::run),
+    ("read-tree", read_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
     ("stripspace", stripspace::run),
