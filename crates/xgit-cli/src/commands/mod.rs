@@ -23,6 +23,7 @@ mod commit_tree;
 mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
+mod help;
 mod hook;
 mod index_pack;
 mod init;
@@ -69,6 +70,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
+    ("help", help::run),
     ("hook", hook::run),
     ("index-pack", index_pack::run),
     ("init", init::run),

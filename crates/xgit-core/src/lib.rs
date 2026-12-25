@@ -24,6 +24,7 @@ pub mod entry;
 pub mod environment;
 pub mod error;
 pub mod fsck_object;
+pub mod help;
 pub mod hooks;
 pub mod ignore;
 pub mod index;
