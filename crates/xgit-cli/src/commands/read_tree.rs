@@ -210,19 +210,17 @@ fn read_tree(
         return Err(Error::unsupported("--debug-unpack"));
     }
     let recurse_submodules = match &options.recurse_submodules {
-        None | Some(None) => false,
-        Some(Some(value)) => {
-            if value == b"no" || value.eq_ignore_ascii_case(b"false") || value == b"0" {
-                false
-            } else if value == b"checkout" {
-                true
-            } else {
+        None => repository.config.flag("submodule.recurse")?.unwrap_or(false),
+        Some(None) => true,
+        Some(Some(value)) => match xgit_core::config::parse_bool(value) {
+            Some(enabled) => enabled,
+            None => {
                 return Err(Error::fatal(format!(
                     "bad --recurse-submodules argument: {}",
                     String::from_utf8_lossy(value)
                 )));
             }
-        }
+        },
     };
 
     let merge_requested = options.merge || options.reset || options.prefix.is_some();

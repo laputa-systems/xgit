@@ -335,6 +335,9 @@ impl<'a> Unpacker<'a> {
         if !self.skip_sparse_checkout {
             self.sparse_loop2()?;
         }
+        if self.options.recurse_submodules {
+            self.refuse_submodule_updates()?;
+        }
         self.transfer(index)?;
         self.check_updates(index)?;
         if !self.options.skip_cache_tree_update {
@@ -347,6 +350,26 @@ impl<'a> Unpacker<'a> {
 
     fn notices(&self) -> &Notices {
         self.odb.notices()
+    }
+
+    fn refuse_submodule_updates(&self) -> Result<()> {
+        for pending in &self.result {
+            if pending.entry.mode != Mode::GITLINK {
+                continue;
+            }
+            let changes_worktree = pending.update || pending.remove || pending.wt_remove || pending.added;
+            let changed_in_index = !self.src.iter().any(|source| {
+                source.entry.path == pending.entry.path
+                    && source.entry.mode == pending.entry.mode
+                    && source.entry.oid == pending.entry.oid
+            });
+            if changes_worktree || changed_in_index {
+                return Err(Error::unsupported(
+                    "updating submodules with --recurse-submodules",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn sparse_msg(&self, kind: Reject, path: &[u8]) {
