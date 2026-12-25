@@ -35,6 +35,7 @@ pub(crate) struct CommitName {
     pub misnamed: bool,
 }
 
+#[derive(Debug)]
 pub(crate) struct Names {
     entries: Vec<CommitName>,
     by_peeled: HashMap<Oid, usize>,

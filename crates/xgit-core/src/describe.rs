@@ -53,6 +53,7 @@ pub struct Options {
 
 /// Describes objects against the refs of one repository. Ref names are read once, and the
 /// map from commits to names once, then reused for every object on the command line.
+#[derive(Debug)]
 pub struct Describe<'a> {
     repository: &'a Repository,
     environment: &'a Environment,

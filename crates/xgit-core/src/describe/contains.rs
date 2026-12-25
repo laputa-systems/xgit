@@ -26,6 +26,7 @@ use super::commit::CommitStore;
 const MERGE_TRAVERSAL_WEIGHT: i64 = 65535;
 const CUTOFF_DATE_SLOP: i64 = 86400;
 
+#[derive(Debug)]
 pub struct ContainsOptions<'a> {
     pub all: bool,
     pub always: bool,
