@@ -126,6 +126,13 @@ crates/xgit-core/src/interrupt.rs	git	tempfile.c	GPL-2.0-only
 crates/xgit-core/src/lockfile.rs	git	lockfile.c	GPL-2.0-only
 crates/xgit-core/src/durability.rs	git	environment.c write-or-die.c write-or-die.h	GPL-2.0-only
 crates/xgit-core/src/loose.rs	git	odb/source-loose.c object-file.c odb.c environment.c	GPL-2.0-only
+crates/xgit-core/src/mailinfo.rs	git	mailinfo.c utf8.c	GPL-2.0-only
+crates/xgit-core/src/mailinfo/body.rs	git	mailinfo.c	GPL-2.0-only
+crates/xgit-core/src/mailinfo/charset.rs	git	utf8.c	GPL-2.0-only
+crates/xgit-core/src/mailinfo/from.rs	git	mailinfo.c	GPL-2.0-only
+crates/xgit-core/src/mailinfo/header.rs	git	mailinfo.c utf8.c	GPL-2.0-only
+crates/xgit-core/src/mailinfo/input.rs	git	mailinfo.c strbuf.c	GPL-2.0-only
+crates/xgit-cli/src/commands/mailinfo.rs	git	builtin/mailinfo.c mailinfo.c	GPL-2.0-only
 crates/xgit-core/src/mailmap.rs	git	mailmap.c ident.c	GPL-2.0-only
 crates/xgit-core/src/number.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/object.rs	git	object.c fsck.c tree-walk.c object-file.c	GPL-2.0-only

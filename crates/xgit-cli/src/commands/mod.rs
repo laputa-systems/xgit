@@ -30,6 +30,7 @@ mod mktag;
 mod mktree;
 mod ls_files;
 mod ls_tree;
+mod mailinfo;
 mod mailsplit;
 mod prune_packed;
 mod read_tree;
@@ -77,6 +78,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mktree", mktree::run),
     ("ls-files", ls_files::run),
     ("ls-tree", ls_tree::run),
+    ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("prune-packed", prune_packed::run),
     ("read-tree", read_tree::run),

@@ -32,6 +32,7 @@ pub mod ident;
 pub mod interrupt;
 pub mod lockfile;
 pub mod loose;
+pub mod mailinfo;
 pub mod mailmap;
 pub mod number;
 pub mod object;
