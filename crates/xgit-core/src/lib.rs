@@ -18,6 +18,7 @@ pub mod convert;
 pub mod ctype;
 pub mod credential;
 pub mod date;
+pub mod describe;
 pub mod diff;
 pub mod diffcore;
 pub mod dir;

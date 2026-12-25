@@ -22,6 +22,7 @@ mod credential_store;
 mod count_objects;
 mod diff_tree;
 mod commit_tree;
+mod describe;
 mod fast_import;
 mod fetch_pack;
 mod for_each_repo;
@@ -82,6 +83,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("count-objects", count_objects::run),
     ("diff-tree", diff_tree::run),
     ("commit-tree", commit_tree::run),
+    ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
