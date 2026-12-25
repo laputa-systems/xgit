@@ -4,10 +4,6 @@
 //! the tree object they make. The index keeps it in the `TREE` extension; `git write-tree`
 //! rebuilds whatever part of it is stale, writes the missing tree objects and answers with the
 //! root tree.
-//!
-//! The updated cache tree is not written back into the index: [`Index`] has no way to replace
-//! an extension. Upstream treats a failure to write the index back as a loss of speed and not
-//! an error, so only the on-disk `TREE` extension of a later command differs.
 
 use std::cmp::Ordering;
 
@@ -593,46 +589,23 @@ fn write_object(context: &Update<'_, '_>, data: &[u8]) -> Result<Option<Oid>> {
 /// Upstream `write_index_as_tree`: the tree of `index`, or of the directory `prefix` names.
 ///
 /// The cache tree in the `TREE` extension is used while every tree it holds exists, and rebuilt
-/// from the entries of `index` otherwise. Missing tree objects are written through `writer`.
-///
-/// Unlike upstream, the rebuilt cache tree is not stored back into the index: [`Index`] cannot
-/// replace an extension yet.
+/// from the entries of `index` otherwise, which changes `index`; whether to write it back is up
+/// to the caller. Missing tree objects are written through `writer`.
 pub fn write_tree(
-    index: &Index,
+    index: &mut Index,
     odb: &Odb,
     writer: &loose::Writer<'_>,
     flags: WriteFlags,
     prefix: Option<&[u8]>,
 ) -> Result<Answer> {
     let hash = odb.hash();
-    let mut tree = if flags.ignore_cache_tree {
-        None
-    } else {
-        match index.extension(EXTENSION) {
-            Some(content) => CacheTree::read(content, hash)?,
-            None => None,
-        }
-    };
-    let was_valid = !flags.ignore_cache_tree
-        && match &tree {
-            Some(root) => root.fully_valid(odb)?,
-            None => false,
-        };
-    if flags.ignore_cache_tree {
-        tree = None;
+    let stored = index.extension(EXTENSION).filter(|_| !flags.ignore_cache_tree);
+    let stored = stored.map(|content| CacheTree::read(content, hash)).transpose()?.flatten();
+    let mut root = stored.unwrap_or_else(|| CacheTree::empty(hash));
+    let was_valid = root.fully_valid(odb)?;
+    if !was_valid && !root.update(index, odb, writer, flags)? {
+        return Ok(Answer::UnmergedIndex);
     }
-    let root = if was_valid {
-        match tree {
-            Some(root) => root,
-            None => CacheTree::empty(hash),
-        }
-    } else {
-        let mut root = tree.unwrap_or_else(|| CacheTree::empty(hash));
-        if !root.update(index, odb, writer, flags)? {
-            return Ok(Answer::UnmergedIndex);
-        }
-        root
-    };
     let oid = match prefix {
         None => root.oid,
         Some(prefix) => match root.find(prefix) {
@@ -640,6 +613,11 @@ pub fn write_tree(
             None => return Ok(Answer::PrefixNotFound),
         },
     };
+    if !was_valid {
+        let mut data = Vec::new();
+        root.write(&mut data)?;
+        index.set_cache_tree(data);
+    }
     Ok(Answer::Tree(oid))
 }
 
@@ -719,7 +697,7 @@ mod tests {
             let c = fixture.put(ObjectKind::Blob, b"c");
             let odb = fixture.odb();
             let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
-            let index = index_with(
+            let mut index = index_with(
                 &fixture,
                 &[
                     (b"a", Mode::FILE, a),
@@ -727,20 +705,20 @@ mod tests {
                     (b"dir/sub/c", Mode::SYMLINK, c),
                 ],
             );
-            let answer = write_tree(&index, &odb, &writer, WriteFlags::default(), None).unwrap();
+            let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
             let Answer::Tree(root) = answer else { panic!("no tree: {answer:?}") };
             let sub = tree_oid(hash, &[("120000", "c", c)]);
             let dir = tree_oid(hash, &[("100755", "b", b), ("40000", "sub", sub)]);
             let expected = tree_oid(hash, &[("100644", "a", a), ("40000", "dir", dir)]);
             assert_eq!(root, expected);
 
-            let found = write_tree(&index, &odb, &writer, WriteFlags::default(), Some(b"dir")).unwrap();
+            let found = write_tree(&mut index, &odb, &writer, WriteFlags::default(), Some(b"dir")).unwrap();
             assert_eq!(found, Answer::Tree(dir));
-            let found = write_tree(&index, &odb, &writer, WriteFlags::default(), Some(b"dir/sub/")).unwrap();
+            let found = write_tree(&mut index, &odb, &writer, WriteFlags::default(), Some(b"dir/sub/")).unwrap();
             assert_eq!(found, Answer::Tree(sub));
-            let missing = write_tree(&index, &odb, &writer, WriteFlags::default(), Some(b"nope/")).unwrap();
+            let missing = write_tree(&mut index, &odb, &writer, WriteFlags::default(), Some(b"nope/")).unwrap();
             assert_eq!(missing, Answer::PrefixNotFound);
-            let empty = write_tree(&index, &odb, &writer, WriteFlags::default(), Some(b"")).unwrap();
+            let empty = write_tree(&mut index, &odb, &writer, WriteFlags::default(), Some(b"")).unwrap();
             assert_eq!(empty, Answer::Tree(root));
             assert!(texts(&odb).is_empty());
         }
@@ -753,12 +731,12 @@ mod tests {
         let odb = fixture.odb();
         let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
 
-        let index = raw_index(HashKind::Sha1, &[(b"f", Stage::Ours, Mode::FILE, blob)]);
-        let answer = write_tree(&index, &odb, &writer, WriteFlags::default(), None).unwrap();
+        let mut index = raw_index(HashKind::Sha1, &[(b"f", Stage::Ours, Mode::FILE, blob)]);
+        let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
         assert_eq!(answer, Answer::UnmergedIndex);
         assert_eq!(texts(&odb), format!("f: unmerged ({blob})\n").into_bytes());
 
-        let index = raw_index(
+        let mut index = raw_index(
             HashKind::Sha1,
             &[
                 (b"docs", Stage::Merged, Mode::GITLINK, blob),
@@ -766,7 +744,7 @@ mod tests {
                 (b"docs/requirements.txt", Stage::Merged, Mode::FILE, blob),
             ],
         );
-        let answer = write_tree(&index, &odb, &writer, WriteFlags::default(), None).unwrap();
+        let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
         assert_eq!(answer, Answer::UnmergedIndex);
         assert_eq!(texts(&odb), b"You have both docs and docs/requirements.txt\n".to_vec());
     }
@@ -778,15 +756,15 @@ mod tests {
         let missing = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"absent").unwrap();
         let odb = fixture.odb();
         let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
-        let index = index_with(&fixture, &[(b"a", Mode::FILE, blob), (b"gone", Mode::FILE, missing)]);
-        let answer = write_tree(&index, &odb, &writer, WriteFlags::default(), None).unwrap();
+        let mut index = index_with(&fixture, &[(b"a", Mode::FILE, blob), (b"gone", Mode::FILE, missing)]);
+        let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
         assert_eq!(answer, Answer::UnmergedIndex);
         assert_eq!(
             texts(&odb),
             format!("error: invalid object 100644 {missing} for 'gone'\n").into_bytes()
         );
         let flags = WriteFlags { missing_ok: true, ..WriteFlags::default() };
-        let answer = write_tree(&index, &odb, &writer, flags, None).unwrap();
+        let answer = write_tree(&mut index, &odb, &writer, flags, None).unwrap();
         let expected = tree_oid(HashKind::Sha1, &[("100644", "a", blob), ("100644", "gone", missing)]);
         assert_eq!(answer, Answer::Tree(expected));
     }
@@ -797,11 +775,16 @@ mod tests {
         let blob = fixture.put(ObjectKind::Blob, b"x");
         let odb = fixture.odb();
         let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
-        let index = index_with(&fixture, &[(b"a/b", Mode::FILE, blob), (b"a/c", Mode::FILE, blob)]);
-        let Answer::Tree(root) = write_tree(&index, &odb, &writer, WriteFlags::default(), None).unwrap()
+        let mut index = index_with(&fixture, &[(b"a/b", Mode::FILE, blob), (b"a/c", Mode::FILE, blob)]);
+        let Answer::Tree(root) = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap()
         else {
             panic!("no tree");
         };
+        let stored = CacheTree::read(index.extension(EXTENSION).unwrap(), fixture.hash()).unwrap().unwrap();
+        assert_eq!((stored.oid(), index.is_changed()), (root, true));
+        index.forget_changes();
+        let again = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
+        assert_eq!((again, index.is_changed()), (Answer::Tree(root), false));
         let mut tree = CacheTree::empty(fixture.hash());
         assert!(tree.update(&index, &odb, &writer, WriteFlags::default()).unwrap());
         assert_eq!(tree.oid(), root);
@@ -834,7 +817,7 @@ mod tests {
         let mut ita = Entry::new(b"dir/new".to_vec(), Stage::Merged, Mode::FILE, empty_blob);
         ita.intent_to_add = true;
         index.add(ita, AddOptions { add: true, replace: true }, &settings).unwrap();
-        let answer = write_tree(&index, &odb, &writer, WriteFlags::default(), None).unwrap();
+        let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
         assert_eq!(answer, Answer::Tree(tree_oid(HashKind::Sha1, &[("100644", "a", blob)])));
 
         let mut tree = CacheTree::empty(HashKind::Sha1);

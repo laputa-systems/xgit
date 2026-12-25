@@ -183,6 +183,13 @@ impl Index {
         self.changed |= self.extensions.len() != count;
     }
 
+    /// Replaces the content of the `TREE` extension, which any later change to the entries drops.
+    pub fn set_cache_tree(&mut self, data: Vec<u8>) {
+        self.remove_extension(CACHE_TREE);
+        self.extensions.push(Extension { signature: CACHE_TREE, data });
+        self.changed = true;
+    }
+
     /// Whether the index differs from the file it came from.
     pub fn is_changed(&self) -> bool {
         self.changed

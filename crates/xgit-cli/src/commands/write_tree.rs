@@ -6,9 +6,10 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::cache_tree::{self, Answer, WriteFlags};
 use xgit_core::error::message;
-use xgit_core::index::Index;
+use xgit_core::index::{Index, WritePolicy, Worktree};
+use xgit_core::lockfile::Lock;
 use xgit_core::loose;
-use xgit_core::odb::Odb;
+use xgit_core::odb::{Notices, Odb};
 use xgit_core::refs::Refs;
 use xgit_core::{Error, Result};
 
@@ -57,15 +58,24 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, environment, directory, &refs)?;
     let writer = loose::Writer::open(&odb, &repository.config, environment)?;
+    let worktree = Worktree::open(&repository, environment, &odb)?;
+    let policy = WritePolicy::load(&repository, environment, &Notices::default())?;
     let path = Index::path(&repository, environment, directory);
-    let index = match Index::read(&path, odb.hash(), odb.notices()) {
+    let lock = Lock::try_acquire(&path, policy.lock_options()).ok();
+    let mut index = match Index::read(&path, odb.hash(), odb.notices()) {
         Ok(index) => index,
         Err(error) => {
             flush(&odb);
             return Err(error);
         }
     };
-    let answer = cache_tree::write_tree(&index, &odb, &writer, flags, prefix.as_deref());
+    let is_writable = policy.prepare(&mut index).is_ok();
+    index.forget_changes();
+    let answer = cache_tree::write_tree(&mut index, &odb, &writer, flags, prefix.as_deref());
+    // The trees are written; without the stored cache tree a later command only does more work.
+    if let Some(lock) = lock.filter(|_| is_writable && index.is_changed()) {
+        let _ = index.write(lock, &policy, &worktree, odb.notices(), || Error::Status(1));
+    }
     flush(&odb);
     match answer? {
         Answer::Tree(oid) => {
