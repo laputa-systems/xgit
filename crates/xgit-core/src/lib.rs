@@ -65,6 +65,7 @@ pub mod repository;
 pub mod revwalk;
 pub mod run_command;
 pub mod shallow;
+pub mod show_branch;
 pub mod stripspace;
 pub mod template;
 pub mod tree;
