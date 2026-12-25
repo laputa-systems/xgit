@@ -5,6 +5,7 @@
 //! of temporary files a signal must remove, and the trace of this process.
 
 pub mod advice;
+pub mod archive;
 pub mod attributes;
 pub mod cache_tree;
 pub mod clean;
