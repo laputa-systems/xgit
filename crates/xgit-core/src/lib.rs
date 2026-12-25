@@ -7,6 +7,7 @@
 pub mod advice;
 pub mod attributes;
 pub mod cache_tree;
+pub mod clean;
 pub mod color;
 pub mod commit_object;
 pub mod compat_object;

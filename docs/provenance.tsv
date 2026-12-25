@@ -231,3 +231,7 @@ crates/xgit-core/src/credential/prompt.rs	git	prompt.c compat/terminal.c	GPL-2.0
 crates/xgit-core/src/credential/url.rs	git	credential.c strbuf.c	GPL-2.0-only
 crates/xgit-core/src/zlib.rs	original	-	GPL-2.0-only
 crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/clean.rs	git	builtin/clean.c dir.c setup.c	GPL-2.0-only
+crates/xgit-core/src/clean/interactive.rs	git	builtin/clean.c column.c	GPL-2.0-only
+crates/xgit-core/src/clean/nested.rs	git	dir.c setup.c	GPL-2.0-only
+crates/xgit-cli/src/commands/clean.rs	git	builtin/clean.c	GPL-2.0-only

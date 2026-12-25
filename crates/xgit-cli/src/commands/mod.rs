@@ -13,6 +13,7 @@ mod check_mailmap;
 mod check_ref_format;
 mod checkout_index;
 mod cat_file;
+mod clean;
 mod config;
 mod credential;
 mod count_objects;
@@ -53,6 +54,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("check-ref-format", check_ref_format::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
+    ("clean", clean::run),
     ("config", config::run),
     ("credential", credential::run),
     ("count-objects", count_objects::run),
