@@ -8,12 +8,12 @@ use crate::environment::Environment;
 use crate::hooks;
 use crate::object::ObjectKind;
 use crate::odb::Odb;
-use crate::oid::Oid;
+use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::{Error, Result};
 
 use super::name;
-use super::{Backend, Target};
+use super::{Backend, Refs, Target};
 
 /// What a ref becomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +53,139 @@ pub enum LogPolicy {
     Configured,
     Always,
     Never,
+}
+
+/// Upstream `enum ref_transaction_error`: which failures a batch may skip and report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Generic,
+    NameConflict,
+    CreateExists,
+    NonexistentRef,
+    IncorrectOldValue,
+    InvalidNewValue,
+    ExpectedSymref,
+    CaseConflict,
+}
+
+impl Refusal {
+    /// Upstream `ref_transaction_error_msg`.
+    pub fn message(self) -> &'static [u8] {
+        match self {
+            Self::NameConflict => b"refname conflict",
+            Self::CreateExists => b"reference already exists",
+            Self::NonexistentRef => b"reference does not exist",
+            Self::IncorrectOldValue => b"incorrect old value provided",
+            Self::InvalidNewValue => b"invalid new value provided",
+            Self::ExpectedSymref => b"expected symref but found regular ref",
+            Self::CaseConflict => b"reference conflict due to case-insensitive filesystem",
+            Self::Generic => b"unknown failure",
+        }
+    }
+}
+
+/// One update that a batch skipped, as the rejection callback of `update-ref.c` sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rejected {
+    pub name: Vec<u8>,
+    /// The new side as printed: an id, zeros when the command carried none, or a target.
+    pub new: Vec<u8>,
+    pub old: Vec<u8>,
+    pub reason: Refusal,
+    /// The message a fatal update would have died with.
+    pub details: Vec<u8>,
+}
+
+impl Rejected {
+    pub(super) fn from_change(change: &Change, reason: Refusal, details: Vec<u8>, hash: HashKind) -> Self {
+        let zeros = Oid::null(hash).to_string().into_bytes();
+        let new = match &change.new {
+            Some(NewValue::Oid(oid)) => oid.to_string().into_bytes(),
+            Some(NewValue::Deleted | NewValue::Symbolic(_)) => zeros.clone(),
+            None => b"(null)".to_vec(),
+        };
+        let old = match &change.old {
+            Some(OldValue::Oid(oid)) => oid.to_string().into_bytes(),
+            Some(OldValue::Missing | OldValue::Symbolic(_)) => zeros,
+            None => b"(null)".to_vec(),
+        };
+        Self { name: change.name.clone(), new, old, reason, details }
+    }
+
+    /// At update time the command passes only the values it read itself: an absent old side
+    /// has no pointer to print, and a target is printed as its text.
+    pub(super) fn from_update(update: &RefUpdate, reason: Refusal, details: Vec<u8>, hash: HashKind) -> Self {
+        let zeros = Oid::null(hash).to_string().into_bytes();
+        let new = match &update.new {
+            Some(NewValue::Oid(oid)) => oid.to_string().into_bytes(),
+            Some(NewValue::Deleted) => zeros.clone(),
+            Some(NewValue::Symbolic(target)) => target.clone(),
+            None => b"(null)".to_vec(),
+        };
+        let old = match &update.old {
+            Some(OldValue::Oid(oid)) => oid.to_string().into_bytes(),
+            Some(OldValue::Symbolic(target)) => target.clone(),
+            Some(OldValue::Missing) | None => b"(null)".to_vec(),
+        };
+        Self { name: update.name.clone(), new, old, reason, details }
+    }
+}
+
+/// A failure inside a transaction, with what a batch needs to know about it.
+#[derive(Debug)]
+pub(crate) struct TransactionFailure {
+    pub refusal: Refusal,
+    pub error: Error,
+}
+
+impl TransactionFailure {
+    pub fn new(refusal: Refusal, parts: &[&[u8]]) -> Self {
+        Self { refusal, error: Error::Fatal(parts.concat()) }
+    }
+
+    pub fn refused(refusal: Refusal, text: Vec<u8>) -> Self {
+        Self { refusal, error: Error::Fatal(text) }
+    }
+
+    pub fn generic(error: Error) -> Self {
+        Self { refusal: Refusal::Generic, error }
+    }
+
+    pub fn rejectable(&self) -> bool {
+        self.refusal != Refusal::Generic
+    }
+
+    pub fn details(&self) -> Vec<u8> {
+        error_text(&self.error)
+    }
+
+    pub fn into_error(self) -> Error {
+        self.error
+    }
+}
+
+/// The text of an error that becomes part of another message.
+pub(super) fn error_text(error: &Error) -> Vec<u8> {
+    match error {
+        Error::Fatal(text) | Error::Unsupported(text) => text.clone(),
+        Error::Failed { message, .. } => message.clone(),
+        Error::Usage { text, .. } => text.clone(),
+        Error::Status(status) => format!("status {status}").into_bytes(),
+        Error::ClosedOutput => b"closed output".to_vec(),
+    }
+}
+
+/// Why adding an update failed: it breaks the command, or a batch reports and skips it.
+#[derive(Debug)]
+pub enum AddFailure {
+    Error(Error),
+    Rejected(Rejected),
+}
+
+/// A backend's transaction between preparation and finish.
+pub(crate) trait PreparedTransaction {
+    fn commit(&mut self) -> Result<()>;
+    fn abort(&mut self);
 }
 
 /// One change in a transaction.
@@ -155,12 +288,15 @@ pub(super) fn permit(context: &UpdateContext<'_>) -> Result<()> {
 
 /// The reflog entry of `HEAD` for a change of the ref it points to. Upstream
 /// `split_head_update`.
-pub(super) fn split_head(names: &mut BTreeSet<Vec<u8>>, pending: &Pending) -> Result<Pending> {
+pub(super) fn split_head(
+    names: &mut BTreeSet<Vec<u8>>,
+    pending: &Pending,
+) -> std::result::Result<Pending, TransactionFailure> {
     let change = &pending.change;
     let head = b"HEAD".to_vec();
     if !names.insert(head.clone()) {
         let start = b"multiple updates for 'HEAD' (including one via its referent '";
-        return Err(fatal(&[start, &change.name, b"') are not allowed"]));
+        return Err(TransactionFailure::new(Refusal::NameConflict, &[start, &change.name, b"') are not allowed"]));
     }
     let new = change.new.clone().map(|new| match new {
         NewValue::Symbolic(_) => NewValue::Deleted,
@@ -177,11 +313,14 @@ pub(super) fn split_symbolic(
     pending: &mut Pending,
     referent: &[u8],
     is_head: bool,
-) -> Result<Pending> {
+) -> std::result::Result<Pending, TransactionFailure> {
     if !names.insert(referent.to_vec()) {
         let middle = b"' (including one via symref '";
         let start = b"multiple updates for '";
-        return Err(fatal(&[start, referent, middle, &pending.change.name, b"') are not allowed"]));
+        return Err(TransactionFailure::new(
+            Refusal::NameConflict,
+            &[start, referent, middle, &pending.change.name, b"') are not allowed"],
+        ));
     }
     let mut moved = pending.clone();
     moved.change.name = referent.to_vec();
@@ -192,36 +331,61 @@ pub(super) fn split_symbolic(
 }
 
 /// Compares the ref with what the caller expects it to be.
-pub(super) fn check_old(pending: &Pending, current: &Oid, referent: Option<&[u8]>) -> Result<()> {
+pub(super) fn check_old(
+    pending: &Pending,
+    current: &Oid,
+    referent: Option<&[u8]>,
+) -> std::result::Result<(), TransactionFailure> {
     let Pending { change, log_only, origin, .. } = pending;
-    let refuse = |reason: &[u8]| Err(fatal(&[b"cannot lock ref '", origin, b"': ", reason]));
+    let refuse = |reason: Refusal, text: Vec<u8>| {
+        Err(TransactionFailure::refused(
+            reason,
+            [&b"cannot lock ref '"[..], &origin[..], &b"': "[..], &text].concat(),
+        ))
+    };
     let expected = match &change.old {
         Some(OldValue::Symbolic(expected)) => {
             return match referent {
-                None => {
-                    refuse(&[b"expected symref with target '", &expected[..], b"': but is a regular ref"].concat())
-                }
+                None => refuse(
+                    Refusal::ExpectedSymref,
+                    [&b"expected symref with target '"[..], &expected[..], &b"': but is a regular ref"[..]].concat(),
+                ),
                 Some(target) if target == expected => Ok(()),
-                Some(target) => Err(fatal(&[
-                    b"verifying symref target: '", origin, b"': is at ", target, b" but expected ", expected,
-                ])),
+                Some(target) => refuse(
+                    Refusal::IncorrectOldValue,
+                    [
+                        &b"verifying symref target: '"[..],
+                        &origin[..],
+                        &b"': is at "[..],
+                        target,
+                        &b" but expected "[..],
+                        expected,
+                    ]
+                    .concat(),
+                ),
             };
         }
         None => return Ok(()),
         Some(_) if *log_only => return Ok(()),
         Some(OldValue::Missing) => None,
-        Some(OldValue::Oid(expected)) => Some(expected),
+        Some(OldValue::Oid(expected)) => Some(*expected),
     };
     match expected {
         // Creating a ref must not replace a symbolic one that leads nowhere.
-        None if current.is_null() && referent.is_some() => refuse(b"dangling symref already exists"),
-        None if current.is_null() => Ok(()),
-        None => refuse(b"reference already exists"),
-        Some(expected) if expected == current => Ok(()),
-        Some(expected) if current.is_null() => {
-            refuse(format!("reference is missing but expected {expected}").as_bytes())
+        None if current.is_null() && referent.is_some() => {
+            refuse(Refusal::CreateExists, b"dangling symref already exists".to_vec())
         }
-        Some(expected) => refuse(format!("is at {current} but expected {expected}").as_bytes()),
+        None if current.is_null() => Ok(()),
+        None => refuse(Refusal::CreateExists, b"reference already exists".to_vec()),
+        Some(expected) if expected == *current => Ok(()),
+        Some(expected) if current.is_null() => refuse(
+            Refusal::NonexistentRef,
+            format!("reference is missing but expected {expected}").into_bytes(),
+        ),
+        Some(expected) => refuse(
+            Refusal::IncorrectOldValue,
+            format!("is at {current} but expected {expected}").into_bytes(),
+        ),
     }
 }
 
@@ -230,7 +394,10 @@ pub(super) fn fatal(parts: &[&[u8]]) -> Error {
 }
 
 /// Upstream `ref_transaction_update`.
-pub(super) fn check(update: RefUpdate, context: &UpdateContext<'_>) -> Result<Change> {
+pub(super) fn check(
+    update: RefUpdate,
+    context: &UpdateContext<'_>,
+) -> std::result::Result<Change, TransactionFailure> {
     let RefUpdate { name, new, old, symbolic, log, message } = update;
     let new = new.map(|new| match new {
         NewValue::Oid(oid) if oid.is_null() => NewValue::Deleted,
@@ -241,19 +408,25 @@ pub(super) fn check(update: RefUpdate, context: &UpdateContext<'_>) -> Result<Ch
         old => old,
     });
     if name::is_pseudo(&name) {
-        return Err(fatal(&[b"refusing to update pseudoref '", &name, b"'"]));
+        return Err(TransactionFailure::new(Refusal::Generic, &[b"refusing to update pseudoref '", &name, b"'"]));
     }
     let is_allowed = match new {
         Some(NewValue::Oid(_)) => name::is_valid(&name),
         _ => name::is_safe(&name),
     };
     if !is_allowed {
-        return Err(fatal(&[b"refusing to update ref with bad name '", &name, b"'"]));
+        return Err(TransactionFailure::new(
+            Refusal::Generic,
+            &[b"refusing to update ref with bad name '", &name, b"'"],
+        ));
     }
     if let Some(NewValue::Symbolic(target)) = &new
         && !name::is_valid(target)
     {
-        return Err(fatal(&[b"Refusing to set '", &name, b"' to invalid ref '", target, b"'"]));
+        return Err(TransactionFailure::new(
+            Refusal::Generic,
+            &[b"Refusing to set '", &name, b"' to invalid ref '", target, b"'"],
+        ));
     }
     let peeled = match &new {
         Some(NewValue::Oid(oid)) => peel_new_value(&name, oid, context.odb)?,
@@ -264,16 +437,24 @@ pub(super) fn check(update: RefUpdate, context: &UpdateContext<'_>) -> Result<Ch
     Ok(Change { name, new, old, peeled, symbolic, log, message })
 }
 
-fn peel_new_value(name: &[u8], oid: &Oid, odb: &Odb) -> Result<Option<Oid>> {
-    let Some(object) = odb.read_verified(oid)? else {
+fn peel_new_value(
+    name: &[u8],
+    oid: &Oid,
+    odb: &Odb,
+) -> std::result::Result<Option<Oid>, TransactionFailure> {
+    let object = odb.read_verified(oid).map_err(|error| TransactionFailure::generic(error.into()))?;
+    let Some(object) = object else {
         let missing = format!("' with nonexistent object {oid}");
-        return Err(fatal(&[b"trying to write ref '", name, missing.as_bytes()]));
+        return Err(TransactionFailure::new(
+            Refusal::InvalidNewValue,
+            &[b"trying to write ref '", name, missing.as_bytes()],
+        ));
     };
     if object.kind != ObjectKind::Commit && name.starts_with(b"refs/heads/") {
         let start = format!("trying to write non-commit object {oid} to branch '");
-        return Err(fatal(&[start.as_bytes(), name, b"'"]));
+        return Err(TransactionFailure::new(Refusal::InvalidNewValue, &[start.as_bytes(), name, b"'"]));
     }
-    if object.kind == ObjectKind::Tag { peel(oid, odb) } else { Ok(None) }
+    if object.kind == ObjectKind::Tag { peel(oid, odb).map_err(TransactionFailure::generic) } else { Ok(None) }
 }
 
 /// What a tag finally points to. `None` when `oid` is no tag, or leads to a missing object.
@@ -289,11 +470,14 @@ pub(super) fn normalize(message: &[u8]) -> Vec<u8> {
 }
 
 /// The names that `changes` update, each once.
-pub(super) fn distinct_names(changes: &[Change]) -> Result<BTreeSet<Vec<u8>>> {
+pub(super) fn distinct_names(changes: &[Change]) -> std::result::Result<BTreeSet<Vec<u8>>, TransactionFailure> {
     let mut names = BTreeSet::new();
     for change in changes {
         if !names.insert(change.name.clone()) {
-            return Err(fatal(&[b"multiple updates for ref '", &change.name, b"' not allowed"]));
+            return Err(TransactionFailure::new(
+                Refusal::Generic,
+                &[b"multiple updates for ref '", &change.name, b"' not allowed"],
+            ));
         }
     }
     Ok(names)
@@ -324,15 +508,19 @@ pub(super) fn check_available(
     name: &[u8],
     others: &BTreeSet<Vec<u8>>,
     leaving: Option<&[u8]>,
-) -> Result<()> {
-    let exists = |other: &[u8]| fatal(&[b"'", other, b"' exists; cannot create '", name, b"'"]);
-    let clashes = |other: &[u8]| fatal(&[b"cannot process '", name, b"' and '", other, b"' at the same time"]);
+) -> std::result::Result<(), TransactionFailure> {
+    let exists = |other: &[u8]| {
+        TransactionFailure::new(Refusal::NameConflict, &[b"'", other, b"' exists; cannot create '", name, b"'"])
+    };
+    let clashes = |other: &[u8]| {
+        TransactionFailure::new(Refusal::NameConflict, &[b"cannot process '", name, b"' and '", other, b"' at the same time"])
+    };
     let slashes = name.iter().enumerate().filter(|&(_, &byte)| byte == b'/');
     for directory in slashes.map(|(at, _)| &name[..at]) {
         if leaving == Some(directory) {
             continue;
         }
-        if refs.holds(directory)? {
+        if refs.holds(directory).map_err(TransactionFailure::generic)? {
             return Err(exists(directory));
         }
         if others.contains(directory) {
@@ -341,13 +529,144 @@ pub(super) fn check_available(
     }
     let below = [name, b"/"].concat();
     let is_leaving = |other: &[u8]| leaving == Some(other);
-    if let Some(other) = refs.below(&below)?.iter().find(|other| !is_leaving(other)) {
+    let found = refs.below(&below).map_err(TransactionFailure::generic)?;
+    if let Some(other) = found.iter().find(|other| !is_leaving(other)) {
         return Err(exists(other));
     }
     let mut others = others.range(below.clone()..).take_while(|other| other.starts_with(&below));
     match others.find(|other| !is_leaving(other)) {
         Some(other) => Err(clashes(other)),
         None => Ok(()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransactionState {
+    Open,
+    Prepared,
+    Closed,
+}
+
+/// A transaction that a command builds up one update at a time. Upstream `ref_transaction`.
+pub struct Transaction<'a> {
+    refs: &'a Refs,
+    context: &'a UpdateContext<'a>,
+    allow_failure: bool,
+    state: TransactionState,
+    changes: Vec<Change>,
+    rejections: Vec<Rejected>,
+    prepared: Option<Box<dyn PreparedTransaction + 'a>>,
+}
+
+impl<'a> Transaction<'a> {
+    pub(super) fn new(refs: &'a Refs, context: &'a UpdateContext<'a>, allow_failure: bool) -> Self {
+        Self {
+            refs,
+            context,
+            allow_failure,
+            state: TransactionState::Open,
+            changes: Vec::new(),
+            rejections: Vec::new(),
+            prepared: None,
+        }
+    }
+
+    /// Upstream `ref_transaction_update`. A batch reports what it cannot take and goes on.
+    pub fn add(&mut self, update: RefUpdate) -> std::result::Result<(), AddFailure> {
+        if self.state != TransactionState::Open {
+            return Err(AddFailure::Error(Error::fatal(
+                "BUG: update called for transaction that is not open",
+            )));
+        }
+        let candidate = update.clone();
+        match check(update, self.context) {
+            Ok(change) => {
+                self.changes.push(change);
+                Ok(())
+            }
+            Err(failure) if self.allow_failure && failure.rejectable() => {
+                let rejected =
+                    Rejected::from_update(&candidate, failure.refusal, failure.details(), self.refs.hash);
+                Err(AddFailure::Rejected(rejected))
+            }
+            Err(failure) => Err(AddFailure::Error(failure.into_error())),
+        }
+    }
+
+    /// Upstream `ref_transaction_prepare`.
+    pub fn prepare(&mut self) -> Result<()> {
+        match self.state {
+            TransactionState::Open => {}
+            TransactionState::Prepared | TransactionState::Closed => {
+                return Err(Error::fatal("BUG: prepare called on a closed or prepared reference transaction"));
+            }
+        }
+        permit(self.context)?;
+        let names = distinct_names(&self.changes).map_err(TransactionFailure::into_error)?;
+        let changes = std::mem::take(&mut self.changes);
+        match self.refs.backend.prepare(changes, names, self.context, self.allow_failure) {
+            Ok((prepared, rejections)) => {
+                self.prepared = Some(prepared);
+                self.rejections = rejections;
+                self.state = TransactionState::Prepared;
+                Ok(())
+            }
+            Err(failure) => {
+                self.state = TransactionState::Closed;
+                Err(failure.into_error())
+            }
+        }
+    }
+
+    /// Upstream `ref_transaction_commit`.
+    pub fn commit(&mut self) -> Result<()> {
+        match self.state {
+            TransactionState::Open => self.prepare()?,
+            TransactionState::Prepared => {}
+            TransactionState::Closed => {
+                return Err(Error::fatal("BUG: commit called on a closed reference transaction"));
+            }
+        }
+        let result = match self.prepared.take() {
+            Some(mut prepared) => prepared.commit(),
+            None => Ok(()),
+        };
+        self.state = TransactionState::Closed;
+        result
+    }
+
+    /// Upstream `ref_transaction_abort`.
+    pub fn abort(&mut self) -> Result<()> {
+        match self.state {
+            TransactionState::Open => {
+                permit(self.context)?;
+                self.state = TransactionState::Closed;
+                Ok(())
+            }
+            TransactionState::Prepared => {
+                if let Some(mut prepared) = self.prepared.take() {
+                    prepared.abort();
+                }
+                self.state = TransactionState::Closed;
+                Ok(())
+            }
+            TransactionState::Closed => {
+                Err(Error::fatal("BUG: abort called on a closed reference transaction"))
+            }
+        }
+    }
+
+    /// Begins a fresh transaction once one has been committed or aborted.
+    pub fn restart(&mut self) {
+        self.state = TransactionState::Open;
+        self.changes.clear();
+        self.rejections.clear();
+        self.prepared = None;
+    }
+
+    /// The updates that preparation rejected and skipped.
+    pub fn rejections(&self) -> &[Rejected] {
+        &self.rejections
     }
 }
 

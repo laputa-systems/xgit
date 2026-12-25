@@ -34,6 +34,7 @@ crates/xgit-cli/src/commands/show_index.rs	git	builtin/show-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
 crates/xgit-cli/src/commands/symbolic_ref.rs	git	builtin/symbolic-ref.c	GPL-2.0-only
 crates/xgit-cli/src/commands/update_index.rs	git	builtin/update-index.c	GPL-2.0-only
+crates/xgit-cli/src/commands/update_ref.rs	git	builtin/update-ref.c refs.c refs/files-backend.c refs/reftable-backend.c	GPL-2.0-only
 crates/xgit-cli/src/commands/unpack_file.rs	git	builtin/unpack-file.c	GPL-2.0-only
 crates/xgit-cli/src/commands/unpack_objects.rs	git	builtin/unpack-objects.c	GPL-2.0-only
 crates/xgit-cli/src/commands/var.rs	git	builtin/var.c config.c pager.c editor.c refs.c	GPL-2.0-only

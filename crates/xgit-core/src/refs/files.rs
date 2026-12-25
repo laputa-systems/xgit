@@ -25,7 +25,8 @@ use crate::{Error, Result};
 use super::name::{self, Owner};
 use super::packed::{PackedRefs, Rewrite};
 use super::transaction::{
-    Change, LogPolicy, NewValue, OldValue, RefUpdate, SymbolicPolicy, UpdateContext, check, check_available, permit,
+    Change, LogPolicy, NewValue, OldValue, PreparedTransaction, RefUpdate, Rejected, SymbolicPolicy,
+    TransactionFailure, UpdateContext, check, check_available, permit,
 };
 use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Stored, Target};
 use update::{Purpose, Settings, reason};
@@ -198,8 +199,9 @@ impl Files {
     /// Locks a ref by itself, outside of a transaction. Upstream `lock_ref_oid_basic`.
     fn lock_existing(&self, settings: &Settings<'_>, name: &[u8]) -> Result<Lock, Vec<u8>> {
         let others = BTreeSet::new();
-        self.packed().and_then(|packed| check_available(&*packed, name, &others, None)).map_err(reason)?;
-        self.lock_ref(settings, name, &others, false)
+        let packed = self.packed().map_err(reason)?;
+        check_available(&*packed, name, &others, None).map_err(|failure| reason(failure.into_error()))?;
+        self.lock_ref(settings, name, &others, false, false).map_err(|(_, text)| text)
     }
 
     fn change_one(&self, settings: &Settings<'_>, change: Change, purpose: Purpose) -> Result<()> {
@@ -296,8 +298,15 @@ impl Backend for Files {
         self.list_logs()
     }
 
-    fn update(&self, changes: Vec<Change>, names: BTreeSet<Vec<u8>>, context: &UpdateContext<'_>) -> Result<()> {
-        update::run(self, &Settings::load(context)?, changes, names, Purpose::Change)
+    fn prepare<'a>(
+        &'a self,
+        changes: Vec<Change>,
+        names: BTreeSet<Vec<u8>>,
+        context: &'a UpdateContext<'a>,
+        allow_failure: bool,
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+        let settings = Settings::load(context).map_err(TransactionFailure::generic)?;
+        update::prepare(self, settings, changes, names, Purpose::Change, allow_failure)
     }
 
     /// Upstream `files_copy_or_rename_ref`.
@@ -318,7 +327,8 @@ impl Backend for Files {
             }
             Some(Target::Broken) | None => return Err(failed(&[b"refname ", from, b" not found"])),
         };
-        check_available(self, to, &BTreeSet::new(), Some(from)).map_err(|error| Error::failed(reason(error)))?;
+        check_available(self, to, &BTreeSet::new(), Some(from))
+            .map_err(|failure| Error::failed(reason(failure.into_error())))?;
 
         let change = |name: &[u8], new, old, message: &[u8]| Change {
             name: name.to_vec(),
@@ -398,9 +408,9 @@ impl Backend for Files {
                 log: LogPolicy::Never,
                 message: Vec::new(),
             };
-            let Change { peeled, .. } = check(update, context).map_err(|error| {
+            let Change { peeled, .. } = check(update, context).map_err(|failure| {
                 let start = b"failure preparing to create packed reference ";
-                super::transaction::fatal(&[start, name, b": ", &reason(error)])
+                super::transaction::fatal(&[start, name, b": ", &reason(failure.into_error())])
             })?;
             changes.insert(name.clone(), Rewrite::Set { oid: *oid, peeled });
         }

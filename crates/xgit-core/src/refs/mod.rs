@@ -28,8 +28,11 @@ use crate::{Error, Result};
 pub use name::candidates;
 pub(crate) use name::is_valid;
 #[doc(inline)]
-pub use transaction::{LogPolicy, NewValue, OldValue, RefUpdate, SymbolicPolicy, UpdateContext};
-use transaction::Change;
+pub use transaction::{
+    AddFailure, LogPolicy, NewValue, OldValue, RefUpdate, Refusal, Rejected, SymbolicPolicy, Transaction,
+    UpdateContext,
+};
+use transaction::{Change, PreparedTransaction, TransactionFailure};
 
 /// How many symbolic refs may follow each other.
 const MAX_SYMBOLIC_DEPTH: usize = 5;
@@ -102,9 +105,16 @@ pub(crate) trait Backend {
     /// Every name with a reflog, in the order of upstream.
     fn log_names(&self) -> Result<Vec<Vec<u8>>>;
 
-    /// Makes all `changes` or, on an error before the first is stored, none. Each has its own
-    /// name, and `names` holds them all.
-    fn update(&self, changes: Vec<Change>, names: BTreeSet<Vec<u8>>, context: &UpdateContext<'_>) -> Result<()>;
+    /// Checks and locks all `changes`, or on an error before the first is stored none. Each has
+    /// its own name, and `names` holds them all. Rejectable failures are recorded in the
+    /// returned list when `allow_failure` is set; the rest of the transaction goes on.
+    fn prepare<'a>(
+        &'a self,
+        changes: Vec<Change>,
+        names: BTreeSet<Vec<u8>>,
+        context: &'a UpdateContext<'a>,
+        allow_failure: bool,
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure>;
     fn duplicate(&self, change: Duplication<'_>, context: &UpdateContext<'_>) -> Result<()>;
     fn create_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
     fn delete_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
@@ -324,14 +334,29 @@ impl Refs {
         self.backend.log_names()
     }
 
+    /// Begins a transaction whose updates the caller adds one at a time. With `allow_failure`,
+    /// preparation skips the updates it can reject and reports them instead of failing.
+    pub fn transaction<'a>(
+        &'a self,
+        context: &'a UpdateContext<'a>,
+        allow_failure: bool,
+    ) -> Transaction<'a> {
+        Transaction::new(self, context, allow_failure)
+    }
+
     /// Checks all updates before it makes any. Those that belong to different worktrees are not
     /// made at one time: an error can leave some done. Upstream `ref_transaction_commit`.
     pub fn update(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<()> {
-        transaction::permit(context)?;
-        let changes = updates.into_iter().map(|update| transaction::check(update, context));
-        let changes: Vec<Change> = changes.collect::<Result<_>>()?;
-        let names = transaction::distinct_names(&changes)?;
-        self.backend.update(changes, names, context)
+        let mut transaction = self.transaction(context, false);
+        for update in updates {
+            if let Err(failure) = transaction.add(update) {
+                return match failure {
+                    AddFailure::Error(error) => Err(error),
+                    AddFailure::Rejected(rejected) => Err(Error::Fatal(rejected.details)),
+                };
+            }
+        }
+        transaction.commit()
     }
 
     /// Renames a ref that is not symbolic, with its reflog. An existing `to` is replaced.
