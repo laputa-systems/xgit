@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::oid::Oid;
+use crate::trace2;
 use crate::Result;
 
 use super::prio_queue::PrioQueue;
@@ -128,7 +129,9 @@ impl Walk<'_> {
             let date = self.commit(two)?.date;
             paint.put(two, date, PARENT2);
         }
+        let mut steps: i64 = 0;
         while let Some(oid) = paint.get() {
+            steps += 1;
             let masked = paint.flags_of(&oid) & (PARENT1 | PARENT2 | STALE);
             let mut propagate = masked;
             if masked == P1_P2 {
@@ -147,6 +150,7 @@ impl Walk<'_> {
                 paint.put(parent, date, propagate);
             }
         }
+        trace2::data_integer("paint_down_to_common", self.repository_id, "steps", steps);
         self.sort_by_date(&mut paint.result)?;
         Ok(paint)
     }

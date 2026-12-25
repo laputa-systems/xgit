@@ -15,6 +15,7 @@ use crate::odb::{Odb, ReadError};
 use crate::oid::Oid;
 use crate::repository::Repository;
 use crate::shallow::Grafts;
+use crate::trace2::RepositoryId;
 use crate::{Error, Result};
 
 /// What a walk needs from a commit object: its committer date and its parents.
@@ -29,6 +30,7 @@ struct WalkCommit {
 pub struct Walk<'a> {
     odb: &'a Odb,
     grafts: Grafts,
+    repository_id: Option<RepositoryId>,
     commits: HashMap<Oid, Option<WalkCommit>>,
 }
 
@@ -39,7 +41,12 @@ impl<'a> Walk<'a> {
         environment: &Environment,
         directory: &Path,
     ) -> Self {
-        Self { odb, grafts: Grafts::new(repository, environment, directory), commits: HashMap::new() }
+        Self {
+            odb,
+            grafts: Grafts::new(repository, environment, directory),
+            repository_id: Some(RepositoryId::of(repository)),
+            commits: HashMap::new(),
+        }
     }
 
     /// Reads and caches `oid` when it is not known yet. Missing or non-commit objects cache
