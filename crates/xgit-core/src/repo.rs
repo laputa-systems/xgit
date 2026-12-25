@@ -138,6 +138,9 @@ pub fn create(request: &Request<'_>, environment: &Environment, notices: &Notice
     let git_dir = match request.separate_git_dir {
         Some(path) => {
             let target = resolve(environment, &real_path(&request.directory.join(path))?)?;
+            // Nothing may be refused as unsupported once the repository has moved.
+            check_defaults(&Config::load(environment, None)?)?;
+            Template::open(request.template, environment, &Notices::default())?;
             separate(environment, &link, &target)?;
             target
         }
@@ -222,13 +225,13 @@ fn separate(environment: &Environment, link: &Path, target: &Path) -> Result<()>
             return Err(Error::fatal(format!("unable to handle file type {}", metadata.permissions().mode())));
         }
         let source = resolve(environment, link)?;
-        // Nothing may be refused as unsupported once the repository has moved.
         let common = common_dir(environment, &source)?;
         let worktrees = fs::read_dir(common.join("worktrees"));
         if worktrees.is_ok_and(|mut entries| entries.next().is_some()) {
             return Err(Error::unsupported("--separate-git-dir for a repository with linked worktrees"));
         }
         let layout = Config::from_file(environment, &common.join("config"), Scope::Local)?;
+        check_defaults(&layout)?;
         if let Verdict::Unsupported { reason, .. } = Format::read(&layout)? {
             return Err(reason);
         }

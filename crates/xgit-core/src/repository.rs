@@ -308,7 +308,7 @@ struct Place {
     worktree_config: bool,
 }
 
-#[allow(clippy::large_enum_variant, reason = "one value exists at a time")]
+#[expect(clippy::large_enum_variant, reason = "one value exists at a time")]
 enum Inspection {
     /// The format is an error when upstream can use the repository but xgit cannot.
     Accepted(Place, Result<Format>),
@@ -483,7 +483,7 @@ impl<'a> From<&'a Repository> for RepositoryView<'a> {
 
 /// The result of looking for a repository.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant, reason = "one value exists at a time")]
+#[expect(clippy::large_enum_variant, reason = "one value exists at a time")]
 pub enum Discovery {
     Found(Repository),
     /// Holds the error to report when the command cannot run without a repository.

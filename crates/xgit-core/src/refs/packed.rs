@@ -5,6 +5,7 @@ use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::ctype;
 use crate::durability::{Component, Durability};
 use crate::error::{errno_text, message};
 use crate::interrupt::{create_temporary, finish_temporary};
@@ -166,7 +167,7 @@ fn parse_records(path: &Path, text: &[u8], hash: HashKind) -> Result<Vec<Record>
         let (hex, name) = line.split_at_checked(hash.hex_len()).ok_or_else(|| unexpected(path, rest))?;
         let oid = Oid::from_hex(hash, hex);
         let (oid, name) = match (oid, name.split_first()) {
-            (Some(oid), Some((space, name))) if space.is_ascii_whitespace() && !name.is_empty() => (oid, name),
+            (Some(oid), Some((space, name))) if ctype::is_space(*space) && !name.is_empty() => (oid, name),
             _ => return Err(unexpected(path, rest)),
         };
         if name.contains(&0) {
@@ -252,6 +253,7 @@ mod tests {
             (format!("{id} refs/heads/a"), format!("unterminated line in packed-refs: {id} refs/heads/a")),
             ("# other\n".into(), "unexpected line in packed-refs: # other".into()),
             (format!("{id}\n"), format!("unexpected line in packed-refs: {id}")),
+            (format!("{id}\x0crefs/heads/a\n"), format!("unexpected line in packed-refs: {id}\x0crefs/heads/a")),
             ("zz refs/heads/a\n".into(), "unexpected line in packed-refs: zz refs/heads/a".into()),
             (format!("{long}\n"), format!("unexpected line in packed-refs: {}...", &long[..75])),
             (format!("{id} refs/heads/a\n^12\n"), "unexpected line in packed-refs: ^12".into()),

@@ -12,6 +12,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::ctype;
 use crate::error::message;
 use crate::lockfile::Lock;
 use crate::odb::Notices;
@@ -443,13 +444,13 @@ impl Backend for Files {
 
 /// The content of a loose ref, or of a file such as `FETCH_HEAD` that starts with an id.
 pub(super) fn parse_loose(text: &[u8], hash: HashKind) -> Target {
-    let text = text.trim_ascii_end();
+    let text = ctype::trim_end(text);
     if let Some(name) = text.strip_prefix(b"ref:") {
-        return Target::Symbolic(name.trim_ascii_start().to_vec());
+        return Target::Symbolic(ctype::trim_start(name).to_vec());
     }
     let (hex, rest) = text.split_at(text.len().min(hash.hex_len()));
     match Oid::from_hex(hash, hex) {
-        Some(oid) if rest.first().is_none_or(u8::is_ascii_whitespace) => Target::Oid(oid),
+        Some(oid) if rest.first().is_none_or(|&byte| ctype::is_space(byte)) => Target::Oid(oid),
         _ => Target::Broken,
     }
 }
