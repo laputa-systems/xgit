@@ -18,6 +18,7 @@ crates/xgit-cli/src/commands/config/show.rs	git	builtin/config.c urlmatch.c	GPL-
 crates/xgit-cli/src/commands/config/subcommands.rs	git	builtin/config.c	GPL-2.0-only
 crates/xgit-cli/src/commands/count_objects.rs	git	builtin/count-objects.c	GPL-2.0-only
 crates/xgit-cli/src/commands/commit_tree.rs	git	builtin/commit-tree.c	GPL-2.0-only
+crates/xgit-cli/src/commands/for_each_repo.rs	git	builtin/for-each-repo.c	GPL-2.0-only
 crates/xgit-cli/src/commands/get_tar_commit_id.rs	git	builtin/get-tar-commit-id.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hash_object.rs	git	builtin/hash-object.c	GPL-2.0-only
 crates/xgit-cli/src/commands/index_pack.rs	git	builtin/index-pack.c	GPL-2.0-only
@@ -230,6 +231,9 @@ crates/xgit-core/src/credential/helper.rs	git	credential.c	GPL-2.0-only
 crates/xgit-core/src/credential/prompt.rs	git	prompt.c compat/terminal.c	GPL-2.0-only
 crates/xgit-core/src/credential/url.rs	git	credential.c strbuf.c	GPL-2.0-only
 crates/xgit-core/src/zlib.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/column.rs	git	builtin/column.c	GPL-2.0-only
+crates/xgit-core/src/column.rs	git	column.c builtin/column.c	GPL-2.0-only
+crates/xgit-core/src/column/width.rs	git	utf8.c unicode-width.h	GPL-2.0-only
 crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/clean.rs	git	builtin/clean.c dir.c setup.c	GPL-2.0-only
 crates/xgit-core/src/clean/interactive.rs	git	builtin/clean.c column.c	GPL-2.0-only

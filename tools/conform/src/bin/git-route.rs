@@ -55,7 +55,12 @@ fn main() {
     // A shell replaces itself with a helper that a setting names, so xgit is then its parent.
     let is_credential_helper =
         command.as_ref().is_some_and(|command| command.as_encoded_bytes().starts_with(b"credential-"));
-    if !implemented && !is_credential_helper && std::env::var_os(INSIDE).is_some() && started_by(Path::new(xgit)) {
+    let is_delegation = !implemented
+        && !is_credential_helper
+        && std::env::var_os(INSIDE).is_some()
+        && started_by(Path::new(xgit))
+        && !parent_runs_subcommand("for-each-repo");
+    if is_delegation {
         let name = command.unwrap_or_default();
         fail(&format!("xgit delegated `git {}` instead of implementing it", name.display()));
     }
@@ -115,6 +120,16 @@ fn started_by(xgit: &Path) -> bool {
     let Ok(output) = output else { return true };
     let parent = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     parent == "git" || Path::new(&parent) == xgit
+}
+
+/// Commands that start `git` with subcommands the user chose, as upstream does.
+fn parent_runs_subcommand(name: &str) -> bool {
+    if let Ok(bytes) = std::fs::read(format!("/proc/{}/cmdline", parent_id())) {
+        return bytes.split(|&byte| byte == 0).any(|arg| arg == name.as_bytes());
+    }
+    let output = Command::new("/bin/ps").args(["-o", "args=", "-p", &parent_id().to_string()]).output();
+    let Ok(output) = output else { return false };
+    String::from_utf8_lossy(&output.stdout).split_whitespace().any(|arg| arg == name)
 }
 
 fn fail(message: &str) -> ! {
