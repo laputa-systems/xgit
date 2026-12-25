@@ -627,3 +627,88 @@ pub(crate) fn next_match_in(
     }
     best
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::environment::Environment;
+
+    fn compile(
+        kind: PatternType,
+        word: bool,
+        column: bool,
+        entries: &[(PatternToken, &[u8])],
+    ) -> GrepOptions {
+        let mut options = GrepOptions::new(&Environment::default()).unwrap();
+        options.pattern_type = kind;
+        options.word_regexp = word;
+        options.columnnum = column;
+        for (token, text) in entries {
+            super::super::append_pattern(&mut options, text, Some(b"test"), 0, *token);
+        }
+        compile_patterns(&mut options).unwrap();
+        options
+    }
+
+    fn matches(options: &mut GrepOptions, line: &[u8]) -> (bool, i64) {
+        let mut col = -1;
+        let mut icol = -1;
+        let hit = match_line(options, line, GrepContext::Body, &mut col, &mut icol, false);
+        (hit, col)
+    }
+
+    #[test]
+    fn patterns_split_on_newlines() {
+        let mut options = GrepOptions::new(&Environment::default()).unwrap();
+        super::super::append_pattern(
+            &mut options,
+            b"one\ntwo\n",
+            Some(b"command line"),
+            0,
+            PatternToken::Pattern,
+        );
+        let texts: Vec<&[u8]> = options.patterns.iter().map(|p| p.text.as_slice()).collect();
+        assert_eq!(texts, [&b"one"[..], b"two", b""]);
+    }
+
+    #[test]
+    fn pattern_types_match_like_posix() {
+        let mut bre = compile(PatternType::Bre, false, false, &[(PatternToken::Pattern, b"a+b*c")]);
+        assert!(matches(&mut bre, b"a+bc").0);
+        let mut ere = compile(PatternType::Ere, false, false, &[(PatternToken::Pattern, b"a+b*c")]);
+        assert!(matches(&mut ere, b"abc").0);
+        assert!(!matches(&mut ere, b"a+bc").0);
+        let mut fixed =
+            compile(PatternType::Fixed, false, false, &[(PatternToken::Pattern, b"a+b*c")]);
+        assert!(matches(&mut fixed, b"a+b*c").0);
+        assert!(!matches(&mut fixed, b"abc").0);
+    }
+
+    #[test]
+    fn word_regexp_skips_partial_words_and_reports_the_earliest_column() {
+        let mut options =
+            compile(PatternType::Bre, true, true, &[(PatternToken::Pattern, b"mmap")]);
+        assert_eq!(matches(&mut options, b"foo_mmap bar mmap"), (true, 13));
+        assert_eq!(matches(&mut options, b"mmapx"), (false, -1));
+    }
+
+    #[test]
+    fn expressions_combine_and_negate_patterns() {
+        let entries: [(PatternToken, &[u8]); 4] = [
+            (PatternToken::Pattern, b"foo mmap"),
+            (PatternToken::And, b"--and"),
+            (PatternToken::Not, b"--not"),
+            (PatternToken::Pattern, b"bar_mmap"),
+        ];
+        let mut options = compile(PatternType::Bre, false, false, &entries);
+        assert!(matches(&mut options, b"foo mmap bar").0);
+        assert!(!matches(&mut options, b"foo mmap bar_mmap").0);
+        let ors: [(PatternToken, &[u8]); 2] = [
+            (PatternToken::Pattern, b"bar"),
+            (PatternToken::Pattern, b"baz"),
+        ];
+        let mut options = compile(PatternType::Bre, false, true, &ors);
+        assert_eq!(matches(&mut options, b"xx baz bar"), (true, 3));
+        assert_eq!(matches(&mut options, b"xx baz"), (true, 3));
+    }
+}

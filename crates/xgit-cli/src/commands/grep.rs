@@ -956,10 +956,11 @@ fn check_filename(prefix: &[u8], arg: &[u8]) -> bool {
         }
         path = rest.to_vec();
         use_prefix = false;
-    } else if let Some(rest) = path.strip_prefix(b":!").or_else(|| path.strip_prefix(b":^"))
-        && rest.is_empty()
-    {
-        return true;
+    } else if let Some(rest) = path.strip_prefix(b":!").or_else(|| path.strip_prefix(b":^")) {
+        if rest.is_empty() {
+            return true;
+        }
+        path = rest.to_vec();
     }
     let full = if use_prefix && !prefix.is_empty() && path.first() != Some(&b'/') {
         [prefix, &path].concat()
