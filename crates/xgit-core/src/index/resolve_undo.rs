@@ -11,10 +11,23 @@ use crate::{Error, Result};
 
 pub(super) type Records = BTreeMap<Vec<u8>, Record>;
 
-/// What stages 1 to 3 held. The mode bits are kept as stored.
+/// What stages 1 to 3 held when a conflict was resolved. The mode bits are kept as stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Record {
+pub struct Record {
     stages: [Option<(u32, Oid)>; 3],
+}
+
+impl Record {
+    /// The mode bits and id that `stage` held, or `None` when it had no entry.
+    pub fn stage(&self, stage: Stage) -> Option<(u32, Oid)> {
+        let at = match stage {
+            Stage::Base => 0,
+            Stage::Ours => 1,
+            Stage::Theirs => 2,
+            Stage::Merged => return None,
+        };
+        self.stages[at]
+    }
 }
 
 /// Upstream `resolve_undo_read`. `None` for malformed content.

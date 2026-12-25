@@ -27,6 +27,8 @@ pub use entries::{AddOptions, Flag};
 #[doc(inline)]
 pub use policy::WritePolicy;
 #[doc(inline)]
+pub use resolve_undo::Record as ResolvedConflict;
+#[doc(inline)]
 pub use refresh::{RefreshOptions, Reason, Stale};
 #[doc(inline)]
 pub use settings::Settings;
@@ -191,6 +193,13 @@ impl Index {
         self.remove_extension(CACHE_TREE);
         self.extensions.push(Extension { signature: CACHE_TREE, data });
         self.changed = true;
+    }
+
+    /// Every conflict that was resolved, sorted by path, with the stages it held. `None` when
+    /// the index has no `REUC` extension; `Some` with no records when it has an empty one.
+    pub fn resolved_conflicts(&self) -> Option<impl Iterator<Item = (&[u8], &ResolvedConflict)>> {
+        let records = self.resolve_undo.as_ref()?;
+        Some(records.iter().map(|(path, record)| (path.as_slice(), record)))
     }
 
     /// Whether the index differs from the file it came from.

@@ -303,10 +303,17 @@ fn a_resolved_conflict_is_stored_and_can_be_brought_back() {
         assert_eq!(index.add(entry("a", Stage::Merged, hash), AddOptions::default(), &settings()), Ok(true));
         let mut index = parse(&encode(&mut index, &fixture, &odb).unwrap(), hash).unwrap();
         assert_eq!(paths(&index), ["a:0"]);
+        let resolved = index.resolved_conflicts().unwrap().collect::<Vec<_>>();
+        assert_eq!(resolved.len(), 1);
+        let (path, conflict) = resolved[0];
+        assert_eq!(path, b"a");
+        let file = Some((0o100644, id(hash)));
+        assert_eq!(Stage::UNMERGED.map(|stage| conflict.stage(stage)), [file, None, file]);
         for path in [&b"other"[..], b"a", b"a"] {
             assert_eq!(index.unmerge(path, &settings(), &notices), Ok(()));
         }
         assert_eq!(paths(&index), ["a:1", "a:3"]);
+        assert_eq!(index.resolved_conflicts().unwrap().count(), 0);
         let data = encode(&mut index, &fixture, &odb).unwrap();
         assert!(data.windows(8).any(|window| window == b"REUC\0\0\0\0"), "an empty record list stays");
         index.clear_resolve_undo();
