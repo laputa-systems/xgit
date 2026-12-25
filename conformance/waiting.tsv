@@ -4,23 +4,24 @@
 # script	cases	waits for: a command, coordinator or owner	reason
 t0001-init	44-47	worktree	moving a repository that has linked worktrees
 t0001-init	97,102	coordinator	extensions.objectStorage, in repository.rs
-t0090-cache-tree	6	write-tree	keeping the cache tree of unchanged directories
+t0004-unwritable	3,7	coordinator	object transactions, in module odb
 t0210-trace2-normal	1-10,12-13	coordinator	upstream's helper programs report a version without xgit
 t0211-trace2-perf	1-5	coordinator	upstream's helper programs report a version without xgit
 t0212-trace2-event	1-6	coordinator	upstream's helper programs report a version without xgit
 t0410-partial-clone	11,13-17,34,41	fetch	fetching missing objects from the promisor remote
 t1017-cat-file-remote-object-info	2-14,16-21,23-35	fetch-pack	remote-object-info asks a server
-t1092-sparse-checkout-compatibility	33-38,50,65-66,72,92-93,109-110	sparse-checkout	the sparse index
+t1092-sparse-checkout-compatibility	33-38,50,52,54,65-66,72,92-93,109-110	sparse-checkout	the sparse index
 t1600-index	18	status	the untracked cache
 t4013-diff-various	139-152,154-155	coordinator	upstream's helper programs report a version without xgit
 t4014-format-patch	89,197	coordinator	upstream's helper programs report a version without xgit
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
+t5351-unpack-large-objects	6	coordinator	counting fsync calls for trace2, in durability.rs
 t5500-fetch-pack	377-378	pack-objects	index-pack repacks objects from a promisor
 t5601-clone	20-21,25-26	coordinator	extensions.objectStorage, in repository.rs
-t5616-partial-clone	15,17,20,23,45,49	fetch	fetching missing objects from the promisor remote
+t5616-partial-clone	15,17,20,23,35-36,45,49	fetch	fetching missing objects from the promisor remote
 t5702-protocol-v2	37-89	fetch	fetching missing objects from the promisor remote
-t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47	status	the untracked cache
-t7425-submodule-gitdir-path-extension	7	submodule--helper	extensions.submodulePathConfig
+t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58	status	the untracked cache
+t7425-submodule-gitdir-path-extension	7,9	submodule--helper	extensions.submodulePathConfig
 t7427-submodule-object-storage-format	6	coordinator	extensions.objectStorage, in repository.rs
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36	fsmonitor--daemon	the file system monitor extension of the index
 t7527-builtin-fsmonitor	1-4,7-70	fsmonitor--daemon	the file system monitor
