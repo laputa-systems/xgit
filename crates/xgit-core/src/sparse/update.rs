@@ -451,7 +451,7 @@ pub(crate) fn clean_tracked_sparse_directories(
     repository: &Repository,
     environment: &Environment,
     odb: &Odb,
-    index: &mut Index,
+    index: &Index,
     settings: SparseSettings,
     patterns: &PatternList,
 ) -> Result<()> {
@@ -506,7 +506,6 @@ pub(crate) fn clean_tracked_sparse_directories(
             notices.warning(text);
         }
     }
-    let _ = index;
     Ok(())
 }
 
