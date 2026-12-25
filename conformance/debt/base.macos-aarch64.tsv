@@ -19,5 +19,5 @@ t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36
 t7527-builtin-fsmonitor	1-4,7-70
 t7528-signed-commit-ssh	1,4
 t8007-cat-file-textconv	11-12
-t8010-cat-file-filters	4-6,9
+t8010-cat-file-filters	6,9
 t9210-scalar	7
