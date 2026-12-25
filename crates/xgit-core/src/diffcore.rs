@@ -149,10 +149,6 @@ pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> 
     }
     resolve_rename_copy(pairs);
     apply_filter(options, pairs);
-    if !pairs.is_empty() && !options.diff_from_contents {
-        options.has_changes = true;
-    } else {
-        options.has_changes = false;
-    }
+    options.has_changes = !pairs.is_empty() && !options.diff_from_contents;
     Ok(())
 }

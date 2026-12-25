@@ -250,8 +250,8 @@ fn coalesce_lines(base: Vec<Lline>, newline: Vec<Lline>, parent: usize, flags: u
     }
     let mut lcs = vec![vec![0i32; lennew + 1]; origbaselen + 1];
     let mut directions = vec![vec![Direction::Base; lennew + 1]; origbaselen + 1];
-    for j in 1..lennew + 1 {
-        directions[0][j] = Direction::New;
+    for slot in directions[0].iter_mut().skip(1) {
+        *slot = Direction::New;
     }
     for i in 1..origbaselen + 1 {
         for j in 1..lennew + 1 {
@@ -349,19 +349,19 @@ fn combine_diff(
         }
     }
     let mut p_lno = 1usize;
-    for l in 0..=cnt {
-        lines[l].p_lno[n] = p_lno;
-        if !lines[l].plost.is_empty() {
-            let plost = std::mem::take(&mut lines[l].plost);
-            let base = std::mem::take(&mut lines[l].lost);
-            lines[l].lost = coalesce_lines(base, plost, n, flags);
+    for (l, line) in lines.iter_mut().enumerate().take(cnt + 1) {
+        line.p_lno[n] = p_lno;
+        if !line.plost.is_empty() {
+            let plost = std::mem::take(&mut line.plost);
+            let base = std::mem::take(&mut line.lost);
+            line.lost = coalesce_lines(base, plost, n, flags);
         }
-        for ll in &lines[l].lost {
+        for ll in &line.lost {
             if ll.parent_map & nmask != 0 {
                 p_lno += 1;
             }
         }
-        if l < cnt && lines[l].flag & nmask == 0 {
+        if l < cnt && line.flag & nmask == 0 {
             p_lno += 1;
         }
     }
@@ -390,7 +390,7 @@ fn interesting(sl: &Sline, all_mask: u64) -> bool {
 }
 
 fn adjust_hunk_tail(lines: &[Sline], all_mask: u64, hunk_begin: usize, mut i: usize) -> usize {
-    if hunk_begin + 1 <= i && lines[i - 1].flag & all_mask == 0 {
+    if hunk_begin < i && lines[i - 1].flag & all_mask == 0 {
         i -= 1;
     }
     i
@@ -421,7 +421,7 @@ fn give_context(lines: &mut [Sline], cnt: usize, num_parent: usize, context: usi
         return false;
     }
     while i <= cnt {
-        let mut j = if context < i { i - context } else { 0 };
+        let mut j = i.saturating_sub(context);
         while j < i {
             if lines[j].flag & mark == 0 {
                 lines[j].flag |= no_pre_delete;
