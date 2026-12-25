@@ -363,6 +363,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
 
     options.finalize(repository.format.hash, &repository.config)?;
+    if options.relative_name && options.prefix_length > 0 {
+        return Err(Error::unsupported("diff-pairs --relative from a subdirectory"));
+    }
     if options.line_termination != 0 {
         return Err(usage_error(b"working without -z is not supported"));
     }
