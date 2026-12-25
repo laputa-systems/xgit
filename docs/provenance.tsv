@@ -284,3 +284,13 @@ crates/xgit-core/src/help/lists.rs	git	help.c git.c	GPL-2.0-only
 crates/xgit-core/src/help/table.rs	git	command-list.h git.c	GPL-2.0-only
 crates/xgit-core/src/help/unknown.rs	git	help.c levenshtein.c	GPL-2.0-only
 crates/xgit-core/src/help/width.rs	git	utf8.c unicode-width.h	GPL-2.0-only
+crates/xgit-cli/src/commands/fetch_pack.rs	git	builtin/fetch-pack.c fetch-pack.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack.rs	git	fetch-pack.c connected.c upload-pack.c connect.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/client.rs	git	fetch-pack.c connect.c remote.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/server.rs	git	upload-pack.c serve.c ls-refs.c connect.c shallow.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/diag.rs	git	connect.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/receive.rs	git	fetch-pack.c pkt-line.c sideband.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/shallow.rs	git	shallow.c fetch-pack.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/link.rs	git	connect.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/packgen.rs	git	pack-objects.c pack-write.c list-objects-filter.c	GPL-2.0-only
+crates/xgit-core/src/negotiator.rs	git	fetch-negotiator.c negotiator/default.c negotiator/skipping.c negotiator/noop.c	GPL-2.0-only
