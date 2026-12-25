@@ -2,6 +2,7 @@
 //! `tree-diff.c`.
 
 mod check;
+pub mod combine;
 mod format;
 pub mod options;
 pub(crate) mod patch;
@@ -20,6 +21,13 @@ use crate::{Error, Result};
 
 pub use format::{Formatting, Output};
 pub use tree::diff_trees;
+
+/// Stat formats that combined diffs always compute against the first parent.
+pub const STAT_FORMAT_MASK: u32 = DIFF_FORMAT_NUMSTAT
+    | DIFF_FORMAT_SHORTSTAT
+    | DIFF_FORMAT_SUMMARY
+    | DIFF_FORMAT_DIRSTAT
+    | DIFF_FORMAT_DIFFSTAT;
 
 /// Output format bits, matching upstream `DIFF_FORMAT_*`.
 pub const DIFF_FORMAT_RAW: u32 = 0x0001;

@@ -164,7 +164,7 @@ fn estimate_similarity(
     Ok(score)
 }
 
-fn diff_unmodified_pair(pair: &FilePair) -> bool {
+pub(crate) fn diff_unmodified_pair(pair: &FilePair) -> bool {
     if pair.is_unmerged {
         return false;
     }

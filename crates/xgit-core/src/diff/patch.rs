@@ -38,7 +38,7 @@ pub fn side_bytes(odb: &Odb, spec: &FileSpec) -> Result<Vec<u8>> {
     Ok(object.data)
 }
 
-fn quote_two(prefix: &[u8], path: &[u8], quote_path: bool) -> Vec<u8> {
+pub(crate) fn quote_two(prefix: &[u8], path: &[u8], quote_path: bool) -> Vec<u8> {
     let mut qp = Vec::new();
     quote::quote_c_style(prefix, quote_path, &mut qp);
     let mut qpath = Vec::new();

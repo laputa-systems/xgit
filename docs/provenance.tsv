@@ -288,3 +288,21 @@ crates/xgit-core/src/help/lists.rs	git	help.c git.c	GPL-2.0-only
 crates/xgit-core/src/help/table.rs	git	command-list.h git.c	GPL-2.0-only
 crates/xgit-core/src/help/unknown.rs	git	help.c levenshtein.c	GPL-2.0-only
 crates/xgit-core/src/help/width.rs	git	utf8.c unicode-width.h	GPL-2.0-only
+crates/xgit-cli/src/commands/diff_tree.rs	git	builtin/diff-tree.c revision.c diff-lib.c log-tree.c pretty.c	GPL-2.0-only
+crates/xgit-core/src/diff.rs	git	diff.c ws.c tree-diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/check.rs	git	diff.c ws.c	GPL-2.0-only
+crates/xgit-core/src/diff/format.rs	git	diff.c quote.c	GPL-2.0-only
+crates/xgit-core/src/diff/options.rs	git	diff.c parse-options.c	GPL-2.0-only
+crates/xgit-core/src/diff/patch.rs	git	diff.c base85.c	GPL-2.0-only
+crates/xgit-core/src/diff/stat.rs	git	diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/tree.rs	git	tree-diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/whitespace.rs	git	ws.c diff.c merge-ll.c	GPL-2.0-only
+crates/xgit-core/src/diffcore.rs	git	diffcore.h diff.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/break_pairs.rs	git	diffcore-break.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/delta.rs	git	diffcore-delta.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/pickaxe.rs	git	diffcore-pickaxe.c	GPL-2.0-only
+crates/xgit-core/src/diffcore/rename.rs	git	diffcore-rename.c	GPL-2.0-only
+crates/xgit-core/src/xdiff.rs	git	xdiff-interface.c xdiff/xutils.c xdiff/xemit.c	GPL-2.0-only
+crates/xgit-core/src/xdiff/emit.rs	git	xdiff/xemit.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-core/src/xdiff/engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-core/src/diff/combine.rs	git	combine-diff.c diffcore.h	GPL-2.0-only

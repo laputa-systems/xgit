@@ -7,6 +7,8 @@ mod delta;
 mod pickaxe;
 mod rename;
 
+pub(crate) use rename::diff_unmodified_pair;
+
 use crate::diff::{
     FilePair, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
     STATUS_RENAMED, STATUS_TYPE_CHANGED, STATUS_UNKNOWN, STATUS_UNMERGED,
@@ -148,7 +150,7 @@ pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> 
     apply_filter(options, pairs);
     if !pairs.is_empty() && !options.diff_from_contents {
         options.has_changes = true;
-    } else if options.diff_from_contents {
+    } else {
         options.has_changes = false;
     }
     Ok(())

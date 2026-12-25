@@ -53,6 +53,15 @@ struct Pending {
     uninteresting: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeDiff {
+    None,
+    Separate,
+    FirstParent,
+    Combined,
+    DenseCombined,
+}
+
 #[derive(Clone, Debug)]
 enum Pretty {
     Medium,
@@ -68,9 +77,7 @@ struct Cli {
     pretty: Option<Pretty>,
     stdin: bool,
     merge_base: bool,
-    show_merges: bool,
-    combine_merges: bool,
-    dense_combined: bool,
+    merge_diff: MergeDiff,
     combined_all_paths: bool,
     abbrev_commit: bool,
     always_show_header: bool,
@@ -81,6 +88,14 @@ struct Cli {
 }
 
 impl Cli {
+    fn combine_merges(&self) -> bool {
+        matches!(self.merge_diff, MergeDiff::Combined | MergeDiff::DenseCombined)
+    }
+
+    fn dense_combined(&self) -> bool {
+        self.merge_diff == MergeDiff::DenseCombined
+    }
+
     fn new() -> Self {
         Self {
             diff: DiffOptions::new(),
@@ -90,9 +105,7 @@ impl Cli {
             pretty: None,
             stdin: false,
             merge_base: false,
-            show_merges: false,
-            combine_merges: false,
-            dense_combined: false,
+            merge_diff: MergeDiff::None,
             combined_all_paths: false,
             abbrev_commit: false,
             always_show_header: false,
@@ -256,8 +269,43 @@ fn parse_args(
                     }
                     "--combined-all-paths" => cli.combined_all_paths = true,
                     "--cc" => {
-                        cli.dense_combined = true;
-                        cli.combine_merges = true;
+                        cli.merge_diff = MergeDiff::DenseCombined;
+                        cli.combined_all_paths = false;
+                    }
+                    "--dd" => {
+                        cli.merge_diff = MergeDiff::FirstParent;
+                        cli.combined_all_paths = false;
+                    }
+                    "--no-diff-merges" => {
+                        cli.merge_diff = MergeDiff::None;
+                        cli.combined_all_paths = false;
+                    }
+                    "--remerge-diff" => {
+                        return Err(Error::unsupported("--remerge-diff"));
+                    }
+                    "--diff-merges" => {
+                        let Some(value) = value else {
+                            return Err(unknown_option("--diff-merges"));
+                        };
+                        cli.merge_diff = match value {
+                            b"off" | b"none" => MergeDiff::None,
+                            b"separate" => MergeDiff::Separate,
+                            b"1" | b"first-parent" => MergeDiff::FirstParent,
+                            b"c" | b"combined" => MergeDiff::Combined,
+                            b"cc" | b"dense-combined" => MergeDiff::DenseCombined,
+                            b"m" | b"on" => MergeDiff::Separate,
+                            b"r" | b"remerge" => {
+                                return Err(Error::unsupported("--diff-merges=remerge"));
+                            }
+                            other => {
+                                let mut text = b"fatal: invalid value for '--diff-merges': '"
+                                    .to_vec();
+                                text.extend_from_slice(other);
+                                text.extend_from_slice(b"'");
+                                return Err(Error::Fatal(text));
+                            }
+                        };
+                        cli.combined_all_paths = false;
                     }
                     "--graph" | "--no-graph" | "--all" | "--branches" | "--tags"
                     | "--remotes" | "--decorate" => {
@@ -299,11 +347,13 @@ fn parse_args(
                         at += 1;
                     }
                     'm' => {
-                        cli.show_merges = true;
+                        cli.merge_diff = MergeDiff::Separate;
+                        cli.combined_all_paths = false;
                         at += 1;
                     }
                     'c' => {
-                        cli.combine_merges = true;
+                        cli.merge_diff = MergeDiff::Combined;
+                        cli.combined_all_paths = false;
                         at += 1;
                     }
                     'v' => {
@@ -447,6 +497,25 @@ impl<'a> Runner<'a> {
         commit: &CommitData,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        self.show_commit_header_from(commit, None, out)
+    }
+
+    fn show_commit_header_from(
+        &mut self,
+        commit: &CommitData,
+        from: Option<&Oid>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.show_commit_header_with(commit, from, out, true)
+    }
+
+    fn show_commit_header_with(
+        &mut self,
+        commit: &CommitData,
+        from: Option<&Oid>,
+        out: &mut Vec<u8>,
+        log_flush: bool,
+    ) -> Result<()> {
         if self.cli.no_commit_id {
             return Ok(());
         }
@@ -458,6 +527,11 @@ impl<'a> Runner<'a> {
         };
         if !self.cli.verbose_header {
             out.extend_from_slice(&oid_text);
+            if let Some(parent) = from {
+                out.extend_from_slice(b" (from ");
+                out.extend_from_slice(&self.abbrev_oid(parent, abbrev_len)?);
+                out.push(b')');
+            }
             out.push(self.cli.diff.line_termination);
             return Ok(());
         }
@@ -465,6 +539,11 @@ impl<'a> Runner<'a> {
         match pretty {
             Pretty::Oneline => {
                 out.extend_from_slice(&oid_text);
+                if let Some(parent) = from {
+                    out.extend_from_slice(b" (from ");
+                    out.extend_from_slice(&self.abbrev_oid(parent, abbrev_len)?);
+                    out.push(b')');
+                }
                 out.push(b' ');
                 out.extend_from_slice(subject_of(&commit.commit.message));
                 out.push(self.cli.diff.line_termination);
@@ -472,6 +551,11 @@ impl<'a> Runner<'a> {
             Pretty::Medium => {
                 out.extend_from_slice(b"commit ");
                 out.extend_from_slice(&oid_text);
+                if let Some(parent) = from {
+                    out.extend_from_slice(b" (from ");
+                    out.extend_from_slice(&self.abbrev_oid(parent, abbrev_len)?);
+                    out.push(b')');
+                }
                 out.push(b'\n');
                 let author = author_name(&commit.commit.author);
                 out.extend_from_slice(b"Author: ");
@@ -503,7 +587,8 @@ impl<'a> Runner<'a> {
                 }
             }
         }
-        if self.cli.verbose_header
+        if log_flush
+            && self.cli.verbose_header
             && !matches!(self.cli.pretty, Some(Pretty::Oneline))
             && self.cli.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0
         {
@@ -544,23 +629,135 @@ impl<'a> Runner<'a> {
                 self.flush_pairs(&pairs, out)?;
             }
             _ => {
-                if self.cli.combine_merges {
-                    return Err(Error::unsupported("combined diff (-c/--cc)"));
+                if self.cli.combine_merges() {
+                    self.diff_combined(&commit, &parents, tree, out)?;
+                    return Ok(());
                 }
-                if self.cli.show_merges {
+                if matches!(self.cli.merge_diff, MergeDiff::Separate | MergeDiff::FirstParent) {
+                    let first_parent_only = self.cli.merge_diff == MergeDiff::FirstParent;
                     for parent in &parents {
                         let Some(parent_tree) = self.commit_tree(parent)? else { continue };
                         let pairs = self.build_pairs(Some(parent_tree), Some(tree))?;
-                        if pairs.is_empty() {
-                            continue;
+                        if !pairs.is_empty() {
+                            let shown =
+                                (!first_parent_only).then_some(parent);
+                            self.show_commit_header_from(&commit, shown, out)?;
+                            self.flush_pairs(&pairs, out)?;
                         }
-                        self.show_commit_header(&commit, out)?;
-                        self.flush_pairs(&pairs, out)?;
+                        if first_parent_only {
+                            break;
+                        }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Upstream `diff_tree_combined` over the parents of one merge commit.
+    fn diff_combined(
+        &mut self,
+        commit: &CommitData,
+        parents: &[Oid],
+        tree: Oid,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let num_parent = parents.len();
+        if num_parent == 0 {
+            return Ok(());
+        }
+        if self.cli.diff.pickaxe.is_some() {
+            return Err(Error::fatal(
+                "combined diff and '--ignore-matching-lines' cannot be used together",
+            ));
+        }
+        self.show_commit_header_with(commit, None, out, false)?;
+        if self.cli.verbose_header
+            && self.cli.diff.output_format != 0
+            && self.cli.diff.output_format != diff::DIFF_FORMAT_NO_OUTPUT
+            && !commit_format_is_empty(self.cli)
+        {
+            out.extend_from_slice(&self.cli.diff.line_prefix);
+            out.push(self.cli.diff.line_termination);
+        }
+        let output_format = self.cli.diff.output_format;
+        let recursive = self.cli.diff.recursive;
+        self.cli.diff.recursive = true;
+        let mut paths: Vec<diff::combine::CombinedPath> = Vec::new();
+        for (index, parent) in parents.iter().enumerate() {
+            let Some(parent_tree) = self.commit_tree(parent)? else { continue };
+            let stat_opt = output_format & diff::STAT_FORMAT_MASK;
+            if index == 0 && stat_opt != 0 {
+                self.cli.diff.output_format = stat_opt;
+            } else {
+                self.cli.diff.output_format = diff::DIFF_FORMAT_NO_OUTPUT;
+            }
+            let pairs = self.build_pairs(Some(parent_tree), Some(tree))?;
+            diff::combine::intersect_paths(
+                &mut paths,
+                &pairs,
+                index,
+                num_parent,
+                self.cli.combined_all_paths,
+                self.hash,
+            );
+            self.flush_pairs(&pairs, out)?;
+        }
+        self.cli.diff.output_format = output_format;
+        self.cli.diff.recursive = recursive;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut needsep = false;
+        if output_format & (diff::DIFF_FORMAT_RAW | diff::DIFF_FORMAT_NAME | diff::DIFF_FORMAT_NAME_STATUS)
+            != 0
+        {
+            let env = self.env();
+            let options: &diff::Options = &self.cli.diff;
+            diff::combine::show_raw(
+                &paths,
+                options,
+                &env,
+                self.cli.combined_all_paths,
+                out,
+            )?;
+            needsep = true;
+        } else if output_format & diff::STAT_FORMAT_MASK != 0 {
+            needsep = true;
+        }
+        if output_format & diff::DIFF_FORMAT_PATCH != 0 {
+            if needsep {
+                out.extend_from_slice(&self.cli.diff.line_prefix);
+                out.push(self.cli.diff.line_termination);
+            }
+            let env = self.env();
+            let options: &diff::Options = &self.cli.diff;
+            diff::combine::show_patch(
+                &paths,
+                options,
+                &env,
+                self.cli.dense_combined(),
+                self.cli.combined_all_paths,
+                out,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn env(&self) -> diff::DiffEnv<'_> {
+        let sources = Sources {
+            repository: Some(self.repository),
+            odb: Some(self.odb),
+            index: Some(&self.index),
+        };
+        diff::DiffEnv {
+            odb: self.odb,
+            config: &self.repository.config,
+            attributes: Some(&self.attributes),
+            sources,
+            quote_path: self.quote_path,
+            ellipsis: self.ellipsis,
+        }
     }
 }
 
@@ -703,6 +900,33 @@ fn expand_user_format(
     Ok(())
 }
 
+/// Upstream `userformat_find_requirements` for the notes placeholder.
+fn format_wants_notes(format: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < format.len() {
+        if format[at] != b'%' {
+            at += 1;
+            continue;
+        }
+        at += 1;
+        if format.get(at) == Some(&b'%') {
+            at += 1;
+            continue;
+        }
+        if matches!(format.get(at), Some(b'+' | b'-' | b' ')) {
+            at += 1;
+        }
+        if format.get(at) == Some(&b'N') {
+            return true;
+        }
+    }
+    false
+}
+
+fn commit_format_is_empty(cli: &Cli) -> bool {
+    matches!(&cli.pretty, Some(Pretty::User { format, .. }) if format.is_empty())
+}
+
 fn is_space_byte(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
@@ -744,11 +968,20 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     cli.diff.read_basic_config(&repository.config)?;
     parse_args(&mut cli, arguments, &names)?;
     if cli.diff.output_format == 0 {
-        cli.diff.output_format = if cli.dense_combined {
+        cli.diff.output_format = if cli.dense_combined() {
             diff::DIFF_FORMAT_PATCH
         } else {
             diff::DIFF_FORMAT_RAW
         };
+    }
+    if !cli.show_notes_given
+        && let Some(Pretty::User { format, .. }) = &cli.pretty
+        && format_wants_notes(format)
+    {
+        cli.show_notes = true;
+    }
+    if cli.combined_all_paths && !cli.combine_merges() {
+        return Err(Error::fatal("--combined-all-paths makes no sense without -c or --cc"));
     }
     if cli.stdin && cli.merge_base {
         return Err(Error::fatal("options '--stdin' and '--merge-base' cannot be used together"));
@@ -937,20 +1170,31 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                             }
                         }
                         _ => {
-                            if runner.cli.combine_merges {
-                                return Err(Error::unsupported("combined diff (-c/--cc)"));
-                            }
-                            if runner.cli.show_merges {
+                            if runner.cli.combine_merges() {
+                                runner.diff_combined(&commit_data, &parents, tree, &mut line_out)?;
+                            } else if matches!(
+                                runner.cli.merge_diff,
+                                MergeDiff::Separate | MergeDiff::FirstParent
+                            ) {
+                                let first_parent_only =
+                                    runner.cli.merge_diff == MergeDiff::FirstParent;
                                 for parent in &parents {
                                     let Some(parent_tree) = runner.commit_tree(parent)? else {
                                         continue;
                                     };
                                     let pairs = runner.build_pairs(Some(parent_tree), Some(tree))?;
-                                    if pairs.is_empty() {
-                                        continue;
+                                    if !pairs.is_empty() {
+                                        let shown = (!first_parent_only).then_some(parent);
+                                        runner.show_commit_header_from(
+                                            &commit_data,
+                                            shown,
+                                            &mut line_out,
+                                        )?;
+                                        runner.flush_pairs(&pairs, &mut line_out)?;
                                     }
-                                    runner.show_commit_header(&commit_data, &mut line_out)?;
-                                    runner.flush_pairs(&pairs, &mut line_out)?;
+                                    if first_parent_only {
+                                        break;
+                                    }
                                 }
                             }
                         }
