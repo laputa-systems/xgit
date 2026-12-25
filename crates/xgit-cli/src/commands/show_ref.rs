@@ -441,7 +441,6 @@ fn patterns(
     Ok(if found == 0 { 1 } else { 0 })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn consider_reference(
     context: &mut Context<'_>,
     odb: &Odb,
@@ -454,7 +453,7 @@ fn consider_reference(
     consider(context, odb, show, patterns, show_head, found, &reference.name, &reference.oid, reference.peeled)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 fn consider(
     context: &mut Context<'_>,
     odb: &Odb,

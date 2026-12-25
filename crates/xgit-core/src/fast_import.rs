@@ -13,6 +13,7 @@ mod store;
 mod tree;
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -76,6 +77,14 @@ pub struct FastImportContext<'a> {
     pub input: &'a mut dyn Read,
     pub output: &'a mut dyn Write,
     pub error_output: &'a mut dyn Write,
+}
+
+impl fmt::Debug for FastImportContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastImportContext")
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
 }
 
 pub type Arguments<'a> = dyn FnMut(&mut Options) -> Result<()> + 'a;
