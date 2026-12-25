@@ -305,6 +305,7 @@ impl Expander<'_, '_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_entries(
     environment: &Environment,
     repository: &Repository,

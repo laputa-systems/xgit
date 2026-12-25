@@ -318,10 +318,7 @@ fn print_columns(
             let max = len.iter().copied().max().unwrap_or(0);
             let initial_width = max + opts.padding;
             let available = opts.width.saturating_sub(opts.indent.len());
-            let mut cols = if initial_width == 0 { 1 } else { available / initial_width };
-            if cols == 0 {
-                cols = 1;
-            }
+            let cols = available.checked_div(initial_width).unwrap_or(0).max(1);
             let rows = list.len().div_ceil(cols);
             let mut table = Table {
                 list,
@@ -416,6 +413,7 @@ struct Ui<'a> {
     input: &'a mut dyn BufRead,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn main_loop(
     del_list: Vec<Vec<u8>>,
     settings: &Settings,
