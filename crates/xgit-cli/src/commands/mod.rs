@@ -32,6 +32,7 @@ mod unpack_file;
 mod unpack_objects;
 mod var;
 mod url_parse;
+mod verify_pack;
 mod version;
 mod write_tree;
 
@@ -66,6 +67,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-objects", unpack_objects::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
+    ("verify-pack", verify_pack::run),
     ("version", version::run),
     ("write-tree", write_tree::run),
 ];
