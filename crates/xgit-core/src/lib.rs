@@ -79,6 +79,7 @@ pub mod tree;
 pub mod unpack_trees;
 pub mod system;
 pub mod tempfile;
+pub mod trace;
 pub mod trace2;
 pub mod transport;
 pub mod url;
