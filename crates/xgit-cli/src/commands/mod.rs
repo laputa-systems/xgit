@@ -36,6 +36,7 @@ mod prune_packed;
 mod read_tree;
 mod sh_i18n_envsubst;
 mod show_index;
+mod show_ref;
 mod stripspace;
 mod symbolic_ref;
 mod update_index;
@@ -84,6 +85,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("read-tree", read_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
+    ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
     ("update-index", update_index::run),
