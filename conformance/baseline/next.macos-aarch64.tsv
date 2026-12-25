@@ -1,0 +1,892 @@
+# script	seconds	plan	required	skipped-by-oracle	invokes	calls-to-excluded-commands
+t0000-basic	103	95	1-95	-	commit-tree config diff-files init ls-files ls-tree read-tree rev-parse show update-index version write-tree
+t0001-init	54	131	1-47,50-64,68-71,73-76,78-93,98-109,111-114,117-131	48-49,65-67,72,77,94-97,110,115-116	add branch cat-file clone commit config hash-object init maintenance reset rev-parse symbolic-ref tag upload-pack version worktree
+t0002-gitfile	3	14	1-14	-	add cat-file commit commit-tree config hash-object init ls-files ls-remote maintenance reset rev-list rev-parse tag update-index update-ref upload-pack version worktree write-tree
+t0003-attributes	13	55	1-42,44-45,48-55	43,46-47	add check-attr checkout clone commit config grep hash-object init maintenance rev-parse tag update-index upload-pack version
+t0004-unwritable	2	9	1-9	-	add commit config init maintenance update-index version write-tree
+t0005-signals	1	5	1-5	-	add config diff init version
+t0006-date	8	151	1-151	-	config init reflog version
+t0007-git-var	6	45	1-2,4-16,18-41,43-45	3,17,42	config init symbolic-ref var version
+t0008-ignores	34	398	1-397	398	add check-ignore commit config init ls-files maintenance status version
+t0009-git-dir-validation	1	6	1-6	-	add commit config init maintenance rev-parse tag version
+t0010-racy-git	7	10	1-10	-	config diff-files init update-index version
+t0012-help	14	198	1-198	-	add am annotate apply archive backfill bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-cache credential-cache--daemon credential-store describe diagnose diff diff-files diff-index diff-pairs diff-tree difftool fast-export fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch format-rev fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep hash-object help history hook index-pack init init-db interpret-trailers last-modified log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id pickaxe prune prune-packed pull push range-diff read-tree rebase receive-pack reflog refs remote remote-ext remote-fd repack replace replay repo rerere reset restore rev-list rev-parse revert rm send-pack sh-i18n--envsubst shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-commit verify-pack verify-tag version web--browse worktree write-tree
+t0013-sha1dc	0	1	1	-	config init version
+t0014-alias	4	24	1-4,6-8,10-24	5,9	check-ref-format checkout-index config diagnose fast-import grep help init interpret-trailers prune rev-list status version	diagnose=10 interpret-trailers=10
+t0017-env-helper	2	5	1-5	-	config init version
+t0018-advice	1	6	1-6	-	config init status version
+t0020-crlf	7	38	1-38	-	add apply checkout checkout-index commit config diff diff-files diff-index hash-object init maintenance read-tree reset rev-parse rm status tag update-index version
+t0021-conversion	28	43	1-11,13-34,36,40,43	12,35,37-39,41-42	add archive branch cat-file checkout checkout-index clone commit config diff diff-tree hash-object init maintenance merge read-tree rebase reset rev-parse sh-i18n--envsubst show submodule submodule--helper tag update-index update-ref upload-pack version
+t0022-crlf-rename	1	2	1-2	-	add commit config diff-tree init maintenance version
+t0023-crlf-am	1	2	1-2	-	add am commit config diff-files init mailsplit maintenance version
+t0024-crlf-archive	1	3	1-3	-	add archive commit config init maintenance version
+t0025-crlf-renormalize	1	3	1-3	-	add commit config init ls-files maintenance reset version
+t0026-eol-config	1	6	1-5	6	add commit config diff init maintenance read-tree rev-parse version
+t0027-auto-crlf	137	1872	1-1872	-	add checkout commit config init ls-files maintenance reset version
+t0028-working-tree-encoding	8	22	1-22	-	add cat-file checkout commit commit-tree config diff hash-object init ls-files maintenance reset rev-parse update-index update-ref version write-tree
+t0029-core-unsetenvvars	0	0	-	-	config init version
+t0030-stripspace	8	30	1-30	-	config init rev-parse stripspace version
+t0031-lockfile-pid	1	7	1-7	-	add config init version
+t0033-safe-directory	8	22	1-22	-	add clone commit config for-each-ref init maintenance status tag upload-pack version
+t0034-root-safe-directory	1	0	-	-	config init version
+t0035-safe-bare-repository	5	14	1,3-14	2	add checkout clone commit config init maintenance pack-objects push receive-pack reset rev-list rev-parse sh-i18n--envsubst submodule submodule--helper symbolic-ref tag unpack-objects upload-pack version worktree
+t0041-usage	3	17	1-17	-	add branch commit config for-each-ref init maintenance tag version
+t0050-filesystem	4	13	1,3,5-8,10,13	2,4	add cat-file checkout commit config init ls-files maintenance merge mv reset tag version
+t0055-beyond-symlinks	1	3	1-3	-	add config init ls-files update-index version
+t0056-git-C	2	11	1-11	-	add commit config init log maintenance rev-parse status version
+t0060-path-utils	17	220	1-75,79-80,82-113,116-215	76-78,81,114-115,216-220	config init rev-parse version
+t0061-run-command	4	24	2-22	1,23-24	config init version
+t0062-revision-walking	1	2	1-2	-	add commit config init maintenance version
+t0068-for-each-repo	3	5	1-5	-	branch checkout commit config for-each-repo init log maintenance reset symbolic-ref version worktree
+t0070-fundamental	2	11	1-11	-	commit config init maintenance version
+t0081-find-pack	3	4	1-4	-	add commit config init maintenance pack-objects repack rev-parse tag version
+t0090-cache-tree	13	24	1-24	-	add apply checkout clean commit commit-graph config diff-files fsck init ls-tree maintenance merge multi-pack-index read-tree refs reset rm stash status tag update-index version write-tree
+t0093-verify-cache-df-gap	1	3	1-3	-	add commit config init maintenance rev-parse tag version write-tree
+t0100-previous	3	6	1-6	-	add branch cat-file checkout commit config init log maintenance merge reflog reset rev-parse stash symbolic-ref tag version
+t0101-at-syntax	1	8	1-8	-	add commit config init log maintenance tag version
+t0210-trace2-normal	3	14	1-14	-	clone config init upload-pack version
+t0211-trace2-perf	6	17	1-17	-	clone config http-fetch init remote-http upload-pack version	http-fetch=14
+t0212-trace2-event	2	11	1-11	-	config init version
+t0213-trace2-ancestry	1	5	1-5	-	config init version
+t0300-credentials	16	56	1-56	-	config credential init version
+t0302-credential-store	20	68	1-68	-	config credential credential-store init version
+t0303-credential-external	7	23	1-23	-	config credential credential-store init version
+t0410-partial-clone	56	41	1-2,5-36,40-41	3-4,37-39	add branch cat-file checkout cherry-pick clone commit commit-graph commit-tree config fetch fsck gc grep hash-object index-pack init log maintenance multi-pack-index mv pack-objects pack-refs prune push receive-pack reflog refs remote remote-http repack rerere reset rev-list rev-parse rm sh-i18n--envsubst submodule submodule--helper tag unpack-objects upload-pack verify-pack version worktree
+t0411-clone-from-partial	2	7	1-7	-	add clone commit config fetch index-pack init maintenance pack-objects tag upload-pack version
+t0500-progress-display	3	16	1-16	-	config init version
+t0600-reffiles-backend	17	36	1-18,20-29,31-33,35-36	19,30,34	add branch checkout commit config for-each-ref init log maintenance pack-refs reflog refs reset rev-parse show-ref symbolic-ref tag update-ref version worktree
+t0601-reffiles-pack-refs	20	47	1-47	-	add branch checkout commit config for-each-ref hash-object init maintenance pack-refs prune reflog reset rev-parse show-ref tag update-index update-ref version worktree
+t0602-reffiles-fsck	29	25	1-25	-	add branch checkout commit commit-graph config fsck init maintenance multi-pack-index pack-refs refs reset rev-parse tag update-ref version worktree
+t0610-reftable-basics	64	92	1-92	-	add branch cat-file checkout cherry-pick clone commit config fetch for-each-ref gc hash-object init log maintenance notes pack-objects pack-refs prune rebase reflog repack rerere reset rev-list rev-parse show show-ref stash switch symbolic-ref tag unpack-objects update-index update-ref upload-pack version worktree
+t0611-reftable-httpd	3	1	1	-	add commit config init ls-remote maintenance remote-http tag version
+t0613-reftable-write-options	8	12	1-12	-	add commit config init maintenance pack-refs refs tag update-ref version
+t0614-reftable-fsck	5	7	1-7	-	add branch commit config init maintenance refs reset rev-parse symbolic-ref tag update-ref version worktree
+t1000-read-tree-m-3way	24	83	1-83	-	checkout-index config init ls-files read-tree update-index version write-tree
+t1001-read-tree-m-2way	20	29	1-29	-	add branch checkout-index commit config diff diff-files diff-tree init ls-files ls-tree maintenance read-tree update-index version write-tree
+t1002-read-tree-m-u-2way	23	22	1-22	-	config diff diff-files diff-tree init ls-files ls-tree read-tree update-index version write-tree
+t1003-read-tree-prefix	2	3	1-3	-	config init ls-files read-tree rm update-index version write-tree
+t1004-read-tree-m-u-wf	10	17	1-17	-	add branch checkout checkout-index commit config diff-files diff-index init ls-files maintenance merge-index merge-one-file merge-recursive merge-resolve read-tree reset rev-parse sh-i18n--envsubst tag update-index version write-tree
+t1005-read-tree-reset	6	7	1-7	-	add checkout commit config diff-files init ls-files maintenance read-tree reset rev-parse update-index version
+t1006-cat-file	52	424	1-126,128-159,161-424	-	add branch cat-file clone commit commit-graph commit-tree config fsck hash-object init maintenance mktree multi-pack-index pack-objects refs repack replace rev-list rev-parse show-index tag update-index upload-pack version write-tree
+t1007-hash-object	6	44	1-40	41-44	cat-file config hash-object init version
+t1008-read-tree-overlay	2	2	1-2	-	add checkout commit config init ls-files maintenance read-tree tag version
+t1009-read-tree-new-index	1	3	1-3	-	add commit config init maintenance read-tree version
+t1010-mktree	5	9	1-9	-	add cat-file commit config hash-object init ls-tree maintenance mktree multi-pack-index pack-objects prune-packed rev-parse tag update-index version write-tree
+t1011-read-tree-sparse-checkout	12	23	1-23	-	add checkout commit config diff diff-files hash-object init ls-files maintenance read-tree reset rm tag version
+t1012-read-tree-df	9	5	1-5	-	checkout-index clean config diff-files init ls-files read-tree tag update-index version write-tree
+t1013-read-tree-submodule	195	68	1-8,10-15,18-28,30-48,51-60,65-68	-	add branch checkout clone commit config diff diff-files diff-index fetch init maintenance pack-objects push read-tree receive-pack rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref unpack-objects update-index update-ref upload-pack version
+t1014-read-tree-confusing	5	28	1-28	-	add commit config init maintenance mktree read-tree rev-parse version
+t1015-read-index-unmerged	5	6	1-6	-	add am apply checkout clean commit config format-patch init ls-files mailsplit maintenance merge read-tree reset rm stash version
+t1016-compatObjectFormat	24	205	1-4,7,12-16,19,24-54,65-94,105-144,205	5-6,8-11,17-18,20-23,55-64,95-104,145-204	add cat-file checkout commit config hash-object init maintenance rev-parse tag update-index version
+t1017-cat-file-remote-object-info	19	35	1-35	-	cat-file clone commit-tree config daemon hash-object init remote-http rev-parse update-index upload-pack version write-tree
+t1020-subdirectory	6	15	1-15	-	cat-file checkout checkout-index clone commit config diff diff-files init ls-files maintenance read-tree show status update-index upload-pack version write-tree
+t1022-read-tree-partial-clone	2	1	1	-	add clone commit config fetch index-pack init maintenance pack-objects read-tree rev-parse upload-pack version
+t1050-large	6	30	1-30	-	add archive cat-file checkout clone commit commit-graph config diff fsck hash-object index-pack init maintenance multi-pack-index pack-objects refs repack rev-list rev-parse show show-index tag unpack-objects update-index upload-pack version
+t1051-large-conversion	3	12	1-10	11-12	add cat-file checkout config init read-tree version
+t1060-object-corruption	6	18	1-13,15-18	-	add cat-file checkout clone commit commit-tree config fetch hash-object index-pack init maintenance pack-objects read-tree rev-list rev-parse tag upload-pack version write-tree
+t1090-sparse-checkout-scope	4	7	1-7	-	add checkout checkout-index clone commit config fetch hash-object index-pack init ls-files maintenance merge pack-objects rev-list sparse-checkout upload-pack version
+t1091-sparse-checkout-builtin	26	77	1-32,34-49,51-77	50	add branch checkout clean clone commit commit-tree config index-pack init ls-files ls-tree maintenance merge mktree pack-objects read-tree reset rev-list rev-parse sh-i18n--envsubst sparse-checkout stash status submodule submodule--helper switch tag update-index upload-pack version worktree
+t1092-sparse-checkout-compatibility	502	117	1-89,91-102,104-117	-	add am apply blame branch cat-file check-attr checkout checkout-index cherry-pick clean clone commit config describe diff diff-files diff-index diff-tree fetch format-patch grep init log ls-files mailsplit maintenance merge merge-ours mv notes pull read-tree rebase remote reset restore rev-list rev-parse rm sh-i18n--envsubst show sparse-checkout stash status submodule submodule--helper switch tag update-index upload-pack version worktree write-tree
+t1100-commit-tree-options	1	5	1-5	-	cat-file commit-tree config init version write-tree
+t1300-config	86	527	1-128,130-389,391-527	129,390	add commit config hash-object init maintenance merge reset rev-parse status symbolic-ref tag version worktree
+t1301-shared-repo	6	24	1-24	-	add clone commit config init maintenance pack-objects repack tag update-server-info upload-pack version
+t1302-repo-version	4	18	1-18	-	add apply commit config gc init maintenance pack-objects pack-refs prune reflog repack rerere rev-parse tag version worktree
+t1303-wacky-config	3	11	1-11	-	config init version
+t1304-default-acl	1	4	1	2-4	config init version
+t1305-config-include	10	47	1-40,42-47	41	add branch checkout commit config hash-object init maintenance reset switch tag var version worktree
+t1306-xdg-files	3	21	1-21	-	add check-attr config init ls-files read-tree version
+t1307-config-blob	3	16	1-16	-	add commit config init maintenance tag version
+t1308-config-set	5	39	1-39	-	config init version
+t1309-early-config	2	10	1-6,9-10	-	config help init version
+t1310-config-default	1	5	1-5	-	config init version
+t1311-config-optional	1	3	1-3	-	config init version
+t1350-config-hooks-path	3	4	1-4	-	add clone commit config init maintenance rev-parse tag upload-pack version
+t1400-update-ref	114	316	1-30,32-247,249-306,308-312,315-316	31,248,307,313-314	add branch cat-file checkout commit commit-tree config for-each-ref init maintenance pack-refs reflog reset rev-parse show-ref symbolic-ref tag update-ref version worktree write-tree
+t1401-symbolic-ref	7	27	1-27	-	add checkout commit commit-tree config init log maintenance pack-refs rev-parse symbolic-ref tag update-ref version write-tree
+t1402-check-ref-format	9	109	1-109	-	check-ref-format checkout commit-tree config init update-ref version write-tree
+t1403-show-ref	7	12	1-12	-	add branch checkout commit config init maintenance rev-parse show-ref tag update-ref version
+t1404-update-ref-errors	11	38	1-38	-	commit config for-each-ref init maintenance pack-refs rev-parse symbolic-ref update-ref version
+t1405-main-ref-store	4	16	1-16	-	add checkout commit config init maintenance reflog rev-parse symbolic-ref tag version
+t1406-submodule-ref-store	2	15	1-15	-	add checkout commit config init maintenance rev-parse tag version
+t1407-worktree-ref-store	2	4	1-4	-	add branch commit config init maintenance reset rev-parse symbolic-ref tag version worktree
+t1408-packed-refs	2	3	1-3	-	add branch checkout commit config describe for-each-ref init maintenance pack-refs prune reflog rev-parse tag update-ref version
+t1409-avoid-packing-refs	1	0	-	-	config init version
+t1410-reflog	37	47	1-28,30-47	-	add branch cat-file checkout commit commit-graph config fast-import fsck init log maintenance multi-pack-index pack-refs prune reflog refs reset rev-list rev-parse symbolic-ref tag unpack-objects update-index update-ref version worktree
+t1411-reflog-show	3	17	1-17	-	add branch commit config init log maintenance reflog rev-parse tag update-ref version
+t1412-reflog-loop	2	3	1-3	-	add checkout commit config init log maintenance reset tag version
+t1413-reflog-detach	3	7	1-7	-	branch checkout commit config init log maintenance rev-parse version
+t1414-reflog-walk	6	12	1-12	-	add checkout commit config init log maintenance merge reflog rev-list rev-parse stash tag update-ref version
+t1415-worktree-refs	9	10	1-10	-	add branch checkout commit config for-each-ref init maintenance reflog reset rev-parse tag update-ref version worktree
+t1416-ref-transaction-hooks	10	10	1-10	-	add commit config init maintenance pack-objects push receive-pack reset rev-list rev-parse symbolic-ref tag unpack-objects update-ref version
+t1417-reflog-updateref	7	21	1-21	-	add commit config init maintenance reflog reset rev-parse tag version
+t1418-reflog-exists	5	6	1-6	-	add commit config init maintenance reflog tag version
+t1419-exclude-refs	7	13	1-13	-	add commit config for-each-ref init maintenance pack-refs rev-parse update-ref version
+t1420-lost-found	4	2	1-2	-	add commit commit-graph config fsck init maintenance multi-pack-index refs reset rev-parse version
+t1421-reflog-write	12	10	1-10	-	add commit config init maintenance reflog rev-parse tag version
+t1422-show-ref-exists	5	13	1-13	-	add branch checkout commit config init maintenance rev-parse show-ref symbolic-ref tag update-ref version
+t1423-ref-backend	49	39	1-39	-	add clone commit config for-each-ref init maintenance refs reset rev-parse tag upload-pack version worktree
+t1430-bad-ref-name	15	42	1-11,13,15-42	-	add branch checkout commit config fast-import for-each-ref init maintenance push rev-parse show-ref tag update-ref version
+t1450-fsck	51	98	1-6,8,11-98	7,9-10	add branch cat-file checkout commit commit-graph commit-tree config fsck hash-object index-pack init maintenance mktree multi-pack-index pack-objects read-tree reflog refs repack reset rev-list rev-parse rm symbolic-ref tag update-index update-ref verify-pack version worktree write-tree
+t1451-fsck-buffer	6	72	1-72	-	commit config hash-object init maintenance rev-parse version
+t1460-refs-migrate	47	37	1-37	-	add branch clone commit config for-each-ref init log maintenance pack-refs reflog refs reset rev-parse stash symbolic-ref tag update-index update-ref upload-pack version worktree
+t1461-refs-list	50	429	1-246,248-293,322,330,338-403,407,411,413-418,420,423	247,294-321,323-329,331-337,404-406,408-410,412,419,421-422,424-429	add branch cat-file checkout commit config describe for-each-ref hash-object init maintenance mktag refs remote reset rev-parse symbolic-ref tag update-ref version
+t1462-refs-exists	3	13	1-13	-	add branch checkout commit config init maintenance refs rev-parse symbolic-ref tag update-ref version
+t1463-refs-optimize	17	47	1-47	-	add branch checkout commit config for-each-ref hash-object init maintenance pack-refs prune reflog refs reset rev-parse show-ref tag update-index update-ref version worktree
+t1464-refs-delete	11	11	1-11	-	add commit config init maintenance refs rev-parse symbolic-ref tag update-ref version
+t1465-refs-update	16	20	1-20	-	add commit config init maintenance reflog refs rev-parse symbolic-ref tag version
+t1466-refs-create	9	12	1-12	-	add commit config init maintenance reflog refs rev-parse symbolic-ref tag version
+t1467-refs-rename	9	11	1-11	-	add commit config init maintenance reflog refs rev-parse symbolic-ref tag version
+t1500-rev-parse	19	84	1-84	-	add bisect checkout clone commit config fast-import index-pack init ls-files maintenance merge pack-objects reset rev-list rev-parse sh-i18n--envsubst stash submodule submodule--helper tag update-ref upload-pack version worktree
+t1501-work-tree	8	39	1-39	-	add commit config diff diff-files diff-index grep hash-object init log ls-files maintenance reset rev-parse version
+t1502-rev-parse-parseopt	2	37	1-37	-	config init rev-parse version
+t1503-rev-parse-verify	4	12	1-12	-	add commit config init maintenance reflog rev-parse update-ref version
+t1504-ceiling-dirs	3	44	1-44	-	config init rev-parse version
+t1505-rev-parse-last	2	7	1-7	-	add branch checkout commit config init maintenance merge rev-parse stash version
+t1506-rev-parse-diagnosis	5	30	1-30	-	add commit config init maintenance rev-parse show-ref tag update-ref version
+t1507-rev-parse-upstream	7	29	1-29	-	add branch checkout clone commit config fetch for-each-ref hash-object init log maintenance merge merge-ours pack-objects pull remote rev-list rev-parse show stash symbolic-ref tag unpack-objects upload-pack version
+t1508-at-combinations	5	35	1-35	-	add branch cat-file checkout commit config init log maintenance reflog rev-parse tag version
+t1509-root-work-tree	1	0	-	-	config init version
+t1510-repo-setup	49	109	1-109	-	config init status symbolic-ref version
+t1511-rev-parse-caret	4	17	1-17	-	add branch checkout commit config hash-object init maintenance rev-parse tag version write-tree
+t1512-rev-parse-disambiguation	2	3	1-3	-	config hash-object init rev-parse version
+t1513-rev-parse-prefix	2	11	1-11	-	add commit config init maintenance rev-parse version
+t1514-rev-parse-push	6	11	1-11	-	add branch checkout commit config init maintenance pack-objects push receive-pack remote rev-list rev-parse tag unpack-objects version
+t1515-rev-parse-outside-repo	2	4	1-4	-	config init rev-parse version
+t1517-outside-repo	37	364	1-19,24-79,96-103,106-111,116-123,126,130-133,138-139,142-145,152-157,164-169,172-188,190,192-200,202,204,206,210-218,222-226,232-241,246-251,254-257,266-269,272-283,292-293,298-299,302-309,312-317,328-329,332-339,346-348,350-352,358,360-364	354-357	add am annotate apply archimport archive backfill bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-cache credential-cache--daemon credential-store cvsexportcommit cvsimport cvsserver daemon describe diagnose diff diff-files diff-index diff-pairs diff-tree difftool difftool--helper fast-export fast-import fetch fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo format-patch format-rev fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep hash-object help history hook http-backend http-fetch http-push imap-send index-pack init init-db instaweb interpret-trailers last-modified log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree mergetool mktag mktree multi-pack-index mv name-rev notes p4 pack-objects pack-refs patch-id pickaxe prune prune-packed pull push quiltimport range-diff read-tree rebase receive-pack reflog refs remote remote-ext remote-fd remote-ftp remote-ftps remote-http remote-https repack replace replay repo request-pull rerere reset restore rev-list rev-parse revert rm send-email send-pack sh-i18n--envsubst shell shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-commit verify-pack verify-tag version web--browse worktree write-tree	imap-send=6
+t1600-index	7	18	1-11,18	12-17	add checkout clone commit commit-graph config fsck init maintenance multi-pack-index refs rev-parse sh-i18n--envsubst status submodule submodule--helper tag update-index upload-pack version
+t1601-index-bogus	1	4	1-4	-	config init mktree read-tree version write-tree
+t1700-split-index	15	29	1-29	-	add checkout commit commit-tree config hash-object init ls-files ls-tree maintenance merge mktree reset rev-parse stash status tag update-index update-ref version
+t1701-racy-split-index	29	31	1-31	-	add commit config diff-index init maintenance read-tree update-index version
+t1800-hook	76	96	1-23,27-96	24-26	add am bugreport checkout commit config format-patch hash-object hook init mailsplit maintenance merge notes pack-objects push rebase receive-pack remote rev-list rev-parse stash tag unpack-objects update-index version	bugreport=41-42
+t1900-repo-info	8	62	1-62	-	add checkout clone commit config index-pack init ls-files maintenance pack-objects repo rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version
+t1901-repo-structure	1	5	1,4-5	2-3	add commit config init maintenance repo tag version
+t2000-conflict-when-checking-files-out	2	6	1-6	-	checkout-index config init read-tree update-index version write-tree
+t2002-checkout-cache-u	1	3	1-3	-	checkout-index config diff-files init read-tree update-index version write-tree
+t2003-checkout-cache-mkdir	1	10	1-10	-	checkout-index config init update-index version
+t2004-checkout-cache-temp	2	23	1-23	-	checkout-index config init read-tree update-index version write-tree
+t2005-checkout-index-symlinks	0	3	1-3	-	checkout-index config hash-object init update-index version
+t2006-checkout-index-basic	3	9	1-9	-	add checkout-index commit config hash-object init maintenance reset rev-parse sh-i18n--envsubst submodule submodule--helper tag update-index version
+t2007-checkout-symlink	2	4	1-4	-	add branch checkout commit config init maintenance rm update-index version
+t2008-checkout-subdir	2	9	1-9	-	add checkout commit config init maintenance version
+t2009-checkout-statinfo	2	3	1-3	-	branch checkout commit config diff-files init maintenance reset update-index version
+t2010-checkout-ambiguous	2	10	1-10	-	add branch checkout commit config diff hash-object init maintenance symbolic-ref version
+t2011-checkout-invalid-head	1	10	1-2,5-10	3-4	add checkout commit config init maintenance pack-refs symbolic-ref update-ref version
+t2012-checkout-last	9	22	1-22	-	add branch checkout commit config init maintenance rebase reflog rev-parse symbolic-ref tag version
+t2013-checkout-submodule	162	74	1-14,16-21,24-34,36-54,57-66,71-74	-	add branch checkout clone commit config diff diff-files diff-index fetch init maintenance pack-objects push read-tree receive-pack reset rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref tag unpack-objects update-index update-ref upload-pack version
+t2014-checkout-switch	1	4	1-4	-	add checkout commit config diff init maintenance version
+t2015-checkout-unborn	2	6	1-6	-	add checkout commit config fetch init maintenance pack-objects rev-list show show-ref symbolic-ref unpack-objects upload-pack version
+t2016-checkout-patch	7	19	1-19	-	add apply checkout commit config diff-files diff-index init maintenance reset rev-parse show tag version
+t2017-checkout-orphan	4	13	1-13	-	add checkout commit config diff-index diff-tree init maintenance reset rev-parse symbolic-ref version
+t2018-checkout-branch	8	25	1-25	-	add branch checkout clone commit config describe diff init maintenance reset rev-parse symbolic-ref tag upload-pack version
+t2019-checkout-ambiguous-ref	2	9	1-9	-	add branch checkout commit config init maintenance symbolic-ref tag version
+t2020-checkout-detach	10	26	1-26	-	add branch checkout commit config diff init maintenance rev-parse symbolic-ref tag version
+t2021-checkout-overwrite	3	10	1-10	-	add checkout commit config init maintenance rm tag update-index version
+t2022-checkout-paths	3	5	1-5	-	add checkout commit config diff hash-object init ls-files maintenance mv reset rm update-index version
+t2023-checkout-m	5	5	1-5	-	add branch checkout commit config hash-object init maintenance merge rev-parse stash status tag update-index version
+t2024-checkout-dwim	16	23	1-23	-	add branch checkout commit config diff-files fetch init maintenance pack-objects remote rev-list rev-parse status symbolic-ref tag unpack-objects update-ref upload-pack version
+t2025-checkout-no-overlay	3	6	1-6	-	add checkout commit config init maintenance reset rev-parse rm tag update-index version
+t2026-checkout-pathspec-file	4	11	1-11	-	add checkout commit config init maintenance reset status tag version
+t2027-checkout-track	4	6	1-6	-	add branch checkout commit config diff fetch init maintenance pack-objects push receive-pack remote rev-list rev-parse switch symbolic-ref tag unpack-objects update-ref upload-pack version
+t2030-unresolve-info	17	14	1-14	-	add branch cat-file checkout commit commit-graph config diff fsck gc hash-object init ls-files maintenance merge multi-pack-index pack-objects pack-refs prune prune-packed reflog refs repack rerere reset rev-parse rm stash tag update-index version worktree
+t2050-git-dir-relative	2	4	1-4	-	add commit config init maintenance version
+t2060-switch	9	17	1-17	-	add bisect branch cat-file checkout commit config diff init ls-files maintenance remote reset rev-parse status switch symbolic-ref tag update-ref version worktree
+t2070-restore	7	15	1-15	-	add cat-file commit config diff hash-object init maintenance merge reset restore rev-parse rm show stash switch tag update-index update-ref version
+t2071-restore-patch	7	15	1-15	-	add apply commit config diff-files diff-index init maintenance restore rev-parse show tag version
+t2072-restore-pathspec-file	5	12	1-12	-	add commit config init maintenance reset restore status tag version
+t2080-parallel-checkout-basics	30	11	1-11	-	add checkout checkout--worker clone commit config diff diff-index init maintenance read-tree rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper tag update-index update-ref upload-pack version
+t2081-parallel-checkout-collisions	6	6	1-6	-	add checkout checkout--worker clone commit config hash-object init maintenance reset rm tag update-index upload-pack version
+t2082-parallel-checkout-attributes	8	5	1-5	-	add cat-file checkout checkout--worker commit config diff-index init maintenance reset status version
+t2100-update-cache-badpath	2	5	1-5	-	config init update-index version
+t2101-update-index-reupdate	3	7	1-7	-	commit config hash-object init ls-files maintenance update-index version
+t2102-update-index-symlinks	1	3	1-3	-	config hash-object init ls-files update-index version
+t2103-update-index-ignore-missing	4	5	1-5	-	add commit config diff-files init ls-files maintenance reset rm tag update-index version
+t2104-update-index-skip-worktree	2	7	1-7	-	add config init ls-files update-index version
+t2105-update-index-gitfile	2	4	1-4	-	add commit config init maintenance tag update-index version
+t2106-update-index-assume-unchanged	2	2	1-2	-	add branch checkout commit config init maintenance reset update-index version
+t2107-update-index-basic	4	10	1-10	-	add commit config hash-object init ls-files maintenance reset rev-parse rm tag update-index version
+t2108-update-index-refresh-racy	5	6	1-6	-	add commit config init maintenance update-index version
+t2200-add-update	13	20	1-20	-	add checkout commit config count-objects diff diff-files hash-object init ls-files ls-tree maintenance merge reset rm stash symbolic-ref tag update-index version write-tree
+t2201-add-update-typechange	3	6	1-6	-	add commit config diff-files diff-index hash-object init ls-files ls-tree maintenance read-tree rev-parse version
+t2202-add-addremove	2	3	1-3	-	add commit config diff-index init ls-files maintenance reset update-index version
+t2203-add-intent	7	19	1-19	-	add apply commit config diff diff-files hash-object init ls-files ls-tree maintenance mv reset rev-parse rm status tag version write-tree
+t2204-add-ignored	3	47	1-47	-	add config init ls-files version
+t2205-add-worktree-config	2	13	1-13	-	add config init ls-files version
+t2206-add-submodule-ignored	3	8	1-8	-	add checkout clone commit config init log maintenance reset restore rev-parse sh-i18n--envsubst status submodule submodule--helper tag upload-pack version
+t2207-add-resolved	2	7	1-7	-	add branch checkout commit config diff init ls-files maintenance merge reset stash update-index version
+t2300-cd-to-toplevel	2	5	1-5	-	config init rev-parse sh-i18n--envsubst version
+t2400-worktree-add	145	237	1-237	-	add bisect branch checkout clone commit commit-graph config fetch fsck init log maintenance multi-pack-index pack-objects rebase refs remote reset rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper switch symbolic-ref tag unpack-objects upload-pack version worktree
+t2401-worktree-prune	3	13	1-13	-	add branch commit config init maintenance reset tag version worktree
+t2402-worktree-list	10	27	1-27	-	add branch commit config init maintenance pack-objects push receive-pack reset rev-list rev-parse symbolic-ref tag unpack-objects version worktree
+t2403-worktree-move	8	33	1-33	-	add branch checkout clone commit config init log maintenance reset rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper tag upload-pack version worktree
+t2404-worktree-config	3	12	1-12	-	add branch commit config init maintenance reset rev-parse tag version worktree
+t2405-worktree-submodule	6	11	1-3,5-11	-	add checkout clone commit config diff diff-index fetch init log maintenance merge pack-objects pull read-tree reset rev-list rev-parse sh-i18n--envsubst show status submodule submodule--helper tag unpack-objects update-ref upload-pack version worktree
+t2406-worktree-repair	11	26	1-26	-	add branch clone commit config init maintenance reset rev-parse tag upload-pack version worktree
+t2407-worktree-heads	10	12	1-12	-	add am apply bisect branch checkout commit config fetch format-patch init mailsplit maintenance rebase remote reset tag upload-pack version worktree
+t2500-untracked-overwriting	14	10	1-6,9-10	-	add am apply branch checkout commit config format-patch init log ls-tree mailsplit maintenance rebase reset rm stash status switch tag update-index version
+t2501-cwd-empty	12	24	1-24	-	add apply branch checkout cherry-pick clean commit config diff init maintenance merge read-tree rebase reset rev-parse revert rm sh-i18n--envsubst stash status submodule submodule--helper switch tag update-index version
+t3000-ls-files-others	2	15	1-15	-	add config init ls-files update-index version
+t3001-ls-files-others-exclude	3	27	1-27	-	add checkout config init ls-files status update-index version
+t3002-ls-files-dashpath	1	6	1-6	-	config init ls-files version
+t3003-ls-files-exclude	1	7	1-7	-	add commit config init ls-files maintenance version
+t3004-ls-files-basic	2	6	1-6	-	add config init ls-files version
+t3005-ls-files-relative	1	4	1-4	-	add config init ls-files version
+t3006-ls-files-long	1	3	1-3	-	config hash-object init ls-files update-index version
+t3007-ls-files-recurse-submodules	9	24	1-24	-	add commit config init ls-files maintenance rev-parse sh-i18n--envsubst submodule submodule--helper version
+t3008-ls-files-lazy-init-name-hash	1	1	1	-	config init update-index version
+t3009-ls-files-others-nonsubmodule	2	2	1-2	-	add commit config init ls-files maintenance tag version
+t3010-ls-files-killed-modified	2	7	1-7	-	commit config init ls-files maintenance update-index version
+t3011-common-prefixes-and-directory-traversal	3	21	1-16,18-21	-	add commit config init ls-files maintenance status tag version
+t3012-ls-files-dedup	2	3	1-3	-	add commit config init ls-files maintenance merge reset stash tag version
+t3013-ls-files-format	3	20	1-20	-	add cat-file commit config hash-object init ls-files maintenance update-index version
+t3020-ls-files-error-unmatch	1	3	1-3	-	commit config init ls-files maintenance update-index version
+t3040-subprojects-basic	4	11	1-11	-	add branch checkout clone commit commit-graph config diff diff-files diff-index diff-tree fsck init ls-files maintenance multi-pack-index refs status update-index upload-pack version
+t3050-subprojects-fetch	3	4	1-4	-	add clone commit config fetch index-pack init ls-files maintenance merge pack-objects pull rev-list rev-parse unpack-objects update-index upload-pack version
+t3060-ls-files-with-tree	3	8	1-8	-	add commit config init ls-files maintenance merge reset stash tag version
+t3070-wildmatch	164	1901	1-23,25,27,29,31-493,495,497,499,501-503,505,507,509,511-523,525,527,529,531-613,615,617,619,621-843,845,847,849,851-853,855,857,859,861-903,905,907,909,911-1483,1485,1487,1489,1491-1493,1495,1497,1499,1501-1901	-	add clean config init ls-files reset version
+t3100-ls-tree-restrict	3	14	1-14	-	config init ls-tree update-index version write-tree
+t3101-ls-tree-dirname	3	19	1-19	-	config init ls-tree update-index version write-tree
+t3102-ls-tree-wildcards	2	4	1-3	-	add commit config init ls-files ls-tree maintenance version
+t3103-ls-tree-misc	2	10	1-10	-	add commit config init ls-tree maintenance rev-parse version
+t3104-ls-tree-format	5	20	1-20	-	add clone commit config init ls-tree maintenance mktree rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version
+t3105-ls-tree-output	10	60	1-60	-	add clone commit config init ls-tree maintenance rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version
+t3200-branch	84	197	1-2,4-32,34-56,58-197	3,33,57	add bisect branch checkout clean clone commit commit-graph config fetch for-each-ref init log maintenance pack-objects push rebase receive-pack reflog remote reset rev-list rev-parse sh-i18n--envsubst show-ref status stripspace submodule submodule--helper switch symbolic-ref tag unpack-objects update-index update-ref upload-pack version worktree
+t3201-branch-contains	6	24	1-24	-	add branch checkout commit config hash-object init maintenance merge rev-parse stash tag version
+t3202-show-branch	14	27	1-27	-	add branch checkout commit config for-each-ref init maintenance merge merge-base merge-ours reflog reset rev-parse show-branch stash tag version worktree
+t3203-branch-output	8	41	1-38,40-41	39	add branch checkout commit config init maintenance reset rev-parse status symbolic-ref tag update-ref version worktree
+t3204-branch-name-interpretation	6	16	1-16	-	add branch checkout commit config init log maintenance remote rev-parse tag update-ref version
+t3205-branch-color	2	4	1-4	-	add branch commit config init maintenance rev-parse tag update-ref version
+t3206-range-diff	24	55	1-55	-	add checkout cherry-pick clone commit commit-graph commit-tree config fast-import format-patch init log maintenance merge-tree notes range-diff rev-parse sh-i18n--envsubst submodule submodule--helper switch tag unpack-objects upload-pack version
+t3207-branch-submodule	40	20	1-20	-	add branch checkout clone commit config init maintenance read-tree remote rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper tag update-ref upload-pack version
+t3211-peel-ref	2	8	1-8	-	add branch commit config init maintenance pack-refs rev-parse show-ref tag update-ref version
+t3300-funny-names	3	21	1-21	-	apply config diff-index diff-tree init ls-files ls-tree update-index version write-tree
+t3301-notes	41	153	1-153	-	add cat-file commit commit-graph config diff-tree format-patch hash-object init log ls-tree maintenance notes reflog rev-parse show tag update-ref version
+t3302-notes-index-expensive	12	12	1-3	4-12	config fast-import init log unpack-objects version
+t3303-notes-subtrees	50	23	1-23	-	config fast-import init log rev-list unpack-objects version
+t3304-notes-mixed	1	6	1-6	-	cat-file config fast-import init log notes rev-parse unpack-objects version
+t3305-notes-fanout	172	7	1-7	-	add checkout commit commit-graph config diff-tree init log ls-tree maintenance notes reflog rev-list tag version
+t3306-notes-prune	3	12	1-12	-	add cat-file commit config gc init log maintenance notes pack-objects pack-refs prune reflog repack rerere reset rev-parse show version worktree
+t3307-notes-man	2	3	1-3	-	add checkout commit config hash-object init maintenance notes show tag version
+t3321-notes-stripspace	10	27	1-27	-	add commit config hash-object init maintenance notes rev-parse show tag version
+t3400-rebase	25	41	1-41	-	add am apply branch cat-file checkout cherry-pick commit config diff format-patch init log mailsplit maintenance merge-base mv notes rebase reflog reset rev-parse rm show status symbolic-ref tag update-index version worktree
+t3401-rebase-and-am-rename	5	10	1-2,4,6-10	-	add am apply branch checkout commit config format-patch init ls-files mailsplit maintenance mv notes rebase version
+t3402-rebase-merge	7	13	1-13	-	add branch checkout clone commit config diff-tree fetch index-pack init maintenance merge merge-base notes pack-objects rebase reset rev-list rev-parse stash update-index upload-pack version
+t3403-rebase-skip	7	20	1-20	-	add am apply branch checkout cherry-pick commit config diff-tree format-patch init log mailsplit maintenance notes rebase reset rev-parse show-ref symbolic-ref tag version
+t3404-rebase-interactive	128	136	1,3-85,87-136	2,86	add am apply branch cat-file checkout cherry-pick clean commit commit-graph config diff format-patch init log mailsplit maintenance merge notes rebase reflog reset rev-list rev-parse rm show stash status switch symbolic-ref tag update-index update-ref version worktree
+t3405-rebase-malformed	3	5	1-5	-	add branch cat-file checkout commit config diff init maintenance notes rebase version
+t3406-rebase-message	18	32	1-32	-	add am apply branch checkout cherry-pick commit config fetch format-patch init log mailsplit maintenance notes pack-objects rebase remote reset rev-list rev-parse tag unpack-objects upload-pack version
+t3407-rebase-abort	11	17	1-17	-	add am apply branch checkout commit config format-patch init mailsplit maintenance prune rebase reflog reset rev-parse show-ref symbolic-ref tag update-ref version
+t3408-rebase-multi-line	2	2	1-2	-	add branch cat-file checkout commit config init maintenance merge notes rebase reset stash version
+t3409-rebase-environ	2	3	1-3	-	add commit config init maintenance rebase tag version
+t3412-rebase-root	7	25	1-25	-	add branch checkout commit config init log ls-files maintenance merge notes rebase rev-list rev-parse stash symbolic-ref tag version
+t3413-rebase-hook	6	15	1-15	-	add branch checkout commit config init log maintenance notes rebase reset rev-list rev-parse symbolic-ref version
+t3415-rebase-autosquash	39	28	1-28	-	add branch cat-file checkout commit config diff init log maintenance notes rebase reflog reset rev-list rev-parse show tag version
+t3416-rebase-onto-threedots	13	18	1-18	-	add branch checkout cherry-pick commit config init maintenance merge merge-base notes rebase reset rev-parse stash tag version
+t3417-rebase-whitespace-fix	3	4	1-4	-	add am commit config diff format-patch init mailsplit maintenance rebase reset version
+t3418-rebase-continue	31	31	1-25,27-31	26	add am apply checkout commit config diff-files format-patch init mailsplit maintenance merge merge-recursive notes read-tree rebase reflog reset rev-parse show show-ref stash tag update-ref version
+t3419-rebase-patch-id	5	8	1-8	-	add branch checkout cherry-pick commit config diff init maintenance notes rebase reset rev-list tag update-index version
+t3420-rebase-autostash	39	52	1-52	-	add am apply branch checkout clone commit config diff format-patch init mailsplit maintenance notes prune rebase reflog reset rev-parse sh-i18n--envsubst stash status submodule submodule--helper update-index upload-pack version
+t3421-rebase-topology-linear	54	64	1-34,36-64	-	add am branch checkout cherry-pick clean commit config fetch format-patch init log mailsplit maintenance notes rebase reflog remote reset rev-list rev-parse revert rm tag upload-pack version
+t3422-rebase-incompatible-options	14	52	1-52	-	add am branch checkout commit config format-patch init mailsplit maintenance rebase reset version
+t3423-rebase-reword	5	3	1-3	-	add checkout clean commit config init log maintenance notes rebase reset rev-list tag version
+t3424-rebase-empty	14	20	1,3-20	-	add am apply branch checkout commit config format-patch init log mailsplit maintenance notes rebase reflog version
+t3425-rebase-topology-merges	20	13	1-13	-	add am checkout cherry-pick clean commit config format-patch init log mailsplit maintenance merge notes rebase reset rev-list rev-parse revert stash tag version
+t3426-rebase-submodule	108	29	1-8,11-22,25-29	-	add branch checkout clone commit config diff diff-files diff-index fetch init maintenance notes pack-objects push rebase receive-pack rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref tag unpack-objects update-index upload-pack version
+t3427-rebase-subtree	8	3	1-3	-	add checkout clean commit config fast-export fast-import fetch init log maintenance merge merge-ours notes pack-objects read-tree rebase reset rev-list stash tag unpack-objects upload-pack version
+t3428-rebase-signoff	8	7	1-7	-	add am apply checkout commit config format-patch init log mailsplit maintenance notes rebase show tag version
+t3429-rebase-edit-todo	5	7	1-7	-	add cherry-pick commit config init log maintenance notes rebase reset revert tag version
+t3430-rebase-merges	35	34	1-34	-	add branch checkout cherry-pick commit commit-tree config diff diff-index init log maintenance merge merge-base merge-octopus notes read-tree rebase reflog reset rev-parse sh-i18n--envsubst show show-ref stash tag version worktree write-tree
+t3431-rebase-fork-point	19	26	1-26	-	add branch checkout commit config init log maintenance notes rebase reset tag version
+t3432-rebase-fast-forward	161	225	1-201,203,205,207,209,211,213-225	-	add am checkout commit config format-patch init mailsplit maintenance notes rebase reflog reset rev-parse tag version
+t3433-rebase-across-mode-change	4	4	1-4	-	add branch checkout commit config init maintenance notes rebase rm update-index version
+t3434-rebase-i18n	6	6	1-6	-	add branch cat-file commit config init maintenance merge notes rebase stash stripspace switch tag version
+t3435-rebase-gpg-sign	1	0	-	-	config init version
+t3436-rebase-more-options	13	19	1-19	-	add am apply checkout commit config diff format-patch init log mailsplit maintenance merge merge-recursive notes rebase rev-parse stash tag version
+t3437-rebase-fixup-options	18	15	1-15	-	add checkout commit config diff-tree init log maintenance notes rebase reset rev-parse show tag version
+t3438-rebase-broken-files	5	9	1-9	-	add checkout commit config init maintenance rebase tag version
+t3440-rebase-trailer	7	10	1-10	-	add checkout commit config init maintenance notes rebase reset show tag version
+t3500-cherry	5	5	1-5	-	add checkout cherry cherry-pick clone commit config fetch index-pack init log maintenance pack-objects switch tag update-index upload-pack version
+t3501-revert-cherry-pick	10	21	1-21	-	add branch cat-file checkout cherry-pick clone commit config diff init log maintenance mv reflog reset rev-parse revert rm show switch tag upload-pack version
+t3502-cherry-pick-merge	5	12	1-12	-	add branch checkout cherry-pick commit config diff init maintenance merge reset revert stash tag version
+t3503-cherry-pick-root	3	6	1-6	-	add checkout cherry-pick commit config diff-index init maintenance merge-resolve read-tree rev-parse revert sh-i18n--envsubst symbolic-ref update-index version write-tree
+t3504-cherry-pick-rerere	7	9	1-9	-	add checkout cherry-pick commit config diff-files init maintenance merge reset stash tag version
+t3505-cherry-pick-empty	8	17	1-17	-	add branch checkout cherry-pick commit config init maintenance reset show version
+t3506-cherry-pick-ff	7	11	1-11	-	add checkout cherry-pick commit config diff init maintenance merge reset rev-parse rm stash tag version
+t3507-cherry-pick-conflict	26	44	1-44	-	add checkout cherry-pick clean commit config diff-index init ls-files maintenance merge-resolve read-tree reset rev-parse revert sh-i18n--envsubst show show-ref tag update-index version
+t3508-cherry-pick-many-commits	13	14	1-14	-	add checkout cherry-pick commit config diff diff-index init log maintenance merge-resolve read-tree reset rev-list rev-parse revert sh-i18n--envsubst tag update-index version write-tree
+t3509-cherry-pick-merge-df	7	9	1-9	-	add checkout checkout-index cherry-pick commit config diff-index init maintenance merge-index merge-one-file merge-resolve mv read-tree reset rev-parse rm sh-i18n--envsubst update-index version write-tree
+t3510-cherry-pick-sequence	50	59	1-47,51-59	-	add cat-file checkout cherry-pick clean commit config diff diff-index diff-tree init maintenance read-tree reflog reset rev-list rev-parse revert rm tag update-index version
+t3511-cherry-pick-x	19	22	1-22	-	add checkout cherry-pick clean commit commit-tree config init log maintenance read-tree reset rev-parse stripspace tag version
+t3512-cherry-pick-submodule	57	15	1-8,11-15	-	add branch checkout cherry-pick clone commit config diff diff-files diff-index fetch init maintenance pack-objects push receive-pack rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref unpack-objects update-index upload-pack version
+t3513-revert-submodule	59	14	1-8,11-14	-	add branch checkout clone commit config diff diff-files diff-index fetch init maintenance pack-objects push receive-pack rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref unpack-objects update-index upload-pack version
+t3514-cherry-pick-revert-gpg	1	0	-	-	config init version
+t3600-rm	70	82	1-72,74-82	-	add checkout clone commit config diff-files diff-index fetch hash-object init ls-files maintenance merge pack-objects read-tree reset rev-list rev-parse rm sh-i18n--envsubst stash status submodule submodule--helper unpack-objects update-index upload-pack version
+t3601-rm-pathspec-file	3	5	1-5	-	add commit config init maintenance reset rm status tag version
+t3602-rm-sparse-checkout	6	13	1-13	-	add commit config init ls-files maintenance reset rm sparse-checkout status tag update-index version
+t3700-add	19	58	1-58	-	add cat-file commit config diff-files diff-index hash-object init ls-files maintenance read-tree reset rev-parse rm tag update-index version
+t3701-add-interactive	48	131	1-49,52-131	50-51	add apply cat-file checkout commit config diff diff-files diff-index diff-tree grep hash-object init ls-files maintenance merge reset restore rev-parse rm show stash status tag update-index version
+t3702-add-edit	3	4	1-4	-	add commit config diff init maintenance reset version
+t3703-add-magic-pathspec	2	6	1-6	-	add config init version
+t3704-add-pathspec-file	4	11	1-11	-	add commit config init maintenance reset status tag version
+t3705-add-sparse-checkout	14	21	1-21	-	add commit config diff init ls-files maintenance reset rev-parse sparse-checkout status tag update-index version
+t3800-mktag	45	151	1-151	-	add commit commit-graph config fast-export for-each-ref fsck hash-object init maintenance mktag multi-pack-index refs replace rev-parse tag update-ref version
+t3900-i18n-commit	14	38	1-38	-	add cat-file checkout commit commit-tree config init log maintenance notes rebase rev-list show tag update-ref version write-tree
+t3901-i18n-patch	17	20	1-20	-	add am cat-file checkout cherry-pick commit config format-patch init mailsplit maintenance notes rebase reset revert version
+t3902-quoted	2	13	1-13	-	add commit config diff init ls-files ls-tree maintenance version
+t3903-stash	86	150	1-53,56-140,142-150	141	add apply branch cat-file checkout checkout-index clean clone commit commit-tree config diff diff-files diff-index diff-tree init log ls-files ls-tree maintenance read-tree reflog reset rev-parse rm sh-i18n--envsubst show stash status submodule submodule--helper symbolic-ref tag update-index update-ref upload-pack version
+t3904-stash-patch	9	10	1-10	-	add apply commit config diff diff-index diff-tree init maintenance reset rev-parse show stash status tag update-index version
+t3905-stash-include-untracked	15	34	1-34	-	add apply checkout-index clean commit commit-tree config diff diff-files diff-index hash-object init ls-tree maintenance read-tree reset rev-parse stash status update-index version write-tree
+t3906-stash-submodule	52	16	1,7-8,14-16	-	add branch checkout clone commit config diff diff-files diff-index fetch init maintenance pack-objects push read-tree receive-pack reset rev-list rev-parse revert rm sh-i18n--envsubst stash status submodule submodule--helper symbolic-ref tag unpack-objects update-index upload-pack version
+t3907-stash-show-config	6	10	1-10	-	add commit config diff init maintenance reset stash tag update-index version
+t3908-stash-in-worktree	2	2	1-2	-	add branch commit config init maintenance reset stash status tag update-index version worktree
+t3909-stash-pathspec-file	4	5	1-5	-	add apply commit config diff-index init maintenance reset stash tag update-index version
+t3910-mac-os-precompose	11	30	1-23,25-30	-	add apply checkout commit config diff diff-files diff-index diff-tree init log ls-files maintenance mv reset restore rm stage status version
+t3920-crlf-messages	9	18	1-18	-	add branch commit commit-tree config for-each-ref init log maintenance show tag version
+t4000-diff-format	9	41	1-41	-	config diff diff-files init update-index version
+t4001-diff-rename	10	23	1-23	-	add commit config diff diff-index diff-tree init maintenance mv reset rm show status update-index version write-tree
+t4002-diff-basic	15	63	1-63	-	checkout-index config diff diff-files diff-index diff-tree init read-tree update-index version write-tree
+t4003-diff-rename-1	4	7	1-7	-	config diff-index init update-index version write-tree
+t4004-diff-rename-symlink	3	4	1-4	-	config diff-index init update-index version write-tree
+t4005-diff-rename-2	4	4	1-4	-	config diff-index hash-object init update-index version write-tree
+t4006-diff-mode	4	7	1-7	-	add commit config diff diff-index init maintenance tag update-index version write-tree
+t4007-rename-3	5	13	1-13	-	config diff diff-files diff-index init rev-parse update-index version write-tree
+t4008-diff-break-rewrite	5	14	1-14	-	checkout-index config diff-index hash-object init read-tree tag update-index version write-tree
+t4009-diff-rename-4	2	7	1-7	-	config diff-index hash-object init update-index version write-tree
+t4010-diff-pathspec	5	17	1-17	-	add commit config diff diff-index diff-tree hash-object init maintenance status tag update-index version write-tree
+t4011-diff-symlink	3	8	1-8	-	add config diff diff-index hash-object init rev-parse update-index version write-tree
+t4012-diff-binary	4	13	1-13	-	add apply commit config diff init maintenance reset update-index version write-tree
+t4013-diff-various	43	230	1-107,122,124,126-195,197-230	108-121,123,125,196	add branch checkout commit commit-tree config diff diff-files diff-index diff-tree fetch format-patch hash-object init log maintenance merge merge-ours notes pull restore rev-list rm show show-branch stash symbolic-ref update-index update-ref upload-pack version
+t4014-format-patch	67	226	1-15,17-19,22,25-103,106-226	104-105	add am apply branch cat-file checkout commit commit-tree config diff diff-tree format-patch grep hash-object init log mailsplit maintenance merge mv notes patch-id range-diff reflog reset rev-list rev-parse show stash tag update-index version
+t4015-diff-whitespace	43	136	1-136	-	add checkout commit config diff diff-index diff-tree hash-object init maintenance merge mv reset rev-parse rm sh-i18n--envsubst show stash status submodule submodule--helper tag update-index version
+t4016-diff-quote	2	5	1-5	-	add commit config diff init maintenance mv version
+t4017-diff-retval	8	38	1-38	-	add checkout commit config diff diff-files diff-index diff-tree init maintenance merge mv reset rev-parse stash status tag update-index version
+t4018-diff-funcname	62	307	1-307	-	add checkout clone commit config diff index-pack init ls-files maintenance pack-objects reflog rev-list symbolic-ref upload-pack version
+t4019-diff-wserror	6	21	1-21	-	add config diff init version
+t4020-diff-external	23	72	1-72	-	add commit config diff hash-object init log maintenance reset rev-parse rm status tag update-index version
+t4021-format-patch-numbered	2	14	1-14	-	add commit config format-patch init maintenance version
+t4022-diff-rewrite	2	11	1-11	-	add commit config diff diff-files hash-object init maintenance rev-parse version
+t4023-diff-rename-typechange	4	4	1-4	-	add commit config diff-tree init maintenance rm tag update-index version
+t4024-diff-optimize-common	3	2	1-2	-	add config diff init version
+t4025-hunk-header	2	2	1-2	-	add config diff init version
+t4026-color	4	34	1-34	-	branch config diff init status version
+t4027-diff-submodule	8	20	1-20	-	add clean clone commit config diff diff-files diff-index init maintenance reset rev-list rev-parse status update-index upload-pack version
+t4028-format-patch-mime-headers	1	3	1-3	-	add commit config format-patch init maintenance version
+t4029-diff-trailing-space	2	1	1	-	add commit config diff hash-object init maintenance rev-parse version
+t4030-diff-textconv	7	19	1-19	-	add commit config diff diff-tree format-patch hash-object init log maintenance reset rev-parse show status tag update-index version
+t4031-diff-rewrite-binary	2	8	1-8	-	add config diff init version
+t4032-diff-inter-hunk-context	7	38	1-38	-	add commit config diff init maintenance version
+t4033-diff-patience	2	11	1-11	-	add apply checkout clone commit config diff hash-object index-pack init maintenance pack-objects rev-list rev-parse upload-pack version
+t4034-diff-words	25	66	1-66	-	add commit config diff hash-object init maintenance rev-parse version
+t4035-diff-quiet	4	23	1-23	-	add commit config diff diff-files diff-index diff-tree init maintenance rev-parse status update-index version
+t4036-format-patch-signer-mime	1	5	1-5	-	add commit config format-patch init maintenance version
+t4037-diff-r-t-dirs	1	2	1-2	-	add commit config diff-tree init maintenance version
+t4038-diff-combined	19	26	1-16,18-26	-	add branch checkout commit commit-tree config diff diff-tree hash-object init maintenance merge mktree mv rev-parse rm show stash version write-tree
+t4039-diff-assume-unchanged	2	4	1-4	-	add commit config diff-files diff-index hash-object init ls-files maintenance update-index version
+t4040-whitespace-status	3	11	1-11	-	add commit config diff diff-files diff-index diff-tree init maintenance reset version
+t4041-diff-submodule-option	12	48	1-48	-	add checkout checkout-index clone commit commit-tree config diff diff-index fetch for-each-ref hash-object init maintenance reset rev-list rev-parse status update-index upload-pack version write-tree
+t4042-diff-textconv-caching	4	8	1-8	-	add commit config diff init log maintenance rev-parse version
+t4043-diff-rename-binary	1	3	1-3	-	add commit config init maintenance mv show version
+t4044-diff-index-unique-abbrev	1	2	1-2	-	add cat-file commit config diff init maintenance version
+t4045-diff-relative	11	40	1-38,40	-	add commit config diff hash-object init maintenance merge reset rev-parse stash switch tag version
+t4046-diff-unmerged	2	8	1-8	-	config diff diff-files hash-object init ls-files update-index version
+t4047-diff-dirstat	13	41	1-41	-	add commit config diff init maintenance rm show version
+t4048-diff-combined-binary	5	14	1-14	-	add checkout commit config diff diff-tree init maintenance merge reset rev-parse show stash tag version
+t4049-diff-stat-count	1	4	1-4	-	add commit config diff init ls-files maintenance reset rm update-index version
+t4050-diff-histogram	3	10	1-10	-	add apply checkout clone commit config diff hash-object index-pack init maintenance pack-objects rev-list rev-parse upload-pack version
+t4051-diff-function-context	6	42	1-42	-	add apply checkout commit config diff init maintenance reset tag version
+t4052-stat-output	12	91	1-91	-	add checkout commit commit-tree config diff format-patch hash-object init log maintenance merge mktree rm show stash switch version
+t4053-diff-no-index	6	43	1-43	-	config diff hash-object init version
+t4054-diff-bogus-tree	2	14	1-14	-	add config diff-index diff-tree hash-object init rev-parse version write-tree
+t4055-diff-context	3	11	1-11	-	commit config diff diff-files init log maintenance update-index version
+t4056-diff-order	5	23	1-23	-	add checkout commit config diff init log maintenance merge merge-ours stash version
+t4057-diff-combined-paths	5	4	1-4	-	add checkout commit config diff init maintenance merge rm stash version
+t4058-diff-duplicates	3	16	1-10,12-13,15	-	branch checkout clean commit-tree config diff diff-tree hash-object init maintenance merge read-tree reset status tag version
+t4059-diff-submodule-not-initialized	5	8	1-8	-	add checkout clone commit config diff-tree init maintenance mv rev-list rev-parse sh-i18n--envsubst submodule submodule--helper upload-pack version
+t4060-diff-submodule-option-diff-format	14	51	1-51	-	add checkout checkout-index clone commit config diff diff-index hash-object init maintenance reset rev-parse sh-i18n--envsubst status submodule submodule--helper upload-pack version
+t4061-diff-indent	7	33	1-33	-	add blame branch checkout commit config diff diff-files diff-index diff-tree init maintenance reset version
+t4062-diff-pickaxe	1	3	1-3	-	add commit config diff init maintenance tag version
+t4063-diff-blobs	2	18	1-18	-	add commit config diff init maintenance rev-parse update-index version
+t4064-diff-oidfind	5	10	1-10	-	add checkout commit config diff-tree init log maintenance merge rev-parse revert sh-i18n--envsubst stash status submodule submodule--helper tag version
+t4065-diff-anchored	2	7	1-7	-	add apply commit config diff init maintenance show version
+t4066-diff-emit-delay	2	2	1-2	-	add checkout commit config init log maintenance merge rev-parse stash tag version
+t4067-diff-partial-clone	15	9	1-9	-	add checkout clone commit config diff fetch hash-object index-pack init maintenance pack-objects reset rev-list rev-parse rm sh-i18n--envsubst show submodule submodule--helper tag upload-pack version
+t4068-diff-symmetric-merge-base	8	36	1-36	-	add checkout commit config diff diff-index diff-tree init maintenance merge reset stash tag version
+t4069-remerge-diff	8	16	1-16	-	add branch checkout commit config diff-tree init log maintenance merge mv rm show stash switch version
+t4070-diff-pairs	4	7	1-7	-	add checkout clone commit config diff-pairs diff-tree init maintenance rev-parse sh-i18n--envsubst status submodule submodule--helper tag update-index upload-pack version
+t4071-diff-minimal	1	1	1	-	config diff init version
+t4072-diff-max-depth	7	76	1-47,61,75-76	-	add commit config diff-files diff-index diff-tree init maintenance tag version
+t4073-diff-stat-name-width	3	6	1-6	-	add commit config diff init maintenance version
+t4074-diff-shifted-matched-group	3	4	1-4	-	config diff hash-object init rev-parse version
+t4100-apply-stat	3	25	1-25	-	apply config init version
+t4101-apply-nonl	2	12	1-12	-	apply config init version
+t4102-apply-rename	1	5	1-5	-	apply config init update-index version
+t4103-apply-binary	7	24	1-24	-	add apply checkout commit config diff diff-tree fetch init maintenance pack-objects reset rev-list unpack-objects update-index upload-pack version
+t4104-apply-boundary	6	24	1-24	-	add apply config diff init update-index version
+t4105-apply-fuzz	2	9	1-9	-	apply checkout-index config diff init update-index version
+t4106-apply-stdin	1	3	1-3	-	add apply config diff init version
+t4107-apply-ignore-whitespace	2	11	1-11	-	apply config init version
+t4108-apply-threeway	11	18	1-18	-	add apply branch checkout commit config diff diff-files diff-index init ls-files maintenance merge rerere reset stash version
+t4109-apply-multifrag	1	3	1-3	-	apply config init version
+t4110-apply-scan	1	1	1	-	apply config init version
+t4111-apply-subdir	4	10	1-10	-	add apply commit config init maintenance reset show update-index version
+t4112-apply-renames	1	2	1-2	-	apply config init update-index version
+t4113-apply-ending	1	3	1-3	-	apply config init update-index version
+t4114-apply-typechange	4	12	1-12	-	apply branch checkout commit config diff-tree init maintenance rm update-index version
+t4115-apply-symlink	3	8	1-8	-	add apply branch checkout clean commit config diff diff-files diff-index diff-tree init maintenance reset tag update-index version
+t4116-apply-reverse	2	7	1-7	-	add apply archive commit config diff init maintenance reset rev-parse tag version write-tree
+t4117-apply-reject	2	8	1-8	-	apply cat-file checkout commit config diff init maintenance update-index version
+t4118-apply-empty-context	1	3	1-3	-	add apply config diff init update-index version
+t4119-apply-config	3	11	1-11	-	add apply config diff init update-index version
+t4120-apply-popt	2	12	1-12	-	add apply checkout config diff init ls-files mv update-index version
+t4121-apply-diffs	2	2	1-2	-	add apply checkout commit config diff init maintenance version
+t4122-apply-symlink-inside	4	7	1-7	-	add apply branch checkout commit config diff format-patch init ls-files maintenance reset rev-parse update-index version
+t4123-apply-shrink	1	2	1-2	-	add apply config diff init version
+t4124-apply-ws-rule	26	86	1-86	-	add apply checkout checkout-index config diff diff-files hash-object init reset rev-parse update-index version
+t4125-apply-ws-fuzz	2	4	1-4	-	add apply config diff init version
+t4126-apply-empty	3	8	1-8	-	add apply commit config diff format-patch init maintenance reset update-index version
+t4127-apply-same-fn	4	7	1-7	-	add apply commit config diff init maintenance mv reset version
+t4128-apply-root	3	12	1-12	-	add apply commit config init ls-files maintenance reset show tag version
+t4129-apply-samemode	15	23	1-23	-	add apply commit config diff format-patch init ls-files ls-tree maintenance reset rm switch tag version
+t4130-apply-criss-cross-rename	2	7	1-7	-	add apply commit config diff init maintenance reset version
+t4131-apply-fake-ancestor	3	3	1-3	-	add apply checkout commit config diff init maintenance reset tag version
+t4132-apply-removal	4	14	1-14	-	add apply config init version
+t4133-apply-filenames	3	15	1-15	-	apply config init version
+t4134-apply-submodule	1	2	1-2	-	apply config init version
+t4135-apply-weird-filenames	6	20	1-14,16-20	-	apply checkout commit config init maintenance read-tree tag update-index version
+t4136-apply-check	1	6	1-6	-	add apply commit config init maintenance tag version
+t4137-apply-submodule	81	28	1-8,11-22,25-28	-	add apply branch checkout clone commit config diff diff-files diff-index fetch init maintenance pack-objects push receive-pack rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref unpack-objects update-index upload-pack version
+t4138-apply-ws-expansion	2	5	1-5	-	apply config diff init version
+t4139-apply-escape	3	12	1-12	-	apply config hash-object init version
+t4140-apply-ita	4	7	1-7	-	add apply cat-file commit config diff init ls-files maintenance restore rm version
+t4141-apply-too-large	2	4	4	1-3	apply config init version
+t4150-am	51	87	1-87	-	add am apply cat-file checkout cherry-pick clone commit config diff diff-tree format-patch init log mailsplit maintenance mv reflog reset rev-parse rm show symbolic-ref tag update-index upload-pack version
+t4151-am-abort	13	20	1-20	-	add am apply branch checkout commit config diff diff-files diff-index format-patch init log ls-files mailsplit maintenance reset rev-parse rm symbolic-ref tag update-index version
+t4152-am-subjects	5	13	1-13	-	add am commit config format-patch init log mailsplit maintenance reset tag version
+t4153-am-resume-override-opts	6	6	1-6	-	add am apply cat-file checkout commit config format-patch init ls-files mailsplit maintenance mv reset rev-parse tag version
+t4200-rerere	28	44	1-44	-	add branch checkout commit config init ls-files maintenance merge merge-base merge-file merge-recursive mv rebase rerere reset rev-parse rm show stash tag update-index version
+t4201-shortlog	8	34	1-34	-	add checkout commit commit-tree config init log maintenance reset shortlog update-ref version write-tree
+t4202-log	42	154	1-37,39-79,81,83-112,116-117,120,123-127,140-154	38,80,82,113-115,118-119,121-122,128-139	add checkout commit config diff-index diff-tree format-patch init log maintenance merge merge-base merge-octopus mv name-rev read-tree reflog reset rev-parse rm sh-i18n--envsubst show stash tag update-ref version write-tree
+t4203-mailmap	24	81	1-81	-	add blame cat-file check-mailmap checkout clone commit config init log maintenance rev-parse shortlog show tag upload-pack version
+t4204-patch-id	12	26	1-24,26	-	add checkout commit config format-patch init log maintenance patch-id rev-parse version
+t4205-log-pretty-formats	27	125	1-15,17-120	121-124	add branch checkout commit commit-tree config describe diff diff-tree init log maintenance rev-list rev-parse show tag update-ref version
+t4206-log-follow-harder-copies	2	7	1-7	-	add commit config init log maintenance switch version
+t4207-log-decoration-colors	6	4	1-4	-	add clone commit config fetch for-each-ref init log maintenance pack-objects remote replace reset rev-list stash tag unpack-objects update-index update-ref upload-pack version
+t4208-log-magic-pathspec	7	21	1-21	-	add checkout clone commit config init log maintenance merge reset rev-list rev-parse sh-i18n--envsubst stash submodule submodule--helper tag upload-pack version worktree
+t4209-log-pickaxe	9	48	1-48	-	add commit config init log maintenance rev-parse tag version
+t4210-log-i18n	2	21	1-6,10,14	7-9,11-13,15-21	add commit config init log maintenance version
+t4211-line-log	20	96	1-96	-	add checkout commit config fast-import init log maintenance merge mv reset rev-parse stash unpack-objects version
+t4212-log-corrupt	4	13	1-13	-	add cat-file commit commit-graph config fsck hash-object init log maintenance multi-pack-index refs rev-list tag update-ref version
+t4213-log-tabexpand	10	9	1-9	-	commit config init maintenance show version
+t4214-log-graph-octopus	8	17	1-17	-	add checkout commit config diff-index init log maintenance merge merge-base merge-octopus read-tree rev-parse sh-i18n--envsubst stash tag version write-tree
+t4215-log-skewed-merges	31	17	1-17	-	add branch checkout commit commit-tree config diff-index init log maintenance merge merge-base merge-octopus read-tree reflog rev-parse sh-i18n--envsubst stash tag version write-tree
+t4216-log-bloom	84	165	1-165	-	add checkout commit commit-graph config init log ls-tree maintenance merge rev-parse stash tag update-index version
+t4217-log-limit	2	3	1-3	-	add commit config init log maintenance version
+t4218-log-graph-indentation	39	33	1-33	-	add checkout commit commit-graph commit-tree config diff-index init log maintenance merge merge-base merge-octopus merge-ours read-tree reflog reset rev-parse rm sh-i18n--envsubst stash tag version write-tree
+t4219-log-follow-merge	6	10	1-10	-	add checkout commit config fetch init log maintenance merge merge-ours mv pack-objects read-tree rev-list rm stash unpack-objects upload-pack version
+t4252-am-options	3	8	1-8	-	add am commit config diff-files init mailsplit maintenance reset tag version
+t4253-am-keep-cr-dos	3	7	1-7	-	add am apply checkout commit config diff format-patch init mailsplit maintenance tag version
+t4254-am-corrupt	1	4	1-4	-	add am commit config init mailinfo mailsplit maintenance version
+t4255-am-submodule	80	33	1-8,11-22,25-33	-	add am apply branch checkout clone commit config diff diff-files diff-index fetch format-patch init mailsplit maintenance mv pack-objects push receive-pack reset rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref tag unpack-objects update-index upload-pack version
+t4256-am-format-flowed	1	2	1-2	-	add am commit config init mailsplit maintenance version
+t4257-am-interactive	2	4	1-4	-	add am cat-file commit config format-patch init log mailsplit maintenance reset tag version
+t4258-am-quoted-cr	2	4	1-4	-	add am commit config diff init mailsplit maintenance reset tag version
+t4300-merge-tree	19	27	1-22	23-27	add cat-file checkout commit config init maintenance merge-tree replace reset rev-parse rm tag version
+t4301-merge-tree-write-tree	26	44	1-44	-	add branch checkout commit config count-objects gc hash-object init ls-files ls-tree maintenance merge merge-tree mktree mv pack-objects pack-refs prune push receive-pack reflog repack rerere reset rev-list rev-parse rm show stash switch tag unpack-objects version worktree write-tree
+t5000-tar-tree	15	98	1-11,13-17,19-23,25-28,30-33,35-39,41-48,50-91,93-94,96-97	12,18,24,29,34,40,49,92,95,98	add archive clone commit config get-tar-commit-id init log maintenance reset rev-parse tag update-index upload-archive upload-archive--writer upload-pack version
+t5001-archive-attr	4	44	1-44	-	add archive clone commit config describe init log maintenance tag upload-pack version
+t5002-archive-attr-pattern	2	19	1-19	-	add archive clone commit config init maintenance upload-pack version
+t5003-archive-zip	10	83	1-83	-	add archive clone commit config index-pack init log maintenance pack-objects remote-http repack upload-archive upload-archive--writer upload-pack verify-pack version
+t5004-archive-corner-cases	23	18	1-11,14-18	12-13	add archive commit config hash-object init maintenance mktree version write-tree
+t5100-mailinfo	9	52	1-52	-	config init mailinfo mailsplit version
+t5200-update-server-info	3	8	1-8	-	add commit config init maintenance multi-pack-index pack-objects repack tag update-ref update-server-info version
+t5300-pack-object	34	65	1-50,53-65	51-52	add branch cat-file clone commit commit-graph commit-tree config diff-tree fetch fsck hash-object index-pack init ls-tree maintenance multi-pack-index pack-objects push receive-pack refs repack rev-list rev-parse show-index tag unpack-objects update-index upload-pack verify-pack version write-tree
+t5301-sliding-window	3	6	1-6	-	commit-tree config count-objects index-pack init pack-objects repack update-index update-ref verify-pack version write-tree
+t5302-pack-index	59	36	1-36	-	cat-file commit-graph commit-tree config count-objects fsck hash-object index-pack init ls-tree mktree multi-pack-index pack-objects prune-packed refs rev-parse show-index update-index update-ref verify-pack version write-tree
+t5303-pack-corruption-resilience	15	36	1-36	-	cat-file config hash-object index-pack init pack-objects prune-packed show-index verify-pack version
+t5304-prune	15	32	1-32	-	add branch cat-file checkout clean clone commit commit-tree config count-objects gc hash-object init maintenance mktree pack-objects pack-refs prune reflog repack rerere reset rev-list rev-parse show update-ref upload-pack version worktree
+t5305-include-tag	3	15	1-15	-	add cat-file clone commit commit-graph commit-tree config fsck index-pack init ls-tree maintenance mktag multi-pack-index pack-objects refs rev-list rev-parse tag unpack-objects update-index update-ref upload-pack var version write-tree
+t5306-pack-nobase	4	4	1-4	-	cat-file commit-tree config fetch hash-object init maintenance merge pack-objects pull read-tree rev-list rev-parse unpack-objects update-index update-ref upload-pack version write-tree
+t5307-pack-missing-commit	2	5	1-5	-	add commit commit-graph config fsck init maintenance multi-pack-index pack-objects refs rev-list rev-parse tag version
+t5308-pack-detect-duplicates	2	6	1-6	-	cat-file config index-pack init version
+t5309-pack-delta-cycles	3	7	1-7	-	cat-file checkout clone config fast-import index-pack init pack-objects reset rev-list rev-parse upload-pack version
+t5310-pack-bitmaps	69	238	1-60,63-136,139-218,221-238	61-62,137-138,219-220	add branch cat-file checkout clone commit commit-graph commit-tree config diff-index fast-import fetch for-each-ref hash-object index-pack init log maintenance merge merge-base merge-octopus mktree multi-pack-index pack-objects read-tree repack rev-list rev-parse sh-i18n--envsubst show-index stash tag unpack-objects update-ref upload-pack verify-pack version write-tree
+t5311-pack-bitmaps-shallow	3	6	1-6	-	add clone commit config fetch index-pack init maintenance pack-objects repack rev-list unpack-objects upload-pack version
+t5312-prune-corruption	3	11	1-11	-	cat-file checkout commit config hash-object init maintenance pack-objects pack-refs prune reflog repack reset rev-parse symbolic-ref tag version
+t5313-pack-bounds-checks	3	9	1-9	-	add cat-file commit config hash-object index-pack init maintenance pack-objects repack rev-parse show-index version
+t5314-pack-cycle-detection	2	2	1-2	-	add cat-file commit config index-pack init maintenance pack-objects repack rev-parse version
+t5315-pack-objects-compression	1	9	1-9	-	config hash-object init pack-objects version
+t5316-pack-delta-depth	5	5	1-5	-	add commit config index-pack init pack-objects rev-parse version
+t5317-pack-objects-filter-objects	10	38	1-38	-	add commit config hash-object index-pack init ls-files maintenance pack-objects rev-parse verify-pack version
+t5318-commit-graph	41	110	1-110	-	add branch checkout clone commit commit-graph commit-tree config diff-index fetch fsck gc hash-object index-pack init log maintenance merge merge-base merge-octopus mktree multi-pack-index pack-objects pack-refs prune read-tree reflog refs repack replace rerere reset rev-list rev-parse sh-i18n--envsubst show-ref stash status tag unpack-objects upload-pack version worktree write-tree
+t5319-multi-pack-index	56	101	1-3,5-83,85-101	4,84	add branch cat-file checkout clone commit commit-graph commit-tree config count-objects fast-import for-each-ref fsck hash-object init log ls-tree maintenance multi-pack-index pack-objects reflog refs repack reset rev-list rev-parse show-index tag update-index update-ref upload-pack version write-tree
+t5320-delta-islands	5	18	1-18	-	cat-file commit-tree config hash-object index-pack init mktree pack-objects repack rev-list rev-parse update-ref verify-pack version
+t5321-pack-large-objects	1	2	1-2	-	config index-pack init pack-objects version
+t5322-pack-objects-sparse	4	11	1-11	-	add checkout commit config index-pack init maintenance pack-objects rev-parse show-index tag version
+t5324-split-commit-graph	74	43	1-22,24-43	-	add branch checkout clone commit commit-graph config diff-index init log maintenance merge merge-base merge-octopus read-tree reset rev-list rev-parse sh-i18n--envsubst stash tag upload-pack version write-tree
+t5325-reverse-index	5	17	1-17	-	add cat-file commit commit-graph config fsck index-pack init maintenance multi-pack-index pack-objects refs repack rev-list rev-parse tag version
+t5326-multi-pack-bitmaps	96	357	1-357	-	add branch cat-file checkout clone commit commit-graph config diff-index fast-import fetch for-each-ref fsck hash-object index-pack init log maintenance merge merge-base merge-octopus multi-pack-index pack-objects prune-packed read-tree refs repack replace rev-list rev-parse sh-i18n--envsubst stash tag unpack-objects update-ref upload-pack verify-pack version write-tree
+t5327-multi-pack-bitmaps-rev	69	314	1-314	-	add branch cat-file checkout clone commit commit-graph config diff-index fast-import fetch hash-object index-pack init maintenance merge merge-base merge-octopus multi-pack-index pack-objects prune-packed read-tree repack rev-list rev-parse sh-i18n--envsubst stash tag unpack-objects upload-pack verify-pack version write-tree
+t5328-commit-graph-64bit-time	7	7	1-7	-	add branch commit commit-graph config diff-index init log maintenance merge merge-base merge-octopus read-tree reset rev-parse sh-i18n--envsubst stash tag version write-tree
+t5329-pack-objects-cruft	29	25	1-25	-	add branch cat-file checkout commit config gc hash-object init maintenance multi-pack-index pack-objects pack-refs prune prune-packed reflog repack rerere reset rev-list rev-parse rm show-index tag version worktree
+t5330-no-lazy-fetch-with-commit-graph	2	4	1-4	-	add cat-file commit config fetch gc init maintenance pack-objects pack-refs prune reflog remote repack rerere rev-parse tag update-ref upload-pack version worktree
+t5331-pack-objects-stdin	17	21	1-21	-	add branch cat-file checkout clone commit config fast-import fetch hash-object index-pack init maintenance pack-objects prune-packed remote repack rev-list rev-parse show-index tag upload-pack version
+t5332-multi-pack-reuse	8	14	1-14	-	add cat-file checkout commit config fast-import index-pack init maintenance multi-pack-index pack-objects repack rev-list rev-parse show-index tag version
+t5333-pseudo-merge-bitmaps	24	25	1-25	-	add cat-file checkout commit commit-graph config fast-import for-each-ref init maintenance merge multi-pack-index pack-objects repack rev-list rev-parse stash tag update-ref version
+t5334-incremental-multi-pack-index	10	25	1-25	-	add cat-file clone commit config count-objects index-pack init log maintenance multi-pack-index pack-objects repack rev-list rev-parse tag upload-pack version
+t5335-compact-multi-pack-index	18	14	1-14	-	add branch checkout commit config init multi-pack-index pack-objects prune-packed rev-list rev-parse tag version
+t5351-unpack-large-objects	3	7	1-7	-	add cat-file commit config index-pack init maintenance pack-objects rev-parse tag unpack-objects verify-pack version
+t5400-send-pack	43	17	1-17	-	add branch checkout clone commit commit-graph commit-tree config for-each-ref gc index-pack init log maintenance multi-pack-index pack-objects pack-refs prune push receive-pack reflog repack rerere reset rev-list rev-parse send-pack unpack-objects update-index update-ref upload-pack version worktree write-tree
+t5401-update-hooks	3	13	1-13	-	clone commit-tree config init maintenance pack-objects push receive-pack rev-list rev-parse send-pack unpack-objects update-index update-ref upload-pack version write-tree
+t5402-post-merge-hook	2	7	1-7	-	clone commit-tree config init maintenance merge rev-parse update-index update-ref upload-pack version write-tree
+t5403-post-checkout-hook	5	14	1-14	-	add am checkout clone commit config format-patch init mailsplit maintenance notes rebase reset rev-parse tag update-ref upload-pack version
+t5404-tracking-branches	4	7	1-7	-	add branch checkout clone commit config init maintenance pack-objects push receive-pack rev-list rev-parse unpack-objects upload-pack version
+t5405-send-pack-rewind	2	3	1-3	-	add commit config fetch init maintenance pack-objects push receive-pack rev-list unpack-objects upload-pack version
+t5406-remote-rejects	1	3	1-3	-	add clone commit config init maintenance pack-objects push receive-pack rev-list rev-parse unpack-objects upload-pack version
+t5407-post-rewrite-hook	16	18	1-18	-	add am apply checkout commit config format-patch init mailsplit maintenance merge notes rebase reset rev-parse stash tag version
+t5408-send-pack-stdin	7	13	1-13	-	commit-tree config init maintenance pack-objects receive-pack rev-list rev-parse send-pack unpack-objects update-ref version write-tree
+t5409-colorize-remote-messages	8	15	1-15	-	add clone commit config index-pack init ls-remote maintenance pack-objects push receive-pack rev-list rev-parse tag unpack-objects upload-pack version
+t5410-receive-pack	6	6	1-6	-	add branch cat-file checkout clone commit config for-each-ref init maintenance pack-objects receive-pack rev-list rev-parse send-pack tag unpack-objects upload-pack version
+t5411-proc-receive-hook	112	354	1-354	-	add commit config init maintenance pack-objects push receive-pack remote remote-http rev-list rev-parse send-pack show-ref tag unpack-objects update-ref version
+t5412-receive-report-hook	11	11	1-11	-	add commit config init maintenance pack-objects push receive-pack remote rev-list rev-parse unpack-objects version
+t5413-connectivity-check	52	72	1-72	-	add cat-file clone commit commit-tree config fetch for-each-ref hash-object index-pack init ls-tree maintenance mktree pack-objects push read-tree receive-pack replace rev-list rev-parse tag unpack-objects update-index update-ref upload-pack version write-tree
+t5500-fetch-pack	104	378	1-145,148,150-242,245,247-339,342,344-359,362-378	146-147,149,243-244,246,340-341,343,360-361	add cat-file checkout clone commit commit-graph commit-tree config count-objects fast-import fetch fetch-pack fsck gc hash-object index-pack init log maintenance merge mktag mktree multi-pack-index pack-objects pack-refs prune pull reflog refs remote-http repack rerere rev-list rev-parse show-index stash switch symbolic-ref tag unpack-objects update-index update-ref upload-pack version worktree write-tree
+t5501-fetch-push-alternates	21	3	1-3	-	add clone commit commit-graph config count-objects fetch for-each-ref init maintenance pack-objects push receive-pack reflog rev-list unpack-objects upload-pack version
+t5502-quickfetch	4	7	1-7	-	add commit config count-objects fetch for-each-ref gc init init-db maintenance pack-objects pack-refs prune reflog remote repack rerere rev-list rev-parse unpack-objects upload-pack version worktree
+t5503-tagfollow	6	12	1-12	-	add branch checkout commit config fetch for-each-ref init init-db maintenance pack-objects remote rev-list rev-parse tag unpack-objects upload-pack version
+t5504-fetch-receive-strict	15	29	1-29	-	add branch commit commit-graph config fetch fsck hash-object index-pack init maintenance multi-pack-index pack-objects push receive-pack refs rev-list rev-parse unpack-objects upload-pack version
+t5505-remote	57	137	1-26,28-31,33-87,91-137	32,88-90	add branch checkout clone commit config fetch for-each-ref index-pack init log maintenance pack-objects push receive-pack remote reset rev-list rev-parse status symbolic-ref tag unpack-objects update-ref upload-pack version
+t5506-remote-groups	7	10	1-10	-	add commit config fetch init log maintenance pack-objects remote rev-list unpack-objects upload-pack version
+t5507-remote-environment	2	5	1-5	-	add commit config init maintenance pack-objects push receive-pack rev-list tag unpack-objects version
+t5509-fetch-push-namespaces	6	15	1-15	-	add clone commit config diff-files diff-index fetch for-each-ref init ls-remote maintenance pack-objects pack-refs push read-tree receive-pack remote remote-ext rev-list rev-parse symbolic-ref tag unpack-objects update-index update-ref upload-pack version	remote-ext=2-3,5-7,15
+t5510-fetch	250	248	1-34,36-43,45-232,238-242,244,248	35,44,233-237,243,245-247	add branch bundle checkout clone commit commit-graph config count-objects fast-import fetch for-each-ref gc index-pack init log maintenance merge pack-objects pack-refs prune pull push receive-pack reflog remote remote-http repack rerere reset rev-list rev-parse rm sh-i18n--envsubst show-index show-ref stash submodule submodule--helper switch symbolic-ref tag unpack-objects update-ref upload-pack version worktree
+t5511-refspec	15	47	1-47	-	config init ls-remote upload-pack version
+t5512-ls-remote	13	45	1-45	-	add clone commit config fetch for-each-ref init ls-remote maintenance remote rev-list rev-parse show-ref symbolic-ref tag upload-pack version
+t5513-fetch-track	1	2	1-2	-	add branch commit config fetch for-each-ref init maintenance pack-objects rev-list unpack-objects upload-pack version
+t5514-fetch-multiple	20	25	1-25	-	add branch checkout clone commit config fetch init maintenance pack-objects remote reset rev-list tag unpack-objects upload-pack version
+t5515-fetch-merge-logic	33	33	1-33	-	add branch checkout clone commit config fetch for-each-ref init maintenance rev-list show-ref symbolic-ref tag update-ref upload-pack version
+t5516-fetch-push	163	135	1-87,92-135	88-91	add branch cat-file checkout clone commit commit-graph config diff diff-files diff-index fetch for-each-ref fsck hash-object index-pack init log maintenance merge multi-pack-index pack-objects prune pull push read-tree receive-pack refs remote repack reset rev-list rev-parse sh-i18n--envsubst show-ref submodule submodule--helper symbolic-ref tag unpack-objects update-index update-ref upload-pack version worktree
+t5517-push-mirror	17	13	1-13	-	add branch commit config init maintenance pack-objects push receive-pack remote reset rev-list show-ref tag unpack-objects version
+t5518-fetch-exit-status	2	3	1-3	-	add checkout commit config fetch init maintenance rev-list upload-pack version
+t5519-push-alternates	5	8	1-8	-	add cat-file clone commit config fetch for-each-ref hash-object init maintenance merge pack-objects pull push receive-pack rev-list rev-parse unpack-objects upload-pack version
+t5520-pull	65	81	1-81	-	add branch cat-file checkout clone commit commit-graph config fetch hash-object init ls-files maintenance merge merge-base notes pack-objects pull push read-tree rebase receive-pack reflog remote reset rev-list rev-parse show stash status switch tag unpack-objects update-index update-ref upload-pack version
+t5521-pull-options	16	22	1-22	-	add branch checkout clone commit config fetch init maintenance merge pack-objects pull remote rev-list rev-parse show show-ref stash tag unpack-objects upload-pack version
+t5522-pull-symlink	3	4	1-4	-	add clone commit config fetch init maintenance merge pack-objects pull push receive-pack rev-list show unpack-objects upload-pack version
+t5523-push-upstream	6	17	1-10,12-13	11,14-17	add branch checkout commit config init maintenance pack-objects push receive-pack remote rev-list unpack-objects version
+t5524-pull-msg	3	3	1-3	-	add cat-file clone commit config fetch init log maintenance merge pack-objects pull reset rev-list stash tag unpack-objects upload-pack version
+t5525-fetch-tagopt	3	5	1-5	-	add branch clone commit config fetch init maintenance remote rev-list show-ref tag upload-pack version
+t5526-fetch-submodules	144	56	1-56	-	add branch cat-file checkout clone commit commit-tree config diff diff-index fetch init maintenance merge mv pack-objects pull push read-tree receive-pack remote reset rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper switch tag unpack-objects update-index update-ref upload-pack version
+t5527-fetch-odd-refs	3	5	1-5	-	add checkout clone commit config fetch for-each-ref index-pack init log maintenance pack-objects push receive-pack rev-list tag unpack-objects update-ref upload-pack version
+t5528-push-default	27	32	1-11,13-32	-	add checkout commit config init log maintenance pack-objects push receive-pack remote rev-list tag unpack-objects version
+t5529-push-errors	2	13	1-13	-	add branch commit config init maintenance pack-objects push receive-pack remote rev-list rev-parse tag unpack-objects version
+t5530-upload-pack-error	3	11	1-11	-	add commit commit-graph config fetch fsck hash-object init maintenance multi-pack-index pack-objects refs rev-parse tag upload-pack version
+t5531-deep-submodule-push	40	29	1-29	-	add branch checkout clone commit config diff fetch init maintenance pack-objects push receive-pack remote reset rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag unpack-objects update-index upload-pack version
+t5532-fetch-proxy	2	5	1-5	-	add commit config fetch init log maintenance pack-objects remote rev-list unpack-objects upload-pack version
+t5533-push-cas	59	25	1-25	-	add branch checkout clone commit config fetch index-pack init ls-remote maintenance merge merge-base notes pack-objects pull push read-tree rebase receive-pack reflog remote reset rev-list rev-parse switch tag unpack-objects upload-pack version
+t5535-fetch-push-symref	4	3	1-3	-	add clone commit config fetch init ls-remote maintenance merge pack-objects pull push receive-pack rev-list symbolic-ref tag unpack-objects upload-pack version
+t5536-fetch-conflicts	5	7	1-7	-	branch commit config fetch init maintenance pack-objects rev-list tag unpack-objects upload-pack version
+t5537-fetch-shallow	21	18	1-18	-	add branch cat-file checkout clone commit commit-graph config fetch for-each-ref fsck hash-object index-pack init log maintenance multi-pack-index pack-objects refs remote-http repack rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version
+t5538-push-shallow	9	8	1-8	-	add cat-file checkout clone commit commit-graph config fsck hash-object index-pack init log maintenance multi-pack-index pack-objects push receive-pack refs rev-list rev-parse tag unpack-objects upload-pack version
+t5539-fetch-http-shallow	25	8	1-8	-	add checkout clone commit commit-graph config fetch fetch-pack fsck index-pack init log maintenance multi-pack-index pack-objects push receive-pack refs remote-http repack rev-list tag unpack-objects upload-pack version
+t5541-http-push-smart	26	43	1-25,29-37,39-43	26-28,38	add branch checkout clone commit config fetch index-pack init log ls-remote maintenance pack-objects push remote-http repack reset rev-list rev-parse send-pack show-ref switch tag update-ref upload-pack version
+t5542-push-http-shallow	5	3	1-3	-	add clone commit commit-graph config fsck index-pack init log maintenance multi-pack-index pack-objects push refs remote-http rev-list send-pack upload-pack version
+t5543-atomic-push	19	13	1-13	-	add branch checkout commit config init maintenance pack-objects push receive-pack remote reset rev-list rev-parse tag unpack-objects version
+t5544-pack-objects-hook	3	7	1-7	-	add cat-file clone commit config index-pack init maintenance pack-objects rev-list tag upload-pack version
+t5545-push-options	24	13	1-13	-	add checkout clone commit config init maintenance pack-objects push receive-pack remote remote-http rev-list rev-parse send-pack sh-i18n--envsubst submodule submodule--helper tag unpack-objects upload-pack version
+t5546-receive-limits	4	17	1-17	-	add commit config count-objects index-pack init maintenance pack-objects push receive-pack rev-list tag unpack-objects version
+t5547-push-quarantine	9	11	1-11	-	add cat-file clone commit commit-graph config fsck index-pack init log maintenance multi-pack-index pack-objects push receive-pack refs rev-list rev-parse tag unpack-objects update-ref upload-pack version
+t5548-push-porcelain	15	25	1-25	-	add clone commit config init maintenance pack-objects push receive-pack remote remote-http rev-list rev-parse send-pack show-ref unpack-objects update-ref upload-pack version
+t5549-fetch-push-http	7	3	1-3	-	add commit config fetch init maintenance pack-objects push remote-http send-pack tag version
+t5551-http-fetch-smart	32	57	2-34,36-57	1,35	add checkout clone commit config credential credential-store fast-import fetch fetch-pack for-each-ref index-pack init log ls-remote maintenance merge pack-objects pull push receive-pack remote remote-http reset rev-list rev-parse send-pack sh-i18n--envsubst submodule submodule--helper symbolic-ref tag unpack-objects update-index update-ref version
+t5552-skipping-fetch-negotiator	67	6	1-6	-	add checkout clone commit commit-graph config fetch init maintenance pack-objects reflog rev-list rev-parse tag unpack-objects upload-pack version
+t5553-set-upstream	12	21	1-21	-	add checkout commit config fetch init maintenance merge pack-objects pull push receive-pack remote rev-list stash tag unpack-objects upload-pack version
+t5554-noop-fetch-negotiator	2	1	1	-	add commit config fetch init maintenance pack-objects rev-list tag unpack-objects upload-pack version
+t5555-http-smart-common	3	10	1-10	-	add commit config init maintenance receive-pack rev-parse symbolic-ref upload-pack version
+t5557-http-get	1	2	1-2	-	config init remote-http version
+t5560-http-backend-noserver	8	14	1-14	-	add commit config http-backend init maintenance pack-objects push receive-pack remote repack rev-list unpack-objects upload-pack version
+t5561-http-backend	8	14	1-14	-	add commit config init maintenance pack-objects push receive-pack remote repack rev-list unpack-objects version
+t5562-http-backend-content-length	5	16	1-16	-	add branch commit commit-tree config http-backend init maintenance pack-objects receive-pack rev-list rev-parse tag unpack-objects upload-pack version
+t5563-simple-http-auth	19	19	1-19	-	add clone commit config index-pack init ls-remote maintenance pack-objects push receive-pack remote-http rev-list tag unpack-objects update-ref upload-pack version
+t5564-http-proxy	1	0	-	-	config init version
+t5565-push-multiple	2	2	1-2	-	commit config for-each-ref init maintenance pack-objects push receive-pack rev-list symbolic-ref unpack-objects version
+t5566-push-group	10	9	1-9	-	add checkout clone commit config init maintenance pack-objects push receive-pack rev-list rev-parse symbolic-ref tag unpack-objects upload-pack version
+t5567-one-time-script	1	1	1	-	config init version
+t5571-pre-push-hook	9	11	1-11	-	add checkout commit config init maintenance pack-objects push receive-pack remote rev-list rev-parse tag unpack-objects update-ref version
+t5572-pull-submodule	187	69	1-8,11-22,25-36,39-50,53-69	-	add branch cat-file checkout clone commit commit-tree config diff diff-files diff-index fetch init maintenance merge merge-base notes pack-objects pull push read-tree rebase receive-pack remote reset rev-list rev-parse revert rm sh-i18n--envsubst stash status submodule submodule--helper symbolic-ref tag unpack-objects update-index upload-pack version
+t5573-pull-verify-signatures	1	16	-	1-16	config init version
+t5574-fetch-output	14	14	1-14	-	add branch checkout clone commit config fetch init maintenance pack-objects remote reset rev-list rev-parse switch tag unpack-objects upload-pack version
+t5581-http-curl-verbose	3	2	1-2	-	add clone commit config init maintenance pack-objects push receive-pack remote remote-http rev-list unpack-objects version
+t5582-fetch-negative-refspec	10	16	1-16	-	add branch checkout clone commit config fetch for-each-ref init maintenance pack-objects push receive-pack rev-list rev-parse switch symbolic-ref tag unpack-objects upload-pack version
+t5583-push-branches	3	8	1-8	-	add commit config init maintenance pack-objects push receive-pack rev-list rev-parse show-ref tag unpack-objects update-ref version
+t5584-http-429-retry	63	35	1-35	-	add checkout clone commit config fetch index-pack init ls-remote maintenance pack-objects push remote-http rev-list send-pack tag upload-pack version
+t5600-clone-fail-cleanup	3	14	1-14	-	add checkout clone commit config index-pack init maintenance pack-objects tag upload-pack version
+t5601-clone	49	123	1-68,70-123	69	add bundle cat-file checkout clone commit commit-graph commit-tree config fetch fsck hash-object index-pack init maintenance multi-pack-index pack-objects refs remote-http remote-https rev-list rev-parse revert sh-i18n--envsubst show-ref status submodule submodule--helper symbolic-ref tag update-index update-ref upload-pack version
+t5602-clone-remote-exec	1	3	1-3	-	clone config init version
+t5603-clone-dirname	9	47	1-47	-	clone config init upload-pack version
+t5604-clone-reference	18	37	1-37	-	add branch checkout clone commit commit-graph config count-objects fetch for-each-ref fsck gc index-pack init maintenance merge multi-pack-index pack-objects pack-refs prune pull reflog refs remote repack rerere reset rev-list rev-parse stash tag unpack-objects upload-pack version worktree
+t5605-clone-local	7	23	1-22	23	add branch bundle clone commit config fetch for-each-ref index-pack init maintenance pack-objects push receive-pack rev-list rev-parse show-ref symbolic-ref unpack-objects upload-pack version
+t5606-clone-options	8	21	1-21	-	add branch clone commit config index-pack init maintenance pack-objects push receive-pack rev-list rev-parse sh-i18n--envsubst submodule submodule--helper symbolic-ref tag unpack-objects update-ref upload-pack version
+t5607-clone-bundle	7	17	1-17	-	add branch bundle clone commit config fetch hash-object index-pack init log ls-remote maintenance pack-objects rev-list rev-parse tag upload-pack version
+t5608-clone-2gb	1	0	-	-	config init version
+t5609-clone-branch	2	7	1-7	-	add checkout clone commit config init maintenance symbolic-ref upload-pack version
+t5610-clone-detached	3	13	1-3,5-13	-	add checkout clone commit config index-pack init log maintenance pack-objects rev-list rev-parse symbolic-ref tag upload-pack version
+t5611-clone-config	4	13	1-12	13	add clone commit config for-each-ref index-pack init maintenance pack-objects rev-list update-ref upload-pack version
+t5612-clone-refspec	9	13	1-13	-	add checkout clone commit config fetch for-each-ref init maintenance pack-objects rev-list tag unpack-objects upload-pack version
+t5613-info-alternate	5	13	1-13	-	add clone commit commit-graph config count-objects fsck init maintenance multi-pack-index pack-objects prune refs repack upload-pack version
+t5614-clone-submodules-shallow	16	9	1-9	-	add checkout clone commit config index-pack init log maintenance pack-objects rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version
+t5615-alternate-env	3	10	1-10	-	add cat-file commit config hash-object init maintenance pack-objects repack rev-parse version
+t5616-partial-clone	107	49	1-49	-	add blame branch cat-file checkout clone commit commit-graph config count-objects diff fetch fetch-pack fsck gc hash-object index-pack init ls-files maintenance merge multi-pack-index pack-objects pack-refs prune pull push read-tree receive-pack reflog refs remote remote-http repack rerere restore rev-list rev-parse sh-i18n--envsubst stash submodule submodule--helper tag unpack-objects update-ref upload-pack version worktree
+t5617-clone-submodules-remote	13	9	1-9	-	add branch checkout clone commit config diff fetch index-pack init maintenance pack-objects rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version
+t5618-alternate-refs	6	11	1-11	-	add cat-file checkout clone commit config fetch for-each-ref index-pack init log maintenance merge pack-objects rev-list rev-parse stash tag unpack-objects upload-pack version
+t5619-clone-local-ambiguous-transport	4	2	1-2	-	add checkout clone commit config fast-import for-each-ref index-pack init maintenance remote-http rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper update-ref update-server-info upload-pack version
+t5620-backfill	29	26	1-26	-	add backfill cat-file checkout clone commit config fetch index-pack init log maintenance merge merge-base pack-objects remote-http replay rev-list rev-parse sparse-checkout stash tag upload-pack version	replay=23
+t5621-clone-revision	8	13	1-13	-	add cat-file clone commit config for-each-ref index-pack init maintenance pack-objects rev-list rev-parse switch symbolic-ref tag upload-pack version
+t5700-protocol-v1	17	24	1-24	-	add branch checkout clone commit config daemon fetch fetch-pack index-pack init log maintenance merge pack-objects pull push receive-pack remote-http rev-list rev-parse send-pack symbolic-ref tag unpack-objects update-ref upload-pack version
+t5701-git-serve	12	30	1-30	-	add branch commit config hash-object init maintenance rev-parse symbolic-ref tag version
+t5702-protocol-v2	83	89	1-89	-	add archive branch cat-file checkout clone commit commit-graph commit-tree config daemon fast-import fetch fsck hash-object http-fetch index-pack init log ls-remote maintenance merge multi-pack-index pack-objects pull push receive-pack refs remote remote-http rev-list rev-parse send-pack symbolic-ref tag unpack-objects update-ref upload-archive upload-archive--writer upload-pack verify-pack version
+t5703-upload-pack-ref-in-want	30	28	1-28	-	add branch checkout clone commit config fast-import fetch index-pack init log maintenance pack-objects remote remote-http rev-list rev-parse tag unpack-objects update-ref upload-pack verify-pack version
+t5704-protocol-violations	2	3	1-3	-	add commit config init ls-remote maintenance rev-parse tag upload-pack version
+t5705-session-id-in-capabilities	13	17	1-17	-	add clone commit config fetch index-pack init maintenance merge pack-objects pull push receive-pack rev-list tag unpack-objects upload-pack version
+t5710-promisor-remote-capability	49	41	1-41	-	add clone commit config fetch index-pack init maintenance merge pack-objects pull push receive-pack remote repack rev-list rev-parse tag unpack-objects update-ref upload-pack version
+t5801-remote-helpers	23	35	1-20,22-23,26-35	24-25	add branch cat-file checkout clone commit config fast-export fast-import fetch for-each-ref init maintenance merge pull push reset rev-list rev-parse symbolic-ref tag unpack-objects version
+t5802-connect-helper	4	8	1-8	-	clone commit config daemon fetch for-each-ref index-pack init maintenance merge pack-objects pull remote-ext rev-list tag unpack-objects upload-pack version	remote-ext=2,7-8
+t5810-proto-disable-local	9	54	1-54	-	add clone commit config fetch index-pack init maintenance pack-objects push receive-pack rev-list tag unpack-objects upload-pack version
+t5811-proto-disable-git	7	26	1-26	-	add clone commit config daemon fetch index-pack init maintenance pack-objects push receive-pack rev-list tag unpack-objects upload-pack version
+t5812-proto-disable-http	13	29	1-29	-	add clone commit config fetch index-pack init maintenance pack-objects push receive-pack remote-http rev-list send-pack tag unpack-objects version
+t5813-proto-disable-ssh	18	81	1-81	-	add clone commit config fetch index-pack init maintenance pack-objects push receive-pack rev-list tag unpack-objects upload-pack version
+t5814-proto-disable-ext	7	27	1-27	-	add clone commit config fetch index-pack init maintenance pack-objects push receive-pack remote-ext rev-list tag unpack-objects upload-pack version
+t5815-submodule-protos	8	8	1-8	-	add checkout clone commit config index-pack init maintenance pack-objects remote-ext rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag upload-pack version	remote-ext=3
+t5900-repo-selection	9	8	1-8	-	add clone commit commit-tree config fetch hash-object init log maintenance pack-objects rev-list tag unpack-objects update-ref upload-pack version
+t6000-rev-list-misc	9	24	1-24	-	add branch cat-file checkout commit config hash-object init log maintenance notes pack-objects rebase repack reset rev-list rev-parse rm tag update-ref version
+t6001-rev-list-graft	3	14	1-14	-	add commit config init maintenance rev-list rev-parse show update-ref version
+t6002-rev-list-bisect	20	53	1-53	-	commit-tree config init rev-list rev-parse update-index update-ref version write-tree
+t6003-rev-list-topo-order	14	36	1-36	-	cat-file commit-tree config init rev-list rev-parse update-index update-ref version write-tree
+t6004-rev-list-path-optim	3	7	1-7	-	add checkout commit commit-tree config init maintenance merge rev-list rev-parse stash tag version
+t6005-rev-list-count	4	6	1-6	-	add commit config init maintenance rev-list rev-parse version
+t6006-rev-list-format	9	80	1-27,29-34,36-41,43-80	28,35,42	add commit commit-tree config init log maintenance reflog rev-list rev-parse show version
+t6007-rev-list-cherry-pick-file	7	23	1-23	-	add checkout cherry-pick commit config init maintenance name-rev rev-list rev-parse revert symbolic-ref tag version
+t6008-rev-list-submodule	3	2	1-2	-	add checkout clone commit config init maintenance rev-list rev-parse sh-i18n--envsubst submodule submodule--helper symbolic-ref upload-pack version
+t6009-rev-list-parent	29	15	1-15	-	add checkout commit config diff-index init log maintenance merge merge-base merge-octopus read-tree rev-list rev-parse sh-i18n--envsubst stash tag version write-tree
+t6010-merge-base	35	18	1-18	-	add branch checkout commit commit-tree config init maintenance merge merge-base merge-ours mktree name-rev reset rev-parse show-branch stash tag update-ref version
+t6011-rev-list-with-bad-commit	2	6	1-6	-	add commit commit-graph config fsck init log maintenance multi-pack-index pack-objects refs repack rev-list rev-parse version
+t6012-rev-list-simplify	43	43	1-43	-	add branch checkout commit config init log maintenance merge name-rev rev-list rev-parse rm stash switch symbolic-ref tag version
+t6013-rev-list-reverse-parents	2	3	1-3	-	add checkout commit config init maintenance merge merge-ours rev-list stash tag version
+t6014-rev-list-all	2	4	1-4	-	add checkout commit config gc init maintenance pack-objects pack-refs prune reflog repack rerere rev-list show version worktree
+t6016-rev-list-graph-simplify-history	20	12	1-12	-	add branch checkout commit config diff-index init log maintenance merge merge-base merge-octopus merge-ours read-tree rev-parse sh-i18n--envsubst stash tag version write-tree
+t6017-rev-list-stdin	48	40	1-40	-	add checkout commit config init log maintenance rev-list rev-parse update-ref version
+t6018-rev-list-glob	44	95	1-6,9-93	-	add checkout commit config init maintenance rev-list rev-parse shortlog tag update-ref version
+t6019-rev-list-ancestry-path	22	18	1-18	-	add checkout commit config init log maintenance merge merge-ours reset rev-list stash tag version
+t6020-bundle-misc	56	37	1-25,27-37	26	add bundle checkout clone commit config fetch for-each-ref index-pack init log ls-remote maintenance merge multi-pack-index pack-objects repack reset rev-list rev-parse show-index show-ref stash tag update-ref upload-pack version
+t6021-rev-list-exclude-hidden	17	62	1-62	-	config fast-import init rev-list rev-parse version
+t6022-rev-list-missing	40	47	1-47	-	add branch cat-file commit config init maintenance rev-list rev-parse tag version
+t6030-bisect-porcelain	71	105	1-105	-	add bisect branch checkout clone commit config for-each-ref init log maintenance merge merge-base pack-objects pack-refs reflog reset rev-list rev-parse rm show show-ref stash status tag upload-pack version worktree
+t6040-tracking-info	39	49	1-49	-	add branch checkout clone commit config fetch init maintenance pack-objects push receive-pack remote reset rev-list rev-parse status tag unpack-objects update-ref upload-pack version
+t6041-bisect-submodule	58	14	1-8,11-14	-	add bisect branch checkout clone commit config diff diff-files diff-index fetch init maintenance pack-objects push receive-pack reset rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref unpack-objects update-index upload-pack version
+t6050-replace	17	37	1-32,37	33-36	add apply bisect branch cat-file checkout cherry-pick clone commit commit-graph config fetch fsck hash-object index-pack init log maintenance merge mktag multi-pack-index pack-objects push receive-pack refs remote repack replace reset rev-list rev-parse show show-ref stash status tag unpack-objects update-ref upload-pack version
+t6060-merge-index	5	7	1-7	-	add cat-file checkout checkout-index clone commit config diff-files init maintenance merge-file merge-index merge-one-file read-tree rev-parse sh-i18n--envsubst tag unpack-file update-index upload-pack version
+t6099-merge-base-side-exhaustion	3	4	1-4	-	add checkout commit commit-graph config init maintenance merge merge-base rev-parse stash tag version
+t6100-rev-list-in-order	2	3	1-3	-	add cat-file commit config init maintenance rev-list rm version
+t6101-rev-parse-parents	14	38	1-38	-	add checkout commit config init maintenance merge pack-objects repack rev-list rev-parse stash tag version
+t6102-rev-list-unexpected-objects	3	22	1-22	-	cat-file commit-tree config hash-object init mktree rev-list tag version
+t6110-rev-list-sparse	2	2	1-2	-	add checkout commit config init maintenance merge rev-list stash tag version
+t6111-rev-list-treesame	10	65	1-65	-	add branch checkout commit config init log maintenance merge name-rev revert stash tag version
+t6112-rev-list-filters-objects	12	54	1-53	54	add cat-file clone commit config fetch hash-object index-pack init ls-files maintenance pack-objects rev-list rev-parse tag upload-pack version
+t6113-rev-list-bitmap-filters	5	14	1-14	-	add cat-file commit config hash-object init maintenance pack-objects repack rev-list tag version
+t6114-keep-packs	2	3	1-3	-	add commit config init maintenance multi-pack-index pack-objects rev-list rev-parse show-index tag version
+t6115-rev-list-du	3	17	1-17	-	add cat-file commit config init maintenance pack-objects repack reset rev-list tag version
+t6120-describe	35	133	1-101,103-104,106-133	-	add branch cat-file checkout clone commit commit-graph config describe diff-index fast-import format-rev hash-object init log maintenance merge name-rev notes pack-refs reset rev-list rev-parse revert rm sh-i18n--envsubst stash status submodule submodule--helper symbolic-ref tag update-index update-ref upload-pack version	format-rev=115-122,124-133
+t6130-pathspec-noglob	3	21	1-21	-	add blame commit config init log maintenance rev-parse tag update-index version
+t6131-pathspec-icase	1	0	-	-	config init version
+t6132-pathspec-exclude	7	33	1-33	-	add apply archive clean commit config diff diff-files diff-index grep init log ls-files maintenance reset rev-parse rm stash update-index version
+t6133-pathspec-rev-dwim	2	6	1-6	-	add commit config init log maintenance show tag version
+t6134-pathspec-in-submodule	4	3	1-3	-	add checkout clone commit config init maintenance rev-parse rm sh-i18n--envsubst status submodule submodule--helper upload-pack version
+t6135-pathspec-with-attrs	6	37	1-37	-	add apply check-ignore commit config diff diff-index grep init ls-files maintenance restore stash status update-index version
+t6136-pathspec-in-bare	1	3	1-3	-	add clone commit config init log ls-files maintenance tag upload-pack version
+t6137-pathspec-wildcards-literal	7	25	1-25	-	add commit config init ls-files ls-tree maintenance version
+t6200-fmt-merge-msg	24	37	1,3-5,8-37	2,6-7	add branch checkout clone commit config fast-import fetch fmt-merge-msg index-pack init maintenance merge pack-objects reset rev-list rev-parse show show-branch stash tag upload-pack version
+t6300-for-each-ref	58	430	1-247,249-294,323,331,339-404,408,412,414-419,421,424	248,295-322,324-330,332-338,405-407,409-411,413,420,422-423,425-430	add branch cat-file checkout commit config describe for-each-ref hash-object init maintenance mktag remote reset rev-parse symbolic-ref tag update-ref version
+t6301-for-each-ref-errors	3	8	1,4-8	2-3	add cat-file commit config for-each-ref hash-object init maintenance rev-parse tag update-ref version
+t6302-for-each-ref-filter	13	63	1-63	-	add branch checkout commit config for-each-ref init maintenance pack-refs remote reset rev-parse symbolic-ref tag update-ref version worktree
+t6400-merge-df	7	7	1-7	-	add branch checkout clean commit config init ls-files maintenance merge mv reset rev-parse rm stash version
+t6401-merge-criss-cross	5	4	1-4	-	add branch checkout checkout-index commit config diff-index init maintenance merge merge-file merge-index merge-one-file merge-resolve read-tree reset rev-parse sh-i18n--envsubst stash unpack-file update-index version write-tree
+t6402-merge-rename	43	46	1-46	-	add branch checkout clean commit config diff fetch init ls-files maintenance merge mv pull read-tree reset rev-list rev-parse rm show-branch stash tag update-index upload-pack version
+t6403-merge-file	8	39	1-8,11-39	-	add cat-file config init merge-file reset rev-parse status symbolic-ref version worktree
+t6404-recursive-merge	8	6	1-6	-	add checkout commit config init ls-files maintenance merge mv reset rev-parse rm stash symbolic-ref update-index version
+t6405-merge-symlinks	4	7	1-7	-	add branch checkout commit config hash-object init maintenance merge reset stash update-index version
+t6406-merge-attr	12	13	1-13	-	add branch cat-file checkout commit config diff fetch init ls-files maintenance merge pack-objects read-tree reset rev-list rev-parse stash tag unpack-file unpack-objects upload-pack version
+t6407-merge-binary	6	3	1-3	-	add branch checkout checkout-index commit config diff-index init ls-files maintenance merge merge-file merge-index merge-one-file merge-resolve read-tree reset rev-parse sh-i18n--envsubst stash tag unpack-file update-index version write-tree
+t6408-merge-up-to-date	6	8	1-8	-	add branch commit config init maintenance merge merge-ours reset rev-parse stash tag version
+t6409-merge-subtree	10	12	1-12	-	add checkout commit config fetch hash-object init ls-files maintenance merge merge-ours pack-objects pull read-tree remote reset rev-list rm stash tag unpack-objects upload-pack version
+t6411-merge-filemode	11	19	1-19	-	add checkout commit config diff-index hash-object init ls-files maintenance merge merge-index merge-one-file merge-resolve read-tree reset rev-parse rm sh-i18n--envsubst stash update-index version write-tree
+t6412-merge-large-rename	12	10	1-10	-	add branch checkout commit config init maintenance merge mv reset rm stash tag version
+t6413-merge-crlf	2	3	1-3	-	add branch checkout commit config init maintenance merge merge-ours reset stash tag version
+t6414-merge-rename-nocruft	4	3	1-3	-	add branch checkout commit config init maintenance merge stash update-index version write-tree
+t6415-merge-dir-to-symlink	14	24	1-13,15-24	-	add checkout checkout-index clean commit config diff-index init maintenance merge merge-index merge-one-file merge-resolve read-tree reset rev-parse rm sh-i18n--envsubst stash tag update-index version write-tree
+t6416-recursive-corner-cases	62	40	1-17,19-21,23-35,37-40	-	add branch cat-file checkout clean commit config fast-export fast-import hash-object init log ls-files maintenance merge merge-file merge-ours mv reset rev-parse rm show stash status tag unpack-objects update-index version
+t6417-merge-ours-theirs	7	7	1-7	-	add checkout commit config diff fetch init maintenance merge pull reset rev-list stash upload-pack version
+t6418-merge-text-auto	8	11	1-11	-	add branch checkout commit config diff init ls-files maintenance merge mv reset restore rm stash status tag update-index version
+t6419-merge-ignorecase	4	2	1-2	-	add branch checkout commit config init maintenance merge mv reset rm stash tag version
+t6421-merge-partial-clone	11	3	1-3	-	add branch checkout clone commit config fetch index-pack init maintenance merge mv pack-objects rev-list rm sparse-checkout stash switch upload-pack version
+t6422-merge-rename-corner-cases	59	27	1,7-13,16-27	-	add branch cat-file checkout clean commit commit-tree config hash-object init ls-files maintenance merge merge-file mktree mv read-tree reset rev-parse rm show stash status tag update-index update-ref version
+t6423-merge-rename-directories	169	83	1-38,40-61,63-83	-	add branch cat-file checkout cherry-pick clean commit config diff hash-object init ls-files ls-tree maintenance merge merge-file mv notes read-tree rebase reset rev-parse rm stash status switch tag update-index version
+t6424-merge-unrelated-index-changes	22	19	1-19	-	add apply branch checkout checkout-index clean commit config diff diff-index init maintenance merge merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve mv read-tree reset rev-parse rm sh-i18n--envsubst stash unpack-file update-index version write-tree
+t6425-merge-rename-delete	3	1	1	-	add checkout commit config init maintenance merge mv rm stash version
+t6426-merge-skip-unneeded-updates	28	13	1-13	-	add branch cat-file checkout commit config hash-object init ls-files maintenance merge merge-file mv rev-parse stash update-index version
+t6427-diff3-conflict-markers	11	9	1-9	-	add am apply branch checkout commit config format-patch init mailsplit maintenance merge rebase rev-parse rm stash tag version
+t6428-merge-conflicts-sparse	5	2	1-2	-	add branch checkout commit config init ls-files maintenance merge read-tree sparse-checkout stash update-index version
+t6429-merge-sequence-rename-caching	26	12	1-12	-	add branch checkout commit config init ls-files maintenance mv rebase replay revert rm switch update-ref version	replay=1-9,11-12
+t6430-merge-recursive	22	36	1-36	-	add branch checkout cherry-pick commit config hash-object init ls-files ls-tree maintenance merge merge-ours merge-recursive mv read-tree reset rev-parse rm stash status update-index version
+t6431-merge-criscross	5	2	1-2	-	add branch checkout commit config init maintenance merge mv rm stash version
+t6432-merge-recursive-space-options	5	11	1-11	-	add checkout cherry-pick commit config init maintenance merge-recursive read-tree show-branch update-index version
+t6433-merge-toplevel	27	15	1-15	-	add branch checkout commit config diff diff-index fetch init maintenance merge merge-base merge-octopus read-tree reset rev-list rev-parse rm sh-i18n--envsubst stash status tag update-index upload-pack version write-tree
+t6434-merge-recursive-rename-options	19	29	1-29	-	add checkout commit config diff init ls-files ls-tree maintenance merge-recursive read-tree rm version
+t6435-merge-sparse	3	6	1-6	-	add commit config init maintenance merge reset rm stash status tag version
+t6436-merge-overwrite	11	18	1-18	-	add checkout commit config init maintenance merge mv read-tree reset rev-parse rm show stash symbolic-ref tag update-index version
+t6437-submodule-merge	95	25	1-17,19,21-25	-	add branch checkout clone commit commit-graph config index-pack init ls-files ls-tree maintenance merge merge-ours pack-objects read-tree reset rev-list rev-parse sh-i18n--envsubst stash status submodule submodule--helper switch tag upload-pack version
+t6438-submodule-directory-file-conflicts	188	56	1-8,11-22,25-36,39-50,53-56	-	add branch checkout clone commit config diff diff-files diff-index fetch init maintenance merge pack-objects push read-tree receive-pack rev-list rev-parse revert rm sh-i18n--envsubst stash status submodule submodule--helper symbolic-ref unpack-objects update-index upload-pack version
+t6439-merge-co-error-msgs	5	6	1-6	-	add checkout commit config init maintenance merge read-tree reset rm stash version
+t6500-gc	56	35	1-10,12-35	11	add branch clone commit commit-graph config fetch fsck gc index-pack init maintenance multi-pack-index pack-objects pack-refs prune reflog refs repack rerere reset rev-list rev-parse tag update-ref upload-pack var version worktree
+t6501-freshen-objects	16	42	1-42	-	add branch cat-file checkout commit commit-graph commit-tree config fsck gc hash-object init maintenance mktree multi-pack-index pack-objects pack-refs prune read-tree reflog refs repack rerere reset update-ref version worktree write-tree
+t6600-test-reach	89	63	1-63	-	add branch checkout commit commit-graph commit-tree config for-each-ref init maintenance merge merge-base mktree reflog reset rev-list rev-parse show-ref stash tag version
+t6601-path-walk	45	36	1-36	-	add checkout commit config hash-object init maintenance mktree mv reset rev-parse rm switch tag update-ref version
+t6700-tree-depth	4	12	1-12	-	archive commit-tree config diff-tree fast-import init ls-tree rev-list unpack-objects version
+t7001-mv	28	64	1-64	-	add branch checkout clone commit config diff-files diff-index diff-tree hash-object init ls-files ls-tree maintenance mv reset rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper update-index upload-pack version write-tree
+t7002-mv-sparse-checkout	12	22	1-22	-	add cat-file commit config init ls-files maintenance mv reset rev-parse sparse-checkout version
+t7004-tag	29	232	1-85,140-217,219-232	86-139,218	add branch cat-file checkout column commit config fast-import hash-object init log maintenance merge merge-ours pack-refs reflog replace reset rev-parse show-ref stash tag update-ref version
+t7005-editor	4	12	1-12	-	add commit config init maintenance show tag var version
+t7006-pager	3	109	1-2,8-9,11,38-39,42,44,87,96,100,102-103	3-7,10,12-37,40-41,43,45-86,88-95,97-99,101,104-109	add commit config init log maintenance tag var version
+t7007-show	6	18	1-18	-	add branch checkout commit config hash-object init maintenance merge reset rev-parse show stash switch tag version worktree
+t7010-setup	3	16	1-16	-	add blame commit config init log ls-files maintenance rm version
+t7011-skip-worktree-reading	5	15	1-15	-	add commit config diff-files diff-index init ls-files maintenance reset tag update-index version
+t7012-skip-worktree-writing	5	11	1-11	-	add checkout clean commit config diff diff-index init ls-files maintenance read-tree reset rm sparse-checkout stash status tag update-index version
+t7030-verify-tag	1	16	-	1-16	config init version
+t7031-verify-tag-signed-ssh	10	14	1-14	-	add branch cat-file checkout commit config hash-object init maintenance merge notes rebase rev-list rev-parse stash tag verify-tag version
+t7060-wtstatus	7	17	1-17	-	add branch checkout commit config diff diff-index init maintenance merge mv reset rev-parse rm stash status tag update-index version
+t7061-wtstatus-ignore	5	26	1-26	-	add commit config init maintenance status tag version
+t7062-wtstatus-ignorecase	1	1	1	-	add config init status version
+t7063-status-untracked-cache	29	58	1-58	-	add checkout commit config init ls-files maintenance rm status tag update-index version write-tree
+t7064-wtstatus-pv2	13	28	1-28	-	add apply branch checkout clone commit config diff-index hash-object init maintenance merge mv reset rev-parse rm sh-i18n--envsubst stash status submodule submodule--helper update-index update-ref upload-pack version
+t7101-reset-empty-subdirs	2	10	1-10	-	add commit config init maintenance reset version
+t7102-reset	19	38	1-38	-	add branch checkout commit config diff diff-files diff-index fetch hash-object init log ls-files ls-tree maintenance merge mv pull reset rev-list rev-parse rm stash status tag update-index update-ref upload-pack version write-tree
+t7103-reset-bare	2	13	1-13	-	add clone commit config init maintenance reset show upload-pack version
+t7104-reset-hard	4	3	1-3	-	add commit config init ls-files maintenance reset rev-parse rm update-index version write-tree
+t7105-reset-patch	7	13	1-13	-	add apply commit config diff-index init maintenance reset rev-parse show tag version
+t7106-reset-unborn-branch	3	7	1-7	-	add apply config diff-index init ls-files reset version
+t7107-reset-pathspec-file	4	11	1-11	-	add commit config init maintenance reset rm status tag version
+t7110-reset-merge	9	21	1-21	-	add branch checkout commit config diff init maintenance merge reset rev-parse stash tag update-index version
+t7111-reset-table	13	42	1-42	-	add branch checkout checkout-index commit config init maintenance merge reset stash tag version
+t7112-reset-submodule	203	82	1-8,10-15,18-28,30-48,51-62,65-74,79-82	-	add branch checkout clone commit config diff diff-files diff-index fetch init maintenance pack-objects push read-tree receive-pack reset rev-list rev-parse revert rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref unpack-objects update-index update-ref upload-pack version
+t7113-post-index-change-hook	3	4	1-4	-	add checkout commit config hash-object init maintenance reset rev-parse status update-index version
+t7201-co	22	49	1-49	-	add branch checkout clean commit config diff hash-object init log ls-files maintenance merge read-tree reset rev-parse rm show-ref stash status symbolic-ref tag update-index update-ref version
+t7300-clean	12	55	1-35,38-51,53-55	52	add branch checkout clean clone commit config init maintenance rev-parse sh-i18n--envsubst status submodule submodule--helper tag update-index upload-pack version
+t7301-clean-interactive	3	23	1-22	23	add clean commit config init maintenance version
+t7400-submodule-basic	187	124	1-124	-	add apply branch checkout clean clone commit config describe diff diff-files fetch for-each-ref format-patch index-pack init log ls-files maintenance merge mv pack-objects pull remote reset rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper symbolic-ref tag unpack-objects update-index upload-pack version
+t7401-submodule-summary	21	25	1-25	-	add checkout-index commit config hash-object init log maintenance reset rev-list rev-parse sh-i18n--envsubst submodule submodule--helper version
+t7402-submodule-rebase	6	6	1-6	-	add branch checkout clone commit config diff fetch init ls-files maintenance merge notes pack-objects pull rebase reset rev-list rev-parse stash status unpack-objects update-index upload-pack version
+t7403-submodule-sync	41	18	1-18	-	add checkout clone commit config fetch init maintenance merge pack-objects pull remote rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper unpack-objects upload-pack version
+t7406-submodule-update	149	75	1-75	-	add branch checkout clone commit commit-graph config diff fetch fsck hash-object index-pack init log ls-files ls-tree maintenance merge merge-base multi-pack-index pack-objects pull push rebase receive-pack refs remote reset rev-list rev-parse rm sh-i18n--envsubst stash status submodule submodule--helper switch tag unpack-objects update-index upload-pack version
+t7407-submodule-foreach	79	23	1-23	-	add checkout clone commit config describe fetch init maintenance merge pack-objects pull rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag unpack-objects upload-pack version
+t7408-submodule-reference	21	16	1-16	-	add checkout clone commit config count-objects for-each-ref index-pack init maintenance pack-objects prune repack rev-list rev-parse sh-i18n--envsubst submodule submodule--helper upload-pack version
+t7409-submodule-detached-work-tree	13	3	1-3	-	add checkout clone commit config fetch init maintenance merge pack-objects pull push receive-pack rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag unpack-objects upload-pack version
+t7411-submodule-config	5	20	1-20	-	add checkout clone commit config init maintenance mv reset rev-parse rm sh-i18n--envsubst status submodule submodule--helper tag upload-pack version
+t7412-submodule-absorbgitdirs	18	12	1-12	-	add branch checkout clone commit commit-graph config fsck init maintenance multi-pack-index refs reset rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper tag upload-pack version worktree
+t7413-submodule-is-active	8	10	1-10	-	add checkout clone commit config init maintenance rev-parse sh-i18n--envsubst status submodule submodule--helper tag upload-pack version
+t7414-submodule-mistakes	2	5	1-5	-	add checkout clone commit config init maintenance rev-parse rm sh-i18n--envsubst submodule submodule--helper tag upload-pack version
+t7416-submodule-dash-url	12	18	1-18	-	add checkout clone commit config init log maintenance pack-objects push receive-pack rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper tag unpack-objects upload-pack version
+t7417-submodule-path-url	2	5	1-4	5	add checkout clone commit config init maintenance mv pack-objects push receive-pack rev-parse sh-i18n--envsubst submodule submodule--helper unpack-objects upload-pack version
+t7418-submodule-sparse-gitmodules	9	9	1-9	-	add checkout clone commit config fetch init log maintenance merge pack-objects pull read-tree reset rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper unpack-objects upload-pack version
+t7419-submodule-set-branch	11	9	1-9	-	add checkout clone commit config fetch init maintenance rev-list rev-parse sh-i18n--envsubst show submodule submodule--helper upload-pack version
+t7420-submodule-set-url	6	3	1-3	-	add checkout clone commit config fetch init maintenance pack-objects rev-list rev-parse sh-i18n--envsubst show submodule submodule--helper unpack-objects upload-pack version
+t7421-submodule-summary-add	7	5	1-5	-	add checkout clone commit config fetch init log maintenance mv pack-objects rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper tag unpack-objects upload-pack version
+t7422-submodule-output	22	18	1-18	-	add checkout clone commit commit-tree config describe fetch hash-object init maintenance merge mktree pack-objects pull reset rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper tag unpack-objects upload-pack version
+t7423-submodule-symlinks	4	6	1-6	-	add checkout clone commit config fetch init maintenance pack-objects restore rev-list rev-parse sh-i18n--envsubst submodule submodule--helper tag unpack-objects upload-pack version
+t7424-submodule-mixed-ref-formats	13	7	1-7	-	add checkout clone commit config describe fetch index-pack init maintenance merge pack-objects pull refs rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper tag unpack-objects upload-pack version
+t7425-submodule-gitdir-path-extension	68	23	1-23	-	add checkout clone commit config describe diff-files diff-index fetch hash-object init maintenance pack-objects push read-tree receive-pack rev-list rev-parse sh-i18n--envsubst submodule submodule--helper switch tag unpack-objects update-index upload-pack version
+t7426-submodule-get-default-remote	7	16	1-16	-	add checkout clone commit config fetch init maintenance merge pack-objects pull remote rev-list rev-parse sh-i18n--envsubst submodule submodule--helper unpack-objects update-index upload-pack version
+t7427-submodule-object-storage-format	8	7	1-7	-	add checkout clone commit config index-pack init maintenance pack-objects rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper tag upload-pack version
+t7450-bad-git-dotfiles	21	50	1-44,46-50	45	add checkout clone commit commit-graph config fsck hash-object index-pack init ls-files ls-tree maintenance mktree multi-pack-index mv pack-objects push read-tree receive-pack refs rev-list rev-parse rm sh-i18n--envsubst status submodule submodule--helper tag unpack-objects update-ref upload-pack version
+t7500-commit-template-squash-signoff	21	57	1-57	-	add cat-file checkout commit config diff diff-files diff-index init log ls-files ls-tree maintenance reset rev-parse tag version
+t7501-commit-basic-functionality	19	77	1-77	-	add cat-file checkout commit config diff diff-tree init log ls-files ls-tree maintenance merge merge-ours notes reset rev-parse rm show stash status tag var version
+t7502-commit-porcelain	22	82	1-52,54-79,82	53,80-81	add branch cat-file checkout cherry-pick clean commit config diff-tree init log ls-tree maintenance merge name-rev reflog reset rev-parse rm stash status tag var version
+t7503-pre-commit-and-pre-merge-commit-hooks	10	22	1-22	-	add branch checkout commit config init maintenance merge rev-parse show stash version
+t7504-commit-msg-hook	7	30	1-28,30	-	add branch checkout commit config init log maintenance merge notes read-tree rebase rev-parse rm stash update-index version
+t7505-prepare-commit-msg-hook	16	23	1-23	-	add branch checkout cherry-pick commit config init log maintenance merge notes rebase rev-parse stash tag version
+t7506-status-submodule	12	40	1-40	-	add checkout clean clone commit config diff init maintenance merge reset rev-parse rm sh-i18n--envsubst stash status submodule submodule--helper upload-pack version
+t7507-commit-verbose	9	45	1-45	-	add checkout clone commit config init log maintenance rev-parse sh-i18n--envsubst status submodule submodule--helper upload-pack version
+t7508-status	68	131	1-42,51-130	43-50,131	add branch checkout clone commit config diff diff-files fsmonitor--daemon init log maintenance reset rev-list rev-parse rm sh-i18n--envsubst stash status submodule submodule--helper tag update-index upload-pack version
+t7509-commit-authorship	4	12	1-12	-	add cat-file checkout commit config hash-object init maintenance rev-parse tag update-ref version
+t7510-signed-commit	2	29	28	1-27,29	commit config init maintenance show version
+t7511-status-index	5	24	1-24	-	add config init status version
+t7512-status-help	27	47	1-47	-	add am apply bisect branch checkout cherry-pick commit config format-patch init mailsplit maintenance merge rebase reflog reset rev-parse revert rm stash status tag version worktree
+t7514-commit-patch	2	3	1-3	-	add apply commit config diff-files init maintenance version
+t7515-status-symlinks	2	3	1-3	-	add commit config init maintenance reset status tag version
+t7516-commit-races	2	2	1-2	-	checkout commit config init maintenance rev-parse show version
+t7517-per-repo-email	5	16	1-16	-	add branch checkout clone commit config init log maintenance rebase tag upload-pack version
+t7518-ident-corner-cases	1	5	1-5	-	commit config init log maintenance version
+t7519-status-fsmonitor	20	37	1-2,4-37	3	add clean clone commit config diff-index fsmonitor--daemon init ls-files maintenance reset restore rev-parse sparse-checkout status tag update-index upload-pack version
+t7520-ignored-hook-warning	1	5	1-5	-	commit config init maintenance rev-parse version
+t7521-ignored-mode	3	12	1-12	-	add clean commit config init maintenance reset status version
+t7524-commit-summary	1	2	1-2	-	add commit config diff init maintenance reset tag version
+t7525-status-rename	1	15	1-15	-	add commit config init maintenance status version
+t7526-commit-pathspec-file	2	11	1-11	-	add commit config diff-tree init maintenance reset tag version
+t7527-builtin-fsmonitor	40	70	1-4,7-70	5-6	add branch checkout clean clone commit config diff-index fetch fsmonitor--daemon init ls-files maintenance merge notes pull rebase reset rev-list rev-parse sh-i18n--envsubst sparse-checkout stash status submodule submodule--helper tag update-index upload-pack version worktree
+t7528-signed-commit-ssh	13	29	1-26	-	add branch cat-file checkout commit commit-tree config hash-object init log maintenance merge notes rebase rev-parse show stash tag verify-commit version write-tree	verify-commit=4-13,15-18
+t7600-merge	39	87	1-74,78-87	75-77	add branch cat-file checkout checkout-index clone commit config diff diff-index fetch init log maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-resolve pack-objects pack-refs pull read-tree reflog remote rerere reset rev-list rev-parse rm sh-i18n--envsubst show stash status tag unpack-file unpack-objects update-index update-ref upload-pack version write-tree
+t7601-merge-pull-config	31	65	1-65	-	add checkout-index commit config diff diff-files diff-index fetch init ls-files maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-resolve mv notes pull read-tree rebase reflog reset rev-list rev-parse sh-i18n--envsubst stash tag unpack-file update-index upload-pack version write-tree
+t7602-merge-octopus-many	19	5	1-5	-	add commit config diff diff-index init maintenance merge merge-base merge-octopus read-tree reset rev-parse sh-i18n--envsubst stash tag version write-tree
+t7603-merge-reduce-heads	10	13	1-13	-	add checkout-index commit config diff diff-index fetch hash-object init maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file pull read-tree reset rev-list rev-parse sh-i18n--envsubst show stash tag unpack-file upload-pack version write-tree
+t7604-merge-custom-message	2	8	1-8	-	add cat-file commit config init maintenance merge reset stash tag version
+t7605-merge-resolve	3	4	1-4	-	add checkout-index commit config diff diff-index hash-object init ls-files ls-tree maintenance merge merge-file merge-index merge-one-file merge-resolve read-tree reset rev-parse sh-i18n--envsubst stash tag unpack-file update-index version write-tree
+t7606-merge-custom	3	4	1-4	-	add commit config diff init maintenance merge read-tree reset rev-parse stash tag update-index version
+t7607-merge-state	3	1	1	-	add checkout checkout-index commit config diff diff-index init maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file read-tree rev-parse sh-i18n--envsubst stash unpack-file version write-tree
+t7608-merge-messages	4	5	1-5	-	add checkout commit config diff-index init log maintenance merge merge-base merge-octopus read-tree rev-parse sh-i18n--envsubst stash tag update-ref version write-tree
+t7611-merge-abort	4	19	1-19	-	add checkout commit config diff init maintenance merge read-tree reset rev-parse stash update-index version
+t7612-merge-verify-signatures	1	16	-	1-16	config init version
+t7614-merge-signoff	2	4	1-4	-	add cat-file checkout commit config init maintenance merge stash tag var version
+t7615-diff-algo-with-mergy-operations	2	7	1-7	-	add cherry-pick commit config init maintenance merge reset stash tag version
+t7700-repack	22	48	1-36,38-48	37	add cat-file checkout clone commit commit-graph commit-tree config fast-import for-each-ref fsck hash-object index-pack init log ls-tree maintenance mktree multi-pack-index pack-objects prune-packed reflog refs repack reset rev-list rev-parse rm show show-index sparse-checkout tag update-ref upload-pack verify-pack version
+t7701-repack-unpack-unreachable	5	9	1-9	-	add branch cat-file checkout commit config gc hash-object index-pack init maintenance mktag pack-objects pack-refs prune prune-packed reflog repack rerere reset rev-parse show verify-pack version worktree
+t7702-repack-cyclic-alternate	1	2	1-2	-	add commit commit-graph config fsck init maintenance multi-pack-index pack-objects refs repack version
+t7703-repack-geometric	13	18	1-18	-	add cat-file checkout clone commit commit-graph config fast-import fsck init maintenance multi-pack-index pack-objects prune-packed refs remote repack rev-parse show-index tag unpack-objects upload-pack version
+t7704-repack-cruft	31	30	1-30	-	add branch cat-file checkout clone commit config for-each-ref hash-object init maintenance merge mktree multi-pack-index pack-objects prune-packed reflog repack reset rev-list rev-parse rm show-index stash tag update-ref upload-pack version
+t7705-repack-incremental-midx	16	17	1-17	-	add checkout commit commit-graph config fast-import fsck hash-object init maintenance multi-pack-index pack-objects refs repack rev-list rev-parse tag version
+t7706-repack-drop-filtered	3	16	1-16	-	add cat-file checkout clone commit config hash-object init maintenance merge pack-objects repack rev-parse stash tag upload-pack version
+t7810-grep	24	265	1-37,39-95,97-192,194-215,217,220-221,227-230,233-241,245-252,255-265	38,96,193,216,218-219,222-226,231-232,242-244,253-254	add checkout clone commit config fetch grep index-pack init log ls-files ls-tree maintenance mktree pack-objects rev-list rm tag update-index upload-pack version
+t7811-grep-open	3	10	1-10	-	add commit config grep init maintenance reset tag var version
+t7812-grep-icase-non-ascii	1	18	-	1-18	config init version
+t7813-grep-icase-iso	1	2	-	1-2	config init version
+t7814-grep-recurse-submodules	31	35	1-25,33-35	-	add checkout clean clone commit config fetch grep index-pack init maintenance mv pack-objects replace reset rev-list rev-parse sh-i18n--envsubst status submodule submodule--helper upload-pack version
+t7815-grep-binary	3	22	1-11,13-22	12	add checkout commit config grep init maintenance reset rm version
+t7816-grep-binary-pattern	7	145	1-2,5,8,11,14,17,20,23,26,29,32,35,38,41,44,47,50,53,56,59,62,65,68,71,74,77,80,83,86,89,92,95,98,101,104,107,110,113,116,119,122,125,128,131,134,137,140,143	3-4,6-7,9-10,12-13,15-16,18-19,21-22,24-25,27-28,30-31,33-34,36-37,39-40,42-43,45-46,48-49,51-52,54-55,57-58,60-61,63-64,66-67,69-70,72-73,75-76,78-79,81-82,84-85,87-88,90-91,93-94,96-97,99-100,102-103,105-106,108-109,111-112,114-115,117-118,120-121,123-124,126-127,129-130,132-133,135-136,138-139,141-142,144-145	add commit config grep init maintenance version
+t7817-grep-sparse-checkout	4	8	1-8	-	add branch checkout commit config grep init maintenance merge rev-parse sh-i18n--envsubst sparse-checkout stash status submodule submodule--helper tag update-index version
+t7900-maintenance	51	82	1-27,29-82	28	add branch checkout clone commit commit-graph config count-objects fast-import fetch for-each-ref gc hash-object init log maintenance merge multi-pack-index pack-objects pack-refs prune prune-packed reflog remote repack rerere reset rev-list rev-parse stash switch tag unpack-objects update-ref upload-pack version worktree
+t8001-annotate	15	117	1-117	-	add annotate blame checkout clone commit config init maintenance merge restore rev-parse stash tag upload-pack version
+t8002-blame	18	135	1-135	-	add blame checkout clone commit config index-pack init maintenance merge pack-objects restore rev-parse stash tag upload-pack version
+t8003-blame-corner-cases	6	32	1-32	-	add annotate blame checkout cherry-pick commit config hash-object init maintenance mv reset rev-parse rm show version
+t8004-blame-with-conflicts	2	3	1-3	-	add blame checkout commit config init maintenance merge rm stash version
+t8005-blame-i18n	1	5	1-5	-	add blame commit config init maintenance version
+t8006-blame-textconv	4	16	1-16	-	add blame checkout commit config init maintenance update-index version
+t8007-cat-file-textconv	2	15	1-15	-	add cat-file commit config init maintenance update-index version
+t8008-blame-formats	2	5	1-5	-	add blame commit config hash-object init maintenance rev-parse version write-tree
+t8009-blame-vs-topicbranches	2	2	1-2	-	add blame commit config init maintenance merge reset rev-parse stash tag version
+t8010-cat-file-filters	1	9	1-9	-	add cat-file commit config init maintenance rev-parse show version
+t8011-blame-split-file	2	10	1-10	-	add blame commit config init maintenance rev-parse rm tag version
+t8012-blame-colors	19	122	1-122	-	add blame checkout clone commit config init maintenance merge restore rev-parse stash tag upload-pack version
+t8013-blame-ignore-revs	12	38	1-37	38	add annotate blame checkout clone commit config hash-object init maintenance merge reset rev-parse rm stash tag update-index upload-pack version
+t8014-blame-ignore-fuzzy	17	16	1-16	-	add blame commit config init maintenance rev-parse version
+t8015-blame-diff-algorithm	1	7	1-7	-	add blame commit config init maintenance version
+t8020-last-modified	11	28	1-28	-	add checkout commit config init last-modified maintenance merge name-rev rm sparse-checkout stash switch tag version
+t9002-column	2	16	1-16	-	column config init version
+t9003-help-autocorrect	3	10	1-10	-	branch clone commit config init log maintenance reset status upload-pack version worktree
+t9210-scalar	28	23	1-23	-	add cat-file checkout commit config diagnose fetch for-each-ref fsmonitor--daemon index-pack init ls-remote maintenance pack-objects repack rev-list rev-parse scalar sparse-checkout switch tag upload-pack version	diagnose=23
+t9211-scalar-clone	17	14	1-9,11-14	10	add branch checkout commit config fetch for-each-ref fsmonitor--daemon index-pack init ls-remote maintenance pack-objects scalar sparse-checkout switch tag upload-pack version
+t9300-fast-import	35	269	1-32,34-269	33	add branch cat-file checkout commit commit-graph commit-tree config diff diff-tree fast-export fast-import fetch fsck gc hash-object index-pack init log ls-tree maintenance mktree multi-pack-index mv pack-objects pack-refs prune reflog refs repack replace rerere rev-list rev-parse sh-i18n--envsubst show show-ref submodule submodule--helper tag unpack-objects update-ref upload-pack verify-pack version worktree write-tree
+t9301-fast-import-notes	36	17	1-17	-	cat-file config fast-import init log ls-tree rev-list rev-parse unpack-objects version
+t9302-fast-import-unpack-limit	3	3	1-3	-	commit-graph config fast-import fsck hash-object init multi-pack-index refs rev-parse unpack-objects version
+t9303-fast-import-compression	3	16	1-16	-	config fast-import init unpack-objects version
+t9304-fast-import-marks	2	8	1-8	-	add checkout clone commit config fast-export fast-import init maintenance rev-parse sh-i18n--envsubst submodule submodule--helper tag unpack-objects upload-pack version
+t9305-fast-import-signatures	4	26	1,7-8,15,20,25-26	2-6,9-14,16-19,21-24	add cat-file checkout commit config fast-export fast-import init maintenance rev-parse tag unpack-objects verify-commit version	verify-commit=26
+t9306-fast-import-signed-tags	4	26	1-2,8-10,15,20,25-26	3-7,11-14,16-19,21-24	add cat-file commit config fast-export fast-import init maintenance rev-parse tag unpack-objects verify-tag version
+t9350-fast-export	18	73	1-20,24-26,36-47,49-71	21-23,27-35,72-73	add branch cat-file checkout clone commit config diff fast-export fast-import hash-object init log ls-files ls-tree maintenance merge merge-ours mv read-tree reset rev-list rev-parse rm sh-i18n--envsubst show stash status submodule submodule--helper tag unpack-objects update-index update-ref upload-pack version
+t9850-shell	1	5	1-5	-	config init shell upload-pack version
+t9903-bash-prompt	17	67	1-67	-	add am apply bisect check-ignore checkout cherry-pick commit config describe diff format-patch init log ls-files mailsplit maintenance merge pack-refs rebase reset rev-parse revert stash status symbolic-ref tag update-index version
+t9904-url-parse	6	53	1-53	-	config init url-parse version
+x5584-http-retry-after-zero	2	2	1-2	-	add clone commit config init ls-remote maintenance remote-http tag upload-pack version
