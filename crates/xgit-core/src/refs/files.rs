@@ -1,20 +1,46 @@
+mod directory;
+mod log;
+mod update;
+
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::error::message;
+use crate::lockfile::Lock;
 use crate::oid::{HashKind, Oid};
+use crate::permissions::Sharing;
 use crate::reflog::Reflog;
 use crate::{Error, Result};
 
 use super::name::{self, Owner};
-use super::packed::PackedRefs;
-use super::{Backend, Peeled, Stored, Target};
+use super::packed::{PackedRefs, Rewrite};
+use super::transaction::{
+    Change, LogPolicy, NewValue, OldValue, RefUpdate, SymbolicPolicy, UpdateContext, check, check_available, permit,
+};
+use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Stored, Target};
+use update::{Purpose, Settings, reason};
+
+/// Creates the empty ref storage of a new repository.
+pub(super) fn create(git_dir: &Path, sharing: Sharing) -> Result<()> {
+    for name in ["refs", "refs/heads", "refs/tags"] {
+        super::create_directory(&git_dir.join(name), sharing)?;
+    }
+    Ok(())
+}
+
+/// What is stored under one name.
+struct Raw {
+    target: Option<Target>,
+    /// It comes from `packed-refs`, and there is no loose file.
+    is_packed: bool,
+}
 
 /// Loose ref files over `packed-refs`. Upstream `refs/files-backend.c`.
 pub(super) struct Files {
@@ -74,26 +100,39 @@ impl Files {
             Err(e) if is_missing(&e) => return Ok(Rc::default()),
             Err(e) => return Err(Error::io("couldn't read", &path, &e)),
         };
-        let packed = Rc::new(PackedRefs::parse(&path, &text, self.hash)?);
+        let packed = Rc::new(PackedRefs::parse(&path, text, self.hash)?);
         self.packed.replace(Some((stamp, packed.clone())));
         Ok(packed)
     }
 
-    fn read_packed(&self, name: &[u8]) -> Result<Option<Target>> {
-        Ok(self.packed()?.find(name).map(|stored| stored.target.clone()))
+    /// Reads a ref as it is stored. The inner error is that of its loose file.
+    fn read_raw(&self, name: &[u8]) -> Result<io::Result<Raw>> {
+        let loose = |found: Option<Target>| Raw { target: found, is_packed: false };
+        match self.read_loose(name) {
+            Ok(None) => {}
+            found => return Ok(found.map(loose)),
+        }
+        if let Some(oid) = self.packed()?.find(name) {
+            return Ok(Ok(Raw { target: Some(Target::Oid(oid)), is_packed: true }));
+        }
+        // `git pack-refs` may have moved the ref between the two reads, or back.
+        Ok(self.read_loose(name).map(loose))
+    }
+
+    fn unreadable(&self, name: &[u8], error: &io::Error) -> Error {
+        Error::io("unable to read ref", &self.path("", name), error)
     }
 
     /// Reads the loose file of a ref. `None` when there is none.
-    fn read_loose(&self, name: &[u8]) -> Result<Option<Target>> {
+    fn read_loose(&self, name: &[u8]) -> io::Result<Option<Target>> {
         let path = self.path("", name);
-        let fail = |e: &io::Error| Error::io("unable to read ref", &path, e);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(e) if is_missing(&e) => return Ok(None),
-            Err(e) => return Err(fail(&e)),
+            Err(e) => return Err(e),
         };
         if metadata.is_symlink() {
-            let link = fs::read_link(&path).map_err(|e| fail(&e))?;
+            let link = fs::read_link(&path)?;
             let link = link.as_os_str().as_bytes();
             if link.starts_with(b"refs/") && name::is_valid(link) {
                 return Ok(Some(Target::Symbolic(link.to_vec())));
@@ -102,7 +141,7 @@ impl Files {
         match fs::read(&path) {
             Ok(text) => Ok(Some(parse_loose(&text, self.hash))),
             Err(e) if is_missing(&e) || e.kind() == ErrorKind::IsADirectory => Ok(None),
-            Err(e) => Err(fail(&e)),
+            Err(e) => Err(e),
         }
     }
 
@@ -142,13 +181,74 @@ impl Files {
             if !valid && !name::is_safe(&name) {
                 return Err(Error::Fatal(message([&"loose refname is dangerous: " as _, &name as _])));
             }
-            if let Some(target) = self.read_loose(&name)? {
+            let target = self.read_loose(&name).map_err(|e| self.unreadable(&name, &e))?;
+            if let Some(target) = target {
                 let target = if valid { target } else { Target::Broken };
                 found.push(Stored { name, target, peeled: Peeled::Unknown });
             }
         }
         Ok(())
     }
+
+    /// Locks a ref by itself, outside of a transaction. Upstream `lock_ref_oid_basic`.
+    fn lock_existing(&self, settings: &Settings<'_>, name: &[u8]) -> Result<Lock, Vec<u8>> {
+        let others = BTreeSet::new();
+        self.packed().and_then(|packed| check_available(&*packed, name, &others, None)).map_err(reason)?;
+        self.lock_ref(settings, name, &others, false)
+    }
+
+    fn change_one(&self, settings: &Settings<'_>, change: Change, purpose: Purpose) -> Result<()> {
+        let names = BTreeSet::from([change.name.clone()]);
+        update::run(self, settings, vec![change], names, purpose)
+    }
+
+    /// Gives `to` the value of the ref that is being renamed or copied.
+    fn place_copy(&self, settings: &Settings<'_>, change: &Change, oid: Oid) -> Result<(), Vec<u8>> {
+        let to = &change.name;
+        let mut lock = self.lock_existing(settings, to)?;
+        let unwritten = |reason: &[u8]| [b"unable to write current sha1 into ", &to[..], b": ", reason].concat();
+        let lock_path = lock.path().to_owned();
+        settings.write(&mut lock, format!("{oid}\n").as_bytes()).map_err(|_| {
+            unwritten(&message([&"couldn't write '" as _, &lock_path.as_path() as _, &"'" as _]))
+        })?;
+        self.append_log(settings, change, (oid, oid)).map_err(|reason| {
+            unwritten(&[b"cannot update the ref '", &to[..], b"': ", &reason].concat())
+        })?;
+        if to != b"HEAD" && self.head_leads_to(to).map_err(reason)? {
+            let head = Change { name: b"HEAD".to_vec(), ..change.clone() };
+            if let Err(reason) = self.append_log(settings, &head, (oid, oid)) {
+                settings.context.odb.notices().error(reason);
+            }
+        }
+        update::commit_ref(lock, &self.path("", to), to).map_err(|error| unwritten(&reason(error)))
+    }
+
+    /// The loose refs that `packed-refs` can hold, with their ids. Upstream `should_pack_ref`.
+    fn packable(&self, context: &UpdateContext<'_>) -> Result<Vec<(Vec<u8>, Oid)>> {
+        let mut loose = Vec::new();
+        self.list_loose(b"refs/", b"refs/", &mut loose)?;
+        loose.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut found = Vec::new();
+        for Stored { name, target, .. } in loose {
+            let Target::Oid(oid) = target else { continue };
+            if name::owner(&name) != Owner::Shared || oid.is_null() {
+                continue;
+            }
+            if context.odb.exists(&oid)? {
+                found.push((name, oid));
+            } else {
+                context.odb.notices().error([&name[..], b" does not point to a valid object!"].concat());
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// How many loose refs are worth a new `packed-refs` file of about the current `size`. Upstream
+/// `should_pack_refs`.
+fn packing_limit(size: u64) -> usize {
+    let digits = (size / 100).checked_ilog2().unwrap_or(0);
+    usize::try_from(digits * 5).unwrap_or(usize::MAX).max(16)
 }
 
 /// The directories below `refs/` that each worktree has for itself.
@@ -160,14 +260,8 @@ fn is_own_directory(name: &[u8]) -> bool {
 
 impl Backend for Files {
     fn read(&self, name: &[u8]) -> Result<Option<Target>> {
-        if let Some(target) = self.read_loose(name)? {
-            return Ok(Some(target));
-        }
-        if let Some(target) = self.read_packed(name)? {
-            return Ok(Some(target));
-        }
-        // `git pack-refs` may have moved the ref between the two reads, or back.
-        self.read_loose(name)
+        let raw = self.read_raw(name)?.map_err(|e| self.unreadable(name, &e))?;
+        Ok(raw.target)
     }
 
     fn list(&self, prefix: &[u8]) -> Result<Vec<Stored>> {
@@ -192,6 +286,155 @@ impl Backend for Files {
             Err(e) => Err(Error::io("unable to read reflog", &path, &e)),
         }
     }
+
+    fn log_names(&self) -> Result<Vec<Vec<u8>>> {
+        self.list_logs()
+    }
+
+    fn update(&self, changes: Vec<Change>, names: BTreeSet<Vec<u8>>, context: &UpdateContext<'_>) -> Result<()> {
+        update::run(self, &Settings::load(context)?, changes, names, Purpose::Change)
+    }
+
+    /// Upstream `files_copy_or_rename_ref`.
+    fn duplicate(&self, change: Duplication<'_>, context: &UpdateContext<'_>) -> Result<()> {
+        let Duplication { from, to, message, original } = change;
+        let failed = |parts: &[&[u8]]| Error::failed(parts.concat());
+        let settings = &Settings::load(context)?;
+        let copies = original == Original::Keep;
+        let verb = if copies { "copy" } else { "rename" };
+        if !copies {
+            permit(context)?;
+        }
+        let oid = match self.read(from)? {
+            Some(Target::Oid(oid)) => oid,
+            Some(Target::Symbolic(_)) => {
+                let doing: &[u8] = if copies { b"copying" } else { b"renaming" };
+                return Err(failed(&[b"refname ", from, b" is a symbolic ref, ", doing, b" it is not supported"]));
+            }
+            Some(Target::Broken) | None => return Err(failed(&[b"refname ", from, b" not found"])),
+        };
+        check_available(self, to, &BTreeSet::new(), Some(from)).map_err(|error| Error::failed(reason(error)))?;
+
+        let change = |name: &[u8], new, old, message: &[u8]| Change {
+            name: name.to_vec(),
+            new: Some(new),
+            old,
+            peeled: None,
+            symbolic: SymbolicPolicy::Replace,
+            log: LogPolicy::Configured,
+            message: message.to_vec(),
+        };
+        let mut log = self.detach_log(settings, from, copies)?;
+        let moved = (|| {
+            if !copies {
+                let deletion = change(from, NewValue::Deleted, Some(OldValue::Oid(oid)), message);
+                self.change_one(settings, deletion, Purpose::Change).map_err(|error| {
+                    context.odb.notices().report(error);
+                    failed(&[b"unable to delete old ", from])
+                })?;
+                if self.read(to)?.is_some() {
+                    let deletion = change(to, NewValue::Deleted, None, b"");
+                    self.change_one(settings, deletion, Purpose::Change).map_err(|error| {
+                        context.odb.notices().report(error);
+                        failed(&[b"unable to delete existing ", to])
+                    })?;
+                }
+            }
+            if let Some(log) = &mut log {
+                self.attach_log(settings, log, to)?;
+            }
+            let creation = change(to, NewValue::Oid(oid), None, message);
+            self.place_copy(settings, &creation, oid).map_err(|reason| log::unmade(verb, from, to, &reason))
+        })();
+        let Err(problem) = moved else { return Ok(()) };
+
+        let restore = || {
+            let creation = Change { log: LogPolicy::Never, ..change(from, NewValue::Oid(oid), None, b"") };
+            self.place_copy(settings, &creation, oid)
+        };
+        if !copies && let Err(reason) = restore() {
+            context.odb.notices().error([b"unable to restore ", from, b": ", &reason].concat());
+        }
+        if let Some(Err(error)) = log.map(log::MovingLog::put_back) {
+            let error = crate::error::errno_text(&error);
+            context.odb.notices().error([b"unable to restore logfile ", from, b": ", error.as_bytes()].concat());
+        }
+        Err(problem)
+    }
+
+    fn create_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()> {
+        self.make_log(&Settings::load(context)?, name)
+    }
+
+    fn delete_log(&self, name: &[u8], _context: &UpdateContext<'_>) -> Result<()> {
+        self.remove_log(name)
+    }
+
+    fn expire_log(&self, name: &[u8], expiry: ReflogExpiry<'_>, context: &UpdateContext<'_>) -> Result<()> {
+        self.expire(&Settings::load(context)?, name, expiry)
+    }
+
+    /// Moves loose refs to `packed-refs`. Upstream `files_optimize`.
+    fn optimize(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<()> {
+        if !self.needs_optimizing(effort, context)? {
+            return Ok(());
+        }
+        permit(context)?;
+        let settings = Settings::load(context)?;
+        let (lock, packed) = self.lock_packed(&settings)?;
+        let refs = self.packable(context)?;
+        let mut changes = BTreeMap::new();
+        for (name, oid) in &refs {
+            let update = RefUpdate {
+                name: name.clone(),
+                new: Some(NewValue::Oid(*oid)),
+                old: None,
+                symbolic: SymbolicPolicy::Replace,
+                log: LogPolicy::Never,
+                message: Vec::new(),
+            };
+            let Change { peeled, .. } = check(update, context).map_err(|error| {
+                let start = b"failure preparing to create packed reference ";
+                super::transaction::fatal(&[start, name, b": ", &reason(error)])
+            })?;
+            changes.insert(name.clone(), Rewrite::Set { oid: *oid, peeled });
+        }
+        let replacement = settings.replace_packed(&lock, &packed.rewritten(&changes));
+        replacement.and_then(super::packed::Replacement::commit).map_err(|error| {
+            super::transaction::fatal(&[b"unable to write new packed-refs: ", &reason(error)])
+        })?;
+        drop(lock);
+
+        // Only refs that nobody changed since then lose their loose file.
+        for (name, oid) in refs.into_iter().rev() {
+            let change = Change {
+                name,
+                new: Some(NewValue::Deleted),
+                old: Some(OldValue::Oid(oid)),
+                peeled: None,
+                symbolic: SymbolicPolicy::Replace,
+                log: LogPolicy::Never,
+                message: Vec::new(),
+            };
+            if let Err(error) = self.change_one(&settings, change, Purpose::Prune) {
+                context.odb.notices().report(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn needs_optimizing(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<bool> {
+        if effort == Effort::Full {
+            return Ok(true);
+        }
+        let path = self.common_dir.join("packed-refs");
+        let size = match fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(_) => return Err(Error::fatal("cannot determine packed-refs size")),
+        };
+        Ok(self.packable(context)?.len() >= packing_limit(size))
+    }
 }
 
 /// The content of a loose ref, or of a file such as `FETCH_HEAD` that starts with an id.
@@ -206,3 +449,6 @@ pub(super) fn parse_loose(text: &[u8], hash: HashKind) -> Target {
         _ => Target::Broken,
     }
 }
+
+#[cfg(test)]
+mod tests;
