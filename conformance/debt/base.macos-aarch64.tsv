@@ -1,8 +1,7 @@
-# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout-index clean column commit-tree config count-objects credential credential-store for-each-repo get-tar-commit-id hash-object hook index-pack init init-db ls-files ls-tree mailinfo mailsplit mktag mktree prune-packed read-tree sh-i18n--envsubst show-index show-ref stripspace symbolic-ref unpack-file unpack-objects update-index update-ref url-parse var verify-pack version write-tree
-# not in a full run yet: clean column credential-store for-each-repo ls-files mailinfo read-tree show-ref symbolic-ref update-ref
+# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout-index clean column commit-tree config count-objects credential credential-store for-each-repo get-tar-commit-id hash-object help hook index-pack init init-db ls-files ls-tree mailinfo mailsplit mktag mktree prune-packed read-tree sh-i18n--envsubst show-index show-ref stripspace symbolic-ref unpack-file unpack-objects update-index update-ref url-parse var verify-pack version write-tree
+# not in a full run yet: clean column credential-store for-each-repo help ls-files mailinfo read-tree show-ref symbolic-ref update-ref
 # script	failing
 t0001-init	44-47
-t0012-help	131
 t0090-cache-tree	22
 t0410-partial-clone	11,13-17,34,41
 t0600-reffiles-backend	10,12,32
