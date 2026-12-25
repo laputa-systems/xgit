@@ -23,32 +23,74 @@ const MERGE_TRAVERSAL_WEIGHT: i64 = 65_535;
 const TIME_MAX: u64 = u64::MAX;
 
 /// What the caller asked `name-rev` to do.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Options {
+    /// Only use refs under `refs/tags/`.
     pub tags_only: bool,
+    /// Print names without object ids.
     pub name_only: bool,
+    /// Patterns that a ref name or one of its path suffixes must match.
     pub ref_filters: Vec<Vec<u8>>,
+    /// Patterns that exclude a ref name or one of its path suffixes.
     pub exclude_filters: Vec<Vec<u8>>,
+    /// Print `undefined` instead of failing for an unnamed object.
     pub allow_undefined: bool,
+    /// Print an abbreviated object id when no name is found and undefined is off.
     pub always: bool,
+    /// Replace a tag argument by the commit it peels to.
     pub peel_tag: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            tags_only: false,
+            name_only: false,
+            ref_filters: Vec::new(),
+            exclude_filters: Vec::new(),
+            allow_undefined: true,
+            always: false,
+            peel_tag: false,
+        }
+    }
 }
 
 /// What happened to one revision argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevisionOutcome {
+    /// The revision was added and will be printed.
     Added,
+    /// Its text did not name an object.
     NoSha1,
+    /// The named object could not be read.
     NoObject,
+    /// `--peel-tag` found no commit behind the object.
     NoCommit,
 }
 
 /// One revision that `show` prints, in argument order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revision {
+    /// The object to describe.
     pub oid: Oid,
+    /// The kind of the object.
     pub kind: ObjectKind,
+    /// The argument text to print before the name.
     pub caller_name: Vec<u8>,
+}
+
+/// One line of output, or the prefix printed before failing to describe an object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// A complete line, including its newline.
+    Line(Vec<u8>),
+    /// `--no-undefined` without `--always` on an object with no name.
+    CannotDescribe {
+        /// The caller name and separating space printed before the failure.
+        prefix: Vec<u8>,
+        /// The object that has no name.
+        oid: Oid,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +112,7 @@ struct TipEntry {
     deref: bool,
 }
 
+#[derive(Debug)]
 enum Parsed {
     Commit { date: u64, parents: Vec<Oid> },
     Tag(Tag),
@@ -87,6 +130,7 @@ impl Parsed {
 }
 
 /// One `git name-rev` run over a repository.
+#[derive(Debug)]
 pub struct Session<'a> {
     odb: &'a Odb,
     refs: &'a Refs,
@@ -105,6 +149,7 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
+    /// Starts a run that resolves revisions and then collects names from `refs`.
     pub fn new(
         repository: &Repository,
         environment: &Environment,
@@ -266,6 +311,10 @@ impl<'a> Session<'a> {
     }
 
     /// Resolves one revision argument and adds it to the output list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from reading a repository object or resolving a damaged name.
     pub fn add_revision(&mut self, argument: &[u8]) -> Result<RevisionOutcome> {
         let oid = match self.names.resolve(argument, &ObjectOptions::default())? {
             Answer::Found(named) => named.oid,
@@ -302,6 +351,10 @@ impl<'a> Session<'a> {
     }
 
     /// Collects refs and walks the graph, filling in every name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from listing refs or reading objects.
     pub fn build(&mut self) -> Result<()> {
         if self.built {
             return Ok(());
@@ -494,33 +547,39 @@ impl<'a> Session<'a> {
         self.get_commit_rev_name(oid)
     }
 
-    /// Appends one output line for an object.
-    pub fn show_name(
-        &self,
-        oid: &Oid,
-        kind: ObjectKind,
-        caller_name: Option<&[u8]>,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
+    /// Builds the output for one object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an abbreviated fallback cannot be found.
+    pub fn show_name(&self, oid: &Oid, kind: ObjectKind, caller_name: Option<&[u8]>) -> Result<Shown> {
+        let mut prefix = Vec::new();
         if !self.options.name_only {
             match caller_name {
-                Some(name) => out.extend_from_slice(name),
-                None => out.extend_from_slice(oid.to_string().as_bytes()),
+                Some(name) => prefix.extend_from_slice(name),
+                None => prefix.extend_from_slice(oid.to_string().as_bytes()),
             }
-            out.push(b' ');
+            prefix.push(b' ');
         }
-        if let Some(name) = self.get_rev_name(oid, kind) {
-            out.extend(name);
-        } else if self.options.allow_undefined {
-            out.extend_from_slice(b"undefined");
-        } else if self.options.always {
-            let short = self.names.abbreviate(oid, None)?;
-            out.extend(short);
-        } else {
-            return Err(Error::fatal(format!("cannot describe '{oid}'")));
-        }
-        out.push(b'\n');
-        Ok(())
+        let Some(name) = self.get_rev_name(oid, kind) else {
+            if self.options.allow_undefined {
+                let mut line = prefix;
+                line.extend_from_slice(b"undefined\n");
+                return Ok(Shown::Line(line));
+            }
+            if self.options.always {
+                let mut line = prefix;
+                let short = self.names.abbreviate(oid, None)?;
+                line.extend(short);
+                line.push(b'\n');
+                return Ok(Shown::Line(line));
+            }
+            return Ok(Shown::CannotDescribe { prefix, oid: *oid });
+        };
+        let mut line = prefix;
+        line.extend(name);
+        line.push(b'\n');
+        Ok(Shown::Line(line))
     }
 
     /// The commits `--all` prints, in the order they entered the object table.
@@ -538,6 +597,10 @@ impl<'a> Session<'a> {
     }
 
     /// Annotates one input line, which already carries its terminating newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a replacement cannot be formatted.
     pub fn annotate_line(&self, line: &[u8]) -> Result<Vec<u8>> {
         let hex_len = self.odb.hash().hex_len();
         let end = line.iter().position(|&byte| byte == 0).unwrap_or(line.len());

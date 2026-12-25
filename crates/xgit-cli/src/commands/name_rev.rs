@@ -7,7 +7,7 @@ use std::io::{self, BufRead as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::error::{errno_text, message};
-use xgit_core::name_rev::{Options as NameRevOptions, RevisionOutcome, Session};
+use xgit_core::name_rev::{Options as NameRevOptions, RevisionOutcome, Session, Shown};
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::ObjectNames;
 use xgit_core::odb::Odb;
@@ -68,7 +68,7 @@ struct Settings {
 impl Settings {
     fn new() -> Self {
         Self {
-            options: NameRevOptions { allow_undefined: true, ..NameRevOptions::default() },
+            options: NameRevOptions::default(),
             all: false,
             annotate_stdin: false,
             #[cfg(not(feature = "breaking-changes"))]
@@ -137,7 +137,7 @@ which is functionally equivalent.\nThis option will be removed in a future relea
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors upstream command state")]
 fn execute(
     repository: &xgit_core::repository::Repository,
     environment: &xgit_core::environment::Environment,
@@ -210,12 +210,15 @@ fn write_shown(
     caller_name: Option<&[u8]>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let mut line = Vec::new();
-    let shown = session.show_name(&oid, kind, caller_name, &mut line);
-    if !line.is_empty() {
-        out.write_all(&line).map_err(|error| write_error(&error))?;
+    match session.show_name(&oid, kind, caller_name)? {
+        Shown::Line(line) => out.write_all(&line).map_err(|error| write_error(&error)),
+        Shown::CannotDescribe { prefix, oid } => {
+            if !prefix.is_empty() {
+                out.write_all(&prefix).map_err(|error| write_error(&error))?;
+            }
+            Err(Error::fatal(format!("cannot describe '{oid}'")))
+        }
     }
-    shown
 }
 
 fn skip(prefix: &[u8], argument: &[u8]) {
