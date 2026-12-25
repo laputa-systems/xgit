@@ -1,0 +1,773 @@
+//! Parsing of the common diff options, matching upstream `diff_opt_parse`.
+
+use crate::number;
+use crate::{Error, Result};
+
+use super::{
+    Filter, Options, Pickaxe, PickaxeKind, DEFAULT_BREAK_SCORE, DEFAULT_RENAME_SCORE,
+    DIFF_FORMAT_CHECKDIFF, DIFF_FORMAT_DIFFSTAT, DIFF_FORMAT_NAME, DIFF_FORMAT_NAME_STATUS,
+    DIFF_FORMAT_NO_OUTPUT, DIFF_FORMAT_NUMSTAT, DIFF_FORMAT_PATCH, DIFF_FORMAT_RAW,
+    DIFF_FORMAT_SHORTSTAT, DIFF_FORMAT_SUMMARY, MAX_SCORE,
+};
+
+pub enum ShortOutcome {
+    Consumed { took_rest: bool, consumed_next: bool },
+}
+
+fn bad_value(name: &str, value: &[u8]) -> Error {
+    let mut text = format!("option `{name}' expects a numerical value: ");
+    text.push_str(&String::from_utf8_lossy(value));
+    Error::Failed { message: text.into_bytes(), status: 129 }
+}
+
+fn parse_uint(name: &str, value: &[u8]) -> Result<u64> {
+    if value.is_empty() || !value.iter().all(|byte| byte.is_ascii_digit()) {
+        return Err(bad_value(name, value));
+    }
+    let mut out: u64 = 0;
+    for &byte in value {
+        out = out
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(byte - b'0')))
+            .ok_or_else(|| bad_value(name, value))?;
+    }
+    Ok(out)
+}
+
+fn parse_int(name: &str, value: &[u8]) -> Result<i64> {
+    let (number, used) = number::leading_decimal(value).ok_or_else(|| bad_value(name, value))?;
+    if used != value.len() || value.first().is_some_and(|byte| number::is_blank(*byte)) {
+        return Err(bad_value(name, value));
+    }
+    Ok(number)
+}
+
+fn parse_score(text: &[u8]) -> (i32, &[u8]) {
+    let mut num: i64 = 0;
+    let mut scale: i64 = 1;
+    let mut dot = false;
+    let mut at = 0usize;
+    while at < text.len() {
+        let ch = text[at];
+        if !dot && ch == b'.' {
+            scale = 1;
+            dot = true;
+        } else if ch == b'%' {
+            scale = if dot { scale * 100 } else { 100 };
+            at += 1;
+            break;
+        } else if ch.is_ascii_digit() {
+            if scale < 100_000 {
+                scale *= 10;
+                num = num * 10 + i64::from(ch - b'0');
+            }
+        } else {
+            break;
+        }
+        at += 1;
+    }
+    let score = if num >= scale { MAX_SCORE } else { (MAX_SCORE as i64 * num / scale) as i32 };
+    (score, &text[at..])
+}
+
+fn enable_patch(options: &mut Options) {
+    options.output_format &= !DIFF_FORMAT_NO_OUTPUT;
+    options.output_format |= DIFF_FORMAT_PATCH;
+}
+
+fn add_format(options: &mut Options, bits: u32) {
+    options.output_format &= !DIFF_FORMAT_NO_OUTPUT;
+    options.output_format |= bits;
+}
+
+fn value_for<'a>(
+    name: &str,
+    value: Option<&'a [u8]>,
+    next: Option<&'a [u8]>,
+) -> Result<(&'a [u8], bool)> {
+    match (value, next) {
+        (Some(value), _) => Ok((value, false)),
+        (None, Some(next)) => Ok((next, true)),
+        (None, None) => {
+            let text = format!("error: option `{name}' requires a value").into_bytes();
+            Err(Error::Failed { message: text, status: 129 })
+        }
+    }
+}
+
+fn parse_filter(options: &mut Options, arg: &[u8]) -> Result<()> {
+    let mut filter = options.filter.unwrap_or(Filter { include: 0, exclude: 0 });
+    for &ch in arg {
+        let (negate, letter) = if ch.is_ascii_lowercase() {
+            (true, ch.to_ascii_uppercase())
+        } else {
+            (false, ch)
+        };
+        let bit = crate::diffcore::filter_bit(letter);
+        if bit == 0 || !letter.is_ascii_uppercase() {
+            let mut text = b"error: unknown change class '".to_vec();
+            text.push(arg.iter().find(|&&c| c == ch).copied().unwrap_or(ch));
+            text.extend_from_slice(b"' in --diff-filter=");
+            text.extend_from_slice(arg);
+            return Err(Error::Failed { message: text, status: 129 });
+        }
+        if negate {
+            filter.exclude |= bit;
+        } else {
+            filter.include |= bit;
+        }
+    }
+    options.filter = Some(filter);
+    Ok(())
+}
+
+fn parse_diff_algorithm(options: &mut Options, name: &str, value: Option<&[u8]>) -> Result<()> {
+    let value = value.unwrap_or(name.as_bytes());
+    if value == b"myers" {
+        options.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+        Ok(())
+    } else if value == b"minimal" {
+        options.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+        options.xdl_flags |= crate::xdiff::XDF_NEED_MINIMAL;
+        Ok(())
+    } else {
+        Err(Error::unsupported("diff algorithm other than myers/minimal"))
+    }
+}
+
+fn parse_break(options: &mut Options, value: Option<&[u8]>) -> Result<()> {
+    let text = value.unwrap_or(b"");
+    let (score1, rest) = parse_score(text);
+    let score1 = if value.is_none() { DEFAULT_BREAK_SCORE } else { score1 };
+    let score2 = if rest.is_empty() {
+        0
+    } else if rest[0] == b'/' {
+        let (second, after) = parse_score(&rest[1..]);
+        if !after.is_empty() {
+            return Err(Error::Failed {
+                message: b"error: --break-rewrites expects <n>/<m> form".to_vec(),
+                status: 129,
+            });
+        }
+        second
+    } else {
+        return Err(Error::Failed {
+            message: b"error: --break-rewrites expects <n>/<m> form".to_vec(),
+            status: 129,
+        });
+    };
+    options.break_opt = score1 | (score2 << 16);
+    Ok(())
+}
+
+fn parse_rename_score_arg(name: &str, value: Option<&[u8]>) -> Result<i32> {
+    let text = value.unwrap_or(b"");
+    let (score, rest) = parse_score(text);
+    if !rest.is_empty() {
+        return Err(Error::Failed {
+            message: format!("error: invalid argument to {name}").into_bytes(),
+            status: 129,
+        });
+    }
+    Ok(score)
+}
+
+fn optional_attached<'a>(value: Option<&'a [u8]>) -> Option<&'a [u8]> {
+    value
+}
+
+/// Parses one `--name` or `--name=value`. Returns `Ok(None)` when the option is not a diff
+/// option, `Ok(Some(consumed_next))` when it was handled.
+pub fn parse_long(
+    options: &mut Options,
+    name: &[u8],
+    value: Option<&[u8]>,
+    next: Option<&[u8]>,
+) -> Result<Option<bool>> {
+    let name_str = std::str::from_utf8(name).unwrap_or("");
+    let name = name_str;
+    let no = name.strip_prefix("no-");
+    let negated = no.is_some();
+    let key = no.unwrap_or(name);
+    match key {
+        "patch" => {
+            if negated {
+                options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            } else {
+                enable_patch(options);
+            }
+        }
+        "no-patch" => options.output_format = DIFF_FORMAT_NO_OUTPUT,
+        "raw" => {
+            if negated {
+                options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            } else {
+                add_format(options, DIFF_FORMAT_RAW);
+            }
+        }
+        "patch-with-raw" => {
+            if negated {
+                options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            } else {
+                add_format(options, DIFF_FORMAT_PATCH | DIFF_FORMAT_RAW);
+            }
+        }
+        "patch-with-stat" => {
+            if negated {
+                options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            } else {
+                add_format(options, DIFF_FORMAT_PATCH | DIFF_FORMAT_DIFFSTAT);
+            }
+        }
+        "numstat" => {
+            if negated {
+                options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            } else {
+                add_format(options, DIFF_FORMAT_NUMSTAT);
+            }
+        }
+        "shortstat" => {
+            if negated {
+                options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            } else {
+                add_format(options, DIFF_FORMAT_SHORTSTAT);
+            }
+        }
+        "summary" => {
+            if negated {
+                options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            } else {
+                add_format(options, DIFF_FORMAT_SUMMARY);
+            }
+        }
+        "name-only" => {
+            if negated {
+                return Ok(None);
+            }
+            add_format(options, DIFF_FORMAT_NAME);
+        }
+        "name-status" => {
+            if negated {
+                return Ok(None);
+            }
+            add_format(options, DIFF_FORMAT_NAME_STATUS);
+        }
+        "check" => {
+            if negated {
+                return Ok(None);
+            }
+            add_format(options, DIFF_FORMAT_CHECKDIFF);
+        }
+        "stat" => {
+            if negated {
+                return Ok(None);
+            }
+            if let Some(value) = optional_attached(value) {
+                let mut parts = value.split(|&b| b == b',');
+                let width = parts.next().unwrap_or_default();
+                options.stat_width = Some(parse_uint("--stat", width)? as usize);
+                if let Some(nw) = parts.next() {
+                    options.stat_name_width = Some(parse_uint("--stat", nw)? as usize);
+                }
+                if let Some(count) = parts.next() {
+                    options.stat_count = Some(parse_uint("--stat", count)? as usize);
+                }
+                if parts.next().is_some() {
+                    return Err(Error::Failed {
+                        message: b"error: invalid --stat value".to_vec(),
+                        status: 129,
+                    });
+                }
+            }
+            add_format(options, DIFF_FORMAT_DIFFSTAT);
+        }
+        "stat-width" | "stat-name-width" | "stat-graph-width" | "stat-count" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            let parsed = parse_uint(name, val)? as usize;
+            match key {
+                "stat-width" => options.stat_width = Some(parsed),
+                "stat-name-width" => options.stat_name_width = Some(parsed),
+                "stat-graph-width" => options.stat_graph_width = Some(parsed),
+                _ => options.stat_count = Some(parsed),
+            }
+            return Ok(Some(consumed));
+        }
+        "compact-summary" => {
+            if negated {
+                options.compact_summary = false;
+            } else {
+                options.compact_summary = true;
+                add_format(options, DIFF_FORMAT_DIFFSTAT);
+            }
+        }
+        "binary" => {
+            if negated {
+                return Ok(None);
+            }
+            enable_patch(options);
+            options.binary = true;
+        }
+        "full-index" => options.full_index = !negated,
+        "color" => {
+            let value = value.unwrap_or(if negated { b"never" } else { b"always" });
+            if value.is_empty() || value.eq_ignore_ascii_case(b"always") {
+                options.color = !negated;
+            } else if value.eq_ignore_ascii_case(b"never") {
+                options.color = false;
+            } else if value.eq_ignore_ascii_case(b"auto") {
+                options.color = false;
+            } else {
+                return Err(Error::unsupported("diff --color value"));
+            }
+        }
+        "abbrev" => {
+            if negated {
+                options.abbrev = 0;
+            } else if let Some(value) = value {
+                if value.is_empty() {
+                    return Err(bad_value("abbrev", value));
+                }
+                let mut len = parse_uint("abbrev", value)? as usize;
+                if len != 0 && len < 4 {
+                    len = 4;
+                }
+                options.abbrev = len;
+            } else {
+                options.abbrev = 7;
+            }
+        }
+        "src-prefix" | "dst-prefix" | "line-prefix" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            match key {
+                "src-prefix" => options.src_prefix = val.to_vec(),
+                "dst-prefix" => options.dst_prefix = val.to_vec(),
+                _ => options.line_prefix = val.to_vec(),
+            }
+            return Ok(Some(consumed));
+        }
+        "no-prefix" => {
+            options.no_prefix = true;
+            options.src_prefix.clear();
+            options.dst_prefix.clear();
+        }
+        "default-prefix" => {
+            options.no_prefix = false;
+            options.src_prefix = b"a/".to_vec();
+            options.dst_prefix = b"b/".to_vec();
+        }
+        "inter-hunk-context" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            options.interhunkcontext = parse_uint(name, val)? as usize;
+            return Ok(Some(consumed));
+        }
+        "relative" => {
+            if negated {
+                options.relative_name = false;
+            } else {
+                options.relative_name = true;
+                if let Some(value) = value {
+                    options.prefix = Some(value.to_vec());
+                }
+            }
+        }
+        "unified" => {
+            if negated {
+                return Ok(None);
+            }
+            if let Some(value) = optional_attached(value) {
+                options.context = parse_uint("--unified", value)? as usize;
+            }
+            enable_patch(options);
+        }
+        "function-context" => options.funccontext = !negated,
+        "text" => options.text = !negated,
+        "reverse" => options.reverse = !negated,
+        "exit-code" => options.exit_with_status = !negated,
+        "quiet" => options.quick = !negated,
+        "find-renames" => {
+            if negated {
+                return Ok(None);
+            }
+            options.rename_score = parse_rename_score_arg("--find-renames", value)?;
+            options.detect_rename = 1;
+        }
+        "find-copies" => {
+            if negated {
+                return Ok(None);
+            }
+            options.rename_score = parse_rename_score_arg("--find-copies", value)?;
+            if options.detect_rename == 2 {
+                options.find_copies_harder = true;
+            } else {
+                options.detect_rename = 2;
+            }
+        }
+        "find-copies-harder" => options.find_copies_harder = !negated,
+        "break-rewrites" => {
+            if negated {
+                return Ok(None);
+            }
+            parse_break(options, value)?;
+        }
+        "no-renames" => options.detect_rename = 0,
+        "rename-empty" => options.rename_empty = !negated,
+        "rename-limit" => {}
+        "diff-algorithm" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            parse_diff_algorithm(options, name, Some(val))?;
+            options.ignore_driver_algorithm = true;
+            return Ok(Some(consumed));
+        }
+        "minimal" => {
+            parse_diff_algorithm(options, "minimal", None)?;
+            options.ignore_driver_algorithm = true;
+        }
+        "patience" | "histogram" | "anchored" => {
+            return Err(Error::unsupported(format!("--{key} diff algorithm")));
+        }
+        "ignore-all-space" => {
+            if negated {
+                options.xdl_flags &= !crate::xdiff::XDF_IGNORE_WHITESPACE;
+            } else {
+                options.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE;
+            }
+        }
+        "ignore-space-change" => {
+            if negated {
+                options.xdl_flags &= !crate::xdiff::XDF_IGNORE_WHITESPACE_CHANGE;
+            } else {
+                options.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE_CHANGE;
+            }
+        }
+        "ignore-space-at-eol" => {
+            if negated {
+                options.xdl_flags &= !crate::xdiff::XDF_IGNORE_WHITESPACE_AT_EOL;
+            } else {
+                options.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE_AT_EOL;
+            }
+        }
+        "ignore-cr-at-eol" => {
+            if negated {
+                options.xdl_flags &= !crate::xdiff::XDF_IGNORE_CR_AT_EOL;
+            } else {
+                options.xdl_flags |= crate::xdiff::XDF_IGNORE_CR_AT_EOL;
+            }
+        }
+        "ignore-blank-lines" => {
+            if negated {
+                options.xdl_flags &= !crate::xdiff::XDF_IGNORE_BLANK_LINES;
+            } else {
+                options.xdl_flags |= crate::xdiff::XDF_IGNORE_BLANK_LINES;
+            }
+        }
+        "indent-heuristic" => {
+            options.indent_heuristic = !negated;
+            if options.indent_heuristic {
+                options.xdl_flags |= crate::xdiff::XDF_INDENT_HEURISTIC;
+            } else {
+                options.xdl_flags &= !crate::xdiff::XDF_INDENT_HEURISTIC;
+            }
+        }
+        "textconv" => options.allow_textconv = !negated,
+        "submodule" => {
+            if negated {
+                return Ok(None);
+            }
+            let value = value.unwrap_or(b"log");
+            if value == b"log" || value == b"diff" || value == b"short" {
+                options.submodule_log = value == b"log" || value == b"short";
+                options.submodule_diff = value == b"diff";
+            } else {
+                let mut text = b"error: failed to parse --submodule option parameter: '".to_vec();
+                text.extend_from_slice(value);
+                text.extend_from_slice(b"'");
+                return Err(Error::Failed { message: text, status: 129 });
+            }
+        }
+        "ignore-submodules" => {
+            if negated {
+                return Ok(None);
+            }
+            options.ignore_submodule_set = true;
+            let value = value.unwrap_or(b"all");
+            options.ignore_submodules = match value {
+                b"all" => super::Ignores::All,
+                b"dirty" => super::Ignores::Dirty,
+                b"untracked" => super::Ignores::Untracked,
+                b"none" => super::Ignores::None,
+                _ => return Err(Error::unsupported("--ignore-submodules value")),
+            };
+        }
+        "pickaxe-all" => options.pickaxe_all = !negated,
+        "pickaxe-regex" => options.pickaxe_regex = !negated,
+        "diff-filter" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            parse_filter(options, val)?;
+            return Ok(Some(consumed));
+        }
+        "max-depth" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            let depth = parse_int("--max-depth", val)?;
+            options.max_depth = Some(depth);
+            options.max_depth_valid = depth >= 0;
+            options.recursive = true;
+            return Ok(Some(consumed));
+        }
+        "find-object" => {
+            let _ = value_for(name, value, next)?;
+            return Err(Error::unsupported("--find-object"));
+        }
+        "rotate-to" | "skip-to" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            if key == "rotate-to" {
+                options.rotate_to = Some(val.to_vec());
+                options.skip_to = None;
+            } else {
+                options.skip_to = Some(val.to_vec());
+                options.rotate_to = None;
+            }
+            return Ok(Some(consumed));
+        }
+        "output" => {
+            return Err(Error::unsupported("--output"));
+        }
+        "dirstat" | "cumulative" | "dirstat-by-file" => {
+            return Err(Error::unsupported("--dirstat"));
+        }
+        "word-diff" | "word-diff-regex" | "color-words" | "color-moved" | "color-moved-ws" => {
+            return Err(Error::unsupported(format!("--{key}")));
+        }
+        "ws-error-highlight" => {
+            let (_, consumed) = value_for(name, value, next)?;
+            return Ok(Some(consumed));
+        }
+        "ignore-matching-lines" | "output-indicator-new" | "output-indicator-old"
+        | "output-indicator-context" | "follow" | "ext-diff" => {
+            return Err(Error::unsupported(format!("--{key}")));
+        }
+        "ita-invisible-in-index" | "ita-visible-in-index" => {}
+        _ => return Ok(None),
+    }
+    let _ = (Pickaxe { kind: PickaxeKind::String, pattern: Vec::new() }, DEFAULT_RENAME_SCORE);
+    Ok(Some(false))
+}
+
+fn required<'a>(
+    name: &str,
+    rest: &'a [u8],
+    next: Option<&'a [u8]>,
+) -> Result<(&'a [u8], bool, bool)> {
+    if !rest.is_empty() {
+        return Ok((rest, true, false));
+    }
+    match next {
+        Some(value) => Ok((value, false, true)),
+        None => Err(Error::Failed {
+            message: format!("error: option `{name}' requires a value").into_bytes(),
+            status: 129,
+        }),
+    }
+}
+
+/// Parses one short option character. `rest` is the part of the same word after it.
+pub fn parse_short(
+    options: &mut Options,
+    ch: char,
+    rest: &[u8],
+    next: Option<&[u8]>,
+) -> Result<Option<ShortOutcome>> {
+    let consumed = |took_rest: bool, consumed_next: bool| {
+        Ok(Some(ShortOutcome::Consumed { took_rest, consumed_next }))
+    };
+    match ch {
+        'p' | 'u' => {
+            enable_patch(options);
+            consumed(false, false)
+        }
+        's' => {
+            options.output_format = DIFF_FORMAT_NO_OUTPUT;
+            consumed(false, false)
+        }
+        'W' => {
+            options.funccontext = true;
+            consumed(false, false)
+        }
+        'w' => {
+            options.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE;
+            consumed(false, false)
+        }
+        'b' => {
+            options.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE_CHANGE;
+            consumed(false, false)
+        }
+        'a' => {
+            options.text = true;
+            consumed(false, false)
+        }
+        'R' => {
+            options.reverse = true;
+            consumed(false, false)
+        }
+        'z' => {
+            options.line_termination = 0;
+            consumed(false, false)
+        }
+        'q' => {
+            options.quick = true;
+            consumed(false, false)
+        }
+        'D' => Err(Error::unsupported("-D/--irreversible-delete")),
+        'U' => {
+            if !rest.is_empty() {
+                options.context = parse_uint("--unified", rest)? as usize;
+                enable_patch(options);
+                return consumed(true, false);
+            }
+            enable_patch(options);
+            consumed(false, false)
+        }
+        'B' => {
+            let (value, took_rest) = if rest.is_empty() {
+                (None, false)
+            } else {
+                (Some(rest), true)
+            };
+            parse_break(options, value)?;
+            consumed(took_rest, false)
+        }
+        'M' => {
+            let value = if rest.is_empty() { None } else { Some(rest) };
+            options.rename_score = parse_rename_score_arg("-M", value)?;
+            options.detect_rename = 1;
+            consumed(!rest.is_empty(), false)
+        }
+        'C' => {
+            let value = if rest.is_empty() { None } else { Some(rest) };
+            options.rename_score = parse_rename_score_arg("-C", value)?;
+            if options.detect_rename == 2 {
+                options.find_copies_harder = true;
+            } else {
+                options.detect_rename = 2;
+            }
+            consumed(!rest.is_empty(), false)
+        }
+        'l' => {
+            let (value, took_rest, took_next) = required("-l", rest, next)?;
+            let parsed = parse_int("-l", value)?;
+            options.rename_limit = parsed;
+            consumed(took_rest, took_next)
+        }
+        'S' | 'G' => {
+            let (value, took_rest, took_next) = required(&format!("-{ch}"), rest, next)?;
+            if value.is_empty() {
+                return Err(Error::Failed {
+                    message: format!("error: -{ch} requires a non-empty argument").into_bytes(),
+                    status: 129,
+                });
+            }
+            options.pickaxe = Some(Pickaxe {
+                kind: if ch == 'S' { PickaxeKind::String } else { PickaxeKind::Regex },
+                pattern: value.to_vec(),
+            });
+            consumed(took_rest, took_next)
+        }
+        'O' => Err(Error::unsupported("-O/--orderfile")),
+        'I' => Err(Error::unsupported("-I/--ignore-matching-lines")),
+        'X' => Err(Error::unsupported("-X/--dirstat")),
+        _ => Ok(None),
+    }
+}
+
+impl Options {
+    /// Upstream `diff_setup_done`.
+    pub fn finalize(&mut self, hash: crate::oid::HashKind, config: &crate::config::Config) -> Result<()> {
+        let check_mask = DIFF_FORMAT_NAME
+            | DIFF_FORMAT_NAME_STATUS
+            | DIFF_FORMAT_CHECKDIFF
+            | DIFF_FORMAT_NO_OUTPUT;
+        if (self.output_format & check_mask).count_ones() > 1 {
+            return Err(Error::fatal(
+                "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
+            ));
+        }
+        if self.pickaxe.is_some() && self.find_object.is_some() {
+            return Err(Error::fatal("options '-G', '-S', and '--find-object' cannot be used together"));
+        }
+        if self.pickaxe_regex && self.pickaxe.as_ref().is_some_and(|p| p.kind == PickaxeKind::String) {
+            return Err(Error::fatal(
+                "options '-G' and '--pickaxe-regex' cannot be used together, use '--pickaxe-regex' with '-S'",
+            ));
+        }
+        if self.pickaxe_all && self.find_object.is_some() {
+            return Err(Error::fatal(
+                "options '--pickaxe-all' and '--find-object' cannot be used together, use '--pickaxe-all' with '-G' and '-S'",
+            ));
+        }
+        self.diff_from_contents = (self.xdl_flags & crate::xdiff::XDF_WHITESPACE_FLAGS) != 0;
+        if self.funccontext {
+            return Err(Error::unsupported("--function-context"));
+        }
+        if self.color {
+            return Err(Error::unsupported("diff color"));
+        }
+        if self.output_format
+            & (DIFF_FORMAT_NAME | DIFF_FORMAT_NAME_STATUS | DIFF_FORMAT_CHECKDIFF | DIFF_FORMAT_NO_OUTPUT)
+            != 0
+        {
+            self.output_format &= !(DIFF_FORMAT_RAW
+                | DIFF_FORMAT_NUMSTAT
+                | DIFF_FORMAT_DIFFSTAT
+                | DIFF_FORMAT_SHORTSTAT
+                | DIFF_FORMAT_SUMMARY
+                | DIFF_FORMAT_PATCH);
+        }
+        if self.output_format
+            & (DIFF_FORMAT_PATCH
+                | DIFF_FORMAT_NUMSTAT
+                | DIFF_FORMAT_DIFFSTAT
+                | DIFF_FORMAT_SHORTSTAT
+                | DIFF_FORMAT_SUMMARY
+                | DIFF_FORMAT_CHECKDIFF)
+            != 0
+        {
+            self.recursive = true;
+        }
+        if self.pickaxe.is_some() || self.find_object.is_some() {
+            self.recursive = true;
+        }
+        if self.find_object.is_some() {
+            self.tree_in_recursive = true;
+        }
+        if self.find_copies_harder {
+            self.detect_rename = 2;
+        }
+        if self.detect_rename != 0 && self.rename_limit < 0 {
+            self.rename_limit = match config.integer("diff.renamelimit")? {
+                Some(value) => value,
+                None => 1000,
+            };
+        }
+        let hex_len = hash.hex_len();
+        if self.abbrev > hex_len {
+            self.abbrev = hex_len;
+        }
+        if self.quick {
+            self.output_format = DIFF_FORMAT_NO_OUTPUT;
+            self.exit_with_status = true;
+            self.detect_rename = 0;
+            self.find_copies_harder = false;
+        }
+        if self.relative_name {
+            if let Some(prefix) = &self.prefix {
+                self.prefix_length = prefix.len();
+            }
+        } else {
+            self.prefix = None;
+            self.prefix_length = 0;
+        }
+        if self.pathspec.has_wildcard && self.max_depth_valid {
+            return Err(Error::fatal("max-depth cannot be used with wildcard pathspecs"));
+        }
+        Ok(())
+    }
+}
