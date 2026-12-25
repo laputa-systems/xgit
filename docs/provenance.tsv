@@ -3,6 +3,7 @@
 # local	donor	donor path	license
 crates/xgit-cli/src/commands/check_mailmap.rs	git	builtin/check-mailmap.c	GPL-2.0-only
 crates/xgit-cli/src/commands/check_ref_format.rs	git	builtin/check-ref-format.c	GPL-2.0-only
+crates/xgit-cli/src/commands/checkout_index.rs	git	builtin/checkout-index.c path.c quote.c	GPL-2.0-only
 crates/xgit-cli/src/commands/cat_file.rs	git	builtin/cat-file.c builtin/ls-tree.c list-objects-filter-options.c strbuf.c	GPL-2.0-only
 crates/xgit-cli/src/commands/config.rs	git	builtin/config.c	GPL-2.0-only
 crates/xgit-cli/src/commands/config/change.rs	git	builtin/config.c	GPL-2.0-only
@@ -63,6 +64,7 @@ crates/xgit-core/src/convert/process.rs	git	convert.c sub-process.c	GPL-2.0-only
 crates/xgit-core/src/convert/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c strbuf.c	GPL-2.0-only
 crates/xgit-core/src/editor.rs	git	editor.c	GPL-2.0-only
+crates/xgit-core/src/entry.rs	git	entry.c symlinks.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/pager.rs	git	pager.c	GPL-2.0-only
 crates/xgit-core/src/environment.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/error.rs	original	-	GPL-2.0-only
