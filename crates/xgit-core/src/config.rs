@@ -214,36 +214,39 @@ impl Entry {
     }
 
     pub fn string(&self) -> Result<&[u8]> {
-        self.value.as_deref().ok_or_else(|| {
-            let place = match &self.origin {
-                Origin::File { path, line } => message([
-                    &"bad config variable '" as _,
-                    &self.key as _,
-                    &"' in file '" as _,
-                    &&**path as _,
-                    &format!("' at line {line}") as _,
-                ]),
-                Origin::Stdin { line } => message([
-                    &"bad config variable '" as _,
-                    &self.key as _,
-                    &format!("' in standard input at line {line}") as _,
-                ]),
-                Origin::Blob { name, line } => message([
-                    &"bad config variable '" as _,
-                    &self.key as _,
-                    &"' in blob '" as _,
-                    &&**name as _,
-                    &format!("' at line {line}") as _,
-                ]),
-                Origin::CommandLine => {
-                    message([&"unable to parse '" as _, &self.key as _, &"' from command-line config" as _])
-                }
-            };
-            Error::Failed {
-                message: message([&typed::missing_value(&self.key) as _, &"\nfatal: " as _, &place as _]),
-                status: 128,
-            }
+        self.value.as_deref().ok_or_else(|| Error::Failed {
+            message: message([&typed::missing_value(&self.key) as _, &"\nfatal: " as _, &self.refusal() as _]),
+            status: 128,
         })
+    }
+
+    /// What ends the command when the reader of a setting refuses its value. Upstream
+    /// `git_die_config_linenr`.
+    pub fn refusal(&self) -> Vec<u8> {
+        match &self.origin {
+            Origin::File { path, line } => message([
+                &"bad config variable '" as _,
+                &self.key as _,
+                &"' in file '" as _,
+                &&**path as _,
+                &format!("' at line {line}") as _,
+            ]),
+            Origin::Stdin { line } => message([
+                &"bad config variable '" as _,
+                &self.key as _,
+                &format!("' in standard input at line {line}") as _,
+            ]),
+            Origin::Blob { name, line } => message([
+                &"bad config variable '" as _,
+                &self.key as _,
+                &"' in blob '" as _,
+                &&**name as _,
+                &format!("' at line {line}") as _,
+            ]),
+            Origin::CommandLine => {
+                message([&"unable to parse '" as _, &self.key as _, &"' from command-line config" as _])
+            }
+        }
     }
 
     /// The path a value names after `~` expansion. `None` when it is marked `:(optional)` and
