@@ -3,6 +3,7 @@
 //! Ported from upstream `credential.c`, with the helper protocol's record format.
 
 mod config;
+mod helper;
 mod prompt;
 mod url;
 
@@ -14,6 +15,7 @@ use crate::odb::Notices;
 use crate::{Error, Result};
 
 pub use config::{apply_config, maybe_bool};
+pub use helper::{approve, fill, reject};
 pub use prompt::getpass;
 pub use url::{
     describe, format, from_potentially_partial_url, from_url, from_url_gently, matches,
