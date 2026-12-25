@@ -62,6 +62,7 @@ pub mod regex;
 pub mod replace;
 pub mod repo;
 pub mod repository;
+pub mod revwalk;
 pub mod run_command;
 pub mod shallow;
 pub mod stripspace;

@@ -25,6 +25,7 @@ crates/xgit-cli/src/commands/index_pack.rs	git	builtin/index-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/hook.rs	git	builtin/hook.c	GPL-2.0-only
 crates/xgit-cli/src/commands/init.rs	git	builtin/init-db.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_files.rs	git	builtin/ls-files.c read-cache.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_base.rs	git	builtin/merge-base.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktag.rs	git	builtin/mktag.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktree.rs	git	builtin/mktree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_tree.rs	git	builtin/ls-tree.c	GPL-2.0-only
@@ -176,6 +177,10 @@ crates/xgit-core/src/pathspec.rs	git	pathspec.c dir.c tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	builtin/show-index.c packfile.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
 crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
+crates/xgit-core/src/revwalk.rs	git	commit-reach.c commit.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/fork_point.rs	git	commit.c commit-reach.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/merge_base.rs	git	commit-reach.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/prio_queue.rs	git	prio-queue.c	GPL-2.0-only
 crates/xgit-core/src/refname.rs	git	refs.c builtin/check-ref-format.c	GPL-2.0-only
 crates/xgit-core/src/reflog.rs	git	refs/files-backend.c reflog.c reflog-walk.c builtin/reflog.c	GPL-2.0-only
 crates/xgit-cli/src/commands/reflog.rs	git	builtin/reflog.c reflog.c reflog-walk.c parse-options.c	GPL-2.0-only
