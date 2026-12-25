@@ -8,7 +8,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 **Resume here:** `make status` prints the score, `make next` the units that can start. Follow [coordinating](coordinating.md) to hand out and land them; a worker needs only [hillclimb](hillclimb.md). A command counts as landed when it is in `conformance/debt/`, which also lists every case it still fails. The norm is the unmodified test suite of upstream Git **2.98.0** (dec13ab65fd1479d0d70a320aeac692fd289dcf2). On macOS arm64 the base profile requires 30,190 cases in 878 scripts and `alt` 30,157; upstream passes them all. The full base run of 2026-12-24 passed 29,819 with 32 of 145 commands native and upstream behind the rest; that number says that nothing landed is broken, not that xgit is nearly done. `make pure` measures that.
 
-**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. Config, the index, pack ingestion, references with reftable, Trace2, dates, checkout conversion and `compatObjectFormat` have landed. Now come commands, as many at a time as `make next` offers and you can review. The dependency table needs 14 waves in all.
+**Order:** semantics that many commands share come before more commands. Five commands written at the same time each had their own object writer with the same bugs, which is what this order prevents. Config, the index, pack ingestion, references with reftable, Trace2, dates, checkout conversion, `compatObjectFormat` and `extensions.objectStorage` have landed. Now come commands, as many at a time as `make next` offers and you can review. The dependency table needs 14 waves in all.
 
 **Work that cuts across commands.** Where a script is named, `make claim UNIT=<script>` hands it out. An open `hill/` branch on origin means that someone has it. Failing cases that need something else first are in `conformance/waiting.tsv`:
 
@@ -26,7 +26,6 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Streaming of blobs that do not fit in memory, and index-pack when it compares a large blob with the copy it has.
 - Progress as trace2 regions (t5316).
 - Fetching a missing object from the promisor remote (t5616 35 and 36, and t5702 from case 37 on). It needs `fetch`.
-- `extensions.objectStorage` (t0001 97 and 102, t5601 20, 21, 25 and 26, t7427 6): `init` creates such a repository, and `Inspection::new` in `repository.rs` refuses it for every other command.
 - `init --separate-git-dir` for a repository with linked worktrees (t0001 44-47). It needs `worktree`.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
 
@@ -65,7 +64,6 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
     - `%G` and `%V` of `ext::` with `git daemon --inetd`, t5802 7 and 8. Both sides are excluded commands.
   - Not a matter of single cases: t0012 and t1517 make one case per command that `git --list-cmds` prints, so xgit's shorter list changes their shape and none of their cases count. t0014 10 expects a usage text from `interpret-trailers` and `diagnose`.
   - Nothing to do: t3427 names `filter-branch` only in a comment, and `request-pull` in t7006 70-74 needs a terminal, which no measured platform offers, so those cases are in no baseline.
-- The oracle's helper programs report a plain upstream version, so xgit cannot match them in t0210 to t0212, t4013 and t4014. `scripts/oracle.sh` has to build them with xgit's identity.
 - OpenPGP signatures: the measured machine has no gpg, so upstream skipped those cases and they are not in the base. Measure again with gpg before G4 closes.
 
 Sources: [donors](donors.md), [pins](../sources.lock.json), [git-build upgrade](git-build-upgrade.md), [surface](surface.md), [qualification](qualification.md).
