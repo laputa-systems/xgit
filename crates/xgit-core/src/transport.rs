@@ -1152,6 +1152,7 @@ fn handshake_v2(
     if !caps.supports(b"ls-refs") {
         return Err(Error::fatal("server doesn't support 'ls-refs'"));
     }
+    write_to(reader, b"command=ls-refs\n")?;
     if caps.supports(b"agent") {
         write_to(reader, format!("agent=git/{}\n", crate::COMPATIBLE_WITH).as_bytes())?;
     }
