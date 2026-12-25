@@ -305,3 +305,8 @@ crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/rev_list.rs	git	builtin/rev-list.c revision.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/revision.rs	git	revision.c commit.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/simplify.rs	git	revision.c commit-reach.c	GPL-2.0-only
+crates/xgit-core/src/list_objects.rs	git	list-objects.c list-objects-filter.c list-objects-filter-options.c	GPL-2.0-only
+crates/xgit-core/src/bisect.rs	git	bisect.c	GPL-2.0-only

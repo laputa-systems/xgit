@@ -1,16 +1,29 @@
 //! Commit walks: reading commits, walking parents and merge bases.
 //!
-//! Behavior follows upstream `commit.c`, `commit-reach.c` and `prio-queue.c`. A commit-graph
-//! is only a cache of the same objects, so walks read commits directly.
+//! Behavior follows upstream `commit.c`, `commit-reach.c`, `revision.c` and `prio-queue.c`.
+//! A commit-graph is only a cache of the same objects, so walks read commits directly.
 
 mod fork_point;
 mod merge_base;
 mod prio_queue;
+mod revision;
+mod simplify;
 
-use std::collections::HashMap;
-use std::path::Path;
+pub use revision::{
+    Flags, RevCommit, RevOptions, Revision, SortOrder, ANCESTRY_PATH, BOUNDARY, NOT_USER_GIVEN,
+    BOTTOM, PATCHSAME, SEEN, SHOWN, SYMMETRIC_LEFT, TREESAME, UNINTERESTING,
+};
+pub(crate) use revision::Pending;
 
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::commit_object;
 use crate::environment::Environment;
+use crate::error::message;
 use crate::odb::{Odb, ReadError};
 use crate::oid::Oid;
 use crate::repository::Repository;
@@ -18,20 +31,37 @@ use crate::shallow::Grafts;
 use crate::trace2::RepositoryId;
 use crate::{Error, Result};
 
-/// What a walk needs from a commit object: its committer date and its parents.
+/// What a walk needs from a commit object: its tree, its parents and its dates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WalkCommit {
+    tree: Oid,
     date: i64,
+    author_date: i64,
     parents: Vec<Oid>,
 }
 
-/// Reads and caches commits for one walk. Shallow boundaries cut parents; a repository whose
-/// parents come from `info/grafts` is refused, as the shared shallow module does.
+/// The parsed headers and dates of a commit, after shallow and graft boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommitData {
+    pub oid: Oid,
+    pub tree: Oid,
+    pub date: i64,
+    pub author_date: i64,
+    pub parents: Vec<Oid>,
+}
+
+/// Reads and caches commits for one walk. Shallow boundaries cut parents. A repository whose
+/// parents come from `info/grafts` is refused by the shared shallow module; the walk reads the
+/// deprecated graft file itself until that module takes it over.
 pub struct Walk<'a> {
     odb: &'a Odb,
     grafts: Grafts,
     repository_id: Option<RepositoryId>,
     commits: HashMap<Oid, Option<WalkCommit>>,
+    graft_file: Option<PathBuf>,
+    shallow_file: Option<PathBuf>,
+    graft_parents: OnceCell<HashMap<Oid, Vec<Oid>>>,
+    shallow_ends: OnceCell<HashSet<Oid>>,
 }
 
 impl<'a> Walk<'a> {
@@ -41,11 +71,20 @@ impl<'a> Walk<'a> {
         environment: &Environment,
         directory: &Path,
     ) -> Self {
+        let place = |variable: &str, default: &str| match environment.get(variable) {
+            Some(path) if path.is_empty() => None,
+            Some(path) => Some(directory.join(path)),
+            None => Some(repository.common_dir.join(default)),
+        };
         Self {
             odb,
             grafts: Grafts::new(repository, environment, directory),
             repository_id: Some(RepositoryId::of(repository)),
             commits: HashMap::new(),
+            graft_file: place("GIT_GRAFT_FILE", "info/grafts"),
+            shallow_file: place("GIT_SHALLOW_FILE", "shallow"),
+            graft_parents: OnceCell::new(),
+            shallow_ends: OnceCell::new(),
         }
     }
 
@@ -55,10 +94,43 @@ impl<'a> Walk<'a> {
         if self.commits.contains_key(&oid) {
             return Ok(());
         }
+        let exists = match self.odb.exists(&oid) {
+            Ok(exists) => exists,
+            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => return Err(error),
+        };
+        if !exists {
+            self.commits.insert(oid, None);
+            return Ok(());
+        }
         let entry = match self.odb.commit(&oid) {
             Ok(Some(mut headers)) => {
-                self.grafts.apply(&oid, &mut headers)?;
-                Some(WalkCommit { date: headers.date, parents: headers.parents })
+                match self.grafts.apply(&oid, &mut headers) {
+                    Ok(()) => {}
+                    Err(Error::Unsupported(what))
+                        if what == b"commit parents in a repository with info/grafts" =>
+                    {
+                        let replacement = self.grafted_parents(oid)?;
+                        if let Some(parents) = replacement {
+                            headers.parents = parents;
+                        } else if self.is_shallow_end(oid)? {
+                            headers.parents.clear();
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+                let author_date = match self.odb.read(&oid) {
+                    Ok(Some(object)) => author_date(&object.data),
+                    Ok(None) => 0,
+                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                    Err(ReadError::Failed(error)) => return Err(error),
+                };
+                Some(WalkCommit {
+                    tree: headers.tree,
+                    date: headers.date,
+                    author_date,
+                    parents: headers.parents,
+                })
             }
             Ok(None) => None,
             Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
@@ -66,6 +138,33 @@ impl<'a> Walk<'a> {
         };
         self.commits.insert(oid, entry);
         Ok(())
+    }
+
+    fn grafted_parents(&self, oid: Oid) -> Result<Option<Vec<Oid>>> {
+        let map = match self.graft_parents.get() {
+            Some(map) => map,
+            None => {
+                let map = read_grafts(self.graft_file.as_deref(), oid.kind())?;
+                let _ = self.graft_parents.set(map);
+                self.graft_parents.get().expect("graft map was just set")
+            }
+        };
+        Ok(map.get(&oid).cloned())
+    }
+
+    fn is_shallow_end(&self, oid: Oid) -> Result<bool> {
+        let ends = match self.shallow_ends.get() {
+            Some(ends) => ends,
+            None => {
+                let ends = match self.shallow_file.as_deref() {
+                    Some(path) => read_shallow(path, oid.kind())?,
+                    None => HashSet::new(),
+                };
+                let _ = self.shallow_ends.set(ends);
+                self.shallow_ends.get().expect("shallow set was just set")
+            }
+        };
+        Ok(ends.contains(&oid))
     }
 
     /// The commit `oid`, or `None` when it is missing or not a commit. Upstream
@@ -88,6 +187,18 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// The cached commit data, or `None` when it is missing or not a commit.
+    fn data(&mut self, oid: Oid) -> Result<Option<CommitData>> {
+        let Some(commit) = self.parsed(oid)?.cloned() else { return Ok(None) };
+        Ok(Some(CommitData {
+            oid,
+            tree: commit.tree,
+            date: commit.date,
+            author_date: commit.author_date,
+            parents: commit.parents,
+        }))
+    }
+
     /// Orders commits newest committer date first, keeping the order of equal dates.
     /// Upstream `commit_list_sort_by_date`.
     fn sort_by_date(&mut self, list: &mut [Oid]) -> Result<()> {
@@ -101,5 +212,82 @@ impl<'a> Walk<'a> {
             *slot = oid;
         }
         Ok(())
+    }
+}
+
+fn author_date(data: &[u8]) -> i64 {
+    for line in data.split(|&byte| byte == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"author ") {
+            let start = rest.iter().rposition(|&byte| byte == b'>').map_or(0, |at| at + 1);
+            return commit_object::timestamp(&rest[start..]);
+        }
+        if line.is_empty() {
+            break;
+        }
+    }
+    0
+}
+
+fn read_shallow(path: &Path, hash: crate::oid::HashKind) -> Result<HashSet<Oid>> {
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(HashSet::new());
+        }
+        Err(error) => return Err(Error::io("cannot read", path, &error)),
+    };
+    text.split_inclusive(|byte| *byte == b'\n')
+        .flat_map(|line| line.chunks(1023))
+        .map(|line| {
+            let id = line.get(..hash.hex_len()).and_then(|hex| Oid::from_hex(hash, hex));
+            id.ok_or_else(|| Error::Fatal(message([&"bad shallow line: " as _, &line as _])))
+        })
+        .collect()
+}
+
+fn read_grafts(path: Option<&Path>, hash: crate::oid::HashKind) -> Result<HashMap<Oid, Vec<Oid>>> {
+    let Some(path) = path else { return Ok(HashMap::new()) };
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(HashMap::new());
+        }
+        Err(error) => return Err(Error::io("cannot read", path, &error)),
+    };
+    let mut grafts = HashMap::new();
+    for line in text.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|&byte| byte == b' ' || byte == b'\t').filter(|field| !field.is_empty());
+        let Some(first) = fields.next() else { continue };
+        let Some(commit) = Oid::from_hex(hash, first) else {
+            return Err(Error::Fatal(message([&"bad graft data: " as _, &line as _])));
+        };
+        let mut parents = Vec::new();
+        for field in fields {
+            let Some(parent) = Oid::from_hex(hash, field) else {
+                return Err(Error::Fatal(message([&"bad graft data: " as _, &line as _])));
+            };
+            parents.push(parent);
+        }
+        grafts.insert(commit, parents);
+    }
+    Ok(grafts)
+}
+
+impl Walk<'_> {
+    /// Merge bases of `one` and the union of the histories of `twos` and counting support
+    /// for the revision walker: exposed without cloning the cache.
+    pub(crate) fn commit_info(&mut self, oid: Oid) -> Result<Option<CommitData>> {
+        self.data(oid)
+    }
+
+    pub(crate) fn merge_bases_all(&mut self, one: Oid, twos: &[Oid]) -> Result<Vec<Oid>> {
+        self.merge_bases_many(one, twos)
+    }
+
+    pub(crate) fn reduce(&mut self, heads: &[Oid]) -> Result<Vec<Oid>> {
+        self.reduce_heads(heads)
     }
 }

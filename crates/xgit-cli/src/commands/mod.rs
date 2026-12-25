@@ -40,6 +40,7 @@ mod merge_base;
 mod pack_refs;
 mod prune_packed;
 mod rev_parse;
+mod rev_list;
 mod reflog;
 mod read_tree;
 mod replace;
@@ -97,6 +98,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-base", merge_base::run),
     ("pack-refs", pack_refs::run),
     ("prune-packed", prune_packed::run),
+    ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
     ("reflog", reflog::run),
