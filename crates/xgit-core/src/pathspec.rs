@@ -253,77 +253,203 @@ impl Pathspec {
     /// pattern ending in `/` to match the directory without it.
     pub fn matches(&self, path: &[u8], is_dir: bool) -> bool {
         let flags = if is_dir { DO_MATCH_DIRECTORY } else { 0 };
-        self.match_with_flags(path, flags) != 0
+        self.match_with_flags(path, 0, None, flags).is_matched()
     }
 
-    /// Upstream `match_pathspec_with_flags`, with the match kind reduced to truth.
-    fn match_with_flags(&self, name: &[u8], flags: u8) -> u8 {
-        let positive = self.do_match_pathspec(name, 0, false, flags);
-        if !self.magic.contains(Magic::EXCLUDE) || positive == 0 {
+    /// Upstream `match_pathspec`: how strongly `name` matches. The first `prefix` bytes of
+    /// `name` are the pathspecs' common prefix, already known to match. With `seen`, every
+    /// item records its best match. `is_dir` lets a pattern ending in `/` match the directory.
+    pub fn match_pathspec(
+        &self,
+        name: &[u8],
+        prefix: usize,
+        seen: Option<&mut [Match]>,
+        is_dir: bool,
+    ) -> Match {
+        let flags = if is_dir { DO_MATCH_DIRECTORY } else { 0 };
+        self.match_with_flags(name, prefix, seen, flags)
+    }
+
+    /// Upstream `match_leading_pathspec`: like [`Self::match_pathspec`], and a name that is a
+    /// literal prefix of a pathspec element matches so that callers descend into it.
+    pub fn match_leading_pathspec(
+        &self,
+        name: &[u8],
+        prefix: usize,
+        seen: Option<&mut [Match]>,
+        is_dir: bool,
+    ) -> Match {
+        let flags = DO_MATCH_LEADING_PATHSPEC | if is_dir { DO_MATCH_DIRECTORY } else { 0 };
+        self.match_with_flags(name, prefix, seen, flags)
+    }
+
+    /// Upstream `common_prefix`: the longest leading path shared by all non-excluded items.
+    pub fn common_prefix(&self) -> Option<&[u8]> {
+        let mut first: Option<usize> = None;
+        let mut max = 0usize;
+        for (n, item) in self.items.iter().enumerate() {
+            if item.magic.contains(Magic::EXCLUDE) {
+                continue;
+            }
+            let first_index = match first {
+                Some(index) => index,
+                None => {
+                    first = Some(n);
+                    n
+                }
+            };
+            let item_len = if item.magic.contains(Magic::ICASE) {
+                item.prefix_len
+            } else {
+                item.nowildcard_len
+            };
+            let mut len = 0usize;
+            let mut i = 0usize;
+            while i < item_len && (n == first_index || i < max) {
+                let c = item.pattern.get(i).copied().unwrap_or(0);
+                let reference = self.items[first_index].pattern.get(i).copied().unwrap_or(0);
+                if c != reference {
+                    break;
+                }
+                if c == b'/' {
+                    len = i + 1;
+                }
+                i += 1;
+            }
+            if n == first_index || len < max {
+                max = len;
+                if max == 0 {
+                    break;
+                }
+            }
+        }
+        let first = first?;
+        (max != 0).then(|| &self.items[first].pattern[..max])
+    }
+
+    /// Upstream `report_path_error`'s selection: the original text of each pathspec that
+    /// matched nothing, skipping a repeat of another pathspec that matched.
+    pub fn unmatched<'a>(&'a self, seen: &[Match]) -> Vec<&'a [u8]> {
+        let mut unmatched = Vec::new();
+        for (num, item) in self.items.iter().enumerate() {
+            if seen.get(num).copied().unwrap_or_default().is_matched() {
+                continue;
+            }
+            let duplicated = self.items.iter().enumerate().any(|(other, other_item)| {
+                other != num
+                    && seen.get(other).is_some_and(|matched| matched.is_matched())
+                    && other_item.original == item.original
+            });
+            if !duplicated {
+                unmatched.push(item.original.as_slice());
+            }
+        }
+        unmatched
+    }
+
+    /// Upstream `match_pathspec_with_flags`.
+    fn match_with_flags(
+        &self,
+        name: &[u8],
+        prefix: usize,
+        mut seen: Option<&mut [Match]>,
+        flags: u8,
+    ) -> Match {
+        let positive = self.do_match_pathspec(name, prefix, false, flags, seen.as_deref_mut());
+        if !self.magic.contains(Magic::EXCLUDE) || !positive.is_matched() {
             return positive;
         }
-        let negative = self.do_match_pathspec(name, 0, true, flags | DO_MATCH_EXCLUDE);
-        if negative != 0 { 0 } else { positive }
+        let negative = self.do_match_pathspec(name, 0, true, flags | DO_MATCH_EXCLUDE, seen);
+        if negative.is_matched() { Match::NONE } else { positive }
     }
 
-    fn do_match_pathspec(&self, name: &[u8], prefix: usize, exclude: bool, flags: u8) -> u8 {
+    /// Upstream `do_match_pathspec`.
+    fn do_match_pathspec(
+        &self,
+        name: &[u8],
+        prefix: usize,
+        exclude: bool,
+        flags: u8,
+        mut seen: Option<&mut [Match]>,
+    ) -> Match {
         if self.items.is_empty() {
-            return MATCHED_RECURSIVELY;
+            return Match::RECURSIVELY;
         }
-        let mut best = 0u8;
-        for item in self.items.iter().rev() {
+        if prefix > name.len() {
+            return Match::NONE;
+        }
+        let mut best = Match::NONE;
+        for (index, item) in self.items.iter().enumerate().rev() {
             let is_exclude = item.magic.contains(Magic::EXCLUDE);
             if (!exclude && is_exclude) || (exclude && !is_exclude) {
                 continue;
             }
+            if let Some(seen) = seen.as_deref()
+                && seen.get(index).copied().unwrap_or_default() == Match::EXACTLY
+                && item.nowildcard_len == item.pattern.len()
+            {
+                continue;
+            }
+            if let Some(seen) = seen.as_deref_mut()
+                && is_exclude
+                && let Some(slot) = seen.get_mut(index)
+            {
+                *slot = Match::FNMATCH;
+            }
             let how = self.match_item(item, prefix, name, flags);
-            if how != 0 && best < how {
-                best = how;
+            if how.is_matched() {
+                if best < how {
+                    best = how;
+                }
+                if let Some(seen) = seen.as_deref_mut()
+                    && let Some(slot) = seen.get_mut(index)
+                    && *slot < how
+                {
+                    *slot = how;
+                }
             }
         }
         best
     }
 
     /// Upstream `match_pathspec_item`.
-    fn match_item(&self, item: &Item, prefix: usize, full_name: &[u8], flags: u8) -> u8 {
-        let name = full_name.get(prefix..).unwrap_or_default();
-        let pattern = item.pattern.get(prefix..).unwrap_or_default();
+    fn match_item(&self, item: &Item, prefix: usize, full_name: &[u8], flags: u8) -> Match {
+        if prefix > item.pattern.len() || prefix > full_name.len() {
+            return Match::NONE;
+        }
+        let name = &full_name[prefix..];
+        let pattern = &item.pattern[prefix..];
         let matchlen = pattern.len();
 
         if item.prefix_len != 0
             && item.magic.contains(Magic::ICASE)
-            && compare_fixed(item, &item.pattern, full_name, item.prefix_len) != Ordering::Equal
+            && !exact_prefix(&item.pattern, full_name, item.prefix_len)
         {
-            return 0;
+            return Match::NONE;
         }
         if matchlen == 0 {
-            return MATCHED_RECURSIVELY;
+            return Match::RECURSIVELY;
         }
         if matchlen <= name.len()
             && compare_fixed(item, pattern, name, matchlen) == Ordering::Equal
         {
             if matchlen == name.len() {
-                return MATCHED_EXACTLY;
+                return Match::EXACTLY;
             }
             if pattern.get(matchlen - 1) == Some(&b'/') || name.get(matchlen) == Some(&b'/') {
-                return MATCHED_RECURSIVELY;
+                return Match::RECURSIVELY;
             }
         } else if flags & DO_MATCH_DIRECTORY != 0
             && pattern.get(matchlen - 1) == Some(&b'/')
             && name.len() == matchlen - 1
             && compare_fixed(item, pattern, name, name.len()) == Ordering::Equal
         {
-            return MATCHED_EXACTLY;
+            return Match::EXACTLY;
         }
         if item.nowildcard_len < item.pattern.len()
-            && git_fnmatch(
-                item,
-                pattern,
-                name,
-                item.nowildcard_len.saturating_sub(prefix),
-            )
+            && git_fnmatch(item, pattern, name, item.nowildcard_len.saturating_sub(prefix))
         {
-            return MATCHED_FNMATCH;
+            return Match::FNMATCH;
         }
         if flags & DO_MATCH_LEADING_PATHSPEC != 0 && flags & DO_MATCH_EXCLUDE == 0 {
             let offset = usize::from(name.last() == Some(&b'/'));
@@ -332,20 +458,20 @@ impl Pathspec {
                 && pattern.get(name.len() - offset) == Some(&b'/')
                 && compare_fixed(item, pattern, name, name.len()) == Ordering::Equal
             {
-                return MATCHED_RECURSIVELY_LEADING_PATHSPEC;
+                return Match::RECURSIVELY_LEADING_PATHSPEC;
             }
             let literal = item.nowildcard_len.saturating_sub(prefix);
             if item.nowildcard_len < item.pattern.len()
                 && compare_fixed(item, pattern, name, literal) != Ordering::Equal
             {
-                return 0;
+                return Match::NONE;
             }
             if item.nowildcard_len == item.pattern.len() {
-                return 0;
+                return Match::NONE;
             }
-            return MATCHED_RECURSIVELY_LEADING_PATHSPEC;
+            return Match::RECURSIVELY_LEADING_PATHSPEC;
         }
-        0
+        Match::NONE
     }
 
     /// Upstream `tree_entry_interesting`: is this entry interesting while walking `base`?
@@ -507,10 +633,21 @@ const DO_MATCH_EXCLUDE: u8 = 1 << 0;
 const DO_MATCH_DIRECTORY: u8 = 1 << 1;
 const DO_MATCH_LEADING_PATHSPEC: u8 = 1 << 2;
 
-const MATCHED_RECURSIVELY: u8 = 1;
-const MATCHED_RECURSIVELY_LEADING_PATHSPEC: u8 = 2;
-const MATCHED_FNMATCH: u8 = 3;
-const MATCHED_EXACTLY: u8 = 4;
+/// How strongly a name matches a pathspec item. Upstream `MATCHED_*`, ordered the same way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Match(u8);
+
+impl Match {
+    pub const NONE: Self = Self(0);
+    pub const RECURSIVELY: Self = Self(1);
+    pub const RECURSIVELY_LEADING_PATHSPEC: Self = Self(2);
+    pub const FNMATCH: Self = Self(3);
+    pub const EXACTLY: Self = Self(4);
+
+    pub fn is_matched(self) -> bool {
+        self != Self::NONE
+    }
+}
 
 fn init_item(
     options: &ParseOptions<'_>,
@@ -849,6 +986,14 @@ fn compare_fixed(item: &Item, left: &[u8], right: &[u8], count: usize) -> Orderi
     Ordering::Equal
 }
 
+/// Plain byte comparison of up to `count` bytes, as C `strncmp` on NUL-terminated strings:
+/// a shorter string is compared with NUL bytes after its end.
+fn exact_prefix(left: &[u8], right: &[u8], count: usize) -> bool {
+    (0..count).all(|index| {
+        left.get(index).copied().unwrap_or(0) == right.get(index).copied().unwrap_or(0)
+    })
+}
+
 fn compare_full(item: &Item, left: &[u8], right: &[u8]) -> Ordering {
     let fold = item.magic.contains(Magic::ICASE);
     let length = left.len().max(right.len());
@@ -1127,5 +1272,54 @@ mod tests {
         let pathspec = parse_cwd(None, &[b":!sub"]);
         assert!(pathspec.matches(b"file", false));
         assert!(!pathspec.matches(b"sub/file", false));
+    }
+
+    #[test]
+    fn common_prefix_is_the_shared_leading_path() {
+        assert_eq!(parse_cwd(None, &[]).common_prefix(), None);
+        assert_eq!(parse_cwd(None, &[b"foo"]).common_prefix(), None);
+        assert_eq!(parse_cwd(None, &[b"foo/bar", b"foo/baz"]).common_prefix(), Some(&b"foo/"[..]));
+        assert_eq!(parse_cwd(None, &[b"foo/bar", b"foo*", b":!x/y"]).common_prefix(), None);
+        assert_eq!(parse_cwd(None, &[b"foo/bar", b"foo/*", b":!x/y"]).common_prefix(), Some(&b"foo/"[..]));
+        assert_eq!(parse_cwd(None, &[b"foo/bar", b"other/x"]).common_prefix(), None);
+        let icase = parse_cwd(None, &[b":(icase)foo/bar", b"foo/baz"]);
+        assert_eq!(icase.common_prefix(), None);
+    }
+
+    #[test]
+    fn match_strength_and_seen_track_each_item() {
+        let pathspec = parse_cwd(None, &[b"foo/bar", b"b*", b":!foo/bar/baz"]);
+        assert_eq!(pathspec.match_pathspec(b"foo/bar", 0, None, false), Match::EXACTLY);
+        assert_eq!(pathspec.match_pathspec(b"foo/bar/sub", 0, None, false), Match::RECURSIVELY);
+        assert_eq!(pathspec.match_pathspec(b"foo/barbaz", 0, None, false), Match::NONE);
+        assert_eq!(pathspec.match_pathspec(b"bar", 0, None, false), Match::FNMATCH);
+        assert_eq!(pathspec.match_pathspec(b"foo/bar/baz", 0, None, false), Match::NONE);
+        assert_eq!(pathspec.match_pathspec(b"none", 0, None, false), Match::NONE);
+
+        let mut seen = [Match::NONE; 3];
+        assert!(pathspec.match_pathspec(b"foo/bar", 0, Some(&mut seen), false).is_matched());
+        assert_eq!(seen, [Match::EXACTLY, Match::NONE, Match::FNMATCH]);
+        assert_eq!(pathspec.unmatched(&seen), vec![&b"b*"[..]]);
+        assert_eq!(pathspec.unmatched(&[Match::EXACTLY, Match::FNMATCH, Match::FNMATCH]), Vec::<&[u8]>::new());
+
+        let pathspec = parse_cwd(None, &[b"foo"]);
+        assert_eq!(pathspec.match_pathspec(b"foo/bar", 3, None, false), Match::RECURSIVELY);
+        assert_eq!(pathspec.match_pathspec(b"foo/bar", 4, None, false), Match::NONE);
+        assert_eq!(parse_cwd(None, &[b"foo/bar"]).match_pathspec(b"foo/bar", 4, None, false), Match::EXACTLY);
+    }
+
+    #[test]
+    fn leading_pathspec_matches_prefixes_for_recursion() {
+        let pathspec = parse_cwd(None, &[b"dir/sub/file"]);
+        assert_eq!(pathspec.match_pathspec(b"dir", 0, None, false), Match::NONE);
+        assert_eq!(pathspec.match_pathspec(b"dir/", 0, None, false), Match::NONE);
+        assert_eq!(
+            pathspec.match_leading_pathspec(b"dir/", 0, None, false),
+            Match::RECURSIVELY_LEADING_PATHSPEC
+        );
+        assert_eq!(pathspec.match_leading_pathspec(b"other/", 0, None, false), Match::NONE);
+        assert_eq!(pathspec.match_leading_pathspec(b"dir", 0, None, true), Match::RECURSIVELY_LEADING_PATHSPEC);
+        let exact = parse_cwd(None, &[b"dir"]);
+        assert_eq!(exact.match_leading_pathspec(b"dir/", 0, None, false), Match::RECURSIVELY);
     }
 }

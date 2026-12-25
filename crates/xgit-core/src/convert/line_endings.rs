@@ -190,18 +190,18 @@ impl Staged<'_> {
 
 /// Upstream `struct text_stat`.
 #[derive(Clone, Copy, Debug, Default)]
-struct Statistics {
+pub(crate) struct Statistics {
     nul: usize,
     lone_cr: usize,
-    lone_lf: usize,
-    crlf: usize,
+    pub(crate) lone_lf: usize,
+    pub(crate) crlf: usize,
     printable: usize,
     nonprintable: usize,
 }
 
 impl Statistics {
     /// Upstream `gather_stats`.
-    fn of(data: &[u8]) -> Self {
+    pub(crate) fn of(data: &[u8]) -> Self {
         let mut statistics = Self::default();
         let mut rest = data;
         while let Some((&byte, tail)) = rest.split_first() {
@@ -232,7 +232,7 @@ impl Statistics {
     }
 
     /// Upstream `convert_is_binary`.
-    fn is_binary(&self) -> bool {
+    pub(crate) fn is_binary(&self) -> bool {
         self.lone_cr > 0 || self.nul > 0 || self.printable >> 7 < self.nonprintable
     }
 

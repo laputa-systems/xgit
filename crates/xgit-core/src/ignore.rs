@@ -1,10 +1,9 @@
-//! `.gitignore` and exclude files: parsing patterns and finding the rule that matches a path.
+//! `.gitignore` and exclude files: parsing patterns and deciding whether a path is ignored.
 //!
 //! Ported from upstream Git `dir.c` (`parse_path_pattern`, `match_basename`, `match_pathname`,
 //! `last_matching_pattern`, `prep_exclude`, `add_patterns`, `setup_standard_excludes`) and
-//! `builtin/check-ignore.c`, with the per-directory state cache shaped like Grit `ignore.rs`.
+//! `builtin/check-ignore.c`, with the per-directory state shaped like Grit `ignore.rs`.
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
@@ -34,7 +33,7 @@ pub struct IgnoreMatch {
     /// Source file as upstream names it: tree-relative for `.gitignore` and `info/exclude`,
     /// the configured path for `core.excludesFile`.
     pub source: Vec<u8>,
-    /// One-based line number in the source file.
+    /// One-based line number in the source file; 0 for command-line patterns.
     pub line_number: usize,
     /// Pattern bytes after a leading `!` and a trailing `/`, as written.
     pub pattern: Vec<u8>,
@@ -85,28 +84,453 @@ impl From<&Rule> for IgnoreMatch {
     }
 }
 
-#[derive(Clone, Debug)]
-struct DirState {
-    /// Per-directory rule sets that apply below this directory, root first.
-    stack: Vec<Vec<u8>>,
-    /// The pattern excluding this directory or an ancestor; everything below inherits it.
-    excluded: Option<IgnoreMatch>,
+/// What `lstat` or the index says a path is. Upstream `DT_*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dtype {
+    Unknown,
+    File,
+    Dir,
+    Symlink,
 }
 
-/// Evaluates ignore rules for paths relative to one worktree, caching per-directory files.
-pub struct IgnoreMatcher<'a> {
-    work_tree: PathBuf,
+impl Dtype {
+    /// Upstream `ce_to_dtype`: what an index entry's mode stands for.
+    pub fn from_mode(mode: Mode) -> Self {
+        if matches!(mode, Mode::FILE | Mode::EXECUTABLE) {
+            Self::File
+        } else if mode.is_directory() || mode == Mode::GITLINK {
+            Self::Dir
+        } else if mode.is_symlink() {
+            Self::Symlink
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Pattern lists of the three upstream groups; a list holds the rules of one source.
+#[derive(Clone, Debug, Default)]
+struct PatternLists {
+    cmdl: Vec<Vec<Rule>>,
+    dirs: Vec<Vec<Rule>>,
+    file: Vec<Vec<Rule>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StackEntry {
+    baselen: usize,
+    exclude_ix: usize,
+}
+
+enum Loaded {
+    Empty,
+    Content(Vec<u8>),
+    Failed,
+}
+
+/// Evaluates exclude rules for paths relative to one worktree, with the three groups of
+/// pattern lists and the per-directory state upstream `dir_struct` keeps.
+pub(crate) struct Excludes<'a> {
+    work_tree: Option<PathBuf>,
     ignore_case: bool,
-    /// `.git/info/exclude`, which precedes `core.excludesFile` in upstream's file group.
-    info_rules: Vec<Rule>,
-    global_rules: Vec<Rule>,
-    per_dir_rules: Vec<Vec<Rule>>,
-    per_dir_ids: HashMap<Vec<u8>, usize>,
-    states: Vec<DirState>,
-    state_ids: HashMap<Vec<u8>, usize>,
+    global_excludes: Option<(Vec<u8>, PathBuf)>,
+    info_exclude: (Vec<u8>, PathBuf),
     index: Option<&'a Index>,
     odb: Option<&'a Odb>,
     notices: Notices,
+    lists: PatternLists,
+    exclude_per_dir: Option<Vec<u8>>,
+    exclude_stack: Vec<StackEntry>,
+    basebuf: Vec<u8>,
+    pattern: Option<IgnoreMatch>,
+}
+
+impl<'a> Excludes<'a> {
+    pub(crate) fn new(
+        environment: &Environment,
+        repository: &Repository,
+        index: Option<&'a Index>,
+        odb: Option<&'a Odb>,
+        notices: &Notices,
+    ) -> Result<Self> {
+        let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        let global_excludes = global_excludes_path(environment, repository)?;
+        let info_display = repository.setup.common_dir.join("info/exclude");
+        let info_exclude = (
+            info_display.as_os_str().as_bytes().to_vec(),
+            repository.common_dir.join("info/exclude"),
+        );
+        Ok(Self {
+            work_tree: repository.work_tree.clone(),
+            ignore_case,
+            global_excludes,
+            info_exclude,
+            index,
+            odb,
+            notices: notices.clone(),
+            lists: PatternLists::default(),
+            exclude_per_dir: None,
+            exclude_stack: Vec::new(),
+            basebuf: Vec::new(),
+            pattern: None,
+        })
+    }
+
+    pub(crate) fn set_exclude_per_directory(&mut self, name: Option<Vec<u8>>) {
+        self.exclude_per_dir = name;
+    }
+
+    pub(crate) fn exclude_per_directory(&self) -> Option<&[u8]> {
+        self.exclude_per_dir.as_deref()
+    }
+
+    /// Upstream `add_pattern(list, EXC_CMDL, "--exclude option")` and `add_pattern` for each
+    /// command-line `--exclude` pattern.
+    pub(crate) fn add_command_line_pattern(&mut self, pattern: &[u8]) {
+        if self.lists.cmdl.is_empty() {
+            self.lists.cmdl.push(Vec::new());
+        }
+        let list = &mut self.lists.cmdl[0];
+        list.push(parse_pattern(pattern, b"--exclude option".to_vec(), Vec::new(), 0));
+    }
+
+    /// Upstream `add_patterns_from_file`: a file named by `-X`, whose failure is fatal.
+    pub(crate) fn add_exclude_file(&mut self, fname: &[u8]) -> Result<()> {
+        let display = fname.to_vec();
+        let path = self.join_work_tree(fname);
+        let loaded = self.read_pattern_file(&path, &display, false, false);
+        match loaded {
+            Loaded::Failed => Err(Error::fatal(message([
+                &"cannot use " as _,
+                &display as _,
+                &" as an exclude file" as _,
+            ]))),
+            Loaded::Empty => {
+                self.lists.file.push(Vec::new());
+                Ok(())
+            }
+            Loaded::Content(content) => {
+                self.lists.file.push(parse_rules(&content, display, Vec::new()));
+                Ok(())
+            }
+        }
+    }
+
+    /// Upstream `setup_standard_excludes`: `core.excludesFile` then `.git/info/exclude` as
+    /// fallback files, and `.gitignore` per directory.
+    pub(crate) fn setup_standard_excludes(&mut self) -> Result<()> {
+        self.exclude_per_dir = Some(b".gitignore".to_vec());
+        if let Some((display, path)) = self.global_excludes.clone()
+            && accessible(&path, &display, &self.notices)
+        {
+            self.push_standard_file(&path, &display)?;
+        }
+        let (display, path) = self.info_exclude.clone();
+        if accessible(&path, &display, &self.notices) {
+            self.push_standard_file(&path, &display)?;
+        }
+        Ok(())
+    }
+
+    fn push_standard_file(&mut self, path: &Path, display: &[u8]) -> Result<()> {
+        match self.read_pattern_file(path, display, false, false) {
+            Loaded::Failed => Err(Error::fatal(message([
+                &"cannot use " as _,
+                &display as _,
+                &" as an exclude file" as _,
+            ]))),
+            Loaded::Empty => {
+                self.lists.file.push(Vec::new());
+                Ok(())
+            }
+            Loaded::Content(content) => {
+                self.lists.file.push(parse_rules(&content, display.to_vec(), Vec::new()));
+                Ok(())
+            }
+        }
+    }
+
+    fn join_work_tree(&self, path: &[u8]) -> PathBuf {
+        match &self.work_tree {
+            Some(root) => root.join(OsStr::from_bytes(path)),
+            None => PathBuf::from(OsStr::from_bytes(path)),
+        }
+    }
+
+    /// Upstream `dir_struct.exclude_stack` and `prep_exclude`.
+    fn prep_exclude(&mut self, base: &[u8], baselen: usize) -> Result<()> {
+        while let Some(&stk) = self.exclude_stack.last() {
+            let matches = stk.baselen <= baselen
+                && base.len() >= stk.baselen
+                && self.basebuf.starts_with(&base[..stk.baselen]);
+            if matches {
+                break;
+            }
+            if self.exclude_stack.pop().is_none() {
+                break;
+            }
+            self.pattern = None;
+            if self.lists.dirs.len() > stk.exclude_ix {
+                self.lists.dirs.truncate(stk.exclude_ix);
+            }
+        }
+        if self.pattern.is_some() {
+            return Ok(());
+        }
+        let mut current: i64 = self.exclude_stack.last().map_or(-1, |stk| stk.baselen as i64);
+        self.basebuf.truncate(if current < 0 { 0 } else { current as usize });
+        while current < baselen as i64 {
+            let stk_baselen = if current < 0 {
+                0
+            } else {
+                let current_len = current as usize;
+                let start = current_len + 1;
+                let Some(slash) = base.get(start..).and_then(|rest| rest.iter().position(|&byte| byte == b'/'))
+                else {
+                    return Err(Error::fatal("oops in prep_exclude"));
+                };
+                let end = start + slash + 1;
+                self.basebuf.extend_from_slice(&base[current_len..end]);
+                end
+            };
+            let exclude_ix = self.lists.dirs.len();
+            self.lists.dirs.push(Vec::new());
+            if stk_baselen > 0 {
+                let dir = self.basebuf[..stk_baselen - 1].to_vec();
+                let mut dtype = Dtype::Dir;
+                if let Some(matched) = self.last_match_from_lists(&dir, &mut dtype)
+                    && !matched.negative
+                {
+                    self.pattern = Some(matched);
+                    self.exclude_stack.push(StackEntry { baselen: stk_baselen, exclude_ix });
+                    return Ok(());
+                }
+            }
+            if let Some(name) = self.exclude_per_dir.clone() {
+                let mut source = self.basebuf[..stk_baselen].to_vec();
+                source.extend_from_slice(&name);
+                let dir_base = if stk_baselen == 0 {
+                    Vec::new()
+                } else {
+                    self.basebuf[..stk_baselen - 1].to_vec()
+                };
+                let path = self.join_work_tree(&source);
+                let rules = match self.read_pattern_file(&path, &source, true, true) {
+                    Loaded::Empty | Loaded::Failed => Vec::new(),
+                    Loaded::Content(content) => parse_rules(&content, source.clone(), dir_base),
+                };
+                self.lists.dirs[exclude_ix] = rules;
+            }
+            self.exclude_stack.push(StackEntry { baselen: stk_baselen, exclude_ix });
+            current = stk_baselen as i64;
+        }
+        self.basebuf.truncate(baselen);
+        Ok(())
+    }
+
+    /// Upstream `last_matching_pattern`: the pattern that decides `pathname`, including a
+    /// negated one, or `None` when no rule matches.
+    pub(crate) fn last_matching_pattern(&mut self, pathname: &[u8], dtype: Dtype) -> Result<Option<IgnoreMatch>> {
+        let baselen = pathname.iter().rposition(|&byte| byte == b'/').map_or(0, |at| at + 1);
+        self.prep_exclude(pathname, baselen)?;
+        if let Some(pattern) = &self.pattern {
+            return Ok(Some(pattern.clone()));
+        }
+        let mut dtype = dtype;
+        Ok(self.last_match_from_lists(pathname, &mut dtype))
+    }
+
+    /// Upstream `is_excluded`.
+    pub(crate) fn is_excluded(&mut self, pathname: &[u8], dtype: Dtype) -> Result<bool> {
+        Ok(self.last_matching_pattern(pathname, dtype)?.is_some_and(|matched| !matched.negative))
+    }
+
+    fn last_match_from_lists(&self, pathname: &[u8], dtype: &mut Dtype) -> Option<IgnoreMatch> {
+        for group in [&self.lists.cmdl, &self.lists.dirs, &self.lists.file] {
+            for rules in group.iter().rev() {
+                if let Some(rule) = self.last_rule(rules, pathname, dtype) {
+                    return Some(IgnoreMatch::from(rule));
+                }
+            }
+        }
+        None
+    }
+
+    fn last_rule<'r>(&self, rules: &'r [Rule], pathname: &[u8], dtype: &mut Dtype) -> Option<&'r Rule> {
+        if rules.is_empty() {
+            return None;
+        }
+        if *dtype == Dtype::Unknown && rules.iter().any(|rule| rule.must_be_dir) {
+            *dtype = self.resolve_dtype(*dtype, pathname);
+        }
+        let is_dir = *dtype == Dtype::Dir;
+        last_match_in(rules, pathname, is_dir, self.ignore_case)
+    }
+
+    /// Upstream `resolve_dtype`: the index when entries are up to date, then `lstat`.
+    fn resolve_dtype(&self, dtype: Dtype, path: &[u8]) -> Dtype {
+        resolve_dtype(self.index, self.work_tree.as_deref(), dtype, path)
+    }
+
+    /// Upstream `add_patterns`: read a pattern file, or, when `allow_index` is set and the file
+    /// cannot be opened, the blob of a skip-worktree index entry of the same name.
+    fn read_pattern_file(&self, path: &Path, display: &[u8], nofollow: bool, allow_index: bool) -> Loaded {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        if nofollow {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        match options.open(path) {
+            Ok(mut file) => {
+                let Ok(metadata) = file.metadata() else {
+                    return self.skip_worktree_patterns(display, allow_index);
+                };
+                if metadata.len() == 0 {
+                    return Loaded::Empty;
+                }
+                if metadata.len() > MAX_PATTERN_FILE_SIZE {
+                    self.notices.warning(message([
+                        &"ignoring excessively large pattern file: " as _,
+                        &display as _,
+                    ]));
+                    return Loaded::Failed;
+                }
+                if !metadata.is_file() {
+                    return if allow_index { Loaded::Empty } else { Loaded::Failed };
+                }
+                let mut content = Vec::new();
+                if file.read_to_end(&mut content).is_err() {
+                    return Loaded::Failed;
+                }
+                Loaded::Content(content)
+            }
+            Err(error) => {
+                if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+                    let reason = errno_text(&error);
+                    self.notices.warning(message([
+                        &"unable to access '" as _,
+                        &display as _,
+                        &format!("': {reason}") as _,
+                    ]));
+                }
+                self.skip_worktree_patterns(display, allow_index)
+            }
+        }
+    }
+
+    /// Upstream `read_skip_worktree_file_from_index`: a pattern file that is not in the worktree
+    /// is read from the index when marked skip-worktree.
+    fn skip_worktree_patterns(&self, display: &[u8], allow_index: bool) -> Loaded {
+        if !allow_index {
+            return Loaded::Failed;
+        }
+        let (Some(index), Some(odb)) = (self.index, self.odb) else {
+            return Loaded::Empty;
+        };
+        let entry = match index.find(display, Stage::Merged) {
+            Ok(Some(entry)) => entry,
+            _ => return Loaded::Empty,
+        };
+        if !entry.skip_worktree {
+            return Loaded::Empty;
+        }
+        let object = match odb.read(&entry.oid) {
+            Ok(Some(object)) => object,
+            Ok(None) | Err(_) => return Loaded::Empty,
+        };
+        if object.kind != ObjectKind::Blob || object.data.is_empty() {
+            return Loaded::Empty;
+        }
+        let mut content = object.data;
+        if content.last() != Some(&b'\n') {
+            content.push(b'\n');
+        }
+        if content.len() as u64 > MAX_PATTERN_FILE_SIZE {
+            self.notices.warning(message([
+                &"ignoring excessively large pattern file: " as _,
+                &display as _,
+            ]));
+            return Loaded::Empty;
+        }
+        Loaded::Content(content)
+    }
+}
+
+/// Upstream `resolve_dtype`: the index when entries are up to date, then `lstat`.
+pub(crate) fn resolve_dtype(index: Option<&Index>, work_tree: Option<&Path>, dtype: Dtype, path: &[u8]) -> Dtype {
+    if dtype != Dtype::Unknown {
+        return dtype;
+    }
+    let dtype = get_index_dtype(index, path);
+    if dtype != Dtype::Unknown {
+        return dtype;
+    }
+    let full = match work_tree {
+        Some(root) => root.join(OsStr::from_bytes(path)),
+        None => PathBuf::from(OsStr::from_bytes(path)),
+    };
+    let Ok(meta) = fs::symlink_metadata(full) else {
+        return Dtype::Unknown;
+    };
+    if meta.is_file() {
+        Dtype::File
+    } else if meta.is_dir() {
+        Dtype::Dir
+    } else if meta.is_symlink() {
+        Dtype::Symlink
+    } else {
+        Dtype::Unknown
+    }
+}
+
+/// Upstream `get_index_dtype`: a file entry at `path` when it is up to date, or an up-to-date
+/// entry below it for a directory.
+fn get_index_dtype(index: Option<&Index>, path: &[u8]) -> Dtype {
+    let Some(index) = index else { return Dtype::Unknown };
+    let entries = index.entries();
+    if let Some(entry) = entries.iter().find(|entry| entry.path.as_slice() == path) {
+        if !entry.uptodate {
+            return Dtype::Unknown;
+        }
+        return if entry.mode == Mode::GITLINK { Dtype::Dir } else { Dtype::File };
+    }
+    let mut position = partition_point(entries, path);
+    if position < entries.len()
+        && entries[position].path.as_slice() == path
+        && entries[position].stage == Stage::Merged
+    {
+        return Dtype::Unknown;
+    }
+    while position < entries.len() {
+        let entry = &entries[position];
+        position += 1;
+        if entry.path.len() < path.len() || &entry.path[..path.len()] != path {
+            break;
+        }
+        let byte = entry.path.get(path.len()).copied().unwrap_or(0);
+        if byte > b'/' {
+            break;
+        }
+        if byte < b'/' {
+            continue;
+        }
+        if !entry.uptodate {
+            break;
+        }
+        return Dtype::Dir;
+    }
+    Dtype::Unknown
+}
+
+/// The position where the merged entry of `path` is or would be, by path and stage.
+fn partition_point(entries: &[crate::index::Entry], path: &[u8]) -> usize {
+    entries.partition_point(|entry| (entry.path.as_slice(), entry.stage) < (path, Stage::Merged))
+}
+
+/// Evaluates ignore rules for paths relative to one worktree, caching per-directory files.
+/// `check-ignore` reads paths through this wrapper.
+pub struct IgnoreMatcher<'a> {
+    excludes: Excludes<'a>,
 }
 
 impl<'a> IgnoreMatcher<'a> {
@@ -119,167 +543,23 @@ impl<'a> IgnoreMatcher<'a> {
         odb: Option<&'a Odb>,
         notices: &Notices,
     ) -> Result<Self> {
-        let Some(work_tree) = repository.work_tree.clone() else {
+        if repository.work_tree.is_none() {
             return Err(Error::fatal("this operation must be run in a work tree"));
-        };
-        let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
-        let mut matcher = Self {
-            work_tree,
-            ignore_case,
-            info_rules: Vec::new(),
-            global_rules: Vec::new(),
-            per_dir_rules: Vec::new(),
-            per_dir_ids: HashMap::new(),
-            states: Vec::new(),
-            state_ids: HashMap::new(),
-            index,
-            odb,
-            notices: notices.clone(),
-        };
-        matcher.load_file_group(environment, repository)?;
-        Ok(matcher)
+        }
+        let mut excludes = Excludes::new(environment, repository, index, odb, notices)?;
+        excludes.setup_standard_excludes()?;
+        Ok(Self { excludes })
     }
 
     /// The last pattern matching `path`, relative to the worktree root, including a negated
     /// one. `None` when no rule matches.
     pub fn last_matching_pattern(&mut self, path: &[u8]) -> Result<Option<IgnoreMatch>> {
-        let parent = parent_dir(path);
-        let state_id = self.state_for(parent)?;
-        let state = &self.states[state_id];
-        if let Some(excluded) = &state.excluded {
-            return Ok(Some(excluded.clone()));
-        }
-        let is_dir = self.resolve_is_dir(path);
-        Ok(self.last_match_in_stack(path, is_dir, &state.stack))
+        self.excludes.last_matching_pattern(path, Dtype::Unknown)
     }
 
     /// Whether `path` is ignored: a matching rule decides and is not negated.
     pub fn is_excluded(&mut self, path: &[u8]) -> Result<bool> {
-        Ok(self.last_matching_pattern(path)?.is_some_and(|matched| !matched.negative))
-    }
-
-    fn load_file_group(&mut self, environment: &Environment, repository: &Repository) -> Result<()> {
-        if let Some((display, path)) = global_excludes_path(environment, repository)?
-            && accessible(&path, &display, &self.notices)
-        {
-            let rules = load_external_file(&path, &display, &self.notices).map_err(|()| {
-                Error::fatal(message([&"cannot use " as _, &display as _, &" as an exclude file" as _]))
-            })?;
-            self.global_rules = rules;
-        }
-        let display = repository.setup.common_dir.join("info/exclude").as_os_str().as_bytes().to_vec();
-        let path = repository.common_dir.join("info/exclude");
-        if accessible(&path, &display, &self.notices) {
-            let rules = load_external_file(&path, &display, &self.notices).map_err(|()| {
-                Error::fatal(message([&"cannot use " as _, &display as _, &" as an exclude file" as _]))
-            })?;
-            self.info_rules = rules;
-        }
-        Ok(())
-    }
-
-    fn load_dir_rules(&mut self, dir: &[u8]) -> Result<()> {
-        if self.per_dir_ids.contains_key(dir) {
-            return Ok(());
-        }
-        let mut source = dir.to_vec();
-        if !source.is_empty() {
-            source.push(b'/');
-        }
-        source.extend_from_slice(b".gitignore");
-        let path = self.work_tree.join(OsStr::from_bytes(&source));
-        let rules = load_in_tree_file(
-            &path,
-            &source,
-            dir,
-            self.index,
-            self.odb,
-            &self.notices,
-        )?;
-        let id = self.per_dir_rules.len();
-        self.per_dir_rules.push(rules);
-        self.per_dir_ids.insert(dir.to_vec(), id);
-        Ok(())
-    }
-
-    /// Builds the exclude state of directory `dir`, loading its per-directory file only when
-    /// no ancestor or the directory itself is already excluded.
-    fn state_for(&mut self, dir: &[u8]) -> Result<usize> {
-        if let Some(&id) = self.state_ids.get(dir) {
-            return Ok(id);
-        }
-        if dir.is_empty() {
-            self.load_dir_rules(b"")?;
-            let id = self.states.len();
-            self.states.push(DirState { stack: vec![Vec::new()], excluded: None });
-            self.state_ids.insert(Vec::new(), id);
-            return Ok(id);
-        }
-        let parent = parent_dir(dir);
-        let parent_id = self.state_for(parent)?;
-        let (mut stack, mut excluded) = {
-            let parent_state = &self.states[parent_id];
-            (parent_state.stack.clone(), parent_state.excluded.clone())
-        };
-        if excluded.is_none() {
-            if let Some(matched) = self.last_match_in_stack(dir, true, &stack).filter(|m| !m.negative) {
-                excluded = Some(matched);
-            }
-            if excluded.is_none() {
-                self.load_dir_rules(dir)?;
-                stack.push(dir.to_vec());
-            }
-        }
-        let id = self.states.len();
-        self.states.push(DirState { stack, excluded });
-        self.state_ids.insert(dir.to_vec(), id);
-        Ok(id)
-    }
-
-    fn last_match_in_stack(&self, path: &[u8], is_dir: bool, stack: &[Vec<u8>]) -> Option<IgnoreMatch> {
-        let fold = self.ignore_case;
-        for dir in stack.iter().rev() {
-            if let Some(&id) = self.per_dir_ids.get(dir)
-                && let Some(rule) = last_match_in(&self.per_dir_rules[id], path, is_dir, fold)
-            {
-                return Some(rule.into());
-            }
-        }
-        // Upstream adds `info/exclude` after `core.excludesFile` and scans the group in reverse.
-        last_match_in(&self.info_rules, path, is_dir, fold)
-            .or_else(|| last_match_in(&self.global_rules, path, is_dir, fold))
-            .map(IgnoreMatch::from)
-    }
-
-    /// Upstream `resolve_dtype(...) == DT_DIR`, using the index when entries are up to date.
-    fn resolve_is_dir(&self, path: &[u8]) -> bool {
-        if let Some(index) = self.index {
-            let entries = index.entries();
-            if let Some(entry) = entries.iter().find(|entry| entry.path.as_slice() == path) {
-                if entry.uptodate {
-                    return entry.mode == Mode::GITLINK;
-                }
-            } else {
-                let start = entries.partition_point(|entry| entry.path.as_slice() < path);
-                for entry in &entries[start..] {
-                    if !entry.path.starts_with(path) {
-                        break;
-                    }
-                    match entry.path.get(path.len()) {
-                        Some(&b'/') => {
-                            if !entry.uptodate {
-                                break;
-                            }
-                            return true;
-                        }
-                        Some(&byte) if byte > b'/' => break,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        fs::symlink_metadata(self.work_tree.join(OsStr::from_bytes(path)))
-            .is_ok_and(|meta| meta.is_dir())
+        self.excludes.is_excluded(path, Dtype::Unknown)
     }
 }
 
@@ -320,117 +600,6 @@ fn accessible(path: &Path, display: &[u8], notices: &Notices) -> bool {
             false
         }
     }
-}
-
-fn load_external_file(path: &Path, display: &[u8], notices: &Notices) -> std::result::Result<Vec<Rule>, ()> {
-    let mut file = fs::File::open(path).map_err(|_| ())?;
-    let metadata = file.metadata().map_err(|_| ())?;
-    if metadata.len() == 0 {
-        return Ok(Vec::new());
-    }
-    if metadata.len() > MAX_PATTERN_FILE_SIZE {
-        notices.warning(message([
-            &"ignoring excessively large pattern file: " as _,
-            &display as _,
-        ]));
-        return Err(());
-    }
-    if !metadata.is_file() {
-        return Err(());
-    }
-    let mut content = Vec::new();
-    if file.read_to_end(&mut content).is_err() {
-        return Err(());
-    }
-    Ok(parse_rules(&content, display.to_vec(), Vec::new()))
-}
-
-fn load_in_tree_file(
-    path: &Path,
-    display: &[u8],
-    base: &[u8],
-    index: Option<&Index>,
-    odb: Option<&Odb>,
-    notices: &Notices,
-) -> Result<Vec<Rule>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true).custom_flags(libc::O_NOFOLLOW);
-    match options.open(path) {
-        Ok(mut file) => {
-            let Ok(metadata) = file.metadata() else {
-                return Ok(Vec::new());
-            };
-            if metadata.len() == 0 {
-                return Ok(Vec::new());
-            }
-            if metadata.len() > MAX_PATTERN_FILE_SIZE {
-                notices.warning(message([
-                    &"ignoring excessively large pattern file: " as _,
-                    &display as _,
-                ]));
-                return Ok(Vec::new());
-            }
-            if !metadata.is_file() {
-                return Ok(Vec::new());
-            }
-            let mut content = Vec::new();
-            if file.read_to_end(&mut content).is_err() {
-                return Ok(Vec::new());
-            }
-            Ok(parse_rules(&content, display.to_vec(), base.to_vec()))
-        }
-        Err(error) => {
-            if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
-                let reason = errno_text(&error);
-                notices.warning(message([
-                    &"unable to access '" as _,
-                    &display as _,
-                    &format!("': {reason}") as _,
-                ]));
-            }
-            load_skip_worktree_patterns(display, base, index, odb, notices)
-        }
-    }
-}
-
-/// Upstream `read_skip_worktree_file_from_index`: an in-tree exclude file absent from the
-/// worktree (for example in a sparse checkout) is read from the index when marked skip-worktree.
-fn load_skip_worktree_patterns(
-    display: &[u8],
-    base: &[u8],
-    index: Option<&Index>,
-    odb: Option<&Odb>,
-    notices: &Notices,
-) -> Result<Vec<Rule>> {
-    let (Some(index), Some(odb)) = (index, odb) else {
-        return Ok(Vec::new());
-    };
-    let Some(entry) = index.find(display, Stage::Merged)? else {
-        return Ok(Vec::new());
-    };
-    if !entry.skip_worktree {
-        return Ok(Vec::new());
-    }
-    let object = match odb.read(&entry.oid) {
-        Ok(Some(object)) => object,
-        Ok(None) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    if object.kind != ObjectKind::Blob || object.data.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut content = object.data;
-    if content.last() != Some(&b'\n') {
-        content.push(b'\n');
-    }
-    if content.len() as u64 > MAX_PATTERN_FILE_SIZE {
-        notices.warning(message([
-            &"ignoring excessively large pattern file: " as _,
-            &display as _,
-        ]));
-        return Ok(Vec::new());
-    }
-    Ok(parse_rules(&content, display.to_vec(), base.to_vec()))
 }
 
 fn parse_rules(content: &[u8], source: Vec<u8>, base: Vec<u8>) -> Vec<Rule> {
@@ -541,13 +710,6 @@ fn last_match_in<'r>(
     })
 }
 
-fn parent_dir(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|&byte| byte == b'/') {
-        Some(at) => &path[..at],
-        None => b"",
-    }
-}
-
 fn same_prefix(left: &[u8], right: &[u8], count: usize, ignore_case: bool) -> bool {
     for index in 0..count {
         let a = left.get(index).copied().unwrap_or(0);
@@ -616,6 +778,9 @@ fn match_pathname(pathname: &[u8], base: &[u8], rule: &Rule, ignore_case: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::odb::tests::Fixture;
+    use crate::oid::HashKind;
+
 
     fn rules(content: &[u8]) -> Vec<Rule> {
         parse_rules(content, b".gitignore".to_vec(), Vec::new())
@@ -694,4 +859,44 @@ mod tests {
         assert_eq!(comments[0].line_number, 3);
         assert_eq!(IgnoreMatch::from(&comments[0]).displayed_pattern(), b"!on*");
     }
+    #[test]
+    fn excludes_follow_the_groups_and_per_directory_stack() {
+        let fixture = Fixture::new("ignore-excludes", HashKind::Sha1);
+        let root = fixture.root().to_owned();
+        fixture.file("info/exclude", "*.tmp\n");
+        fs::write(root.join(".gitignore"), "dir/\n*.log\n!keep.log\nbuild/\n").unwrap();
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("dir/.gitignore"), "!inner.txt\n").unwrap();
+        fs::write(root.join("sub/.gitignore"), "!subkeep.log\n").unwrap();
+        fs::write(root.join("sub/.myignore"), "hidden\n").unwrap();
+        fs::write(root.join("excludes"), "!x.tmp\n").unwrap();
+        let notices = Notices::default();
+        let mut excludes =
+            Excludes::new(&fixture.environment, &fixture.repository, None, None, &notices).unwrap();
+        excludes.setup_standard_excludes().unwrap();
+        excludes.add_exclude_file(b"excludes").unwrap();
+
+        assert!(excludes.is_excluded(b"a.tmp", Dtype::File).unwrap());
+        assert!(!excludes.is_excluded(b"x.tmp", Dtype::File).unwrap());
+        assert!(excludes.is_excluded(b"a.log", Dtype::File).unwrap());
+        assert!(!excludes.is_excluded(b"keep.log", Dtype::File).unwrap());
+        assert!(!excludes.is_excluded(b"sub/subkeep.log", Dtype::File).unwrap());
+        assert!(excludes.is_excluded(b"dir", Dtype::Dir).unwrap());
+        assert!(!excludes.is_excluded(b"dir", Dtype::File).unwrap());
+        assert!(excludes.is_excluded(b"build", Dtype::Dir).unwrap());
+        assert!(!excludes.is_excluded(b"build", Dtype::File).unwrap());
+        assert!(excludes.is_excluded(b"dir/inner.txt", Dtype::File).unwrap());
+
+        excludes.add_command_line_pattern(b"!a.tmp");
+        assert!(!excludes.is_excluded(b"a.tmp", Dtype::File).unwrap());
+
+        excludes.set_exclude_per_directory(Some(b".myignore".to_vec()));
+        assert!(excludes.is_excluded(b"sub/hidden", Dtype::File).unwrap());
+        assert_eq!(
+            excludes.add_exclude_file(b"nope").unwrap_err(),
+            Error::fatal("cannot use nope as an exclude file")
+        );
+    }
+
 }

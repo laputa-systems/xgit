@@ -579,3 +579,65 @@ fn an_attributes_file_that_is_a_symlink_is_reported_once() {
     let notices = world.notices.take();
     assert!(matches!(&notices[..], [Notice::Warning(text)] if text.starts_with(b"unable to access '.gitattributes': ")));
 }
+
+#[test]
+fn convert_stats_name_line_endings_and_binary_content() {
+    assert_eq!(convert_stats_ascii(b""), "none");
+    assert_eq!(convert_stats_ascii(b"no newline"), "none");
+    assert_eq!(convert_stats_ascii(b"a\nb\n"), "lf");
+    assert_eq!(convert_stats_ascii(b"a\r\nb\r\n"), "crlf");
+    assert_eq!(convert_stats_ascii(b"a\r\nb\n"), "mixed");
+    assert_eq!(convert_stats_ascii(b"a\0\r\n"), "-text");
+    assert_eq!(convert_stats_ascii(b"a\rb\r\n"), "-text");
+    assert_eq!(convert_stats_ascii(b"\x01\x02\x03\x04\x05\x06\x07\x08\n"), "-text");
+}
+
+#[test]
+fn convert_attr_ascii_reports_the_line_ending_attributes() {
+    let world = World::new(
+        "eol-attr",
+        "[core]\nautocrlf=true",
+        "a text\nb -text\nc text eol=lf\nd text eol=crlf\ne text=auto\nf text=auto eol=lf\ng text=auto eol=crlf\nh crlf\n",
+    );
+    for (path, expected) in [
+        ("plain", ""),
+        ("a", "text"),
+        ("b", "-text"),
+        ("c", "text eol=lf"),
+        ("d", "text eol=crlf"),
+        ("e", "text=auto"),
+        ("f", "text=auto eol=lf"),
+        ("g", "text=auto eol=crlf"),
+        ("h", "text"),
+    ] {
+        let attr = world.converter.convert_attr_ascii(world.sources(), path.as_bytes()).unwrap();
+        assert_eq!(attr, expected, "{path}");
+    }
+}
+
+#[test]
+fn cached_and_worktree_stats_look_at_the_right_content() {
+    let world = World::new("stats", "", "");
+    let hash = world.fixture.hash();
+    let crlf = world.fixture.put(ObjectKind::Blob, b"a\r\n");
+    let lf = world.fixture.put(ObjectKind::Blob, b"a\n");
+    let tree = world.fixture.put(ObjectKind::Tree, b"");
+    let data = Builder::new(2, hash)
+        .add("merged", 0, Mode::FILE, crlf)
+        .add("module", 0, Mode::GITLINK, tree)
+        .add("ours", 1, Mode::FILE, lf)
+        .add("ours", 2, Mode::FILE, crlf)
+        .build();
+    let index = Index::parse(std::path::Path::new("index"), &data, hash, &world.notices).unwrap();
+    let odb = world.fixture.odb();
+    assert_eq!(cached_convert_stats_ascii(&index, &odb, b"merged"), "crlf");
+    assert_eq!(cached_convert_stats_ascii(&index, &odb, b"ours"), "crlf");
+    assert_eq!(cached_convert_stats_ascii(&index, &odb, b"module"), "none");
+    assert_eq!(cached_convert_stats_ascii(&index, &odb, b"missing"), "none");
+
+    let path = world.path("file");
+    std::fs::write(&path, b"a\r\nb\n").unwrap();
+    assert_eq!(worktree_convert_stats_ascii(&path), "mixed");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(worktree_convert_stats_ascii(&path), "");
+}

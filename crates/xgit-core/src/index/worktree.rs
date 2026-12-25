@@ -194,6 +194,13 @@ impl<'a> Worktree<'a> {
         Ok(!self.compare(index, entry, meta, trust)?.any())
     }
 
+    /// Whether the file differs from what the entry records, reading the content when the
+    /// status alone cannot tell. Upstream `ie_modified` with no options.
+    pub fn ie_modified(&self, index: &Index, entry: &Entry, meta: &Metadata) -> Result<bool> {
+        let changes = self.compare(index, entry, meta, Trust::Marks)?;
+        self.is_modified(index, entry, meta, changes)
+    }
+
     /// Whether a file with these changes needs a new object or mode, and not only new status
     /// data. Upstream `ie_modified`.
     pub(super) fn is_modified(&self, index: &Index, entry: &Entry, meta: &Metadata, changes: Changes) -> Result<bool> {

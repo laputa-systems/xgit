@@ -557,6 +557,31 @@ fn a_file_changed_right_after_it_was_added_is_noticed() {
 }
 
 #[test]
+fn ie_modified_tells_a_new_time_from_new_content() {
+    let hash = HashKind::Sha1;
+    let fixture = Fixture::new("index-ie-modified", hash);
+    let odb = fixture.odb();
+    let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+    let mut index = Index::empty(hash);
+    fs::write(fixture.root().join("file"), "one").unwrap();
+    add_file(&mut index, &worktree, "file");
+    let meta = worktree.lstat(b"file").unwrap();
+    // Only the recorded time differs; the content is the same.
+    index.entries[0].stat.modified = (1, 0);
+    index.entries[0].uptodate = false;
+    assert_eq!(worktree.ie_modified(&index, &index.entries[0], &meta), Ok(false));
+    // Same size and time, other content; the index is racy, so it is read.
+    index.entries[0].stat.modified = crate::index::Stat::from_metadata(&meta).modified;
+    index.timestamp = index.entries[0].stat.modified;
+    fs::write(fixture.root().join("file"), "two").unwrap();
+    assert_eq!(worktree.ie_modified(&index, &index.entries[0], &meta), Ok(true));
+    // A different size with the recorded time.
+    index.entries[0].stat = crate::index::Stat::from_metadata(&meta);
+    fs::write(fixture.root().join("file"), "longer").unwrap();
+    assert_eq!(worktree.ie_modified(&index, &index.entries[0], &worktree.lstat(b"file").unwrap()), Ok(true));
+}
+
+#[test]
 fn a_null_id_is_not_written_unless_allowed() {
     let hash = HashKind::Sha1;
     let mut fixture = Fixture::new("index-null", hash);
