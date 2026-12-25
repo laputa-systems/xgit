@@ -82,7 +82,7 @@ pub fn process_ancestry() -> Vec<Vec<u8>> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        Vec::new()
+        compile_error!("process ancestry is implemented only for macOS and Linux")
     }
 }
 
