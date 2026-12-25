@@ -367,7 +367,10 @@ pub fn format_ref_array_item(
         }
         let atom_name = &fmt[sp + 2..ep];
         let Some(atom_index) = format.atoms.iter().position(|atom| atom.name == atom_name) else {
-            return Err(Error::fatal(["unknown field name: ", &String::from_utf8_lossy(atom_name)].concat()));
+            return Err(Error::Fatal(crate::error::message([
+                &"unknown field name: " as _,
+                &atom_name as _,
+            ])));
         };
         values::ensure_values(workspace, format, item)?;
         let value = item.values.as_ref().map(|values| values[atom_index].clone()).unwrap_or_default();

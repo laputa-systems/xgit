@@ -26,51 +26,86 @@ use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
-pub use atom::{Format, QuoteStyle, VerifyError as FormatVerifyError, QUOTE_NONE, QUOTE_PERL, QUOTE_PYTHON, QUOTE_SHELL, QUOTE_TCL};
+#[doc(inline)]
+pub use atom::{Format, QuoteStyle, VerifyError as FormatVerifyError};
+#[doc(inline)]
+pub use atom::{QUOTE_NONE, QUOTE_PERL, QUOTE_PYTHON, QUOTE_SHELL, QUOTE_TCL};
+#[doc(inline)]
 pub use filter::{filter_and_format_refs, Filter};
+#[doc(inline)]
 pub use sort::{set_sort_icase, sorting_options, Sorting};
 
+/// Refs under `refs/tags/`.
 pub const FILTER_REFS_TAGS: u32 = 0x0002;
+/// Refs under `refs/heads/`.
 pub const FILTER_REFS_BRANCHES: u32 = 0x0004;
+/// Refs under `refs/remotes/`.
 pub const FILTER_REFS_REMOTES: u32 = 0x0008;
+/// Refs elsewhere under `refs/`.
 pub const FILTER_REFS_OTHERS: u32 = 0x0010;
+/// All refs under `refs/`.
 pub const FILTER_REFS_REGULAR: u32 =
     FILTER_REFS_TAGS | FILTER_REFS_BRANCHES | FILTER_REFS_REMOTES | FILTER_REFS_OTHERS;
+/// `HEAD` on its own.
 pub const FILTER_REFS_DETACHED_HEAD: u32 = 0x0020;
+/// Pseudorefs such as `MERGE_HEAD`.
 pub const FILTER_REFS_PSEUDOREFS: u32 = 0x0040;
+/// Root refs such as `HEAD` and `ORIG_HEAD`.
 pub const FILTER_REFS_ROOT_REFS: u32 = 0x0080;
+/// Every ref kind bit.
 pub const FILTER_REFS_KIND_MASK: u32 =
     FILTER_REFS_REGULAR | FILTER_REFS_DETACHED_HEAD | FILTER_REFS_PSEUDOREFS | FILTER_REFS_ROOT_REFS;
 
+/// The reference is symbolic.
 pub const REF_ISSYMREF: u32 = 0x1;
+/// The reference comes from the packed store.
 pub const REF_ISPACKED: u32 = 0x2;
 
+/// One formatted atom value for a ref.
 #[derive(Clone, Debug, Default)]
 pub struct AtomValue {
+    /// The rendered bytes.
     pub bytes: Vec<u8>,
     /// `None` is upstream's `ATOM_SIZE_UNSPECIFIED`; `Some(len)` keeps binary lengths.
+    /// An explicit binary length, or `None` for a NUL-terminated string.
     pub size: Option<usize>,
+    /// The numeric value used when sorting.
     pub value: u64,
 }
 
+/// Commits ahead of and behind a base.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AheadBehind {
+    /// Commits only in the tip.
     pub ahead: u32,
+    /// Commits only in the base.
     pub behind: u32,
 }
 
+/// One reference and its lazily filled atom values.
 #[derive(Clone, Debug)]
 pub struct RefItem {
+    /// The full ref name.
     pub refname: Vec<u8>,
+    /// The object the ref points at.
     pub objectname: crate::oid::Oid,
+    /// The peeled target when the backend stores one.
     pub peeled_oid: crate::oid::Oid,
+    /// The symbolic target of a symbolic ref.
     pub symref: Option<Vec<u8>>,
+    /// Reference flags.
     pub flag: u32,
+    /// The ref kind, one of `FILTER_REFS_*`.
     pub kind: u32,
+    /// The commit the ref points to, when a commit filter needed it.
     pub commit: Option<crate::oid::Oid>,
+    /// The remainder the `rest` atom of other commands reads.
     pub rest: Option<Vec<u8>>,
+    /// Filled atom values, indexed like the format's atoms.
     pub values: Option<Vec<AtomValue>>,
+    /// Ahead-behind counts for each `%(ahead-behind)` atom.
     pub counts: Option<Vec<AheadBehind>>,
+    /// Base names for each `%(is-base)` atom.
     pub is_base: Option<Vec<Option<Vec<u8>>>>,
 }
 
@@ -96,19 +131,27 @@ impl RefItem {
 /// One repository opened for ref filtering: refs, objects and the per-run caches.
 pub type WorktreeList = Vec<(Vec<u8>, PathBuf)>;
 
+/// One repository opened for ref filtering, with its per-run caches.
+#[derive(Debug)]
 pub struct Workspace<'a> {
+    /// The repository the refs and objects come from.
     pub repository: &'a Repository,
+    /// The environment passed to children, such as hooks and `ssh-keygen`.
     pub environment: &'a Environment,
+    /// The current directory, where relative paths start.
     pub directory: &'a Path,
     refs: Refs,
     odb: Odb,
     mailmap: RefCell<Option<Mailmap>>,
     worktrees: RefCell<Option<WorktreeList>>,
     diagnostics: RefCell<Vec<Vec<u8>>>,
+    /// Whether standard output is a terminal, for color and date `auto` modes.
     pub stdout_is_terminal: bool,
 }
 
 impl<'a> Workspace<'a> {
+    /// Opens refs and objects for `repository`. The error is the one upstream reports when
+    /// either store cannot be opened.
     pub fn open(
         repository: &'a Repository,
         environment: &'a Environment,
@@ -129,18 +172,22 @@ impl<'a> Workspace<'a> {
         })
     }
 
+    /// The reference store of the repository.
     pub fn refs(&self) -> &Refs {
         &self.refs
     }
 
+    /// The object database of the repository.
     pub fn odb(&self) -> &Odb {
         &self.odb
     }
 
+    /// Revision lookup over these refs and objects.
     pub fn names(&self) -> ObjectNames<'_> {
         ObjectNames::new(self.repository, self.environment, self.directory, &self.refs, &self.odb)
     }
 
+    /// The object hash of the repository.
     pub fn hash(&self) -> HashKind {
         self.repository.format.hash
     }
@@ -177,10 +224,12 @@ impl<'a> Workspace<'a> {
         self.diagnostics.borrow_mut().push(line);
     }
 
+    /// Takes the error lines collected while rendering atoms.
     pub fn take_diagnostics(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.diagnostics.borrow_mut())
     }
 
+    /// Writes collected diagnostics, ref notices and object notices to `out`.
     pub fn write_messages(&self, out: &mut dyn std::io::Write) -> Result<()> {
         for line in self.take_diagnostics() {
             let _ = out.write_all(&line);
@@ -291,6 +340,7 @@ pub fn write_error(error: &std::io::Error) -> crate::Error {
     ))
 }
 
+/// Writes bytes and maps a closed stdout to [`crate::Error::ClosedOutput`].
 pub(crate) fn write_all(out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
     out.write_all(bytes).map_err(|error| write_error(&error))
 }

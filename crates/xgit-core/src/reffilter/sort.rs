@@ -9,7 +9,7 @@ use super::values;
 use super::{RefItem, Workspace};
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SortFlags {
+pub(crate) struct SortFlags {
     pub reverse: bool,
     pub icase: bool,
     pub version: bool,
@@ -17,14 +17,15 @@ pub struct SortFlags {
 }
 
 #[derive(Clone, Debug)]
-pub struct SortKey {
-    pub atom: usize,
-    pub flags: SortFlags,
+pub(crate) struct SortKey {
+    pub(crate) atom: usize,
+    pub(crate) flags: SortFlags,
 }
 
+/// A priority-ordered list of sort keys.
 #[derive(Clone, Debug, Default)]
 pub struct Sorting {
-    pub keys: Vec<SortKey>,
+    pub(crate) keys: Vec<SortKey>,
 }
 
 fn is_date_atom(kind: AtomType) -> bool {
@@ -42,7 +43,11 @@ pub fn effective_cmp_type(atom: &UsedAtom) -> CmpType {
     }
 }
 
-/// Upstream `parse_ref_sorting` over the collected option values.
+/// Parses `--sort` values into keys, the last option first. Upstream `ref_sorting_options`.
+///
+/// # Errors
+///
+/// Returns the fatal error for an unknown sort atom or bad argument.
 pub fn sorting_options(
     format: &mut Format,
     workspace: &Workspace,
@@ -66,6 +71,7 @@ pub fn sorting_options(
     Ok(Sorting { keys })
 }
 
+/// Sets or clears case-insensitive sorting on every key.
 pub fn set_sort_icase(sorting: &mut Sorting, on: bool) {
     for key in &mut sorting.keys {
         key.flags.icase = on;

@@ -14,6 +14,26 @@ use super::track;
 use super::worktree;
 use super::{AtomValue, Peeled, RefItem, Workspace, REF_ISSYMREF};
 
+fn missing_object(oid: &Oid, refname: &[u8]) -> Error {
+    let oid_text = oid.to_string();
+    Error::Fatal(crate::error::message([
+        &"missing object " as _,
+        &oid_text as _,
+        &" for " as _,
+        &refname as _,
+    ]))
+}
+
+fn parse_failure(oid: &Oid, refname: &[u8]) -> Error {
+    let oid_text = oid.to_string();
+    Error::Fatal(crate::error::message([
+        &"parse_object_buffer failed on " as _,
+        &oid_text as _,
+        &" for " as _,
+        &refname as _,
+    ]))
+}
+
 fn empty_value() -> AtomValue {
     AtomValue::default()
 }
@@ -129,10 +149,7 @@ fn populate(workspace: &Workspace, format: &Format, item: &mut RefItem) -> Resul
                 let upstream = track::upstream_for(workspace, &model, branch_name);
                 let value = match upstream {
                     Some(refname) => {
-                        let spec = match &atom.spec {
-                            Spec::RemoteRef(spec) => spec,
-                            _ => unreachable!("remote spec"),
-                        };
+                        let Spec::RemoteRef(spec) = &atom.spec else { continue };
                         let mut name = Some(refname);
                         track::fill_remote_ref_details(workspace, &model, spec, &mut name, branch_name)
                             .unwrap_or_default()
@@ -150,10 +167,7 @@ fn populate(workspace: &Workspace, format: &Format, item: &mut RefItem) -> Resul
                 let Some(branch_name) = item.refname.strip_prefix(b"refs/heads/") else {
                     continue;
                 };
-                let spec = match &atom.spec {
-                    Spec::RemoteRef(spec) => spec,
-                    _ => unreachable!("remote spec"),
-                };
+                let Spec::RemoteRef(spec) = &atom.spec else { continue };
                 let model = track::model(workspace);
                 let mut refname = if spec.push_remote {
                     None
@@ -194,10 +208,7 @@ fn populate(workspace: &Workspace, format: &Format, item: &mut RefItem) -> Resul
                 set(text_value(flags));
             }
             AtomType::ObjectName if !deref => {
-                let spec = match &atom.spec {
-                    Spec::Oid(spec) => spec,
-                    _ => unreachable!("oid spec"),
-                };
+                let Spec::Oid(spec) = &atom.spec else { continue };
                 set(text_value(grab_oid(workspace, spec, &item.objectname)));
             }
             AtomType::Head => {
@@ -247,11 +258,7 @@ fn populate(workspace: &Workspace, format: &Format, item: &mut RefItem) -> Resul
 
     for (index, atom) in atoms.iter().enumerate() {
         if vals[index].is_none() && atom.source == Source::None {
-            return Err(Error::fatal(format!(
-                "missing object {} for {}",
-                item.objectname,
-                String::from_utf8_lossy(&item.refname)
-            )));
+            return Err(missing_object(&item.objectname, &item.refname));
         }
     }
 
@@ -287,10 +294,7 @@ fn populate(workspace: &Workspace, format: &Format, item: &mut RefItem) -> Resul
         return Ok(());
     }
 
-    let refname_text = String::from_utf8_lossy(&item.refname).into_owned();
-    let missing = |oid: &Oid| {
-        Error::fatal(format!("missing object {oid} for {refname_text}"))
-    };
+    let missing = |oid: &Oid| missing_object(oid, &item.refname);
     let info = match workspace.odb().info(&item.objectname) {
         Ok(Some(info)) => info,
         Ok(None) => return Err(missing(&item.objectname)),
@@ -360,11 +364,10 @@ fn populate(workspace: &Workspace, format: &Format, item: &mut RefItem) -> Resul
         fill_common(workspace, atoms, &mut vals, true, &info, info.size, disk_size, &delta_base, &deref_oid);
     }
     for (index, atom) in atoms.iter().enumerate() {
-        if atom.deref && atom.kind == AtomType::ObjectName {
-            let spec = match &atom.spec {
-                Spec::Oid(spec) => spec,
-                _ => unreachable!("oid spec"),
-            };
+        if atom.deref
+            && atom.kind == AtomType::ObjectName
+            && let Spec::Oid(spec) = &atom.spec
+        {
             vals[index] = Some(text_value(grab_oid(workspace, spec, &deref_oid)));
         }
     }
@@ -437,10 +440,7 @@ fn fill_common(
                 vals[index] = Some(text_value(delta_base.to_string().into_bytes()));
             }
             AtomType::ObjectName if deref => {
-                let spec = match &atom.spec {
-                    Spec::Oid(spec) => spec,
-                    _ => unreachable!("oid spec"),
-                };
+                let Spec::Oid(spec) = &atom.spec else { continue };
                 vals[index] = Some(text_value(grab_oid(workspace, spec, oid)));
             }
             _ => {}
@@ -464,12 +464,7 @@ fn grab_values(
         ObjectKind::Tag => {
             let tag = match Tag::parse(oid, data) {
                 Ok(Some(tag)) => tag,
-                Ok(None) => {
-                    return Err(Error::fatal(format!(
-                        "parse_object_buffer failed on {oid} for {}",
-                        String::from_utf8_lossy(&item.refname)
-                    )));
-                }
+                Ok(None) => return Err(parse_failure(oid, &item.refname)),
                 Err(error) => return Err(error),
             };
             for (index, atom) in atoms.iter().enumerate() {
@@ -494,12 +489,7 @@ fn grab_values(
         ObjectKind::Commit => {
             let commit = match ParsedCommit::parse(data, workspace.hash()) {
                 Ok(commit) => commit,
-                Err(_) => {
-                    return Err(Error::fatal(format!(
-                        "parse_object_buffer failed on {oid} for {}",
-                        String::from_utf8_lossy(&item.refname)
-                    )));
-                }
+                Err(_) => return Err(parse_failure(oid, &item.refname)),
             };
             for (index, atom) in atoms.iter().enumerate() {
                 if atom.deref != deref {
@@ -507,20 +497,14 @@ fn grab_values(
                 }
                 match atom.kind {
                     AtomType::Tree => {
-                        let spec = match &atom.spec {
-                            Spec::Oid(spec) => spec,
-                            _ => unreachable!("oid spec"),
-                        };
+                        let Spec::Oid(spec) = &atom.spec else { continue };
                         vals[index] = Some(text_value(oid_abbrev(workspace, &commit.tree, spec)));
                     }
                     AtomType::NumParent => {
                         vals[index] = Some(numeric_value(commit.parents.len() as u64));
                     }
                     AtomType::Parent => {
-                        let spec = match &atom.spec {
-                            Spec::Oid(spec) => spec,
-                            _ => unreachable!("oid spec"),
-                        };
+                        let Spec::Oid(spec) = &atom.spec else { continue };
                         let mut out = Vec::new();
                         for (position, parent) in commit.parents.iter().enumerate() {
                             if position > 0 {

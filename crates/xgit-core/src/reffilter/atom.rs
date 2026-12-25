@@ -8,12 +8,18 @@ use super::describe::DescribeArgs;
 use super::trailer::TrailerOptions;
 use super::Workspace;
 
+/// Output is written unquoted.
 pub const QUOTE_NONE: u32 = 0;
+/// Output is quoted as POSIX shell words.
 pub const QUOTE_SHELL: u32 = 1;
+/// Output is quoted as Perl single-quoted strings.
 pub const QUOTE_PERL: u32 = 2;
+/// Output is quoted as Python single-quoted strings.
 pub const QUOTE_PYTHON: u32 = 4;
+/// Output is quoted as Tcl double-quoted strings.
 pub const QUOTE_TCL: u32 = 8;
 
+/// A bit set of the `QUOTE_*` styles.
 pub type QuoteStyle = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,12 +236,18 @@ impl UsedAtom {
     }
 }
 
+/// A format string, its quoting style and the atoms it uses.
 #[derive(Clone, Debug)]
 pub struct Format {
+    /// The format text, or `None` for the command's default.
     pub format: Option<Vec<u8>>,
+    /// The `QUOTE_*` bits; at most one style is allowed.
     pub quote_style: QuoteStyle,
+    /// When colors requested by `%(color)` are printed.
     pub use_color: ColorBool,
+    /// The `--count` limit: 0 means all refs.
     pub max_count: i32,
+    /// Whether empty formatted refs skip their newline.
     pub omit_empty: bool,
     pub(crate) atoms: Vec<UsedAtom>,
     pub(crate) need_tagged: bool,
@@ -259,9 +271,13 @@ impl Default for Format {
     }
 }
 
+/// Why a format was rejected.
 pub enum VerifyError {
+    /// A fatal error, already worded as upstream prints it.
     Fatal(Error),
+    /// A missing `)`, to be followed by the command usage.
     Malformed(Vec<u8>),
+    /// A usage error.
     Usage(Error),
 }
 
@@ -329,7 +345,14 @@ const VALID_ATOMS: &[(&[u8], AtomType, Source, CmpType)] = &[
 ];
 
 impl Format {
-    /// Verify the format and parse every atom. Upstream `verify_ref_format`.
+    /// Verifies the format and parses every atom, recording the atoms it uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fatal error for unknown atoms or bad arguments, or the malformed text when a
+    /// parenthesis is missing, so the caller can print its usage.
+    ///
+    /// Upstream `verify_ref_format`.
     pub fn verify(&mut self, workspace: &Workspace) -> std::result::Result<(), VerifyError> {
         self.need_color_reset_at_eol = false;
         let format = self.format.clone().unwrap_or_default();
@@ -371,13 +394,18 @@ impl Format {
         Ok(())
     }
 
+    /// Whether colors requested by `%(color)` are printed in `workspace`.
     pub fn want_color(&self, workspace: &Workspace) -> bool {
         self.use_color
             .wants_color(workspace.environment, workspace.stdout_is_terminal)
             .unwrap_or(false)
     }
 
-    /// Upstream `parse_ref_filter_atom`.
+    /// Parses one atom and appends it, or returns the existing index with the same name.
+    ///
+    /// # Errors
+    ///
+    /// Returns the fatal error upstream prints for an unknown atom or bad argument.
     pub fn parse_atom(&mut self, workspace: &Workspace, atom: &[u8]) -> Result<usize> {
         if let Some(index) = self.atoms.iter().position(|used| used.name == atom) {
             return Ok(index);

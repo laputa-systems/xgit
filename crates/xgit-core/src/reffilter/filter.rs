@@ -20,28 +20,43 @@ use super::{
     FILTER_REFS_TAGS, REF_ISSYMREF,
 };
 
+/// What refs to list, and the filters applied to them.
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
+    /// Patterns the full ref name must match; empty means all refs.
     pub name_patterns: Vec<Vec<u8>>,
+    /// The `--start-after` marker: refs at or before it are skipped.
     pub start_after: Option<Vec<u8>>,
+    /// Patterns of refs to leave out.
     pub exclude: Vec<Vec<u8>>,
+    /// Upstream patterns of refs whose upstream matches.
     pub forked: Vec<Vec<u8>>,
+    /// Objects a ref, or a tag it leads to, must point at.
     pub points_at: Vec<Oid>,
+    /// Commits each ref must contain.
     pub with_commit: Vec<Oid>,
+    /// Commits no ref may contain.
     pub no_commit: Vec<Oid>,
+    /// Commits each ref must be reachable from (`--merged`).
     pub reachable_from: Vec<Oid>,
+    /// Commits no ref may be reachable from (`--no-merged`).
     pub unreachable_from: Vec<Oid>,
+    /// Match patterns and sort case-insensitively.
     pub ignore_case: bool,
+    /// Match patterns as path prefixes rather than plain wildcards.
     pub match_as_path: bool,
+    /// The ref kinds to keep, one of `FILTER_REFS_*`.
     pub kind: u32,
 }
 
 impl Filter {
+    /// A filter that keeps every ref under `refs/`.
     pub fn new() -> Self {
         Self::default()
     }
 }
 
+/// The kind bit of a ref, from its name. Upstream `ref_kind_from_refname`.
 pub fn ref_kind_from_refname(refname: &[u8]) -> u32 {
     if refname == b"HEAD" {
         return FILTER_REFS_DETACHED_HEAD;
@@ -85,6 +100,7 @@ fn is_root_ref_syntax(name: &[u8]) -> bool {
             .all(|&byte| byte.is_ascii_uppercase() || byte == b'-' || byte == b'_')
 }
 
+/// Whether `name` is a root ref such as `HEAD` or `ORIG_HEAD`. Upstream `is_root_ref`.
 pub fn is_root_ref(name: &[u8]) -> bool {
     if !is_root_ref_syntax(name) || is_pseudo_ref(name) {
         return false;
@@ -186,7 +202,13 @@ fn points_at_match(workspace: &Workspace, filter: &Filter, item_oid: &Oid, refna
     if filter.points_at.contains(item_oid) {
         return Ok(true);
     }
-    let malformed = || Error::fatal([&b"malformed object at '"[..], refname, b"'"].concat());
+    let malformed = || {
+        Error::Fatal(crate::error::message([
+            &"malformed object at '" as _,
+            &refname as _,
+            &"'" as _,
+        ]))
+    };
     let mut current = *item_oid;
     loop {
         let info = match workspace.odb().info(&current) {

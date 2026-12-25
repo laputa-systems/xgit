@@ -3,7 +3,7 @@
 //! Behavior follows upstream `builtin/for-each-ref.c` and `ref-filter.c`.
 
 use std::ffi::OsString;
-use std::io::{self, BufRead as _};
+use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::color::ColorBool;
@@ -281,7 +281,6 @@ fn parse_settings(context: &Context<'_>, arguments: &[OsString]) -> Result<Setti
 
 fn apply_object_events(workspace: &Workspace, filter: &mut Filter, events: &[ObjectEvent]) -> Result<()> {
     for event in events {
-        let text = String::from_utf8_lossy(&event.value).into_owned();
         match event.id {
             Id::PointsAt => {
                 if event.negated {
@@ -298,12 +297,15 @@ fn apply_object_events(workspace: &Workspace, filter: &mut Filter, events: &[Obj
             }
             Id::Merged | Id::NoMerged => {
                 let Some(oid) = workspace.resolve_oid(&event.value)? else {
-                    return Err(Error::fatal(format!("malformed object name {text}")));
+                    return Err(Error::Fatal(message([
+                        &"malformed object name " as _,
+                        &event.value as _,
+                    ])));
                 };
                 let Some(commit) = workspace.peel_to_commit(oid, false)? else {
                     let long = if event.id == Id::Merged { "merged" } else { "no-merged" };
-                    let message = format!("error: option `{long}' must point to a commit\n");
-                    return Err(Error::Usage { text: message.into_bytes(), requested: false });
+                    let text = message([&"error: option `" as _, &long as _, &"' must point to a commit\n" as _]);
+                    return Err(Error::Usage { text, requested: false });
                 };
                 if event.id == Id::Merged {
                     filter.reachable_from.push(commit);
@@ -313,16 +315,20 @@ fn apply_object_events(workspace: &Workspace, filter: &mut Filter, events: &[Obj
             }
             Id::Contains | Id::NoContains => {
                 let Some(oid) = workspace.resolve_oid(&event.value)? else {
-                    return Err(Error::Usage {
-                        text: format!("error: malformed object name {text}\n").into_bytes(),
-                        requested: false,
-                    });
+                    let text = message([
+                        &"error: malformed object name " as _,
+                        &event.value as _,
+                        &"\n" as _,
+                    ]);
+                    return Err(Error::Usage { text, requested: false });
                 };
                 let Some(commit) = workspace.peel_to_commit(oid, false)? else {
-                    return Err(Error::Usage {
-                        text: format!("error: no such commit {text}\n").into_bytes(),
-                        requested: false,
-                    });
+                    let text = message([
+                        &"error: no such commit " as _,
+                        &event.value as _,
+                        &"\n" as _,
+                    ]);
+                    return Err(Error::Usage { text, requested: false });
                 };
                 if event.id == Id::Contains {
                     filter.with_commit.push(commit);
@@ -337,6 +343,7 @@ fn apply_object_events(workspace: &Workspace, filter: &mut Filter, events: &[Obj
 }
 
 fn read_stdin_patterns() -> Result<Vec<Vec<u8>>> {
+    use std::io::BufRead as _;
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut patterns = Vec::new();

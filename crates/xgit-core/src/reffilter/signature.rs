@@ -2,10 +2,9 @@
 //!
 //! SSH signatures are verified with `ssh-keygen` as upstream `gpg-interface.c` does.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -103,12 +102,14 @@ fn parse_signed_by_header(buffer: &[u8], sha256: bool) -> Option<(Vec<u8>, Vec<u
 }
 
 fn temp_signature_file(workspace: &Workspace, signature: &[u8]) -> Option<PathBuf> {
+    use std::io::Write as _;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let directory = workspace.directory;
     for _ in 0..100 {
         let number = COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!(".git_vtag_tmp{}_{number}", std::process::id());
         let path = directory.join(name);
+        // Exclusive creation refuses existing paths and symlinks in the destination directory.
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 if file.write_all(signature).is_ok() {
@@ -197,7 +198,7 @@ pub fn check_commit_signature(workspace: &Workspace, content: &[u8]) -> Signatur
         .config
         .get("gpg.ssh.allowedsignersfile")
         .and_then(|entry| entry.value.as_ref())
-        .map(|value| PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+        .map(|value| PathBuf::from(OsStr::from_bytes(value)));
     let Some(allowed) = allowed else {
         workspace.diagnostic(
             b"error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification"
@@ -271,12 +272,12 @@ fn verify_ssh(
     let mut output = principals;
     let mut success = false;
     if status == 0 && !output.is_empty() {
-        let text = String::from_utf8_lossy(&output).into_owned();
-        for line in text.lines() {
-            let principal = line.trim_end_matches('\r');
-            if principal.is_empty() {
-                continue;
-            }
+        let principals: Vec<Vec<u8>> = output
+            .split(|&byte| byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line).to_vec())
+            .filter(|line| !line.is_empty())
+            .collect();
+        for principal in principals {
             let mut verify: Vec<OsString> = vec![
                 "ssh-keygen".into(),
                 "-Y".into(),
@@ -286,7 +287,7 @@ fn verify_ssh(
                 "-f".into(),
                 allowed.as_os_str().to_os_string(),
                 "-I".into(),
-                OsString::from(principal),
+                OsString::from_vec(principal),
                 "-s".into(),
                 temp.as_os_str().to_os_string(),
             ];
@@ -314,7 +315,40 @@ fn verify_ssh(
             output = verify_out;
         }
     }
-    sigc.output = output.clone();
+    sigc.output = output;
     parse_ssh_output(sigc);
     success
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_keygen_good_signature_text_parses() {
+        let mut sigc = SignatureCheck {
+            output: b"Good \"git\" signature for principal with number 1 with ED25519 key SHA256:abc\n"
+                .to_vec(),
+            ..SignatureCheck::default()
+        };
+        parse_ssh_output(&mut sigc);
+        assert_eq!(sigc.result, b'G');
+        assert_eq!(sigc.trust_level, TrustLevel::Fully);
+        assert_eq!(sigc.signer.as_deref(), Some(&b"principal with number 1"[..]));
+        assert_eq!(sigc.key.as_deref(), Some(&b"SHA256:abc"[..]));
+        assert_eq!(sigc.fingerprint.as_deref(), Some(&b"SHA256:abc"[..]));
+    }
+
+    #[test]
+    fn ssh_keygen_unknown_key_text_parses() {
+        let mut sigc = SignatureCheck {
+            output: b"Good \"git\" signature with RSA key SHA256:def\n".to_vec(),
+            ..SignatureCheck::default()
+        };
+        parse_ssh_output(&mut sigc);
+        assert_eq!(sigc.result, b'G');
+        assert_eq!(sigc.trust_level, TrustLevel::Undefined);
+        assert_eq!(sigc.signer, None);
+        assert_eq!(sigc.key.as_deref(), Some(&b"SHA256:def"[..]));
+    }
 }
