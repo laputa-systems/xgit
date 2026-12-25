@@ -737,3 +737,59 @@ fn up_one(dst: &mut Vec<u8>, dst0: usize) -> Option<()> {
     }
     Some(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cone_patterns_write_sorted_and_deduplicated() {
+        let notices = Notices::default();
+        let mut list = PatternList::new(true);
+        list.add_cone_pattern(b"foo/bar/baz").unwrap();
+        list.add_cone_pattern(b"a/b/c").unwrap();
+        list.add_cone_pattern(b"foo/bar/baz").unwrap();
+        list.add_cone_pattern(b"a/b").unwrap();
+        let mut out = Vec::new();
+        list.write_cone(&mut out);
+        assert_eq!(
+            out,
+            b"/*\n!/*/\n/a/\n!/a/*/\n/foo/\n!/foo/*/\n/foo/bar/\n!/foo/bar/*/\n/a/b/\n/foo/bar/baz/\n"
+        );
+        let mut listed = Vec::new();
+        list.list(&mut listed);
+        assert_eq!(listed, b"a/b\na/b/c\nfoo/bar/baz\n");
+        assert!(list.path_in_sparse_checkout(b"a/b/c"));
+        assert!(list.path_in_sparse_checkout(b"a/x"));
+        assert!(!list.path_in_sparse_checkout(b"foo/bar/qux/x"));
+        assert!(list.path_in_sparse_checkout(b"toplevel"));
+        let _ = notices;
+    }
+
+    #[test]
+    fn non_cone_patterns_match_sizes_and_directories() {
+        let notices = Notices::default();
+        let mut list = PatternList::new(false);
+        for line in [&b"/*"[..], b"!/*/", b"*folder*"] {
+            list.add_pattern(line, &notices);
+        }
+        assert!(list.path_in_sparse_checkout(b"a"));
+        assert!(list.path_in_sparse_checkout(b"folder1/a"));
+        assert!(!list.path_in_sparse_checkout(b"deep/a"));
+        let mut out = Vec::new();
+        list.write_plain(&mut out);
+        assert_eq!(out, b"/*\n!/*/\n*folder*\n");
+    }
+
+    #[test]
+    fn bad_cone_pattern_disables_cone_mode() {
+        let notices = Notices::default();
+        let mut list = PatternList::new(true);
+        list.add_pattern(b"/*", &notices);
+        list.add_pattern(b"!/*/", &notices);
+        list.add_pattern(b"\\*/deep/", &notices);
+        assert!(!list.use_cone_patterns());
+        let warnings = notices.take();
+        assert!(warnings.len() >= 2);
+    }
+}
