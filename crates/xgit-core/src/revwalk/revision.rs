@@ -204,6 +204,7 @@ pub struct RevCommit {
     pub orig_parents: Vec<Oid>,
     pub children: Vec<Oid>,
     pub present: bool,
+    pub bisect_distance: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +253,7 @@ pub struct Revision<'a> {
     pub(super) commits: Vec<Oid>,
     pub(super) reversed_commits: Option<Vec<RevCommit>>,
     pub(super) reversed_pos: usize,
+    pub(super) bisect_distances: HashMap<Oid, i32>,
 }
 
 impl<'a> Revision<'a> {
@@ -302,6 +304,7 @@ impl<'a> Revision<'a> {
             commits: Vec::new(),
             reversed_commits: None,
             reversed_pos: 0,
+            bisect_distances: HashMap::new(),
         }
     }
 
@@ -515,16 +518,16 @@ impl<'a> Revision<'a> {
         }
         let mut rest = arg;
         let mut local_flags = 0u32;
-        if let Some(base) = rest.strip_suffix(b"^@") {
-            if self.add_parents_only(base, flags, 0)? {
-                self.rev_input_given = true;
-                return Ok(true);
-            }
+        if let Some(base) = rest.strip_suffix(b"^@")
+            && self.add_parents_only(base, flags, 0)?
+        {
+            self.rev_input_given = true;
+            return Ok(true);
         }
-        if let Some(base) = rest.strip_suffix(b"^!") {
-            if self.add_parents_only(base, flags ^ (UNINTERESTING | BOTTOM), 0)? {
-                rest = base;
-            }
+        if let Some(base) = rest.strip_suffix(b"^!")
+            && self.add_parents_only(base, flags ^ (UNINTERESTING | BOTTOM), 0)?
+        {
+            rest = base;
         }
         if let Some(at) = find_last_subslice(rest, b"^-") {
             let base = &rest[..at];
@@ -810,7 +813,9 @@ impl<'a> Revision<'a> {
                     let name = reference.name.clone();
                     self.add_pending_oid(&name, reference.oid, flags, None, None)?;
                 }
-                if let Resolution::Found { oid, .. } = self.refs.resolve(b"HEAD")? {
+                if let Resolution::Found { oid, .. } = self.refs.resolve(b"HEAD")?
+                    && !self.ref_excluded(b"HEAD")
+                {
                     self.add_pending_oid(b"HEAD", oid, flags, None, None)?;
                 }
             }
@@ -821,19 +826,18 @@ impl<'a> Revision<'a> {
                     PseudoRef::Remotes => b"refs/remotes/",
                     PseudoRef::All => b"",
                 };
+                let real = pattern.map(|pattern| normalize_glob_pattern(pattern, prefix));
                 let all = self.refs.list(prefix)?;
                 for reference in all {
-                    let mut display = reference.name.clone();
-                    if let Some(pattern) = pattern {
-                        let real = normalize_glob_pattern(pattern, prefix);
-                        if !wildmatch::matches(&real, &reference.name, wildmatch::Flags::default()) {
-                            continue;
-                        }
-                        if display.len() <= prefix.len() {
-                            continue;
-                        }
-                        display = display[prefix.len()..].to_vec();
+                    if let Some(real) = &real
+                        && !wildmatch::matches(real, &reference.name, wildmatch::Flags::default())
+                    {
+                        continue;
                     }
+                    if reference.name.len() <= prefix.len() {
+                        continue;
+                    }
+                    let display = reference.name[prefix.len()..].to_vec();
                     if self.ref_excluded(&display) {
                         continue;
                     }
@@ -896,6 +900,92 @@ impl<'a> Revision<'a> {
             path.truncate(base);
         }
         Ok(())
+    }
+
+    pub fn add_bisect_refs(&mut self, flags: u32) -> Result<()> {
+        self.rev_input_given = true;
+        let terms_path = self.repository.git_dir.join("BISECT_TERMS");
+        let (bad, good) = match std::fs::read(&terms_path) {
+            Ok(data) => {
+                let mut lines = data.split(|&byte| byte == b'\n');
+                let bad = lines.next().unwrap_or_default().to_vec();
+                let good = lines
+                    .next()
+                    .ok_or_else(|| {
+                        Error::Fatal(
+                            format!("could not read good term from file '{}'", terms_path.display())
+                                .into_bytes(),
+                        )
+                    })?
+                    .to_vec();
+                if bad.is_empty() {
+                    return Err(Error::Fatal(
+                        format!("could not read bad term from file '{}'", terms_path.display())
+                            .into_bytes(),
+                    ));
+                }
+                (bad, good)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (b"bad".to_vec(), b"good".to_vec())
+            }
+            Err(error) => {
+                return Err(Error::io("could not read file", &terms_path, &error));
+            }
+        };
+        let bad_ref = [b"refs/bisect/".as_slice(), &bad].concat();
+        let mut good_prefix = b"refs/bisect/".to_vec();
+        good_prefix.extend_from_slice(&good);
+        good_prefix.push(b'-');
+        let all = self.refs.list(b"refs/bisect/")?;
+        for reference in all {
+            if reference.name.starts_with(&bad_ref) {
+                let name = reference.name.clone();
+                self.add_pending_oid(&name, reference.oid, flags, None, None)?;
+            } else if reference.name.starts_with(&good_prefix) {
+                let name = reference.name.clone();
+                self.add_pending_oid(
+                    &name,
+                    reference.oid,
+                    flags ^ (UNINTERESTING | BOTTOM),
+                    None,
+                    None,
+                )?;
+            }
+        }
+        self.options.bisect = true;
+        Ok(())
+    }
+
+    pub fn find_bisection(
+        &mut self,
+        find_all: bool,
+        first_parent_only: bool,
+    ) -> Result<crate::bisect::BisectOutcome> {
+        let mut inputs = Vec::new();
+        for oid in self.commits.clone() {
+            let Some(&at) = self.index.get(&oid) else { continue };
+            let node = &self.nodes[at];
+            inputs.push(crate::bisect::BisectCommit {
+                oid,
+                parents: node.parents.clone(),
+                treesame: node.flags & TREESAME != 0,
+            });
+        }
+        let mut flags = self.object_flags.clone();
+        for (oid, at) in &self.index {
+            flags.insert(*oid, self.nodes[*at].flags);
+        }
+        let outcome = crate::bisect::find_bisection(&inputs, &flags, find_all, first_parent_only);
+        self.commits = outcome.entries.iter().map(|entry| entry.oid).collect();
+        self.work = self.commits.iter().copied().collect();
+        self.bisect_distances.clear();
+        for entry in &outcome.entries {
+            if let Some(distance) = entry.distance {
+                self.bisect_distances.insert(entry.oid, distance);
+            }
+        }
+        Ok(outcome)
     }
 
     fn node_at(&self, oid: Oid) -> Option<usize> {
@@ -989,6 +1079,10 @@ impl<'a> Revision<'a> {
         self.prune_data = pathspec;
     }
 
+    pub fn max_tree_depth(&self) -> Result<i64> {
+        Ok(self.config.integer("core.maxtreedepth")?.unwrap_or(2048))
+    }
+
     pub fn mark_provided_not_user_given(&mut self) {
         for entry in &mut self.objects_pending {
             *self.object_flags.entry(entry.oid).or_insert(0) |= NOT_USER_GIVEN_FLAG;
@@ -1008,9 +1102,6 @@ impl<'a> Revision<'a> {
         self.prepared = true;
         self.runtime_max_count = self.options.max_count;
         self.runtime_skip_count = self.options.skip_count;
-        if self.options.cherry_pick || self.options.cherry_mark {
-            return Err(Error::unsupported("--cherry-pick and --cherry-mark"));
-        }
         if self.options.simplify_by_decoration {
             return Err(Error::unsupported("--simplify-by-decoration"));
         }
@@ -1095,6 +1186,18 @@ impl<'a> Revision<'a> {
             mode = None;
             self.set_flag(oid, flags);
             let present = self.object_kind(&oid)?;
+            if let Some(actual) = present
+                && actual != kind
+            {
+                return Err(Error::Fatal(
+                    format!(
+                        "object {oid} is a {}, not a {}",
+                        actual.name(),
+                        kind.name()
+                    )
+                    .into_bytes(),
+                ));
+            }
             if present.is_none() {
                 if self.options.ignore_missing_links || flags & UNINTERESTING != 0 {
                     return Ok(());
@@ -1121,12 +1224,10 @@ impl<'a> Revision<'a> {
                     return Err(Error::Fatal(message([&"unable to parse commit " as _, &name as _])));
                 }
                 self.set_flag(oid, SEEN);
+                self.set_flag(oid, flags);
                 if flags & UNINTERESTING != 0 {
-                    self.set_flag(oid, flags | UNINTERESTING | BOTTOM);
                     self.mark_parents_uninteresting(oid)?;
                     self.options.limited = true;
-                } else {
-                    self.set_flag(oid, flags);
                 }
                 if !self.initial_commits.contains(&oid) {
                     self.initial_commits.push(oid);
@@ -1138,7 +1239,7 @@ impl<'a> Revision<'a> {
                     return Ok(());
                 }
                 if flags & UNINTERESTING != 0 {
-                    self.mark_tree_uninteresting(oid)?;
+                    self.mark_tree_contents_uninteresting(oid)?;
                     return Ok(());
                 }
                 self.objects_pending.push(Pending { oid, kind, name, path, mode });
@@ -1160,6 +1261,10 @@ impl<'a> Revision<'a> {
             return Ok(());
         }
         self.set_flag(oid, UNINTERESTING);
+        self.mark_tree_contents_uninteresting(oid)
+    }
+
+    fn mark_tree_contents_uninteresting(&mut self, oid: Oid) -> Result<()> {
         let object = match self.odb.read(&oid) {
             Ok(Some(object)) => object,
             Ok(None) => return Ok(()),
@@ -1174,9 +1279,7 @@ impl<'a> Revision<'a> {
             if entry.mode.is_directory() {
                 self.mark_tree_uninteresting(entry.oid)?;
             } else if entry.mode.object_kind() == ObjectKind::Blob {
-                if self.flags(entry.oid) & UNINTERESTING == 0 {
-                    self.set_flag(entry.oid, UNINTERESTING);
-                }
+                self.set_flag(entry.oid, UNINTERESTING);
             }
         }
         Ok(())
@@ -1188,11 +1291,11 @@ impl<'a> Revision<'a> {
             None => Vec::new(),
         };
         let mut stack: Vec<Oid> = Vec::new();
-        for (index, parent) in parents.iter().enumerate() {
-            if self.mark_one_parent_uninteresting(*parent, &mut stack)? && self.options.exclude_first_parent_only {
+        for parent in parents {
+            self.mark_one_parent_uninteresting(parent, &mut stack)?;
+            if self.options.exclude_first_parent_only {
                 break;
             }
-            let _ = index;
         }
         while let Some(parent) = stack.pop() {
             self.mark_one_parent_uninteresting(parent, &mut stack)?;
@@ -1200,14 +1303,13 @@ impl<'a> Revision<'a> {
         Ok(())
     }
 
-    /// Marks one parent and queues its parents. Returns whether the commit had no parents parsed.
-    fn mark_one_parent_uninteresting(&mut self, oid: Oid, stack: &mut Vec<Oid>) -> Result<bool> {
+    fn mark_one_parent_uninteresting(&mut self, oid: Oid, stack: &mut Vec<Oid>) -> Result<()> {
         if self.flags(oid) & UNINTERESTING != 0 {
-            return Ok(false);
+            return Ok(());
         }
         self.set_flag(oid, UNINTERESTING);
         if !self.load_node(oid, true)? {
-            return Ok(false);
+            return Ok(());
         }
         let parents = self.node_mut(oid).parents.clone();
         for parent in parents {
@@ -1216,7 +1318,7 @@ impl<'a> Revision<'a> {
                 break;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     fn limit_list(&mut self) -> Result<()> {
@@ -1358,6 +1460,9 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
             self.date = self.rev.nodes[self.rev.index[&commit]].date;
             self.newlist.push(commit);
         }
+        if self.rev.options.cherry_pick || self.rev.options.cherry_mark {
+            super::cherry::cherry_pick_list(self.rev, &mut self.newlist)?;
+        }
         if self.rev.options.left_only || self.rev.options.right_only {
             self.limit_left_right();
         }
@@ -1484,10 +1589,7 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
             let parents = self.rev.node_mut(commit).parents.clone();
             for parent in parents {
                 self.rev.set_flag(parent, UNINTERESTING | CHILD_VISITED);
-                let present = match self.rev.load_node(parent, true) {
-                    Ok(present) => present,
-                    Err(error) => return Err(error),
-                };
+                let present = self.rev.load_node(parent, true)?;
                 if !present {
                     if self.rev.options.exclude_first_parent_only {
                         break;
@@ -1526,16 +1628,21 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
             let gently = self.rev.options.ignore_missing_links
                 || self.rev.options.exclude_promisor_objects
                 || self.rev.options.do_not_die_on_missing_objects;
-            let present = match self.rev.load_node(parent, gently) {
-                Ok(present) => present,
-                Err(error) => return Err(error),
-            };
+            let present = self.rev.load_node(parent, gently)?;
             if !present {
                 if self.rev.options.do_not_die_on_missing_objects {
                     if self.rev.missing_commit_set.insert(parent) {
                         self.rev.missing_commits.push(parent);
                     }
                 } else if !gently {
+                    if let Some(kind) = self.rev.object_kind(&parent)?
+                        && kind != ObjectKind::Commit
+                    {
+                        return Err(Error::Fatal(
+                            format!("object {parent} is a {}, not a commit", kind.name())
+                                .into_bytes(),
+                        ));
+                    }
                     return Err(Error::Fatal(
                         b"Failed to traverse parents of commit".to_vec(),
                     ));
@@ -1739,7 +1846,7 @@ impl<'a> Revision<'a> {
             self.reversed_commits = Some(all);
             self.reversed_pos = 0;
         }
-        let all = self.reversed_commits.as_ref().expect("reversed commits were built");
+        let Some(all) = self.reversed_commits.as_ref() else { return Ok(None) };
         let Some(commit) = all.get(self.reversed_pos).cloned() else { return Ok(None) };
         self.reversed_pos += 1;
         Ok(Some(commit))
@@ -1756,6 +1863,7 @@ impl<'a> Revision<'a> {
             orig_parents: node.orig_parents.clone(),
             children: self.children_of.get(&oid).cloned().unwrap_or_default(),
             present: node.present,
+            bisect_distance: self.bisect_distances.get(&oid).copied(),
         }
     }
 
@@ -1796,6 +1904,7 @@ impl<'a> Revision<'a> {
         };
         let parents = self.nodes[self.index[&oid]].parents.clone();
         for parent in parents {
+            let _ = self.load_node(parent, true)?;
             let flags = self.flags(parent);
             if flags & (CHILD_SHOWN | SHOWN) != 0 {
                 continue;

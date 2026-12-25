@@ -3,6 +3,7 @@
 //! Behavior follows upstream `commit.c`, `commit-reach.c`, `revision.c` and `prio-queue.c`.
 //! A commit-graph is only a cache of the same objects, so walks read commits directly.
 
+mod cherry;
 mod fork_point;
 mod merge_base;
 mod prio_queue;
@@ -141,30 +142,22 @@ impl<'a> Walk<'a> {
     }
 
     fn grafted_parents(&self, oid: Oid) -> Result<Option<Vec<Oid>>> {
-        let map = match self.graft_parents.get() {
-            Some(map) => map,
-            None => {
-                let map = read_grafts(self.graft_file.as_deref(), oid.kind())?;
-                let _ = self.graft_parents.set(map);
-                self.graft_parents.get().expect("graft map was just set")
-            }
-        };
-        Ok(map.get(&oid).cloned())
+        if self.graft_parents.get().is_none() {
+            let map = read_grafts(self.graft_file.as_deref(), oid.kind())?;
+            let _ = self.graft_parents.set(map);
+        }
+        Ok(self.graft_parents.get().and_then(|map| map.get(&oid).cloned()))
     }
 
     fn is_shallow_end(&self, oid: Oid) -> Result<bool> {
-        let ends = match self.shallow_ends.get() {
-            Some(ends) => ends,
-            None => {
-                let ends = match self.shallow_file.as_deref() {
-                    Some(path) => read_shallow(path, oid.kind())?,
-                    None => HashSet::new(),
-                };
-                let _ = self.shallow_ends.set(ends);
-                self.shallow_ends.get().expect("shallow set was just set")
-            }
-        };
-        Ok(ends.contains(&oid))
+        if self.shallow_ends.get().is_none() {
+            let ends = match self.shallow_file.as_deref() {
+                Some(path) => read_shallow(path, oid.kind())?,
+                None => HashSet::new(),
+            };
+            let _ = self.shallow_ends.set(ends);
+        }
+        Ok(self.shallow_ends.get().is_some_and(|ends| ends.contains(&oid)))
     }
 
     /// The commit `oid`, or `None` when it is missing or not a commit. Upstream

@@ -23,8 +23,6 @@ const LOFR_MARK_SEEN: u8 = 1 << 0;
 const LOFR_DO_SHOW: u8 = 1 << 1;
 const LOFR_SKIP_TREE: u8 = 1 << 2;
 
-pub const MAX_TREE_DEPTH: i64 = 2048;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilterOptions {
     BlobNone,
@@ -377,7 +375,7 @@ impl FilterInstance {
         rev: &Revision<'_>,
         situation: u8,
         oid: Oid,
-        kind: ObjectKind,
+        _kind: ObjectKind,
         pathname: &[u8],
         filename: &[u8],
     ) -> Result<u8> {
@@ -506,7 +504,7 @@ impl FilterInstance {
                     LOFS_TAG | LOFS_COMMIT => Ok(LOFR_MARK_SEEN | LOFR_DO_SHOW),
                     LOFS_BEGIN_TREE => {
                         let matched = sparse_matches(&state.patterns, pathname, true)
-                            .unwrap_or_else(|| state.frames.last().map_or(false, |frame| frame.default_match));
+                            .unwrap_or_else(|| state.frames.last().is_some_and(|frame| frame.default_match));
                         state.frames.push(SparseFrame { default_match: matched, child_prov_omit: false });
                         if state.shown_trees.contains(&oid) {
                             return Ok(LOFR_ZERO);
@@ -566,7 +564,7 @@ impl FilterInstance {
                             rev,
                             situation,
                             oid,
-                            kind,
+                            _kind,
                             pathname,
                             filename,
                         )?;
@@ -630,6 +628,21 @@ pub fn traverse_commit_list_filtered(
         let result = traversal.filter_situation(LOFS_COMMIT, commit.oid, ObjectKind::Commit, b"", b"")?;
         if tree_objects && !(do_not_die_missing && traversal.revision.is_missing(&commit.oid)) {
             if commit.present {
+                match traversal.revision.odb().info(&commit.tree) {
+                    Ok(Some(info)) if info.kind != ObjectKind::Tree => {
+                        return Err(Error::Fatal(
+                            format!(
+                                "object {} is a {}, not a tree",
+                                commit.tree,
+                                info.kind.name()
+                            )
+                            .into_bytes(),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                    Err(ReadError::Failed(error)) => return Err(error),
+                }
                 traversal.revision.set_object_flags(commit.tree, NOT_USER_GIVEN);
                 commit_pending.push(Pending {
                     oid: commit.tree,
@@ -668,6 +681,18 @@ pub fn traverse_commit_list_filtered(
 }
 
 impl Traversal<'_, '_> {
+    fn show_object(&mut self, oid: Oid, kind: ObjectKind, path: &[u8]) -> Result<()> {
+        if self.revision.options().unpacked {
+            match self.revision.odb().packed(&oid) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            }
+        }
+        self.sink.show_object(oid, kind, path)
+    }
+
     fn filter_situation(
         &mut self,
         situation: u8,
@@ -713,7 +738,7 @@ impl Traversal<'_, '_> {
                         self.revision.set_object_flags(entry.oid, SEEN);
                     }
                     if result & LOFR_DO_SHOW != 0 {
-                        self.sink.show_object(entry.oid, ObjectKind::Tag, &entry.name)?;
+                        self.show_object(entry.oid, ObjectKind::Tag, &entry.name)?;
                     }
                 }
                 ObjectKind::Tree => {
@@ -747,7 +772,7 @@ impl Traversal<'_, '_> {
             self.revision.set_object_flags(oid, SEEN);
         }
         if result & LOFR_DO_SHOW != 0 {
-            self.sink.show_object(oid, ObjectKind::Blob, &path)?;
+            self.show_object(oid, ObjectKind::Blob, &path)?;
         }
         base.truncate(path_len);
         Ok(())
@@ -761,7 +786,7 @@ impl Traversal<'_, '_> {
         if flags & (UNINTERESTING | SEEN) != 0 {
             return Ok(());
         }
-        if self.depth > MAX_TREE_DEPTH {
+        if self.depth > self.revision.max_tree_depth()? {
             return Err(Error::Fatal(b"exceeded maximum allowed tree depth".to_vec()));
         }
         let object = match self.revision.odb().read(&oid) {
@@ -786,7 +811,7 @@ impl Traversal<'_, '_> {
             self.revision.set_object_flags(oid, SEEN);
         }
         if result & LOFR_DO_SHOW != 0 {
-            self.sink.show_object(oid, ObjectKind::Tree, &pathname)?;
+            self.show_object(oid, ObjectKind::Tree, &pathname)?;
         }
         if !base.is_empty() {
             base.push(b'/');
@@ -794,9 +819,11 @@ impl Traversal<'_, '_> {
         if result & LOFR_SKIP_TREE != 0 {
             let shown = base.clone();
             self.sink.trace_skip_tree(&shown)?;
-        } else if parsed {
-            let data = &object.as_ref().expect("parsed tree has an object").data;
-            self.process_tree_contents(oid, data, base)?;
+        } else if parsed
+            && let Some(object) = object.as_ref()
+        {
+            let data = object.data.clone();
+            self.process_tree_contents(oid, &data, base)?;
         }
         let filename = &base[base_len..];
         result = self.filter_situation(LOFS_END_TREE, oid, ObjectKind::Tree, &pathname, filename)?;
@@ -804,7 +831,7 @@ impl Traversal<'_, '_> {
             self.revision.set_object_flags(oid, SEEN);
         }
         if result & LOFR_DO_SHOW != 0 {
-            self.sink.show_object(oid, ObjectKind::Tree, &pathname)?;
+            self.show_object(oid, ObjectKind::Tree, &pathname)?;
         }
         base.truncate(base_len);
         Ok(())
@@ -822,6 +849,40 @@ impl Traversal<'_, '_> {
                     Interesting::EntryNotInteresting => continue,
                     Interesting::AllEntriesInteresting => match_all = true,
                     Interesting::EntryInteresting => {}
+                }
+            }
+            let seen = self.revision.flags_of(&entry.oid) & (SEEN | UNINTERESTING) != 0;
+            if seen {
+                let info = match self.revision.odb().info(&entry.oid) {
+                    Ok(info) => info,
+                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                    Err(ReadError::Failed(error)) => return Err(error),
+                };
+                if let Some(info) = info {
+                    let expected = if entry.mode == Mode::DIRECTORY {
+                        ObjectKind::Tree
+                    } else {
+                        entry.mode.object_kind()
+                    };
+                    if info.kind != expected && entry.mode != Mode::GITLINK {
+                        let name = if base.is_empty() {
+                            entry.name.to_vec()
+                        } else {
+                            [base.as_slice(), b"/", entry.name].concat()
+                        };
+                        let what = if expected == ObjectKind::Tree {
+                            b"tree mode, but is not a tree".as_slice()
+                        } else {
+                            b"blob mode, but is not a blob".as_slice()
+                        };
+                        let mut text = b"entry '".to_vec();
+                        text.extend_from_slice(&name);
+                        text.extend_from_slice(b"' in tree ");
+                        text.extend_from_slice(tree_oid.to_string().as_bytes());
+                        text.extend_from_slice(b" has ");
+                        text.extend_from_slice(what);
+                        return Err(Error::Fatal(text));
+                    }
                 }
             }
             match entry.mode {

@@ -145,11 +145,7 @@ impl Revision<'_> {
                 }
                 (Some(o), Some(n)) => {
                     if o.mode != n.mode || o.oid != n.oid {
-                        if o.mode.object_kind() != n.mode.object_kind() {
-                            diff.changed = true;
-                        } else {
-                            diff.changed = true;
-                        }
+                        diff.changed = true;
                     }
                 }
                 (Some(o), None) => {
@@ -293,11 +289,10 @@ impl Revision<'_> {
                     if difference == REV_TREE_NEW
                         && self.options.remove_empty_trees
                         && self.rev_same_tree_as_empty(parent)?
+                        && let Some(&parent_at) = self.index.get(&parent)
                     {
-                        if let Some(&parent_at) = self.index.get(&parent) {
-                            self.nodes[parent_at].parents.clear();
-                            self.nodes[parent_at].orig_parents.clear();
-                        }
+                        self.nodes[parent_at].parents.clear();
+                        self.nodes[parent_at].orig_parents.clear();
                     }
                     if self.relevant_commit(parent) {
                         relevant_change = true;
@@ -369,7 +364,7 @@ impl Revision<'_> {
     }
 
     pub(super) fn one_relevant_parent(&self, parents: &[Oid]) -> Option<Oid> {
-        let Some(first) = parents.first().copied() else { return None };
+        let first = parents.first().copied()?;
         if self.options.first_parent_only || parents.len() == 1 {
             return Some(first);
         }
@@ -411,13 +406,10 @@ impl Revision<'_> {
         let parents = self.nodes[at].parents.clone();
         let mut kept = Vec::new();
         for parent in parents {
-            match self.rewrite_one(parent)? {
-                Some(rewritten) => {
-                    if !kept.contains(&rewritten) {
-                        kept.push(rewritten);
-                    }
-                }
-                None => {}
+            if let Some(rewritten) = self.rewrite_one(parent)?
+                && !kept.contains(&rewritten)
+            {
+                kept.push(rewritten);
             }
         }
         let at = self.index[&commit];
@@ -652,17 +644,17 @@ impl Revision<'_> {
             || flags & TREESAME == 0
             || chosen.is_none()
             || (self.options.show_pulls && flags & PULL_MERGE != 0);
-        if keep {
-            self.nodes[at].simplified = Some(commit);
-        } else {
-            let parent = chosen.expect("chosen parent exists");
-            let parent_simplified = self
-                .index
+        let simplified = if keep {
+            commit
+        } else if let Some(parent) = chosen {
+            self.index
                 .get(&parent)
                 .and_then(|&pat| self.nodes[pat].simplified)
-                .unwrap_or(parent);
-            self.nodes[at].simplified = Some(parent_simplified);
-        }
+                .unwrap_or(parent)
+        } else {
+            commit
+        };
+        self.nodes[at].simplified = Some(simplified);
         Ok(())
     }
 }
