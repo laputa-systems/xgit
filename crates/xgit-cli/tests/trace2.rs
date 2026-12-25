@@ -12,6 +12,11 @@ use xgit_core::zlib;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_xgit");
 
+/// `cmd_ancestry` names the process that started the command, which differs between runners.
+fn is_ancestry(line: &str) -> bool {
+    line.starts_with("cmd_ancestry ") || line.contains("| cmd_ancestry ") || line.contains("\"cmd_ancestry\"")
+}
+
 struct Fixture {
     root: PathBuf,
 }
@@ -62,7 +67,7 @@ impl Fixture {
             let mut command = self.command(words);
             command.env(target, self.root.join("trace")).env(format!("{target}_BRIEF"), "1");
             assert_eq!(command.envs(environment.iter().copied()).output().unwrap(), quiet);
-            self.trace().lines().map(|line| self.mask(line)).collect()
+            self.trace().lines().filter(|line| !is_ancestry(line)).map(|line| self.mask(line)).collect()
         })
     }
 
@@ -259,7 +264,7 @@ fn descriptors_are_targets() {
     }
     let output = shell(&fixture, r#"exec "$1" version 5>trace"#, "5");
     assert!(output.status.success() && output.stderr.is_empty());
-    assert_eq!(fixture.trace().lines().count(), 5);
+    assert_eq!(fixture.trace().lines().count(), 6);
     let output = shell(&fixture, r#""$1" version 6>&1 >/dev/null | cat"#, "6");
     assert!(output.stdout.starts_with(b"version 2.98.0 "));
 
@@ -295,6 +300,27 @@ fn one_blob_pack() -> Vec<u8> {
     hasher.update(&pack);
     pack.extend_from_slice(hasher.finish().unwrap().as_raw());
     pack
+}
+
+#[test]
+fn the_parent_process_is_traced_as_cmd_ancestry() {
+    let fixture = Fixture::new("ancestry");
+    let mut command = fixture.command(&["version"]);
+    command.env("GIT_TRACE2_EVENT", fixture.root.join("trace"));
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    let trace = fixture.trace();
+    let line = trace
+        .lines()
+        .find(|line| line.contains(r#""event":"cmd_ancestry""#))
+        .unwrap_or_else(|| panic!("no cmd_ancestry event in {trace}"));
+    let list = line.split_once(r#""ancestry":["#).unwrap().1;
+    let first = list.split('"').nth(1).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(!first.is_empty(), "{line}");
+    assert!(first.len() <= 16, "a command name is truncated to MAXCOMLEN: {first}");
+    assert!(name.starts_with(first) || first == name, "{first} is not a prefix of {name}");
 }
 
 #[test]

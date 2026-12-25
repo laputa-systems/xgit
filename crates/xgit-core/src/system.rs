@@ -1,14 +1,17 @@
 //! What only the C library can answer on every platform: the account database, name
-//! resolution, the local time zone, character encodings and page writeback. The one module with
-//! `unsafe` code; each block is a single call whose inputs and outputs are owned here.
+//! resolution, the local time zone, character encodings, page writeback and process ancestry.
+//! The one module with `unsafe` code; each block is a single call whose inputs and outputs are
+//! owned here.
 #![expect(
     unsafe_code,
-    reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime, mktime, iconv and sync_file_range have no safe equivalent"
+    reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime, mktime, iconv, sync_file_range, getppid and proc_pidinfo have no safe equivalent"
 )]
 
 use std::ffi::{CStr, CString};
 #[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::Read as _;
 use std::io;
 use std::mem::MaybeUninit;
 #[cfg(target_os = "linux")]
@@ -39,6 +42,124 @@ pub(crate) fn writeout(file: &File) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// The names of the parent process, its parent and so on, nearest first, stopping before
+/// `process_ancestry`'s own process. Empty when the platform cannot tell them.
+pub fn process_ancestry() -> Vec<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        const LIMIT: usize = 10;
+        let mut names = Vec::new();
+        // SAFETY: getppid has no preconditions.
+        let mut pid = unsafe { libc::getppid() };
+        let mut depth = 0;
+        while pid > 0 && depth < LIMIT {
+            let Some((name, ppid)) = darwin_process(pid) else { break };
+            names.push(name);
+            if ppid == pid {
+                break;
+            }
+            pid = ppid;
+            depth += 1;
+        }
+        names
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut names = Vec::new();
+        // SAFETY: getppid has no preconditions.
+        let mut pid = unsafe { libc::getppid() };
+        while pid > 0 {
+            let Some((name, ppid)) = linux_process(pid) else { break };
+            names.push(name);
+            if ppid <= 0 || ppid == pid {
+                break;
+            }
+            pid = ppid;
+        }
+        names
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// The command name and parent pid of a process, as upstream `get_proc_info` reads them.
+#[cfg(target_os = "macos")]
+fn darwin_process(pid: libc::pid_t) -> Option<(Vec<u8>, libc::pid_t)> {
+    /// `struct proc_bsdinfo` of macOS `sys/proc_info.h`, in the one version the OS ABI fixes.
+    #[repr(C)]
+    struct ProcBsdInfo {
+        flags: u32,
+        status: u32,
+        xstatus: u32,
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        gid: u32,
+        ruid: u32,
+        rgid: u32,
+        svuid: u32,
+        svgid: u32,
+        rfu_1: u32,
+        comm: [u8; 16],
+        name: [u8; 32],
+        nfiles: u32,
+        pgid: u32,
+        pjobc: u32,
+        tdev: u32,
+        tpgid: u32,
+        nice: i32,
+        start_tvsec: u64,
+        start_tvusec: u64,
+    }
+    const PROC_PIDTBSDINFO: libc::c_int = 3;
+    let mut info = MaybeUninit::<ProcBsdInfo>::uninit();
+    let size = libc::c_int::try_from(std::mem::size_of::<ProcBsdInfo>()).ok()?;
+    // SAFETY: `info` is a valid writable buffer of `size` bytes, as `proc_pidinfo` expects.
+    let filled = unsafe {
+        libc::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size)
+    };
+    if filled != size {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` filled the whole struct.
+    let info = unsafe { info.assume_init() };
+    let name = info.comm.iter().take_while(|&&byte| byte != 0).copied().collect();
+    Some((name, libc::pid_t::try_from(info.ppid).ok()?))
+}
+
+/// Reads `/proc/<pid>/stat` as upstream `stat_parent_pid` does.
+#[cfg(target_os = "linux")]
+fn linux_process(pid: libc::pid_t) -> Option<(Vec<u8>, libc::pid_t)> {
+    let mut file = File::open(format!("/proc/{pid}/stat")).ok()?;
+    let mut buffer = [0_u8; 64];
+    let mut total = 0;
+    while total < buffer.len() {
+        let count = file.read(&mut buffer[total..]).ok()?;
+        if count == 0 {
+            break;
+        }
+        total += count;
+    }
+    parse_proc_stat(&buffer[..total])
+}
+
+/// The command name and parent pid of one `/proc/<pid>/stat` line, as upstream `parse_proc_stat`.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(bytes: &[u8]) -> Option<(Vec<u8>, libc::pid_t)> {
+    let open = bytes.iter().position(|&byte| byte == b'(')?;
+    let close = bytes.iter().rposition(|&byte| byte == b')')?;
+    if close <= open {
+        return None;
+    }
+    let name = bytes[open + 1..close].to_vec();
+    let rest = bytes.get(close + 4..)?;
+    let space = rest.iter().position(|&byte| byte == b' ')?;
+    let ppid = std::str::from_utf8(&rest[..space]).ok()?.parse().ok()?;
+    Some((name, ppid))
 }
 
 /// The account of the real user, or `None` when the database has no entry for it.
@@ -300,6 +421,23 @@ impl Drop for Iconv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_ancestry_names_at_least_one_parent() {
+        let names = process_ancestry();
+        assert!(names.iter().all(|name| !name.is_empty()));
+        assert!(names.len() <= 10 || !cfg!(target_os = "macos"));
+        assert!(!names.is_empty(), "a test process always has a parent");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_stat_line_gives_the_command_and_parent_pid() {
+        assert_eq!(parse_proc_stat(b"123 (a b) S 456 1 2 3\n"), Some((b"a b".to_vec(), 456)));
+        assert_eq!(parse_proc_stat(b"1 (x)) R 2 0 0\n"), Some((b"x)".to_vec(), 2)));
+        assert_eq!(parse_proc_stat(b"1 (x) S "), None);
+        assert_eq!(parse_proc_stat(b"no parens"), None);
+    }
 
     #[test]
     fn text_changes_its_encoding_or_is_refused() {

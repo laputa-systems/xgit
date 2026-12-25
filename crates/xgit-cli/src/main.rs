@@ -38,6 +38,13 @@ fn main() -> ExitCode {
     let mut environment = Environment::new(std::env::vars_os());
     // Before anything opens a file: a trace may go to a descriptor by number.
     trace2::start(&mut environment, &words);
+    if trace2::enabled() {
+        let names = xgit_core::system::process_ancestry();
+        if !names.is_empty() {
+            let borrowed: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+            trace2::command_ancestry(&borrowed);
+        }
+    }
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     let mut context = Context::new(environment, &mut out);
