@@ -407,20 +407,20 @@ fn patterns(
     let show = show_one_options(settings, repository)?;
     let patterns: Vec<&[u8]> = arguments.iter().map(|argument| argument.as_bytes()).collect();
     let mut found = 0usize;
-    if settings.show_head {
-        if let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? {
-            consider(
-                context,
-                odb,
-                &show,
-                &patterns,
-                settings.show_head,
-                &mut found,
-                b"HEAD",
-                &oid,
-                Peeled::Unknown,
-            )?;
-        }
+    if settings.show_head
+        && let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")?
+    {
+        consider(
+            context,
+            odb,
+            &show,
+            &patterns,
+            settings.show_head,
+            &mut found,
+            b"HEAD",
+            &oid,
+            Peeled::Unknown,
+        )?;
     }
     if settings.branches_only || settings.tags_only {
         if settings.branches_only {
