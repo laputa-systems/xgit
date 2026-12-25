@@ -6,7 +6,6 @@
 
 mod entries;
 mod examine;
-mod grafts;
 mod input;
 mod links;
 mod publish;
@@ -38,7 +37,7 @@ use crate::{Error, Result};
 
 use entries::{Base, Entries};
 use examine::{Examiner, Received};
-use grafts::Grafts;
+use crate::shallow::Grafts;
 use input::Input;
 use links::Graph;
 use publish::{Destination, Part, Temporary, derive, write_note};

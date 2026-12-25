@@ -19,8 +19,8 @@ const LINE: usize = 1023;
 
 /// The commits at which a shallow repository's history ends, read when the first commit needs
 /// them.
-#[derive(Debug, Default)]
-pub(super) struct Grafts {
+#[derive(Clone, Debug, Default)]
+pub struct Grafts {
     /// None when nothing can cut the history: outside of a repository, or by request.
     shallow: Option<PathBuf>,
     /// The deprecated file that gives commits other parents.

@@ -14,6 +14,7 @@ use xgit_core::odb::Odb;
 use xgit_core::pack::unpack::{self, UnpackOptions};
 use xgit_core::pack;
 use xgit_core::refs::Refs;
+use xgit_core::shallow::Grafts;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -67,6 +68,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let odb = Odb::open(&repository, &environment, &directory, &refs)?.without_replacements();
     let writer = loose::Writer::open(&odb, &repository.config, &environment)?;
     let options = UnpackOptions {
+        grafts: Grafts::new(&repository, &environment, &directory),
         hash,
         dry_run,
         recover,

@@ -15,6 +15,7 @@ use crate::object::{self, ObjectKind};
 use crate::odb::{Commit, Odb, ReadError, Tag};
 use crate::oid::{HashKind, Hasher, Oid};
 use crate::progress::Progress;
+use crate::shallow::Grafts;
 use crate::tree::{self, Mode};
 use crate::{Error, Result};
 
@@ -25,6 +26,8 @@ const CHUNK: usize = 16 * 1024;
 /// One stream to unpack.
 #[derive(Debug)]
 pub struct UnpackOptions {
+    /// Commits that end the history, whose parents need not be there.
+    pub grafts: Grafts,
     pub hash: HashKind,
     pub dry_run: bool,
     pub recover: bool,
@@ -802,8 +805,9 @@ impl Unpacker<'_> {
                 Ok(())
             }
             ObjectKind::Commit => {
-                let headers = Commit::parse(oid, data)
+                let mut headers = Commit::parse(oid, data)
                     .map_err(|_| Error::fatal(format!("Error on reachable objects of {root}")))?;
+                self.options.grafts.apply(oid, &mut headers)?;
                 self.walk_reference(&headers.tree, Some(ObjectKind::Tree), Some(ObjectKind::Tree), root)?;
                 for parent in headers.parents {
                     self.walk_reference(
@@ -867,6 +871,7 @@ mod tests {
 
     fn options(hash: HashKind) -> UnpackOptions {
         UnpackOptions {
+            grafts: Grafts::default(),
             hash,
             dry_run: false,
             recover: false,

@@ -9,7 +9,7 @@ use crate::packidx::PackIndex;
 use crate::fsck_object::RawEntries;
 use crate::{Error, Result};
 
-use super::grafts::Grafts;
+use crate::shallow::Grafts;
 
 struct Node {
     oid: Oid,

@@ -104,7 +104,6 @@ crates/xgit-core/src/index.rs	git	read-cache.c read-cache-ll.h varint.c split-in
 crates/xgit-core/src/index_pack.rs	git	builtin/index-pack.c	GPL-2.0-only
 crates/xgit-core/src/index_pack/entries.rs	git	builtin/index-pack.c	GPL-2.0-only
 crates/xgit-core/src/index_pack/examine.rs	git	builtin/index-pack.c	GPL-2.0-only
-crates/xgit-core/src/index_pack/grafts.rs	git	commit.c shallow.c	GPL-2.0-only
 crates/xgit-core/src/index_pack/input.rs	git	builtin/index-pack.c	GPL-2.0-only
 crates/xgit-core/src/index_pack/links.rs	git	builtin/index-pack.c fsck.c object.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/index_pack/publish.rs	git	builtin/index-pack.c	GPL-2.0-only
@@ -179,6 +178,7 @@ crates/xgit-core/src/run_command.rs	git	run-command.c	GPL-2.0-only
 crates/xgit-core/src/run_command/parallel.rs	git	run-command.c	GPL-2.0-only
 crates/xgit-core/src/run_command/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/system.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/shallow.rs	git	commit.c shallow.c	GPL-2.0-only
 crates/xgit-core/src/tempfile.rs	git	wrapper.c	GPL-2.0-only
 crates/xgit-core/src/template.rs	git	setup.c copy.c	GPL-2.0-only
 crates/xgit-core/tests/run_command.rs	original	-	GPL-2.0-only
