@@ -8,9 +8,11 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use super::{CACHE_TREE, Entry, Index, Stage};
+use crate::error::message;
 use crate::cache_tree::{CacheTree, WriteFlags};
 use crate::environment::Environment;
 use crate::loose;
@@ -471,17 +473,20 @@ pub(crate) fn after_read(
     environment: &Environment,
     odb: &Odb,
     full: FullIndex,
+    fresh: bool,
 ) -> Result<()> {
     match full {
         FullIndex::Required => ensure_full_index(index, repository, environment, odb)?,
         FullIndex::NotRequired => {
             let notices = odb.notices();
             if let Some(patterns) = sparse_index_allowed(repository, environment, notices)? {
-                if index.sparsity() != Sparsity::Collapsed && !index.entries().is_empty() {
+                if fresh {
+                    index.set_sparsity(Sparsity::Collapsed);
+                } else if index.sparsity() != Sparsity::Collapsed && !index.entries().is_empty() {
                     GIVE_ADVICE_ON_EXPANSION.store(false, AtomicOrdering::Relaxed);
                     collapse_to_sparse(index, repository, environment, odb, &patterns)?;
                 }
-            } else {
+            } else if !fresh {
                 ensure_full_index(index, repository, environment, odb)?;
             }
         }
@@ -580,6 +585,253 @@ pub(crate) fn expand_to_path(
             ensure_full_index(index, repository, environment, odb)?;
             return Ok(());
         }
+    }
+    Ok(())
+}
+
+/// A `:path` or `:stage:path` name resolved against a sparse index.
+#[derive(Clone, Debug)]
+pub enum SparseIndexPath {
+    /// The index has no sparse directories, or the name is not an index path: the caller's
+    /// normal resolver handles it.
+    NotApplicable,
+    Found { oid: crate::oid::Oid, mode: Mode, path: Vec<u8> },
+    Missing(MissingIndexPath),
+}
+
+/// Why an index path lookup found nothing, in the shape the diagnosis needs.
+#[derive(Clone, Debug)]
+pub struct MissingIndexPath {
+    path: Vec<u8>,
+    stage: Stage,
+    other_stage: Option<Stage>,
+    full_path: Vec<u8>,
+    full_other_stage: Option<Stage>,
+    on_disk: Option<bool>,
+}
+
+fn colon_stage(name: &[u8]) -> Option<(&[u8], Stage)> {
+    match name {
+        [b':', b'0', b':', path @ ..] => Some((path, Stage::Merged)),
+        [b':', b'1', b':', path @ ..] => Some((path, Stage::Base)),
+        [b':', b'2', b':', path @ ..] => Some((path, Stage::Ours)),
+        [b':', b'3', b':', path @ ..] => Some((path, Stage::Theirs)),
+        [b':', path @ ..] => Some((path, Stage::Merged)),
+        _ => None,
+    }
+}
+
+pub(crate) fn index_path_from_top(
+    repository: &Repository,
+    directory: &Path,
+    prefix: Option<&[u8]>,
+    path: &[u8],
+) -> Result<Vec<u8>> {
+    if !path.starts_with(b"./") && !path.starts_with(b"../") {
+        return Ok(path.to_vec());
+    }
+    let Some(root) = repository.work_tree.as_deref() else {
+        return Err(Error::fatal("relative path syntax can't be used outside working tree"));
+    };
+    let repo_prefix = repository.prefix(directory);
+    if repo_prefix.is_none() && prefix.is_none() {
+        return Err(Error::fatal("relative path syntax can't be used outside working tree"));
+    }
+    let effective = match prefix {
+        Some(prefix) => prefix.to_vec(),
+        None => repo_prefix.map(|prefix| prefix.as_os_str().as_bytes().to_vec()).unwrap_or_default(),
+    };
+    let joined = [&effective[..], path].concat();
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in joined.split(|&byte| byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                if parts.pop().is_none() {
+                    let root = root.as_os_str().as_bytes();
+                    return Err(Error::fatal(message([
+                        &"'" as _,
+                        &path as _,
+                        &"' is outside repository at '" as _,
+                        &root as _,
+                        &"'" as _,
+                    ])));
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    let is_directory = [&b"/"[..], b"/.", b"/.."].iter().any(|end| joined.ends_with(end));
+    let mut normal = parts.join(&b'/');
+    if is_directory && !normal.is_empty() {
+        normal.push(b'/');
+    }
+    Ok(normal)
+}
+
+fn path_on_disk(repository: &Repository, directory: &Path, path: &[u8]) -> Option<bool> {
+    if path.is_empty() {
+        return Some(false);
+    }
+    let root = repository.work_tree.as_deref().unwrap_or(directory);
+    match std::fs::symlink_metadata(root.join(OsStr::from_bytes(path))) {
+        Ok(_) => Some(true),
+        Err(error)
+            if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
+impl MissingIndexPath {
+    /// Upstream `diagnose_invalid_index_path`.
+    pub fn error(&self) -> Option<Error> {
+        let digit = |stage: Stage| (stage as u8).to_string().into_bytes();
+        if let Some(found) = self.other_stage {
+            return Some(Error::fatal(message([
+                &"path '" as _,
+                &self.path as _,
+                &"' is in the index, but not at stage " as _,
+                &digit(self.stage) as _,
+                &"\nhint: Did you mean ':" as _,
+                &digit(found) as _,
+                &":" as _,
+                &self.path as _,
+                &"'?" as _,
+            ])));
+        }
+        if let Some(found) = self.full_other_stage {
+            return Some(Error::fatal(message([
+                &"path '" as _,
+                &self.full_path as _,
+                &"' is in the index, but not '" as _,
+                &self.path as _,
+                &"'\nhint: Did you mean ':" as _,
+                &digit(found) as _,
+                &":" as _,
+                &self.full_path as _,
+                &"' aka ':" as _,
+                &digit(found) as _,
+                &":./" as _,
+                &self.path as _,
+                &"'?" as _,
+            ])));
+        }
+        match self.on_disk {
+            None => None,
+            Some(true) => Some(Error::fatal(message([
+                &"path '" as _,
+                &self.path as _,
+                &"' exists on disk, but not in the index" as _,
+            ]))),
+            Some(false) => Some(Error::fatal(message([
+                &"path '" as _,
+                &self.path as _,
+                &"' does not exist (neither on disk nor in the index)" as _,
+            ]))),
+        }
+    }
+}
+
+/// Resolves `:path` and `:stage:path` names against a sparse index, expanding sparse
+/// directories on demand. Returns [`SparseIndexPath::NotApplicable`] for other names and for
+/// indexes without sparse directories, so callers keep their usual resolution for those.
+///
+/// # Errors
+///
+/// Fails when the index cannot be read or a sparse directory cannot be expanded.
+pub fn resolve_sparse_index_path(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    directory: &Path,
+    prefix: Option<&[u8]>,
+    name: &[u8],
+) -> Result<SparseIndexPath> {
+    let Some(rest) = name.strip_prefix(b":") else { return Ok(SparseIndexPath::NotApplicable) };
+    if rest.is_empty() || matches!(rest[0], b'/' | b'^' | b'!' | b'(' | b'%') {
+        return Ok(SparseIndexPath::NotApplicable);
+    }
+    let Some((raw_path, stage)) = colon_stage(name) else { return Ok(SparseIndexPath::NotApplicable) };
+    let index_path = Index::path(repository, environment, directory);
+    let raw = Index::read(&index_path, odb.hash(), odb.notices())?;
+    if !raw.has_sparse_directories() {
+        return Ok(SparseIndexPath::NotApplicable);
+    }
+    let mut index = Index::read_with_sparsity(
+        repository,
+        environment,
+        odb,
+        &index_path,
+        super::FullIndex::NotRequired,
+    )?;
+    let path = index_path_from_top(repository, directory, prefix, raw_path)?;
+    let icase = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+    let found = match index.find(&path, stage) {
+        Ok(Some(entry)) if !entry.mode.is_directory() => Some((entry.oid, entry.mode)),
+        Ok(_) => None,
+        Err(Error::Unsupported(_)) => {
+            index.expand_to_path(repository, environment, odb, &path, icase)?;
+            match index.find(&path, stage) {
+                Ok(Some(entry)) if !entry.mode.is_directory() => Some((entry.oid, entry.mode)),
+                Ok(_) | Err(Error::Unsupported(_)) => None,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some((oid, mode)) = found {
+        return Ok(SparseIndexPath::Found { oid, mode, path });
+    }
+    let other_stage = index
+        .stages(&path)
+        .map_err(|_| Error::fatal("index lookup failed"))?
+        .iter()
+        .find(|entry| !entry.mode.is_directory())
+        .map(|entry| entry.stage);
+    let effective = match prefix {
+        Some(prefix) => prefix.to_vec(),
+        None => repository
+            .prefix(directory)
+            .map(|prefix| prefix.as_os_str().as_bytes().to_vec())
+            .unwrap_or_default(),
+    };
+    let full_path = [&effective[..], &path].concat();
+    let full_other_stage = index
+        .stages(&full_path)
+        .map_err(|_| Error::fatal("index lookup failed"))?
+        .iter()
+        .find(|entry| !entry.mode.is_directory())
+        .map(|entry| entry.stage);
+    let on_disk = path_on_disk(repository, directory, &path);
+    Ok(SparseIndexPath::Missing(MissingIndexPath {
+        path,
+        stage,
+        other_stage,
+        full_path,
+        full_other_stage,
+        on_disk,
+    }))
+}
+
+/// Upstream `set_new_index_sparsity`: an index that is not read from a file starts out sparse
+/// when the repository allows a sparse index.
+///
+/// # Errors
+///
+/// Fails when the configuration is invalid.
+pub fn mark_new_index_sparse(
+    index: &mut Index,
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+) -> Result<()> {
+    if index.sparsity() == Sparsity::Expanded
+        && sparse_index_allowed(repository, environment, odb.notices())?.is_some()
+    {
+        index.set_sparsity(Sparsity::Collapsed);
     }
     Ok(())
 }

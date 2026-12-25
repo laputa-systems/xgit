@@ -715,6 +715,7 @@ fn clean(context: &mut Context<'_>, repository: &Repository, arguments: &[OsStri
 
 fn disable(context: &mut Context<'_>, repository: &Repository, arguments: &[OsString]) -> Result<u8> {
     with_environment(context, repository, |context, environment| {
+        sparse::suppress_expansion_advice();
         let notices = environment.odb.notices();
     EMPTY_SYNTAX.parse(&context.environment, arguments)?;
     let mut settings = SparseSettings::from_config(repository, &context.environment)?;

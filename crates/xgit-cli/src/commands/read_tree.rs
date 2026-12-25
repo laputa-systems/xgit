@@ -252,7 +252,9 @@ fn read_tree(
         }
         index
     } else {
-        Index::empty(odb.hash())
+        let mut index = Index::empty(odb.hash());
+        xgit_core::index::mark_new_index_sparse(&mut index, repository, &context.environment, odb)?;
+        index
     };
 
     if options.no_sparse_checkout {

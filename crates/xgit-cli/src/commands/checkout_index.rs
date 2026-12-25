@@ -142,9 +142,9 @@ fn checkout(
     arguments: &[OsString],
 ) -> Result<u8> {
     let mut index = Index::read_with_sparsity(
-        &repository,
+        repository,
         &context.environment,
-        &odb,
+        odb,
         index_path,
         xgit_core::index::FullIndex::NotRequired,
     )?;

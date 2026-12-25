@@ -160,7 +160,7 @@ fn update(
     let mut index = Index::read_with_sparsity(
         repository,
         &context.environment,
-        &odb,
+        odb,
         &path,
         xgit_core::index::FullIndex::NotRequired,
     )?;

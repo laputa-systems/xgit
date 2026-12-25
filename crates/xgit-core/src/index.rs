@@ -41,7 +41,11 @@ pub use verify::{entry_mode, verify_index_path, verify_path};
 #[doc(inline)]
 pub use worktree::{checked_out_commit, is_missing, Storage, Trust, Worktree};
 #[doc(inline)]
-pub use sparse::{FullIndex, SparseWrite, expand_index, ensure_full_index};
+pub use sparse::{
+    FullIndex, MissingIndexPath, SparseIndexPath, SparseWrite, expand_index, ensure_full_index,
+    mark_new_index_sparse,
+    resolve_sparse_index_path,
+};
 
 const NAME_LENGTH: u16 = 0x0fff;
 const EXTENDED: u16 = 0x4000;
@@ -242,8 +246,12 @@ impl Index {
         path: &Path,
         full: FullIndex,
     ) -> Result<Self> {
+        let fresh = matches!(
+            std::fs::metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
         let mut index = Self::read(path, odb.hash(), odb.notices())?;
-        sparse::after_read(&mut index, repository, environment, odb, full)?;
+        sparse::after_read(&mut index, repository, environment, odb, full, fresh)?;
         Ok(index)
     }
 
