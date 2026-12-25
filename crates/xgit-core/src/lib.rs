@@ -15,6 +15,7 @@ pub mod ctype;
 pub mod date;
 pub mod durability;
 pub mod editor;
+pub mod entry;
 pub mod environment;
 pub mod error;
 pub mod fsck_object;

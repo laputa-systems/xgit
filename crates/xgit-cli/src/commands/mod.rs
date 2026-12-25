@@ -10,6 +10,7 @@ use crate::context::Context;
 mod check_ignore;
 mod check_mailmap;
 mod check_ref_format;
+mod checkout_index;
 mod cat_file;
 mod config;
 mod count_objects;
@@ -43,6 +44,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("check-ignore", check_ignore::run),
     ("check-mailmap", check_mailmap::run),
     ("check-ref-format", check_ref_format::run),
+    ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
     ("config", config::run),
     ("count-objects", count_objects::run),
