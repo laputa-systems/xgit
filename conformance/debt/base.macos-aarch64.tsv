@@ -1,10 +1,11 @@
-# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout-index clean column commit-tree config count-objects credential credential-store for-each-repo get-tar-commit-id hash-object hook index-pack init init-db ls-files ls-tree mailinfo mailsplit mktag mktree prune-packed read-tree sh-i18n--envsubst show-index stripspace symbolic-ref unpack-file unpack-objects update-index update-ref url-parse var verify-pack version write-tree
-# not in a full run yet: clean column credential-store for-each-repo ls-files mailinfo read-tree symbolic-ref update-ref
+# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout--worker checkout-index clean column commit-tree config count-objects credential credential-store fast-import for-each-repo get-tar-commit-id hash-object help hook index-pack init init-db ls-files ls-remote ls-tree mailinfo mailsplit mktag mktree pack-refs prune-packed read-tree replace rev-parse sh-i18n--envsubst show-index show-ref stripspace symbolic-ref unpack-file unpack-objects update-index update-ref url-parse var verify-pack version write-tree
+# not in a full run yet: checkout--worker clean column credential-store fast-import for-each-repo help ls-files ls-remote mailinfo pack-refs read-tree replace rev-parse show-ref symbolic-ref update-ref
 # script	failing
 t0001-init	44-47
-t0012-help	131
+t0002-gitfile	14
 t0090-cache-tree	22
 t0410-partial-clone	11,13-17,34,41
+t0611-reftable-httpd	1
 t1013-read-tree-submodule	1-7,10-13,15,19-27,30-36,38-40
 t1017-cat-file-remote-object-info	2-14,16-21,23-35
 t1022-read-tree-partial-clone	1
@@ -13,14 +14,24 @@ t1092-sparse-checkout-compatibility	33-38,50,52,54,65-66,72,92-93,109-110
 t1600-index	18
 t1700-split-index	2-3,5-10,13-14,16-21,23-25,27-29
 t1701-racy-split-index	2-31
+t1901-repo-structure	2
+t2080-parallel-checkout-basics	8
 t3007-ls-files-recurse-submodules	2-15,17-19
+t5318-commit-graph	109
 t5319-multi-pack-index	87,96
+t5409-colorize-remote-messages	15
 t5500-fetch-pack	377-378
+t5509-fetch-push-namespaces	2-7
+t5541-http-push-smart	41
+t5551-http-fetch-smart	44-45,48-50,57
+t5607-clone-bundle	3,5-6
 t5616-partial-clone	15,17,20,23,35-36,45,49
 t5702-protocol-v2	37-89
+t6020-bundle-misc	33
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58
 t7425-submodule-gitdir-path-extension	7,9
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36
 t7527-builtin-fsmonitor	1-4,7-70
 t7528-signed-commit-ssh	1,4
 t9210-scalar	7
+x5584-http-retry-after-zero	2

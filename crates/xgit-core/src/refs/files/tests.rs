@@ -8,17 +8,21 @@ use crate::Error;
 use crate::odb::Notice;
 use crate::oid::HashKind;
 use crate::refs::oracle_tests::{Opened, Pair, World, delete, expecting, in_parallel, point, replacing, set};
-use crate::refs::{Effort, LogPolicy, OldValue, RefUpdate, Resolution, Target, create_storage};
+use crate::refs::{Effort, LogPolicy, OldValue, OptimizeOptions, RefUpdate, Resolution, Target, create_storage};
 use crate::repository::RefFormat;
 
 use super::packing_limit;
 
 const FILES: RefFormat = RefFormat::Files;
 
+fn every(effort: Effort) -> OptimizeOptions<'static> {
+    OptimizeOptions { effort, prune: true, includes: &[b"*"], excludes: &[] }
+}
+
 fn pack(pair: &Pair) {
     pair.upstream.git(&["pack-refs", "--all"]);
     let xgit = pair.xgit.open();
-    xgit.refs.optimize(Effort::Full, &xgit.context()).unwrap();
+    xgit.refs.optimize(&every(Effort::Full), &xgit.context()).unwrap();
     assert_eq!(xgit.odb.notices().take(), []);
     pair.check("pack-refs");
 }
@@ -248,7 +252,7 @@ fn a_linked_worktree_has_refs_of_its_own() {
         let names = linked.refs.reflog_names().unwrap();
         let names: Vec<_> = names.into_iter().map(|name| String::from_utf8(name).unwrap() + "\n").collect();
         assert_eq!(names.concat(), pair.xgit.git(&["-C", "linked", "reflog", "list"]));
-        linked.refs.optimize(Effort::Full, &linked.context()).unwrap();
+        linked.refs.optimize(&every(Effort::Full), &linked.context()).unwrap();
         assert_eq!(linked.refs.read(b"refs/bisect/bad"), Ok(Some(Target::Oid(two))));
         assert!(pair.xgit.root().join(".git/worktrees/linked/refs/bisect/bad").exists());
         pair.xgit.git(&["refs", "verify", "--strict"]);
@@ -267,8 +271,8 @@ fn packing_starts_when_there_are_enough_loose_refs() {
         pair.update(&updates);
         pair.upstream.git(&["pack-refs", "--auto", "--all"]);
         let xgit = pair.xgit.open();
-        assert_eq!(xgit.refs.needs_optimizing(Effort::Auto, &xgit.context()), Ok(count == 1));
-        xgit.refs.optimize(Effort::Auto, &xgit.context()).unwrap();
+        assert_eq!(xgit.refs.needs_optimizing(&every(Effort::Auto), &xgit.context()), Ok(count == 1));
+        xgit.refs.optimize(&every(Effort::Auto), &xgit.context()).unwrap();
         pair.check("pack-refs --auto");
     }
 }
@@ -316,7 +320,7 @@ fn writers_and_packers_do_not_disturb_each_other() {
         while !writers.iter().all(|writer| writer.is_finished()) {
             let xgit = world.open();
             // A ref that goes away in between is reported, as upstream does, and stays away.
-            xgit.refs.optimize(Effort::Full, &xgit.context()).unwrap();
+            xgit.refs.optimize(&every(Effort::Full), &xgit.context()).unwrap();
             world.git(&["pack-refs", "--all"]);
         }
     });

@@ -20,6 +20,7 @@ use crate::oid::{HashKind, Oid};
 use crate::permissions::Sharing;
 use crate::reflog::Reflog;
 use crate::repo::create_directory;
+use crate::wildmatch::{self, Flags};
 use crate::{Error, Result};
 
 use super::name::{self, Owner};
@@ -28,7 +29,7 @@ use super::transaction::{
     Change, LogPolicy, NewValue, OldValue, PreparedTransaction, RefUpdate, Rejected, SymbolicPolicy,
     TransactionFailure, UpdateContext, check, check_available, permit,
 };
-use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Stored, Target};
+use super::{Backend, Duplication, Effort, OptimizeOptions, Original, Peeled, ReflogExpiry, Stored, Target};
 use update::{Purpose, Settings, reason};
 
 /// Creates the empty ref storage of a new repository.
@@ -52,8 +53,16 @@ struct Raw {
 pub(super) struct Files {
     git_dir: PathBuf,
     common_dir: PathBuf,
+    /// How upstream names those directories in messages, when they are not relocated.
+    shown: Option<Shown>,
     hash: HashKind,
     packed: RefCell<Option<(Stamp, Rc<PackedRefs>)>>,
+}
+
+#[derive(Clone, Debug)]
+struct Shown {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
 }
 
 /// Tells whether `packed-refs` was replaced since it was read.
@@ -76,8 +85,29 @@ pub(super) fn is_missing(error: &io::Error) -> bool {
 }
 
 impl Files {
-    pub fn new(git_dir: PathBuf, common_dir: PathBuf, hash: HashKind) -> Self {
-        Self { git_dir, common_dir, hash, packed: RefCell::default() }
+    pub fn new(git_dir: PathBuf, common_dir: PathBuf, hash: HashKind, shown: Option<(PathBuf, PathBuf)>) -> Self {
+        let shown = shown.map(|(git_dir, common_dir)| Shown { git_dir, common_dir });
+        Self { git_dir, common_dir, shown, hash, packed: RefCell::default() }
+    }
+
+    /// The path of a ref as a message names it: the way the repository was found, not
+    /// the absolute directory, unless the ref store is relocated.
+    fn shown_path(&self, below: &str, name: &[u8]) -> PathBuf {
+        let Some(shown) = &self.shown else { return self.path(below, name) };
+        let (root, name) = match name::owner(name) {
+            Owner::Current => (&shown.git_dir, name),
+            Owner::Shared => (&shown.common_dir, name),
+            Owner::Main { name } => (&shown.common_dir, name),
+            Owner::Linked { id, name } => {
+                (&shown.common_dir.join("worktrees").join(OsStr::from_bytes(id)), name)
+            }
+        };
+        let mut path = if root == Path::new(".") { PathBuf::new() } else { root.to_owned() };
+        if !below.is_empty() {
+            path.push(below);
+        }
+        path.push(OsStr::from_bytes(name));
+        path
     }
 
     fn path(&self, below: &str, name: &[u8]) -> PathBuf {
@@ -231,10 +261,13 @@ impl Files {
     }
 
     /// The loose refs that `packed-refs` can hold, with their ids. Upstream `should_pack_ref`.
-    fn packable(&self, context: &UpdateContext<'_>) -> Result<Vec<(Vec<u8>, Oid)>> {
+    fn packable(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<Vec<(Vec<u8>, Oid)>> {
         let mut loose = Vec::new();
         self.list_loose(b"refs/", b"refs/", &mut loose)?;
         loose.sort_by(|a, b| a.name.cmp(&b.name));
+        let matches = |patterns: &[&[u8]], name: &[u8]| {
+            patterns.iter().any(|pattern| wildmatch::matches(pattern, name, Flags::default()))
+        };
         let mut found = Vec::new();
         for Stored { name, target, .. } in loose {
             let Target::Oid(oid) = target else { continue };
@@ -242,6 +275,9 @@ impl Files {
                 continue;
             }
             if context.odb.exists(&oid)? {
+                if matches(options.excludes, &name) || !matches(options.includes, &name) {
+                    continue;
+                }
                 found.push((name, oid));
             } else {
                 context.odb.notices().error([&name[..], b" does not point to a valid object!"].concat());
@@ -390,14 +426,14 @@ impl Backend for Files {
     }
 
     /// Moves loose refs to `packed-refs`. Upstream `files_optimize`.
-    fn optimize(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<()> {
-        if !self.needs_optimizing(effort, context)? {
+    fn optimize(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<()> {
+        if !self.needs_optimizing(options, context)? {
             return Ok(());
         }
         permit(context)?;
         let settings = Settings::load(context)?;
         let (lock, packed) = self.lock_packed(&settings)?;
-        let refs = self.packable(context)?;
+        let refs = self.packable(options, context)?;
         let mut changes = BTreeMap::new();
         for (name, oid) in &refs {
             let update = RefUpdate {
@@ -420,6 +456,9 @@ impl Backend for Files {
         })?;
         drop(lock);
 
+        if !options.prune {
+            return Ok(());
+        }
         // Only refs that nobody changed since then lose their loose file.
         for (name, oid) in refs.into_iter().rev() {
             let change = Change {
@@ -438,8 +477,8 @@ impl Backend for Files {
         Ok(())
     }
 
-    fn needs_optimizing(&self, effort: Effort, context: &UpdateContext<'_>) -> Result<bool> {
-        if effort == Effort::Full {
+    fn needs_optimizing(&self, options: &OptimizeOptions<'_>, context: &UpdateContext<'_>) -> Result<bool> {
+        if options.effort == Effort::Full {
             return Ok(true);
         }
         let path = self.common_dir.join("packed-refs");
@@ -448,7 +487,7 @@ impl Backend for Files {
             Err(e) if e.kind() == ErrorKind::NotFound => 0,
             Err(_) => return Err(Error::fatal("cannot determine packed-refs size")),
         };
-        Ok(self.packable(context)?.len() >= packing_limit(size))
+        Ok(self.packable(options, context)?.len() >= packing_limit(size))
     }
 }
 

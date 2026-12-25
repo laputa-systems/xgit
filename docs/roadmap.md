@@ -25,6 +25,9 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 - Streaming of blobs that do not fit in memory, and index-pack when it compares a large blob with the copy it has.
 - Fetching a missing object from the promisor remote (t5616 35 and 36, and t5702 from case 37 on). It needs `fetch`.
 - `init --separate-git-dir` for a repository with linked worktrees (t0001 44-47). It needs `worktree`.
+- Parallel checkout: `checkout--worker` speaks the worker protocol, but nothing enqueues work yet. `unpack_trees`/`read-tree` check out sequentially, so a submodule checkout starts no workers (t2080 8).
+- `fast-import` writes objects without upstream's delta window: `store_object` deltas each object against the previous one of its type up to `--depth`, and xgit writes full objects, so trees take 11.82 MiB where upstream takes 278 KiB in t1901's repository. `--depth` is accepted and unused.
+- `ls-remote` refuses transports that wait on `http`, `bundle` and `transport-helper`, namespaced local listing, and starting another Git as `--upload-pack`; the cases that call them are in its debt rows.
 - A bare `git`, aliases, and `help`. Routed runs send them to upstream, so only `make pure` shows them.
 
 **Small known differences** that no case shows. Fix one when you are in the file:
