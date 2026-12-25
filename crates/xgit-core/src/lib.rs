@@ -56,6 +56,7 @@ pub mod refs;
 pub mod refname;
 pub mod reftable;
 pub mod regex;
+pub mod replace;
 pub mod repo;
 pub mod repository;
 pub mod run_command;
