@@ -122,9 +122,7 @@ fn execute(
         None
     } else {
         let path = Index::path(repository, &context.environment, context.directory()?);
-        let index = Index::read(&path, odb.hash(), odb.notices())
-            .map_err(|_| Error::fatal("index file corrupt"))?;
-        Some(index)
+        Some(Index::read(&path, odb.hash(), odb.notices())?)
     };
     let quote_path = repository.config.flag("core.quotepath")?.unwrap_or(true);
     let worktree = Worktree::open(repository, &context.environment, odb)?;
