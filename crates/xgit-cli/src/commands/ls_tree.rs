@@ -11,6 +11,7 @@ use xgit_core::number;
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{self, Answer, ObjectNames};
 use xgit_core::odb::Odb;
+use xgit_core::path::relative_path;
 use xgit_core::pathspec::{self, Magic, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::quote;
 use xgit_core::refs::Refs;
@@ -417,7 +418,7 @@ impl Show<'_> {
                 continue;
             }
             if rest.starts_with(b"(path)") {
-                let display = relative_path(path, self.prefix);
+                let display = relative_path(path, self.prefix.unwrap_or_default());
                 if self.null_termination {
                     out.extend_from_slice(&display);
                 } else {
@@ -510,92 +511,9 @@ fn abbreviate(odb: &Odb, oid: &xgit_core::oid::Oid, abbrev: i64) -> Result<Vec<u
     Ok(full.as_bytes()[..len.min(full.len())].to_vec())
 }
 
-/// Upstream `relative_path`: `in` relative to `prefix`.
-fn relative_path(input: &[u8], prefix: Option<&[u8]>) -> Vec<u8> {
-    let prefix = prefix.unwrap_or_default();
-    if input.is_empty() {
-        return b"./".to_vec();
-    }
-    if prefix.is_empty() {
-        return input.to_vec();
-    }
-    if (input.first() == Some(&b'/')) != (prefix.first() == Some(&b'/')) {
-        return input.to_vec();
-    }
-    let in_len = input.len();
-    let prefix_len = prefix.len();
-    let mut in_off = 0usize;
-    let mut prefix_off = 0usize;
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < prefix_len && j < in_len && prefix[i] == input[j] {
-        if prefix[i] == b'/' {
-            while i < prefix_len && prefix[i] == b'/' {
-                i += 1;
-            }
-            while j < in_len && input[j] == b'/' {
-                j += 1;
-            }
-            prefix_off = i;
-            in_off = j;
-        } else {
-            i += 1;
-            j += 1;
-        }
-    }
-    if i >= prefix_len && prefix_off < prefix_len {
-        if j >= in_len {
-            in_off = in_len;
-        } else if input[j] == b'/' {
-            while j < in_len && input[j] == b'/' {
-                j += 1;
-            }
-            in_off = j;
-        } else {
-            i = prefix_off;
-        }
-    } else if j >= in_len && in_off < in_len && prefix.get(i) == Some(&b'/') {
-        while i < prefix_len && prefix[i] == b'/' {
-            i += 1;
-        }
-        in_off = in_len;
-    }
-    if i >= prefix_len {
-        if in_off >= in_len {
-            return b"./".to_vec();
-        }
-        return input[in_off..].to_vec();
-    }
-    let mut out = Vec::new();
-    while i < prefix_len {
-        if prefix[i] == b'/' {
-            out.extend_from_slice(b"../");
-            while i < prefix_len && prefix[i] == b'/' {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    if prefix.last() != Some(&b'/') {
-        out.extend_from_slice(b"../");
-    }
-    out.extend_from_slice(&input[in_off..]);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn relative_paths_match_upstream() {
-        assert_eq!(relative_path(b"a/b", None), b"a/b");
-        assert_eq!(relative_path(b"path0/a", Some(b"path0/")), b"a");
-        assert_eq!(relative_path(b"a[a]/three", Some(b"aa/")), b"../a[a]/three");
-        assert_eq!(relative_path(b"path0", Some(b"path0/")), b"./");
-        assert_eq!(relative_path(b"", None), b"./");
-    }
 
     #[test]
     fn literals_and_hex_expand() {

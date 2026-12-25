@@ -9,8 +9,10 @@ use xgit_core::environment::Environment;
 use xgit_core::error::message;
 use xgit_core::fsck_object;
 use xgit_core::loose;
+use xgit_core::number::{Radix, strtoul};
 use xgit_core::odb::Odb;
 use xgit_core::pack::unpack::{self, UnpackOptions};
+use xgit_core::pack;
 use xgit_core::refs::Refs;
 use xgit_core::{Error, Result};
 
@@ -46,10 +48,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                     strict = true;
                     fsck.set_msg_types(list)?;
                 } else if let Some(value) = arg.strip_prefix(b"--pack_header=") {
-                    start = pack_header(value)
+                    start = pack::header_from_option(value)
                         .ok_or_else(|| Error::fatal(message([&"bad --pack_header: " as _, &value as _])))?;
                 } else if let Some(value) = arg.strip_prefix(b"--max-input-size=") {
-                    let (limit, _) = decimal_strtoul(value);
+                    let (limit, _) = strtoul(value, Radix::Decimal);
                     max_input_size = (limit != 0).then_some(limit);
                 } else {
                     return Err(usage(USAGE));
@@ -91,36 +93,4 @@ fn alloc_limit(environment: &Environment) -> Result<Option<u64>> {
         .filter(|value| *value >= 0)
         .ok_or_else(|| Error::fatal("failed to parse GIT_ALLOC_LIMIT"))?;
     Ok((value != 0).then_some(value as u64))
-}
-
-/// Upstream `parse_pack_header_option`: `PACK`, then two decimal numbers separated by a comma.
-fn pack_header(value: &[u8]) -> Option<Vec<u8>> {
-    let (version, rest) = decimal_strtoul(value);
-    let (count, rest) = decimal_strtoul(rest.strip_prefix(b",")?);
-    if !rest.is_empty() {
-        return None;
-    }
-    let numbers = [(version as u32).to_be_bytes(), (count as u32).to_be_bytes()].concat();
-    Some([&b"PACK"[..], &numbers].concat())
-}
-
-/// C `strtoul` in base 10: the value, and the text from where parsing stopped.
-fn decimal_strtoul(text: &[u8]) -> (u64, &[u8]) {
-    let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
-    let start = text.iter().position(|byte| !blank(byte)).unwrap_or(text.len());
-    let (negative, unsigned) = match &text[start..] {
-        [b'-', rest @ ..] => (true, rest),
-        [b'+', rest @ ..] => (false, rest),
-        rest => (false, rest),
-    };
-    let digits = unsigned.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    if digits == 0 {
-        return (0, text);
-    }
-    let (digits, rest) = unsigned.split_at(digits);
-    let value = digits.iter().try_fold(0_u64, |value, byte| {
-        value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))
-    });
-    let value = value.map_or(u64::MAX, |value| if negative { value.wrapping_neg() } else { value });
-    (value, rest)
 }

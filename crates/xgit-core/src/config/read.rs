@@ -11,7 +11,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::number::skip_blanks;
+use crate::number::{Radix, strtoul};
 use crate::ctype::is_space;
 use super::parse::{Item, Stop, parse};
 use super::paths::{self, Denied, Home};
@@ -573,26 +573,8 @@ fn forbid_remote_url(entry: &Entry) -> Result<()> {
 
 /// C `strtoul` when it consumes the whole text. No text at all is zero.
 fn unsigned_long(text: &[u8]) -> Option<u64> {
-    if text.is_empty() {
-        return Some(0);
-    }
-    let text = skip_blanks(text);
-    let (negative, digits) = match text.first()? {
-        b'-' => (true, &text[1..]),
-        b'+' => (false, &text[1..]),
-        _ => (false, text),
-    };
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let value = digits.iter().try_fold(0_u64, |value, digit| {
-        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
-    });
-    Some(match value {
-        Some(value) if negative => value.wrapping_neg(),
-        Some(value) => value,
-        None => u64::MAX,
-    })
+    let (value, rest) = strtoul(text, Radix::Decimal);
+    rest.is_empty().then_some(value)
 }
 
 enum Parameter {

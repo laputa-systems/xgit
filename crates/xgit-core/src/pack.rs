@@ -16,6 +16,7 @@ use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::{errno_text, message};
+use crate::number::{Radix, strtoul};
 use crate::object::ObjectKind;
 use crate::odb::{Info, Notices, Object, ReadError, Storage};
 use crate::oid::{HashKind, Oid};
@@ -48,6 +49,15 @@ pub struct Entry {
     pub size: u64,
     /// The offset of the compressed data in the pack.
     pub data: u64,
+}
+
+/// The first bytes of a pack from the `<version>,<objects>` that `--pack_header=` gives.
+/// Upstream `parse_pack_header_option`.
+pub fn header_from_option(value: &[u8]) -> Option<Vec<u8>> {
+    let (version, rest) = strtoul(value, Radix::Decimal);
+    let (objects, rest) = strtoul(rest.strip_prefix(b",")?, Radix::Decimal);
+    let numbers = [version as u32, objects as u32].map(u32::to_be_bytes).concat();
+    rest.is_empty().then(|| [&b"PACK"[..], &numbers].concat())
 }
 
 /// Decodes the entry header in `bytes`, which starts at `offset` in the pack.

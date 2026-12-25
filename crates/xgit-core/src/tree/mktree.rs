@@ -1,6 +1,6 @@
 //! Building tree objects from non-recursive `ls-tree` text, as `git mktree` does.
 
-use crate::number;
+use crate::number::{Radix, strtoul};
 use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::Oid;
@@ -52,45 +52,9 @@ fn fatal(parts: &[&[u8]]) -> Error {
 
 /// One `strtoul(text, &end, 8)` conversion, returning `(value as unsigned, end)`.
 fn parse_octal_prefix(bytes: &[u8]) -> Option<(u32, usize)> {
-    let mut at = bytes.len() - number::skip_blanks(bytes).len();
-    let mut negative = false;
-    match bytes.get(at).copied() {
-        Some(b'+') => at += 1,
-        Some(b'-') => {
-            negative = true;
-            at += 1;
-        }
-        _ => {}
-    }
-    let digits_start = at;
-    let mut magnitude = 0_u64;
-    let mut overflow = false;
-    while let Some(&byte) = bytes.get(at) {
-        if !(b'0'..=b'7').contains(&byte) {
-            break;
-        }
-        if !overflow {
-            match magnitude.checked_mul(8).and_then(|value| value.checked_add(u64::from(byte - b'0'))) {
-                Some(value) => magnitude = value,
-                None => {
-                    overflow = true;
-                    magnitude = u64::MAX;
-                }
-            }
-        }
-        at += 1;
-    }
-    if at == digits_start {
-        return None;
-    }
-    let value = if overflow {
-        u64::MAX
-    } else if negative {
-        0_u64.wrapping_sub(magnitude)
-    } else {
-        magnitude
-    };
-    Some((value as u32, at))
+    let (value, rest) = strtoul(bytes, Radix::Octal);
+    let end = bytes.len() - rest.len();
+    (end > 0).then_some((value as u32, end))
 }
 
 /// Decodes one `mode SP type SP oid TAB name` line, checks the entry and its object, and

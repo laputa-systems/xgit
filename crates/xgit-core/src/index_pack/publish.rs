@@ -1,9 +1,7 @@
 //! Temporary files and the final names that they get when everything is known to be good.
 
-use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -14,6 +12,7 @@ use crate::interrupt::{create_temporary, finish_temporary};
 use crate::loose::{Existing, Named, Placement};
 use crate::odb::{Notices, Odb};
 use crate::oid::Oid;
+use crate::tempfile::random_suffix;
 use crate::{Error, Result};
 
 const READ_ONLY: u32 = 0o444;
@@ -227,15 +226,4 @@ pub(super) fn write_note(
             .map_err(|error| Error::fatal(format!("write error: {}", errno_text(&error))))?;
     }
     Ok(Some(note))
-}
-
-fn random_suffix() -> String {
-    const LETTERS: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut value = RandomState::new().build_hasher().finish();
-    let mut suffix = String::new();
-    for _ in 0..6 {
-        suffix.push(char::from(LETTERS[(value % 62) as usize]));
-        value /= 62;
-    }
-    suffix
 }

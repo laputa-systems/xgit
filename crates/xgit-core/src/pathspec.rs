@@ -5,12 +5,12 @@
 //! caller rather than the process environment.
 
 use std::cmp::Ordering;
-use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::environment::Environment;
 use crate::number::leading_decimal;
+use crate::path::prefix_path_gently;
 use crate::tree::Mode;
 use crate::wildmatch::{self, Flags as WildFlags};
 use crate::{Error, Result};
@@ -814,154 +814,6 @@ fn outside_repository(
     text.extend_from_slice(hint_bytes);
     text.push(b'\'');
     Error::Fatal(text)
-}
-
-/// Upstream `prefix_path_gently`: returns the normalized path and remaining prefix length.
-fn prefix_path_gently(
-    prefix: &[u8],
-    prefix_len: usize,
-    path: &[u8],
-    work_tree: Option<&Path>,
-) -> Option<(Vec<u8>, usize)> {
-    if path.first() == Some(&b'/') {
-        let mut remaining = 0usize;
-        let sanitized = normalize_path_copy(path, &mut remaining)?;
-        let inside = abspath_part_inside_repo(&sanitized, work_tree)?;
-        Some((inside, 0))
-    } else {
-        let mut combined = Vec::with_capacity(prefix_len + path.len());
-        combined.extend_from_slice(prefix.get(..prefix_len).unwrap_or(prefix));
-        combined.extend_from_slice(path);
-        let mut remaining = prefix_len;
-        let sanitized = normalize_path_copy(&combined, &mut remaining)?;
-        Some((sanitized, remaining))
-    }
-}
-
-/// Upstream `normalize_path_copy_len`: collapses `.`, `..`, and repeated slashes. The
-/// `remaining_prefix` tracks how much of the initial worktree prefix is still present.
-fn normalize_path_copy(src: &[u8], remaining_prefix: &mut usize) -> Option<Vec<u8>> {
-    let mut dst = Vec::with_capacity(src.len());
-    let first = usize::from(src.first() == Some(&b'/'));
-    dst.extend_from_slice(&src[..first]);
-    let dst0 = dst.len();
-
-    let mut index = first;
-    while src.get(index) == Some(&b'/') {
-        index += 1;
-    }
-    loop {
-        let mut current = src.get(index).copied().unwrap_or(0);
-        if current == b'.' {
-            let next = src.get(index + 1).copied().unwrap_or(0);
-            if next == 0 {
-                index += 1;
-            } else if next == b'/' {
-                index += 2;
-                while src.get(index) == Some(&b'/') {
-                    index += 1;
-                }
-                continue;
-            } else if next == b'.' {
-                let third = src.get(index + 2).copied().unwrap_or(0);
-                if third == 0 {
-                    index += 2;
-                    up_one(&mut dst, dst0, remaining_prefix)?;
-                    continue;
-                } else if third == b'/' {
-                    index += 3;
-                    while src.get(index) == Some(&b'/') {
-                        index += 1;
-                    }
-                    up_one(&mut dst, dst0, remaining_prefix)?;
-                    continue;
-                }
-            }
-        }
-        loop {
-            current = src.get(index).copied().unwrap_or(0);
-            index += 1;
-            if current == 0 || current == b'/' {
-                break;
-            }
-            dst.push(current);
-        }
-        if current == b'/' {
-            dst.push(b'/');
-            let mut next = src.get(index).copied().unwrap_or(0);
-            index += 1;
-            while next == b'/' {
-                next = src.get(index).copied().unwrap_or(0);
-                index += 1;
-            }
-            index = index.saturating_sub(1);
-            continue;
-        }
-        if current == 0 {
-            break;
-        }
-    }
-    Some(dst)
-}
-
-fn up_one(dst: &mut Vec<u8>, dst0: usize, remaining_prefix: &mut usize) -> Option<()> {
-    dst.pop()?;
-    if dst.len() <= dst0 {
-        return None;
-    }
-    while dst.len() > dst0 && dst.last() != Some(&b'/') {
-        dst.pop();
-    }
-    let left = dst.len().saturating_sub(dst0);
-    if *remaining_prefix > left {
-        *remaining_prefix = left;
-    }
-    Some(())
-}
-
-/// Removes `work_tree` from an absolute normalized path when it lies inside it.
-fn abspath_part_inside_repo(path: &[u8], work_tree: Option<&Path>) -> Option<Vec<u8>> {
-    let work_tree = work_tree?;
-    let root = work_tree.as_os_str().as_bytes();
-    if root.len() <= path.len() && path.starts_with(root) {
-        let tail = &path[root.len()..];
-        if tail.first() == Some(&b'/') {
-            return Some(tail[1..].to_vec());
-        }
-        if root.last() == Some(&b'/') || tail.is_empty() {
-            return Some(tail.to_vec());
-        }
-    }
-    let first = usize::from(path.first() == Some(&b'/'));
-    let mut index = first;
-    while index < path.len() {
-        if path[index] == b'/' && index > first {
-            let prefix = OsStr::from_bytes(&path[..index]);
-            if let Ok(resolved) = std::fs::canonicalize(Path::new(prefix))
-                && resolved.as_os_str().as_bytes() == root
-            {
-                return Some(path[index + 1..].to_vec());
-            }
-        }
-        index += 1;
-    }
-    if let Ok(resolved) = std::fs::canonicalize(Path::new(OsStr::from_bytes(path)))
-        && (resolved.as_os_str().as_bytes() == root
-            || work_tree == resolved
-            || canonical_bytes(work_tree).as_deref() == Some(resolved.as_os_str().as_bytes()))
-    {
-        return Some(Vec::new());
-    }
-    if canonical_bytes(work_tree).as_deref() == Some(root) && path == root {
-        return Some(Vec::new());
-    }
-    None
-}
-
-fn canonical_bytes(path: &Path) -> Option<Vec<u8>> {
-    std::fs::canonicalize(path)
-        .ok()
-        .map(|resolved| resolved.as_os_str().as_bytes().to_vec())
 }
 
 const GLOB_SPECIAL: &[u8] = b"*?[\\";

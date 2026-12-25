@@ -5,18 +5,16 @@
 //! `wrapper.c`.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use xgit_core::error::errno_text;
-use xgit_core::interrupt::create_temporary;
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{Answer, ObjectNames, Options};
 use xgit_core::odb::{Odb, ReadError};
 use xgit_core::refs::Refs;
+use xgit_core::tempfile;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -24,10 +22,7 @@ use crate::options::{usage, usage_if_asked};
 
 const USAGE: &str = "git unpack-file <blob>";
 
-const TEMPLATE: &[u8] = b".merge_file_XXXXXX";
-const X_COUNT: usize = 6;
-const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-const MAX_ATTEMPTS: usize = 16384;
+const PREFIX: &[u8] = b".merge_file_";
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     usage_if_asked(arguments, USAGE)?;
@@ -92,55 +87,15 @@ fn not_a_name(name: &[u8]) -> Error {
 }
 
 fn create_temp_file(data: &[u8], directory: &Path) -> Result<Vec<u8>> {
-    for attempt in 0..MAX_ATTEMPTS {
-        let candidate = with_suffix(TEMPLATE, random_u64()?);
-        let path = PathBuf::from(os_str(&candidate));
-        let opened = create_temporary(&path, || {
-            OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)
-        });
-        match opened {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(data) {
-                    let mut message = b"unable to write temp-file: ".to_vec();
-                    message.extend_from_slice(errno_text(&error).as_bytes());
-                    return Err(Error::Fatal(message));
-                }
-                return Ok(candidate);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if attempt + 1 == MAX_ATTEMPTS {
-                    return Err(create_error(directory, TEMPLATE, &error));
-                }
-            }
-            Err(error) => return Err(create_error(directory, &candidate, &error)),
-        }
-    }
-    Err(Error::fatal("unable to create temporary file"))
+    let (name, mut file) = tempfile::create(PREFIX).map_err(|error| create_error(directory, &error))?;
+    file.write_all(data).map_err(|error| {
+        Error::Fatal([b"unable to write temp-file: ", errno_text(&error).as_bytes()].concat())
+    })?;
+    Ok(name)
 }
 
-fn with_suffix(template: &[u8], mut value: u64) -> Vec<u8> {
-    let mut candidate = template.to_vec();
-    let count = LETTERS.len() as u64;
-    for slot in &mut candidate[template.len() - X_COUNT..] {
-        *slot = LETTERS[(value % count) as usize];
-        value /= count;
-    }
-    candidate
-}
-
-fn random_u64() -> Result<u64> {
-    let mut bytes = [0u8; 8];
-    let read = File::open("/dev/urandom").and_then(|mut source| source.read_exact(&mut bytes));
-    if let Err(error) = read {
-        let mut message = b"unable to get random bytes for temporary file: ".to_vec();
-        message.extend_from_slice(errno_text(&error).as_bytes());
-        return Err(Error::Fatal(message));
-    }
-    Ok(u64::from_ne_bytes(bytes))
-}
-
-fn create_error(directory: &Path, path: &[u8], error: &io::Error) -> Error {
-    let absolute = absolute_path(directory, path);
+fn create_error(directory: &Path, error: &io::Error) -> Error {
+    let absolute = absolute_path(directory, &[PREFIX, b"XXXXXX"].concat());
     let mut message = b"Unable to create temporary file '".to_vec();
     message.extend_from_slice(&absolute);
     message.extend_from_slice(b"': ");
@@ -160,24 +115,9 @@ fn absolute_path(directory: &Path, path: &[u8]) -> Vec<u8> {
     absolute
 }
 
-fn os_str(bytes: &[u8]) -> &std::ffi::OsStr {
-    std::ffi::OsStr::from_bytes(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn suffix_keeps_the_template_and_fills_six_letters_or_digits() {
-        let first = with_suffix(TEMPLATE, 0);
-        assert_eq!(first.len(), TEMPLATE.len());
-        assert_eq!(&first[..TEMPLATE.len() - X_COUNT], &TEMPLATE[..TEMPLATE.len() - X_COUNT]);
-        assert!(first[TEMPLATE.len() - X_COUNT..].iter().all(|byte| LETTERS.contains(byte)));
-        let second = with_suffix(TEMPLATE, u64::MAX);
-        assert_eq!(second.len(), TEMPLATE.len());
-        assert_ne!(first, second);
-    }
 
     #[test]
     fn absolute_paths_prepend_the_working_directory_unless_already_absolute() {

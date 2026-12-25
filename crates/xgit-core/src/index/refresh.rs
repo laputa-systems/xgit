@@ -1,8 +1,9 @@
+use std::fs::Metadata;
 use std::io::ErrorKind;
 
 use super::stat::Changes;
 use super::worktree::Trust;
-use super::{Entry, Index, Stage, Stat, Worktree};
+use super::{Entry, Index, Settings, Stage, Stat, Worktree};
 use crate::Result;
 use crate::tree::Mode;
 
@@ -76,6 +77,17 @@ impl Index {
             }
         }
         Ok(stale)
+    }
+
+    /// Takes the status data of a file just written from `entry`. Upstream
+    /// `update_ce_after_write`.
+    pub fn record_written(&mut self, entry: &Entry, meta: &Metadata, settings: &Settings) {
+        let Ok(at) = self.position(&entry.path, entry.stage) else { return };
+        let entry = &mut self.entries[at];
+        entry.stat = Stat::from_metadata(meta);
+        entry.assume_valid |= settings.assume_unchanged;
+        entry.uptodate = meta.is_file();
+        self.changed = true;
     }
 
     /// Upstream `refresh_cache_ent`.

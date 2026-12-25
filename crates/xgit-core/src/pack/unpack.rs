@@ -673,10 +673,11 @@ impl Unpacker<'_> {
                 }
             }
             ObjectKind::Tag => {
-                if let Err(problem) = Tag::parse(&oid, &data) {
-                    if let Error::Fatal(text) = problem {
-                        self.report_error(&text)?;
-                    }
+                let parsed = Tag::parse(&oid, &data);
+                if let Err(Error::Fatal(text)) = &parsed {
+                    self.report_error(text)?;
+                }
+                if !matches!(parsed, Ok(Some(_))) {
                     return Err(Error::fatal("invalid tag"));
                 }
             }
@@ -816,7 +817,9 @@ impl Unpacker<'_> {
             }
             ObjectKind::Tag => {
                 let tag = Tag::parse(oid, data)
-                    .map_err(|_| Error::fatal(format!("Error on reachable objects of {root}")))?;
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| Error::fatal(format!("Error on reachable objects of {root}")))?;
                 self.walk_reference(&tag.target, None, Some(tag.kind), root)
             }
         }

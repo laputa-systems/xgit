@@ -7,12 +7,13 @@ use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
-use xgit_core::number;
 use xgit_core::config::Config;
 use xgit_core::error::{errno_text, message};
 use xgit_core::fsck_object;
 use xgit_core::index_pack::{self, Checks, Display, Listing, Options, Purpose, Settings, Source, Thin};
+use xgit_core::number::{Radix, strtoul};
 use xgit_core::oid::HashKind;
+use xgit_core::pack;
 use xgit_core::packidx::{IndexOptions, Version};
 use xgit_core::{Error, Result};
 
@@ -160,7 +161,7 @@ impl Request {
                 return Err(usage(USAGE));
             }
         } else if let Some(value) = arg.strip_prefix(b"--pack_header=") {
-            self.start = pack_header(value).ok_or_else(|| bad("--pack_header: ", value))?;
+            self.start = pack::header_from_option(value).ok_or_else(|| bad("--pack_header: ", value))?;
         } else if let Some(value) = arg.strip_prefix(b"--index-version=") {
             let (version, mut rest) = strtoul(value, Radix::Decimal);
             self.format.version = index_version(version as u32).ok_or_else(|| bad("", arg))?;
@@ -270,71 +271,5 @@ fn optional_value<'a>(arg: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     match arg.strip_prefix(name)? {
         [] => Some(b""),
         rest => rest.strip_prefix(b"="),
-    }
-}
-
-/// The first bytes of a pack from `<version>,<objects>`.
-fn pack_header(value: &[u8]) -> Option<Vec<u8>> {
-    let (version, rest) = strtoul(value, Radix::Decimal);
-    let (objects, rest) = strtoul(rest.strip_prefix(b",")?, Radix::Decimal);
-    let numbers = [version as u32, objects as u32].map(u32::to_be_bytes).concat();
-    rest.is_empty().then(|| [&b"PACK"[..], &numbers].concat())
-}
-
-#[derive(Clone, Copy)]
-enum Radix {
-    Decimal,
-    /// By a prefix: `0x` or `0`.
-    Detect,
-}
-
-/// C `strtoul`: the number and what follows it, or 0 and the whole text without a number.
-fn strtoul(text: &[u8], radix: Radix) -> (u64, &[u8]) {
-    let (negative, unsigned) = match number::skip_blanks(text) {
-        [b'-', rest @ ..] => (true, rest),
-        [b'+', rest @ ..] => (false, rest),
-        rest => (false, rest),
-    };
-    let (radix, digits) = match (radix, unsigned) {
-        (Radix::Detect, [b'0', b'x' | b'X', digit, ..]) if digit.is_ascii_hexdigit() => (16, &unsigned[2..]),
-        (Radix::Detect, [b'0', ..]) => (8, unsigned),
-        _ => (10, unsigned),
-    };
-    let digit = |byte: &u8| char::from(*byte).to_digit(radix);
-    let length = digits.iter().position(|byte| digit(byte).is_none()).unwrap_or(digits.len());
-    if length == 0 {
-        return (0, text);
-    }
-    let (digits, rest) = digits.split_at(length);
-    let value = digits.iter().filter_map(digit).try_fold(0_u64, |value, digit| {
-        value.checked_mul(radix.into())?.checked_add(digit.into())
-    });
-    let value = value.map_or(u64::MAX, |value| if negative { value.wrapping_neg() } else { value });
-    (value, rest)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strtoul_reads_like_c() {
-        let auto = |text: &'static str| strtoul(text.as_bytes(), Radix::Detect);
-        assert_eq!(auto("12"), (12, &b""[..]));
-        assert_eq!(auto(" +0x1Fg"), (31, &b"g"[..]));
-        assert_eq!(auto("0x"), (0, &b"x"[..]));
-        assert_eq!(auto("017"), (15, &b""[..]));
-        assert_eq!(auto("-1"), (u64::MAX, &b""[..]));
-        assert_eq!(auto("99999999999999999999"), (u64::MAX, &b""[..]));
-        assert_eq!(auto("x"), (0, &b"x"[..]));
-        assert_eq!(strtoul(b"0x10", Radix::Decimal), (0, &b"x10"[..]));
-    }
-
-    #[test]
-    fn pack_headers_need_two_numbers() {
-        assert_eq!(pack_header(b"2,3").unwrap(), b"PACK\0\0\0\x02\0\0\0\x03");
-        for bad in ["2", "2,3x", "x,3", ""] {
-            assert_eq!(pack_header(bad.as_bytes()), None, "{bad}");
-        }
     }
 }

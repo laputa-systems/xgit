@@ -359,3 +359,11 @@ fn inflate_problems_read_like_upstream() {
     assert!(message.starts_with(b"inflate: data stream error ("));
     assert_eq!(failure(&[0x78]), Error::failed("inflate: stream ends too early"));
 }
+
+#[test]
+fn a_header_from_an_option_needs_two_numbers() {
+    assert_eq!(header_from_option(b"2,3").unwrap(), b"PACK\0\0\0\x02\0\0\0\x03");
+    for bad in ["2", "2,3x", "x,3", ""] {
+        assert_eq!(header_from_option(bad.as_bytes()), None, "{bad}");
+    }
+}

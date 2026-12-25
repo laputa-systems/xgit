@@ -15,6 +15,7 @@ use xgit_core::index::{
 use xgit_core::lockfile::Lock;
 use xgit_core::odb::{Notice, Notices, Odb};
 use xgit_core::oid::{HashKind, Oid};
+use xgit_core::path;
 use xgit_core::pathspec::{Global, Magic, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::quote;
 use xgit_core::refs::{Refs, Resolution};
@@ -150,14 +151,15 @@ fn update(
     refuse_missing_features(SYNTAX.steps(&context.environment, arguments)?, odb.hash())?;
     let worktree = Worktree::open(repository, &context.environment, odb)?;
     // The worktree has already warned about the settings that both read.
-    let policy = WritePolicy::load(repository, &context.environment, &Notices::default())?;
+    let prefix = repository.prefix(context.directory()?).unwrap_or_default();
+    let policy = WritePolicy::load(repository, &context.environment, &prefix, &Notices::default())?;
     let path = Index::path(repository, &context.environment, context.directory()?);
     // A held lock matters only if there is something to write, but then the index that was read
     // may be out of date, so the lock is not tried again.
     let lock = Lock::acquire(&path, policy.lock_options());
     let mut index = Index::read(&path, odb.hash(), odb.notices())?;
+    index.mark_skip_worktree_updated();
     policy.prepare(&mut index)?;
-    let prefix = repository.prefix(context.directory()?).unwrap_or_default();
     let mut command = Command {
         context,
         repository,
@@ -380,25 +382,6 @@ impl Command<'_, '_> {
         }
     }
 
-    /// The path that an argument names from the root of the worktree. Upstream `prefix_path`.
-    fn prefix_path(&self, argument: &[u8]) -> Result<Vec<u8>> {
-        if argument.is_empty() {
-            return Ok(self.prefix.clone());
-        }
-        let options = ParseOptions {
-            flags: ParseFlags { literal_path: true, ..ParseFlags::default() },
-            ..self.pathspec_options()
-        };
-        match Pathspec::parse(&options, Magic::NONE, &[argument]) {
-            Ok(pathspec) => Ok(pathspec.items.into_iter().next().map(|item| item.pattern).unwrap_or_default()),
-            Err(Error::Fatal(text)) => {
-                let lead = [argument, b": "].concat();
-                Err(Error::fatal(text.strip_prefix(&lead[..]).unwrap_or(&text)))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     fn pathspec_options(&self) -> ParseOptions<'_> {
         ParseOptions {
             prefix: (!self.prefix.is_empty()).then_some(&self.prefix),
@@ -409,7 +392,7 @@ impl Command<'_, '_> {
     }
 
     fn update_argument(&mut self, argument: &[u8]) -> Result<()> {
-        let path = self.prefix_path(argument)?;
+        let path = path::prefix_path(self.repository, &self.prefix, argument)?;
         self.update_one(&path)?;
         if let Some(executable) = self.executable {
             let flip: &[u8] = if executable { b"+" } else { b"-" };
@@ -600,7 +583,7 @@ impl Command<'_, '_> {
     fn unresolve(&mut self, words: &[OsString]) -> Result<()> {
         self.has_errors = false;
         for word in words {
-            let path = self.prefix_path(word.as_bytes())?;
+            let path = path::prefix_path(self.repository, &self.prefix, word.as_bytes())?;
             match self.index.unmerge(&path, self.worktree.settings(), self.odb.notices()) {
                 Ok(()) => {}
                 Err(Error::Failed { message, .. }) => {

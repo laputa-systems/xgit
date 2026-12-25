@@ -34,7 +34,7 @@ impl Index {
     pub fn write(
         &mut self,
         mut lock: Lock,
-        policy: &WritePolicy,
+        policy: &WritePolicy<'_>,
         worktree: &Worktree<'_>,
         notices: &Notices,
         failure: impl FnOnce() -> Error,
@@ -57,7 +57,9 @@ impl Index {
             .and_then(|file| policy.durability.sync(Component::Index, &file))
             .map_err(|error| Error::io("fsync error on", &path, &error))?;
         let Ok(meta) = fs::metadata(&path) else { return Err(failure()) };
-        if lock.commit().is_err() {
+        let committed = lock.commit();
+        policy.run_hook(std::mem::take(&mut self.updated_skip_worktree), notices)?;
+        if committed.is_err() {
             return Err(failure());
         }
         self.timestamp = Stat::from_metadata(&meta).modified;
@@ -68,7 +70,7 @@ impl Index {
     /// The content of the file, as upstream `do_write_index` writes it.
     pub(super) fn encode(
         &mut self,
-        policy: &WritePolicy,
+        policy: &WritePolicy<'_>,
         worktree: &Worktree<'_>,
         notices: &Notices,
     ) -> Result<Vec<u8>> {
@@ -150,7 +152,7 @@ impl Index {
         Ok(())
     }
 
-    fn check_null_ids(&self, policy: &WritePolicy, notices: &Notices) -> Result<bool> {
+    fn check_null_ids(&self, policy: &WritePolicy<'_>, notices: &Notices) -> Result<bool> {
         let mut found = false;
         for entry in self.entries.iter().filter(|entry| entry.oid.is_null()) {
             let text = message([&"cache entry has null sha1: " as _, &entry.path as _]);
@@ -164,7 +166,7 @@ impl Index {
     }
 
     /// How many blocks the offset table lists; without one, all entries are one block.
-    fn block_count(&self, policy: &WritePolicy) -> usize {
+    fn block_count(&self, policy: &WritePolicy<'_>) -> usize {
         let count = self.entries.len();
         match policy.threads {
             None | Some(1) => 1,

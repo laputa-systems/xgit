@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
@@ -223,8 +224,8 @@ fn paths(index: &Index) -> Vec<String> {
     index.entries().iter().map(show).collect()
 }
 
-fn policy(fixture: &Fixture) -> Result<WritePolicy> {
-    WritePolicy::load(&fixture.repository, &fixture.environment, &Notices::default())
+fn policy(fixture: &Fixture) -> Result<WritePolicy<'_>> {
+    WritePolicy::load(&fixture.repository, &fixture.environment, OsStr::new(""), &Notices::default())
 }
 
 fn encode(index: &mut Index, fixture: &Fixture, odb: &Odb) -> Result<Vec<u8>> {
@@ -380,7 +381,6 @@ fn settings_for_parts_that_are_missing_are_refused_and_the_others_are_honored() 
         "[feature]\nmanyFiles=true",
         "[feature]\nmanyFiles=true\n[core]\nuntrackedCache=keep",
         "[index]\nsparse=true\n[core]\nsparseCheckout=true",
-        "[hook \"x\"]\nevent=post-index-change",
     ];
     for text in refused {
         let mut fixture = Fixture::new("index-refused", HashKind::Sha1);
@@ -556,4 +556,24 @@ fn a_relative_index_file_starts_at_the_worktree_root() {
     fixture.environment.set("GIT_INDEX_FILE", "other");
     assert_eq!(path(&fixture, &root.join("sub")), root.join("other"));
     assert_eq!(path(&fixture, Path::new("/elsewhere")), Path::new("/elsewhere/other"));
+}
+
+#[test]
+fn the_hook_learns_whether_marks_may_have_changed() {
+    let hash = HashKind::Sha1;
+    let mut fixture = Fixture::new("index-hook", hash);
+    let log = fixture.root().join("log");
+    let command = format!("echo >>{} \\\"$1 $2 $GIT_PREFIX\\\"", log.display());
+    fixture.configure(&format!("[hook \"x\"]\n event = post-index-change\n command = \"echo_args() {{ {command}; }}; echo_args\"\n"));
+    let odb = fixture.odb();
+    let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+    let policy =
+        WritePolicy::load(&fixture.repository, &fixture.environment, OsStr::new("sub/"), &Notices::default()).unwrap();
+    let mut index = Index::empty(hash);
+    index.mark_skip_worktree_updated();
+    for _ in 0..2 {
+        let lock = Lock::acquire(&fixture.repository.git_dir.join("index"), policy.lock_options()).unwrap();
+        index.write(lock, &policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+    }
+    assert_eq!(fs::read_to_string(log).unwrap(), "0 1 sub/\n0 0 sub/\n");
 }

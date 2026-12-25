@@ -9,6 +9,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use xgit_core::error::errno_text;
+use xgit_core::ctype::is_space;
 use xgit_core::number;
 use xgit_core::{Error, Result};
 
@@ -181,8 +182,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 Input::new(Box::new(io::stdin()), io::stdin().is_terminal())
             });
             match split_mbox(input, true, bytes, &settings, nr)? {
-                Outcome::Count(ret) => ret,
-                Outcome::Failed => return Err(Error::failed("cannot split patches from stdin")),
+                Outcome::Count(ret) if ret >= 0 => ret,
+                _ => return Err(Error::failed("cannot split patches from stdin")),
             }
         } else {
             let path = Path::new(OsStr::from_bytes(bytes));
@@ -217,8 +218,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 split_mbox(&mut input, false, bytes, &settings, nr)?
             };
             match outcome {
-                Outcome::Count(ret) => ret,
-                Outcome::Failed => {
+                Outcome::Count(ret) if ret >= 0 => ret,
+                _ => {
                     return Err(Error::failed(concat(&[b"cannot split patches from ", bytes])));
                 }
             }
@@ -505,10 +506,6 @@ fn is_gtfrom(buf: &[u8]) -> bool {
     }
     let ngt = buf.iter().take_while(|&&byte| byte == b'>').count();
     ngt > 0 && buf[ngt..].starts_with(b"From ")
-}
-
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
 fn join_bytes(dir: &[u8], name: &[u8]) -> PathBuf {

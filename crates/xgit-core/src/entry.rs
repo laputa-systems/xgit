@@ -8,24 +8,17 @@ use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, symlink};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::convert::{CheckoutMetadata, Converter};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
-use crate::index::{AddOptions, Entry, Index, Stage, Stat, Trust, Worktree};
-use crate::interrupt::create_temporary;
+use crate::index::{Entry, Index, Stage, Trust, Worktree};
 use crate::object::ObjectKind;
 use crate::odb::{Notices, Odb, ReadError};
 use crate::repository::Repository;
+use crate::tempfile;
 use crate::tree::Mode;
 use crate::{Error, Result};
-
-const X_COUNT: usize = 6;
-const TEMP_FILE: &[u8] = b".merge_file_XXXXXX";
-const TEMP_LINK: &[u8] = b".merge_link_XXXXXX";
-const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-const MAX_ATTEMPTS: usize = 16384;
 
 /// How a checkout treats the worktree and its files. Upstream `struct checkout`.
 pub struct Checkout<'a> {
@@ -159,8 +152,7 @@ impl<'a> Checkout<'a> {
     fn read_blob(&mut self, entry: &Entry) -> Option<Vec<u8>> {
         match self.odb.read(&entry.oid) {
             Ok(Some(object)) if object.kind == ObjectKind::Blob => Some(object.data),
-            Ok(Some(_)) => None,
-            Ok(None) | Err(ReadError::Corrupt(_)) => {
+            Ok(_) | Err(ReadError::Corrupt(_)) => {
                 let hex = entry.oid.to_string();
                 self.notices.error(message([
                     &"unable to read sha1 file of " as _,
@@ -221,8 +213,7 @@ impl<'a> Checkout<'a> {
                     ]));
                     return Ok(false);
                 }
-                if let Err(error) = fs::create_dir(Path::new(os_str(path))) {
-                    let _ = error;
+                if fs::create_dir(Path::new(os_str(path))).is_err() {
                     self.notices.error(message([
                         &"cannot create submodule directory " as _,
                         &&path[..] as _,
@@ -260,11 +251,7 @@ impl<'a> Checkout<'a> {
                     }
                 },
             };
-            let mut updated = entry.clone();
-            updated.stat = Stat::from_metadata(&meta);
-            updated.assume_valid = entry.assume_valid || self.worktree.settings().assume_unchanged;
-            updated.uptodate = meta.is_file();
-            index.add(updated, AddOptions::default(), self.worktree.settings())?;
+            index.record_written(entry, &meta, self.worktree.settings());
         }
         Ok(true)
     }
@@ -279,8 +266,8 @@ impl<'a> Checkout<'a> {
     ) -> Result<bool> {
         let symlink = entry.mode != Mode::FILE && entry.mode != Mode::EXECUTABLE;
         if to_tempfile {
-            let template = if symlink { TEMP_LINK } else { TEMP_FILE };
-            return self.create_temp(template, data, path, false);
+            let prefix: &[u8] = if symlink { b".merge_link_" } else { b".merge_file_" };
+            return self.write_temporary(prefix, data, path);
         }
         let mode = if !symlink { entry.mode.bits() as u32 } else { 0o666 };
         let mode = if mode & 0o100 != 0 { 0o777 } else { 0o666 };
@@ -302,8 +289,7 @@ impl<'a> Checkout<'a> {
                 return Ok(false);
             }
         };
-        if let Err(error) = file.write_all(data) {
-            let _ = error;
+        if file.write_all(data).is_err() {
             self.notices.error(message([&"unable to write file " as _, &&path[..] as _]));
             return Ok(false);
         }
@@ -313,63 +299,27 @@ impl<'a> Checkout<'a> {
         Ok(true)
     }
 
-    fn create_temp(&mut self, template: &[u8], data: &[u8], path: &mut Vec<u8>, _link: bool) -> Result<bool> {
-        let mut last_error: Option<io::Error> = None;
-        for _ in 0..MAX_ATTEMPTS {
-            let candidate = temp_name(template, random_value());
-            let file_path = std::path::PathBuf::from(os_str(&candidate));
-            let opened = create_temporary(&file_path, || {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&file_path)
-            });
-            match opened {
-                Ok(mut file) => {
-                    if file.write_all(data).is_err() {
-                        self.notices.error(message([&"unable to write file " as _, &candidate as _]));
-                        return Ok(false);
-                    }
-                    *path = candidate;
-                    return Ok(true);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last_error = Some(error),
-                Err(error) => {
-                    last_error = Some(error);
-                    break;
-                }
+    fn write_temporary(&mut self, prefix: &[u8], data: &[u8], path: &mut Vec<u8>) -> Result<bool> {
+        let (name, mut file) = match tempfile::create(prefix) {
+            Ok(created) => created,
+            Err(error) => {
+                let name = [prefix, b"XXXXXX"].concat();
+                self.notices.error(message([
+                    &"unable to create file " as _,
+                    &name as _,
+                    &": " as _,
+                    &errno_text(&error) as _,
+                ]));
+                return Ok(false);
             }
+        };
+        if file.write_all(data).is_err() {
+            self.notices.error(message([&"unable to write file " as _, &name as _]));
+            return Ok(false);
         }
-        let reason = last_error.as_ref().map(errno_text).unwrap_or_else(|| "File exists".to_owned());
-        self.notices.error(message([
-            &"unable to create file " as _,
-            &template as _,
-            &": " as _,
-            &reason.as_str() as _,
-        ]));
-        Ok(false)
+        *path = name;
+        Ok(true)
     }
-}
-
-fn random_value() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let count = NEXT.fetch_add(1, Ordering::Relaxed);
-    let pid = u64::from(std::process::id());
-    let mut value = pid.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ count.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value ^= value >> 30;
-    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value ^ (value >> 27)
-}
-
-fn temp_name(template: &[u8], mut value: u64) -> Vec<u8> {
-    let mut candidate = template.to_vec();
-    let count = LETTERS.len() as u64;
-    for slot in &mut candidate[template.len() - X_COUNT..] {
-        *slot = LETTERS[(value % count) as usize];
-        value /= count;
-    }
-    candidate
 }
 
 fn os_str(bytes: &[u8]) -> &OsStr {
@@ -471,16 +421,6 @@ fn remove_subtree(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn temporary_names_replace_only_the_six_trailing_letters() {
-        let name = temp_name(TEMP_FILE, 0);
-        assert_eq!(name.len(), TEMP_FILE.len());
-        assert_eq!(&name[..TEMP_FILE.len() - X_COUNT], &TEMP_FILE[..TEMP_FILE.len() - X_COUNT]);
-        assert!(name[TEMP_FILE.len() - X_COUNT..].iter().all(|byte| LETTERS.contains(byte)));
-        let link = temp_name(TEMP_LINK, u64::MAX);
-        assert_eq!(link.len(), TEMP_LINK.len());
-    }
 
     #[test]
     fn directories_check_every_component() {

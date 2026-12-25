@@ -2,7 +2,7 @@
 //!
 //! Ported from upstream `builtin/checkout-index.c`, `path.c` and `quote.c`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 
@@ -11,7 +11,7 @@ use xgit_core::error::{errno_text, message};
 use xgit_core::index::{Entry, Index, Stage, WritePolicy};
 use xgit_core::lockfile::Lock;
 use xgit_core::odb::Odb;
-use xgit_core::pathspec::{Magic, ParseFlags, ParseOptions, Pathspec};
+use xgit_core::path::{self, relative_path};
 use xgit_core::quote;
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
@@ -141,11 +141,7 @@ fn checkout(
     prefix: &[u8],
     arguments: &[OsString],
 ) -> Result<u8> {
-    let mut index = match Index::read(index_path, odb.hash(), odb.notices()) {
-        Ok(index) => index,
-        Err(Error::Unsupported(what)) => return Err(Error::Unsupported(what)),
-        Err(_) => return Err(Error::fatal("invalid cache")),
-    };
+    let mut index = Index::read(index_path, odb.hash(), odb.notices())?;
 
     let mut options = Options::default();
     let mut words: Vec<OsString> = Vec::new();
@@ -166,7 +162,7 @@ fn checkout(
     let mut lock: Option<Lock> = None;
     let mut refresh_cache = false;
     if options.index_opt && options.base_dir.is_empty() && !to_tempfile {
-        let loaded = WritePolicy::load(repository, &context.environment, odb.notices())?;
+        let loaded = WritePolicy::load(repository, &context.environment, OsStr::from_bytes(prefix), odb.notices())?;
         let held = Lock::acquire(index_path, loaded.lock_options())?;
         loaded.prepare(&mut index)?;
         policy = Some(loaded);
@@ -190,7 +186,7 @@ fn checkout(
         if options.read_from_stdin {
             return Err(Error::fatal("git checkout-index: don't mix '--stdin' and explicit filenames"));
         }
-        let path = prefix_path(prefix, repository, word.as_bytes())?;
+        let path = path::prefix_path(repository, prefix, word.as_bytes())?;
         errs |= checkout_file(context, &mut index, &mut state, &options, to_tempfile, prefix, &path, &mut topath)?;
     }
 
@@ -220,7 +216,7 @@ fn checkout(
             } else {
                 line
             };
-            let path = prefix_path(prefix, repository, &unquoted)?;
+            let path = path::prefix_path(repository, prefix, &unquoted)?;
             errs |= checkout_file(
                 context,
                 &mut index,
@@ -450,113 +446,9 @@ fn write_tempfile_record(
     Ok(())
 }
 
-fn prefix_path(prefix: &[u8], repository: &Repository, argument: &[u8]) -> Result<Vec<u8>> {
-    if argument.is_empty() {
-        return Ok(prefix.to_vec());
-    }
-    let options = ParseOptions {
-        flags: ParseFlags { literal_path: true, ..ParseFlags::default() },
-        prefix: (!prefix.is_empty()).then_some(prefix),
-        work_tree: repository.work_tree.as_deref(),
-        git_dir: Some(&repository.git_dir),
-        ..ParseOptions::default()
-    };
-    match Pathspec::parse(&options, Magic::NONE, &[argument]) {
-        Ok(pathspec) => Ok(pathspec.items.into_iter().next().map(|item| item.pattern).unwrap_or_default()),
-        Err(Error::Fatal(text)) => {
-            let lead = [argument, b": "].concat();
-            Err(Error::fatal(text.strip_prefix(&lead[..]).unwrap_or(&text)))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Upstream `relative_path` on Unix paths.
-fn relative_path(input: &[u8], prefix: &[u8]) -> Vec<u8> {
-    if input.is_empty() {
-        return b"./".to_vec();
-    }
-    if prefix.is_empty() {
-        return input.to_vec();
-    }
-    let same_root = |a: &[u8], b: &[u8]| (a.first() == Some(&b'/')) == (b.first() == Some(&b'/'));
-    if !same_root(input, prefix) {
-        return input.to_vec();
-    }
-    let mut i = 0_usize;
-    let mut j = 0_usize;
-    let mut prefix_off = 0_usize;
-    let mut in_off = 0_usize;
-    while i < prefix.len() && j < input.len() && prefix[i] == input[j] {
-        if prefix[i] == b'/' {
-            while i < prefix.len() && prefix[i] == b'/' {
-                i += 1;
-            }
-            while j < input.len() && input[j] == b'/' {
-                j += 1;
-            }
-            prefix_off = i;
-            in_off = j;
-        } else {
-            i += 1;
-            j += 1;
-        }
-    }
-    if i >= prefix.len() && prefix_off < prefix.len() {
-        if j >= input.len() {
-            in_off = input.len();
-        } else if input[j] == b'/' {
-            while j < input.len() && input[j] == b'/' {
-                j += 1;
-            }
-            in_off = j;
-        } else {
-            i = prefix_off;
-        }
-    } else if j >= input.len()
-        && in_off < input.len()
-        && prefix.get(i) == Some(&b'/')
-    {
-        while i < prefix.len() && prefix[i] == b'/' {
-            i += 1;
-        }
-        in_off = input.len();
-    }
-    let rest = &input[in_off.min(input.len())..];
-    if i >= prefix.len() {
-        return if rest.is_empty() { b"./".to_vec() } else { rest.to_vec() };
-    }
-    let mut out = Vec::new();
-    while i < prefix.len() {
-        if prefix[i] == b'/' {
-            out.extend_from_slice(b"../");
-            while i < prefix.len() && prefix[i] == b'/' {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    if prefix.last() != Some(&b'/') {
-        out.extend_from_slice(b"../");
-    }
-    out.extend_from_slice(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn relative_paths_strip_the_prefix_and_fall_back_with_parents() {
-        assert_eq!(relative_path(b"file", b""), b"file");
-        assert_eq!(relative_path(b"sub/file", b"sub/"), b"file");
-        assert_eq!(relative_path(b"sub/a/b", b"sub/"), b"a/b");
-        assert_eq!(relative_path(b"other/file", b"sub/"), b"../other/file");
-        assert_eq!(relative_path(b"sub/", b"sub/"), b"./");
-        assert_eq!(relative_path(b"", b"sub/"), b"./");
-    }
 
     #[test]
     fn stage_values_follow_upstream() {

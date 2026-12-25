@@ -127,6 +127,8 @@ pub struct Index {
     /// The modification time of the index file when it was read or written.
     timestamp: (u32, u32),
     changed: bool,
+    /// Whether the command may have changed marks of skip-worktree, which a hook is told.
+    updated_skip_worktree: bool,
 }
 
 impl Index {
@@ -147,6 +149,7 @@ impl Index {
             resolve_undo: None,
             timestamp: (0, 0),
             changed: false,
+            updated_skip_worktree: false,
         }
     }
 
@@ -193,6 +196,11 @@ impl Index {
     /// Whether the index differs from the file it came from.
     pub fn is_changed(&self) -> bool {
         self.changed
+    }
+
+    /// Tells the hook that runs after the next write that marks of skip-worktree may have changed.
+    pub fn mark_skip_worktree_updated(&mut self) {
+        self.updated_skip_worktree = true;
     }
 
     pub fn mark_changed(&mut self) {

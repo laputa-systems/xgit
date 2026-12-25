@@ -1,10 +1,11 @@
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 
 use super::{Entry, FSMONITOR, Index, SPLIT_INDEX, UNTRACKED_CACHE};
 use crate::config::{self, Config};
 use crate::durability::Durability;
 use crate::environment::Environment;
-use crate::hooks;
+use crate::hooks::{self, Hooks, Place, RunOptions};
 use crate::lockfile::LockOptions;
 use crate::number;
 use crate::odb::Notices;
@@ -17,7 +18,11 @@ const DEFAULT_VERSION: u32 = 3;
 /// Everything outside the index that decides what its file looks like: configuration,
 /// environment and hooks.
 #[derive(Clone, Debug)]
-pub struct WritePolicy {
+pub struct WritePolicy<'a> {
+    repository: &'a Repository,
+    environment: Environment,
+    /// Where the user started, from the root of the worktree.
+    prefix: OsString,
     pub(super) durability: Durability,
     /// The version for an index that had no file, or the warning about a bad setting.
     default_version: std::result::Result<u32, String>,
@@ -33,12 +38,17 @@ pub struct WritePolicy {
     drops_split_index: bool,
 }
 
-impl WritePolicy {
+impl<'a> WritePolicy<'a> {
     /// # Errors
     ///
-    /// [`Error::Unsupported`] when a setting asks for a part of the index, or a hook asks for a
-    /// call, that xgit does not have yet.
-    pub fn load(repository: &Repository, environment: &Environment, notices: &Notices) -> Result<Self> {
+    /// [`Error::Unsupported`] when a setting asks for a part of the index that xgit does not have
+    /// yet.
+    pub fn load(
+        repository: &'a Repository,
+        environment: &Environment,
+        prefix: &OsStr,
+        notices: &Notices,
+    ) -> Result<Self> {
         let config = &repository.config;
         let many_files = config.flag("feature.manyfiles")?.unwrap_or(false);
         let split_index = maybe_flag(config, "core.splitindex");
@@ -58,11 +68,13 @@ impl WritePolicy {
         if wants_sparse_index(config, environment)? {
             return Err(Error::unsupported("writing a sparse index (index.sparse)"));
         }
-        hooks::refuse(repository, environment, "post-index-change")?;
 
         let threads = threads(config, environment)?;
         let has_threads = threads.is_some_and(|threads| threads != 1);
         Ok(Self {
+            repository,
+            environment: environment.clone(),
+            prefix: prefix.to_owned(),
             durability: Durability::from_config(config, environment, notices)?,
             default_version: default_version(config, environment, many_files)?,
             skip_hash: config.flag("index.skiphash")?.unwrap_or(many_files),
@@ -105,6 +117,22 @@ impl WritePolicy {
             Some(_) => Err(Error::unsupported("writing a split index")),
             None => Ok(()),
         }
+    }
+
+    /// Runs the hook that follows a written index. Its exit status does not matter.
+    pub(super) fn run_hook(&self, updated_skip_worktree: bool, notices: &Notices) -> Result<()> {
+        let config = &self.repository.config;
+        let place = Place {
+            repository: Some(self.repository),
+            directory: &self.repository.setup.directory,
+            prefix: self.prefix.clone(),
+        };
+        // The first says whether the command changed files too, which none that writes here does.
+        let arguments = ["0", if updated_skip_worktree { "1" } else { "0" }].map(OsString::from);
+        let options = RunOptions { arguments: &arguments, ..RunOptions::default() };
+        Hooks::load(place, config, &self.environment, hooks::advises(config)?, notices)?
+            .run(OsStr::new("post-index-change"), &options)?;
+        Ok(())
     }
 
     /// Upstream `get_index_format_default`.

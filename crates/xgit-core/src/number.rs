@@ -30,6 +30,40 @@ pub fn leading_decimal(text: &[u8]) -> Option<(i64, usize)> {
     Some((value, at + digits))
 }
 
+/// How [`strtoul`] chooses the base.
+#[derive(Clone, Copy)]
+pub enum Radix {
+    Octal,
+    Decimal,
+    /// By a prefix: `0x` or `0`.
+    Detect,
+}
+
+/// C `strtoul`: the number and what follows it, or 0 and the whole text without a number.
+pub fn strtoul(text: &[u8], radix: Radix) -> (u64, &[u8]) {
+    let (negative, unsigned) = match skip_blanks(text) {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    let (radix, digits) = match (radix, unsigned) {
+        (Radix::Detect, [b'0', b'x' | b'X', digit, ..]) if digit.is_ascii_hexdigit() => (16, &unsigned[2..]),
+        (Radix::Detect, [b'0', ..]) | (Radix::Octal, _) => (8, unsigned),
+        _ => (10, unsigned),
+    };
+    let digit = |byte: &u8| char::from(*byte).to_digit(radix);
+    let length = digits.iter().position(|byte| digit(byte).is_none()).unwrap_or(digits.len());
+    if length == 0 {
+        return (0, text);
+    }
+    let (digits, rest) = digits.split_at(length);
+    let value = digits.iter().filter_map(digit).try_fold(0_u64, |value, digit| {
+        value.checked_mul(radix.into())?.checked_add(digit.into())
+    });
+    let value = value.map_or(u64::MAX, |value| if negative { value.wrapping_neg() } else { value });
+    (value, rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,5 +76,19 @@ mod tests {
         assert_eq!(leading_decimal(b"99999999999999999999"), Some((i64::MAX, 20)));
         assert_eq!(leading_decimal(b"- 1"), None);
         assert_eq!(leading_decimal(b""), None);
+    }
+
+    #[test]
+    fn strtoul_reads_like_c() {
+        let auto = |text: &'static str| strtoul(text.as_bytes(), Radix::Detect);
+        assert_eq!(auto("12"), (12, &b""[..]));
+        assert_eq!(auto(" +0x1Fg"), (31, &b"g"[..]));
+        assert_eq!(auto("0x"), (0, &b"x"[..]));
+        assert_eq!(auto("017"), (15, &b""[..]));
+        assert_eq!(auto("-1"), (u64::MAX, &b""[..]));
+        assert_eq!(auto("99999999999999999999"), (u64::MAX, &b""[..]));
+        assert_eq!(auto("x"), (0, &b"x"[..]));
+        assert_eq!(strtoul(b"100648 a", Radix::Octal), (0o10064, &b"8 a"[..]));
+        assert_eq!(strtoul(b"0x10", Radix::Decimal), (0, &b"x10"[..]));
     }
 }

@@ -3,18 +3,12 @@
 //! Ported from upstream Git `builtin/verify-pack.c`.
 
 use std::ffi::{OsStr, OsString};
-use std::io;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::{Path, PathBuf};
 
-use xgit_core::config::Config;
 use xgit_core::error::message;
-use xgit_core::index_pack::{self, Checks, Display, Listing, Options, Purpose, Settings, Source};
-use xgit_core::oid::HashKind;
-use xgit_core::packidx::{IndexOptions, Version};
-use xgit_core::repository::Repository;
 use xgit_core::{Error, Result, trace2};
 
+use super::index_pack;
 use crate::context::Context;
 use crate::options::{Opt, Rules, Syntax};
 
@@ -47,7 +41,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(SYNTAX.misuse(None));
     }
     let mut flags = Flags::default();
-    let mut object_format: Option<Vec<u8>> = None;
+    let mut object_format: Option<OsString> = None;
     for event in &parsed.events {
         match event.id {
             Id::Verbose => flags.verbose = !event.negated,
@@ -56,7 +50,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 object_format = if event.negated {
                     None
                 } else {
-                    event.value.as_ref().map(|value| value.as_bytes().to_vec())
+                    event.value.clone()
                 };
             }
         }
@@ -70,34 +64,43 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     Ok(u8::from(err))
 }
 
-/// Verifies one pack and returns whether it passed.
+/// Runs `index-pack` on one pack, a child process upstream, and returns whether it passed.
 fn verify_one_pack(
     context: &mut Context<'_>,
     argument: &OsStr,
     flags: Flags,
-    object_format: Option<&[u8]>,
+    object_format: Option<&OsStr>,
 ) -> Result<bool> {
-    let pack = normalize_pack(argument);
-    match attempt(context, &pack, flags, object_format)? {
-        Outcome::Verified => {
-            if flags.verbose && !flags.stat_only {
-                write_stdout(context, &pack, b": ok\n")?;
-            }
-            Ok(true)
-        }
-        Outcome::Failed(error) => {
-            report(&error);
-            if flags.verbose || flags.stat_only {
-                write_stdout(context, &pack, b": bad\n")?;
-            }
-            Ok(false)
-        }
-        Outcome::OutputFailed(error) => Err(error),
+    let pack = pack_name(argument);
+    let mode = match flags {
+        Flags { stat_only: true, .. } => "--verify-stat-only",
+        Flags { verbose: true, .. } => "--verify-stat",
+        Flags { .. } => "--verify",
+    };
+    let mut words = vec![OsString::from(mode)];
+    if let Some(name) = object_format {
+        let mut word = OsString::from("--object-format=");
+        word.push(name);
+        words.push(word);
     }
-}
-
-fn write_stdout(context: &mut Context<'_>, pack: &Path, suffix: &[u8]) -> Result<()> {
-    context.write(&[pack.as_os_str().as_bytes(), suffix].concat())
+    words.push(pack.clone());
+    let passed = match index_pack::run(context, &words) {
+        Ok(status) => status == 0,
+        Err(Error::ClosedOutput) => return Err(Error::ClosedOutput),
+        Err(error) => {
+            report(&error);
+            false
+        }
+    };
+    let verdict: Option<&[u8]> = match (passed, flags) {
+        (false, Flags { verbose: true, .. } | Flags { stat_only: true, .. }) => Some(b": bad\n"),
+        (true, Flags { verbose: true, stat_only: false }) => Some(b": ok\n"),
+        _ => None,
+    };
+    if let Some(verdict) = verdict {
+        context.write(&[pack.as_bytes(), verdict].concat())?;
+    }
+    Ok(passed)
 }
 
 /// Reports the diagnostic that the child `index-pack` process would have printed.
@@ -112,149 +115,14 @@ fn report(error: &Error) {
     crate::report(error);
 }
 
-enum Outcome {
-    Verified,
-    Failed(Error),
-    OutputFailed(Error),
-}
-
-struct Prepared {
-    options: Options,
-    settings: Settings,
-    repository: Option<Repository>,
-    environment: xgit_core::environment::Environment,
-    directory: PathBuf,
-}
-
-fn attempt(
-    context: &mut Context<'_>,
-    pack: &Path,
-    flags: Flags,
-    object_format: Option<&[u8]>,
-) -> Result<Outcome> {
-    let prepared = match prepare(context, pack, flags, object_format) {
-        Ok(prepared) => prepared,
-        Err(error) => return Ok(Outcome::Failed(error)),
-    };
-    let Prepared { options, settings, repository, environment, directory } = prepared;
-    let mut write_failure = None;
-    let result = {
-        let mut stderr = io::stderr().lock();
-        let mut out = |bytes: &[u8]| {
-            let result = context.write(bytes);
-            if let Err(error) = &result {
-                write_failure = Some(error.clone());
-            }
-            result
-        };
-        index_pack::run(
-            &options,
-            &settings,
-            repository.as_ref(),
-            &environment,
-            &directory,
-            &mut out,
-            &mut stderr,
-        )
-    };
-    if let Some(error) = write_failure {
-        return Ok(Outcome::OutputFailed(error));
-    }
-    match result {
-        Ok(_) => Ok(Outcome::Verified),
-        Err(error @ Error::ClosedOutput) => Ok(Outcome::OutputFailed(error)),
-        Err(error) => Ok(Outcome::Failed(error)),
-    }
-}
-
-fn prepare(
-    context: &Context<'_>,
-    pack: &Path,
-    flags: Flags,
-    object_format: Option<&[u8]>,
-) -> Result<Prepared> {
-    let repository = context.repository_if_any()?;
-    let config = match &repository {
-        Some(repository) => repository.config.clone(),
-        None => Config::load(&context.environment, None)?,
-    };
-    let settings = Settings::from_config(&config)?;
-    check_threads(&config)?;
-    let hash = match object_format {
-        Some(name) => HashKind::from_name(name).ok_or_else(|| {
-            Error::fatal(message([&"unknown hash algorithm '" as _, &name as _, &"'" as _]))
-        })?,
-        None => repository.as_ref().map_or(HashKind::Sha1, |repository| repository.format.hash),
-    };
-    let mut format = IndexOptions::default();
-    for entry in config.get_all("pack.indexversion") {
-        let number = entry.integer()? as u32;
-        let refuse = || Error::fatal(format!("bad pack.indexVersion={number}"));
-        format.version = index_version(number).ok_or_else(refuse)?;
-    }
-    let mut reverse_index = config.flag("pack.writereverseindex")?.unwrap_or(true);
-    if context.environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
-        reverse_index = false;
-    }
-    let listing = if flags.stat_only {
-        Listing::Summary
-    } else if flags.verbose {
-        Listing::Objects
-    } else {
-        Listing::Nothing
-    };
-    let options = Options {
-        source: Source::File(pack.to_owned()),
-        index: None,
-        purpose: Purpose::Verify(listing),
-        hash,
-        format,
-        reverse_index,
-        checks: Checks::default(),
-        keep: None,
-        promisor: None,
-        start: Vec::new(),
-        max_input_size: None,
-        display: Display::default(),
-    };
-    Ok(Prepared {
-        options,
-        settings,
-        repository,
-        environment: context.environment.clone(),
-        directory: context.directory()?.to_owned(),
-    })
-}
-
-fn check_threads(config: &Config) -> Result<()> {
-    for entry in config.get_all("pack.threads") {
-        let threads = entry.integer()?;
-        if threads < 0 {
-            return Err(Error::fatal(format!("invalid number of threads specified ({threads})")));
-        }
-    }
-    Ok(())
-}
-
-/// Upstream gives a version 0 index the layout of version 1.
-fn index_version(number: u32) -> Option<Version> {
-    match number {
-        0 | 1 => Some(Version::One),
-        2 => Some(Version::Two),
-        _ => None,
-    }
-}
-
-/// Upstream accepts `<name>.pack`, `<name>.idx` and `<name>` and verifies `<name>.pack`.
-fn normalize_pack(argument: &OsStr) -> PathBuf {
+/// `<name>.pack` for `<name>.idx`, `<name>.pack` and `<name>`.
+fn pack_name(argument: &OsStr) -> OsString {
     let bytes = argument.as_bytes();
-    let bytes = bytes.strip_suffix(b".idx").unwrap_or(bytes);
-    if bytes.ends_with(b".pack") {
-        return OsString::from_vec(bytes.to_vec()).into();
-    }
-    let mut pack = bytes.to_vec();
-    pack.extend_from_slice(b".pack");
-    OsString::from_vec(pack).into()
+    let name = match bytes.strip_suffix(b".idx") {
+        None if bytes.ends_with(b".pack") => bytes.to_vec(),
+        stripped => [stripped.unwrap_or(bytes), b".pack"].concat(),
+    };
+    OsString::from_vec(name)
 }
 
 #[cfg(test)]
@@ -262,13 +130,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pack_names_are_normalized_like_upstream() {
-        let normalize = |name: &str| normalize_pack(OsStr::new(name));
-        assert_eq!(normalize("foo"), PathBuf::from("foo.pack"));
-        assert_eq!(normalize("foo.pack"), PathBuf::from("foo.pack"));
-        assert_eq!(normalize("foo.idx"), PathBuf::from("foo.pack"));
-        assert_eq!(normalize("foo.idx.pack"), PathBuf::from("foo.idx.pack"));
-        assert_eq!(normalize("dir/foo.idx"), PathBuf::from("dir/foo.pack"));
-        assert_eq!(normalize(""), PathBuf::from(".pack"));
+    fn pack_names_follow_upstream() {
+        for (name, pack) in [
+            ("foo", "foo.pack"),
+            ("foo.pack", "foo.pack"),
+            ("dir/foo.idx", "dir/foo.pack"),
+            ("foo.idx.pack", "foo.idx.pack"),
+            ("foo.pack.idx", "foo.pack.pack"),
+            ("", ".pack"),
+        ] {
+            assert_eq!(pack_name(OsStr::new(name)), pack);
+        }
     }
 }

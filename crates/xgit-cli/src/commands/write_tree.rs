@@ -59,7 +59,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let odb = Odb::open(&repository, environment, directory, &refs)?;
     let writer = loose::Writer::open(&odb, &repository.config, environment)?;
     let worktree = Worktree::open(&repository, environment, &odb)?;
-    let policy = WritePolicy::load(&repository, environment, &Notices::default())?;
+    let start = repository.prefix(directory).unwrap_or_default();
+    let policy = WritePolicy::load(&repository, environment, &start, &Notices::default())?;
     let path = Index::path(&repository, environment, directory);
     let lock = Lock::try_acquire(&path, policy.lock_options()).ok();
     let mut index = match Index::read(&path, odb.hash(), odb.notices()) {
