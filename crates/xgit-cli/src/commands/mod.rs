@@ -30,6 +30,7 @@ mod unpack_file;
 mod var;
 mod url_parse;
 mod version;
+mod write_tree;
 
 /// Runs a command on the words after its name and returns the exit status.
 pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
@@ -60,6 +61,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("version", version::run),
+    ("write-tree", write_tree::run),
 ];
 
 /// Commands upstream has and xgit does not yet: they get a refusal instead of
