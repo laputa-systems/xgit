@@ -740,12 +740,11 @@ fn real_path_die_on_error(path: &Path) -> Result<PathBuf> {
     match fs::canonicalize(path) {
         Ok(resolved) => Ok(resolved),
         Err(error) => {
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                if let Ok(resolved) = fs::canonicalize(parent) {
-                    if !parent.as_os_str().is_empty() {
-                        return Ok(resolved.join(name));
-                    }
-                }
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && !parent.as_os_str().is_empty()
+                && let Ok(resolved) = fs::canonicalize(parent)
+            {
+                return Ok(resolved.join(name));
             }
             let mut missing = path.to_owned();
             while let Some(parent) = missing.parent() {
