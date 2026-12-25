@@ -146,6 +146,77 @@ pub fn write_response_end(output: &mut impl Write) -> io::Result<()> {
     output.write_all(b"0002")
 }
 
+/// One packet as a line reader sees it. Upstream `enum packet_read_status` with the
+/// newline chomped and an end of input instead of an error, for a gentle reader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadStatus {
+    /// A data packet with its trailing newline removed; it may be empty.
+    Normal(Vec<u8>),
+    Flush,
+    Delim,
+    ResponseEnd,
+    /// The input ended, between packets or within one.
+    Eof,
+}
+
+/// Reads packets as lines, remembering one peeked packet. Upstream `struct packet_reader`.
+pub struct Reader<R: Read> {
+    input: R,
+    cached: Option<Result<ReadStatus, crate::Error>>,
+    /// The hash algorithm of the other side, once its advertisement names it.
+    pub hash: crate::oid::HashKind,
+    /// Whether an `ERR` packet ends the command with its message.
+    pub die_on_err: bool,
+}
+
+impl<R: Read> Reader<R> {
+    pub fn new(input: R, hash: crate::oid::HashKind) -> Self {
+        Self { input, cached: None, hash, die_on_err: false }
+    }
+
+    fn read_raw(&mut self) -> Result<ReadStatus, crate::Error> {
+        match read(&mut self.input) {
+            Ok(Packet::Data(mut data)) => {
+                if data.last() == Some(&b'\n') {
+                    data.pop();
+                }
+                if self.die_on_err && data.starts_with(b"ERR ") {
+                    return Err(crate::Error::fatal(message([
+                        &"remote error: " as _,
+                        &&data[4..] as _,
+                    ])));
+                }
+                Ok(ReadStatus::Normal(data))
+            }
+            Ok(Packet::Flush) => Ok(ReadStatus::Flush),
+            Ok(Packet::Delim) => Ok(ReadStatus::Delim),
+            Ok(Packet::ResponseEnd) => Ok(ReadStatus::ResponseEnd),
+            Err(ReadError::Closed) => Ok(ReadStatus::Eof),
+            Err(error) => Err(crate::Error::fatal(error.message())),
+        }
+    }
+
+    pub fn input_mut(&mut self) -> &mut R {
+        &mut self.input
+    }
+
+    pub fn read(&mut self) -> Result<ReadStatus, crate::Error> {
+        if let Some(cached) = self.cached.take() {
+            return cached;
+        }
+        self.read_raw()
+    }
+
+    pub fn peek(&mut self) -> Result<ReadStatus, crate::Error> {
+        if self.cached.is_none() {
+            let status = self.read_raw();
+            self.cached = Some(status.clone());
+        }
+        self.cached.clone().unwrap_or(Ok(ReadStatus::Eof))
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
