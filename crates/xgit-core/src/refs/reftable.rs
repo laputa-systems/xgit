@@ -27,8 +27,8 @@ use crate::{Error, Result};
 use super::files::{is_missing, parse_loose};
 use super::name::{self, Owner};
 use super::transaction::{
-    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, SymbolicPolicy, UpdateContext, check_available, check_old,
-    fatal, peel, split_head, split_symbolic,
+    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, Refusal, Rejected, SymbolicPolicy,
+    TransactionFailure, UpdateContext, check_available, check_old, fatal, peel, split_head, split_symbolic,
 };
 use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Resolution, Stored, Target, follow, read};
 
@@ -152,15 +152,19 @@ struct Locked {
 
 struct Transaction<'a> {
     refs: &'a Reftable,
+    context: &'a UpdateContext<'a>,
     options: WriteOptions,
+    log_refs: LogRefs,
     /// What the transaction changes, apart from logs.
     names: BTreeSet<Vec<u8>>,
     pending: VecDeque<Pending>,
     locked: Vec<Locked>,
-    /// Names that do not exist yet.
-    fresh: Vec<Vec<u8>>,
+    /// Changes whose ref does not exist yet, which the final check can reject.
+    fresh: Vec<Change>,
     /// The ref that `HEAD` points to.
     head: Option<Vec<u8>>,
+    allow_failure: bool,
+    rejections: Vec<Rejected>,
 }
 
 pub(super) fn is_marker(update: &LogUpdate) -> bool {
@@ -264,7 +268,13 @@ impl Reftable {
     }
 
     /// The records for the changes queued for one stack. Upstream `write_transaction_table`.
-    fn records(&self, locked: &Locked, settings: &Settings, committer: &Committer) -> Result<Batch> {
+    fn records(
+        &self,
+        locked: &Locked,
+        options: &WriteOptions,
+        log_refs: LogRefs,
+        committer: &Committer,
+    ) -> Result<Batch> {
         // Not borrowed for long, because looking for other refs reloads the stack.
         let stack = &locked.stack;
         let update_index = stack.borrow().next_update_index().map_err(unwritable)?;
@@ -275,7 +285,7 @@ impl Reftable {
                 let logs = stack.borrow().merged().read_logs(name).map_err(unwritable)?;
                 batch.logs.extend(logs.iter().map(|log| tombstone(name, log.update_index)));
             } else if change.log == LogPolicy::Always
-                || (change.log == LogPolicy::Configured && self.wants_log(&change.name, settings.log_refs)?)
+                || (change.log == LogPolicy::Configured && self.wants_log(&change.name, log_refs)?)
             {
                 let oid = match new {
                     NewValue::Deleted => Some(Oid::null(self.hash)),
@@ -286,7 +296,7 @@ impl Reftable {
                     },
                 };
                 if let Some(oid) = oid {
-                    let message = log_message(&change.message, &settings.options);
+                    let message = log_message(&change.message, options);
                     batch.logs.push(committer.log(name, update_index, (*current, oid), &message));
                 }
             }
@@ -326,10 +336,15 @@ impl Transaction<'_> {
 
     /// Checks one change against what the ref is now, and splits it when it goes through a
     /// symbolic ref. Upstream `prepare_single_update`.
-    fn prepare(&mut self, mut pending: Pending) -> Result<()> {
+    fn prepare_pending(&mut self, mut pending: Pending) -> std::result::Result<(), TransactionFailure> {
         let Pending { change, origin, .. } = &pending;
         let (name, origin) = (change.name.clone(), origin.clone());
-        let refuse = |reason: &[u8]| fatal(&[b"cannot lock ref '", &origin, b"': ", reason]);
+        let refuse = |refusal: Refusal, reason: &[u8]| {
+            TransactionFailure::refused(
+                refusal,
+                [&b"cannot lock ref '"[..], &origin[..], &b"': "[..], reason].concat(),
+            )
+        };
         let local = self.refs.locate(&name).1;
 
         if self.head.as_deref() == Some(local) && !pending.log_only && !pending.via_head {
@@ -337,40 +352,45 @@ impl Transaction<'_> {
         }
 
         // Upstream reads first, so another process can still change a ref in a second stack.
-        self.lock(&name)?;
+        self.lock(&name).map_err(TransactionFailure::generic)?;
         let mut current = Oid::null(self.refs.hash);
         let mut referent = None;
-        match self.refs.read(&name)? {
+        match self.refs.read(&name).map_err(TransactionFailure::generic)? {
             Some(Target::Oid(oid)) => current = oid,
             Some(Target::Symbolic(target)) => referent = Some(target),
-            Some(Target::Broken) => return Err(refuse(b"error reading reference")),
+            Some(Target::Broken) => return Err(refuse(Refusal::Generic, b"error reading reference")),
             None if matches!(change.old, None | Some(OldValue::Missing)) => {
-                self.fresh.push(name);
+                self.fresh.push(change.clone());
                 if !matches!(change.new, None | Some(NewValue::Deleted)) {
-                    self.queue(pending, current, false)?;
+                    self.queue(pending, current, false).map_err(TransactionFailure::generic)?;
                 }
                 return Ok(());
             }
             None => {
-                return Err(refuse(&[b"unable to resolve reference '", &name[..], b"'"].concat()));
+                return Err(refuse(
+                    Refusal::NonexistentRef,
+                    &[&b"unable to resolve reference '"[..], &name[..], &b"'"[..]].concat(),
+                ));
             }
         }
 
         if let Some(target) = &referent {
             let replaces = change.symbolic == SymbolicPolicy::Replace;
             if !replaces && name::is_valid(target) {
-                self.lock(target)?;
+                self.lock(target).map_err(TransactionFailure::generic)?;
             }
-            match follow(self.refs, &name, Some(Target::Symbolic(target.clone())))? {
+            let resolution = follow(self.refs, &name, Some(Target::Symbolic(target.clone())))
+                .map_err(TransactionFailure::generic)?;
+            match resolution {
                 Resolution::Found { oid, .. } => current = oid,
                 Resolution::Broken | Resolution::TooDeep if replaces && change.old.is_some() => {
-                    return Err(refuse(b"error reading reference"));
+                    return Err(refuse(Refusal::Generic, b"error reading reference"));
                 }
                 _ => {}
             }
             if !replaces {
                 if !name::is_valid(target) {
-                    return Err(refuse(b"error reading reference"));
+                    return Err(refuse(Refusal::Generic, b"error reading reference"));
                 }
                 self.pending.push_back(split_symbolic(&mut self.names, &mut pending, target, local == b"HEAD")?);
             }
@@ -384,9 +404,63 @@ impl Transaction<'_> {
             Some(NewValue::Symbolic(_)) => true,
         };
         if changes || pending.log_only || referent.is_some() {
-            self.queue(pending, current, referent.is_some())?;
+            self.queue(pending, current, referent.is_some()).map_err(TransactionFailure::generic)?;
         }
         Ok(())
+    }
+
+    /// Records that a batch skips this change and drops what it queued.
+    fn reject(&mut self, change: &Change, failure: TransactionFailure) {
+        let rejected = Rejected::from_change(change, failure.refusal, failure.details(), self.refs.hash);
+        self.rejections.push(rejected);
+        self.names.remove(&change.name);
+        for locked in &mut self.locked {
+            locked.queued.retain(|queued| queued.change.change.name != change.name);
+        }
+    }
+}
+
+struct PreparedReftable<'a> {
+    transaction: Option<Transaction<'a>>,
+}
+
+impl PreparedTransaction for PreparedReftable<'_> {
+    fn commit(&mut self) -> Result<()> {
+        let Some(mut transaction) = self.transaction.take() else { return Ok(()) };
+        let committer = Committer::load(transaction.context)?;
+        let (refs, options, log_refs) = (transaction.refs, transaction.options, transaction.log_refs);
+        let mut result = Ok(());
+        for locked in transaction.locked.drain(..) {
+            let batch = match refs.records(&locked, &options, log_refs, &committer) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            let last = match locked.stack.borrow().next_update_index() {
+                Ok(last) => last,
+                Err(failure) => {
+                    result = Err(unwritable(failure));
+                    break;
+                }
+            };
+            if let Err(error) = finish(&locked.stack, locked.addition, last, batch) {
+                result = Err(error);
+                break;
+            }
+        }
+        result
+    }
+
+    fn abort(&mut self) {
+        self.transaction.take();
+    }
+}
+
+impl Drop for PreparedReftable<'_> {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -525,37 +599,59 @@ impl Backend for Reftable {
         self.visible(list, |name| name)
     }
 
-    fn update(&self, changes: Vec<Change>, names: BTreeSet<Vec<u8>>, context: &UpdateContext<'_>) -> Result<()> {
-        let settings = Settings::load(context)?;
-        let committer = Committer::load(context)?;
+    fn prepare<'a>(
+        &'a self,
+        changes: Vec<Change>,
+        names: BTreeSet<Vec<u8>>,
+        context: &'a UpdateContext<'a>,
+        allow_failure: bool,
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+        let settings = Settings::load(context).map_err(TransactionFailure::generic)?;
         let pending = changes.into_iter().map(Pending::from).collect();
         let mut transaction = Transaction {
             refs: self,
+            context,
             options: settings.options,
+            log_refs: settings.log_refs,
             names,
             pending,
             locked: Vec::new(),
             fresh: Vec::new(),
             head: None,
+            allow_failure,
+            rejections: Vec::new(),
         };
         for name in transaction.names.clone() {
-            transaction.lock(&name)?;
+            transaction.lock(&name).map_err(TransactionFailure::generic)?;
         }
-        if let Some(Target::Symbolic(target)) = self.read(b"HEAD")? {
+        if let Some(Target::Symbolic(target)) = self.read(b"HEAD").map_err(TransactionFailure::generic)? {
             transaction.head = Some(target);
         }
         while let Some(pending) = transaction.pending.pop_front() {
-            transaction.prepare(pending)?;
+            let candidate = pending.change.clone();
+            match transaction.prepare_pending(pending) {
+                Ok(()) => {}
+                Err(failure) if transaction.allow_failure && failure.rejectable() => {
+                    transaction.reject(&candidate, failure);
+                }
+                Err(failure) => return Err(failure),
+            }
         }
-        for name in &transaction.fresh {
-            check_available(self, name, &transaction.names, None)?;
+        let fresh = std::mem::take(&mut transaction.fresh);
+        for change in fresh {
+            if !transaction.names.contains(&change.name) {
+                continue;
+            }
+            match check_available(self, &change.name, &transaction.names, None) {
+                Ok(()) => {}
+                Err(failure) if transaction.allow_failure && failure.rejectable() => {
+                    transaction.reject(&change, failure);
+                }
+                Err(failure) => return Err(failure),
+            }
         }
-        for locked in transaction.locked {
-            let batch = self.records(&locked, &settings, &committer)?;
-            let last = locked.stack.borrow().next_update_index().map_err(unwritable)?;
-            finish(&locked.stack, locked.addition, last, batch)?;
-        }
-        Ok(())
+        let rejections = std::mem::take(&mut transaction.rejections);
+        Ok((Box::new(PreparedReftable { transaction: Some(transaction) }), rejections))
     }
 
     /// Upstream `write_copy_table`.
@@ -586,7 +682,8 @@ impl Backend for Reftable {
             return Ok(());
         }
         let deletes = original == Original::Delete;
-        check_available(self, to, &BTreeSet::new(), deletes.then_some(from))?;
+        check_available(self, to, &BTreeSet::new(), deletes.then_some(from))
+            .map_err(|failure| Error::Fatal(failure.details()))?;
 
         // The new log records that the old ref went away and that the new one came, which
         // takes two entries of different update indexes.

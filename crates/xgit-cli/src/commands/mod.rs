@@ -39,6 +39,7 @@ mod show_index;
 mod stripspace;
 mod symbolic_ref;
 mod update_index;
+mod update_ref;
 mod unpack_file;
 mod unpack_objects;
 mod var;
@@ -86,6 +87,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
     ("update-index", update_index::run),
+    ("update-ref", update_ref::run),
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("var", var::run),

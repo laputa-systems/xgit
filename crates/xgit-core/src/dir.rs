@@ -648,14 +648,13 @@ fn read_gitfile_gently(path: &Path) -> std::result::Result<PathBuf, GitfileError
 
 /// Upstream `read_gitfile_raw`: the path after `gitdir: `, without resolving or checking it.
 fn read_gitfile_raw(path: &Path) -> std::result::Result<Vec<u8>, GitfileError> {
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Err(GitfileError::Missing);
         }
-        Err(_) => return Err(GitfileError::OpenFailed),
+        Err(_) => return Err(GitfileError::StatFailed),
     };
-    let metadata = file.metadata().map_err(|_| GitfileError::StatFailed)?;
     if metadata.is_dir() {
         return Err(GitfileError::IsADirectory);
     }
@@ -665,6 +664,7 @@ fn read_gitfile_raw(path: &Path) -> std::result::Result<Vec<u8>, GitfileError> {
     if metadata.len() > 1 << 20 {
         return Err(GitfileError::TooLarge);
     }
+    let mut file = fs::File::open(path).map_err(|_| GitfileError::OpenFailed)?;
     let mut buffer = Vec::new();
     if file.read_to_end(&mut buffer).is_err() {
         return Err(GitfileError::ReadFailed);
