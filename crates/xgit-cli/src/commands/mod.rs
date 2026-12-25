@@ -12,6 +12,7 @@ mod check_attr;
 mod check_mailmap;
 mod check_ref_format;
 mod checkout_index;
+mod checkout_worker;
 mod cat_file;
 mod clean;
 mod column;
@@ -20,9 +21,11 @@ mod credential;
 mod credential_store;
 mod count_objects;
 mod commit_tree;
+mod fast_import;
 mod for_each_repo;
 mod get_tar_commit_id;
 mod hash_object;
+mod help;
 mod hook;
 mod index_pack;
 mod init;
@@ -37,6 +40,7 @@ mod rev_parse;
 mod read_tree;
 mod sh_i18n_envsubst;
 mod show_index;
+mod show_ref;
 mod stripspace;
 mod symbolic_ref;
 mod update_index;
@@ -59,6 +63,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
     ("check-ref-format", check_ref_format::run),
+    ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
     ("clean", clean::run),
@@ -68,9 +73,11 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("commit-tree", commit_tree::run),
+    ("fast-import", fast_import::run),
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
+    ("help", help::run),
     ("hook", hook::run),
     ("index-pack", index_pack::run),
     ("init", init::run),
@@ -86,6 +93,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("read-tree", read_tree::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-index", show_index::run),
+    ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
     ("update-index", update_index::run),
