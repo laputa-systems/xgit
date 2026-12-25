@@ -29,6 +29,7 @@ mod mktag;
 mod mktree;
 mod ls_files;
 mod ls_tree;
+mod mailinfo;
 mod mailsplit;
 mod prune_packed;
 mod sh_i18n_envsubst;
@@ -73,6 +74,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mktree", mktree::run),
     ("ls-files", ls_files::run),
     ("ls-tree", ls_tree::run),
+    ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("prune-packed", prune_packed::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
