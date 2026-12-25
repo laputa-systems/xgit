@@ -159,7 +159,10 @@ fn emit_path(
                 let one = FileSpec::present(fullpath.clone(), old.mode, old.oid);
                 let two = FileSpec::present(fullpath, new.mode, new.oid);
                 let mut pair = FilePair::new(one, two);
-                if old.mode.bits() == new.mode.bits() && old.oid == new.oid {
+                if old.mode.bits() == new.mode.bits()
+                    && old.oid == new.oid
+                    && !opts.find_copies_harder
+                {
                     None
                 } else {
                     pair.status = STATUS_MODIFIED;
@@ -244,7 +247,10 @@ fn walk(
             Ordering::Equal => {
                 let (Some(new_item), Some(old_item)) = (new, old) else { break };
 
-                if old_item.oid != new_item.oid || old_item.mode.bits() != new_item.mode.bits() {
+                if old_item.oid != new_item.oid
+                    || old_item.mode.bits() != new_item.mode.bits()
+                    || opts.find_copies_harder
+                {
                     emit_path(
                         odb,
                         pairs,

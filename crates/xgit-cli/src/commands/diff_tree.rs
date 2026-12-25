@@ -34,6 +34,33 @@ git diff-tree [--stdin] [-m] [-s] [-v] [--no-commit-id] [--pretty]
   --combined-all-paths
                 show name of file in all parents for combined diffs
   --root        include the initial commit as diff against /dev/null
+
+common diff options:
+  -z            output diff-raw with lines terminated with NUL.
+  -p            output patch format.
+  -u            synonym for -p.
+  --patch-with-raw
+                output both a patch and the diff-raw format.
+  --stat        show diffstat instead of patch.
+  --numstat     show numeric diffstat instead of patch.
+  --patch-with-stat
+                output a patch and prepend its diffstat.
+  --name-only   show only names of changed files.
+  --name-status show names and status of changed files.
+  --full-index  show full object name on index lines.
+  --abbrev=<n>  abbreviate object names in diff-tree header and diff-raw.
+  -R            swap input file pairs.
+  -B            detect complete rewrites.
+  -M            detect renames.
+  -C            detect copies.
+  --find-copies-harder
+                try unchanged files as candidate for copy detection.
+  -l<n>         limit rename attempts up to <n> paths.
+  -O<file>      reorder diffs according to the <file>.
+  -S<string>    find filepair whose only one side contains the string.
+  --pickaxe-all
+                show all files diff when -S is used and hit is found.
+  -a  --text    treat all files as text.
 ";
 
 fn usage() -> Error {
@@ -81,6 +108,7 @@ struct Cli {
     combined_all_paths: bool,
     abbrev_commit: bool,
     always_show_header: bool,
+    shown_one: bool,
     show_notes: bool,
     show_notes_given: bool,
     pending: Vec<Pending>,
@@ -109,6 +137,7 @@ impl Cli {
             combined_all_paths: false,
             abbrev_commit: false,
             always_show_header: false,
+            shown_one: false,
             show_notes: false,
             show_notes_given: false,
             pending: Vec::new(),
@@ -527,15 +556,19 @@ impl<'a> Runner<'a> {
         };
         if !self.cli.verbose_header {
             out.extend_from_slice(&oid_text);
-            if let Some(parent) = from {
-                out.extend_from_slice(b" (from ");
-                out.extend_from_slice(&self.abbrev_oid(parent, abbrev_len)?);
-                out.push(b')');
-            }
             out.push(self.cli.diff.line_termination);
             return Ok(());
         }
         let pretty = self.cli.pretty.clone().unwrap_or(Pretty::Medium);
+        let use_terminator = match &pretty {
+            Pretty::Oneline => true,
+            Pretty::User { terminator, .. } => *terminator,
+            Pretty::Medium => false,
+        };
+        if self.cli.shown_one && !use_terminator {
+            out.push(self.cli.diff.line_termination);
+        }
+        self.cli.shown_one = true;
         match pretty {
             Pretty::Oneline => {
                 out.extend_from_slice(&oid_text);
@@ -557,6 +590,19 @@ impl<'a> Runner<'a> {
                     out.push(b')');
                 }
                 out.push(b'\n');
+                if commit.commit.parents.len() > 1 {
+                    out.extend_from_slice(b"Merge:");
+                    for parent in &commit.commit.parents {
+                        out.push(b' ');
+                        if self.cli.diff.abbrev == 0 {
+                            out.extend_from_slice(parent.to_string().as_bytes());
+                        } else {
+                            let digits = self.abbrev_oid(parent, self.cli.diff.abbrev)?;
+                            out.extend_from_slice(&digits);
+                        }
+                    }
+                    out.push(b'\n');
+                }
                 let author = author_name(&commit.commit.author);
                 out.extend_from_slice(b"Author: ");
                 out.extend_from_slice(author);
@@ -958,6 +1004,15 @@ fn parse_parent_list(rest: &[u8], hash: xgit_core::oid::HashKind, odb: &Odb) -> 
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    if arguments.len() == 1
+        && matches!(arguments[0].as_bytes(), b"-h" | b"--help-all")
+    {
+        let mut text = b"usage: ".to_vec();
+        text.extend_from_slice(USAGE.as_bytes());
+        text.push(b'\n');
+        context.write(&text)?;
+        return Ok(0);
+    }
     let repository = context.repository()?;
     let directory = context.directory()?.to_owned();
     let prefix = repository.prefix(&directory);
