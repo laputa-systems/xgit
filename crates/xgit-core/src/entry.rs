@@ -9,10 +9,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, symlink};
 use std::path::Path;
 
+use crate::attributes::Sources;
 use crate::convert::{CheckoutMetadata, Converter};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
-use crate::index::{Entry, Index, Stage, Trust, Worktree};
+use crate::index::{Entry, Index, Trust, Worktree};
 use crate::object::ObjectKind;
 use crate::odb::{Notices, Odb, ReadError};
 use crate::repository::Repository;
@@ -33,6 +34,7 @@ pub struct Checkout<'a> {
     pub refresh_cache: bool,
     worktree: Worktree<'a>,
     converter: Converter,
+    repository: &'a Repository,
     odb: &'a Odb,
     notices: Notices,
     recurse_submodules: bool,
@@ -54,6 +56,7 @@ impl<'a> Checkout<'a> {
             refresh_cache: false,
             worktree,
             converter,
+            repository,
             odb,
             notices: odb.notices().clone(),
             recurse_submodules,
@@ -131,24 +134,6 @@ impl<'a> Checkout<'a> {
         Ok(!self.worktree.matches(index, &probe, meta, Trust::Files)?)
     }
 
-    /// Upstream reads a missing `.gitattributes` from the index; attributes cannot yet.
-    fn check_attributes_are_on_disk(&self, index: &Index, path: &[u8]) -> Result<()> {
-        let slashes = path.iter().enumerate().filter(|&(_, &byte)| byte == b'/').map(|(at, _)| at + 1);
-        for start in std::iter::once(0).chain(slashes) {
-            let name = [&path[..start], b".gitattributes"].concat();
-            if name == path {
-                continue;
-            }
-            if index.find(&name, Stage::Merged)?.is_some() && self.worktree.lstat(&name).is_err() {
-                return Err(Error::Unsupported(message([
-                    &"reading attributes from the index: " as _,
-                    &name as _,
-                ])));
-            }
-        }
-        Ok(())
-    }
-
     fn read_blob(&mut self, entry: &Entry) -> Option<Vec<u8>> {
         match self.odb.read(&entry.oid) {
             Ok(Some(object)) if object.kind == ObjectKind::Blob => Some(object.data),
@@ -200,9 +185,10 @@ impl<'a> Checkout<'a> {
                 }
             }
             Mode::FILE | Mode::EXECUTABLE => {
-                self.check_attributes_are_on_disk(index, &entry.path)?;
                 let Some(data) = self.read_blob(entry) else { return Ok(false) };
-                let data = self.converter.convert_to_worktree(&entry.path, data, &metadata)?;
+                let sources =
+                    Sources { repository: Some(self.repository), odb: Some(self.odb), index: Some(index) };
+                let data = self.converter.convert_to_worktree(sources, &entry.path, data, &metadata)?;
                 self.write_file_entry(entry, path, to_tempfile, &data, &mut fstat)?
             }
             Mode::GITLINK => {

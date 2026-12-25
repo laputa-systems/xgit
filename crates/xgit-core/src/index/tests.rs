@@ -526,7 +526,7 @@ fn an_index_that_expands_without_end_is_refused() {
 }
 
 #[test]
-fn line_endings_follow_the_index_and_attributes_in_it_are_refused() {
+fn line_endings_and_attributes_follow_the_index() {
     let hash = HashKind::Sha1;
     let mut fixture = Fixture::new("index-crlf", hash);
     fixture.configure("[core]\nautocrlf=true\nsafecrlf=false");
@@ -542,9 +542,13 @@ fn line_endings_follow_the_index_and_attributes_in_it_are_refused() {
     assert_eq!(index.add(old, ADD, &settings()), Ok(true));
     assert_eq!(hash_file(&index), Ok(stored));
 
-    let mut index = Index::empty(hash);
-    assert_eq!(index.add(entry(".gitattributes", Stage::Merged, hash), ADD, &settings()), Ok(true));
-    assert!(matches!(hash_file(&index), Err(Error::Unsupported(_))));
+    let rules = fixture.put(ObjectKind::Blob, b"f text\n");
+    let rules = Entry::new(b".gitattributes".to_vec(), Stage::Merged, Mode::FILE, rules);
+    assert_eq!(index.add(rules, ADD, &settings()), Ok(true));
+    assert_eq!(hash_file(&index), Ok(fixture.put(ObjectKind::Blob, b"a\n")));
+    fs::write(fixture.root().join(".gitattributes"), "f -text\n").unwrap();
+    let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+    assert_eq!(worktree.hash_file(&index, b"f", &meta, Storage::HashOnly), Ok(stored));
 }
 
 #[test]

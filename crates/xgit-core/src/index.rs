@@ -35,7 +35,7 @@ pub use stat::Stat;
 #[doc(inline)]
 pub use verify::{entry_mode, verify_path};
 #[doc(inline)]
-pub use worktree::{is_missing, Storage, Trust, Worktree};
+pub use worktree::{checked_out_commit, is_missing, Storage, Trust, Worktree};
 
 const NAME_LENGTH: u16 = 0x0fff;
 const EXTENDED: u16 = 0x4000;

@@ -241,6 +241,10 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 let path = value("no file given for '--shallow-file' option")?;
                 context.environment.set("GIT_SHALLOW_FILE", path);
             }
+            ("--attr-source", _) => {
+                let tree = value("no attribute source given for --attr-source")?;
+                context.environment.set("GIT_ATTR_SOURCE", tree);
+            }
             ("-c", _) => {
                 let setting = value("-c expects a configuration string")?.as_bytes();
                 match setting.iter().position(|&byte| byte == b'=') {
@@ -288,7 +292,7 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 return Ok(None);
             }
             ("-p" | "--paginate" | "--html-path" | "--man-path" | "--info-path", false)
-            | ("--list-cmds" | "--attr-source", _) => {
+            | ("--list-cmds", _) => {
                 return Err(Error::Unsupported(message([&"global option " as _, &word.as_os_str() as _])));
             }
             _ => {

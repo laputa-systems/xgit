@@ -16,7 +16,7 @@ mod tests;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use crate::attributes::Attributes;
+use crate::attributes::{Attributes, Sources};
 use crate::config::Config;
 use crate::environment::Environment;
 use crate::error::message;
@@ -32,8 +32,7 @@ pub use delayed::DelayedCheckout;
 use filter::{Direction, Filters, Outcome};
 #[doc(inline)]
 pub use filter::CheckoutMetadata;
-#[doc(inline)]
-pub use line_endings::Staged;
+use line_endings::Staged;
 
 /// Converts the files of one worktree. Long-running filters keep running until this is dropped.
 ///
@@ -69,9 +68,9 @@ impl Converter {
         notices: &Notices,
     ) -> Result<Self> {
         let work_tree = repository.and_then(|repository| repository.work_tree.as_deref());
-        let git_dir = repository.map(|repository| repository.git_dir.as_path());
+        let common_dir = repository.map(|repository| repository.common_dir.as_path());
         Ok(Self {
-            attributes: Attributes::load(environment, config, work_tree, git_dir)?,
+            attributes: Attributes::load(environment, config, work_tree, common_dir)?,
             line_endings: line_endings::Settings::from_config(config)?,
             checked_encodings: config.string("core.checkroundtripencoding")?.unwrap_or(b"SHIFT-JIS").to_vec(),
             hash: repository.map_or(HashKind::Sha1, |repository| repository.format.hash),
@@ -81,17 +80,17 @@ impl Converter {
         })
     }
 
-    /// The content of a file as a blob. `staged` is what line endings that depend on the content
-    /// are compared with; without it the path counts as new. Only with [`Storage::Write`] are
+    /// The content of a file as a blob. Line endings that depend on the content are compared with
+    /// the blob in the index of `sources`; without it the path counts as new. Only with [`Storage::Write`] are
     /// losses in a round trip reported and failed encodings fatal. Upstream `convert_to_git`.
     pub fn convert_to_git(
         &self,
+        sources: Sources<'_>,
         path: &[u8],
         mut data: Vec<u8>,
         storage: Storage,
-        staged: Option<Staged<'_>>,
     ) -> Result<Vec<u8>> {
-        let actions = self.actions(path)?;
+        let actions = self.actions(sources, path)?;
         if let Some(driver) = actions.driver {
             match self.filters.apply(driver, Direction::Clean, path, &data, None)? {
                 Outcome::Filtered(output) => data = output,
@@ -110,6 +109,7 @@ impl Converter {
             let checked = &self.checked_encodings;
             data = encoding::to_git(path, data, encoding, storage, checked, &self.notices)?;
         }
+        let staged = sources.index.zip(sources.odb).map(|(index, odb)| Staged { index, odb });
         data = self.line_endings.to_git(path, data, actions.line_endings, storage, staged, &self.notices)?;
         Ok(if actions.ident { ident::to_git(data) } else { data })
     }
@@ -117,8 +117,8 @@ impl Converter {
     /// Whether [`Self::convert_to_git`] may change some content of this path: it has a filter, an
     /// encoding, `ident` or line endings to convert. The content itself is not looked at, so `true`
     /// does not mean that a given file differs from its blob. Upstream `would_convert_to_git`.
-    pub fn would_convert_to_git(&self, path: &[u8]) -> Result<bool> {
-        let actions = self.actions(path)?;
+    pub fn would_convert_to_git(&self, sources: Sources<'_>, path: &[u8]) -> Result<bool> {
+        let actions = self.actions(sources, path)?;
         Ok(actions.driver.is_some()
             || actions.encoding.is_some()
             || actions.ident
@@ -126,8 +126,14 @@ impl Converter {
     }
 
     /// The content of a blob as a file. Upstream `convert_to_working_tree`.
-    pub fn convert_to_worktree(&self, path: &[u8], data: Vec<u8>, metadata: &CheckoutMetadata) -> Result<Vec<u8>> {
-        match self.smudge(path, data, metadata, None)? {
+    pub fn convert_to_worktree(
+        &self,
+        sources: Sources<'_>,
+        path: &[u8],
+        data: Vec<u8>,
+        metadata: &CheckoutMetadata,
+    ) -> Result<Vec<u8>> {
+        match self.smudge(sources, path, data, metadata, None)? {
             Smudged::Content(data) => Ok(data),
             Smudged::Delayed => Err(Error::fatal("a filter delayed a file without being allowed to")),
         }
@@ -137,22 +143,24 @@ impl Converter {
     /// Upstream `async_convert_to_working_tree`.
     pub fn convert_to_worktree_or_delay(
         &self,
+        sources: Sources<'_>,
         path: &[u8],
         data: Vec<u8>,
         metadata: &CheckoutMetadata,
         delayed: &mut DelayedCheckout,
     ) -> Result<Smudged> {
-        self.smudge(path, data, metadata, Some(delayed))
+        self.smudge(sources, path, data, metadata, Some(delayed))
     }
 
     fn smudge(
         &self,
+        sources: Sources<'_>,
         path: &[u8],
         mut data: Vec<u8>,
         metadata: &CheckoutMetadata,
         delayed: Option<&mut DelayedCheckout>,
     ) -> Result<Smudged> {
-        let actions = self.actions(path)?;
+        let actions = self.actions(sources, path)?;
         if actions.ident {
             data = ident::to_worktree(data, self.hash)?;
         }
@@ -182,8 +190,8 @@ impl Converter {
     }
 
     /// Upstream `convert_attrs`.
-    fn actions(&self, path: &[u8]) -> Result<Actions<'_>> {
-        let (values, warnings) = self.attributes.get_with_warnings(path);
+    fn actions(&self, sources: Sources<'_>, path: &[u8]) -> Result<Actions<'_>> {
+        let (values, warnings) = self.attributes.get_with_warnings(sources, path)?;
         for warning in warnings {
             if self.warned.borrow_mut().insert(warning.clone()) {
                 self.notices.warning(warning);

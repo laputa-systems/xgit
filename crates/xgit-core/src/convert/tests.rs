@@ -33,20 +33,24 @@ impl World {
         Self { converter: converter.unwrap(), fixture, notices }
     }
 
+    fn sources(&self) -> Sources<'_> {
+        Sources { repository: Some(&self.fixture.repository), ..Sources::default() }
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.fixture.root().join(name)
     }
 
     fn clean(&self, path: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-        self.converter.convert_to_git(path, data.to_vec(), Storage::HashOnly, None)
+        self.converter.convert_to_git(self.sources(), path, data.to_vec(), Storage::HashOnly)
     }
 
     fn store(&self, path: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-        self.converter.convert_to_git(path, data.to_vec(), Storage::Write, None)
+        self.converter.convert_to_git(self.sources(), path, data.to_vec(), Storage::Write)
     }
 
     fn smudge(&self, path: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-        self.converter.convert_to_worktree(path, data.to_vec(), &CheckoutMetadata::default())
+        self.converter.convert_to_worktree(self.sources(), path, data.to_vec(), &CheckoutMetadata::default())
     }
 
     fn notices(&self) -> String {
@@ -114,6 +118,7 @@ fn guessed_text_keeps_crlf_that_its_blob_already_has() {
         .build();
     let index = Index::parse(std::path::Path::new("index"), &data, hash, &world.notices).unwrap();
     let staged = Staged { index: &index, odb: &odb };
+    let sources = Sources { index: Some(&index), odb: Some(&odb), ..world.sources() };
     for (path, has_crlf) in [
         ("a.txt", true),
         ("binary", false),
@@ -125,7 +130,7 @@ fn guessed_text_keeps_crlf_that_its_blob_already_has() {
         ("theirs", false),
     ] {
         assert_eq!(staged.has_crlf(path.as_bytes()), Ok(has_crlf), "{path}");
-        let data = world.converter.convert_to_git(path.as_bytes(), b"x\r\n".to_vec(), Storage::Write, Some(staged));
+        let data = world.converter.convert_to_git(sources, path.as_bytes(), b"x\r\n".to_vec(), Storage::Write);
         let keeps = has_crlf && path != "a.txt";
         assert_eq!(data.unwrap(), if keeps { &b"x\r\n"[..] } else { b"x\n" }, "{path}");
         assert_eq!(world.notices().is_empty(), keeps, "{path}");
@@ -140,7 +145,7 @@ fn a_path_would_be_converted_if_anything_applies_to_it() {
         "*.f filter=empty\n*.g filter=none\n*.i ident\n*.e working-tree-encoding=UTF-16\n\
          *.u working-tree-encoding=utf8\n*.t text\n*.b -text\n*.s working-tree-encoding\n",
     );
-    let would = |path: &str| world.converter.would_convert_to_git(path.as_bytes());
+    let would = |path: &str| world.converter.would_convert_to_git(world.sources(), path.as_bytes());
     for path in ["a.f", "a.i", "a.e", "a.t"] {
         assert_eq!(would(path), Ok(true), "{path}");
     }
@@ -149,7 +154,7 @@ fn a_path_would_be_converted_if_anything_applies_to_it() {
     }
     assert_eq!(would("a.s"), Err(Error::fatal("true/false are no valid working-tree-encodings")));
     let guessed = World::new("would-auto", "[core]\nautocrlf=true", "");
-    assert_eq!(guessed.converter.would_convert_to_git(b"a"), Ok(true));
+    assert_eq!(guessed.converter.would_convert_to_git(guessed.sources(), b"a"), Ok(true));
 }
 
 #[test]
@@ -476,12 +481,12 @@ fn a_process_converts_many_files_and_is_told_about_them() {
         treeish: Some(treeish),
         blob: Some(blob),
     };
-    let smudged = world.converter.convert_to_worktree(b"hello.txt", b"uryyb".to_vec(), &metadata);
+    let smudged = world.converter.convert_to_worktree(world.sources(), b"hello.txt", b"uryyb".to_vec(), &metadata);
     assert_eq!(smudged.unwrap(), b"hello");
     let request = format!("smudge hello.txt ref=refs/heads/main treeish={treeish} blob={blob} can=");
     assert_eq!(world.last_request(), request);
     let null = CheckoutMetadata { blob: Some(Oid::null(HashKind::Sha1)), ..CheckoutMetadata::default() };
-    world.converter.convert_to_worktree(b"hello.txt", b"uryyb".to_vec(), &null).unwrap();
+    world.converter.convert_to_worktree(world.sources(), b"hello.txt", b"uryyb".to_vec(), &null).unwrap();
     assert_eq!(world.last_request(), "smudge hello.txt ref= treeish= blob= can=");
     assert_eq!(world.clean(b"big.txt", &vec![b'a'; 70000]).unwrap(), vec![b'n'; 70000]);
     assert_eq!(world.starts(), 1);
@@ -517,7 +522,7 @@ fn a_process_delivers_delayed_files_later() {
     let metadata = CheckoutMetadata::default();
     let mut delayed = DelayedCheckout::default();
     let convert = |data: &[u8], delayed: &mut DelayedCheckout| {
-        world.converter.convert_to_worktree_or_delay(b"slow.txt", data.to_vec(), &metadata, delayed)
+        world.converter.convert_to_worktree_or_delay(world.sources(), b"slow.txt", data.to_vec(), &metadata, delayed)
     };
     assert_eq!(convert(b"hello", &mut delayed), Ok(Smudged::Delayed));
     assert_eq!(world.last_request(), "smudge slow.txt ref= treeish= blob= can=1");

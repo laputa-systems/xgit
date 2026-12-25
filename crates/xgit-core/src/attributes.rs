@@ -1,7 +1,7 @@
 //! `.gitattributes`: which attributes a path has. Files nearer the path win over farther ones,
 //! `info/attributes` over both, and the global and system files come last.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -9,18 +9,18 @@ use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use crate::config::{Config, xdg_config_home};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
-use crate::index::{Entry, Index, Stage};
+use crate::index::{Index, Stage, checked_out_commit};
 use crate::object::ObjectKind;
+use crate::object_name::{Answer, Hint, ObjectNames, Options};
 use crate::odb::{Notice, Odb, ReadError};
 use crate::oid::Oid;
 use crate::quote::unquote_c_style;
-use crate::refs::{Refs, Resolution};
-use crate::repository::{Discovery, Repository};
+use crate::refs::Refs;
+use crate::repository::Repository;
 use crate::tree::{self, Mode};
 use crate::wildmatch::{self, Flags};
 use crate::{Error, Result};
@@ -33,6 +33,8 @@ const INFO_ATTRIBUTES: &str = "info/attributes";
 const GITATTRIBUTES: &str = ".gitattributes";
 
 pub type Values = HashMap<Vec<u8>, Value>;
+/// An attribute and its value.
+pub type Row = (Vec<u8>, Value);
 pub type QueryItem = (Vec<u8>, Option<Value>);
 
 /// Which side of the index and work tree attributes are read from. Upstream
@@ -44,6 +46,15 @@ pub enum Direction {
     Index,
 }
 
+/// Where attributes that are not in the worktree are read from.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sources<'a> {
+    pub repository: Option<&'a Repository>,
+    pub odb: Option<&'a Odb>,
+    /// Without one the index counts as empty.
+    pub index: Option<&'a Index>,
+}
+
 /// Where attributes come from in one repository.
 #[derive(Clone, Debug)]
 pub struct Attributes {
@@ -51,14 +62,22 @@ pub struct Attributes {
     system: bool,
     global: Option<PathBuf>,
     work_tree: Option<PathBuf>,
-    git_dir: Option<PathBuf>,
+    common_dir: Option<PathBuf>,
     environment: Environment,
     direction: Direction,
-    odb: Option<Rc<Odb>>,
-    index: Option<Index>,
-    tree: Option<Oid>,
+    /// `attr.tree`.
+    configured_source: Option<Vec<u8>>,
+    /// The tree that is read in place of the worktree, once something asked for attributes.
+    source: OnceCell<Option<Oid>>,
     cache: RefCell<HashMap<CacheKey, Cached>>,
     interned: RefCell<Interned>,
+}
+
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    sources: Sources<'a>,
+    /// Read in place of the worktree and the index.
+    tree: Option<Oid>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +113,7 @@ impl Attributes {
         environment: &Environment,
         config: &Config,
         work_tree: Option<&Path>,
-        git_dir: Option<&Path>,
+        common_dir: Option<&Path>,
     ) -> Result<Self> {
         Ok(Self {
             ignore_case: config.flag("core.ignorecase")?.unwrap_or(false),
@@ -104,21 +123,14 @@ impl Attributes {
                 None => xdg_config_home(environment, b"attributes"),
             },
             work_tree: work_tree.map(Path::to_owned),
-            git_dir: git_dir.map(Path::to_owned),
+            common_dir: common_dir.map(Path::to_owned),
             environment: environment.clone(),
             direction: Direction::Checkin,
-            odb: None,
-            index: None,
-            tree: None,
+            configured_source: config.string("attr.tree")?.map(<[u8]>::to_vec),
+            source: OnceCell::new(),
             cache: RefCell::default(),
             interned: RefCell::default(),
         })
-    }
-
-    /// The object database and index that [Direction::Index] and source trees read from.
-    pub fn attach(&mut self, odb: Rc<Odb>, index: Option<Index>) {
-        self.odb = Some(odb);
-        self.index = index;
     }
 
     /// Upstream `git_attr_set_direction`.
@@ -129,9 +141,32 @@ impl Attributes {
         self.direction = direction;
     }
 
-    /// Upstream `set_git_attr_source`.
+    /// Reads from this tree, whatever the environment and the settings say.
     pub fn set_source(&mut self, tree: Oid) {
-        self.tree = Some(tree);
+        self.source = OnceCell::from(Some(tree));
+    }
+
+    /// Upstream `default_attr_source`.
+    fn source(&self, sources: Sources<'_>) -> Result<Option<Oid>> {
+        if let Some(source) = self.source.get() {
+            return Ok(*source);
+        }
+        let source = self.resolve_source(sources)?;
+        Ok(*self.source.get_or_init(|| source))
+    }
+
+    /// Upstream `compute_default_attr_source`.
+    fn resolve_source(&self, sources: Sources<'_>) -> Result<Option<Oid>> {
+        let demanded = self.environment.get("GIT_ATTR_SOURCE").map(OsStr::as_bytes);
+        let Some(name) = demanded.or(self.configured_source.as_deref()) else { return Ok(None) };
+        let failure = |text: &str| if demanded.is_some() { Err(Error::fatal(text)) } else { Ok(None) };
+        let (Some(repository), Some(odb)) = (sources.repository, sources.odb) else {
+            return failure("cannot use --attr-source or GIT_ATTR_SOURCE without repo");
+        };
+        match resolve_treeish(repository, &self.environment, odb, name)? {
+            Some(oid) => Ok(Some(oid)),
+            None => failure("bad --attr-source or GIT_ATTR_SOURCE"),
+        }
     }
 
     fn intern(&self, name: &[u8]) {
@@ -142,14 +177,14 @@ impl Attributes {
     }
 
     /// Every attribute set for `path`, which is relative to the worktree root.
-    pub fn get(&self, path: &[u8]) -> Values {
-        self.collect(path).0
+    pub fn get(&self, sources: Sources<'_>, path: &[u8]) -> Result<Values> {
+        Ok(self.collect(sources, path)?.0)
     }
 
     /// Like [`Self::get`], also returning the warning payloads that upstream prints while
     /// reading attribute files (unreadable files, symlinks, and files that are too large).
-    pub fn get_with_warnings(&self, path: &[u8]) -> (Values, Vec<Vec<u8>>) {
-        let (values, notices) = self.collect(path);
+    pub fn get_with_warnings(&self, sources: Sources<'_>, path: &[u8]) -> Result<(Values, Vec<Vec<u8>>)> {
+        let (values, notices) = self.collect(sources, path)?;
         let warnings = notices
             .into_iter()
             .filter_map(|notice| match notice {
@@ -157,27 +192,23 @@ impl Attributes {
                 _ => None,
             })
             .collect();
-        (values, warnings)
-    }
-
-    /// Everything reading attributes for `path` reported, including plain messages.
-    pub fn get_with_notices(&self, path: &[u8]) -> (Values, Vec<Notice>) {
-        self.collect(path)
+        Ok((values, warnings))
     }
 
     /// The values of the named attributes, in the order asked. `None` is `unspecified`.
     /// Upstream `git_check_attr` plus `output_attr`'s value.
     pub fn query(
         &self,
+        sources: Sources<'_>,
         path: &[u8],
         names: &[Vec<u8>],
     ) -> Result<(Vec<QueryItem>, Vec<Notice>)> {
-        let (values, notices) = self.collect(path);
+        let (values, notices) = self.collect(sources, path)?;
         let mut items = Vec::with_capacity(names.len());
         for name in names {
             let value = match values.get(name) {
                 Some(value) => Some(value.clone()),
-                None if name == b"builtin_objectmode" => self.builtin_object_mode(path)?,
+                None if name == b"builtin_objectmode" => self.builtin_object_mode(sources, path)?,
                 None => None,
             };
             items.push((name.clone(), value));
@@ -187,8 +218,8 @@ impl Attributes {
 
     /// Every attribute set for `path`, in the order the names were first seen. Upstream
     /// `git_all_attrs`.
-    pub fn query_all(&self, path: &[u8]) -> (Vec<(Vec<u8>, Value)>, Vec<Notice>) {
-        let (values, notices) = self.collect(path);
+    pub fn query_all(&self, sources: Sources<'_>, path: &[u8]) -> Result<(Vec<Row>, Vec<Notice>)> {
+        let (values, notices) = self.collect(sources, path)?;
         let interned = self.interned.borrow();
         let mut items = Vec::new();
         for name in &interned.order {
@@ -198,11 +229,12 @@ impl Attributes {
                 items.push((name.clone(), value.clone()));
             }
         }
-        (items, notices)
+        Ok((items, notices))
     }
 
-    fn collect(&self, path: &[u8]) -> (Values, Vec<Notice>) {
+    fn collect(&self, sources: Sources<'_>, path: &[u8]) -> Result<(Values, Vec<Notice>)> {
         let mut notices = Vec::new();
+        let place = Place { sources, tree: self.source(sources)? };
 
         let builtin = self.parse(BUILTIN, b"[builtin]", b"", true, false, &mut notices);
 
@@ -222,11 +254,11 @@ impl Attributes {
             global = file;
         }
 
-        let (root, more) = self.read_attr(GITATTRIBUTES.as_bytes(), b"", true, true);
+        let (root, more) = self.read_attr(place, GITATTRIBUTES.as_bytes(), b"", true);
         notices.extend(more);
 
-        let info = if let Some(git_dir) = &self.git_dir {
-            let path = git_dir.join(INFO_ATTRIBUTES);
+        let info = if let Some(common_dir) = &self.common_dir {
+            let path = common_dir.join(INFO_ATTRIBUTES);
             let (file, more) = self.read_file(&path, path.as_os_str().as_bytes(), b"", true, false);
             notices.extend(more);
             file
@@ -255,7 +287,7 @@ impl Attributes {
             let mut attr_path = directory.clone();
             attr_path.push(b'/');
             attr_path.extend_from_slice(GITATTRIBUTES.as_bytes());
-            let (file, more) = self.read_attr(&attr_path, &directory, false, true);
+            let (file, more) = self.read_attr(place, &attr_path, &directory, false);
             notices.extend(more);
             dir_files.push(file);
             if directory.len() > end {
@@ -298,21 +330,21 @@ impl Attributes {
                 }
             }
         }
-        (values, notices)
+        Ok((values, notices))
     }
 
     fn read_attr(
         &self,
+        place: Place<'_>,
         path: &[u8],
         base: &[u8],
         allow_macro: bool,
-        nofollow: bool,
     ) -> (Option<AttrFile>, Vec<Notice>) {
         if self.direction == Direction::Index {
-            return self.read_index(path, base, allow_macro);
+            return self.read_index(place.sources, path, base, allow_macro);
         }
-        if let Some(tree) = self.tree {
-            return self.read_tree(&tree, path, path, base, allow_macro);
+        if let Some(tree) = place.tree {
+            return self.read_tree(place.sources, &tree, path, path, base, allow_macro);
         }
         let Some(work_tree) = &self.work_tree else {
             return (None, Vec::new());
@@ -321,21 +353,21 @@ impl Attributes {
         match self.direction {
             Direction::Checkin => {
                 let (file, notices) =
-                    self.read_file(&file_path, path, base, allow_macro, nofollow);
+                    self.read_file(&file_path, path, base, allow_macro, true);
                 if file.is_some() {
                     return (file, notices);
                 }
-                let (from_index, more) = self.read_index(path, base, allow_macro);
+                let (from_index, more) = self.read_index(place.sources, path, base, allow_macro);
                 let mut notices = notices;
                 notices.extend(more);
                 (from_index, notices)
             }
             Direction::Checkout => {
-                let (from_index, mut notices) = self.read_index(path, base, allow_macro);
+                let (from_index, mut notices) = self.read_index(place.sources, path, base, allow_macro);
                 if from_index.is_some() {
                     return (from_index, notices);
                 }
-                let (file, more) = self.read_file(&file_path, path, base, allow_macro, nofollow);
+                let (file, more) = self.read_file(&file_path, path, base, allow_macro, true);
                 notices.extend(more);
                 (file, notices)
             }
@@ -345,11 +377,12 @@ impl Attributes {
 
     fn read_index(
         &self,
+        sources: Sources<'_>,
         path: &[u8],
         base: &[u8],
         allow_macro: bool,
     ) -> (Option<AttrFile>, Vec<Notice>) {
-        let Some(index) = &self.index else {
+        let Some(index) = sources.index else {
             return (None, Vec::new());
         };
         let entries = index.entries();
@@ -363,7 +396,7 @@ impl Attributes {
                     [entry.path.as_slice(), b"/"].concat()
                 };
                 if let Some(relative) = path.strip_prefix(prefix.as_slice()) {
-                    return self.read_tree(&entry.oid, relative, path, base, allow_macro);
+                    return self.read_tree(sources, &entry.oid, relative, path, base, allow_macro);
                 }
             }
         }
@@ -382,28 +415,30 @@ impl Attributes {
             }
         }
         match found {
-            Some(entry) => self.read_blob(&entry.oid, path, base, allow_macro),
+            Some(entry) => self.read_blob(sources, &entry.oid, path, base, allow_macro),
             None => (None, Vec::new()),
         }
     }
 
     fn read_tree(
         &self,
+        sources: Sources<'_>,
         tree_oid: &Oid,
         relative: &[u8],
         display: &[u8],
         base: &[u8],
         allow_macro: bool,
     ) -> (Option<AttrFile>, Vec<Notice>) {
-        let Some(odb) = &self.odb else { return (None, Vec::new()) };
+        let Some(odb) = sources.odb else { return (None, Vec::new()) };
         match tree::find(odb, tree_oid, relative) {
-            Ok(Some(located)) => self.read_blob(&located.oid, display, base, allow_macro),
+            Ok(Some(located)) => self.read_blob(sources, &located.oid, display, base, allow_macro),
             _ => (None, Vec::new()),
         }
     }
 
     fn read_blob(
         &self,
+        sources: Sources<'_>,
         oid: &Oid,
         display: &[u8],
         base: &[u8],
@@ -418,7 +453,7 @@ impl Attributes {
         if let Some(hit) = self.cache.borrow().get(&key) {
             return (hit.file.clone(), Vec::new());
         }
-        let Some(odb) = &self.odb else { return (None, Vec::new()) };
+        let Some(odb) = sources.odb else { return (None, Vec::new()) };
         let mut notices = Vec::new();
         let file = match odb.read(oid) {
             Ok(Some(object)) if object.kind == ObjectKind::Blob => {
@@ -555,7 +590,7 @@ impl Attributes {
         (file, notices)
     }
 
-    fn builtin_object_mode(&self, path: &[u8]) -> Result<Option<Value>> {
+    fn builtin_object_mode(&self, sources: Sources<'_>, path: &[u8]) -> Result<Option<Value>> {
         let mode = if self.direction == Direction::Checkin {
             let full = match &self.work_tree {
                 Some(root) => root.join(OsStr::from_bytes(path)),
@@ -570,24 +605,21 @@ impl Attributes {
             })?;
             let mut mode = Mode::from_bits(metadata.mode() as u16);
             if mode.is_directory() {
-                let entry = match &self.index {
-                    Some(index) => lookup_index_entry(index, path)?,
-                    None => None,
-                };
+                let entry = sources.index.map(|index| index.find(path, Stage::Merged)).transpose()?.flatten();
                 match entry {
                     Some(entry) => {
                         if entry.mode == Mode::GITLINK {
                             mode = entry.mode;
                         }
                     }
-                    None if self.resolve_gitlink_head(path) => mode = Mode::GITLINK,
+                    None if checked_out_commit(&full)?.is_some() => mode = Mode::GITLINK,
                     None => {}
                 }
             }
             mode
         } else {
-            let Some(index) = &self.index else { return Ok(None) };
-            match lookup_index_entry(index, path)? {
+            let Some(index) = sources.index else { return Ok(None) };
+            match index.find(path, Stage::Merged)? {
                 Some(entry) => entry.mode,
                 None => return Ok(None),
             }
@@ -595,56 +627,22 @@ impl Attributes {
         Ok(Some(Value::Value(format!("{:06o}", mode.bits()).into_bytes())))
     }
 
-    fn resolve_gitlink_head(&self, path: &[u8]) -> bool {
-        let Some(root) = &self.work_tree else { return false };
-        let submodule = root.join(OsStr::from_bytes(path));
-        let dot_git = submodule.join(".git");
-        if fs::symlink_metadata(&dot_git).is_err() {
-            return false;
-        }
-        let mut environment = self.environment.clone();
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
-            environment.remove(name);
-        }
-        let Ok(Discovery::Found(repository)) = Repository::discover(&environment, &submodule)
-        else {
-            return false;
-        };
-        let Ok(refs) = Refs::open(&repository) else { return false };
-        match refs.resolve(b"HEAD") {
-            Ok(Resolution::Found { oid, .. }) => !oid.is_null(),
-            _ => false,
-        }
-    }
 }
 
-fn lookup_index_entry<'a>(index: &'a Index, path: &[u8]) -> Result<Option<&'a Entry>> {
-    let entries = index.entries();
-    let at = entries.partition_point(|entry| entry.path.as_slice() < path);
-    if at > 0 {
-        let entry = &entries[at - 1];
-        if entry.mode.is_directory() && entry.stage == Stage::Merged {
-            let prefix: Vec<u8> = if entry.path.ends_with(b"/") {
-                entry.path.clone()
-            } else {
-                [entry.path.as_slice(), b"/"].concat()
-            };
-            if path.starts_with(&prefix) {
-                return Err(Error::unsupported(
-                    "looking up a path inside a sparse index directory",
-                ));
-            }
-        }
-    }
-    for entry in &entries[at..] {
-        if entry.path.as_slice() != path {
-            break;
-        }
-        if entry.stage == Stage::Merged {
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
+/// The object that `name` leads to, for a caller that wants a tree.
+pub fn resolve_treeish(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    name: &[u8],
+) -> Result<Option<Oid>> {
+    let refs = Refs::open(repository)?;
+    let names = ObjectNames::new(repository, environment, &repository.setup.directory, &refs, odb);
+    let options = Options { hint: Hint::Treeish, ..Options::default() };
+    Ok(match names.resolve(name, &options)? {
+        Answer::Found(named) => Some(named.oid),
+        _ => None,
+    })
 }
 
 /// The directory part of `path` that contains its last real slash, ignoring a trailing slash.
@@ -894,8 +892,9 @@ impl Attributes {
         };
         let is_macro = name.len() > MACRO_PREFIX.len() && name.starts_with(MACRO_PREFIX);
         if is_macro && !allow_macro {
+            let shown = if cp[0] == b'"' { &name } else { cp };
             let text = message([
-                &name as _,
+                &shown as _,
                 &" not allowed: " as _,
                 &src as _,
                 &format!(":{lineno}") as _,
@@ -1037,7 +1036,7 @@ mod tests {
         )
         .unwrap();
         attributes.global = Some(root.join("global"));
-        let value = |path: &str, name: &str| attributes.get(path.as_bytes()).remove(name.as_bytes());
+        let value = |path: &str, name: &str| attributes.get(Sources::default(), path.as_bytes()).unwrap().remove(name.as_bytes());
         let text = |value: &str| Some(Value::Value(value.as_bytes().to_vec()));
         assert_eq!(value("a.c", "color"), text("red"));
         assert_eq!(value("a.c", "size"), text("1"));
@@ -1062,7 +1061,7 @@ mod tests {
             Some(&root.join("git")),
         )
         .unwrap();
-        let (values, warnings) = attributes.get_with_warnings(b"a.c");
+        let (values, warnings) = attributes.get_with_warnings(Sources::default(), b"a.c").unwrap();
         assert!(!values.contains_key(b"color".as_slice()));
         assert_eq!(warnings.len(), 1);
         let text = String::from_utf8(warnings[0].clone()).unwrap();
@@ -1084,7 +1083,7 @@ mod tests {
             Some(&root.join("git")),
         )
         .unwrap();
-        let (values, warnings) = attributes.get_with_warnings(b"a.c");
+        let (values, warnings) = attributes.get_with_warnings(Sources::default(), b"a.c").unwrap();
         assert!(values.is_empty());
         assert_eq!(warnings.len(), 1);
         let text = String::from_utf8(warnings[0].clone()).unwrap();

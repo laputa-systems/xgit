@@ -32,15 +32,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let name = arguments[0].as_bytes();
     let repository = context.repository()?;
 
-    // Upstream `setup_git_directory` moves to the worktree root when the current directory is
-    // inside it; a bare repository keeps its current directory.
     let original_directory = context.directory()?.to_owned();
-    if repository.prefix(&original_directory).is_some()
-        && let Some(root) = repository.work_tree.clone()
-        && root != original_directory
-    {
-        context.change_directory(&root)?;
-    }
+    context.follow_setup(&repository)?;
     let directory = context.directory()?.to_owned();
 
     let data = {

@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead as _, Read};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
+use xgit_core::attributes::Sources;
 use xgit_core::config::Config;
 use xgit_core::convert::Converter;
 use xgit_core::error::{errno_text, message};
@@ -14,6 +15,7 @@ use xgit_core::object::{self, ObjectKind};
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::refs::Refs;
+use xgit_core::repository::Repository;
 use xgit_core::{Error, Result, loose, quote};
 
 use crate::context::Context;
@@ -148,6 +150,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
 
     let notices = odb.as_ref().map_or_else(Notices::default, |odb| odb.notices().clone());
     let session = Session {
+        repository: repository.as_ref(),
         config: &config,
         hash,
         type_name,
@@ -231,6 +234,7 @@ fn hash_stdin_paths(context: &mut Context<'_>, session: &Session<'_>) -> Result<
 }
 
 struct Session<'a> {
+    repository: Option<&'a Repository>,
     config: &'a Config,
     hash: HashKind,
     type_name: Vec<u8>,
@@ -318,7 +322,8 @@ impl Session<'_> {
             && let Some(path) = attribute_path
         {
             let storage = if self.writer.is_some() { Storage::Write } else { Storage::HashOnly };
-            let converted = self.converter.convert_to_git(path, data, storage, None);
+            let sources = Sources { repository: self.repository, odb: self.odb, index: None };
+            let converted = self.converter.convert_to_git(sources, path, data, storage);
             flush(&self.notices);
             data = converted?;
         }

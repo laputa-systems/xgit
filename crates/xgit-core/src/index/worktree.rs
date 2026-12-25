@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use super::stat::Changes;
 use super::{Entry, Index, Settings, Stage, Stat, entry_mode};
-use crate::config::Config;
-use crate::convert::{Converter, Staged};
+use crate::attributes::Sources;
+use crate::convert::Converter;
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::loose;
@@ -26,7 +26,7 @@ use crate::{Error, Result};
 pub struct Worktree<'a> {
     /// `None` in a bare repository, where every file is missing.
     root: Option<&'a Path>,
-    config: &'a Config,
+    repository: &'a Repository,
     settings: Settings,
     converter: Converter,
     odb: &'a Odb,
@@ -49,13 +49,17 @@ impl<'a> Worktree<'a> {
         let root = repository.work_tree.as_deref();
         Ok(Self {
             root,
-            config,
+            repository,
             settings: Settings::from_config(config)?,
             converter: Converter::load(environment, config, Some(repository), odb.notices())?,
             odb,
             writer: loose::Writer::open(odb, config, environment)?,
             empty_blob: object::hash_object(odb.hash(), ObjectKind::Blob, b"")?,
         })
+    }
+
+    fn sources<'s>(&'s self, index: &'s Index) -> Sources<'s> {
+        Sources { repository: Some(self.repository), odb: Some(self.odb), index: Some(index) }
     }
 
     pub fn settings(&self) -> &Settings {
@@ -132,11 +136,9 @@ impl<'a> Worktree<'a> {
             return Ok(oid);
         }
         let data = if meta.is_file() {
-            self.config.big_file_threshold()?;
+            self.repository.config.big_file_threshold()?;
             let data = self.file(path).and_then(fs::read).map_err(|error| failed("open", &error))?;
-            self.check_attributes_are_on_disk(index, path)?;
-            let staged = Staged { index, odb: self.odb };
-            self.converter.convert_to_git(path, data, storage, Some(staged))?
+            self.converter.convert_to_git(self.sources(index), path, data, storage)?
         } else if meta.is_symlink() {
             let target = self.file(path).and_then(fs::read_link).map_err(|error| failed("readlink", &error))?;
             target.as_os_str().as_bytes().to_vec()
@@ -151,45 +153,9 @@ impl<'a> Worktree<'a> {
         }
     }
 
-    /// Upstream takes a missing `.gitattributes` from the index; `attributes` cannot yet.
-    fn check_attributes_are_on_disk(&self, index: &Index, path: &[u8]) -> Result<()> {
-        let slashes = path.iter().enumerate().filter(|&(_, &byte)| byte == b'/').map(|(at, _)| at + 1);
-        for start in std::iter::once(0).chain(slashes) {
-            let name = [&path[..start], b".gitattributes"].concat();
-            if index.find(&name, Stage::Merged)?.is_some() && self.lstat(&name).is_err() {
-                return Err(Error::Unsupported(message([
-                    &"reading attributes from the index: " as _,
-                    &name as _,
-                ])));
-            }
-        }
-        Ok(())
-    }
-
-    /// The commit that `HEAD` of the repository at `path` leads to; `None` without a commit and
-    /// for a repository that is missing or invalid, which upstream does not tell apart. Upstream `repo_resolve_gitlink_ref`.
+    /// The commit that a submodule has checked out. See [`checked_out_commit`].
     pub fn checked_out_commit(&self, path: &[u8]) -> Result<Option<Oid>> {
-        let Ok(directory) = self.file(path) else { return Ok(None) };
-        let git_dir = directory.join(".git");
-        match fs::metadata(&git_dir) {
-            Ok(_) => {}
-            Err(error) if is_missing(&error) => return Ok(None),
-            Err(error) => return Err(Error::io("could not open", &git_dir, &error)),
-        }
-        let mut environment = Environment::default();
-        environment.set("GIT_DIR", git_dir);
-        environment.set("GIT_IMPLICIT_WORK_TREE", "0");
-        environment.set("GIT_CONFIG_NOSYSTEM", "1");
-        environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
-        let repository = match Repository::discover(&environment, &directory) {
-            Ok(Discovery::Found(repository)) => repository,
-            Ok(Discovery::NotFound(_)) | Err(Error::Fatal(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        match Refs::open(&repository)?.resolve(b"HEAD")? {
-            Resolution::Found { oid, .. } if !oid.is_null() => Ok(Some(oid)),
-            _ => Ok(None),
-        }
+        self.file(path).map_or(Ok(None), |directory| checked_out_commit(&directory))
     }
 
     /// Whether the file differs from the entry, as far as its status can tell; the content is
@@ -225,7 +191,7 @@ impl<'a> Worktree<'a> {
         let is_size_known = entry.mode == Mode::GITLINK || entry.stat.size != 0;
         if changes.has(Changes::DATA)
             && is_size_known
-            && !(meta.is_file() && self.converter.would_convert_to_git(&entry.path)?)
+            && !(meta.is_file() && self.converter.would_convert_to_git(self.sources(index), &entry.path)?)
         {
             return Ok(true);
         }
@@ -297,6 +263,32 @@ impl<'a> Worktree<'a> {
     pub(super) fn is_falsely_clean(&self, index: &Index, entry: &Entry) -> Result<bool> {
         let Ok(meta) = self.lstat(&entry.path) else { return Ok(false) };
         Ok(!self.compare_status(entry, &meta)?.any() && self.compare_content(index, entry, &meta)?.any())
+    }
+}
+
+/// The commit that `HEAD` of the repository in `directory` leads to; `None` without a commit and
+/// for a repository that is missing or invalid, which upstream does not tell apart. Upstream
+/// `repo_resolve_gitlink_ref`.
+pub fn checked_out_commit(directory: &Path) -> Result<Option<Oid>> {
+    let git_dir = directory.join(".git");
+    match fs::metadata(&git_dir) {
+        Ok(_) => {}
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(error) => return Err(Error::io("could not open", &git_dir, &error)),
+    }
+    let mut environment = Environment::default();
+    environment.set("GIT_DIR", git_dir);
+    environment.set("GIT_IMPLICIT_WORK_TREE", "0");
+    environment.set("GIT_CONFIG_NOSYSTEM", "1");
+    environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
+    let repository = match Repository::discover(&environment, directory) {
+        Ok(Discovery::Found(repository)) => repository,
+        Ok(Discovery::NotFound(_)) | Err(Error::Fatal(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match Refs::open(&repository)?.resolve(b"HEAD")? {
+        Resolution::Found { oid, .. } if !oid.is_null() => Ok(Some(oid)),
+        _ => Ok(None),
     }
 }
 

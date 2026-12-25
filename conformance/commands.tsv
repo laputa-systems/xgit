@@ -13,7 +13,7 @@ count-objects	A	required	cat-file	odb	2
 show-index	A	required	cat-file	packidx	0	
 mktree	A	required	cat-file	tree	4	
 mktag	A	required	cat-file	fsck-object	0	
-unpack-file	A	required	cat-file	-	0	
+unpack-file	A	required	cat-file	tempfile	0	
 symbolic-ref	B	required	init	refs	10	
 update-ref	B	required	symbolic-ref,var	refs,reftable,reflog	10	
 show-ref	B	required	update-ref	-	1	
@@ -31,7 +31,7 @@ for-each-ref	B	required	merge-base,update-ref,config	reffilter,date	5
 tag	B	required	for-each-ref	tag	32	
 branch	B	required	for-each-ref,config	branch	29	
 ls-files	C	required	check-attr,check-ignore,update-index	dir	43	
-ls-tree	C	required	cat-file	pathspec,tree	15	
+ls-tree	C	required	cat-file	pathspec,path,tree	15	
 check-attr	C	required	update-index	attributes	0	
 check-ignore	C	required	update-index	ignore	21	
 check-mailmap	D	required	cat-file	mailmap	0	

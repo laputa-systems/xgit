@@ -1,23 +1,20 @@
 //! `git check-attr`: display gitattributes information.
 
 use std::ffi::OsString;
-use std::io::{self, Read as _};
+use std::io::{self, BufRead as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::rc::Rc;
 
-use xgit_core::attributes::{Attributes, Direction, Value, valid_name};
+use xgit_core::attributes::{Attributes, Direction, Sources, Value, resolve_treeish, valid_name};
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::Index;
-use xgit_core::object_name::{Answer, Hint, ObjectNames, Options};
 use xgit_core::odb::{Notices, Odb};
-use xgit_core::oid::Oid;
-use xgit_core::pathspec::{Magic, ParseFlags, ParseOptions, Pathspec};
+use xgit_core::path;
 use xgit_core::quote;
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
 use xgit_core::{Error, Result};
 
-use crate::context::Context;
+use crate::context::{Context, write_error};
 use crate::options::{Event, Opt, Rules, Syntax};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,54 +128,37 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
 
     let repository = context.repository()?;
-    let prefix = if repository.is_bare() {
-        Vec::new()
-    } else {
-        context.enter_work_tree(&repository)?.as_bytes().to_vec()
-    };
+    let start = context.directory()?.to_owned();
+    let prefix = context.follow_setup(&repository)?.as_bytes().to_vec();
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, context.directory()?, &refs)?;
-    let index_path = Index::path(&repository, &context.environment, context.directory()?);
-    let index = match Index::read(&index_path, odb.hash(), odb.notices()) {
-        Ok(index) => index,
-        Err(_) => {
-            let _ = odb.notices().write_to(&mut io::stderr().lock());
-            return Err(Error::fatal("invalid cache"));
-        }
-    };
+    let index_path = Index::path(&repository, &context.environment, &start);
+    let index = Index::read(&index_path, odb.hash(), odb.notices());
     let _ = odb.notices().write_to(&mut io::stderr().lock());
-    let odb = Rc::new(odb);
+    let index = index?;
 
     let mut attributes = Attributes::load(
         &context.environment,
         &repository.config,
         repository.work_tree.as_deref(),
-        Some(&repository.git_dir),
+        Some(&repository.common_dir),
     )?;
-    attributes.attach(odb.clone(), Some(index));
     if flags.cached {
         attributes.set_direction(Direction::Index);
     }
 
-    let source = match &flags.source {
-        Some(source) => match resolve_treeish(&repository, context, &refs, &odb, source.as_bytes())? {
-            Some(oid) => Some(oid),
-            None => {
-                return Err(Error::Fatal(message([
-                    &source.as_bytes() as _,
-                    &": not a valid tree-ish source" as _,
-                ])));
-            }
-        },
-        None => default_source(&repository, context, &refs, &odb)?,
-    };
-    if let Some(oid) = source {
-        attributes.set_source(oid);
+    if let Some(source) = &flags.source {
+        let tree = resolve_treeish(&repository, &context.environment, &odb, source.as_bytes())?;
+        let tree = tree.ok_or_else(|| {
+            Error::Fatal(message([&source.as_os_str() as _, &": not a valid tree-ish source" as _]))
+        })?;
+        attributes.set_source(tree);
     }
 
     let mut state = State {
         context,
         attributes,
+        sources: Sources { repository: Some(&repository), odb: Some(&odb), index: Some(&index) },
         repository: &repository,
         prefix: &prefix,
         names: &names,
@@ -187,20 +167,27 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     };
 
     if flags.stdin {
-        let mut input = Vec::new();
-        io::stdin()
-            .read_to_end(&mut input)
-            .map_err(|error| Error::fatal(format!("could not read the input: {}", errno_text(&error))))?;
-        for segment in split_lines(&input, flags.nul) {
-            let path: std::borrow::Cow<'_, [u8]> = if !flags.nul && segment.first() == Some(&b'"') {
-                match quote::unquote_c_style(segment) {
-                    Some((text, _)) => std::borrow::Cow::Owned(text),
-                    None => return Err(Error::fatal("line is badly quoted")),
-                }
-            } else {
-                std::borrow::Cow::Borrowed(segment)
-            };
-            state.check(&path)?;
+        let delimiter = if flags.nul { 0 } else { b'\n' };
+        let mut input = io::stdin().lock();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = input.read_until(delimiter, &mut line).map_err(|error| {
+                Error::fatal(format!("could not read the input: {}", errno_text(&error)))
+            })?;
+            if read == 0 {
+                break;
+            }
+            if line.last() == Some(&delimiter) {
+                line.pop();
+            }
+            if !flags.nul && line.first() == Some(&b'"') {
+                let unquoted = quote::unquote_c_style(&line).ok_or_else(|| Error::fatal("line is badly quoted"))?;
+                line = unquoted.0;
+            }
+            state.check(&line)?;
+            // Other programs keep this command running and wait for each answer.
+            state.context.out.flush().map_err(|error| write_error(&error))?;
         }
     } else {
         for word in &words[filei..] {
@@ -213,6 +200,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
 struct State<'a, 'c> {
     context: &'a mut Context<'c>,
     attributes: Attributes,
+    sources: Sources<'a>,
     repository: &'a Repository,
     prefix: &'a [u8],
     names: &'a [Vec<u8>],
@@ -222,15 +210,15 @@ struct State<'a, 'c> {
 
 impl State<'_, '_> {
     fn check(&mut self, file: &[u8]) -> Result<()> {
-        let full = prefix_path(self.prefix, file, self.repository)?;
+        let full = path::prefix_path(self.repository, self.prefix, file)?;
         if self.all {
-            let (rows, notices) = self.attributes.query_all(&full);
+            let (rows, notices) = self.attributes.query_all(self.sources, &full)?;
             write_notices(&notices)?;
             for (name, value) in rows {
                 self.write(file, &name, value.display())?;
             }
         } else {
-            let (rows, notices) = self.attributes.query(&full, self.names)?;
+            let (rows, notices) = self.attributes.query(self.sources, &full, self.names)?;
             write_notices(&notices)?;
             for (name, value) in rows {
                 self.write(file, &name, value.as_ref().map_or(b"unspecified", Value::display))?;
@@ -273,76 +261,4 @@ fn write_notices(notices: &[xgit_core::odb::Notice]) -> Result<()> {
     batch
         .write_to(&mut io::stderr().lock())
         .map_err(|error| Error::fatal(format!("write failure: {}", errno_text(&error))))
-}
-
-fn split_lines(input: &[u8], nul: bool) -> Vec<&[u8]> {
-    let terminator = if nul { 0 } else { b'\n' };
-    let mut lines = Vec::new();
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let end = input[pos..]
-            .iter()
-            .position(|&byte| byte == terminator)
-            .map_or(input.len(), |at| pos + at);
-        lines.push(&input[pos..end]);
-        if end >= input.len() {
-            break;
-        }
-        pos = end + 1;
-    }
-    lines
-}
-
-fn prefix_path(prefix: &[u8], argument: &[u8], repository: &Repository) -> Result<Vec<u8>> {
-    if argument.is_empty() {
-        return Ok(prefix.to_vec());
-    }
-    let options = ParseOptions {
-        flags: ParseFlags { literal_path: true, ..ParseFlags::default() },
-        prefix: (!prefix.is_empty()).then_some(prefix),
-        work_tree: repository.work_tree.as_deref(),
-        git_dir: Some(&repository.git_dir),
-        ..ParseOptions::default()
-    };
-    match Pathspec::parse(&options, Magic::NONE, &[argument]) {
-        Ok(pathspec) => Ok(pathspec.items.into_iter().next().map(|item| item.pattern).unwrap_or_default()),
-        Err(Error::Fatal(text)) => {
-            let lead = [argument, b": "].concat();
-            Err(Error::fatal(text.strip_prefix(&lead[..]).unwrap_or(&text)))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn resolve_treeish(
-    repository: &Repository,
-    context: &Context<'_>,
-    refs: &Refs,
-    odb: &Odb,
-    name: &[u8],
-) -> Result<Option<Oid>> {
-    let names = ObjectNames::new(repository, &context.environment, context.directory()?, refs, odb);
-    let options = Options { hint: Hint::Treeish, ..Options::default() };
-    match names.resolve(name, &options)? {
-        Answer::Found(named) => Ok(Some(named.oid)),
-        _ => Ok(None),
-    }
-}
-
-fn default_source(
-    repository: &Repository,
-    context: &Context<'_>,
-    refs: &Refs,
-    odb: &Odb,
-) -> Result<Option<Oid>> {
-    if let Some(source) = context.environment.get("GIT_ATTR_SOURCE") {
-        return match resolve_treeish(repository, context, refs, odb, source.as_bytes())? {
-            Some(oid) => Ok(Some(oid)),
-            None => Err(Error::fatal("bad --attr-source or GIT_ATTR_SOURCE")),
-        };
-    }
-    let Some(source) = repository.config.string("attr.tree")? else {
-        return Ok(None);
-    };
-    resolve_treeish(repository, context, refs, odb, source)
 }

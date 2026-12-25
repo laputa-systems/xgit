@@ -101,6 +101,16 @@ impl<'a> Context<'a> {
         Ok(prefix)
     }
 
+    /// Moves to the root of the worktree if the current directory is below it, as upstream does for
+    /// every command that looks for a repository, and returns the current directory from there.
+    pub fn follow_setup(&mut self, repository: &Repository) -> Result<OsString> {
+        let Some(prefix) = repository.prefix(self.directory()?) else { return Ok(OsString::new()) };
+        if let Some(root) = &repository.work_tree {
+            self.change_directory(root)?;
+        }
+        Ok(prefix)
+    }
+
     pub fn change_directory(&mut self, path: &Path) -> Result<()> {
         let fail = |e: &std::io::Error| Error::io("cannot change to", path, e);
         std::env::set_current_dir(path).map_err(|e| fail(&e))?;

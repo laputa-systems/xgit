@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::BufRead as _;
 use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::credential::{self, Credential, OpType};
@@ -14,6 +14,9 @@ const USAGE: &str = "git credential (fill|approve|reject)";
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let config = context.config()?;
+    if let Some(repository) = context.repository_if_any()? {
+        context.follow_setup(&repository)?;
+    }
     usage_if_asked(arguments, USAGE)?;
     if arguments.len() != 1 {
         return Err(usage(USAGE));
@@ -30,9 +33,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
 
     let notices = Notices::default();
     let mut input = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut input)
-        .map_err(|error| Error::fatal(format!("could not read the input: {}", errno_text(&error))))?;
+    let mut stdin = std::io::stdin().lock();
+    // The caller may keep the input open after the blank line that ends the record.
+    loop {
+        let start = input.len();
+        stdin
+            .read_until(b'\n', &mut input)
+            .map_err(|error| Error::fatal(format!("could not read the input: {}", errno_text(&error))))?;
+        if matches!(&input[start..], b"" | b"\n" | b"\r\n") {
+            break;
+        }
+    }
+    drop(stdin);
     let environment = context.environment.clone();
     let outcome = (|| -> Result<()> {
         if !credential::read(&mut credential, &input, OpType::Initial, &notices)? {
