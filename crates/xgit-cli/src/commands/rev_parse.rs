@@ -555,7 +555,13 @@ fn run_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> 
                 any_hash: state.output_algo.is_some(),
                 ..NameOptions::default()
             };
-            let resolved = resolve_sparse_or_normal(world, &state, name, &options)?;
+            let resolved = match resolve_sparse_index_spec(world, &state, name, &options)? {
+                Some(answer) => answer,
+                None => {
+                    let names = names_for(world, &state);
+                    names.resolve(name, &options)?
+                }
+            };
             match resolved {
                 Answer::Found(named) => {
                     let oid = translate_output(world, state.output_algo, named.oid);
@@ -875,7 +881,10 @@ fn verify_filename(world: World<'_>, state: &mut State, arg: &[u8], diagnose: bo
     let magic = arg.first() == Some(&b':') && !arg.get(1).is_some_and(u8::is_ascii_alphanumeric);
     if !magic {
         let options = NameOptions { explain: true, ..NameOptions::default() };
-        resolve_sparse_or_normal(world, state, arg, &options)?;
+        if resolve_sparse_index_spec(world, state, arg, &options)?.is_none() {
+            let names = names_for(world, state);
+            names.explain_failure(arg)?;
+        }
     }
     Err(Error::Fatal(message([
         &"ambiguous argument '" as _,
@@ -884,12 +893,12 @@ fn verify_filename(world: World<'_>, state: &mut State, arg: &[u8], diagnose: bo
     ])))
 }
 
-fn resolve_sparse_or_normal(
+fn resolve_sparse_index_spec(
     world: World<'_>,
     state: &State,
     name: &[u8],
     options: &NameOptions,
-) -> Result<Answer> {
+) -> Result<Option<Answer>> {
     let prefix = state.names_prefix.as_deref();
     match xgit_core::index::resolve_sparse_index_path(
         world.repository,
@@ -899,12 +908,9 @@ fn resolve_sparse_or_normal(
         prefix,
         name,
     )? {
-        xgit_core::index::SparseIndexPath::NotApplicable => {
-            let names = names_for(world, state);
-            names.resolve(name, options)
-        }
+        xgit_core::index::SparseIndexPath::NotApplicable => Ok(None),
         xgit_core::index::SparseIndexPath::Found { oid, mode, path } => {
-            Ok(Answer::Found(Named { oid, mode: Some(mode), path: Some(path) }))
+            Ok(Some(Answer::Found(Named { oid, mode: Some(mode), path: Some(path) })))
         }
         xgit_core::index::SparseIndexPath::Missing(missing) => {
             if options.explain
@@ -912,7 +918,7 @@ fn resolve_sparse_or_normal(
             {
                 return Err(error);
             }
-            Ok(Answer::Missing)
+            Ok(Some(Answer::Missing))
         }
     }
 }
