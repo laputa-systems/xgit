@@ -6,35 +6,7 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use crate::permissions::Sharing;
-
-/// Why the directories for a file could not be made.
-#[derive(Debug)]
-pub(super) enum Obstacle {
-    /// One of them is something else, such as a file.
-    NotADirectory,
-    /// Another process removed one again.
-    Vanished,
-    Other,
-}
-
-/// Makes every directory above `path` that is missing. Upstream `safe_create_leading_directories`.
-pub(super) fn create_parents(path: &Path, sharing: Sharing) -> Result<(), Obstacle> {
-    let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) else { return Ok(()) };
-    match fs::metadata(parent) {
-        Ok(metadata) if metadata.is_dir() => return Ok(()),
-        Ok(_) => return Err(Obstacle::NotADirectory),
-        Err(_) => create_parents(parent, sharing)?,
-    }
-    match fs::create_dir(parent) {
-        Ok(()) => sharing.apply(parent).map_err(|_| Obstacle::Other),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => match fs::metadata(parent) {
-            Ok(metadata) if metadata.is_dir() => Ok(()),
-            _ => Err(Obstacle::NotADirectory),
-        },
-        Err(error) if error.kind() == ErrorKind::NotFound => Err(Obstacle::Vanished),
-        Err(_) => Err(Obstacle::Other),
-    }
-}
+use crate::repo::create_parents;
 
 /// Runs `create`, which makes the file `path`, and clears the way for it: directories that are
 /// missing are made, and an empty one in its place is removed. Upstream `raceproof_create_file`.
@@ -61,7 +33,7 @@ pub(super) fn create_file<T>(
             // macOS says "invalid argument" when the directory goes away during the call.
             ErrorKind::NotFound | ErrorKind::InvalidInput if attempts > 0 => {
                 attempts -= 1;
-                if let Err(Obstacle::NotADirectory | Obstacle::Other) = create_parents(path, sharing) {
+                if create_parents(path, sharing).is_err_and(|obstacle| obstacle.kind() != ErrorKind::NotFound) {
                     return Err(error);
                 }
             }

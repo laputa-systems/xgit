@@ -16,6 +16,7 @@ mod commit_tree;
 mod get_tar_commit_id;
 mod hash_object;
 mod index_pack;
+mod init;
 mod mktag;
 mod mktree;
 mod ls_tree;
@@ -44,6 +45,8 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("hash-object", hash_object::run),
     ("index-pack", index_pack::run),
+    ("init", init::run),
+    ("init-db", init::run),
     ("mktag", mktag::run),
     ("mktree", mktree::run),
     ("ls-tree", ls_tree::run),

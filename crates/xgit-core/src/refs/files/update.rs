@@ -5,7 +5,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -26,10 +26,11 @@ use crate::refs::transaction::{
     fatal, split_head, split_symbolic,
 };
 use crate::refs::{Resolution, Target, follow, read};
+use crate::repo::create_parents;
 use crate::{BREAKING_CHANGES, Error, Result};
 
 use super::Files;
-use super::directory::{self, Obstacle};
+use super::directory;
 
 const SYMLINK_WARNING: &str = "'core.preferSymlinkRefs=true' is nominated for removal.
 hint: The use of symbolic links for symbolic refs is deprecated
@@ -492,10 +493,10 @@ impl Files {
         let mut attempts = 3;
         loop {
             attempts -= 1;
-            match directory::create_parents(&path, settings.sharing) {
+            match create_parents(&path, settings.sharing) {
                 Ok(()) => {}
-                Err(Obstacle::Vanished) if attempts > 0 => continue,
-                Err(Obstacle::NotADirectory) => {
+                Err(obstacle) if obstacle.kind() == ErrorKind::NotFound && attempts > 0 => continue,
+                Err(obstacle) if obstacle.kind() == ErrorKind::AlreadyExists => {
                     return Err(match check_available(self, name, others, None) {
                         Err(_) if must_exist => unresolved(name),
                         Err(error) => reason(error),
@@ -506,7 +507,7 @@ impl Files {
                         ]),
                     });
                 }
-                Err(Obstacle::Vanished | Obstacle::Other) => {
+                Err(_) => {
                     return Err(message([&"unable to create directory for " as _, &path.as_path() as _]));
                 }
             }

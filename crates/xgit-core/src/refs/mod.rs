@@ -20,6 +20,7 @@ use crate::odb::{Notices, Odb};
 use crate::oid::{HashKind, Oid};
 use crate::permissions::Sharing;
 use crate::reflog::{Reflog, ReflogEntry};
+use crate::repo::{create_directory, create_parents};
 use crate::repository::{RefFormat, Repository};
 use crate::{Error, Result};
 
@@ -160,43 +161,36 @@ pub enum Effort {
 }
 
 /// Creates the empty ref storage of a new repository, without `HEAD`.
-pub fn create_storage(repository: &Repository) -> Result<()> {
+pub fn create_storage(repository: &Repository, notices: &Notices) -> Result<()> {
     let sharing = Sharing::from_config(&repository.config)?;
-    let (directory, _) = repository.ref_directories()?;
-    fs::create_dir_all(&directory).map_err(|error| Error::io("could not create directory", &directory, &error))?;
+    let (directory, shared) = repository.ref_directories()?;
+    // Whatever is wrong shows up when the directory itself is made.
+    let _ = create_parents(&directory.join("refs"), Sharing::Umask);
     let format = repository.format.refs;
     match format {
-        RefFormat::Files => files::create(&directory, sharing)?,
-        RefFormat::Reftable => create_directory(&directory.join("reftable"), sharing)?,
+        RefFormat::Files => files::create(&directory, &shared, sharing, notices)?,
+        RefFormat::Reftable => create_directory(&directory.join("reftable"), sharing, notices)?,
     }
     if repository.format.ref_location.is_some() {
-        return create_stubs(&repository.git_dir, "repository uses alternate refs storage", sharing);
+        return create_stubs(&repository.git_dir, "repository uses alternate refs storage", sharing, notices);
     }
     match format {
         RefFormat::Files => Ok(()),
-        RefFormat::Reftable => create_stubs(&directory, "this repository uses the reftable format", sharing),
+        RefFormat::Reftable => create_stubs(&directory, "this repository uses the reftable format", sharing, notices),
     }
 }
 
 /// Creates the files without which older versions of Git do not take the directory for a
 /// repository. Upstream `refs_create_refdir_stubs`.
-fn create_stubs(git_dir: &Path, notice: &str, sharing: Sharing) -> Result<()> {
+fn create_stubs(git_dir: &Path, notice: &str, sharing: Sharing, notices: &Notices) -> Result<()> {
     let write = |name: &str, text: &str| {
         let path = git_dir.join(name);
         let written = fs::write(&path, format!("{text}\n")).and_then(|()| sharing.apply(&path));
         written.map_err(|error| Error::io("could not write to", &path, &error))
     };
     write("HEAD", "ref: refs/heads/.invalid")?;
-    create_directory(&git_dir.join("refs"), sharing)?;
+    create_directory(&git_dir.join("refs"), sharing, notices)?;
     write("refs/heads", notice)
-}
-
-/// Makes a directory of a new ref storage, which may exist.
-fn create_directory(path: &Path, sharing: Sharing) -> Result<()> {
-    match fs::create_dir(path).and_then(|()| sharing.apply(path)) {
-        Err(error) if !path.is_dir() => Err(Error::io("could not create directory", path, &error)),
-        _ => Ok(()),
-    }
 }
 
 fn read(backend: &dyn Backend, name: &[u8]) -> Result<Option<Target>> {
@@ -405,6 +399,6 @@ fn bad_name(name: &[u8]) -> Error {
 }
 
 #[cfg(test)]
-mod oracle_tests;
+pub(crate) mod oracle_tests;
 #[cfg(test)]
 mod tests;

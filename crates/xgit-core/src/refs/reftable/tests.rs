@@ -165,7 +165,7 @@ fn storage_that_xgit_creates_is_upstreams() {
         fs::remove_dir_all(git_dir.join(name)).unwrap();
     }
     fs::remove_file(git_dir.join("HEAD")).unwrap();
-    create_storage(&xgit.repository).unwrap();
+    create_storage(&xgit.repository, xgit.refs.notices()).unwrap();
     assert_eq!(files(&world), expected);
     let oid = world.commit(1);
     let xgit = world.open();

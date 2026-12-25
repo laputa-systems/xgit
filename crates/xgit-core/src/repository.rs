@@ -45,7 +45,8 @@ pub struct Format {
     /// Where the refs are if not in the repository. A relative path starts at the shared
     /// directory. See [`Repository::ref_directories`].
     pub ref_location: Option<PathBuf>,
-    /// The same for objects. No opened repository has one: xgit cannot read objects from there.
+    /// The same for objects. A repository that [`Repository::discover`] found has none: xgit cannot
+    /// read objects from there.
     pub object_location: Option<PathBuf>,
     /// `extensions.worktreeConfig`: each worktree also reads `config.worktree`.
     pub worktree_config: bool,
@@ -543,7 +544,7 @@ impl Format {
                 let problem = "'extensions.compatobjectformat' already specified as '";
                 return Err(bad_line(entry, message([&problem as _, &first as _, &"'" as _])));
             }
-            if needs_version_1(name) {
+            if is_for_version_1(name) {
                 needs_v1.push(name);
             }
         }
@@ -634,8 +635,23 @@ fn bad_line(entry: &Entry, problem: Vec<u8>) -> Error {
     Error::Failed { message: [problem, place].concat(), status: 128 }
 }
 
-/// Whether upstream ignores the extension, or refuses the repository, below version 1.
-pub(crate) fn needs_version_1(extension: &[u8]) -> bool {
+/// Whether a configuration with a version has a known extension that only version 1 allows.
+pub(crate) fn needs_version_1(config: &Config) -> Result<bool> {
+    if config.integer("core.repositoryformatversion")?.is_none_or(|version| version < 0) {
+        return Ok(false);
+    }
+    let mut format = Format::UNVERSIONED;
+    for entry in config.entries() {
+        let Some(name) = entry.key.strip_prefix(b"extensions.") else { continue };
+        if is_for_version_1(name) && !matches!(format.apply_extension(name, entry)?, Extension::Unknown) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether upstream refuses a repository below version 1 that has the extension.
+fn is_for_version_1(extension: &[u8]) -> bool {
     !matches!(extension, b"noop" | b"preciousobjects" | b"partialclone" | b"worktreeconfig")
 }
 
@@ -707,7 +723,7 @@ fn is_valid_head(path: &Path) -> bool {
         .any(|kind| text.get(..kind.hex_len()).is_some_and(|hex| Oid::from_hex(kind, hex).is_some()))
 }
 
-fn common_dir(environment: &Environment, git_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn common_dir(environment: &Environment, git_dir: &Path) -> Result<PathBuf> {
     if let Some(common) = environment.get("GIT_COMMON_DIR") {
         return real_path(Path::new(common));
     }
@@ -740,8 +756,20 @@ fn named_common_dir(git_dir: &Path) -> Result<PathBuf> {
     real_path(&common)
 }
 
+/// The shared directory of the linked worktree whose `.git` file `path` is. `None` when it is
+/// anything else, valid or not.
+pub fn shared_directory(environment: &Environment, path: &Path) -> Result<Option<PathBuf>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let Ok(Some(git_dir)) = read_dot_git(environment, path) else { return Ok(None) };
+    let git_dir = real_path(&git_dir)?;
+    let common = common_dir(environment, &git_dir)?;
+    Ok((common != git_dir).then_some(common))
+}
+
 /// Resolves `.git`: a repository directory, or a file that names one. `None` when neither.
-fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn read_dot_git(environment: &Environment, path: &Path) -> Result<Option<PathBuf>> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),

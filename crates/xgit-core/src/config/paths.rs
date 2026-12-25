@@ -194,7 +194,7 @@ pub(super) fn interpolate(environment: &Environment, value: &[u8], home: Home) -
 
 /// `rest` in the directory xgit is installed in: helpers live beside the binary in a
 /// relocatable prefix, as `bin/git` and `libexec/git-core`.
-fn installation_path(rest: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn installation_path(rest: &[u8]) -> Result<Vec<u8>> {
     if rest.starts_with(b"/") {
         return Ok(rest.to_vec());
     }

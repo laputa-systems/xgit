@@ -1,5 +1,6 @@
 //! Which ref names are well formed: upstream `check_refname_format`.
 
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::config::Config;
@@ -44,15 +45,20 @@ pub fn check_refname_format(refname: &[u8], mut options: RefNameOptions) -> bool
     options.allow_onelevel || component_count >= 2
 }
 
+fn forced_branch(environment: &Environment) -> Option<&OsStr> {
+    environment.get("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME").filter(|name| !name.is_empty())
+}
+
+/// Whether [`default_branch`] is a choice of the user rather than the built-in name.
+pub fn is_default_branch_chosen(environment: &Environment, config: &Config) -> bool {
+    forced_branch(environment).is_some() || config.get("init.defaultbranch").is_some()
+}
+
 /// The branch a new repository starts on. Upstream `repo_default_branch_name`.
 pub fn default_branch(environment: &Environment, config: &Config) -> Result<Vec<u8>> {
-    let forced = environment.get("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME").filter(|name| !name.is_empty());
-    let name = match (forced, config.get("init.defaultbranch")) {
+    let name = match (forced_branch(environment), config.get("init.defaultbranch")) {
         (Some(name), _) => name.as_bytes().to_vec(),
-        (None, Some(entry)) => entry
-            .string()
-            .map_err(|_| Error::fatal("could not retrieve `init.defaultBranch`"))?
-            .to_vec(),
+        (None, Some(entry)) => entry.string()?.to_vec(),
         (None, None) if BREAKING_CHANGES => b"main".to_vec(),
         (None, None) => b"master".to_vec(),
     };

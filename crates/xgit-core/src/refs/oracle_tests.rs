@@ -29,7 +29,7 @@ pub(super) const FORMATS: [RefFormat; 2] = [RefFormat::Files, RefFormat::Reftabl
 pub(super) const HASHES: [HashKind; 2] = [HashKind::Sha1, HashKind::Sha256];
 
 /// Upstream's build tree, found from any worktree below the main checkout.
-pub(super) fn upstream() -> PathBuf {
+pub(crate) fn upstream() -> PathBuf {
     let trees = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|path| path.join(".work/src/git"));
     trees.into_iter().find(|tree| tree.join("git").exists()).expect("no pinned upstream Git: run `make oracle`")
 }
@@ -585,7 +585,7 @@ fn check_other_place(format: RefFormat, hash: HashKind, is_relative: bool) {
     let xgit = world.open_at(&sub);
     fs::remove_dir_all(&place).unwrap();
     fs::remove_dir_all(sub.join(".git/refs")).unwrap();
-    create_storage(&xgit.repository).unwrap();
+    create_storage(&xgit.repository, xgit.refs.notices()).unwrap();
     let xgit = world.open_at(&sub);
     xgit.update(&[point("HEAD", "refs/heads/main")]).unwrap();
     assert_eq!(snapshot(), expected);

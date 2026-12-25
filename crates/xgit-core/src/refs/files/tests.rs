@@ -283,7 +283,7 @@ fn storage_that_xgit_creates_is_upstreams() {
         let modes = || ["", "heads", "tags"].map(|name| fs::metadata(refs.join(name)).unwrap().permissions().mode());
         let xgit = world.open();
         fs::remove_dir_all(&refs).unwrap();
-        create_storage(&xgit.repository).unwrap();
+        create_storage(&xgit.repository, xgit.refs.notices()).unwrap();
         let expected = if sharing == "group" { 0o42775 } else { 0o40755 };
         assert_eq!(modes(), [expected; 3]);
         world.compare();

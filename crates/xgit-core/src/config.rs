@@ -22,7 +22,7 @@ mod write;
 
 pub use number::{parse_bool, parse_integer};
 pub use parse::{TextEntry, parse_text};
-pub(crate) use paths::real_path;
+pub(crate) use paths::{installation_path, real_path};
 pub use paths::{
     global_config_file, global_config_paths, normalize_path, system_config_path, xdg_config_home,
 };

@@ -14,9 +14,11 @@ use std::rc::Rc;
 
 use crate::error::message;
 use crate::lockfile::Lock;
+use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
 use crate::permissions::Sharing;
 use crate::reflog::Reflog;
+use crate::repo::create_directory;
 use crate::{Error, Result};
 
 use super::name::{self, Owner};
@@ -28,11 +30,13 @@ use super::{Backend, Duplication, Effort, Original, Peeled, ReflogExpiry, Stored
 use update::{Purpose, Settings, reason};
 
 /// Creates the empty ref storage of a new repository.
-pub(super) fn create(git_dir: &Path, sharing: Sharing) -> Result<()> {
-    for name in ["refs", "refs/heads", "refs/tags"] {
-        super::create_directory(&git_dir.join(name), sharing)?;
-    }
-    Ok(())
+pub(super) fn create(git_dir: &Path, common_dir: &Path, sharing: Sharing, notices: &Notices) -> Result<()> {
+    let refs = git_dir.join("refs");
+    create_directory(&refs, sharing, notices)?;
+    // One that exists gets the permissions too, if this user may change them.
+    let _ = sharing.apply(&refs);
+    create_directory(&common_dir.join("refs/heads"), sharing, notices)?;
+    create_directory(&common_dir.join("refs/tags"), sharing, notices)
 }
 
 /// What is stored under one name.

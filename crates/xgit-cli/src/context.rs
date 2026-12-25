@@ -12,6 +12,8 @@ use xgit_core::{Error, Result, trace2};
 /// Everything one invocation may use. There is no global state beside it.
 pub struct Context<'a> {
     pub environment: Environment,
+    /// `git --bare`: the repository has no worktree, whatever its settings say.
+    pub is_forced_bare: bool,
     directory: Result<PathBuf>,
     /// Buffered standard output, flushed when the command ends.
     pub out: &'a mut dyn Write,
@@ -23,7 +25,7 @@ impl<'a> Context<'a> {
         let directory = current_directory().map_err(|e| {
             Error::fatal(format!("Unable to read current working directory: {}", errno_text(&e)))
         });
-        Self { environment, directory, out }
+        Self { environment, is_forced_bare: false, directory, out }
     }
 
     /// The current directory, absolute and free of symlinks. Commands that do not need one
@@ -102,9 +104,13 @@ impl<'a> Context<'a> {
     }
 
     pub fn change_directory(&mut self, path: &Path) -> Result<()> {
-        let fail = |e: &std::io::Error| Error::io("cannot change to", path, e);
-        std::env::set_current_dir(path).map_err(|e| fail(&e))?;
-        self.directory = Ok(current_directory().map_err(|e| fail(&e))?);
+        self.try_change_directory(path).map_err(|e| Error::io("cannot change to", path, &e))
+    }
+
+    /// The raw failure, for callers with their own wording.
+    pub fn try_change_directory(&mut self, path: &Path) -> std::io::Result<()> {
+        std::env::set_current_dir(path)?;
+        self.directory = Ok(current_directory()?);
         Ok(())
     }
 
