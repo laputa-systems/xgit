@@ -5,7 +5,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write as _};
+use std::io::{self, ErrorKind, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -22,8 +22,8 @@ use crate::permissions::Sharing;
 use crate::refs::name;
 use crate::refs::packed::{PackedRefs, Replacement, Rewrite};
 use crate::refs::transaction::{
-    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, SymbolicPolicy, UpdateContext, check_available, check_old,
-    fatal, split_head, split_symbolic,
+    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, Refusal, Rejected, SymbolicPolicy,
+    TransactionFailure, UpdateContext, check_available, check_old, fatal, split_head, split_symbolic,
 };
 use crate::refs::{Resolution, Target, follow, read};
 use crate::repo::create_parents;
@@ -43,6 +43,7 @@ hint:
 hint: Git will then use the textual symref format instead.";
 
 /// What the configuration says about writing refs.
+#[derive(Clone)]
 pub(super) struct Settings<'a> {
     pub context: &'a UpdateContext<'a>,
     pub sharing: Sharing,
@@ -114,13 +115,7 @@ fn timeout(config: &Config, key: &str, default: u64) -> Result<Option<Duration>>
 
 /// The text of an error that becomes part of another message.
 pub(super) fn reason(error: Error) -> Vec<u8> {
-    match error {
-        Error::Fatal(text) | Error::Unsupported(text) => text,
-        Error::Failed { message, .. } => message,
-        Error::Usage { text, .. } => text,
-        Error::Status(status) => format!("status {status}").into_bytes(),
-        Error::ClosedOutput => b"closed output".to_vec(),
-    }
+    crate::refs::transaction::error_text(&error)
 }
 
 fn unresolved(name: &[u8]) -> Vec<u8> {
@@ -131,6 +126,21 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut path = OsString::from(path);
     path.push(suffix);
     path.into()
+}
+
+/// Upstream `unable_to_lock_message`.
+fn unable_to_lock(path: &Path, error: &io::Error) -> Vec<u8> {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let lock = suffixed(&absolute, ".lock");
+    let reason = errno_text(error);
+    let mut text = message([&"Unable to create '" as _, &lock.as_path() as _, &"': " as _, &reason as _]);
+    if error.kind() == ErrorKind::AlreadyExists {
+        let advice = "Another git process seems to be running in this repository, or the lock \
+                      file may be stale";
+        text.extend_from_slice(b".\n\n");
+        text.extend_from_slice(advice.as_bytes());
+    }
+    text
 }
 
 /// Why a transaction runs.
@@ -155,21 +165,25 @@ struct Step {
     lock: Option<Lock>,
     /// The lock file holds the new value.
     is_written: bool,
+    /// A batch reported this update instead of failing.
+    rejected: bool,
 }
 
 struct Transaction<'a> {
     files: &'a Files,
-    settings: &'a Settings<'a>,
+    settings: Settings<'a>,
     purpose: Purpose,
     names: BTreeSet<Vec<u8>>,
     steps: Vec<Step>,
-    /// Names that do not exist yet.
-    fresh: Vec<Vec<u8>>,
+    /// Steps whose ref does not exist yet, with the name to check.
+    fresh: Vec<(usize, Vec<u8>)>,
     /// The ref that `HEAD` points to.
     head: Option<Vec<u8>>,
     /// Held so that nobody packs a ref which is about to go away.
     packed_lock: Option<Lock>,
     packed: Option<Replacement>,
+    allow_failure: bool,
+    rejections: Vec<Rejected>,
 }
 
 /// Makes all `changes`, or on an error before the first rename none.
@@ -180,6 +194,20 @@ pub(super) fn run(
     names: BTreeSet<Vec<u8>>,
     purpose: Purpose,
 ) -> Result<()> {
+    let mut transaction = make(files, settings.clone(), changes, names, purpose, false)?;
+    let result = transaction.prepare().map_err(TransactionFailure::into_error).and_then(|()| transaction.finish());
+    transaction.release();
+    result
+}
+
+fn make<'a>(
+    files: &'a Files,
+    settings: Settings<'a>,
+    changes: Vec<Change>,
+    names: BTreeSet<Vec<u8>>,
+    purpose: Purpose,
+    allow_failure: bool,
+) -> Result<Transaction<'a>> {
     let head = match files.read_raw(b"HEAD")?.map(|raw| raw.target) {
         Ok(Some(Target::Symbolic(target))) => Some(target),
         _ => None,
@@ -194,13 +222,58 @@ pub(super) fn run(
         head,
         packed_lock: None,
         packed: None,
+        allow_failure,
+        rejections: Vec::new(),
     };
     for change in changes {
         transaction.push(change.into(), None, None);
     }
-    let result = transaction.prepare().and_then(|()| transaction.finish());
-    transaction.release();
-    result
+    Ok(transaction)
+}
+
+/// Checks and locks all `changes`, keeping the locks for `commit`. Upstream
+/// `files_transaction_prepare`.
+pub(super) fn prepare<'a>(
+    files: &'a Files,
+    settings: Settings<'a>,
+    changes: Vec<Change>,
+    names: BTreeSet<Vec<u8>>,
+    purpose: Purpose,
+    allow_failure: bool,
+) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+    let mut transaction = make(files, settings, changes, names, purpose, allow_failure)
+        .map_err(TransactionFailure::generic)?;
+    if let Err(failure) = transaction.prepare() {
+        transaction.release();
+        return Err(failure);
+    }
+    let rejections = std::mem::take(&mut transaction.rejections);
+    Ok((Box::new(PreparedFiles { transaction: Some(transaction) }), rejections))
+}
+
+struct PreparedFiles<'a> {
+    transaction: Option<Transaction<'a>>,
+}
+
+impl PreparedTransaction for PreparedFiles<'_> {
+    fn commit(&mut self) -> Result<()> {
+        let Some(mut transaction) = self.transaction.take() else { return Ok(()) };
+        let result = transaction.finish();
+        transaction.release();
+        result
+    }
+
+    fn abort(&mut self) {
+        if let Some(mut transaction) = self.transaction.take() {
+            transaction.release();
+        }
+    }
+}
+
+impl Drop for PreparedFiles<'_> {
+    fn drop(&mut self) {
+        self.abort();
+    }
 }
 
 impl Transaction<'_> {
@@ -214,24 +287,37 @@ impl Transaction<'_> {
             is_packed: false,
             lock: None,
             is_written: false,
+            rejected: false,
         });
     }
 
     /// Whether the step removes the ref, and not only its loose file.
     fn deletes(&self, step: &Step) -> bool {
-        self.purpose == Purpose::Change && removes(step)
+        self.purpose == Purpose::Change && !step.rejected && removes(step)
     }
 
     /// Upstream `files_transaction_prepare`.
-    fn prepare(&mut self) -> Result<()> {
+    fn prepare(&mut self) -> std::result::Result<(), TransactionFailure> {
         let mut at = 0;
         while at < self.steps.len() {
-            self.prepare_step(at)?;
+            match self.prepare_step(at) {
+                Ok(()) => {}
+                Err(failure) if self.allow_failure && failure.rejectable() => self.reject(at, failure),
+                Err(failure) => return Err(failure),
+            }
             at += 1;
         }
-        let packed = self.files.packed()?;
-        for name in &self.fresh {
-            check_available(&*packed, name, &self.names, None)?;
+        let packed = self.files.packed().map_err(TransactionFailure::generic)?;
+        let fresh = std::mem::take(&mut self.fresh);
+        for (step_at, name) in fresh {
+            if self.steps[step_at].rejected {
+                continue;
+            }
+            match check_available(&*packed, &name, &self.names, None) {
+                Ok(()) => {}
+                Err(failure) if self.allow_failure && failure.rejectable() => self.reject(step_at, failure),
+                Err(failure) => return Err(failure),
+            }
         }
         // Root refs such as `ORIG_HEAD` are never packed.
         let gone = self.steps.iter().filter(|step| self.deletes(step) && step.pending.change.name.contains(&b'/'));
@@ -240,21 +326,39 @@ impl Transaction<'_> {
         if gone.is_empty() {
             return Ok(());
         }
-        let (lock, packed) = self.files.lock_packed(self.settings)?;
+        let (lock, packed) = self.files.lock_packed(&self.settings).map_err(TransactionFailure::generic)?;
         if gone.keys().any(|name| packed.find(name).is_some()) {
-            self.packed = Some(self.settings.replace_packed(&lock, &packed.rewritten(&gone))?);
+            let replacement = self
+                .settings
+                .replace_packed(&lock, &packed.rewritten(&gone))
+                .map_err(TransactionFailure::generic)?;
+            self.packed = Some(replacement);
         }
         self.packed_lock = Some(lock);
         Ok(())
     }
 
+    /// Records that a batch skips this step. Upstream `ref_transaction_maybe_set_rejected`.
+    fn reject(&mut self, at: usize, failure: TransactionFailure) {
+        let pending = self.steps[at].pending.clone();
+        let rejected = Rejected::from_change(&pending.change, failure.refusal, failure.details(), self.files.hash);
+        self.steps[at].rejected = true;
+        self.names.remove(&pending.change.name);
+        self.rejections.push(rejected);
+    }
+
     /// Locks one ref, checks it, and writes the new value to the lock file. Upstream
     /// `lock_ref_for_update`.
-    fn prepare_step(&mut self, at: usize) -> Result<()> {
+    fn prepare_step(&mut self, at: usize) -> std::result::Result<(), TransactionFailure> {
         let pending = &self.steps[at].pending;
         let Pending { change, log_only, via_head, origin } = pending.clone();
         let name = &change.name;
-        let refuse = |reason: &[u8]| fatal(&[b"cannot lock ref '", &origin, b"': ", reason]);
+        let refuse = |refusal: Refusal, reason: &[u8]| {
+            TransactionFailure::refused(
+                refusal,
+                [&b"cannot lock ref '"[..], &origin[..], &b"': "[..], reason].concat(),
+            )
+        };
 
         let is_plain = !log_only && !via_head && self.purpose == Purpose::Change;
         if is_plain && change.log != LogPolicy::Never && self.head.as_ref() == Some(name) {
@@ -264,12 +368,19 @@ impl Transaction<'_> {
         }
 
         let must_exist = !log_only && !matches!(change.old, None | Some(OldValue::Missing));
-        let lock = self.files.lock_ref(self.settings, name, &self.names, must_exist);
-        self.steps[at].lock = Some(lock.map_err(|reason| refuse(&reason))?);
+        let case_conflict = self.steps[..at]
+            .iter()
+            .any(|step| step.pending.change.name.eq_ignore_ascii_case(name));
+        let lock = self.files.lock_ref(&self.settings, name, &self.names, must_exist, case_conflict);
+        let lock = lock.map_err(|(refusal, reason)| refuse(refusal, &reason))?;
+        self.steps[at].lock = Some(lock);
 
-        let raw = self.files.read_raw(name)?;
+        let raw = self.files.read_raw(name).map_err(TransactionFailure::generic)?;
         let raw = raw.map_err(|error| {
-            refuse(&[&unresolved(name)[..], b": ", errno_text(&error).as_bytes()].concat())
+            refuse(
+                Refusal::Generic,
+                &[&unresolved(name)[..], b": ", errno_text(&error).as_bytes()].concat(),
+            )
         })?;
         self.steps[at].is_packed = raw.is_packed;
         let mut current = Oid::null(self.files.hash);
@@ -278,20 +389,21 @@ impl Transaction<'_> {
             Some(Target::Oid(oid)) => current = oid,
             Some(Target::Symbolic(target)) => referent = Some(target),
             Some(Target::Broken) => {
-                return Err(refuse(&[&unresolved(name)[..], b": reference broken"].concat()));
+                return Err(refuse(Refusal::Generic, &[&unresolved(name)[..], b": reference broken"].concat()));
             }
-            None if must_exist => return Err(refuse(&unresolved(name))),
+            None if must_exist => return Err(refuse(Refusal::NonexistentRef, &unresolved(name))),
             None => {
-                self.clear_place(name).map_err(|reason| refuse(&reason))?;
+                self.clear_place(name).map_err(|failure| refuse(failure.refusal, &failure.details()))?;
                 let is_folded = self.settings.ignore_case;
-                self.fresh.push(if is_folded { name.to_ascii_lowercase() } else { name.clone() });
+                let stored = if is_folded { name.to_ascii_lowercase() } else { name.clone() };
+                self.fresh.push((at, stored));
             }
         }
 
         if let Some(mirrored) = self.steps[at].mirrors {
             let Step { pending: Pending { change: mirrored, .. }, current: before, .. } = &self.steps[mirrored];
             if referent.as_ref() != Some(&mirrored.name) {
-                return Err(Error::fatal("HEAD has been racily updated"));
+                return Err(TransactionFailure::new(Refusal::Generic, &[b"HEAD has been racily updated"]));
             }
             current = match &mirrored.old {
                 Some(OldValue::Oid(oid)) => *oid,
@@ -302,17 +414,20 @@ impl Transaction<'_> {
             let is_valid = name::is_valid(target);
             if change.symbolic == SymbolicPolicy::Follow {
                 if !is_valid {
-                    return Err(refuse(b"error reading reference"));
+                    return Err(refuse(Refusal::Generic, b"error reading reference"));
                 }
                 let pending = &mut self.steps[at].pending;
                 let moved = split_symbolic(&mut self.names, pending, target, name == b"HEAD")?;
                 self.push(moved, Some(at), None);
             } else {
                 let has_old_id = matches!(change.old, Some(OldValue::Missing | OldValue::Oid(_)));
-                match follow(self.files, target, read(self.files, target)?)? {
+                let read_target = read(self.files, target).map_err(TransactionFailure::generic)?;
+                let resolution =
+                    follow(self.files, target, read_target).map_err(TransactionFailure::generic)?;
+                match resolution {
                     Resolution::Found { oid, .. } => current = oid,
                     Resolution::Missing | Resolution::Dangling if is_valid => {}
-                    _ if has_old_id => return Err(refuse(b"error reading reference")),
+                    _ if has_old_id => return Err(refuse(Refusal::Generic, b"error reading reference")),
                     _ => {}
                 }
                 check_old(&self.steps[at].pending, &current, Some(target))?;
@@ -326,23 +441,26 @@ impl Transaction<'_> {
             }
         }
         self.steps[at].current = current;
-        self.write(at, referent.is_some())
+        self.write(at, referent.is_some()).map_err(TransactionFailure::generic)
     }
 
     /// Removes empty directories that a deleted ref left where `name` is to be a file.
-    fn clear_place(&self, name: &[u8]) -> Result<(), Vec<u8>> {
+    fn clear_place(&self, name: &[u8]) -> std::result::Result<(), TransactionFailure> {
         let path = self.files.path("", name);
         if !path.is_dir() || directory::remove_empty(&path).is_ok() {
             return Ok(());
         }
-        check_available(self.files, name, &self.names, None).map_err(reason)?;
-        Err(message([
-            &"there is a non-empty directory '" as _,
-            &path.as_path() as _,
-            &"' blocking reference '" as _,
-            &name as _,
-            &"'" as _,
-        ]))
+        check_available(self.files, name, &self.names, None)?;
+        Err(TransactionFailure::refused(
+            Refusal::NameConflict,
+            message([
+                &"there is a non-empty directory '" as _,
+                &path.as_path() as _,
+                &"' blocking reference '" as _,
+                &name as _,
+                &"'" as _,
+            ]),
+        ))
     }
 
     fn write(&mut self, at: usize, is_symbolic: bool) -> Result<()> {
@@ -372,15 +490,19 @@ impl Transaction<'_> {
         // gets an entry shows only later.
         let is_logged = |step: &Step| {
             let change = &step.pending.change;
-            (step.is_written || step.pending.log_only)
+            !step.rejected
+                && (step.is_written || step.pending.log_only)
                 && !matches!(change.new, Some(NewValue::Symbolic(_)))
-                && self.files.wants_log(self.settings, change)
+                && self.files.wants_log(&self.settings, change)
         };
         if self.steps.iter().any(is_logged) {
             self.settings.committer()?;
         }
         // Updates come first, so that commits stay reachable all the time.
         for at in 0..self.steps.len() {
+            if self.steps[at].rejected {
+                continue;
+            }
             if self.steps[at].is_written || self.steps[at].pending.log_only {
                 self.log(&self.steps[at])?;
             }
@@ -405,7 +527,7 @@ impl Transaction<'_> {
         if let Some(packed) = self.packed.take() {
             packed.commit()?;
         }
-        for step in self.steps.iter().filter(|step| removes(step) && !step.is_packed) {
+        for step in self.steps.iter().filter(|step| !step.rejected && removes(step) && !step.is_packed) {
             let path = self.files.path("", &step.pending.change.name);
             directory::remove_file(&path).map_err(|error| Error::io("unable to unlink", &path, &error))?;
         }
@@ -424,7 +546,7 @@ impl Transaction<'_> {
                 _ => return Ok(()),
             },
         };
-        self.files.append_log(self.settings, change, (step.current, new)).map_err(|reason| {
+        self.files.append_log(&self.settings, change, (step.current, new)).map_err(|reason| {
             fatal(&[b"cannot update the ref '", &change.name, b"': ", &reason])
         })
     }
@@ -488,7 +610,8 @@ impl Files {
         name: &[u8],
         others: &BTreeSet<Vec<u8>>,
         must_exist: bool,
-    ) -> Result<Lock, Vec<u8>> {
+        case_conflict: bool,
+    ) -> std::result::Result<Lock, (Refusal, Vec<u8>)> {
         let path = self.path("", name);
         let mut attempts = 3;
         loop {
@@ -497,25 +620,45 @@ impl Files {
                 Ok(()) => {}
                 Err(obstacle) if obstacle.kind() == ErrorKind::NotFound && attempts > 0 => continue,
                 Err(obstacle) if obstacle.kind() == ErrorKind::AlreadyExists => {
-                    return Err(match check_available(self, name, others, None) {
-                        Err(_) if must_exist => unresolved(name),
-                        Err(error) => reason(error),
-                        Ok(()) => message([
-                            &"unable to create lock file " as _,
-                            &path.as_path() as _,
-                            &".lock; non-directory in the way" as _,
-                        ]),
-                    });
+                    let failure = match check_available(self, name, others, None) {
+                        Err(_) if must_exist => {
+                            return Err((Refusal::NonexistentRef, unresolved(name)));
+                        }
+                        Err(failure) => return Err((failure.refusal, failure.details())),
+                        Ok(()) => (
+                            Refusal::Generic,
+                            message([
+                                &"unable to create lock file " as _,
+                                &path.as_path() as _,
+                                &".lock; non-directory in the way" as _,
+                            ]),
+                        ),
+                    };
+                    return Err(failure);
                 }
                 Err(_) => {
-                    return Err(message([&"unable to create directory for " as _, &path.as_path() as _]));
+                    return Err((
+                        Refusal::Generic,
+                        message([&"unable to create directory for " as _, &path.as_path() as _]),
+                    ));
                 }
             }
-            match Lock::acquire(&path, settings.lock) {
+            match Lock::try_acquire(&path, settings.lock) {
                 Ok(lock) => return Ok(lock),
                 // Not held, so maybe the directory went away again.
                 Err(_) if attempts > 0 && !suffixed(&path, ".lock").exists() => {}
-                Err(error) => return Err(reason(error)),
+                Err(error) => {
+                    let refusal = if error.kind() == ErrorKind::AlreadyExists {
+                        if settings.ignore_case && case_conflict {
+                            Refusal::CaseConflict
+                        } else {
+                            Refusal::CreateExists
+                        }
+                    } else {
+                        Refusal::Generic
+                    };
+                    return Err((refusal, unable_to_lock(&path, &error)));
+                }
             }
         }
     }
