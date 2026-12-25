@@ -3,18 +3,23 @@
 # when the reason is gone.
 # script	cases	waits for: a command, coordinator or owner	reason
 t0001-init	44-47	worktree	moving a repository that has linked worktrees
-t0410-partial-clone	11,13-17,34,41	fetch	fetching missing objects from the promisor remote
+t0410-partial-clone	11,13-17,34,40-41	fetch	fetching missing objects from the promisor remote
 t1017-cat-file-remote-object-info	2-14,16-21,23-35	fetch-pack	remote-object-info asks a server
 t1092-sparse-checkout-compatibility	33-38,50,52,54,65-66,72,92-93,109-110	sparse-checkout	the sparse index
 t1600-index	18	status	the untracked cache
 t3007-ls-files-recurse-submodules	1-24	submodule	reading submodules and their files, in module submodule
+t4202-log	43	grep	reflog show --grep needs the grep pattern matcher
+t5318-commit-graph	109	commit-graph	rev-parse and walkers do not read the commit graph, so GIT_COMMIT_GRAPH_PARANOIA has none to check
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
 t5500-fetch-pack	377-378	pack-objects	index-pack repacks objects from a promisor
 t5616-partial-clone	15,17,20,23,35-36,45,49	fetch	fetching missing objects from the promisor remote
 t5702-protocol-v2	37-89	fetch	fetching missing objects from the promisor remote
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58	status	the untracked cache
+t6135-pathspec-with-attrs	3,7-20,30-35	coordinator	pathspec :(attr:...) magic is not implemented
 t7425-submodule-gitdir-path-extension	7,9	submodule--helper	extensions.submodulePathConfig
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36	fsmonitor--daemon	the file system monitor extension of the index
 t7527-builtin-fsmonitor	1-4,7-70	fsmonitor--daemon	the file system monitor
+t7810-grep	265	fetch	lazy fetch of a promised blob from the promisor remote
+t7814-grep-recurse-submodules	33	fetch	lazy fetch of a promised blob from the promisor remote
 t7528-signed-commit-ssh	1,4	verify-tag	signing, in module gpg
 t9210-scalar	7	fsmonitor--daemon	the file system monitor

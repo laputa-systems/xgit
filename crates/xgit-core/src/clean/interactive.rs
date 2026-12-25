@@ -396,6 +396,7 @@ impl Stuff<'_> {
 }
 
 /// What `list_and_choose` returns: EOF, or the chosen item indices.
+#[derive(Debug)]
 pub enum MenuChoice {
     Eof,
     Indices(Vec<usize>),
@@ -413,7 +414,7 @@ struct Ui<'a> {
     input: &'a mut dyn BufRead,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 pub(crate) fn main_loop(
     del_list: Vec<Vec<u8>>,
     settings: &Settings,

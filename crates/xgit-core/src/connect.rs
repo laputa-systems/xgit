@@ -4,6 +4,7 @@
 //! Ported from upstream `connect.c`.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -239,12 +240,14 @@ pub fn service_environment(environment: &Environment, version: ProtocolVersion) 
 }
 
 /// A local repository serving the connection in place of a spawned `git-upload-pack`.
+#[derive(Debug)]
 pub struct LocalService {
     pub repository: Repository,
     pub environment: Environment,
 }
 
 /// One end of a connection to another process or socket.
+#[derive(Debug)]
 pub enum Connection {
     Local(LocalService),
     Tunnel(Tunnel),
@@ -255,6 +258,12 @@ pub struct Tunnel {
     read: Option<ReadEnd>,
     write: Option<WriteEnd>,
     child: Option<Running>,
+}
+
+impl fmt::Debug for Tunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tunnel").finish_non_exhaustive()
+    }
 }
 
 enum ReadEnd {
