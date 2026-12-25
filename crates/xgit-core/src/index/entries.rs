@@ -147,10 +147,13 @@ impl Index {
     /// Removes every stage of a path. Upstream `remove_file_from_index`.
     pub fn remove(&mut self, path: &[u8]) -> Result<()> {
         self.check_paths_may_change()?;
-        self.invalidate_trees(path);
         let start = self.entries.partition_point(|entry| entry.path.as_slice() < path);
         let count = self.entries[start..].iter().take_while(|entry| entry.path == path).count();
-        self.remove_range(start..start + count, |_| true);
+        if count == 0 {
+            self.invalidate_trees(path);
+        } else {
+            self.remove_range(start..start + count, |_| true);
+        }
         Ok(())
     }
 

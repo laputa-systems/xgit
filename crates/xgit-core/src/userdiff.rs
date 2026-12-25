@@ -32,6 +32,7 @@ struct Driver {
 
 /// What a textconv command needs around the object: the attributes and settings that choose
 /// the driver, and the converter that its temporary file is smudged with.
+#[derive(Debug)]
 pub struct Textconv<'a> {
     pub attributes: &'a Attributes,
     pub sources: Sources<'a>,
@@ -73,10 +74,15 @@ impl UserDiff {
 
     /// The driver that the `diff` attribute of `path` names, when it has a textconv command.
     /// Upstream `userdiff_find_by_path` and `userdiff_get_textconv`.
-    fn driver(&self, attributes: &Attributes, sources: Sources<'_>, path: &[u8]) -> Result<Option<&Driver>> {
+    fn driver<'d>(
+        &'d self,
+        attributes: &Attributes,
+        sources: Sources<'_>,
+        path: &[u8],
+    ) -> Result<Option<(&'d Driver, &'d [u8])>> {
         let values = attributes.get(sources, path)?;
         let Some(Value::Value(name)) = values.get(b"diff".as_slice()) else { return Ok(None) };
-        Ok(self.drivers.get(name).filter(|driver| driver.textconv.is_some()))
+        Ok(self.drivers.get(name).and_then(|driver| Some((driver, driver.textconv.as_deref()?))))
     }
 
     /// Whether `path` has a textconv command, without reading any object.
@@ -91,14 +97,15 @@ impl UserDiff {
         context: &Textconv<'_>,
         path: &[u8],
         oid: Oid,
-        data: Vec<u8>,
+        data: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        let Some(driver) = self.driver(context.attributes, context.sources, path)? else { return Ok(None) };
+        let Some((driver, command)) = self.driver(context.attributes, context.sources, path)? else {
+            return Ok(None);
+        };
         if driver.cache_textconv {
             return Err(Error::unsupported("diff.<driver>.cacheTextconv"));
         }
-        let command = driver.textconv.as_deref().unwrap_or_default();
-        let blob = TempBlob::create(context, path, &data, oid)?;
+        let blob = TempBlob::create(context, path, data, oid)?;
         let arguments = vec![OsString::from(OsStr::from_bytes(command)), blob.path.clone().into_os_string()];
         let process = ChildProcess {
             shell: true,
@@ -133,7 +140,7 @@ impl TempBlob {
     fn create(context: &Textconv<'_>, path: &[u8], data: &[u8], oid: Oid) -> Result<Self> {
         let root = match context.environment.get("TMPDIR") {
             Some(value) => PathBuf::from(OsStr::from_bytes(value.as_bytes())),
-            None => PathBuf::from("/tmp"),
+            None => std::env::temp_dir(),
         };
         let directory = Self::directory(&root)?;
         let created = (|| {

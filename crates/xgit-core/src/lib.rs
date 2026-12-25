@@ -60,6 +60,7 @@ pub mod shallow;
 pub mod stripspace;
 pub mod template;
 pub mod tree;
+pub mod unpack_trees;
 pub mod system;
 pub mod tempfile;
 pub mod trace2;

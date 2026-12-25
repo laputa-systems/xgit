@@ -29,6 +29,7 @@ crates/xgit-cli/src/commands/mktag.rs	git	builtin/mktag.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktree.rs	git	builtin/mktree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_tree.rs	git	builtin/ls-tree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mailsplit.rs	git	builtin/mailsplit.c	GPL-2.0-only
+crates/xgit-cli/src/commands/read_tree.rs	git	builtin/read-tree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/prune_packed.rs	git	builtin/prune-packed.c prune-packed.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_index.rs	git	builtin/show-index.c	GPL-2.0-only
@@ -228,6 +229,10 @@ crates/xgit-core/src/tree/find.rs	git	tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/tree/mktree.rs	git	builtin/mktree.c tree.c	GPL-2.0-only
 crates/xgit-core/src/tree/mod.rs	git	tree-walk.c tree-walk.h read-cache.c	GPL-2.0-only
 crates/xgit-core/src/tree/walk.rs	git	tree.c tree-walk.c	GPL-2.0-only
+crates/xgit-core/src/unpack_trees.rs	git	unpack-trees.c unpack-trees.h	GPL-2.0-only
+crates/xgit-core/src/unpack_trees/merge.rs	git	unpack-trees.c	GPL-2.0-only
+crates/xgit-core/src/unpack_trees/traverse.rs	git	unpack-trees.c tree-walk.c	GPL-2.0-only
+crates/xgit-core/src/unpack_trees/sparse.rs	git	unpack-trees.c dir.c	GPL-2.0-only
 crates/xgit-core/src/url.rs	git	url.c	GPL-2.0-only
 crates/xgit-core/src/url/urlmatch.rs	git	urlmatch.c	GPL-2.0-only
 crates/xgit-core/src/userdiff.rs	git	userdiff.c diff.c	GPL-2.0-only
@@ -246,3 +251,4 @@ crates/xgit-core/src/clean.rs	git	builtin/clean.c dir.c setup.c	GPL-2.0-only
 crates/xgit-core/src/clean/interactive.rs	git	builtin/clean.c column.c	GPL-2.0-only
 crates/xgit-core/src/clean/nested.rs	git	dir.c setup.c	GPL-2.0-only
 crates/xgit-cli/src/commands/clean.rs	git	builtin/clean.c	GPL-2.0-only
+crates/xgit-cli/src/commands/credential_store.rs	git	builtin/credential-store.c strbuf.c	GPL-2.0-only
