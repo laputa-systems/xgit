@@ -73,8 +73,14 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 lookup_credential(&files, &credential, &mut output)?;
                 context.write(&output)
             }
-            b"erase" => remove_credential(&files, &credential, &context.config()?),
-            b"store" => store_credential(&files, &credential, &context.config()?),
+            b"erase" => {
+                let config = Config::load(&context.environment, None)?;
+                remove_credential(&files, &credential, &config)
+            }
+            b"store" => {
+                let config = Config::load(&context.environment, None)?;
+                store_credential(&files, &credential, &config)
+            }
             _ => Ok(()),
         }
     })();
