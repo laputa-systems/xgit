@@ -169,13 +169,14 @@ impl Odb {
     ) -> crate::Result<Self> {
         let notices = refs.notices().clone();
         let start = repository.start_directory(directory);
-        let objects = match environment.get("GIT_OBJECT_DIRECTORY") {
-            Some(path) => start.join(path),
-            None => repository.common_dir.join("objects"),
-        };
-        let primary_display = match environment.get("GIT_OBJECT_DIRECTORY") {
-            Some(path) => PathBuf::from(path),
-            None => display(&repository.common_dir, directory).join("objects"),
+        let base = display(&repository.common_dir, directory);
+        let (objects, primary_display) = match environment.get("GIT_OBJECT_DIRECTORY") {
+            Some(path) => (start.join(path), PathBuf::from(path)),
+            None => match &repository.format.object_location {
+                Some(location) if location.is_absolute() => (location.clone(), location.clone()),
+                Some(location) => (repository.common_dir.join(location), base.join(location)),
+                None => (repository.common_dir.join("objects"), base.join("objects")),
+            },
         };
         let stores: Vec<Store> = alternates::directories(&objects, repository, environment, start, &notices)?
             .into_iter()

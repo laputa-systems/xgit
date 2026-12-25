@@ -124,8 +124,8 @@ fn bad_includes_stop_every_command() {
     }
 }
 
-const EXTENDED: &str = "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 1\n[extensions]\n\tobjectStorage = files://objs\n";
-const LACKS_EXTENSION: &str = "xgit: unsupported: repository extension objectstorage\n";
+const EXTENDED: &str = "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 1\n[extensions]\n\tsubmodulePathConfig = true\n";
+const LACKS_EXTENSION: &str = "xgit: unsupported: repository extension submodulepathconfig\n";
 
 #[test]
 fn config_removes_an_extension_that_stops_every_other_command() {
@@ -142,7 +142,7 @@ fn config_removes_an_extension_that_stops_every_other_command() {
     let blob = format!("--blob={}", oid.trim_end());
     assert_eq!(world.failure("repo", &["config", "get", &blob, "a.b"]), refused);
     world.output("repo", &["config", "set", "a.b", "2"]);
-    world.output("repo", &["config", "unset", "extensions.objectStorage"]);
+    world.output("repo", &["config", "unset", "extensions.submodulePathConfig"]);
     let text = fs::read_to_string(world.path("repo/.git/config")).unwrap();
     assert_eq!(text, "[core]\n\trepositoryformatversion = 1\n[a]\n\tb = 2\n");
     assert_eq!(world.output("repo", &cat_file), RAW);

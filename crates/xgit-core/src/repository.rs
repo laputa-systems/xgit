@@ -46,8 +46,9 @@ pub struct Format {
     /// Where the refs are if not in the repository. A relative path starts at the shared
     /// directory. See `Repository::ref_directories`.
     pub ref_location: Option<PathBuf>,
-    /// The same for objects. A repository that [`Repository::discover`] found has none: xgit cannot
-    /// read objects from there.
+    /// Where objects are if not in the usual `objects` directory. A relative path starts at the
+    /// shared directory. A repository that [`Repository::discover`] found may have any; see
+    /// `extensions.objectStorage`.
     pub object_location: Option<PathBuf>,
     /// `extensions.worktreeConfig`: each worktree also reads `config.worktree`.
     pub worktree_config: bool,
@@ -345,15 +346,14 @@ impl Inspection {
         }
         let refs = ref_storage_from(environment)?;
         let objects = object_storage_from(environment)?;
-        let format = format.and_then(|mut format| {
+        let format = format.map(|mut format| {
             if let Some((refs, location)) = refs {
                 (format.refs, format.ref_location) = (refs, location);
             }
-            let (location, setting) = match objects {
-                Some(location) => (location, "a location in GIT_OBJECT_STORAGE_FORMAT"),
-                None => (format.object_location.take(), "repository extension objectstorage"),
-            };
-            if location.is_some() { Err(Error::unsupported(setting)) } else { Ok(format) }
+            if let Some(location) = objects {
+                format.object_location = location;
+            }
+            format
         });
 
         // The shared file speaks for the main worktree only, unless each worktree has its own.
@@ -1025,15 +1025,14 @@ mod tests {
         let open = |fixture: &Fixture, notices: &Notices| {
             RepositoryForConfig::discover(&environment, &fixture.path("work"), notices)
         };
-        for extension in ["objectstorage = files://elsewhere", "submodulepathconfig = true"] {
-            let fixture = Fixture::new("missing", &format!("{v1}{extension}\n[a]\nb = 1\n"));
-            let name = extension.split(' ').next().unwrap();
-            let reason = Error::unsupported(format!("repository extension {name}"));
-            assert_eq!(Repository::discover(&environment, &fixture.path("work")).unwrap_err(), reason);
-            let repository = open(&fixture, &Notices::default()).unwrap().unwrap();
-            assert_eq!(repository.config(&environment).unwrap().integer("a.b"), Ok(Some(1)));
-            assert_eq!(repository.view().contents().unwrap_err(), reason);
-        }
+        let extension = "submodulepathconfig = true";
+        let fixture = Fixture::new("missing", &format!("{v1}{extension}\n[a]\nb = 1\n"));
+        let name = extension.split(' ').next().unwrap();
+        let reason = Error::unsupported(format!("repository extension {name}"));
+        assert_eq!(Repository::discover(&environment, &fixture.path("work")).unwrap_err(), reason);
+        let repository = open(&fixture, &Notices::default()).unwrap().unwrap();
+        assert_eq!(repository.config(&environment).unwrap().integer("a.b"), Ok(Some(1)));
+        assert_eq!(repository.view().contents().unwrap_err(), reason);
 
         let fixture = Fixture::new("rejected", &format!("{v1}compatobjectformat = sha256\nnovel = 1\n"));
         let notices = Notices::default();
@@ -1051,7 +1050,7 @@ mod tests {
             let fixture = Fixture::new("objects", &format!("{v1}objectstorage = {value}\n"));
             assert_eq!(found(&isolated(), &fixture.path("work")).format.object_location, None);
         }
-        let fixture = Fixture::new("storage", &format!("{v1}refstorage = reftable://first\n"));
+        let fixture = Fixture::new("storage", &format!("{v1}refstorage = reftable://first\nobjectstorage = files://store\n"));
         let open = |name: &str, value: &str| {
             let mut environment = isolated();
             environment.set(name, value);
@@ -1059,6 +1058,7 @@ mod tests {
         };
         let format = found(&isolated(), &fixture.path("work")).format;
         assert_eq!((format.refs, format.ref_location), (RefFormat::Reftable, Some("first".into())));
+        assert_eq!(format.object_location, Some("store".into()));
         for name in ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"] {
             let format = |value| match open(name, value).unwrap() {
                 Discovery::Found(repository) => (repository.format.refs, repository.format.ref_location),
@@ -1069,8 +1069,12 @@ mod tests {
             assert_eq!(open(name, "no://x").unwrap_err(), Error::fatal("unknown ref storage format: 'no://x'"));
         }
         let name = "GIT_OBJECT_STORAGE_FORMAT";
-        assert!(matches!(open(name, "files"), Ok(Discovery::Found(_))));
-        assert!(matches!(open(name, "files://x"), Err(Error::Unsupported(_))));
+        let object_location = |value| match open(name, value).unwrap() {
+            Discovery::Found(repository) => repository.format.object_location,
+            Discovery::NotFound(error) => panic!("not found: {error:?}"),
+        };
+        assert_eq!(object_location("files"), None);
+        assert_eq!(object_location("files://x"), Some("x".into()));
         assert_eq!(open(name, "no").unwrap_err(), Error::fatal("unknown object storage format: 'no'"));
     }
 
