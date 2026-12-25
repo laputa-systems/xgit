@@ -305,3 +305,5 @@ crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
+crates/xgit-core/src/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only

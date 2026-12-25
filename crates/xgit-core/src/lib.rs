@@ -37,6 +37,7 @@ pub mod lockfile;
 pub mod loose;
 pub mod mailinfo;
 pub mod mailmap;
+pub mod name_rev;
 pub mod number;
 pub mod object;
 pub mod object_name;
