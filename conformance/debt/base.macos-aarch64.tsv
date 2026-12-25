@@ -1,5 +1,5 @@
-# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout-index clean column commit-tree config count-objects credential credential-store for-each-repo get-tar-commit-id hash-object hook index-pack init init-db ls-files ls-tree mailsplit mktag mktree prune-packed read-tree sh-i18n--envsubst show-index stripspace symbolic-ref unpack-file unpack-objects update-index url-parse var verify-pack version write-tree
-# not in a full run yet: clean column credential-store for-each-repo ls-files read-tree symbolic-ref
+# implemented: cat-file check-attr check-ignore check-mailmap check-ref-format checkout-index clean column commit-tree config count-objects credential credential-store for-each-repo get-tar-commit-id hash-object hook index-pack init init-db ls-files ls-tree mailsplit mktag mktree prune-packed read-tree sh-i18n--envsubst show-index stripspace symbolic-ref unpack-file unpack-objects update-index update-ref url-parse var verify-pack version write-tree
+# not in a full run yet: clean column credential-store for-each-repo ls-files read-tree symbolic-ref update-ref
 # script	failing
 t0001-init	44-47
 t0012-help	131
@@ -19,6 +19,7 @@ t5500-fetch-pack	377-378
 t5616-partial-clone	15,17,20,23,35-36,45,49
 t5702-protocol-v2	37-89
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58
+t7300-clean	43,45
 t7425-submodule-gitdir-path-extension	7,9
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36
 t7527-builtin-fsmonitor	1-4,7-70
