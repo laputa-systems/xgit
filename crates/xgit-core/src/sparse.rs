@@ -9,12 +9,11 @@ mod pattern;
 mod update;
 
 pub use config::{
-    config_error, ensure_worktree_config, set_sparse_index_config, set_worktree_config, sparse_checkout_file,
+    ConfigFile, config_error, disable_sparse_index_config, enable_sparse_index_config,
+    ensure_worktree_config, set_worktree_config, sparse_checkout_file,
 };
-pub use convert::{expand_index, write_index};
-pub use pattern::{Match, PatternList};
+pub use pattern::PatternList;
 pub use update::{
-    SparseSettings, clean_directories, clean_tracked_sparse_directories,
-    clear_skip_worktree_from_present_files, patterns_from_repository, sparse_directories,
-    update_working_directory,
+    CleanOptions, SparseSettings, UpdateOptions, UpdateOutcome, clean_directories,
+    clear_skip_worktree_from_present_files, update_working_directory,
 };

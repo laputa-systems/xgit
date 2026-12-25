@@ -69,7 +69,7 @@ fn expand_tree(
 
 /// Expands every sparse directory entry of `index` into its files. `patterns` limits the
 /// expansion the way upstream `expand_index` does: directories outside a cone stay sparse.
-pub fn expand_index(
+pub(crate) fn expand_index(
     index: &mut Index,
     odb: &Odb,
     patterns: Option<&PatternList>,
@@ -107,28 +107,29 @@ fn index_version(entries: &[Entry], current: u32) -> u32 {
 }
 
 /// Rebuilds an in-memory index from `entries`.
-pub fn index_from_entries(
+pub(crate) fn index_from_entries(
     entries: &[Entry],
     hash: HashKind,
     version: u32,
     notices: &Notices,
 ) -> Result<Index> {
-    let data = encode_index(entries, hash, version);
+    let data = encode_index(entries, hash, version)?;
     let mut index = Index::parse(std::path::Path::new("index"), &data, hash, notices)?;
     index.set_version(version);
     index.forget_changes();
     Ok(index)
 }
 
-fn hash_bytes(hash: HashKind, bytes: &[u8]) -> Vec<u8> {
+fn hash_bytes(hash: HashKind, bytes: &[u8]) -> Result<Vec<u8>> {
     let mut hasher = hash.hasher();
     hasher.update(bytes);
-    hasher.finish().map(|oid| oid.as_raw().to_vec()).unwrap_or_default()
+    let oid = hasher.finish().map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))?;
+    Ok(oid.as_raw().to_vec())
 }
 
 /// Serializes entries into an index file the standard parser accepts, so that the sparse
 /// entries can travel through the shared index writer.
-fn encode_index(entries: &[Entry], hash: HashKind, version: u32) -> Vec<u8> {
+fn encode_index(entries: &[Entry], hash: HashKind, version: u32) -> Result<Vec<u8>> {
     const EXTENDED: u16 = 0x4000;
     const ASSUME_VALID: u16 = 0x8000;
     const SKIP_WORKTREE: u16 = 0x4000;
@@ -187,9 +188,9 @@ fn encode_index(entries: &[Entry], hash: HashKind, version: u32) -> Vec<u8> {
         }
         before = entry.path.clone();
     }
-    let checksum = hash_bytes(hash, &out);
+    let checksum = hash_bytes(hash, &out)?;
     out.extend_from_slice(&checksum);
-    out
+    Ok(out)
 }
 
 fn encode_varint(mut value: usize, out: &mut Vec<u8>) {
@@ -267,7 +268,7 @@ fn convert_rec(
 
 /// Upstream `convert_to_sparse`: collapses entries outside the cone whose files are all
 /// skipped. Returns `None` when the index cannot be sparse.
-pub fn collapse_entries(
+pub(crate) fn collapse_entries(
     entries: &[Entry],
     cache_tree: &CacheTree,
     patterns: &PatternList,
@@ -282,7 +283,7 @@ pub fn collapse_entries(
 
 /// Ensures the index has a valid cache tree, writing missing tree objects. Upstream
 /// `cache_tree_update` before a collapse.
-pub fn ensure_cache_tree(
+pub(crate) fn ensure_cache_tree(
     index: &mut Index,
     repository: &Repository,
     environment: &Environment,
@@ -327,7 +328,7 @@ fn policy_environment(environment: &Environment) -> Environment {
 }
 
 /// The policy used to write the index from this command.
-pub fn write_policy<'a>(
+pub(crate) fn write_policy<'a>(
     repository: &'a Repository,
     environment: &Environment,
     prefix: &std::ffi::OsStr,
@@ -340,7 +341,7 @@ pub fn write_policy<'a>(
 /// Writes `index` through its lock. When `sparse` is set, the entries are collapsed into
 /// sparse directory entries first and the sparse index is written instead.
 #[allow(clippy::too_many_arguments)]
-pub fn write_index(
+pub(crate) fn write_index(
     index: &mut Index,
     repository: &Repository,
     environment: &Environment,

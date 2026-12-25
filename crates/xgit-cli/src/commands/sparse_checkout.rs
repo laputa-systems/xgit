@@ -15,7 +15,9 @@ use xgit_core::odb::{Notices, Odb};
 use xgit_core::path;
 use xgit_core::refs::{Refs, Resolution};
 use xgit_core::repository::Repository;
-use xgit_core::sparse::{self, PatternList, SparseSettings};
+use xgit_core::sparse::{
+    self, CleanOptions, ConfigFile, PatternList, SparseSettings, UpdateOptions, UpdateOutcome,
+};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -273,40 +275,27 @@ fn set_config(
     repository: &Repository,
     notices: &Notices,
     mode: Mode,
-) -> Result<bool> {
-    let use_worktree =
+) -> Result<ConfigFile> {
+    let file =
         sparse::ensure_worktree_config(repository, &context.environment, notices).map_err(sparse::config_error)?;
     let apply: &[u8] = if matches!(mode, Mode::No) { b"false" } else { b"true" };
-    sparse::set_worktree_config(
-        repository,
-        &context.environment,
-        notices,
-        use_worktree,
-        b"core.sparseCheckout",
-        apply,
-    )
-    .map_err(sparse::config_error)?;
+    sparse::set_worktree_config(repository, &context.environment, notices, file, b"core.sparseCheckout", apply)
+        .map_err(sparse::config_error)?;
     let cone: &[u8] = if matches!(mode, Mode::Cone) { b"true" } else { b"false" };
     sparse::set_worktree_config(
         repository,
         &context.environment,
         notices,
-        use_worktree,
+        file,
         b"core.sparseCheckoutCone",
         cone,
     )
     .map_err(sparse::config_error)?;
     if matches!(mode, Mode::No) {
-        sparse::set_sparse_index_config(
-            repository,
-            &context.environment,
-            notices,
-            use_worktree,
-            false,
-        )
-        .map_err(sparse::config_error)?;
+        sparse::disable_sparse_index_config(repository, &context.environment, notices, file)
+            .map_err(sparse::config_error)?;
     }
-    Ok(use_worktree)
+    Ok(file)
 }
 
 fn update_modes(
@@ -331,20 +320,21 @@ fn update_modes(
     settings.apply_sparse_checkout = true;
     settings.core_sparse_checkout_cone = cone;
     let mode = if cone { Mode::Cone } else { Mode::All };
-    let use_worktree = if record_mode {
+    let file = if record_mode {
         set_config(context, repository, notices, mode)?
+    } else if repository.format.worktree_config {
+        ConfigFile::Worktree
     } else {
-        repository.format.worktree_config
+        ConfigFile::Common
     };
     if let Some(enable) = sparse_index {
-        sparse::set_sparse_index_config(
-            repository,
-            &context.environment,
-            notices,
-            use_worktree,
-            enable,
-        )
-        .map_err(sparse::config_error)?;
+        if enable {
+            sparse::enable_sparse_index_config(repository, &context.environment, notices, file)
+                .map_err(sparse::config_error)?;
+        } else {
+            sparse::disable_sparse_index_config(repository, &context.environment, notices, file)
+                .map_err(sparse::config_error)?;
+        }
         settings.sparse_index = enable;
     }
     Ok(())
@@ -430,31 +420,27 @@ fn write_patterns_and_update(
     }
     let mut lock = Lock::acquire(&sparse_file, LockOptions::default())?;
     let mut index = read_index(environment)?;
-    let updated = sparse::update_working_directory(
+    let outcome = sparse::update_working_directory(
         environment.repository,
         &context.environment,
         &environment.odb,
         &mut index,
         &environment.index_path,
         OsStr::from_bytes(&environment.prefix),
-        settings,
-        Some(patterns),
-        true,
+        &UpdateOptions { settings, patterns: Some(patterns), allow_sparse_index: true },
     )?;
-    if !updated {
+    if outcome == UpdateOutcome::WorktreeFailed {
         drop(lock);
         let mut old = read_index(environment)?;
-        let _ = sparse::update_working_directory(
+        sparse::update_working_directory(
             environment.repository,
             &context.environment,
             &environment.odb,
             &mut old,
             &environment.index_path,
             OsStr::from_bytes(&environment.prefix),
-            settings,
-            None,
-            true,
-        );
+            &UpdateOptions { settings, patterns: None, allow_sparse_index: true },
+        )?;
         return Ok(1);
     }
     let mut text = Vec::new();
@@ -513,18 +499,19 @@ fn init(context: &mut Context<'_>, repository: &Repository, arguments: &[OsStrin
     let exists = PatternList::from_file(&sparse_file, false, ignore_case, notices)?.is_some();
     if exists {
         let mut index = read_index(environment)?;
-        let updated = sparse::update_working_directory(
+        let outcome = sparse::update_working_directory(
             repository,
             &context.environment,
             &environment.odb,
             &mut index,
             &environment.index_path,
             OsStr::from_bytes(&environment.prefix),
-            settings,
-            None,
-            true,
+            &UpdateOptions { settings, patterns: None, allow_sparse_index: true },
         )?;
-        return Ok(if updated { 0 } else { 1 });
+        return Ok(match outcome {
+            UpdateOutcome::Updated => 0,
+            UpdateOutcome::WorktreeFailed => 1,
+        });
     }
     let head = matches!(
         environment.refs.resolve(b"HEAD")?,
@@ -535,8 +522,11 @@ fn init(context: &mut Context<'_>, repository: &Repository, arguments: &[OsStrin
             fs::create_dir_all(parent)
                 .map_err(|_| Error::fatal("unable to create leading directories of sparse-checkout file"))?;
         }
-        fs::write(&sparse_file, b"/*\n!/*/\n")
+        let mut lock = Lock::acquire(&sparse_file, LockOptions::default())?;
+        lock.write_all(b"/*\n!/*/\n")
             .map_err(|_| Error::fatal(format!("failed to open '{}'", sparse_file.display())))?;
+        lock.commit()
+            .map_err(|_| Error::fatal(format!("unable to write {}", sparse_file.display())))?;
         return Ok(0);
     }
     let mut patterns = PatternList::new(false);
@@ -662,18 +652,19 @@ fn reapply(context: &mut Context<'_>, repository: &Repository, arguments: &[OsSt
     }
     update_modes(context, repository, notices, cone_mode, sparse_index, &mut settings)?;
     let mut index = read_index(environment)?;
-    let updated = sparse::update_working_directory(
+    let outcome = sparse::update_working_directory(
         repository,
         &context.environment,
         &environment.odb,
         &mut index,
         &environment.index_path,
         OsStr::from_bytes(&environment.prefix),
-        settings,
-        None,
-        true,
+        &UpdateOptions { settings, patterns: None, allow_sparse_index: true },
     )?;
-    Ok(if updated { 0 } else { 1 })
+    Ok(match outcome {
+        UpdateOutcome::Updated => 0,
+        UpdateOutcome::WorktreeFailed => 1,
+    })
 
     })
 }
@@ -704,22 +695,18 @@ fn clean(context: &mut Context<'_>, repository: &Repository, arguments: &[OsStri
         return Err(Error::fatal("for safety, refusing to clean without one of --force or --dry-run"));
     }
     let mut index = read_index(environment)?;
-    let mut out = Vec::new();
-    let ok = sparse::clean_directories(
+    let Some(out) = sparse::clean_directories(
         repository,
-        &context.environment,
         &environment.odb,
         &mut index,
         settings,
-        dry_run,
-        verbose,
-        &mut out,
-    )?;
-    if !ok {
+        CleanOptions { dry_run, verbose },
+    )?
+    else {
         return Err(Error::fatal(
             "failed to convert index to a sparse index; resolve merge conflicts and try again",
         ));
-    }
+    };
     context.write(&out)?;
     Ok(0)
 
@@ -737,18 +724,16 @@ fn disable(context: &mut Context<'_>, repository: &Repository, arguments: &[OsSt
     let mut index = read_index(environment)?;
     let mut patterns = PatternList::new(false);
     patterns.add_pattern(b"/*", notices);
-    let updated = sparse::update_working_directory(
+    let outcome = sparse::update_working_directory(
         repository,
         &context.environment,
         &environment.odb,
         &mut index,
         &environment.index_path,
         OsStr::from_bytes(&environment.prefix),
-        settings,
-        Some(&patterns),
-        false,
+        &UpdateOptions { settings, patterns: Some(&patterns), allow_sparse_index: false },
     )?;
-    if !updated {
+    if outcome == UpdateOutcome::WorktreeFailed {
         return Err(Error::fatal("error while refreshing working directory"));
     }
     set_config(context, repository, notices, Mode::No)?;

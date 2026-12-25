@@ -19,7 +19,7 @@ const PATTERN_MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 
 /// Upstream `enum pattern_match_result`, in its numeric order: values above zero match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Match {
+pub(crate) enum Match {
     Undecided = -1,
     NotMatched = 0,
     Matched = 1,
@@ -27,7 +27,7 @@ pub enum Match {
 }
 
 impl Match {
-    pub fn is_matched(self) -> bool {
+    pub(crate) fn is_matched(self) -> bool {
         self as i8 > 0
     }
 }
@@ -128,6 +128,7 @@ fn dup_and_filter_pattern(pattern: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Sparse-checkout patterns in file order, with the cone-mode directory sets.
 #[derive(Clone, Debug, Default)]
 pub struct PatternList {
     rules: Vec<Rule>,
@@ -139,20 +140,23 @@ pub struct PatternList {
 }
 
 impl PatternList {
+    /// An empty list in cone or non-cone mode.
     pub fn new(cone: bool) -> Self {
         Self { use_cone: cone, ..Self::default() }
     }
 
+    /// Whether the list uses cone-mode directory matching.
     pub fn use_cone_patterns(&self) -> bool {
         self.use_cone
     }
 
+    /// Selects cone-mode matching for a list whose directory sets were filled by hand.
     pub fn set_use_cone_patterns(&mut self, cone: bool) {
         self.use_cone = cone;
     }
 
     /// Upstream `get_sparse_checkout_patterns`. Returns `None` when the file cannot be read.
-    pub fn from_repository(
+    pub(crate) fn from_repository(
         git_dir: &Path,
         use_cone: bool,
         ignore_case: bool,
@@ -163,6 +167,10 @@ impl PatternList {
     }
 
     /// Upstream `add_patterns_from_file_to_list`: `None` when the file cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when configuration cannot be read.
     pub fn from_file(
         path: &Path,
         use_cone: bool,
@@ -177,7 +185,7 @@ impl PatternList {
     }
 
     /// Reads lines into an existing list. Returns false when the file is missing or unreadable.
-    pub fn add_file(&mut self, path: &Path, notices: &Notices) -> Result<bool> {
+    pub(crate) fn add_file(&mut self, path: &Path, notices: &Notices) -> Result<bool> {
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(_) => return Ok(false),
@@ -323,7 +331,7 @@ impl PatternList {
     }
 
     /// Upstream `insert_recursive_pattern`: `path` starts with `/` and has no trailing slash.
-    pub fn insert_recursive_pattern(&mut self, path: &[u8]) {
+    pub(crate) fn insert_recursive_pattern(&mut self, path: &[u8]) {
         self.recursive.insert(path.to_vec());
         let mut end = path.len();
         while end > 0 {
@@ -338,6 +346,11 @@ impl PatternList {
 
     /// One line of cone-mode input: C-style quoted when it starts with a quote, then
     /// normalized like an argument.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a quoted line is not a valid C-style string or the path cannot be
+    /// normalized.
     pub fn add_cone_line(&mut self, line: &[u8]) -> Result<()> {
         if line.first() == Some(&b'"') {
             let Some((unquoted, _)) = quote::unquote_c_style(line) else {
@@ -357,7 +370,7 @@ impl PatternList {
     }
 
     /// Upstream `strbuf_to_cone_pattern`: trims, normalizes and inserts one directory argument.
-    pub fn add_cone_pattern(&mut self, line: &[u8]) -> Result<()> {
+    pub(crate) fn add_cone_pattern(&mut self, line: &[u8]) -> Result<()> {
         let line = crate::ctype::trim(line);
         let mut end = line.len();
         while end > 0 && line[end - 1] == b'/' {
@@ -526,12 +539,6 @@ impl PatternList {
             end = slash;
         }
         result.is_matched()
-    }
-
-    /// Upstream `path_matches_pattern_list` for a directory named `path` (no trailing slash).
-    pub fn directory_matches(&self, path: &[u8]) -> Match {
-        let basename = path.iter().rposition(|&byte| byte == b'/').map_or(path, |at| &path[at + 1..]);
-        self.matches(path, true, basename)
     }
 
     /// Upstream `add_path_to_index`: whether expanding into the directory named by a

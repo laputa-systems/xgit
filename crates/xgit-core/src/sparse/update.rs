@@ -28,12 +28,20 @@ use super::pattern::PatternList;
 /// The sparse-checkout settings as this invocation sees them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SparseSettings {
+    /// `core.sparseCheckout`.
     pub apply_sparse_checkout: bool,
+    /// `core.sparseCheckoutCone`.
     pub core_sparse_checkout_cone: bool,
+    /// `index.sparse`, or `GIT_TEST_SPARSE_INDEX` when set.
     pub sparse_index: bool,
 }
 
 impl SparseSettings {
+    /// Reads the sparse-checkout settings from configuration and the environment.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an invalid boolean value in configuration or `GIT_TEST_SPARSE_INDEX`.
     pub fn from_config(repository: &Repository, environment: &Environment) -> Result<Self> {
         let apply_sparse_checkout = repository.config.flag("core.sparsecheckout")?.unwrap_or(false);
         let core_sparse_checkout_cone = repository.config.flag("core.sparsecheckoutcone")?.unwrap_or(false);
@@ -49,18 +57,14 @@ impl SparseSettings {
         Ok(Self { apply_sparse_checkout, core_sparse_checkout_cone, sparse_index })
     }
 
-    pub fn with_apply(mut self, apply: bool) -> Self {
-        self.apply_sparse_checkout = apply;
-        self
-    }
 }
 
-pub fn ignore_case(repository: &Repository) -> Result<bool> {
+pub(crate) fn ignore_case(repository: &Repository) -> Result<bool> {
     Ok(repository.config.flag("core.ignorecase")?.unwrap_or(false))
 }
 
 /// The patterns recorded in `info/sparse-checkout`, or `None` when the file cannot be read.
-pub fn patterns_from_repository(
+pub(crate) fn patterns_from_repository(
     repository: &Repository,
     settings: &SparseSettings,
     notices: &Notices,
@@ -277,11 +281,39 @@ impl<'a> WorktreeOps<'a> {
     }
 }
 
+/// What one worktree update asks for.
+#[derive(Clone, Copy)]
+pub struct UpdateOptions<'a> {
+    pub settings: SparseSettings,
+    /// The patterns to apply; `None` loads them from `info/sparse-checkout`.
+    pub patterns: Option<&'a PatternList>,
+    /// Whether the index may be written as a sparse index.
+    pub allow_sparse_index: bool,
+}
+
+impl std::fmt::Debug for UpdateOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateOptions")
+            .field("settings", &self.settings)
+            .field("patterns", &self.patterns.map(PatternList::use_cone_patterns))
+            .field("allow_sparse_index", &self.allow_sparse_index)
+            .finish()
+    }
+}
+
+/// Whether the index and worktree followed the patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Updated,
+    WorktreeFailed,
+}
+
 /// Upstream `update_sparsity` plus the write of `update_working_directory`.
 ///
-/// Returns `Ok(true)` when the working directory was updated and written, `Ok(false)` when
-/// the worktree could not follow the new patterns.
-#[allow(clippy::too_many_arguments)]
+/// # Errors
+///
+/// Fails on an unreadable sparse-checkout file, an invalid index, or an object or
+/// configuration error while rewriting the index.
 pub fn update_working_directory(
     repository: &Repository,
     environment: &Environment,
@@ -289,12 +321,11 @@ pub fn update_working_directory(
     index: &mut Index,
     index_path: &Path,
     prefix: &OsStr,
-    settings: SparseSettings,
-    explicit: Option<&PatternList>,
-    allow_sparse_index: bool,
-) -> Result<bool> {
+    options: &UpdateOptions<'_>,
+) -> Result<UpdateOutcome> {
+    let UpdateOptions { settings, patterns: explicit, allow_sparse_index } = *options;
     if index.version() == 0 && index.entries().is_empty() {
-        return Ok(true);
+        return Ok(UpdateOutcome::Updated);
     }
     let notices = odb.notices();
     let loaded;
@@ -307,12 +338,8 @@ pub fn update_working_directory(
             &loaded
         }
     };
-    let expand_patterns = if settings.core_sparse_checkout_cone && patterns.use_cone_patterns() {
-        Some(patterns)
-    } else {
-        None
-    };
-    super::convert::expand_index(index, odb, expand_patterns)?;
+    super::convert::expand_index(index, odb, None)?;
+    super::convert::ensure_cache_tree(index, repository, environment, odb)?;
 
     let entries = index.entries().to_vec();
     let worktree_state = Worktree::open(repository, environment, odb)?;
@@ -388,7 +415,7 @@ pub fn update_working_directory(
     }
     warnings.display(notices);
     if checkout_failed {
-        return Ok(false);
+        return Ok(UpdateOutcome::WorktreeFailed);
     }
     let sparse = allow_sparse_index
         && settings.apply_sparse_checkout
@@ -409,18 +436,18 @@ pub fn update_working_directory(
         notices,
     ) {
         if matches!(error, Error::Status(1)) {
-            return Ok(false);
+            return Ok(UpdateOutcome::WorktreeFailed);
         }
         return Err(error);
     }
     if allow_sparse_index {
         clean_tracked_sparse_directories(repository, environment, odb, index, settings, patterns)?;
     }
-    Ok(true)
+    Ok(UpdateOutcome::Updated)
 }
 
 /// Upstream `clean_tracked_sparse_directories`.
-pub fn clean_tracked_sparse_directories(
+pub(crate) fn clean_tracked_sparse_directories(
     repository: &Repository,
     environment: &Environment,
     odb: &Odb,
@@ -446,7 +473,7 @@ pub fn clean_tracked_sparse_directories(
     let mut existing = Vec::new();
     for dir in candidates {
         let full = root.join(OsStr::from_bytes(dir.strip_suffix(b"/").unwrap_or(&dir)));
-        if fs::metadata(&full).is_ok() {
+        if fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
             existing.push(dir);
         }
     }
@@ -502,7 +529,7 @@ fn remove_dir_recursively(path: &Path) -> io::Result<()> {
 }
 
 /// The topmost directories that the current index turns into sparse directory entries.
-pub fn sparse_directories(index: &Index, patterns: &PatternList) -> Vec<Vec<u8>> {
+pub(crate) fn sparse_directories(index: &Index, patterns: &PatternList) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     if !patterns.use_cone_patterns() {
         return out;
@@ -554,31 +581,40 @@ fn collect_sparse_dirs(
     }
 }
 
-/// The directories on disk that the clean subcommand removes.
-#[allow(clippy::too_many_arguments)]
+/// How the clean subcommand reports and removes directories.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CleanOptions {
+    pub dry_run: bool,
+    pub verbose: bool,
+}
+
+/// The directory names in `info/sparse-checkout` that the clean subcommand removes,
+/// rendering what was or would be removed. `None` when the index cannot become sparse.
+///
+/// # Errors
+///
+/// Fails when the worktree cannot be walked or a directory cannot be listed.
 pub fn clean_directories(
     repository: &Repository,
-    _environment: &Environment,
     odb: &Odb,
     index: &mut Index,
     settings: SparseSettings,
-    dry_run: bool,
-    verbose: bool,
-    out: &mut Vec<u8>,
-) -> Result<bool> {
+    options: CleanOptions,
+) -> Result<Option<Vec<u8>>> {
     let notices = odb.notices();
     let Some(patterns) = patterns_from_repository(repository, &settings, notices)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if !patterns.use_cone_patterns() {
-        return Ok(false);
+        return Ok(None);
     }
     if index.entries().iter().any(|entry| entry.stage != Stage::Merged) {
-        return Ok(false);
+        return Ok(None);
     }
     let candidates = sparse_directories(index, &patterns);
-    let Some(root) = repository.work_tree.as_deref() else { return Ok(false) };
-    let action = if dry_run { "Would remove " } else { "Removing " };
+    let Some(root) = repository.work_tree.as_deref() else { return Ok(None) };
+    let action = if options.dry_run { "Would remove " } else { "Removing " };
+    let mut out = Vec::new();
     for dir in candidates {
         let trimmed = dir.strip_suffix(b"/").unwrap_or(&dir);
         let full = root.join(OsStr::from_bytes(trimmed));
@@ -586,7 +622,7 @@ pub fn clean_directories(
         if !meta.is_dir() || meta.file_type().is_symlink() {
             continue;
         }
-        if verbose {
+        if options.verbose {
             let mut files = Vec::new();
             list_every_file(&full, trimmed, &mut files)
                 .map_err(|error| Error::io("cannot read directory", &full, &error))?;
@@ -601,7 +637,7 @@ pub fn clean_directories(
             out.extend_from_slice(&dir);
             out.push(b'\n');
         }
-        if !dry_run
+        if !options.dry_run
             && let Err(error) = remove_dir_recursively(&full)
         {
             let reason = errno_text(&error);
@@ -612,7 +648,7 @@ pub fn clean_directories(
             notices.warning(text);
         }
     }
-    Ok(true)
+    Ok(Some(out))
 }
 
 fn list_every_file(directory: &Path, prefix: &[u8], out: &mut Vec<Vec<u8>>) -> io::Result<()> {
@@ -637,6 +673,10 @@ fn list_every_file(directory: &Path, prefix: &[u8], out: &mut Vec<Vec<u8>>) -> i
 /// Upstream `clear_skip_worktree_from_present_files`: after an index is read, a file that is
 /// marked skip-worktree but exists in the worktree gets its mark cleared, unless
 /// `sparse.expectFilesOutsideOfPatterns` says to keep it.
+///
+/// # Errors
+///
+/// Fails when the settings are invalid or a sparse directory cannot be expanded.
 pub fn clear_skip_worktree_from_present_files(
     repository: &Repository,
     environment: &Environment,

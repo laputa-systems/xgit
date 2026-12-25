@@ -12,8 +12,18 @@ use crate::odb::Notices;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
+/// The per-worktree sparse-checkout pattern file, `info/sparse-checkout`.
 pub fn sparse_checkout_file(repository: &Repository) -> PathBuf {
     repository.git_dir.join("info/sparse-checkout")
+}
+
+/// Which configuration file a sparse-checkout setting goes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigFile {
+    /// The per-worktree `config.worktree`.
+    Worktree,
+    /// The shared `config`.
+    Common,
 }
 
 fn set_in_file(
@@ -30,14 +40,18 @@ fn set_in_file(
 }
 
 /// Upstream `init_worktree_config`: turns on `extensions.worktreeConfig` and moves the
-/// settings that must stay in the main worktree's file.
+/// settings that must stay in the main worktree's file. Returns where later settings go.
+///
+/// # Errors
+///
+/// Fails when the common configuration cannot be locked or rewritten.
 pub fn ensure_worktree_config(
     repository: &Repository,
     environment: &Environment,
     notices: &Notices,
-) -> Result<bool> {
+) -> Result<ConfigFile> {
     if repository.format.worktree_config {
-        return Ok(true);
+        return Ok(ConfigFile::Worktree);
     }
     let common = repository.common_dir.join("config");
     set_in_file(environment, repository, &common, b"extensions.worktreeConfig", Some(b"true"), notices)?;
@@ -54,45 +68,60 @@ pub fn ensure_worktree_config(
         set_in_file(environment, repository, &main, b"core.worktree", Some(&value), notices)?;
         set_in_file(environment, repository, &common, b"core.worktree", None, notices)?;
     }
-    Ok(true)
+    Ok(ConfigFile::Worktree)
 }
 
 /// Upstream `repo_config_set_worktree_gently`: writes `config.worktree` once the extension
 /// is enabled, and the common file otherwise.
+/// Sets one key in the chosen configuration file.
+///
+/// # Errors
+///
+/// Fails when the configuration file cannot be locked or rewritten.
 pub fn set_worktree_config(
     repository: &Repository,
     environment: &Environment,
     notices: &Notices,
-    use_worktree: bool,
+    file: ConfigFile,
     key: &[u8],
     value: &[u8],
 ) -> Result<()> {
-    let path = if use_worktree {
-        repository.git_dir.join("config.worktree")
-    } else {
-        repository.common_dir.join("config")
+    let path = match file {
+        ConfigFile::Worktree => repository.git_dir.join("config.worktree"),
+        ConfigFile::Common => repository.common_dir.join("config"),
     };
     set_in_file(environment, repository, &path, key, Some(value), notices)
 }
 
-/// Upstream `set_sparse_index_config`.
-pub fn set_sparse_index_config(
+/// Upstream `set_sparse_index_config` with a true value.
+///
+/// # Errors
+///
+/// Fails when the configuration file cannot be locked or rewritten.
+pub fn enable_sparse_index_config(
     repository: &Repository,
     environment: &Environment,
     notices: &Notices,
-    use_worktree: bool,
-    enable: bool,
+    file: ConfigFile,
 ) -> Result<()> {
-    set_worktree_config(
-        repository,
-        environment,
-        notices,
-        use_worktree,
-        b"index.sparse",
-        if enable { b"true" } else { b"false" },
-    )
+    set_worktree_config(repository, environment, notices, file, b"index.sparse", b"true")
 }
 
+/// Upstream `set_sparse_index_config` with a false value.
+///
+/// # Errors
+///
+/// Fails when the configuration file cannot be locked or rewritten.
+pub fn disable_sparse_index_config(
+    repository: &Repository,
+    environment: &Environment,
+    notices: &Notices,
+    file: ConfigFile,
+) -> Result<()> {
+    set_worktree_config(repository, environment, notices, file, b"index.sparse", b"false")
+}
+
+/// Renders a configuration write failure the way `sparse-checkout` reports it.
 pub fn config_error(error: Error) -> Error {
     match error {
         Error::Failed { message, .. } => Error::Fatal(message),
