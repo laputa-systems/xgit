@@ -52,9 +52,8 @@ fn from_url_1(
         .position(|&byte| matches!(byte, b'/' | b'?' | b'#'))
         .map_or(url.len(), |i| cp + i);
 
-    let host;
-    if at.is_none() || slash <= at.unwrap_or(0) {
-        host = cp;
+    let host = if at.is_none() || slash <= at.unwrap_or(0) {
+        cp
     } else {
         let at = at.unwrap_or(0);
         match colon {
@@ -72,8 +71,8 @@ fn from_url_1(
                 }
             }
         }
-        host = at + 1;
-    }
+        at + 1
+    };
 
     if let Some(proto_end) = proto_end.filter(|&end| end > 0) {
         c.protocol = Some(url[..proto_end].to_vec());
