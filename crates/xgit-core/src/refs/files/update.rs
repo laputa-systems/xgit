@@ -413,9 +413,6 @@ impl Transaction<'_> {
         } else if let Some(target) = &referent {
             let is_valid = name::is_valid(target);
             if change.symbolic == SymbolicPolicy::Follow {
-                if !is_valid {
-                    return Err(refuse(Refusal::Generic, b"error reading reference"));
-                }
                 let pending = &mut self.steps[at].pending;
                 let moved = split_symbolic(&mut self.names, pending, target, name == b"HEAD")?;
                 self.push(moved, Some(at), None);
@@ -455,7 +452,7 @@ impl Transaction<'_> {
             Refusal::NameConflict,
             message([
                 &"there is a non-empty directory '" as _,
-                &path.as_path() as _,
+                &self.files.shown_path("", name).as_path() as _,
                 &"' blocking reference '" as _,
                 &name as _,
                 &"'" as _,

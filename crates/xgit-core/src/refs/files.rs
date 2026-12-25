@@ -53,8 +53,16 @@ struct Raw {
 pub(super) struct Files {
     git_dir: PathBuf,
     common_dir: PathBuf,
+    /// How upstream names those directories in messages, when they are not relocated.
+    shown: Option<Shown>,
     hash: HashKind,
     packed: RefCell<Option<(Stamp, Rc<PackedRefs>)>>,
+}
+
+#[derive(Clone, Debug)]
+struct Shown {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
 }
 
 /// Tells whether `packed-refs` was replaced since it was read.
@@ -77,8 +85,29 @@ pub(super) fn is_missing(error: &io::Error) -> bool {
 }
 
 impl Files {
-    pub fn new(git_dir: PathBuf, common_dir: PathBuf, hash: HashKind) -> Self {
-        Self { git_dir, common_dir, hash, packed: RefCell::default() }
+    pub fn new(git_dir: PathBuf, common_dir: PathBuf, hash: HashKind, shown: Option<(PathBuf, PathBuf)>) -> Self {
+        let shown = shown.map(|(git_dir, common_dir)| Shown { git_dir, common_dir });
+        Self { git_dir, common_dir, shown, hash, packed: RefCell::default() }
+    }
+
+    /// The path of a ref as a message names it: the way the repository was found, not
+    /// the absolute directory, unless the ref store is relocated.
+    fn shown_path(&self, below: &str, name: &[u8]) -> PathBuf {
+        let Some(shown) = &self.shown else { return self.path(below, name) };
+        let (root, name) = match name::owner(name) {
+            Owner::Current => (&shown.git_dir, name),
+            Owner::Shared => (&shown.common_dir, name),
+            Owner::Main { name } => (&shown.common_dir, name),
+            Owner::Linked { id, name } => {
+                (&shown.common_dir.join("worktrees").join(OsStr::from_bytes(id)), name)
+            }
+        };
+        let mut path = if root == Path::new(".") { PathBuf::new() } else { root.to_owned() };
+        if !below.is_empty() {
+            path.push(below);
+        }
+        path.push(OsStr::from_bytes(name));
+        path
     }
 
     fn path(&self, below: &str, name: &[u8]) -> PathBuf {
