@@ -28,6 +28,7 @@ crates/xgit-cli/src/commands/update_index.rs	git	builtin/update-index.c	GPL-2.0-
 crates/xgit-cli/src/commands/unpack_file.rs	git	builtin/unpack-file.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/var.rs	git	builtin/var.c config.c pager.c editor.c refs.c	GPL-2.0-only
 crates/xgit-cli/src/commands/url_parse.rs	git	builtin/url-parse.c	GPL-2.0-only
+crates/xgit-cli/src/commands/verify_pack.rs	git	builtin/verify-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only

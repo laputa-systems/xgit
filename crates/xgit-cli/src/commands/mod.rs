@@ -27,6 +27,7 @@ mod update_index;
 mod unpack_file;
 mod var;
 mod url_parse;
+mod verify_pack;
 mod version;
 
 /// Runs a command on the words after its name and returns the exit status.
@@ -55,6 +56,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-file", unpack_file::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
+    ("verify-pack", verify_pack::run),
     ("version", version::run),
 ];
 
