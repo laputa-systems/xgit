@@ -116,6 +116,21 @@ impl Default for LogTreeOptions {
     }
 }
 
+fn terminal_columns(environment: &Environment) -> usize {
+    if let Some(value) = environment.get("COLUMNS")
+        && let Ok(text) = std::str::from_utf8(value.as_encoded_bytes())
+        && let Ok(columns) = text.trim().parse::<i64>()
+        && columns > 0
+    {
+        return columns as usize;
+    }
+    rustix::termios::tcgetwinsize(std::io::stdout())
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|columns| *columns > 0)
+        .unwrap_or(80)
+}
+
 pub struct LogTree<'a> {
     pub options: LogTreeOptions,
     pub repository: &'a Repository,
@@ -620,15 +635,23 @@ impl<'a> LogTree<'a> {
             quote_path,
             ellipsis: false,
         };
+        let saved_stat_width = self.options.diff.stat_width;
         if self.options.graph {
             let saved_prefix = std::mem::take(&mut self.options.diff.line_prefix);
-            let mut scratch = Vec::new();
-            diff::flush(&mut self.options.diff, pairs, &env, &mut scratch)?;
-            self.options.diff.line_prefix = saved_prefix.clone();
             let mut padding = Vec::new();
             if let Some(graph) = self.graph.as_mut() {
                 graph.padding_line(&mut padding);
             }
+            if saved_stat_width.is_none() {
+                let prefix_width = pretty::utf8_strnwidth(&saved_prefix, true)
+                    + pretty::utf8_strnwidth(&padding, true);
+                let width = terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
+                self.options.diff.stat_width = Some(width);
+            }
+            let mut scratch = Vec::new();
+            diff::flush(&mut self.options.diff, pairs, &env, &mut scratch)?;
+            self.options.diff.stat_width = saved_stat_width;
+            self.options.diff.line_prefix = saved_prefix.clone();
             let mut combined = saved_prefix;
             combined.extend_from_slice(&padding);
             for line in scratch.split_inclusive(|&byte| byte == b'\n') {
@@ -636,7 +659,13 @@ impl<'a> LogTree<'a> {
                 out.extend_from_slice(line);
             }
         } else {
+            if saved_stat_width.is_none() {
+                let prefix_width = pretty::utf8_strnwidth(&self.options.diff.line_prefix, true);
+                let width = terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
+                self.options.diff.stat_width = Some(width);
+            }
             diff::flush(&mut self.options.diff, pairs, &env, out)?;
+            self.options.diff.stat_width = saved_stat_width;
         }
         Ok(())
     }

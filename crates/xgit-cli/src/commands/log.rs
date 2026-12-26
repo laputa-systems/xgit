@@ -1455,6 +1455,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if config.string("diff.renames")?.is_none() {
             diff.detect_rename = 1;
         }
+        if diff.stat_name_width.is_none()
+            && let Some(value) = config.integer("diff.statnamewidth")?
+            && value > 0
+        {
+            diff.stat_name_width = Some(value as usize);
+        }
+        if diff.stat_graph_width.is_none()
+            && let Some(value) = config.integer("diff.statgraphwidth")?
+            && value > 0
+        {
+            diff.stat_graph_width = Some(value as usize);
+        }
         diff.recursive = true;
         diff.allow_textconv = true;
         let mut date_mode = DateMode::default();
@@ -2026,6 +2038,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
             let mut max_count = if cli.max_count_type == 1 { -1 } else { log_max_count };
             let skip_count = if cli.max_count_type == 1 { -1 } else { log_skip_count };
+            let graph_interesting: Option<std::collections::HashSet<Oid>> = if cli.graph {
+                Some(commits.iter().map(|commit| commit.oid).collect())
+            } else {
+                None
+            };
             if reverse {
                 if skip_count > 0 {
                     let drop = (skip_count as usize).min(commits.len());
@@ -2045,8 +2062,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                     commits.truncate(max_count as usize);
                 }
                 max_count = -1;
-                let interesting: std::collections::HashSet<Oid> =
-                    commits.iter().map(|commit| commit.oid).collect();
+                let interesting = graph_interesting.unwrap_or_else(|| {
+                    commits.iter().map(|commit| commit.oid).collect()
+                });
                 let mut child_shown = std::collections::HashSet::new();
                 if cli.revision.options().boundary != 0 {
                     for commit in &commits {
