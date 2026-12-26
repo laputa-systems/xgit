@@ -686,7 +686,6 @@ fn grab_blob(odb: &Odb, oid: &Oid, mode: u16) -> Result<Vec<u8>> {
     Ok(object.data)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn show_combined_header(
     elem: &CombinedPath,
     options: &Options,

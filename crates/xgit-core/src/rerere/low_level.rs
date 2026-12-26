@@ -208,7 +208,6 @@ fn expand_driver_command(
     cmd
 }
 
-#[allow(clippy::too_many_arguments)]
 fn external_merge(
     environment: &Environment,
     notices: &crate::odb::Notices,
@@ -254,7 +253,6 @@ fn external_merge(
     Ok((ret, result))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn text_merge(
     repository: &Repository,
     ancestor: &[u8],
@@ -292,7 +290,6 @@ fn text_merge(
     Ok((ret, merged.data))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn merge(
     repository: &Repository,
     environment: &Environment,

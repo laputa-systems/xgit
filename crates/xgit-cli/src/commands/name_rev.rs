@@ -137,7 +137,6 @@ which is functionally equivalent.\nThis option will be removed in a future relea
     result
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream command state")]
 fn execute(
     repository: &xgit_core::repository::Repository,
     environment: &xgit_core::environment::Environment,

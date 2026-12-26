@@ -417,7 +417,6 @@ impl<'a> Job<'a> {
 
     /// Resolves all deltas and completes a thin pack. Upstream `resolve_deltas` and
     /// `conclude_pack`.
-    #[expect(clippy::too_many_arguments, reason = "the state that the passes share")]
     fn second_pass(
         &self,
         input: &mut Input<'_>,

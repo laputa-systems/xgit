@@ -270,7 +270,6 @@ pub struct Revision<'a> {
 }
 
 impl<'a> Revision<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         odb: &'a Odb,
         repository: &'a Repository,

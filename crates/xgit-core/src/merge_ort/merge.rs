@@ -554,7 +554,6 @@ impl<'a> MergeState<'a> {
         if clean { Some(new_path) } else { None }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_for_directory_rename(
         &mut self,
         path: &[u8],
@@ -1021,7 +1020,6 @@ impl<'a> MergeState<'a> {
         Ok((status, merged.data))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_content_merge(
         &mut self,
         path: &[u8],
@@ -1724,7 +1722,6 @@ impl<'a> Runner<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn nonrecursive(
         &self,
         base_tree: Oid,
@@ -1772,7 +1769,6 @@ impl<'a> Runner<'a> {
         Ok(CoreOutcome { clean, tree, conflicted_files, messages })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
         repository: &Repository,
