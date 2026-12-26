@@ -285,6 +285,9 @@ impl Options {
         if !self.stdout && self.thin {
             return Err(Error::fatal("--thin cannot be used to build an indexable pack"));
         }
+        if !self.reuse_object {
+            self.reuse_delta = false;
+        }
         if self.keep_unreachable && self.unpack_unreachable {
             return Err(Error::fatal(
                 "options '--keep-unreachable' and '--unpack-unreachable' cannot be used together",

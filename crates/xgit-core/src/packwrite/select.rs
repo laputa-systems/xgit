@@ -521,6 +521,95 @@ impl PackWrite<'_> {
         if !missing.is_empty() {
             self.warn(format!("object {} cannot be read", missing[0]));
         }
+        self.reuse_packed_deltas()?;
+        self.break_delta_chains();
         Ok(())
+    }
+
+    fn reuse_packed_deltas(&mut self) -> Result<()> {
+        if !self.options.reuse_delta {
+            return Ok(());
+        }
+        for at in 0..self.entries.entries.len() {
+            if self.entries.entries[at].preferred_base {
+                continue;
+            }
+            let oid = self.entries.entries[at].oid;
+            let mut found = None;
+            for pack_index in 0..self.packs.list.len() {
+                if self.packs.list[pack_index].holds(&oid).is_none() {
+                    continue;
+                }
+                let Some((kind, size, delta)) =
+                    self.packs.list[pack_index].read_delta(&oid, self.hash)?
+                else {
+                    continue;
+                };
+                let base_oid = match kind {
+                    crate::pack::EntryKind::OffsetDelta { base } => self.packs.list[pack_index]
+                        .index
+                        .position_at(base)?
+                        .and_then(|position| self.packs.list[pack_index].oid_at(position)),
+                    crate::pack::EntryKind::RefDelta { base } => Some(base),
+                    crate::pack::EntryKind::Object(_) => None,
+                };
+                found = Some((size, delta, base_oid));
+                break;
+            }
+            let Some((size, delta, base_oid)) = found else { continue };
+            let Some(base_oid) = base_oid else { continue };
+            let Some(base_at) = self.entries.find(&base_oid) else { continue };
+            if base_at == at {
+                continue;
+            }
+            let entry = &mut self.entries.entries[at];
+            entry.delta_base = Some(base_at);
+            entry.delta_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
+            entry.delta_data = Some(delta);
+        }
+        Ok(())
+    }
+
+    fn break_delta_chains(&mut self) {
+        let limit = self.options.depth.max(0) as u32;
+        let count = self.entries.entries.len();
+        for at in 0..count {
+            if self.entries.entries[at].delta_base.is_none() {
+                continue;
+            }
+            let mut chain: Vec<usize> = Vec::new();
+            let mut current = at;
+            let mut cycle = false;
+            while let Some(base) = self.entries.entries[current].delta_base {
+                if chain.contains(&current) || base >= count {
+                    cycle = true;
+                    break;
+                }
+                chain.push(current);
+                current = base;
+            }
+            if cycle {
+                let entry = &mut self.entries.entries[at];
+                entry.delta_base = None;
+                entry.delta_data = None;
+                entry.delta_size = None;
+                entry.depth = 0;
+                continue;
+            }
+            let links = chain.len() as u32;
+            for (pos, &index) in chain.iter().enumerate() {
+                let remaining = links - pos as u32;
+                let depth = remaining % (limit + 1);
+                let entry = &mut self.entries.entries[index];
+                if depth == 0 {
+                    entry.delta_base = None;
+                    entry.delta_data = None;
+                    entry.delta_size = None;
+                    entry.depth = 0;
+                } else {
+                    entry.depth = depth;
+                }
+            }
+        }
     }
 }
