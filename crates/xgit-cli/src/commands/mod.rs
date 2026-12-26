@@ -46,6 +46,7 @@ mod mailinfo;
 mod mailsplit;
 mod merge_base;
 mod merge_file;
+mod merge_index;
 mod name_rev;
 mod pack_refs;
 mod patch_id;
@@ -68,6 +69,7 @@ mod update_ref;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
+mod upload_archive_writer;
 mod var;
 mod url_parse;
 mod verify_pack;
@@ -120,6 +122,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
     ("merge-file", merge_file::run),
+    ("merge-index", merge_index::run),
     ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
@@ -142,6 +145,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),
+    ("upload-archive--writer", upload_archive_writer::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("verify-pack", verify_pack::run),
