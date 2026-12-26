@@ -830,3 +830,60 @@ pub fn render_structure(stats: &Structure, format: Format) -> Vec<u8> {
         Format::Nul => structure_lines(stats, b'\n', 0),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_humanise_like_upstream() {
+        let text = |count: u64| {
+            let (value, unit) = humanise_count(count);
+            format!("{value}{}", unit.unwrap_or(""))
+        };
+        assert_eq!(text(0), "0");
+        assert_eq!(text(999), "999");
+        assert_eq!(text(1000), "1.00k");
+        assert_eq!(text(1006), "1.01k");
+        assert_eq!(text(3019), "3.02k");
+        assert_eq!(text(999_999), "1000.00k");
+        assert_eq!(text(1_000_000), "1.00M");
+        assert_eq!(text(1_234_567), "1.23M");
+        assert_eq!(text(1_500_000_000), "1.50G");
+    }
+
+    #[test]
+    fn bytes_humanise_compactly() {
+        let text = |bytes: u64| {
+            let (value, unit) = humanise_bytes_compact(bytes);
+            format!("{value} {unit}")
+        };
+        assert_eq!(text(0), "0 B");
+        assert_eq!(text(1024), "1024 B");
+        assert_eq!(text(1025), "1.00 KiB");
+        assert_eq!(text(132), "132 B");
+        assert_eq!(text(1 << 20), "1024.00 KiB");
+        assert_eq!(text((1 << 20) + 1), "1.00 MiB");
+        assert_eq!(text(16 * (1 << 20)), "16.00 MiB");
+        assert_eq!(text((1 << 30) + 1), "1.00 GiB");
+    }
+
+    #[test]
+    fn info_fields_are_sorted_and_findable() {
+        assert!(INFO_FIELDS.windows(2).all(|pair| pair[0].key < pair[1].key));
+        for field in INFO_FIELDS {
+            assert_eq!(find_info_field(field.key.as_bytes()).map(|found| found.key), Some(field.key));
+        }
+        assert!(find_info_field(b"foo").is_none());
+    }
+
+    #[test]
+    fn info_fields_quote_only_in_lines_format() {
+        let mut lines = Vec::new();
+        append_info_field(b"k", b"a\tb", Format::Lines, &mut lines);
+        assert_eq!(lines, b"k=\"a\\tb\"\n");
+        let mut nul = Vec::new();
+        append_info_field(b"k", b"a\tb", Format::Nul, &mut nul);
+        assert_eq!(nul, b"k\na\tb\0");
+    }
+}
