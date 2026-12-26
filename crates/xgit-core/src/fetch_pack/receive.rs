@@ -319,7 +319,7 @@ pub fn receive_pack<R: Read + Write>(
             hash,
         );
         if result.is_ok() {
-            let mut drain = [0u8; 4096];
+            let mut drain = vec![0u8; 4096];
             while matches!(stream.read(&mut drain), Ok(count) if count > 0) {}
         }
         let output = std::mem::take(&mut stream.progress);
@@ -391,54 +391,57 @@ fn index_pack_receive(
     let check_self = args.check_self_contained_and_connected;
     let capture = args.pack_lockfiles || fsck;
     let outcome = (|| -> Result<bool> {
-        copy_to_file(stream, &mut temp_file)?;
-        drop(temp_file);
-        let input_file = File::open(&temp_path)
-            .map_err(|error| Error::io("cannot open", &temp_path, &error))?;
-        let mut connectivity = args.check_self_contained_and_connected;
-        let mut self_contained = args.check_self_contained_and_connected;
-        let mut content = None;
-        if fsck {
-            if args.from_promisor {
-                content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
-            } else {
-                connectivity = true;
-                content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
+        let (options, settings) = (|| -> Result<_> {
+            copy_to_file(stream, &mut temp_file)?;
+            drop(temp_file);
+            let input_file = File::open(&temp_path)
+                .map_err(|error| Error::io("cannot open", &temp_path, &error))?;
+            let mut connectivity = args.check_self_contained_and_connected;
+            let self_contained = args.check_self_contained_and_connected;
+            let mut content = None;
+            if fsck {
+                if args.from_promisor {
+                    content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
+                } else {
+                    connectivity = true;
+                    content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
+                }
             }
-        }
-        let keep = if do_keep && (args.lock_pack || unpack_limit(intake.config)? != 0) {
-            Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
-        } else {
-            None
-        };
-        let format = IndexOptions { version: index_version(intake.config)?, ..IndexOptions::default() };
-        let reverse_index = if pack_environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
-            false
-        } else {
-            intake.config.flag("pack.writereverseindex")?.unwrap_or(true)
-        };
-        let settings = IndexSettings::from_config(intake.config)?;
-        let options = Options {
-            source: Source::Stream {
-                input: input_file,
-                name: None,
-                thin: if args.use_thin_pack { Thin::Complete } else { Thin::Refuse },
-            },
-            index: None,
-            purpose: Purpose::Write,
-            hash,
-            format,
-            reverse_index,
-            checks: Checks { connectivity, self_contained, content },
-            keep,
-            promisor: args.from_promisor.then(Vec::new),
-            start: if pass_header { header.to_vec() } else { Vec::new() },
-            max_input_size: None,
-            display: Display {
-                verbose: !args.quiet && !args.no_progress,
-                ..Display { verbose: false, title: None, resolving: false, report_end_of_input: false }
-            },
-        };
+            let keep = if do_keep && (args.lock_pack || unpack_limit(intake.config)? != 0) {
+                Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
+            } else {
+                None
+            };
+            let format = IndexOptions { version: index_version(intake.config)?, ..IndexOptions::default() };
+            let reverse_index = if pack_environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
+                false
+            } else {
+                intake.config.flag("pack.writereverseindex")?.unwrap_or(true)
+            };
+            let settings = IndexSettings::from_config(intake.config)?;
+            let options = Options {
+                source: Source::Stream {
+                    input: input_file,
+                    name: None,
+                    thin: if args.use_thin_pack { Thin::Complete } else { Thin::Refuse },
+                },
+                index: None,
+                purpose: Purpose::Write,
+                hash,
+                format,
+                reverse_index,
+                checks: Checks { connectivity, self_contained, content },
+                keep,
+                promisor: args.from_promisor.then(Vec::new),
+                start: if pass_header { header.to_vec() } else { Vec::new() },
+                max_input_size: None,
+                display: Display {
+                    verbose: !args.quiet && !args.no_progress,
+                    ..Display { verbose: false, title: None, resolving: false, report_end_of_input: false }
+                },
+            };
+            Ok((Box::new(options), settings))
+        })()?;
         let mut captured: Vec<u8> = Vec::new();
         let mut out = |bytes: &[u8]| -> Result<()> {
             if capture {
@@ -455,20 +458,22 @@ fn index_pack_receive(
             &mut out,
             &mut *intake.err,
         )?;
-        if status != 0 && !(check_self && status == 1) {
-            return Err(Error::fatal("index-pack failed"));
-        }
-        self_contained = check_self && status == 0;
-        if do_keep && capture {
-            let (objects_path, _) = intake.odb.directory();
-            if let Some(path) = parse_lockfile(&captured, objects_path.as_os_str().as_bytes())?
-                && args.pack_lockfiles
-            {
-                lockfiles.push(path);
+        (|| -> Result<bool> {
+            if status != 0 && !(check_self && status == 1) {
+                return Err(Error::fatal("index-pack failed"));
             }
-        }
-        intake.odb.look_for_new_packs().map_err(Error::from)?;
-        Ok(self_contained)
+            let self_contained = check_self && status == 0;
+            if do_keep && capture {
+                let (objects_path, _) = intake.odb.directory();
+                if let Some(path) = parse_lockfile(&captured, objects_path.as_os_str().as_bytes())?
+                    && args.pack_lockfiles
+                {
+                    lockfiles.push(path);
+                }
+            }
+            intake.odb.look_for_new_packs().map_err(Error::from)?;
+            Ok(self_contained)
+        })()
     })();
     let _ = fs::remove_file(&temp_path);
     outcome

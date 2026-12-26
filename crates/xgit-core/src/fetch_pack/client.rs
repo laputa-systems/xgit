@@ -438,6 +438,40 @@ pub struct FetchResult {
     pub self_contained: bool,
 }
 
+struct FetchInfo {
+    haves: usize,
+    wants: usize,
+    want_refs: usize,
+    depth: i64,
+    shallows: usize,
+    deepen_since: bool,
+    deepen_not: usize,
+    deepen_relative: bool,
+    filter: Option<&'static str>,
+}
+
+impl FetchInfo {
+    fn emit(&self, repository: Option<crate::trace2::RepositoryId>) {
+        let mut object = crate::trace2::json::Object::new();
+        object.member("haves", crate::trace2::json::Value::integer(self.haves as i64));
+        object.member("wants", crate::trace2::json::Value::integer(self.wants as i64));
+        object.member("want-refs", crate::trace2::json::Value::integer(self.want_refs as i64));
+        object.member("depth", crate::trace2::json::Value::integer(self.depth));
+        object.member("shallows", crate::trace2::json::Value::integer(self.shallows as i64));
+        object.member("deepen-since", crate::trace2::json::Value::boolean(self.deepen_since));
+        object.member("deepen-not", crate::trace2::json::Value::integer(self.deepen_not as i64));
+        object.member("deepen-relative", crate::trace2::json::Value::boolean(self.deepen_relative));
+        object.member(
+            "filter",
+            match self.filter {
+                Some(name) => crate::trace2::json::Value::string(name),
+                None => crate::trace2::json::Value::null(),
+            },
+        );
+        crate::trace2::data_json("upload-pack", repository, "fetch-info", &object.finish());
+    }
+}
+
 impl<'a> Client<'a> {
     pub fn new(
         args: &'a Args,
@@ -1515,99 +1549,113 @@ impl Client<'_> {
         let v2_region = crate::trace2::Region::new("fetch-pack", "negotiation_v2", trace_repo);
         let mut negotiation_started = false;
         let mut negotiation_round: i64 = 0;
+        let mut pending_fetch_info: Option<FetchInfo> = None;
         loop {
             match state {
                 0 => {
-                    for oid in &self.args.negotiation_include_tips {
-                        if !self.odb.exists(oid).map_err(Error::from)? {
-                            return Err(Error::fatal(format!("the object {} does not exist", oid)));
+                    state = (|| -> Result<u8> {
+                        for oid in &self.args.negotiation_include_tips {
+                            if !self.odb.exists(oid).map_err(Error::from)? {
+                                return Err(Error::fatal(format!("the object {} does not exist", oid)));
+                            }
                         }
-                    }
-                    self.mark_complete_and_common_ref(&mut negotiator, &remote_refs)?;
-                    self.filter_refs(&mut remote_refs, sought)?;
-                    if !self.args.refetch && self.everything_local(&remote_refs)? {
-                        state = 4;
-                    } else {
-                        state = 1;
-                    }
-                    self.mark_tips(&mut negotiator)?;
+                        self.mark_complete_and_common_ref(&mut negotiator, &remote_refs)?;
+                        self.filter_refs(&mut remote_refs, sought)?;
+                        let next = if !self.args.refetch && self.everything_local(&remote_refs)? { 4 } else { 1 };
+                        self.mark_tips(&mut negotiator)?;
+                        Ok(next)
+                    })()?;
                 }
                 1 => {
-                    if !negotiation_started {
-                        negotiation_started = true;
-                        crate::trace2::region_enter(&v2_region);
-                    }
-                    negotiation_round += 1;
-                    let round_message = negotiation_round.to_string();
-                    let round = crate::trace2::Region {
-                        message: Some(round_message.as_bytes()),
-                        ..crate::trace2::Region::new("negotiation_v2", "round", trace_repo)
-                    };
-                    crate::trace2::region_enter(&round);
-                    let done_sent = self.send_fetch_request(
-                        reader,
-                        &mut negotiator,
-                        &remote_refs,
-                        &common_order,
-                        &mut haves_to_send,
-                        &mut in_vain,
-                        seen_ack,
-                    )?;
-                    if done_sent {
-                        crate::trace2::region_leave(&round);
-                        state = 3;
-                    } else {
-                        state = 2;
-                    }
+                    state = (|| -> Result<u8> {
+                        if !negotiation_started {
+                            negotiation_started = true;
+                            crate::trace2::region_enter(&v2_region);
+                        }
+                        negotiation_round += 1;
+                        let round_message = negotiation_round.to_string();
+                        let round = crate::trace2::Region {
+                            message: Some(round_message.as_bytes()),
+                            ..crate::trace2::Region::new("negotiation_v2", "round", trace_repo)
+                        };
+                        crate::trace2::region_enter(&round);
+                        let (done_sent, fetch_info) = self.send_fetch_request(
+                            reader,
+                            &mut negotiator,
+                            &remote_refs,
+                            &common_order,
+                            &mut haves_to_send,
+                            &mut in_vain,
+                            seen_ack,
+                        )?;
+                        pending_fetch_info = Some(fetch_info);
+                        if done_sent {
+                            crate::trace2::region_leave(&round);
+                            if let Some(info) = pending_fetch_info.take() {
+                                info.emit(trace_repo);
+                            }
+                            Ok(3)
+                        } else {
+                            Ok(2)
+                        }
+                    })()?;
                 }
                 2 => {
-                    process_section_header(reader, b"acknowledgments", false)?;
-                    let mut received_ready = false;
-                    while let Some(oid) = process_ack(reader, &mut negotiator, self.hash, &mut received_ready)? {
-                        in_vain = 0;
-                        seen_ack = true;
-                        if common_set.insert(oid) {
-                            common_order.push(oid);
+                    state = (|| -> Result<u8> {
+                        process_section_header(reader, b"acknowledgments", false)?;
+                        let mut received_ready = false;
+                        while let Some(oid) = process_ack(reader, &mut negotiator, self.hash, &mut received_ready)? {
+                            in_vain = 0;
+                            seen_ack = true;
+                            if common_set.insert(oid) {
+                                common_order.push(oid);
+                            }
                         }
-                    }
-                    let round_message = negotiation_round.to_string();
-                    let round = crate::trace2::Region {
-                        message: Some(round_message.as_bytes()),
-                        ..crate::trace2::Region::new("negotiation_v2", "round", trace_repo)
-                    };
-                    crate::trace2::region_leave(&round);
-                    if received_ready {
-                        state = 3;
-                    } else {
-                        self.check_stateless_delimiter(reader)?;
-                        state = 1;
-                    }
+                        let round_message = negotiation_round.to_string();
+                        let round = crate::trace2::Region {
+                            message: Some(round_message.as_bytes()),
+                            ..crate::trace2::Region::new("negotiation_v2", "round", trace_repo)
+                        };
+                        crate::trace2::region_leave(&round);
+                        if let Some(info) = pending_fetch_info.take() {
+                            info.emit(trace_repo);
+                        }
+                        if received_ready {
+                            Ok(3)
+                        } else {
+                            self.check_stateless_delimiter(reader)?;
+                            Ok(1)
+                        }
+                    })()?;
                 }
                 3 => {
-                    if negotiation_started {
-                        crate::trace2::region_leave(&v2_region);
-                        if let Some(id) = trace_repo {
-                            crate::trace2::data_integer(
-                                "negotiation_v2",
-                                Some(id),
-                                "total_rounds",
-                                negotiation_round,
-                            );
+                    self_contained = (|| -> Result<bool> {
+                        if negotiation_started {
+                            crate::trace2::region_leave(&v2_region);
+                            if let Some(id) = trace_repo {
+                                crate::trace2::data_integer(
+                                    "negotiation_v2",
+                                    Some(id),
+                                    "total_rounds",
+                                    negotiation_round,
+                                );
+                            }
                         }
-                    }
-                    if process_section_header(reader, b"shallow-info", true)? {
-                        self.receive_shallow_info(reader, &mut negotiator)?;
-                    }
-                    if process_section_header(reader, b"wanted-refs", true)? {
-                        receive_wanted_refs(reader, sought, self.hash)?;
-                    }
-                    if process_section_header(reader, b"packfile-uris", true)? {
-                        return Err(Error::unsupported("packfile-uris"));
-                    }
-                    process_section_header(reader, b"packfile", false)?;
-                    reader.input_mut().half_close();
-                    self_contained = self.get_pack(reader, lockfiles)?;
-                    self.check_stateless_delimiter(reader)?;
+                        if process_section_header(reader, b"shallow-info", true)? {
+                            self.receive_shallow_info(reader, &mut negotiator)?;
+                        }
+                        if process_section_header(reader, b"wanted-refs", true)? {
+                            receive_wanted_refs(reader, sought, self.hash)?;
+                        }
+                        if process_section_header(reader, b"packfile-uris", true)? {
+                            return Err(Error::unsupported("packfile-uris"));
+                        }
+                        process_section_header(reader, b"packfile", false)?;
+                        reader.input_mut().half_close();
+                        let self_contained = self.get_pack(reader, lockfiles)?;
+                        self.check_stateless_delimiter(reader)?;
+                        Ok(self_contained)
+                    })()?;
                     state = 4;
                 }
                 _ => break,
@@ -1666,8 +1714,10 @@ impl Client<'_> {
         Ok(())
     }
 
-    fn add_wants(&mut self, refs: &[Ref], request: &mut Vec<u8>) {
+    fn add_wants(&mut self, refs: &[Ref], request: &mut Vec<u8>) -> (usize, usize) {
         let use_ref_in_want = self.caps.supports_feature(b"fetch", b"ref-in-want");
+        let mut wanted: HashSet<Oid> = HashSet::new();
+        let mut want_refs = 0usize;
         for reference in refs {
             if !self.args.refetch && self.complete.contains(&reference.oid) {
                 continue;
@@ -1676,20 +1726,31 @@ impl Client<'_> {
                 let mut line = b"want-ref ".to_vec();
                 line.extend_from_slice(&reference.name);
                 push_line(request, &line);
+                want_refs += 1;
             } else {
                 push_line(request, format!("want {}", reference.oid).as_bytes());
             }
+            wanted.insert(reference.oid);
         }
+        (wanted.len(), want_refs)
     }
 
-    fn add_haves(&mut self, negotiator: &mut Negotiator<'_>, request: &mut Vec<u8>, haves_to_send: &mut i64) -> i64 {
+    fn add_haves(
+        &mut self,
+        negotiator: &mut Negotiator<'_>,
+        request: &mut Vec<u8>,
+        haves_to_send: &mut i64,
+        sent: &mut HashSet<Oid>,
+    ) -> i64 {
         for oid in self.args.negotiation_include_tips.clone() {
             push_line(request, format!("have {oid}").as_bytes());
             negotiator.have_sent(oid);
+            sent.insert(oid);
         }
         let mut added = 0;
         while let Some(oid) = negotiator.next() {
             push_line(request, format!("have {oid}").as_bytes());
+            sent.insert(oid);
             added += 1;
             if added >= *haves_to_send {
                 break;
@@ -1708,7 +1769,7 @@ impl Client<'_> {
         haves_to_send: &mut i64,
         in_vain: &mut i64,
         seen_ack: bool,
-    ) -> Result<bool> {
+    ) -> Result<(bool, FetchInfo)> {
         let mut request = Vec::new();
         self.write_command_and_capabilities(&mut request, b"fetch")?;
         if self.use_thin_pack {
@@ -1723,19 +1784,25 @@ impl Client<'_> {
         if self.prefer_ofs_delta {
             push_line(&mut request, b"ofs-delta");
         }
-        if self.caps.supports_feature(b"fetch", b"shallow") {
+        let shallows = if self.caps.supports_feature(b"fetch", b"shallow") {
+            let count = self.shallow.oids().count();
             self.add_shallow_requests(&mut request)?;
+            count
         } else if !self.shallow.is_empty() || self.deepen {
             return Err(Error::fatal("Server does not support shallow requests"));
-        }
+        } else {
+            0
+        };
         let supports = self.caps.supports_feature(b"fetch", b"filter");
         self.send_filter(&mut request, supports)?;
-        self.add_wants(refs, &mut request);
+        let (wants, want_refs) = self.add_wants(refs, &mut request);
+        let mut sent_haves: HashSet<Oid> = common.iter().copied().collect();
         for oid in common {
             push_line(&mut request, format!("have {oid}").as_bytes());
         }
-        let haves_added = self.add_haves(negotiator, &mut request, haves_to_send);
+        let haves_added = self.add_haves(negotiator, &mut request, haves_to_send, &mut sent_haves);
         *in_vain += haves_added;
+        let haves = sent_haves.iter().filter(|oid| self.object_exists(oid).unwrap_or(false)).count();
         if let Some(id) = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository)) {
             crate::trace2::data_integer("negotiation_v2", Some(id), "haves_added", haves_added);
             crate::trace2::data_integer("negotiation_v2", Some(id), "in_vain", *in_vain);
@@ -1748,7 +1815,18 @@ impl Client<'_> {
         };
         push_flush(&mut request);
         send_request(reader.input_mut(), &request)?;
-        Ok(done_sent)
+        let info = FetchInfo {
+            haves,
+            wants,
+            want_refs,
+            depth: self.args.depth,
+            shallows,
+            deepen_since: self.args.deepen_since.is_some(),
+            deepen_not: self.args.deepen_not.len(),
+            deepen_relative: self.args.deepen_relative,
+            filter: self.args.filter.config_name(),
+        };
+        Ok((done_sent, info))
     }
 
     fn receive_shallow_info<R: Read>(

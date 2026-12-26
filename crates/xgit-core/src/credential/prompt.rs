@@ -165,18 +165,27 @@ pub fn getpass(
 ) -> Result<bool> {
     if let Some(entry) = config.get("credential.interactive") {
         if maybe_bool(entry) == Some(false) {
+            crate::trace2::data_integer("credential", None, "interactive/skipped", 1);
             return Ok(false);
         }
         if entry.value.as_deref() == Some(b"never") {
+            crate::trace2::data_integer("credential", None, "interactive/skipped", 1);
             return Ok(false);
         }
     }
-    if c.username.is_none() {
-        c.username = Some(ask_one("Username", c, true, environment, config, notices)?);
-    }
-    if c.password.is_none() {
-        c.password = Some(ask_one("Password", c, false, environment, config, notices)?);
-    }
+    let region = crate::trace2::Region::new("credential", "interactive", None);
+    crate::trace2::region_enter(&region);
+    let outcome = (|| -> Result<()> {
+        if c.username.is_none() {
+            c.username = Some(ask_one("Username", c, true, environment, config, notices)?);
+        }
+        if c.password.is_none() {
+            c.password = Some(ask_one("Password", c, false, environment, config, notices)?);
+        }
+        Ok(())
+    })();
+    crate::trace2::region_leave(&region);
+    outcome?;
     Ok(true)
 }
 

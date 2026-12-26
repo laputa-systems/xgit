@@ -324,53 +324,59 @@ pub fn fetch_mapped_refs(
     settings: &FetchSettings<'_>,
     err: &mut dyn Write,
 ) -> Result<Vec<Vec<u8>>> {
-    let mut sought: Vec<Sought> = Vec::new();
-    for reference in mapped {
-        if reference
-            .peer_ref
-            .as_ref()
-            .is_some_and(|peer| !reference.old_oid.is_null() && peer.old_oid == reference.old_oid)
-        {
-            continue;
-        }
-        sought.push(Sought {
-            name: reference.name.clone(),
-            oid: reference.old_oid,
-            status: fetch_pack::MatchStatus::NotMatched,
-        });
-    }
-    if sought.is_empty() {
+    let (mut sought, args) = (|| -> Result<_> {
+        let mut sought: Vec<Sought> = Vec::new();
         for reference in mapped {
+            if reference
+                .peer_ref
+                .as_ref()
+                .is_some_and(|peer| !reference.old_oid.is_null() && peer.old_oid == reference.old_oid)
+            {
+                continue;
+            }
             sought.push(Sought {
                 name: reference.name.clone(),
                 oid: reference.old_oid,
                 status: fetch_pack::MatchStatus::NotMatched,
             });
         }
-    }
+        if sought.is_empty() {
+            for reference in mapped {
+                sought.push(Sought {
+                    name: reference.name.clone(),
+                    oid: reference.old_oid,
+                    status: fetch_pack::MatchStatus::NotMatched,
+                });
+            }
+        }
+        if sought.is_empty() {
+            return Ok((sought, Box::new(fetch_pack::Args::default())));
+        }
+        let mut args = fetch_pack::Args {
+            uploadpack: settings.upload_pack.to_vec(),
+            ..fetch_pack::Args::default()
+        };
+        args.quiet = settings.verbosity < 0;
+        args.lock_pack = true;
+        args.keep_pack = true;
+        args.use_thin_pack = true;
+        args.include_tag = settings.include_tag;
+        args.verbose = settings.verbosity > 1;
+        args.depth = settings.depth;
+        args.deepen_since = settings.deepen_since.map(|value| value.to_vec());
+        args.deepen_not = settings.deepen_not.to_vec();
+        args.no_progress = !settings.progress;
+        args.check_self_contained_and_connected = settings.check_self_contained;
+        args.cloning = true;
+        args.from_promisor = settings.filter != Filter::None;
+        args.reject_shallow_remote = settings.reject_shallow;
+        args.filter = settings.filter.clone();
+        args.ref_prefixes = None;
+        Ok((sought, Box::new(args)))
+    })()?;
     if sought.is_empty() {
         return Ok(Vec::new());
     }
-    let mut args = fetch_pack::Args {
-        uploadpack: settings.upload_pack.to_vec(),
-        ..fetch_pack::Args::default()
-    };
-    args.quiet = settings.verbosity < 0;
-    args.lock_pack = true;
-    args.keep_pack = true;
-    args.use_thin_pack = true;
-    args.include_tag = settings.include_tag;
-    args.verbose = settings.verbosity > 1;
-    args.depth = settings.depth;
-    args.deepen_since = settings.deepen_since.map(|value| value.to_vec());
-    args.deepen_not = settings.deepen_not.to_vec();
-    args.no_progress = !settings.progress;
-    args.check_self_contained_and_connected = settings.check_self_contained;
-    args.cloning = true;
-    args.from_promisor = settings.filter != Filter::None;
-    args.reject_shallow_remote = settings.reject_shallow;
-    args.filter = settings.filter.clone();
-    args.ref_prefixes = None;
     let mut captured: Vec<u8> = Vec::new();
     let mut out = |bytes: &[u8]| -> Result<()> {
         captured.extend_from_slice(bytes);

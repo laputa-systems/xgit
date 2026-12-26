@@ -1460,6 +1460,204 @@ enum V2Phase {
     Args,
 }
 
+struct FetchQuery {
+    wants: Vec<Oid>,
+    wanted_refs: Vec<(Vec<u8>, Oid)>,
+    haves: Vec<Oid>,
+    they_have: HashSet<Oid>,
+    oldest_have: i64,
+    client_shallows: Vec<Oid>,
+    depth: i64,
+    deepen_relative: bool,
+    deepen_since: Option<i64>,
+    deepen_not: Vec<Oid>,
+    filter: Filter,
+    include_tag: bool,
+    no_progress: bool,
+    done: bool,
+    wait_for_done: bool,
+    seen_haves: bool,
+}
+
+fn parse_fetch_args(service: &Service, args: &[Vec<u8>], out: &mut Vec<u8>) -> Result<Option<FetchQuery>> {
+        let mut wants: Vec<Oid> = Vec::new();
+        let mut wanted: HashSet<Oid> = HashSet::new();
+        let mut wanted_refs: Vec<(Vec<u8>, Oid)> = Vec::new();
+        let mut haves: Vec<Oid> = Vec::new();
+        let mut they_have: HashSet<Oid> = HashSet::new();
+        let mut oldest_have: i64 = 0;
+        let mut client_shallows: Vec<Oid> = Vec::new();
+        let mut depth: i64 = 0;
+        let mut deepen_relative = false;
+        let mut deepen_since: Option<i64> = None;
+        let mut deepen_not: Vec<Oid> = Vec::new();
+        let mut filter = Filter::None;
+        let mut include_tag = false;
+        let mut no_progress = false;
+        let mut done = false;
+        let mut wait_for_done = false;
+        let mut seen_haves = false;
+
+        for arg in args {
+            let line = arg.as_slice();
+            if let Some(rest) = line.strip_prefix(b"want ") {
+                let Some((oid, _)) = parse_hex_oid(service.hash, rest) else {
+                    return Err(Error::fatal(message([
+                        &"git upload-pack: protocol error, expected to get oid, not '" as _,
+                        &line as _,
+                        &"'" as _,
+                    ])));
+                };
+                if service.read(&oid)?.is_none() {
+                    let text = format!("upload-pack: not our ref {oid}");
+                    send_err(out, text.as_bytes())?;
+                    return Ok(None);
+                }
+                if wanted.insert(oid) {
+                    wants.push(oid);
+                }
+                continue;
+            }
+            if let Some(name) = line.strip_prefix(b"want-ref ") {
+                if !service.policy.allow_ref_in_want {
+                    return Err(Error::fatal(message([
+                        &"unexpected line: '" as _,
+                        &line as _,
+                        &"'" as _,
+                    ])));
+                }
+                if service.hidden.is_hidden(name, name) {
+                    let text = format!("unknown ref {}", String::from_utf8_lossy(name));
+                    send_err(out, text.as_bytes())?;
+                    return Ok(None);
+                }
+                let Resolution::Found { oid, .. } = service.refs.resolve(name)? else {
+                    let text = format!("unknown ref {}", String::from_utf8_lossy(name));
+                    send_err(out, text.as_bytes())?;
+                    return Ok(None);
+                };
+                if wanted_refs.iter().any(|(existing, _)| existing == name) {
+                    let text = format!("duplicate want-ref {}", String::from_utf8_lossy(name));
+                    send_err(out, text.as_bytes())?;
+                    return Ok(None);
+                }
+                if service.read(&oid)?.is_none() {
+                    let text = format!("upload-pack: not our ref {oid}");
+                    send_err(out, text.as_bytes())?;
+                    return Ok(None);
+                }
+                wanted_refs.push((name.to_vec(), oid));
+                if wanted.insert(oid) {
+                    wants.push(oid);
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix(b"have ") {
+                let Some((oid, _)) = parse_hex_oid(service.hash, rest) else {
+                    return Err(Error::fatal(message([
+                        &"git upload-pack: expected SHA1 object, got '" as _,
+                        &rest as _,
+                        &"'" as _,
+                    ])));
+                };
+                seen_haves = true;
+                if service.exists(&oid)? {
+                    if let Some(object) = service.read(&oid)?
+                        && object.kind == crate::object::ObjectKind::Commit
+                        && let Some((parents, date)) = commit_parents(&service, &oid)?
+                    {
+                        if oldest_have == 0 || date < oldest_have {
+                            oldest_have = date;
+                        }
+                        for parent in parents {
+                            they_have.insert(parent);
+                        }
+                    }
+                    if they_have.insert(oid) {
+                        haves.push(oid);
+                    }
+                }
+                continue;
+            }
+            match line {
+                b"thin-pack" | b"ofs-delta" => {}
+                b"no-progress" => no_progress = true,
+                b"include-tag" => include_tag = true,
+                b"done" => done = true,
+                b"wait-for-done" => wait_for_done = true,
+                b"deepen-relative" => deepen_relative = true,
+                _ => {
+                    if let Some(rest) = line.strip_prefix(b"shallow ") {
+                        let Some((oid, _)) = parse_hex_oid(service.hash, rest) else {
+                            return Err(Error::fatal(message([
+                                &"invalid shallow line: " as _,
+                                &line as _,
+                            ])));
+                        };
+                        if let Some(object) = service.read(&oid)? {
+                            if object.kind != crate::object::ObjectKind::Commit {
+                                return Err(Error::fatal(message([
+                                    &"invalid shallow object " as _,
+                                    &oid.to_string() as _,
+                                ])));
+                            }
+                            if !client_shallows.contains(&oid) {
+                                client_shallows.push(oid);
+                            }
+                        }
+                    } else if let Some(rest) = line.strip_prefix(b"deepen ") {
+                        depth = parse_depth(rest).filter(|depth| *depth > 0).ok_or_else(|| {
+                            Error::fatal(message([&"Invalid deepen: " as _, &line as _]))
+                        })?;
+                    } else if line.starts_with(b"deepen-since ") {
+                        deepen_since = Some(parse_deepen_since(line)?);
+                    } else if line.starts_with(b"deepen-not ") {
+                        let oid = parse_deepen_not(&service, line)?;
+                        if !deepen_not.contains(&oid) {
+                            deepen_not.push(oid);
+                        }
+                    } else if let Some(rest) = line.strip_prefix(b"filter ") {
+                        if !service.policy.allow_filter {
+                            return Err(Error::fatal(message([
+                                &"unexpected line: '" as _,
+                                &line as _,
+                                &"'" as _,
+                            ])));
+                        }
+                        if filter != Filter::None {
+                            return Err(Error::fatal("multiple filter-specs cannot be combined"));
+                        }
+                        filter = Filter::parse(rest)?;
+                    } else {
+                        return Err(Error::fatal(message([
+                            &"unexpected line: '" as _,
+                            &line as _,
+                            &"'" as _,
+                        ])));
+                    }
+                }
+            }
+        }
+    Ok(Some(FetchQuery {
+        wants,
+        wanted_refs,
+        haves,
+        they_have,
+        oldest_have,
+        client_shallows,
+        depth,
+        deepen_relative,
+        deepen_since,
+        deepen_not,
+        filter,
+        include_tag,
+        no_progress,
+        done,
+        wait_for_done,
+        seen_haves,
+    }))
+}
+
 pub struct V2 {
     service: Service,
     phase: V2Phase,
@@ -1695,185 +1893,27 @@ impl V2 {
     }
 
     fn fetch_command(&mut self, args: &[Vec<u8>], out: &mut Vec<u8>) -> Result<bool> {
-        let mut wants: Vec<Oid> = Vec::new();
-        let mut wanted: HashSet<Oid> = HashSet::new();
-        let mut wanted_refs: Vec<(Vec<u8>, Oid)> = Vec::new();
-        let mut haves: Vec<Oid> = Vec::new();
-        let mut they_have: HashSet<Oid> = HashSet::new();
-        let mut oldest_have: i64 = 0;
-        let mut client_shallows: Vec<Oid> = Vec::new();
-        let mut depth: i64 = 0;
-        let mut deepen_relative = false;
-        let mut deepen_since: Option<i64> = None;
-        let mut deepen_not: Vec<Oid> = Vec::new();
-        let mut filter = Filter::None;
-        let mut include_tag = false;
-        let mut no_progress = false;
-        let mut done = false;
-        let mut wait_for_done = false;
-        let mut seen_haves = false;
-
-        for arg in args {
-            let line = arg.as_slice();
-            if let Some(rest) = line.strip_prefix(b"want ") {
-                let Some((oid, _)) = parse_hex_oid(self.service.hash, rest) else {
-                    return Err(Error::fatal(message([
-                        &"git upload-pack: protocol error, expected to get oid, not '" as _,
-                        &line as _,
-                        &"'" as _,
-                    ])));
-                };
-                if self.service.read(&oid)?.is_none() {
-                    let text = format!("upload-pack: not our ref {oid}");
-                    send_err(out, text.as_bytes())?;
-                    return Ok(true);
-                }
-                if wanted.insert(oid) {
-                    wants.push(oid);
-                }
-                continue;
-            }
-            if let Some(name) = line.strip_prefix(b"want-ref ") {
-                if !self.service.policy.allow_ref_in_want {
-                    return Err(Error::fatal(message([
-                        &"unexpected line: '" as _,
-                        &line as _,
-                        &"'" as _,
-                    ])));
-                }
-                if self.service.hidden.is_hidden(name, name) {
-                    let text = format!("unknown ref {}", String::from_utf8_lossy(name));
-                    send_err(out, text.as_bytes())?;
-                    return Ok(true);
-                }
-                let Resolution::Found { oid, .. } = self.service.refs.resolve(name)? else {
-                    let text = format!("unknown ref {}", String::from_utf8_lossy(name));
-                    send_err(out, text.as_bytes())?;
-                    return Ok(true);
-                };
-                if wanted_refs.iter().any(|(existing, _)| existing == name) {
-                    let text = format!("duplicate want-ref {}", String::from_utf8_lossy(name));
-                    send_err(out, text.as_bytes())?;
-                    return Ok(true);
-                }
-                if self.service.read(&oid)?.is_none() {
-                    let text = format!("upload-pack: not our ref {oid}");
-                    send_err(out, text.as_bytes())?;
-                    return Ok(true);
-                }
-                wanted_refs.push((name.to_vec(), oid));
-                if wanted.insert(oid) {
-                    wants.push(oid);
-                }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix(b"have ") {
-                let Some((oid, _)) = parse_hex_oid(self.service.hash, rest) else {
-                    return Err(Error::fatal(message([
-                        &"git upload-pack: expected SHA1 object, got '" as _,
-                        &rest as _,
-                        &"'" as _,
-                    ])));
-                };
-                seen_haves = true;
-                if self.service.exists(&oid)? {
-                    if let Some(object) = self.service.read(&oid)?
-                        && object.kind == crate::object::ObjectKind::Commit
-                        && let Some((parents, date)) = commit_parents(&self.service, &oid)?
-                    {
-                        if oldest_have == 0 || date < oldest_have {
-                            oldest_have = date;
-                        }
-                        for parent in parents {
-                            they_have.insert(parent);
-                        }
-                    }
-                    if they_have.insert(oid) {
-                        haves.push(oid);
-                    }
-                }
-                continue;
-            }
-            match line {
-                b"thin-pack" | b"ofs-delta" => {}
-                b"no-progress" => no_progress = true,
-                b"include-tag" => include_tag = true,
-                b"done" => done = true,
-                b"wait-for-done" => wait_for_done = true,
-                b"deepen-relative" => deepen_relative = true,
-                _ => {
-                    if let Some(rest) = line.strip_prefix(b"shallow ") {
-                        let Some((oid, _)) = parse_hex_oid(self.service.hash, rest) else {
-                            return Err(Error::fatal(message([
-                                &"invalid shallow line: " as _,
-                                &line as _,
-                            ])));
-                        };
-                        if let Some(object) = self.service.read(&oid)? {
-                            if object.kind != crate::object::ObjectKind::Commit {
-                                return Err(Error::fatal(message([
-                                    &"invalid shallow object " as _,
-                                    &oid.to_string() as _,
-                                ])));
-                            }
-                            if !client_shallows.contains(&oid) {
-                                client_shallows.push(oid);
-                            }
-                        }
-                    } else if let Some(rest) = line.strip_prefix(b"deepen ") {
-                        depth = parse_depth(rest).filter(|depth| *depth > 0).ok_or_else(|| {
-                            Error::fatal(message([&"Invalid deepen: " as _, &line as _]))
-                        })?;
-                    } else if line.starts_with(b"deepen-since ") {
-                        deepen_since = Some(parse_deepen_since(line)?);
-                    } else if line.starts_with(b"deepen-not ") {
-                        let oid = parse_deepen_not(&self.service, line)?;
-                        if !deepen_not.contains(&oid) {
-                            deepen_not.push(oid);
-                        }
-                    } else if let Some(rest) = line.strip_prefix(b"filter ") {
-                        if !self.service.policy.allow_filter {
-                            return Err(Error::fatal(message([
-                                &"unexpected line: '" as _,
-                                &line as _,
-                                &"'" as _,
-                            ])));
-                        }
-                        if filter != Filter::None {
-                            return Err(Error::fatal("multiple filter-specs cannot be combined"));
-                        }
-                        filter = Filter::parse(rest)?;
-                    } else {
-                        return Err(Error::fatal(message([
-                            &"unexpected line: '" as _,
-                            &line as _,
-                            &"'" as _,
-                        ])));
-                    }
-                }
-            }
-        }
-        if crate::trace2::enabled() {
-            let mut object = crate::trace2::json::Object::new();
-            object.member("haves", crate::trace2::json::Value::integer(haves.len() as i64));
-            object.member("wants", crate::trace2::json::Value::integer(wants.len() as i64));
-            object.member("want-refs", crate::trace2::json::Value::integer(wanted_refs.len() as i64));
-            object.member("depth", crate::trace2::json::Value::integer(depth));
-            object.member("shallows", crate::trace2::json::Value::integer(client_shallows.len() as i64));
-            object.member("deepen-since", crate::trace2::json::Value::boolean(deepen_since.is_some()));
-            object.member("deepen-not", crate::trace2::json::Value::integer(deepen_not.len() as i64));
-            object.member("deepen-relative", crate::trace2::json::Value::boolean(deepen_relative));
-            object.member(
-                "filter",
-                match filter.config_name() {
-                    Some(name) => crate::trace2::json::Value::string(name),
-                    None => crate::trace2::json::Value::null(),
-                },
-            );
-            let value = object.finish();
-            let id = crate::trace2::RepositoryId::of(&self.service.repository);
-            crate::trace2::data_json("upload-pack", Some(id), "fetch-info", &value);
-        }
+        let Some(query) = parse_fetch_args(&self.service, args, out)? else {
+            return Ok(true);
+        };
+        let FetchQuery {
+            wants,
+            wanted_refs,
+            haves,
+            mut they_have,
+            oldest_have,
+            client_shallows,
+            depth,
+            deepen_relative,
+            deepen_since,
+            deepen_not,
+            filter,
+            include_tag,
+            no_progress,
+            done,
+            wait_for_done,
+            seen_haves,
+        } = query;
         if wants.is_empty() && !wait_for_done {
             return Ok(false);
         }
@@ -1917,25 +1957,19 @@ impl V2 {
         Ok(false)
     }
 
-    fn send_pack_sections(
+    #[allow(clippy::too_many_arguments)]
+    fn send_shallow_sections(
         &mut self,
         out: &mut Vec<u8>,
         wants: &[Oid],
-        wanted_refs: &[(Vec<u8>, Oid)],
-        haves: &[Oid],
-        _they_have: &mut HashSet<Oid>,
-        _oldest_have: i64,
         client_shallows: &[Oid],
         depth: i64,
         deepen_since: Option<i64>,
         deepen_not: &[Oid],
         deepen_relative: bool,
-        no_progress: bool,
         extra_haves: &mut Vec<Oid>,
         sent_shallows: &mut HashSet<Oid>,
-        filter: &Filter,
-        include_tag: bool,
-    ) -> Result<()> {
+    ) -> Result<(Vec<Oid>, BTreeSet<Oid>)> {
         let mut pack_wants = wants.to_vec();
         let mut pack_wanted: HashSet<Oid> = wants.iter().copied().collect();
         let mut server_shallow: BTreeSet<Oid> = self.shallow_file.clone();
@@ -2050,6 +2084,39 @@ impl V2 {
             }
             delim(out);
         }
+        Ok((pack_wants, server_shallow))
+    }
+
+    fn send_pack_sections(
+        &mut self,
+        out: &mut Vec<u8>,
+        wants: &[Oid],
+        wanted_refs: &[(Vec<u8>, Oid)],
+        haves: &[Oid],
+        _they_have: &mut HashSet<Oid>,
+        _oldest_have: i64,
+        client_shallows: &[Oid],
+        depth: i64,
+        deepen_since: Option<i64>,
+        deepen_not: &[Oid],
+        deepen_relative: bool,
+        no_progress: bool,
+        extra_haves: &mut Vec<Oid>,
+        sent_shallows: &mut HashSet<Oid>,
+        filter: &Filter,
+        include_tag: bool,
+    ) -> Result<()> {
+        let (pack_wants, server_shallow) = self.send_shallow_sections(
+            out,
+            wants,
+            client_shallows,
+            depth,
+            deepen_since,
+            deepen_not,
+            deepen_relative,
+            extra_haves,
+            sent_shallows,
+        )?;
         if !wanted_refs.is_empty() {
             packet_line(out, b"wanted-refs");
             for (name, oid) in wanted_refs {
