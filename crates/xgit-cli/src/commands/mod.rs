@@ -12,6 +12,7 @@ mod apply;
 mod archive;
 mod blame;
 mod branch;
+mod bundle;
 mod check_ignore;
 mod check_attr;
 mod check_mailmap;
@@ -127,6 +128,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("annotate", blame::annotate),
     ("blame", blame::run),
     ("branch", branch::run),
+    ("bundle", bundle::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),

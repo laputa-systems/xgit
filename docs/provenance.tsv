@@ -651,3 +651,6 @@ crates/xgit-core/src/clone/files.rs	git	builtin/clone.c setup.c odb.c dir.c	GPL-
 crates/xgit-core/src/clone/refs.rs	git	builtin/clone.c remote.c refs.c	GPL-2.0-only
 crates/xgit-core/src/clone/setup.rs	git	builtin/clone.c list-objects-filter-options.c refspec.c	GPL-2.0-only
 crates/xgit-core/src/clone/urls.rs	git	builtin/clone.c dir.c setup.c transport.c	GPL-2.0-only
+crates/xgit-cli/src/commands/bundle.rs	git	builtin/bundle.c	GPL-2.0-only
+crates/xgit-core/src/bundle.rs	git	bundle.c	GPL-2.0-only
+crates/xgit-core/src/bundle/create.rs	git	bundle.c	GPL-2.0-only
