@@ -1,0 +1,399 @@
+//! Rename-aware three-way tree merges, ported from upstream `merge-ort.c`.
+
+mod merge;
+
+use std::path::Path;
+
+use crate::attributes::Attributes;
+use crate::config::Config;
+use crate::environment::Environment;
+use crate::error::message;
+use crate::loose;
+use crate::object::{self, ObjectKind};
+use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
+use crate::odb::{Notice, Odb};
+use crate::oid::Oid;
+use crate::repository::Repository;
+use crate::revwalk::Walk;
+use crate::tree::Mode;
+use crate::xmerge::ConflictStyle;
+use crate::{Error, Result};
+
+/// Options controlling a merge, the fields of upstream `struct merge_options`.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub detect_renames: Option<bool>,
+    pub directory_renames: Option<DirectoryRenames>,
+    pub rename_limit: Option<i64>,
+    pub rename_score: i32,
+    pub renormalize: Option<bool>,
+    pub mergeability_only: bool,
+    pub favor: Favor,
+    pub conflict_style: Option<ConflictStyle>,
+    pub xdl_flags: u32,
+    pub verbosity: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Favor {
+    #[default]
+    None,
+    Ours,
+    Theirs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DirectoryRenames {
+    None,
+    #[default]
+    Conflict,
+    True,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            detect_renames: None,
+            directory_renames: None,
+            rename_limit: None,
+            rename_score: 0,
+            renormalize: None,
+            mergeability_only: false,
+            favor: Favor::None,
+            conflict_style: None,
+            xdl_flags: crate::xdiff::XDF_HISTOGRAM_DIFF,
+            verbosity: None,
+        }
+    }
+}
+
+impl Options {
+    /// Upstream `parse_merge_opt`; returns `false` for an unknown option.
+    pub fn parse_strategy_option(&mut self, value: &[u8]) -> Result<bool> {
+        if let Some(rest) = value.strip_prefix(b"diff-algorithm=") {
+            let ok = match rest.to_ascii_lowercase().as_slice() {
+                b"myers" | b"default" => {
+                    self.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+                    true
+                }
+                b"minimal" => {
+                    self.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+                    self.xdl_flags |= crate::xdiff::XDF_NEED_MINIMAL;
+                    true
+                }
+                b"patience" => {
+                    self.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+                    self.xdl_flags |= crate::xdiff::XDF_PATIENCE_DIFF;
+                    true
+                }
+                b"histogram" => {
+                    self.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+                    self.xdl_flags |= crate::xdiff::XDF_HISTOGRAM_DIFF;
+                    true
+                }
+                _ => false,
+            };
+            return Ok(ok);
+        }
+        if let Some(rest) = value
+            .strip_prefix(b"find-renames=")
+            .or_else(|| value.strip_prefix(b"rename-threshold="))
+        {
+            let text = String::from_utf8_lossy(rest);
+            let Some(score) = parse_rename_score(&text) else { return Ok(false) };
+            self.rename_score = score;
+            self.detect_renames = Some(true);
+            return Ok(true);
+        }
+        let ok = match value {
+            b"ours" => {
+                self.favor = Favor::Ours;
+                true
+            }
+            b"theirs" => {
+                self.favor = Favor::Theirs;
+                true
+            }
+            b"subtree" | b"patience" | b"histogram" => true,
+            b"ignore-space-change" => {
+                self.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE_CHANGE;
+                true
+            }
+            b"ignore-all-space" => {
+                self.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE;
+                true
+            }
+            b"ignore-space-at-eol" => {
+                self.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE_AT_EOL;
+                true
+            }
+            b"ignore-cr-at-eol" => {
+                self.xdl_flags |= crate::xdiff::XDF_IGNORE_CR_AT_EOL;
+                true
+            }
+            b"renormalize" => {
+                self.renormalize = Some(true);
+                true
+            }
+            b"no-renormalize" => {
+                self.renormalize = Some(false);
+                true
+            }
+            b"no-renames" => {
+                self.detect_renames = Some(false);
+                true
+            }
+            b"find-renames" => {
+                self.detect_renames = Some(true);
+                self.rename_score = 0;
+                true
+            }
+            _ => false,
+        };
+        Ok(ok)
+    }
+}
+
+fn parse_rename_score(text: &str) -> Option<i32> {
+    if let Some(percent) = text.strip_suffix('%') {
+        let value: i32 = percent.parse().ok()?;
+        if !(0..=100).contains(&value) {
+            return None;
+        }
+        return Some((value * crate::diff::MAX_SCORE + 50) / 100);
+    }
+    let value: i32 = text.parse().ok()?;
+    if !(0..=100).contains(&value) {
+        return None;
+    }
+    Some(value * 1000)
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictFile {
+    pub path: Vec<u8>,
+    pub mode: Mode,
+    pub oid: Oid,
+    pub stage: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub paths: Vec<Vec<u8>>,
+    pub kind: &'static str,
+    pub text: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MergeOutput {
+    pub clean: bool,
+    pub tree: Option<Oid>,
+    pub conflicted_files: Vec<ConflictFile>,
+    pub messages: Vec<Message>,
+}
+
+/// Settings derived from the command, configuration and environment for one merge.
+pub(crate) struct Settings {
+    pub detect_renames: bool,
+    pub directory_renames: DirectoryRenames,
+    pub rename_limit: i64,
+    pub rename_score: i32,
+    pub renormalize: bool,
+    pub mergeability_only: bool,
+    pub favor: Favor,
+    pub conflict_style: ConflictStyle,
+    pub xdl_flags: u32,
+    pub verbosity: i32,
+}
+
+pub(crate) fn load_settings(config: &Config, options: &Options, odb: &Odb) -> Result<Settings> {
+    let verbosity = match options.verbosity {
+        Some(value) => value,
+        None => config.integer("merge.verbosity")?.unwrap_or(2) as i32,
+    };
+    let mut rename_limit = config.integer("diff.renamelimit")?.unwrap_or(-1);
+    if let Some(value) = config.integer("merge.renamelimit")? {
+        rename_limit = value;
+    }
+    if let Some(value) = options.rename_limit {
+        rename_limit = value;
+    }
+    let mut detect_renames = true;
+    if let Some(value) = config.string("diff.renames")? {
+        detect_renames = crate::diff::parse_rename_value(value)? != 0;
+    }
+    if let Some(value) = config.string("merge.renames")? {
+        detect_renames = crate::diff::parse_rename_value(value)? != 0;
+    }
+    if let Some(value) = options.detect_renames {
+        detect_renames = value;
+    }
+    let mut directory_renames = DirectoryRenames::Conflict;
+    if let Some(entry) = config.get("merge.directoryrenames")
+        && let Some(value) = entry.value.as_deref()
+    {
+        if let Some(flag) = crate::config::parse_bool(value) {
+            directory_renames = if flag { DirectoryRenames::True } else { DirectoryRenames::None };
+        } else if value.eq_ignore_ascii_case(b"conflict") {
+            directory_renames = DirectoryRenames::Conflict;
+        }
+    }
+    if let Some(value) = options.directory_renames {
+        directory_renames = value;
+    }
+    let renormalize =
+        options.renormalize.unwrap_or(config.flag("merge.renormalize")?.unwrap_or(false));
+    let mut conflict_style = ConflictStyle::Merge;
+    if let Some(value) = config.string("merge.conflictstyle")? {
+        match ConflictStyle::parse(value) {
+            Some(style) => conflict_style = style,
+            None => {
+                let text = message([
+                    &"unknown style '" as _,
+                    &value as _,
+                    &"' given for 'merge.conflictStyle'" as _,
+                ]);
+                odb.notices().error(text);
+            }
+        }
+    }
+    if let Some(style) = options.conflict_style {
+        conflict_style = style;
+    }
+    Ok(Settings {
+        detect_renames,
+        directory_renames,
+        rename_limit,
+        rename_score: options.rename_score,
+        renormalize,
+        mergeability_only: options.mergeability_only,
+        favor: options.favor,
+        conflict_style,
+        xdl_flags: options.xdl_flags,
+        verbosity,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn merge_tree(
+    repository: &Repository,
+    environment: &Environment,
+    _directory: &Path,
+    odb: &Odb,
+    names: &ObjectNames<'_>,
+    options: &mut Options,
+    merge_base: Option<&[u8]>,
+    branch1: &[u8],
+    branch2: &[u8],
+    allow_unrelated: bool,
+) -> Result<MergeOutput> {
+    let settings = load_settings(&repository.config, options, odb)?;
+    if settings.renormalize {
+        return Err(Error::unsupported("merge.renormalize"));
+    }
+    let writer = loose::Writer::open(odb, &repository.config, environment)?;
+    let attributes = Attributes::load(
+        environment,
+        &repository.config,
+        repository.work_tree.as_deref(),
+        Some(repository.common_dir.as_path()),
+    )?;
+    let mut runner = merge::Runner::new(odb, &writer, &attributes, settings, repository);
+    runner.run(
+        repository,
+        environment,
+        _directory,
+        names,
+        merge_base,
+        branch1,
+        branch2,
+        allow_unrelated,
+    )
+}
+
+/// Upstream `merge_display_update_messages` into `out`.
+pub fn display_messages(output: &MergeOutput, detailed: bool, out: &mut Vec<u8>) {
+    for item in &output.messages {
+        if detailed {
+            out.extend_from_slice(item.paths.len().to_string().as_bytes());
+            out.push(0);
+            for path in &item.paths {
+                out.extend_from_slice(path);
+                out.push(0);
+            }
+            out.extend_from_slice(item.kind.as_bytes());
+            out.push(0);
+            out.extend_from_slice(&item.text);
+            out.push(b'\n');
+            out.push(0);
+        } else {
+            out.extend_from_slice(&item.text);
+            out.push(b'\n');
+        }
+    }
+}
+
+/// Resolves a tree-ish argument for `--merge-base` mode.
+pub(crate) fn resolve_treeish(
+    names: &ObjectNames<'_>,
+    odb: &Odb,
+    spec: &[u8],
+    what: &str,
+) -> Result<Oid> {
+    let oid = match names.resolve(spec, &NameOptions { hint: Hint::Treeish, ..NameOptions::default() })? {
+        Answer::Found(named) => named.oid,
+        _ => {
+            let text = message([
+                &"could not parse as " as _,
+                &what.as_bytes() as _,
+                &" '" as _,
+                &spec as _,
+                &"'" as _,
+            ]);
+            return Err(Error::Fatal(text));
+        }
+    };
+    match odb.read_peeled(&oid, ObjectKind::Tree) {
+        Ok(Some((tree, _))) => Ok(tree),
+        _ => {
+            let text = message([&"unable to read tree (" as _, &oid.to_string() as _, &")" as _]);
+            Err(Error::Fatal(text))
+        }
+    }
+}
+
+pub(crate) fn tree_of_commit(odb: &Odb, oid: &Oid) -> Result<Oid> {
+    match odb.commit(oid)? {
+        Some(commit) => Ok(commit.tree),
+        None => {
+            let text = message([&"Could not read " as _, &oid.to_string() as _]);
+            Err(Error::Fatal(text))
+        }
+    }
+}
+
+pub(crate) fn empty_tree(odb: &Odb) -> Result<Oid> {
+    object::hash_object(odb.hash(), ObjectKind::Tree, b"")
+}
+
+pub(crate) fn unknown_ref(odb: &Odb, name: &[u8], command: &str) -> Error {
+    let mut line = Vec::new();
+    line.extend_from_slice(command.as_bytes());
+    line.extend_from_slice(b": ");
+    line.extend_from_slice(name);
+    line.extend_from_slice(b" - not something we can merge");
+    odb.notices().push(Notice::Plain(line));
+    Error::Status(1)
+}
+
+pub(crate) fn merge_bases(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+    one: Oid,
+    two: Oid,
+) -> Result<Vec<Oid>> {
+    let mut walk = Walk::new(odb, repository, environment, directory);
+    walk.merge_bases(one, two)
+}
