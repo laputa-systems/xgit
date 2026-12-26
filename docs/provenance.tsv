@@ -35,6 +35,7 @@ crates/xgit-cli/src/commands/rev_parse.rs	git	builtin/rev-parse.c path.c setup.c
 crates/xgit-cli/src/commands/prune_packed.rs	git	builtin/prune-packed.c prune-packed.c	GPL-2.0-only
 crates/xgit-cli/src/commands/prune.rs	git	builtin/prune.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
+crates/xgit-cli/src/commands/show.rs	git	builtin/log.c diff-merges.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_index.rs	git	builtin/show-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_ref.rs	git	builtin/show-ref.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
