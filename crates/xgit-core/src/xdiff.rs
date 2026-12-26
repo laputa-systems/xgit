@@ -32,7 +32,7 @@ pub fn blank_line(line: &[u8], flags: u32) -> bool {
 
 /// C `isspace` for xdiff.
 pub(crate) fn is_xdl_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    crate::ctype::is_space(byte)
 }
 
 /// A line of a hunk, with its original bytes including any trailing newline.

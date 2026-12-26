@@ -753,7 +753,8 @@ pub fn parse_long(
                 options.color_moved = super::ColorMoved::No;
             } else if let Some(value) = value {
                 let Some(moved) = super::moved::parse_color_moved(value) else {
-                    let mut text = b"error: bad --color-moved argument: ".to_vec();
+                    let mut text = super::moved::COLOR_MOVED_ERROR.to_vec();
+                    text.extend_from_slice(b"\nerror: bad --color-moved argument: ");
                     text.extend_from_slice(value);
                     return Err(Error::Failed { message: text, status: 129 });
                 };
@@ -767,11 +768,15 @@ pub fn parse_long(
                 options.color_moved_ws = 0;
             } else {
                 let (value, consumed) = value_for(name, value, next)?;
-                let Some(moved) = super::moved::parse_color_moved_ws(value) else {
-                    let mut text = b"error: invalid mode '".to_vec();
-                    text.extend_from_slice(value);
-                    text.extend_from_slice(b"' in --color-moved-ws");
-                    return Err(Error::Failed { message: text, status: 129 });
+                let moved = match super::moved::parse_color_moved_ws_detailed(value) {
+                    Ok(moved) => moved,
+                    Err(detail) => {
+                        let mut text = detail;
+                        text.extend_from_slice(b"\nerror: invalid mode '");
+                        text.extend_from_slice(value);
+                        text.extend_from_slice(b"' in --color-moved-ws");
+                        return Err(Error::Failed { message: text, status: 129 });
+                    }
                 };
                 options.color_moved_ws = moved;
                 return Ok(Some(consumed));

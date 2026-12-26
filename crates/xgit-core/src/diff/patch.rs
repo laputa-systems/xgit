@@ -660,7 +660,7 @@ fn find_word_boundaries(
 }
 
 fn xdiff_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    crate::ctype::is_space(byte)
 }
 
 /// Upstream `diff_words_fill`: the word list as records, and where each word sits in `text`.
@@ -875,7 +875,7 @@ fn env_context(options: &Options) -> Option<usize> {
 }
 
 fn ws_blank_line(line: &[u8]) -> bool {
-    line.iter().all(|&byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+    line.iter().all(|&byte| crate::ctype::is_space(byte))
 }
 
 /// Upstream `count_trailing_blank`.

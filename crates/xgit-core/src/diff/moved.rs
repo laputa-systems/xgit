@@ -61,8 +61,8 @@ pub fn color_moved_ws_error(arg: &[u8]) -> Vec<u8> {
     text
 }
 
-/// Upstream `parse_color_moved_ws`. `None` when a mode is unknown or two conflict.
-pub fn parse_color_moved_ws(arg: &[u8]) -> Option<u32> {
+/// Upstream `parse_color_moved_ws`, with the diagnostic upstream prints on failure.
+pub fn parse_color_moved_ws_detailed(arg: &[u8]) -> std::result::Result<u32, Vec<u8>> {
     let mut ret = 0u32;
     for word in arg
         .split(|&byte| byte == b',')
@@ -88,13 +88,28 @@ pub fn parse_color_moved_ws(arg: &[u8]) -> Option<u32> {
             b"ignore-space-at-eol" => ret |= xdiff::XDF_IGNORE_WHITESPACE_AT_EOL,
             b"ignore-all-space" => ret |= xdiff::XDF_IGNORE_WHITESPACE,
             b"allow-indentation-change" => ret |= ALLOW_INDENTATION_CHANGE,
-            _ => return None,
+            other => {
+                let mut text = b"unknown color-moved-ws mode '".to_vec();
+                text.extend_from_slice(other);
+                text.extend_from_slice(
+                    b"', possible values are 'ignore-space-change', 'ignore-space-at-eol', 'ignore-all-space', 'allow-indentation-change'",
+                );
+                return Err(text);
+            }
         }
     }
     if ret & ALLOW_INDENTATION_CHANGE != 0 && ret & xdiff::XDF_WHITESPACE_FLAGS != 0 {
-        return None;
+        return Err(
+            b"color-moved-ws: allow-indentation-change cannot be combined with other whitespace modes"
+                .to_vec(),
+        );
     }
-    Some(ret)
+    Ok(ret)
+}
+
+/// Upstream `parse_color_moved_ws`. `None` when a mode is unknown or two conflict.
+pub fn parse_color_moved_ws(arg: &[u8]) -> Option<u32> {
+    parse_color_moved_ws_detailed(arg).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +199,7 @@ struct MovedBlock {
 }
 
 fn is_c_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    crate::ctype::is_space(byte)
 }
 
 fn fill_indent(record: &mut Record) {

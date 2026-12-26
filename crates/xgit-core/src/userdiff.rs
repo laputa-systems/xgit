@@ -424,7 +424,7 @@ fn trim_space(text: &[u8]) -> &[u8] {
 }
 
 fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    crate::ctype::is_space(byte)
 }
 
 /// Upstream `format_subject` with a single space: the first paragraph joined onto one line,
