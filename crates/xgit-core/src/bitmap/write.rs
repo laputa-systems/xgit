@@ -3,7 +3,9 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 
+use crate::durability::{Component, Durability};
 use crate::lockfile::{Lock, LockOptions};
+use crate::permissions::Sharing;
 use crate::midx::{Context as MidxContext, midx_sidecar_path};
 use crate::object::ObjectKind;
 use crate::odb::{Odb, ReadError};
@@ -388,15 +390,24 @@ fn hash_bytes(hash: HashKind, data: &[u8]) -> Result<Oid> {
         .map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))
 }
 
-fn write_sidecar(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+fn write_sidecar(
+    ctx: &MidxContext<'_>,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| Error::io("unable to create leading directories of", parent, &error))?;
     }
-    let lock = Lock::acquire(path, LockOptions::default())?;
+    let sharing = Sharing::from_config(&ctx.repository.config)?;
+    let durability =
+        Durability::from_config(&ctx.repository.config, ctx.environment, ctx.notices)?;
+    let lock = Lock::acquire(path, LockOptions { sharing, ..LockOptions::default() })?;
     let mut lock = lock;
     lock.write_all(bytes).map_err(|error| Error::io("unable to write", path, &error))?;
-    lock.sync().map_err(|error| Error::io("unable to write", path, &error))?;
+    if durability.covers(Component::PackMetadata) {
+        lock.sync().map_err(|error| Error::io("unable to write", path, &error))?;
+    }
     lock.commit().map_err(|error| Error::io("unable to write", path, &error))
 }
 
@@ -520,7 +531,7 @@ pub fn write_midx_bitmap(input: MidxBitmapInput<'_>) -> Result<()> {
         input.incremental,
         "bitmap",
     );
-    write_sidecar(&path, &out)
+    write_sidecar(input.ctx, &path, &out)
 }
 
 fn compress_words(ewah: &Ewah, out: &mut Vec<u8>) {

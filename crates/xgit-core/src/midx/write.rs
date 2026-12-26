@@ -6,9 +6,11 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::durability::{Component, Durability};
 use crate::error::message;
 use crate::lockfile::{Lock, LockOptions};
 use crate::packidx::PackIndex;
+use crate::permissions::{Sharing};
 use crate::progress::Progress;
 use crate::tempfile;
 use crate::{Error, Result};
@@ -584,19 +586,27 @@ fn build_layer(
     Ok(BuiltLayer { bytes, checksum_hex, pack_order, revindex_bytes })
 }
 
-fn write_locked(path: &Path, bytes: &[u8]) -> Result<()> {
-    let lock = Lock::acquire(path, LockOptions::default())?;
+fn write_locked(ctx: &Context<'_>, path: &Path, bytes: &[u8]) -> Result<()> {
+    let sharing = Sharing::from_config(&ctx.repository.config)?;
+    let durability =
+        Durability::from_config(&ctx.repository.config, ctx.environment, ctx.notices)?;
+    let lock = Lock::acquire(path, LockOptions { sharing, ..LockOptions::default() })?;
     let mut lock = lock;
     lock.write_all(bytes).map_err(|error| Error::io("unable to write", path, &error))?;
-    lock.sync().map_err(|error| Error::io("unable to write", path, &error))?;
+    if durability.covers(Component::PackMetadata) {
+        lock.sync().map_err(|error| Error::io("unable to write", path, &error))?;
+    }
     lock.commit().map_err(|error| Error::io("unable to write", path, &error))
 }
 
-fn write_layer_file(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_layer_file(ctx: &Context<'_>, path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| Error::io("unable to create leading directories of", parent, &error))?;
     }
+    let sharing = Sharing::from_config(&ctx.repository.config)?;
+    let durability =
+        Durability::from_config(&ctx.repository.config, ctx.environment, ctx.notices)?;
     let mut prefix = path.parent().unwrap_or_else(|| Path::new("")).as_os_str().as_bytes().to_vec();
     if !prefix.is_empty() && !prefix.ends_with(b"/") {
         prefix.push(b'/');
@@ -608,20 +618,15 @@ fn write_layer_file(path: &Path, bytes: &[u8]) -> Result<()> {
     })?;
     let temp_path = PathBuf::from(OsString::from_vec(name));
     file.write_all(bytes).map_err(|error| Error::io("unable to write", &temp_path, &error))?;
+    durability
+        .sync(Component::PackMetadata, &file)
+        .map_err(|error| Error::io("unable to write", &temp_path, &error))?;
     drop(file);
-    crate::interrupt::finish_temporary(&temp_path, || never::rename_if(&temp_path, path))
+    sharing
+        .apply(&temp_path)
+        .map_err(|error| Error::io("unable to chmod", &temp_path, &error))?;
+    crate::interrupt::finish_temporary(&temp_path, || fs::rename(&temp_path, path))
         .map_err(|error| Error::io("unable to rename new multi-pack-index layer to", path, &error))
-}
-
-mod never {
-    use std::fs;
-    use std::io;
-    use std::path::Path;
-
-    pub fn rename_if(from: &Path, to: &Path) -> io::Result<()> {
-        let _ = fs::remove_file(to);
-        fs::rename(from, to)
-    }
 }
 
 fn clear_matching(directory: &Path, ext: &str, keep: &HashSet<Vec<u8>>) -> Result<()> {
@@ -761,7 +766,7 @@ fn write_sidecars(
         midx_filename_ext(&ctx.objects_dir, &checksum, "rev")
     };
     if ctx.environment.flag("GIT_TEST_MIDX_WRITE_REV", false)? {
-        write_layer_file(&rev_target, revindex_bytes)?;
+        write_layer_file(ctx, &rev_target, revindex_bytes)?;
     }
     let base = if incremental {
         load_multi_pack_index(&ctx.objects_dir, ctx.hash, ctx.notices)?
@@ -958,7 +963,7 @@ fn write_impl(
         }
         let checksum = checksum_oid(&built.checksum_hex, ctx.hash);
         let layer_path = split_midx_filename_ext(&ctx.objects_dir, &checksum, "midx");
-        write_layer_file(&layer_path, &built.bytes)?;
+        write_layer_file(ctx, &layer_path, &built.bytes)?;
         write_sidecars(
             ctx,
             &options,
@@ -987,7 +992,7 @@ fn write_impl(
             text.extend_from_slice(hash.as_bytes());
             text.push(b'\n');
         }
-        write_locked(&chain, &text)?;
+        write_locked(ctx, &chain, &text)?;
         let mut keep = base_chain_hashes;
         keep.push(built.checksum_hex.clone());
         clear_midx_files(ctx, &keep, true)?;
@@ -995,7 +1000,7 @@ fn write_impl(
     }
     let checksum = checksum_oid(&built.checksum_hex, ctx.hash);
     let root = midx_filename(&ctx.objects_dir);
-    write_locked(&root, &built.bytes)?;
+    write_locked(ctx, &root, &built.bytes)?;
     write_sidecars(
         ctx,
         &options,
@@ -1134,11 +1139,20 @@ fn run_pack_objects_for_repack(
     command.stdout(std::process::Stdio::null());
     command.current_dir(ctx.directory);
     let mut child = command.spawn().map_err(|_| Error::fatal("could not start pack-objects"))?;
-    {
-        let mut stdin = child.stdin.take().ok_or_else(|| Error::fatal("could not start pack-objects"))?;
+    let write_result = (|| -> Result<()> {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::fatal("could not start pack-objects"))?;
         for oid in oids {
             writeln!(stdin, "{oid}").map_err(|_| Error::fatal("could not finish pack-objects"))?;
         }
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
     }
     let status = child.wait().map_err(|_| Error::fatal("could not finish pack-objects"))?;
     if !status.success() {
@@ -1392,7 +1406,7 @@ pub fn compact(
         midx.layers[..prefix_len].iter().map(|layer| layer.checksum.to_string()).collect();
     if options.incremental {
         let layer_path = split_midx_filename_ext(&ctx.objects_dir, &checksum, "midx");
-        write_layer_file(&layer_path, &built.bytes)?;
+        write_layer_file(ctx, &layer_path, &built.bytes)?;
         write_sidecars(
             ctx,
             &side_options,
@@ -1426,12 +1440,12 @@ pub fn compact(
             text.extend_from_slice(hash.as_bytes());
             text.push(b'\n');
         }
-        write_locked(&chain, &text)?;
+        write_locked(ctx, &chain, &text)?;
         clear_midx_files(ctx, &chain_hashes, true)?;
         return Ok(0);
     }
     let root = midx_filename(&ctx.objects_dir);
-    write_locked(&root, &built.bytes)?;
+    write_locked(ctx, &root, &built.bytes)?;
     write_sidecars(
         ctx,
         &side_options,
