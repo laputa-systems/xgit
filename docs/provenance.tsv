@@ -410,6 +410,21 @@ crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-cli/src/commands/branch.rs	git	builtin/branch.c	GPL-2.0-only
+crates/xgit-core/src/branch.rs	git	builtin/branch.c branch.c	GPL-2.0-only
+crates/xgit-core/src/branch/config_write.rs	git	builtin/branch.c config.c	GPL-2.0-only
+crates/xgit-core/src/branch/copy.rs	git	builtin/branch.c refs.c	GPL-2.0-only
+crates/xgit-core/src/branch/delete.rs	git	builtin/branch.c	GPL-2.0-only
+crates/xgit-core/src/branch/delete_merged.rs	git	builtin/branch.c ref-filter.c	GPL-2.0-only
+crates/xgit-core/src/branch/diag.rs	git	builtin/branch.c advice.c	GPL-2.0-only
+crates/xgit-core/src/branch/head.rs	git	ref-filter.c wt-status.c branch.c	GPL-2.0-only
+crates/xgit-core/src/branch/list.rs	git	builtin/branch.c ref-filter.c	GPL-2.0-only
+crates/xgit-core/src/branch/names.rs	git	builtin/branch.c refs.c object-name.c	GPL-2.0-only
+crates/xgit-core/src/branch/ops.rs	git	builtin/branch.c branch.c	GPL-2.0-only
+crates/xgit-core/src/branch/tracking.rs	git	branch.c remote.c	GPL-2.0-only
+crates/xgit-core/src/branch/upstream.rs	git	branch.c	GPL-2.0-only
+crates/xgit-core/src/branch/worktree.rs	git	builtin/branch.c worktree.c wt-status.c	GPL-2.0-only
+crates/xgit-core/src/branch/submodule.rs	git	branch.c submodule.c submodule-config.c repository.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_tree.rs	git	builtin/merge-tree.c	GPL-2.0-only
 crates/xgit-core/src/merge_ort.rs	git	merge-ort.c merge-ort.h	GPL-2.0-only
 crates/xgit-core/src/merge_ort/merge.rs	git	merge-ort.c merge-ll.c diffcore-rename.c xdiff-interface.c	GPL-2.0-only

@@ -8,6 +8,7 @@ use xgit_core::Result;
 use crate::context::Context;
 
 mod archive;
+mod branch;
 mod check_ignore;
 mod check_attr;
 mod check_mailmap;
@@ -89,6 +90,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
     ("archive", archive::run),
+    ("branch", branch::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),

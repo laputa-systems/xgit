@@ -7,6 +7,7 @@
 pub mod advice;
 pub mod bisect;
 pub mod archive;
+pub mod branch;
 pub mod attributes;
 pub mod cache_tree;
 pub mod clean;
