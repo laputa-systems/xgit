@@ -484,7 +484,7 @@ pub(super) fn read_blob_mm(session: &Session<'_, '_>, oid: &Oid) -> Result<Vec<u
     }
 }
 
-fn conflict_style(options: &Options, config: &crate::config::Config) -> ConflictStyle {
+pub(super) fn conflict_style(options: &Options, config: &crate::config::Config) -> ConflictStyle {
     if let Some(style) = options.conflict_style_name {
         return style;
     }
@@ -531,7 +531,8 @@ fn checkout_merged(
     let ours = read_blob_mm(session, &ours_entry.oid)?;
     let theirs = read_blob_mm(session, &theirs_entry.oid)?;
     let style = conflict_style(options, &session.repository.config);
-    let params = MergeParams { style, ..MergeParams::new(b"base", b"ours", b"theirs") };
+    let labels = super::merge_labels(session.repository);
+    let params = MergeParams { style, ..MergeParams::new(&labels[0], &labels[1], &labels[2]) };
     let result = crate::xmerge::merge(&ancestor, &ours, &theirs, &params);
     if result.conflicts > 0 && ours == theirs {
         // identical sides never conflict

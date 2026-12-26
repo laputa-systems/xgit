@@ -586,6 +586,53 @@ pub fn config_string(config: &Config, key: &str) -> Result<Option<Vec<u8>>> {
     Ok(config.string(key)?.map(<[u8]>::to_vec))
 }
 
+fn parse_merge_labels(data: &[u8]) -> Option<[Vec<u8>; 3]> {
+    let mut labels = [Vec::new(), Vec::new(), Vec::new()];
+    let mut rest = data;
+    for slot in &mut labels {
+        let end = rest.iter().position(|&byte| byte == b'\n');
+        let line = match end {
+            Some(end) => &rest[..end],
+            None if rest.is_empty() => return None,
+            None => rest,
+        };
+        *slot = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
+        rest = match end {
+            Some(end) => &rest[end + 1..],
+            None => &[],
+        };
+    }
+    Some(labels)
+}
+
+/// Upstream `read_merge_labels`; the default labels when the file is missing or short.
+pub(super) fn merge_labels(repository: &Repository) -> [Vec<u8>; 3] {
+    const DEFAULT: [&[u8]; 3] = [b"base", b"ours", b"theirs"];
+    std::fs::read(repository.git_dir.join("MERGE_LABELS"))
+        .ok()
+        .and_then(|data| parse_merge_labels(&data))
+        .unwrap_or_else(|| DEFAULT.map(<[u8]>::to_vec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_merge_labels;
+
+    #[test]
+    fn merge_labels_need_three_lines_and_ignore_the_rest() {
+        assert_eq!(
+            parse_merge_labels(b"base\nHEAD\nother\nextra\n"),
+            Some([b"base".to_vec(), b"HEAD".to_vec(), b"other".to_vec()])
+        );
+        assert_eq!(
+            parse_merge_labels(b"one\r\ntwo\r\nthree"),
+            Some([b"one".to_vec(), b"two".to_vec(), b"three".to_vec()])
+        );
+        assert_eq!(parse_merge_labels(b"one\ntwo\n"), None);
+        assert_eq!(parse_merge_labels(b""), None);
+    }
+}
+
 /// Upstream `error` with a message; helper for paths that continue.
 pub fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
