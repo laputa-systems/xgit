@@ -606,6 +606,9 @@ struct Traversal<'r, 'a> {
     sink: &'r mut dyn TraversalSink,
     filter: Option<FilterInstance>,
     depth: i64,
+    /// The kind of each object already queried for a seen tree entry, so a shared tree
+    /// does not cost a pack lookup per entry per commit.
+    seen_kinds: HashMap<Oid, Option<ObjectKind>>,
 }
 
 /// Upstream `traverse_commit_list_filtered`.
@@ -619,7 +622,7 @@ pub fn traverse_commit_list_filtered(
         Some(options) => Some(FilterInstance::new(options, revision, collect_omitted)?),
         None => None,
     };
-    let mut traversal = Traversal { revision, sink, filter, depth: 0 };
+    let mut traversal = Traversal { revision, sink, filter, depth: 0, seen_kinds: HashMap::new() };
     let mut commit_pending: Vec<Pending> = Vec::new();
     let in_order = traversal.revision.options().tree_blobs_in_commit_order;
     let tree_objects = traversal.revision.options().tree_objects;
@@ -853,18 +856,25 @@ impl Traversal<'_, '_> {
             }
             let seen = self.revision.flags_of(&entry.oid) & (SEEN | UNINTERESTING) != 0;
             if seen {
-                let info = match self.revision.odb().info(&entry.oid) {
-                    Ok(info) => info,
-                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
-                    Err(ReadError::Failed(error)) => return Err(error),
+                let kind = match self.seen_kinds.get(&entry.oid) {
+                    Some(kind) => *kind,
+                    None => {
+                        let kind = match self.revision.odb().info(&entry.oid) {
+                            Ok(info) => info.map(|info| info.kind),
+                            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                            Err(ReadError::Failed(error)) => return Err(error),
+                        };
+                        self.seen_kinds.insert(entry.oid, kind);
+                        kind
+                    }
                 };
-                if let Some(info) = info {
+                if let Some(kind) = kind {
                     let expected = if entry.mode == Mode::DIRECTORY {
                         ObjectKind::Tree
                     } else {
                         entry.mode.object_kind()
                     };
-                    if info.kind != expected && entry.mode != Mode::GITLINK {
+                    if kind != expected && entry.mode != Mode::GITLINK {
                         let name = if base.is_empty() {
                             entry.name.to_vec()
                         } else {
