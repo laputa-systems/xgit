@@ -129,8 +129,25 @@ fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
     Ok(())
 }
 
+/// Upstream `diffcore_skip_stat_unmatch`: drops the pairs whose sides are the same bytes in
+/// the same mode. Only `--no-index` and stat-only dirtiness set the option.
+fn skip_stat_unmatch(options: &Options, pairs: &mut Vec<FilePair>, odb: &Odb) {
+    use crate::diff::patch::side_bytes;
+    pairs.retain(|pair| {
+        if !pair.one.is_valid() || !pair.two.is_valid() || pair.one.mode != pair.two.mode {
+            return true;
+        }
+        let Ok(one) = side_bytes(options, odb, &pair.one) else { return true };
+        let Ok(two) = side_bytes(options, odb, &pair.two) else { return true };
+        one != two
+    });
+}
+
 /// The diffcore passes that run for every diff, in upstream `diffcore_std` order.
 pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
+    if options.skip_stat_unmatch {
+        skip_stat_unmatch(options, pairs, odb);
+    }
     if options.break_opt != -1 {
         break_pairs::diffcore_break(options, pairs, odb)?;
     }

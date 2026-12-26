@@ -157,6 +157,10 @@ pub struct Options {
     pub text: bool,
     pub binary: bool,
     pub allow_textconv: bool,
+    pub allow_external: bool,
+    /// Upstream `diff_options.skip_stat_unmatch`: drop pairs whose two sides hold the same
+    /// bytes in the same mode, as `--no-index` and stat-only dirtiness produce.
+    pub skip_stat_unmatch: bool,
     pub submodule_log: bool,
     pub submodule_diff: bool,
     pub ignore_submodule_set: bool,
@@ -209,8 +213,8 @@ pub struct Options {
     pub needed_rename_limit: usize,
     pub degraded_cc_to_c: bool,
     pub parallel_rename: bool,
-    /// Blobs that have no object in the database, such as the files side of `--no-index`.
-    pub contents: std::collections::HashMap<Oid, std::rc::Rc<Vec<u8>>>,
+    /// Blobs that have no object in the database, such as both sides of `--no-index`, by path.
+    pub contents: std::collections::HashMap<Vec<u8>, std::rc::Rc<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +264,8 @@ impl Default for Options {
             text: false,
             binary: false,
             allow_textconv: false,
+            allow_external: false,
+            skip_stat_unmatch: false,
             submodule_log: false,
             submodule_diff: false,
             ignore_submodule_set: false,
@@ -322,13 +328,13 @@ impl Options {
         Self::default()
     }
 
-    /// Remembers content that has no blob in any object database, under its blob id.
-    pub fn remember_content(&mut self, oid: Oid, data: Vec<u8>) {
-        self.contents.insert(oid, std::rc::Rc::new(data));
+    /// Remembers content that has no blob in any object database, under its path.
+    pub fn remember_content(&mut self, path: &[u8], data: Vec<u8>) {
+        self.contents.insert(path.to_vec(), std::rc::Rc::new(data));
     }
 
-    pub fn content_of(&self, oid: &Oid) -> Option<&[u8]> {
-        self.contents.get(oid).map(|data| data.as_slice())
+    pub fn content_of(&self, path: &[u8]) -> Option<&[u8]> {
+        self.contents.get(path).map(|data| data.as_slice())
     }
 
     pub fn read_config(&mut self, config: &Config, environment: &Environment) -> Result<()> {

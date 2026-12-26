@@ -18,27 +18,24 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
     if spec.mode == 0 {
         return Ok(Vec::new());
     }
-    if let Some(content) = options.content_of(&spec.oid) {
-        return Ok(content.to_vec());
-    }
     if spec.mode & S_IFMT == GITLINK {
         let mut text = b"Subproject commit ".to_vec();
         text.extend_from_slice(spec.oid.to_string().as_bytes());
-        if spec.mode & S_IFMT == GITLINK {
-            text.push(b'\n');
-        }
+        text.push(b'\n');
         return Ok(text);
     }
-    if spec.oid.is_null() {
-        return Err(Error::fatal(format!("unable to read blob object {}", spec.oid)));
+    if !spec.oid.is_null()
+        && let Some(object) = odb.read(&spec.oid)?
+    {
+        if object.kind != ObjectKind::Blob {
+            return Err(Error::fatal(format!("unable to read blob object {}", spec.oid)));
+        }
+        return Ok(object.data);
     }
-    let Some(object) = odb.read(&spec.oid)? else {
-        return Err(Error::fatal(format!("unable to read blob object {}", spec.oid)));
-    };
-    if object.kind != ObjectKind::Blob {
-        return Err(Error::fatal(format!("unable to read blob object {}", spec.oid)));
+    if let Some(content) = options.content_of(&spec.path) {
+        return Ok(content.to_vec());
     }
-    Ok(object.data)
+    Err(Error::fatal(format!("unable to read blob object {}", spec.oid)))
 }
 
 pub(crate) fn quote_two(prefix: &[u8], path: &[u8], quote_path: bool) -> Vec<u8> {
