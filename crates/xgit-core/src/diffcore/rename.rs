@@ -135,6 +135,7 @@ impl State {
 }
 
 fn estimate_similarity(
+    options: &Options,
     odb: &Odb,
     one: &FileSpec,
     two: &FileSpec,
@@ -143,8 +144,8 @@ fn estimate_similarity(
     if !is_regular(one.mode) || !is_regular(two.mode) {
         return Ok(0);
     }
-    let Ok(data1) = side_bytes(odb, one) else { return Ok(0) };
-    let Ok(data2) = side_bytes(odb, two) else { return Ok(0) };
+    let Ok(data1) = side_bytes(options, odb, one) else { return Ok(0) };
+    let Ok(data2) = side_bytes(options, odb, two) else { return Ok(0) };
     let len1 = data1.len() as u64;
     let len2 = data2.len() as u64;
     let max_size = len1.max(len2);
@@ -167,6 +168,9 @@ pub(crate) fn diff_unmodified_pair(pair: &FilePair) -> bool {
         || pair.one.mode != pair.two.mode
         || pair.one.path != pair.two.path
     {
+        return false;
+    }
+    if pair.one_dirty_submodule != 0 || pair.two_dirty_submodule != 0 {
         return false;
     }
     if pair.one.oid_valid && pair.two.oid_valid && pair.one.oid == pair.two.oid {
@@ -209,6 +213,42 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
     }
     if state.dsts.is_empty() || state.srcs.is_empty() {
         return Ok(());
+    }
+    let mut hashes: Vec<(usize, bool, Oid)> = Vec::new();
+    for src in &state.srcs {
+        let spec = &pairs[src.pair].one;
+        if !spec.oid_valid {
+            if let Ok(data) = side_bytes(options, odb, spec)
+                && let Ok(oid) = crate::object::hash_object(
+                    odb.hash(),
+                    crate::object::ObjectKind::Blob,
+                    &data,
+                )
+            {
+                hashes.push((src.pair, true, oid));
+            }
+        }
+    }
+    for dst in &state.dsts {
+        let spec = &pairs[dst.pair].two;
+        if !spec.oid_valid {
+            if let Ok(data) = side_bytes(options, odb, spec)
+                && let Ok(oid) = crate::object::hash_object(
+                    odb.hash(),
+                    crate::object::ObjectKind::Blob,
+                    &data,
+                )
+            {
+                hashes.push((dst.pair, false, oid));
+            }
+        }
+    }
+    for (index, source, oid) in hashes {
+        if source {
+            pairs[index].one.oid = oid;
+        } else {
+            pairs[index].two.oid = oid;
+        }
     }
     let has_break = pairs.iter().any(|pair| pair.broken_pair);
 
@@ -311,7 +351,7 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
             let src_choice = src_choice as usize;
             let one = pairs[state.srcs[src_choice].pair].one.clone();
             let two = pairs[state.dsts[dst_index].pair].two.clone();
-            let score = estimate_similarity(odb, &one, &two, min_basename_score)?;
+            let score = estimate_similarity(options, odb, &one, &two, min_basename_score)?;
             if score < min_basename_score {
                 continue;
             }
@@ -367,7 +407,7 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
                 continue;
             }
             let one = pairs[source_pair].one.clone();
-            let score = estimate_similarity(odb, &one, &two, minimum_score)?;
+            let score = estimate_similarity(options, odb, &one, &two, minimum_score)?;
             let name_score = i32::from(basename_same(&one.path, &two.path));
             record_if_better(
                 &mut m,
