@@ -30,6 +30,8 @@ use crate::{Error, Result};
 /// One diff driver: a built-in language or a `diff.<name>.*` section.
 #[derive(Clone, Debug, Default)]
 pub struct Driver {
+    /// The section name under `diff.<name>.*`.
+    pub name: Vec<u8>,
     pub textconv: Option<Vec<u8>>,
     pub cache_textconv: bool,
     /// `diff.<name>.binary`: `Some(true)` forces binary, `Some(false)` forces text, `None`
@@ -201,7 +203,9 @@ impl UserDiff {
     }
 
     fn custom(&self, name: &[u8]) -> Option<Driver> {
-        self.drivers.get(name).cloned()
+        let mut driver = self.drivers.get(name).cloned()?;
+        driver.name = name.to_vec();
+        Some(driver)
     }
 
     fn builtin(name: &[u8]) -> Option<Driver> {
@@ -304,14 +308,37 @@ impl UserDiff {
         oid: Oid,
         data: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        self.textconv_oid_valid(context, path, oid, true, data)
+    }
+
+    /// Like [`Self::textconv`], with the side's `oid_valid` deciding whether a textconv cache
+    /// may be used for it. Upstream `fill_textconv`.
+    pub fn textconv_oid_valid(
+        &self,
+        context: &Textconv<'_>,
+        path: &[u8],
+        oid: Oid,
+        oid_valid: bool,
+        data: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
         let Some(driver) = self.driver(context.attributes, context.sources, path)? else {
             return Ok(None);
         };
-        let Some(command) = driver.textconv else { return Ok(None) };
-        if driver.cache_textconv {
-            return Err(Error::unsupported("diff.<driver>.cacheTextconv"));
+        let Some(command) = driver.textconv.clone() else { return Ok(None) };
+        if driver.cache_textconv
+            && oid_valid
+            && let Some(output) = read_textconv_cache(context, &driver.name, &command, &oid)?
+        {
+            return Ok(Some(output));
         }
-        run_textconv(context, &command, path, oid, data)
+        let output = run_textconv(context, &command, path, oid, data)?;
+        if driver.cache_textconv
+            && oid_valid
+            && let Some(output) = &output
+        {
+            let _ = write_textconv_cache(context, &driver.name, &command, &oid, output);
+        }
+        Ok(output)
     }
 
     /// Runs a textconv command already chosen by the caller.
@@ -328,6 +355,162 @@ impl UserDiff {
             None => Ok(data.to_vec()),
         }
     }
+}
+
+fn cache_repository<'a>(
+    context: &'a Textconv<'a>,
+) -> Option<(&'a crate::repository::Repository, &'a crate::odb::Odb)> {
+    let repository = context.sources.repository?;
+    let odb = context.sources.odb?;
+    let has_git_dir = repository.common_dir.join("HEAD").is_file()
+        || repository.git_dir.join("HEAD").is_file();
+    has_git_dir.then_some((repository, odb))
+}
+
+fn textconv_cache_ref(name: &[u8]) -> Vec<u8> {
+    let mut reference = b"refs/notes/textconv/".to_vec();
+    reference.extend_from_slice(name);
+    reference
+}
+
+/// Upstream `notes_cache_match_validity`: whether the ref's commit subject is the command.
+fn cache_valid(
+    notes: &crate::notes::Notes<'_>,
+    reference: &[u8],
+    validity: &[u8],
+) -> Result<bool> {
+    let crate::refs::Resolution::Found { oid, .. } = notes.refs().resolve(reference)? else {
+        return Ok(false);
+    };
+    let hashes = notes.odb().hash();
+    let Some(object) = notes.odb().read(&oid)? else { return Ok(false) };
+    if object.kind != crate::object::ObjectKind::Commit {
+        return Ok(false);
+    }
+    let Ok(commit) = crate::commit_object::Commit::parse(&object.data, hashes) else {
+        return Ok(false);
+    };
+    let source = commit.encoding.as_deref().unwrap_or(b"UTF-8");
+    let message = if crate::commit_object::is_utf8_encoding(Some(source)) {
+        commit.message.clone()
+    } else {
+        let mut converter = crate::system::Iconv::open(source, b"UTF-8").or_else(|| {
+            let official = |name: &[u8]| -> Vec<u8> {
+                let mut text = String::from_utf8_lossy(name).to_uppercase();
+                if text.starts_with("ISO") && !text.starts_with("ISO-") {
+                    text.insert(3, '-');
+                }
+                text.into_bytes()
+            };
+            crate::system::Iconv::open(&official(source), &official(b"UTF-8"))
+        });
+        match converter.as_mut().and_then(|converter| converter.convert(&commit.message)) {
+            Some(converted) => converted,
+            None => commit.message.clone(),
+        }
+    };
+    let subject = subject_of_message(&message);
+    let trimmed = trim_space(&subject);
+    Ok(trimmed == validity)
+}
+
+fn trim_space(text: &[u8]) -> &[u8] {
+    let start = text.iter().position(|byte| !is_space(*byte)).unwrap_or(text.len());
+    let mut end = text.len();
+    while end > start && is_space(text[end - 1]) {
+        end -= 1;
+    }
+    &text[start..end]
+}
+
+fn is_space(byte: u8) -> bool {
+    crate::ctype::is_space(byte)
+}
+
+/// Upstream `format_subject` with a single space: the first paragraph joined onto one line,
+/// with each line's trailing whitespace removed.
+pub(crate) fn subject_of_message(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut started = false;
+    for line in message.split(|&byte| byte == b'\n') {
+        let mut end = line.len();
+        while end > 0 && is_space(line[end - 1]) {
+            end -= 1;
+        }
+        if end == 0 {
+            if started {
+                break;
+            }
+            continue;
+        }
+        if started {
+            out.push(b' ');
+        }
+        started = true;
+        out.extend_from_slice(&line[..end]);
+    }
+    out
+}
+
+fn read_textconv_cache(
+    context: &Textconv<'_>,
+    name: &[u8],
+    command: &[u8],
+    oid: &Oid,
+) -> Result<Option<Vec<u8>>> {
+    let Some((repository, odb)) = cache_repository(context) else { return Ok(None) };
+    let refs = crate::refs::Refs::open(repository)?;
+    let directory = repository
+        .work_tree
+        .clone()
+        .unwrap_or_else(|| repository.common_dir.clone());
+    let notes = crate::notes::Notes::new(repository, context.environment, &refs, odb, &directory)?;
+    let reference = textconv_cache_ref(name);
+    if !cache_valid(&notes, &reference, command)? {
+        return Ok(None);
+    }
+    let mut tree = notes.init_notes(
+        Some(&reference),
+        Some(crate::notes::CombineNotes::Overwrite),
+        crate::notes::NOTES_INIT_WRITABLE,
+    )?;
+    let Some(note) = tree.get_note(&notes, oid)? else { return Ok(None) };
+    notes.read_blob(&note)
+}
+
+fn write_textconv_cache(
+    context: &Textconv<'_>,
+    name: &[u8],
+    command: &[u8],
+    oid: &Oid,
+    output: &[u8],
+) -> Result<()> {
+    let Some((repository, odb)) = cache_repository(context) else { return Ok(()) };
+    let refs = crate::refs::Refs::open(repository)?;
+    let directory = repository
+        .work_tree
+        .clone()
+        .unwrap_or_else(|| repository.common_dir.clone());
+    let notes = crate::notes::Notes::new(repository, context.environment, &refs, odb, &directory)?;
+    let reference = textconv_cache_ref(name);
+    let valid = cache_valid(&notes, &reference, command)?;
+    let mut flags = crate::notes::NOTES_INIT_WRITABLE;
+    if !valid {
+        flags |= crate::notes::NOTES_INIT_EMPTY;
+    }
+    let mut tree = notes.init_notes(
+        Some(&reference),
+        Some(crate::notes::CombineNotes::Overwrite),
+        flags,
+    )?;
+    let blob = notes.writer().write(
+        crate::object::ObjectKind::Blob,
+        output,
+        || Error::fatal("unable to write textconv cache"),
+    )?;
+    tree.add_note(&notes, oid, &blob, None)?;
+    let commit = crate::notes::create_notes_commit(&notes, &mut tree, Some(Vec::new()), command)?;
+    crate::notes::update_ref(&notes, &reference, &commit, b"update notes cache")
 }
 
 fn run_textconv(

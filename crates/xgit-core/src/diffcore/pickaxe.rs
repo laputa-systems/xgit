@@ -184,7 +184,11 @@ fn fill_textconv(
         converter: &converter,
         notices: &runtime.notices,
     };
-    runtime.userdiff.run_command(&context, command, &spec.path, spec.oid, &data)
+    let _ = command;
+    Ok(runtime
+        .userdiff
+        .textconv_oid_valid(&context, &spec.path, spec.oid, spec.oid_valid, &data)?
+        .unwrap_or(data))
 }
 
 fn pickaxe_match(options: &Options, pair: &FilePair, odb: &Odb, regex: Option<&Regex>) -> Result<bool> {

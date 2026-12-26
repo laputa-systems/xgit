@@ -19,6 +19,7 @@ use crate::revwalk::{Revision, SHOWN, UNINTERESTING};
 use crate::tempfile::random_suffix;
 use crate::{Error, Result};
 
+use super::BitmapWrite;
 use super::Missing;
 use super::PackWrite;
 use super::sparse;
@@ -158,6 +159,7 @@ impl PackWrite<'_> {
             if line.starts_with(b"-") {
                 if line == b"--not" {
                     flags ^= UNINTERESTING;
+                    self.write_bitmap_index = BitmapWrite::No;
                     continue;
                 }
                 if line.starts_with(b"--shallow ") {

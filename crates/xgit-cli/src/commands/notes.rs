@@ -13,10 +13,10 @@ use xgit_core::editor;
 use xgit_core::error::errno_text;
 use xgit_core::config::{Config, Entry, Origin};
 use xgit_core::notes::{
-    CombineNotes, MergeOptions, NOTES_INIT_WRITABLE, NOTES_MERGE_PARTIAL, NOTES_MERGE_WORKTREE,
+    CombineNotes, MergeOptions, NOTES_INIT_WRITABLE, NOTES_MERGE_PARTIAL,
     Notes, NotesMergeStrategy, NotesTree, expand_loose_notes_ref, expand_notes_ref,
-    find_merge_in_progress, init_copy_notes_for_rewrite, merge_abort, merge_commit, notes_merge,
-    set_merge_ref, update_notes_ref,
+    find_merge_in_progress, init_copy_notes_for_rewrite, merge_abort, merge_commit,
+    merge_worktree_display, notes_merge, set_merge_ref, update_notes_ref,
 };
 use xgit_core::object::ObjectKind;
 use xgit_core::odb::Odb;
@@ -1063,13 +1063,17 @@ fn merge(context: &mut Context<'_>, notes: &Notes<'_>, arguments: &[OsString]) -
     }
     let effective_verbosity = verbosity + 2;
     if do_abort {
-        merge_abort(notes)?;
+        let mut out = Vec::new();
+        let result = merge_abort(notes, effective_verbosity, &mut out);
+        context.write(&out)?;
+        result?;
         return Ok(0);
     }
     if do_commit {
         let mut out = Vec::new();
-        merge_commit(notes, effective_verbosity, &mut out)?;
+        let result = merge_commit(notes, effective_verbosity, &mut out);
         context.write(&out)?;
+        result?;
         return Ok(0);
     }
     let local_ref = notes.default_ref()?;
@@ -1117,7 +1121,7 @@ fn merge(context: &mut Context<'_>, notes: &Notes<'_>, arguments: &[OsString]) -
         return Err(Error::fatal(text));
     }
     set_merge_ref(notes, &local_ref)?;
-    let path = notes.repository().git_dir.join(NOTES_MERGE_WORKTREE);
+    let path = merge_worktree_display(notes);
     let mut text = b"Automatic notes merge failed. Fix conflicts in ".to_vec();
     text.extend_from_slice(path.as_os_str().as_bytes());
     text.extend_from_slice(

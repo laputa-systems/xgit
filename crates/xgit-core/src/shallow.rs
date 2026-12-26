@@ -187,8 +187,8 @@ pub fn depth_walk(
         }
         let Some(oid) = commit.take() else { break };
         cur_depth += 1;
-        let is_boundary = (depth != INFINITE_DEPTH && cur_depth >= depth)
-            || (repository_is_shallow && registered_cuts.contains(&oid) && repository_boundary(odb, &oid)?);
+        let is_boundary =
+            (depth != INFINITE_DEPTH && cur_depth >= depth) || (repository_is_shallow && registered_cuts.contains(&oid));
         if is_boundary {
             if border_set.insert(oid) {
                 borders.push(oid);
@@ -222,17 +222,6 @@ pub fn depth_walk(
         }
     }
     Ok(ShallowWalk { borders, interior })
-}
-
-fn repository_boundary(odb: &Odb, oid: &Oid) -> Result<bool> {
-    let object = match odb.read(oid) {
-        Ok(Some(object)) if object.kind == crate::object::ObjectKind::Commit => object,
-        Ok(_) => return Ok(false),
-        Err(crate::odb::ReadError::Corrupt(_)) => return Ok(false),
-        Err(crate::odb::ReadError::Failed(error)) => return Err(error),
-    };
-    let headers = crate::commit_object::Headers::parse(oid, &object.data)?;
-    Ok(headers.parents.is_empty())
 }
 
 /// The shallow depth a client's current shallow commits sit at, or 0 when none is under them.
@@ -271,7 +260,7 @@ pub fn shallows_depth(
         if shallows.contains(&oid) && (result == 0 || cur_depth < result) {
             result = cur_depth;
         }
-        if repository_is_shallow && registered_cuts.contains(&oid) && repository_boundary(odb, &oid)? {
+        if repository_is_shallow && registered_cuts.contains(&oid) {
             continue;
         }
         let parents = commit_parents(odb, &oid, registered_cuts)?;
@@ -324,4 +313,29 @@ pub fn shallow_commits(
         depth += current;
     }
     depth_walk(odb, registered_cuts, repository_is_shallow, heads, depth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::ObjectKind;
+    use crate::odb::tests::Fixture;
+
+    #[test]
+    fn a_registered_shallow_commit_is_a_border_though_its_object_names_a_parent() {
+        let fixture = Fixture::new("shallow-border", HashKind::Sha1);
+        let blob = fixture.put(ObjectKind::Blob, b"x");
+        let tree = fixture.tree(&[("100644", "f", blob)]);
+        let root = fixture.commit(tree, &[], 1, "root");
+        let child = fixture.commit(tree, &[root], 2, "child");
+        let odb = fixture.odb();
+        let cuts = BTreeSet::from([child]);
+
+        let walk = depth_walk(&odb, &cuts, true, &[child], INFINITE_DEPTH).unwrap();
+        assert_eq!(walk.borders, vec![child]);
+        assert!(walk.interior.is_empty());
+
+        let depth = shallows_depth(&odb, &cuts, true, &[child], &[child]).unwrap();
+        assert_eq!(depth, 1);
+    }
 }
