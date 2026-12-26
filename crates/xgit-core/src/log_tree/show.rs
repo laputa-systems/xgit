@@ -249,7 +249,6 @@ impl<'a> LogTree<'a> {
             names: self.names,
             now: self.now,
             rev_nr: Some((self.rev_nr, self.rev_total)),
-            shows_signature: self.options.show_signature,
             subject_prefix: self.options.subject_prefix.clone(),
         }
     }
@@ -341,9 +340,7 @@ impl<'a> LogTree<'a> {
             }
         }
         if self.options.show_signature {
-            return Err(Error::Unsupported(
-                b"--show-signature needs the gpg module".to_vec(),
-            ));
+            self.show_signature(commit, out)?;
         }
         if self.options.show_log_size {
             out.extend_from_slice(b"log size 0\n");
@@ -432,6 +429,38 @@ impl<'a> LogTree<'a> {
                 }
             }
         }
+    }
+
+    /// Upstream `show_signature`: prints the verifier's output under the current graph lane.
+    fn show_signature(&mut self, commit: &PrettyCommit, out: &mut Vec<u8>) -> Result<()> {
+        let check = crate::gpg::check_commit_signature(
+            &commit.raw,
+            self.odb.hash(),
+            self.config,
+            self.environment,
+            self.odb.notices(),
+        )?;
+        let Some(output) = check.output.as_deref() else { return Ok(()) };
+        let failed = check.result != b'G' && check.result != b'Y';
+        let slot: &[u8] = if failed { b"whitespace" } else { b"frag" };
+        let color = diff_color(self.config, self.options.use_color, slot);
+        let reset = diff_color(self.config, self.options.use_color, b"reset");
+        let mut at = 0usize;
+        while at < output.len() {
+            let end = output[at..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(output.len(), |offset| at + offset);
+            out.extend_from_slice(&color);
+            out.extend_from_slice(&output[at..end]);
+            out.extend_from_slice(&reset);
+            if end < output.len() {
+                out.push(b'\n');
+            }
+            self.graph_show_oneline(out);
+            at = if end < output.len() { end + 1 } else { end };
+        }
+        Ok(())
     }
 
     fn graph_show_oneline(&mut self, out: &mut Vec<u8>) {

@@ -348,7 +348,6 @@ pub struct PrettyContext<'a> {
     pub names: &'a ObjectNames<'a>,
     pub now: i64,
     pub rev_nr: Option<(usize, usize)>,
-    pub shows_signature: bool,
     pub subject_prefix: Vec<u8>,
 }
 

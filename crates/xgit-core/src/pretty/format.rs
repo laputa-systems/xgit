@@ -51,6 +51,7 @@ struct FormatContext<'a, 'b> {
     indent2: i32,
     padding: i32,
     wrap_start: usize,
+    signature: Option<crate::gpg::SignatureCheck>,
 }
 
 fn hex2chr(pair: &[u8]) -> Option<u8> {
@@ -107,7 +108,23 @@ impl<'a, 'b> FormatContext<'a, 'b> {
             indent2: 0,
             padding: 0,
             wrap_start: 0,
+            signature: None,
         }
+    }
+
+    /// Upstream `check_commit_signature` cached on the commit's format context.
+    fn signature_check(&mut self) -> Result<&crate::gpg::SignatureCheck> {
+        if self.signature.is_none() {
+            let check = crate::gpg::check_commit_signature(
+                &self.commit.raw,
+                self.context.odb.hash(),
+                self.context.config,
+                self.context.environment,
+                self.context.odb.notices(),
+            )?;
+            self.signature = Some(check);
+        }
+        Ok(self.signature.as_ref().expect("signature check was just stored"))
     }
 
     fn parse_header(&mut self) {
@@ -764,11 +781,56 @@ impl<'a, 'b> FormatContext<'a, 'b> {
                 return Ok(0);
             }
             b'G' => {
-                let second = placeholder.get(1).copied();
-                return Ok(match second {
-                    Some(b'G' | b'?' | b'S' | b'K' | b'F' | b'P' | b'T') => 0,
-                    _ => 0,
-                });
+                let Some(second) = placeholder.get(1).copied() else { return Ok(0) };
+                if !matches!(second, b'G' | b'?' | b'S' | b'K' | b'F' | b'P' | b'T') {
+                    return Ok(0);
+                }
+                let check = self.signature_check()?;
+                match second {
+                    b'G' => {
+                        if let Some(output) = &check.output {
+                            out.extend_from_slice(output);
+                        }
+                    }
+                    b'?' => match check.result {
+                        b'G' => {
+                            let grade = if matches!(
+                                check.trust_level,
+                                crate::gpg::TrustLevel::Undefined | crate::gpg::TrustLevel::Never
+                            ) {
+                                b'U'
+                            } else {
+                                b'G'
+                            };
+                            out.push(grade);
+                        }
+                        b'B' | b'E' | b'N' | b'X' | b'Y' | b'R' => out.push(check.result),
+                        _ => {}
+                    },
+                    b'S' => {
+                        if let Some(signer) = &check.signer {
+                            out.extend_from_slice(signer);
+                        }
+                    }
+                    b'K' => {
+                        if let Some(key) = &check.key {
+                            out.extend_from_slice(key);
+                        }
+                    }
+                    b'F' => {
+                        if let Some(fingerprint) = &check.fingerprint {
+                            out.extend_from_slice(fingerprint);
+                        }
+                    }
+                    b'P' => {
+                        if let Some(fingerprint) = &check.primary_key_fingerprint {
+                            out.extend_from_slice(fingerprint);
+                        }
+                    }
+                    b'T' => out.extend_from_slice(check.trust_level.name().as_bytes()),
+                    _ => {}
+                }
+                return Ok(2);
             }
             _ => {}
         }
