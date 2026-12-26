@@ -192,9 +192,45 @@ fn read_header(stream: &mut dyn Read) -> Result<Vec<u8>> {
     Ok(header.to_vec())
 }
 
+/// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*`, warning about and ignoring an
+/// unknown message id instead of refusing the configuration.
 fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind) -> Result<fsck_object::Options> {
     let mut options = fsck_object::Options::new(hash, true);
-    options.apply_config(config, environment, "fetch.fsck")?;
+    let mut list: Vec<u8> = Vec::new();
+    let mut separate = false;
+    for entry in config.entries() {
+        let lower = entry.key.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix(b"fetch.fsck.") else { continue };
+        if rest == b"skiplist" {
+            if let Some(path) = entry.path(environment)? {
+                if separate {
+                    list.push(b',');
+                }
+                separate = true;
+                list.extend_from_slice(b"skiplist=");
+                list.extend_from_slice(path.as_os_str().as_bytes());
+            }
+            continue;
+        }
+        let value = entry.string()?;
+        if fsck_object::MsgId::from_config_name(rest).is_none() {
+            let mut line = b"warning: Skipping unknown msg id '".to_vec();
+            line.extend_from_slice(rest);
+            line.extend_from_slice(b"'\n");
+            let _ = io::stderr().lock().write_all(&line);
+            continue;
+        }
+        if separate {
+            list.push(b',');
+        }
+        separate = true;
+        list.extend_from_slice(rest);
+        list.push(b'=');
+        list.extend_from_slice(value);
+    }
+    if !list.is_empty() {
+        options.set_msg_types(&list)?;
+    }
     Ok(options)
 }
 
