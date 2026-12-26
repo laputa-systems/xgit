@@ -6,7 +6,7 @@ use crate::color::{self, ColorBool};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::repository::Repository;
-use crate::{error::errno_text, Error, Result};
+use crate::{Error, Result};
 
 pub(crate) const RESET: &[u8] = b"\x1b[m";
 pub(crate) const BOLD: &[u8] = b"\x1b[1m";
@@ -203,7 +203,6 @@ impl Config {
             }
             settings.interhunkcontext = interhunkcontext;
         }
-        let _ = errno_text;
         Ok(settings)
     }
 }

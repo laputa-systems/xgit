@@ -728,6 +728,9 @@ fn parse_diff(state: &mut State<'_>, pathspec: &Pathspec) -> Result<()> {
     }
     options.ignore_submodule_set = true;
     options.ignore_submodules = Ignores::Dirty;
+    if state.mode == ModeKind::ResetNotHead {
+        options.reverse = true;
+    }
     options.finalize(state.session.odb.hash(), &state.session.repository.config)?;
 
     let plain = {
@@ -1352,13 +1355,12 @@ fn launch_editor(session: &Session<'_>, path: &Path) -> Result<bool> {
 
 fn edit_interactively(session: &Session<'_>, name: &str, buf: &mut Vec<u8>) -> Result<bool> {
     let path = session.repository.git_dir.join(name);
-    if let Err(error) = fs::write(&path, &buf[..]) {
+    if fs::write(&path, &buf[..]).is_err() {
         let text = message([
             &"could not open '" as _,
             &path.as_os_str().as_encoded_bytes() as _,
             &"' for writing" as _,
         ]);
-        let _ = error;
         report_error(&mut std::io::stderr().lock(), &text)?;
         return Ok(false);
     }
@@ -1392,7 +1394,6 @@ fn edit_hunk_manually(
         b"Manual hunk edit mode -- see bottom for a quick guide.\n",
     );
     {
-        let session = state.session;
         let cfg = &state.cfg;
         let hunk = &state.file_diff[file_index].hunk[hunk_index];
         render_hunk(
@@ -1405,7 +1406,6 @@ fn edit_hunk_manually(
             false,
             &mut buf,
         );
-        let _ = session;
     }
     let (first, second) = if state.mode.is_reverse() { ('+', '-') } else { ('-', '+') };
     let comment_text = String::from_utf8_lossy(&comment).into_owned();
@@ -2078,7 +2078,6 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
                 i = i64::from(state.file_diff[idx].mode_change);
             }
             let mut i = i as usize;
-            let mut shown = 0usize;
             while state.answer.is_empty() {
                 i = display_hunks(&state.plain, &state.file_diff[idx], i, state.out)?;
                 if i < state.file_diff[idx].hunk.len() {
@@ -2098,11 +2097,6 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
                         }
                     }
                     None => break,
-                }
-                let _ = shown;
-                shown += 1;
-                if shown > 1000 {
-                    break;
                 }
             }
             trim_whitespace(&mut state.answer);
