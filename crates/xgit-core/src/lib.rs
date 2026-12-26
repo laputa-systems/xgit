@@ -4,8 +4,11 @@
 //! here prints, exits, reads the process environment or keeps global state, except the list
 //! of temporary files a signal must remove, and the trace of this process.
 
+pub mod add;
 pub mod advice;
+pub mod apply;
 pub mod bisect;
+pub mod blame;
 pub mod bloom;
 pub mod archive;
 pub mod branch;
@@ -38,6 +41,7 @@ pub mod entry;
 pub mod environment;
 pub mod error;
 pub mod fast_import;
+pub mod fetch;
 pub mod fetch_pack;
 pub mod fsck;
 pub mod fsck_object;
@@ -51,6 +55,7 @@ pub mod ignore;
 pub mod index;
 pub mod index_pack;
 pub mod ident;
+pub mod interactive;
 pub mod interrupt;
 pub mod list_filter;
 pub mod list_objects;
@@ -90,6 +95,7 @@ pub mod receive_pack;
 pub mod reffilter;
 pub mod reflog;
 pub mod refs;
+pub mod remote;
 pub mod refs_migrate;
 pub mod refname;
 pub mod refspec;
@@ -107,6 +113,7 @@ pub mod send_pack;
 pub mod serve;
 pub mod server_info;
 pub mod shallow;
+pub mod shell;
 pub mod sparse;
 pub mod show_branch;
 pub mod stripspace;

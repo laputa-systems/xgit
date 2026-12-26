@@ -135,7 +135,7 @@ fn hash_record_verbatim(line: &[u8]) -> u64 {
     ha
 }
 
-fn hash_record_with_whitespace(line: &[u8], flags: u32) -> u64 {
+pub(crate) fn hash_record_with_whitespace(line: &[u8], flags: u32) -> u64 {
     let mut ha: u64 = 5381;
     let cr_at_eol_only = flags & XDF_WHITESPACE_FLAGS == XDF_IGNORE_CR_AT_EOL;
     let mut at = 0usize;
