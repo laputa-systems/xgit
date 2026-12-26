@@ -1,0 +1,925 @@
+//! `git clone`: clone a repository into a new directory.
+//!
+//! Ported from upstream `builtin/clone.c`. Sibling modules hold the local copy, ref and
+//! checkout steps.
+
+mod checkout;
+mod files;
+mod refs;
+mod setup;
+mod urls;
+
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::environment::Environment;
+use crate::error::{errno_text, message};
+use crate::fetch::Family;
+use crate::fetch_pack::Filter;
+use crate::odb::Odb;
+use crate::oid::HashKind;
+use crate::refs::Refs;
+use crate::remote::FetchRef;
+use crate::transport::{LsRefsOptions, Transport};
+use crate::{Error, Result};
+
+const TAG_REFSPEC: &[u8] = b"refs/tags/*:refs/tags/*";
+
+/// The options `git clone` takes, after parsing.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub verbosity: i32,
+    pub progress: Option<bool>,
+    pub reject_shallow: Option<bool>,
+    pub no_checkout: bool,
+    pub bare: bool,
+    pub mirror: bool,
+    pub local: Option<bool>,
+    pub no_hardlinks: bool,
+    pub shared: bool,
+    pub recurse_submodules: Vec<Vec<u8>>,
+    pub max_jobs: Option<i64>,
+    pub template: Option<OsString>,
+    pub references: Vec<Vec<u8>>,
+    pub reference_if_able: Vec<Vec<u8>>,
+    pub dissociate: bool,
+    pub origin: Option<Vec<u8>>,
+    pub branch: Option<Vec<u8>>,
+    pub revision: Option<Vec<u8>>,
+    pub upload_pack: Vec<u8>,
+    pub depth: Option<Vec<u8>>,
+    pub shallow_since: Option<Vec<u8>>,
+    pub shallow_exclude: Vec<Vec<u8>>,
+    pub single_branch: Option<bool>,
+    pub tags: bool,
+    pub shallow_submodules: bool,
+    pub separate_git_dir: Option<OsString>,
+    pub ref_storage_format: Option<OsString>,
+    pub object_storage_format: Option<OsString>,
+    pub configs: Vec<Vec<u8>>,
+    pub server_options: Vec<Vec<u8>>,
+    pub family: Family,
+    pub filter: Option<Vec<u8>>,
+    pub no_filter: bool,
+    pub also_filter_submodules: Option<bool>,
+    pub remote_submodules: bool,
+    pub sparse: bool,
+    pub bundle_uri: Option<OsString>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            verbosity: 0,
+            progress: None,
+            reject_shallow: None,
+            no_checkout: false,
+            bare: false,
+            mirror: false,
+            local: None,
+            no_hardlinks: false,
+            shared: false,
+            recurse_submodules: Vec::new(),
+            max_jobs: None,
+            template: None,
+            references: Vec::new(),
+            reference_if_able: Vec::new(),
+            dissociate: false,
+            origin: None,
+            branch: None,
+            revision: None,
+            upload_pack: b"git-upload-pack".to_vec(),
+            depth: None,
+            shallow_since: None,
+            shallow_exclude: Vec::new(),
+            single_branch: None,
+            tags: true,
+            shallow_submodules: false,
+            separate_git_dir: None,
+            ref_storage_format: None,
+            object_storage_format: None,
+            configs: Vec::new(),
+            server_options: Vec::new(),
+            family: Family::Auto,
+            filter: None,
+            no_filter: false,
+            also_filter_submodules: None,
+            remote_submodules: false,
+            sparse: false,
+            bundle_uri: None,
+        }
+    }
+}
+
+fn bytes_osstr(bytes: &[u8]) -> &OsStr {
+    OsStr::from_bytes(bytes)
+}
+
+fn bytes_osstring(bytes: Vec<u8>) -> OsString {
+    OsString::from_vec(bytes)
+}
+
+fn join_path(directory: &Path, bytes: &[u8]) -> PathBuf {
+    if bytes.first() == Some(&b'/') {
+        PathBuf::from(bytes_osstring(bytes.to_vec()))
+    } else {
+        directory.join(bytes_osstr(bytes))
+    }
+}
+
+fn atoi(text: &[u8]) -> i64 {
+    let mut at = 0;
+    while at < text.len() && crate::ctype::is_space(text[at]) {
+        at += 1;
+    }
+    let mut sign = 1i64;
+    if at < text.len() && matches!(text[at], b'-' | b'+') {
+        if text[at] == b'-' {
+            sign = -1;
+        }
+        at += 1;
+    }
+    let mut value = 0i64;
+    while at < text.len() && text[at].is_ascii_digit() {
+        value = value.saturating_mul(10).saturating_add(i64::from(text[at] - b'0'));
+        at += 1;
+    }
+    sign * value
+}
+
+fn split_parameter(raw: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let at = raw.iter().position(|&byte| byte == b'=');
+    match at {
+        Some(at) => Some((&raw[..at], Some(&raw[at + 1..]))),
+        None => Some((raw, None)),
+    }
+}
+
+fn configured_fetch_specs(config: &Config, remote: &[u8]) -> Vec<Vec<u8>> {
+    let mut specs = Vec::new();
+    for entry in config.entries() {
+        let Some((Some(name), sub)) = crate::config::split_key(&entry.key, "remote") else { continue };
+        if name == remote && sub == b"fetch" {
+            if let Ok(value) = entry.string() {
+                specs.push(value.to_vec());
+            }
+        }
+    }
+    specs
+}
+
+fn source_has_submodules(
+    environment: &Environment,
+    repo_name: &[u8],
+    source_path: Option<&Path>,
+    is_bundle: bool,
+) -> Option<bool> {
+    urls::source_has_gitlinks(environment, repo_name, source_path, is_bundle)
+}
+
+fn initial_branch_hint(
+    advertisement: &crate::transport::RefsAdvertisement,
+    unborn: Option<&[u8]>,
+) -> Option<OsString> {
+    if let Some(target) = unborn
+        && let Some(name) = target.strip_prefix(b"refs/heads/")
+    {
+        return Some(bytes_osstring(name.to_vec()));
+    }
+    for reference in &advertisement.refs {
+        if reference.name == b"HEAD"
+            && let Some(target) = &reference.symref
+            && let Some(name) = target.strip_prefix(b"refs/heads/")
+        {
+            return Some(bytes_osstring(name.to_vec()));
+        }
+    }
+    None
+}
+
+fn config_keys_for_clone(configs: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut parsed = Vec::new();
+    for raw in configs {
+        if let Some((key, value)) = split_parameter(raw)
+            && !key.is_empty()
+        {
+            parsed.push((key.to_vec(), value.unwrap_or(b"true").to_vec()));
+        }
+    }
+    parsed
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn run(
+    environment: &Environment,
+    directory: &Path,
+    mut options: Options,
+    arguments: &[OsString],
+    _out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<u8> {
+    let repo_name = arguments.first().map(|word| word.as_bytes().to_vec()).unwrap_or_default();
+
+    let filter = match &options.filter {
+        Some(raw) if !options.no_filter => Some(setup::parse_filter(raw)?),
+        _ => None,
+    };
+
+    let deepen = options.depth.is_some() || options.shallow_since.is_some() || !options.shallow_exclude.is_empty();
+    let single_branch = if options.revision.is_some() {
+        false
+    } else {
+        options.single_branch.unwrap_or(deepen)
+    };
+    if let Some(format) = &options.ref_storage_format
+        && crate::repository::ref_storage(format.as_bytes()).is_none()
+    {
+        return Err(Error::fatal(message([
+            &"unknown ref storage format '" as _,
+            &format.as_bytes() as _,
+            &"'" as _,
+        ])));
+    }
+    if let Some(format) = &options.object_storage_format
+        && crate::repository::object_storage(format.as_bytes()).is_none()
+    {
+        return Err(Error::fatal(message([
+            &"unknown object storage format '" as _,
+            &format.as_bytes() as _,
+            &"'" as _,
+        ])));
+    }
+    if options.mirror {
+        options.bare = true;
+        options.tags = false;
+    }
+    if options.bare {
+        if options.separate_git_dir.is_some() {
+            return Err(Error::fatal("options '--bare' and '--separate-git-dir' cannot be used together"));
+        }
+        options.no_checkout = true;
+    }
+    if options.bundle_uri.is_some() && deepen {
+        return Err(Error::fatal(
+            "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
+        ));
+    }
+    if options.dissociate {
+        return Err(Error::unsupported("--dissociate"));
+    }
+    if options.sparse {
+        return Err(Error::unsupported("--sparse"));
+    }
+    if options.bundle_uri.is_some() {
+        return Err(Error::unsupported("--bundle-uri"));
+    }
+    if options.revision.is_some() && options.branch.is_some() {
+        return Err(Error::fatal("options '--revision' and '--branch' cannot be used together"));
+    }
+    if options.revision.is_some() && options.mirror {
+        return Err(Error::fatal("options '--revision' and '--mirror' cannot be used together"));
+    }
+    if options.also_filter_submodules == Some(true) {
+        if filter.is_none() {
+            return Err(Error::fatal("the option '--also-filter-submodules' requires '--filter'"));
+        }
+        if options.recurse_submodules.is_empty() {
+            return Err(Error::fatal(
+                "the option '--also-filter-submodules' requires '--recurse-submodules'",
+            ));
+        }
+    }
+
+    let source = urls::get_repo_path(environment, &repo_name)?;
+    let (source_path, is_bundle, repo_url, display_repo) = match source {
+        Some((path, bundle)) => {
+            let absolute = urls::absolute_pathdup(environment, &repo_name)?;
+            (Some(path), bundle, absolute, None)
+        }
+        None if repo_name.contains(&b':') => {
+            let display = urls::anonymize_url(&repo_name);
+            (None, false, repo_name.clone(), Some(display))
+        }
+        None => {
+            return Err(Error::fatal(message([
+                &"repository '" as _,
+                &repo_name as _,
+                &"' does not exist" as _,
+            ])));
+        }
+    };
+
+    if let Some(depth) = &options.depth
+        && atoi(depth) < 1
+    {
+        return Err(Error::fatal(message([&"depth " as _, &depth.as_slice() as _, &" is not a positive number" as _])));
+    }
+    let depth_value = options.depth.as_deref().map(atoi).unwrap_or(0);
+
+    let mut dir = if arguments.len() == 2 {
+        arguments[1].as_bytes().to_vec()
+    } else {
+        urls::git_url_basename(&repo_name, is_bundle, options.bare)?
+    };
+    urls::trim_trailing_slashes(&mut dir);
+    let dest_path = join_path(directory, &dir);
+    let dest_exists = urls::path_exists(&dest_path);
+    if dest_exists && !urls::is_empty_dir(&dest_path) {
+        return Err(Error::fatal(message([
+            &"destination path '" as _,
+            &dir.as_slice() as _,
+            &"' already exists and is not an empty directory." as _,
+        ])));
+    }
+    let real_git_bytes = options.separate_git_dir.as_ref().map(|path| path.as_bytes().to_vec());
+    let mut real_dest_exists = false;
+    if let Some(raw) = &real_git_bytes {
+        let path = join_path(directory, raw.as_slice());
+        real_dest_exists = urls::path_exists(&path);
+        if real_dest_exists && !urls::is_empty_dir(&path) {
+            return Err(Error::fatal(message([
+                &"repository path '" as _,
+                &raw.as_slice() as _,
+                &"' already exists and is not an empty directory." as _,
+            ])));
+        }
+    }
+
+    let mut reflog_msg = b"clone: from ".to_vec();
+    reflog_msg.extend_from_slice(display_repo.as_deref().unwrap_or(&repo_url));
+
+    let work_tree_bytes = if options.bare {
+        None
+    } else {
+        let from_env = environment.get("GIT_WORK_TREE").map(|value| value.as_bytes().to_vec());
+        if let Some(raw) = &from_env {
+            let path = join_path(directory, raw.as_slice());
+            if urls::path_exists(&path) {
+                return Err(Error::fatal(message([
+                    &"working tree '" as _,
+                    &raw.as_slice() as _,
+                    &"' already exists." as _,
+                ])));
+            }
+        }
+        Some(from_env)
+    };
+    let (work_tree_path, git_dir_path) = if options.bare {
+        (None, dest_path.clone())
+    } else if let Some(Some(raw)) = &work_tree_bytes {
+        (Some(join_path(directory, raw)), dest_path.clone())
+    } else {
+        (Some(dest_path.clone()), dest_path.join(".git"))
+    };
+    if let Some(raw) = &real_git_bytes {
+        let path = join_path(directory, raw.as_slice());
+        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+            crate::repo::create_parents(parent, crate::permissions::Sharing::Umask).map_err(|error| {
+                Error::fatal(message([
+                    &"could not create leading directories of '" as _,
+                    &path.as_path() as _,
+                    &"': " as _,
+                    &errno_text(&error) as _,
+                ]))
+            })?;
+        }
+    }
+
+    if !options.recurse_submodules.is_empty() {
+        if !options.references.is_empty() && !options.reference_if_able.is_empty() {
+            return Err(Error::fatal(
+                "clone --recursive is not compatible with both --reference and --reference-if-able",
+            ));
+        }
+        match source_has_submodules(environment, &repo_name, source_path.as_deref(), is_bundle) {
+            Some(false) => {}
+            _ => return Err(Error::unsupported("--recurse-submodules")),
+        }
+    }
+
+    let base_config = Config::load(environment, None)?;
+    let base_clone_config = setup::read_clone_config(&base_config)?;
+    let mut preview_remote = base_clone_config
+        .default_remote_name
+        .clone()
+        .unwrap_or_else(|| b"origin".to_vec());
+    for raw in &options.configs {
+        if let Some((key, value)) = split_parameter(raw)
+            && key.eq_ignore_ascii_case(b"clone.defaultremotename")
+        {
+            let Some(value) = value else {
+                return Err(Error::fatal("missing value for 'clone.defaultRemoteName'"));
+            };
+            preview_remote = value.to_vec();
+        }
+    }
+    if let Some(origin) = &options.origin {
+        preview_remote = origin.clone();
+    }
+    setup::check_remote_name(&preview_remote)?;
+
+    let source_unborn = urls::source_unborn_head(
+        environment,
+        &repo_name,
+        source_path.as_deref(),
+        is_bundle,
+    );
+
+    let mirror = options.mirror;
+    let bare = options.bare;
+    let revision = options.revision.clone();
+    let branch = options.branch.clone();
+    let config_tags = options.tags;
+    let final_tags = config_tags && revision.is_none();
+    let single_branch_explicit = single_branch;
+    let source_ref_prefix_for_early: Vec<u8> =
+        if mirror { b"refs/".to_vec() } else { b"refs/heads/".to_vec() };
+    let mut early_branch_top = Vec::new();
+    if bare {
+        early_branch_top.extend_from_slice(&source_ref_prefix_for_early);
+    } else if revision.is_none() {
+        early_branch_top.extend_from_slice(b"refs/remotes/");
+        early_branch_top.extend_from_slice(&preview_remote);
+        early_branch_top.push(b'/');
+    }
+
+    let mut junk = files::Junk::new();
+    if !bare {
+        let work_tree = work_tree_path.as_ref().unwrap();
+        let shown: &[u8] = work_tree_bytes.as_ref().and_then(|value| value.as_deref()).unwrap_or(dir.as_slice());
+        crate::repo::create_parents(work_tree, crate::permissions::Sharing::Umask).map_err(|error| {
+            Error::fatal(message([
+                &"could not create leading directories of '" as _,
+                &shown as _,
+                &"': " as _,
+                &errno_text(&error) as _,
+            ]))
+        })?;
+        if dest_exists {
+            junk.work_tree = Some((work_tree.clone(), true));
+        } else {
+            std::fs::create_dir(work_tree).map_err(|error| {
+                Error::fatal(message([
+                    &"could not create work tree dir '" as _,
+                    &shown as _,
+                    &"': " as _,
+                    &errno_text(&error) as _,
+                ]))
+            })?;
+            junk.work_tree = Some((work_tree.clone(), false));
+        }
+    }
+    if let Some(raw) = &real_git_bytes {
+        let path = join_path(directory, raw.as_slice());
+        junk.git_dir = Some((path, real_dest_exists));
+    } else {
+        junk.git_dir = Some((git_dir_path.clone(), dest_exists));
+    }
+    crate::repo::create_parents(&git_dir_path, crate::permissions::Sharing::Umask).map_err(|error| {
+        Error::fatal(message([
+            &"could not create leading directories of '" as _,
+            &git_dir_path.as_path() as _,
+            &"': " as _,
+            &errno_text(&error) as _,
+        ]))
+    })?;
+
+    if options.verbosity >= 0 {
+        let mut line = Vec::new();
+        if bare {
+            line.extend_from_slice(b"Cloning into bare repository '");
+        } else {
+            line.extend_from_slice(b"Cloning into '");
+        }
+        line.extend_from_slice(&dir);
+        line.extend_from_slice(b"'...\n");
+        let _ = err.write_all(&line);
+        let _ = err.flush();
+    }
+
+    let submodule_entries = {
+        let mut entries = options.configs.clone();
+        if !options.recurse_submodules.is_empty() {
+            let mut pathspecs = options.recurse_submodules.clone();
+            pathspecs.sort();
+            pathspecs.dedup();
+            for spec in &pathspecs {
+                let mut entry = b"submodule.active=".to_vec();
+                entry.extend_from_slice(spec);
+                entries.push(entry);
+            }
+            if base_clone_config.sticky_recursive_clone {
+                entries.push(b"submodule.recurse=true".to_vec());
+            }
+            if !options.references.is_empty() {
+                entries.push(b"submodule.alternateLocation=superproject".to_vec());
+                entries.push(b"submodule.alternateErrorStrategy=die".to_vec());
+            } else if !options.reference_if_able.is_empty() {
+                entries.push(b"submodule.alternateLocation=superproject".to_vec());
+                entries.push(b"submodule.alternateErrorStrategy=info".to_vec());
+            }
+        }
+        entries
+    };
+
+    let mut early_env = environment.clone();
+    for (key, value) in config_keys_for_clone(&options.configs) {
+        early_env.push_config(&key, Some(&value));
+    }
+    let mut remote_url_key = b"remote.".to_vec();
+    remote_url_key.extend_from_slice(&preview_remote);
+    remote_url_key.extend_from_slice(b".url");
+    early_env.push_config(&remote_url_key, Some(&repo_url));
+    let early_config = Config::load(&early_env, None)?;
+    let early_remote = crate::transport::remote_get(
+        &early_env,
+        &early_config,
+        None,
+        HashKind::Sha1,
+        Some(&preview_remote),
+    )?
+    .ok_or_else(|| Error::fatal(message([&"bad repository '" as _, &repo_name as _, &"'" as _])))?;
+    let early_url = early_remote.url.first().cloned().unwrap_or_else(|| repo_url.clone());
+    let configured_specs_early = configured_fetch_specs(&early_config, &preview_remote);
+    let default_spec_early = if revision.is_none() {
+        let mut spec = b"+".to_vec();
+        spec.extend_from_slice(&source_ref_prefix_for_early);
+        spec.push(b'*');
+        spec.push(b':');
+        spec.extend_from_slice(&early_branch_top);
+        spec.push(b'*');
+        Some(spec)
+    } else {
+        None
+    };
+    let wants_head = revision.is_none() && !(single_branch_explicit && branch.is_some());
+    let include_tags = final_tags || branch.is_some();
+    let prefixes = setup::prefix_list(
+        HashKind::Sha1,
+        &configured_specs_early,
+        default_spec_early,
+        revision.as_deref(),
+        include_tags,
+        TAG_REFSPEC,
+        branch.as_deref(),
+        wants_head,
+    );
+    let server_options = if options.server_options.is_empty() {
+        None
+    } else {
+        Some(options.server_options.clone())
+    };
+    let mut transport = Transport::get(
+        &early_env,
+        &early_config,
+        &early_remote,
+        Some(&options.upload_pack),
+        server_options,
+    )?;
+    let advertisement = transport.get_remote_refs(&LsRefsOptions { ref_prefixes: prefixes })?;
+    let _ = transport.disconnect();
+    let hash = advertisement.hash;
+
+    let initial_branch = initial_branch_hint(&advertisement, source_unborn.as_deref());
+    let request = crate::repo::Request {
+        directory,
+        git_dir: &git_dir_path,
+        separate_git_dir: real_git_bytes.as_deref().map(|raw| Path::new(bytes_osstr(raw))),
+        work_tree: work_tree_path.as_deref(),
+        template: options.template.as_deref(),
+        hash: Some(hash),
+        refs: options.ref_storage_format.as_deref(),
+        objects: options.object_storage_format.as_deref(),
+        sharing: None,
+        initial_branch: initial_branch.as_deref(),
+        quiet: true,
+    };
+    let notices = crate::odb::Notices::default();
+    let created = crate::repo::create(&request, environment, &notices)?;
+    let _ = notices.write_to(&mut *err);
+    let worktree_abs = match &work_tree_path {
+        Some(path) => Some(crate::config::real_path(path)?),
+        None => None,
+    };
+    let mut repository = files::open_created_repository(
+        environment,
+        directory,
+        created.git_dir,
+        worktree_abs,
+    )?;
+
+    setup::write_configs(environment, &repository, &submodule_entries)?;
+    setup::reload(&mut repository, environment)?;
+    let clone_config = setup::read_clone_config(&repository.config)?;
+    let reject_shallow = options
+        .reject_shallow
+        .or(clone_config.reject_shallow)
+        .unwrap_or(false);
+    let filter_submodules = options
+        .also_filter_submodules
+        .or(clone_config.filter_submodules)
+        .unwrap_or(false);
+    let remote_name = if let Some(origin) = &options.origin {
+        origin.clone()
+    } else if let Some(name) = &clone_config.default_remote_name {
+        name.clone()
+    } else {
+        b"origin".to_vec()
+    };
+    setup::check_remote_name(&remote_name)?;
+    let branch_single = single_branch_explicit || false;
+
+    let (source_ref_prefix, branch_top) = refs::branch_top(bare, mirror, revision.as_deref(), &remote_name);
+
+    let mut url_key = b"remote.".to_vec();
+    url_key.extend_from_slice(&remote_name);
+    url_key.extend_from_slice(b".url");
+    setup::set_config(environment, &repository, &url_key, &repo_url)?;
+    if !config_tags {
+        let mut key = b"remote.".to_vec();
+        key.extend_from_slice(&remote_name);
+        key.extend_from_slice(b".tagOpt");
+        setup::set_config(environment, &repository, &key, b"--no-tags")?;
+    }
+    setup::reload(&mut repository, environment)?;
+
+    let mut fetch_list = crate::remote::RefList::new(hash);
+    for spec in configured_fetch_specs(&repository.config, &remote_name) {
+        fetch_list.append(&spec)?;
+    }
+    if revision.is_none() {
+        let mut spec = b"+".to_vec();
+        spec.extend_from_slice(&source_ref_prefix);
+        spec.push(b'*');
+        spec.push(b':');
+        spec.extend_from_slice(&branch_top);
+        spec.push(b'*');
+        fetch_list.append(&spec)?;
+    }
+    if let Some(rev) = &revision {
+        fetch_list.append(rev)?;
+    }
+    if final_tags || branch.is_some() {
+        fetch_list.append(TAG_REFSPEC)?;
+    }
+
+    let advertised: Vec<FetchRef> = advertisement
+        .refs
+        .iter()
+        .map(|reference| FetchRef::advertised(reference.name.clone(), reference.oid, reference.symref.clone()))
+        .collect();
+    let advertised_option = if advertisement.refs.is_empty() { None } else { Some(advertised.clone()) };
+    let refs = Refs::open(&repository)?;
+    let clone_head_options = refs::CloneHeadOptions {
+        wants_head,
+        single_branch: branch_single,
+        option_branch: branch.clone(),
+    };
+    let mapped_option = refs::wanted_peer_refs(
+        environment,
+        &repository,
+        &refs,
+        hash,
+        advertised_option.as_deref(),
+        &fetch_list,
+        &clone_head_options,
+        err,
+    )?;
+    let mapped_empty: Vec<FetchRef> = Vec::new();
+    let mapped: &[FetchRef] = mapped_option.as_deref().unwrap_or(&mapped_empty);
+
+    let remote_head = advertised_option
+        .as_deref()
+        .and_then(|refs| refs.iter().find(|reference| reference.name == b"HEAD"));
+    let remote_head_points_at = refs::guess_remote_head_single(
+        environment,
+        &repository,
+        remote_head,
+        mapped,
+    )?;
+
+    let mut no_checkout = options.no_checkout;
+    let mut unborn_target: Option<Vec<u8>> = None;
+    let our_head_points_at: Option<FetchRef> = if let Some(branch_name) = &branch {
+        match refs::find_remote_branch(mapped, branch_name) {
+            Some(found) => Some(found.clone()),
+            None => {
+                return Err(Error::fatal(message([
+                    &"Remote branch " as _,
+                    &branch_name.as_slice() as _,
+                    &" not found in upstream " as _,
+                    &remote_name as _,
+                ])));
+            }
+        }
+    } else if revision.is_some() {
+        match mapped.first() {
+            Some(found) => Some(found.clone()),
+            None => {
+                return Err(Error::fatal(message([
+                    &"Remote revision " as _,
+                    &revision.as_deref().unwrap_or_default() as _,
+                    &" not found in upstream " as _,
+                    &remote_name as _,
+                ])));
+            }
+        }
+    } else if let Some(head) = &remote_head_points_at {
+        Some(head.clone())
+    } else if remote_head.is_some() {
+        None
+    } else {
+        if mapped_option.is_none() {
+            let _ = err.write_all(b"warning: You appear to have cloned an empty repository.\n");
+            no_checkout = true;
+        }
+        let (unborn, default_name) = if let Some(target) = &source_unborn
+            && target.starts_with(b"refs/heads/")
+            && crate::refname::check_refname_format(target, crate::refname::RefNameOptions::default())
+        {
+            let name = target.strip_prefix(b"refs/heads/").unwrap_or_default().to_vec();
+            (target.clone(), name)
+        } else {
+            let name = crate::refname::default_branch(environment, &repository.config)?;
+            let mut target = b"refs/heads/".to_vec();
+            target.extend_from_slice(&name);
+            (target, name)
+        };
+        unborn_target = Some(unborn);
+        refs::find_remote_branch(mapped, &default_name).cloned()
+    };
+
+    if revision.is_none() {
+        setup::write_refspec_config(
+            environment,
+            &repository,
+            &remote_name,
+            mirror,
+            bare,
+            branch_single,
+            branch.as_deref(),
+            &source_ref_prefix,
+            &branch_top,
+            our_head_points_at.as_ref(),
+            remote_head_points_at.as_ref(),
+        )?;
+    }
+    if let Some(filter) = &filter {
+        setup::partial_clone_register(environment, &mut repository, &remote_name, filter)?;
+    }
+
+    let mut is_local = options.local != Some(false) && source_path.is_some() && !is_bundle;
+    if is_local {
+        if options.depth.is_some() {
+            let _ = err.write_all(b"warning: --depth is ignored in local clones; use file:// instead.\n");
+        }
+        if options.shallow_since.is_some() {
+            let _ = err.write_all(b"warning: --shallow-since is ignored in local clones; use file:// instead.\n");
+        }
+        if !options.shallow_exclude.is_empty() {
+            let _ = err.write_all(b"warning: --shallow-exclude is ignored in local clones; use file:// instead.\n");
+        }
+        if filter.is_some() {
+            let _ = err.write_all(b"warning: --filter is ignored in local clones; use file:// instead.\n");
+        }
+        let source = source_path.as_ref().unwrap();
+        if source.join("shallow").exists() {
+            if reject_shallow {
+                return Err(Error::fatal("source repository is shallow, reject to clone."));
+            }
+            if options.local == Some(true) {
+                let _ = err.write_all(b"warning: source repository is shallow, ignoring --local\n");
+            }
+            is_local = false;
+        }
+    }
+    if is_local {
+        let source = source_path.as_ref().unwrap();
+        let source_default = files::is_using_default_object_storage_format(environment, source)?;
+        let dest_default = repository.format.object_location.is_none();
+        if !source_default || !dest_default {
+            if options.local == Some(true) {
+                return Err(Error::fatal("cannot perform local clone with non-default object storage format"));
+            }
+            let _ = err.write_all(b"warning: falling back to non-local clone because of non-default object storage format\n");
+            is_local = false;
+        }
+    }
+    if options.local == Some(true) && !is_local {
+        let _ = err.write_all(b"warning: --local is ignored\n");
+    }
+
+    let alternates = files::collect_alternates(
+        environment,
+        err,
+        &options.references,
+        &options.reference_if_able,
+        options.shared,
+        if is_local { source_path.as_deref() } else { None },
+    )?;
+    files::write_alternates(&repository, &alternates)?;
+
+    let progress = setup::progress_enabled(environment, options.progress, options.verbosity);
+    let mut lockfiles = Vec::new();
+    if is_local {
+        if !options.shared {
+            let source = source_path.as_ref().unwrap();
+            let source_common = crate::repository::common_dir(environment, source)?;
+            let src_objects = source_common.join("objects");
+            let dest_objects = files::object_directory(&repository);
+            let mut no_hardlinks = options.no_hardlinks;
+            files::copy_or_link_directory(
+                environment,
+                source,
+                &src_objects,
+                &dest_objects,
+                &mut no_hardlinks,
+                options.local,
+            )?;
+        }
+        if options.verbosity >= 0 {
+            let _ = err.write_all(b"done.\n");
+        }
+    } else if let Some(mapped_refs) = &mapped_option {
+        if !mapped_refs.is_empty() {
+            let fetch_url = match &source_path {
+                Some(path) => path.as_os_str().as_bytes().to_vec(),
+                None => early_url.clone(),
+            };
+            let filter_for_fetch = filter.clone().unwrap_or(Filter::None);
+            let settings = setup::FetchSettings {
+                upload_pack: &options.upload_pack,
+                verbosity: options.verbosity,
+                progress,
+                include_tag: branch_single,
+                depth: depth_value,
+                deepen_since: options.shallow_since.as_deref(),
+                deepen_not: &options.shallow_exclude,
+                reject_shallow,
+                filter: filter_for_fetch,
+                check_self_contained: !deepen && filter.is_none(),
+            };
+            lockfiles = setup::fetch_mapped_refs(
+                environment,
+                &repository,
+                directory,
+                &fetch_url,
+                mapped_refs,
+                &settings,
+                err,
+            )?;
+        }
+    }
+
+    let odb = Odb::open(&repository, environment, directory, &refs)?;
+    odb.look_for_new_packs().map_err(Error::from)?;
+    refs::update_remote_refs(
+        environment,
+        &repository,
+        &refs,
+        &odb,
+        &advertised,
+        mapped,
+        remote_head_points_at.as_ref(),
+        &branch_top,
+        &reflog_msg,
+        !is_local,
+        progress,
+        branch_single,
+        final_tags,
+        bare,
+    )?;
+    refs::update_head(
+        environment,
+        &repository,
+        &refs,
+        &odb,
+        our_head_points_at.as_ref(),
+        remote_head,
+        unborn_target.as_deref(),
+        &reflog_msg,
+        revision.is_some(),
+        bare,
+        &remote_name,
+        err,
+    )?;
+    setup::unlock_pack(&lockfiles);
+    let _ = filter_submodules;
+
+    setup::reload(&mut repository, environment)?;
+    let checkout_options = checkout::CheckoutOptions {
+        verbosity: options.verbosity,
+        no_checkout,
+        recurse_submodules: &options.recurse_submodules,
+        sparse: false,
+    };
+    let status = checkout::checkout(environment, &repository, err, &checkout_options)?;
+    if status != 0 {
+        return Ok(status);
+    }
+    junk.keep();
+    Ok(0)
+}

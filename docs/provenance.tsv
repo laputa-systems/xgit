@@ -633,3 +633,10 @@ crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/commands/shell.rs	git	shell.c	GPL-2.0-only
 crates/xgit-core/src/shell.rs	git	shell.c alias.c	GPL-2.0-only
 crates/xgit-core/src/shell/split.rs	git	alias.c	GPL-2.0-only
+crates/xgit-cli/src/commands/clone.rs	git	builtin/clone.c	GPL-2.0-only
+crates/xgit-core/src/clone.rs	git	builtin/clone.c	GPL-2.0-only
+crates/xgit-core/src/clone/checkout.rs	git	builtin/clone.c advice.c	GPL-2.0-only
+crates/xgit-core/src/clone/files.rs	git	builtin/clone.c setup.c odb.c dir.c	GPL-2.0-only
+crates/xgit-core/src/clone/refs.rs	git	builtin/clone.c remote.c refs.c	GPL-2.0-only
+crates/xgit-core/src/clone/setup.rs	git	builtin/clone.c list-objects-filter-options.c refspec.c	GPL-2.0-only
+crates/xgit-core/src/clone/urls.rs	git	builtin/clone.c dir.c setup.c transport.c	GPL-2.0-only

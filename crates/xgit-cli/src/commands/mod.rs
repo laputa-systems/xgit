@@ -17,6 +17,7 @@ mod check_attr;
 mod check_mailmap;
 mod check_ref_format;
 mod checkout;
+mod clone;
 mod checkout_index;
 mod checkout_worker;
 mod cat_file;
@@ -131,6 +132,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("checkout", checkout::run),
     ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
+    ("clone", clone::run),
     ("cat-file", cat_file::run),
     ("cherry", cherry::run),
     ("clean", clean::run),
