@@ -590,6 +590,13 @@ crates/xgit-core/src/apply/parse.rs	git	apply.c base85.c	GPL-2.0-only
 crates/xgit-core/src/apply/hunk.rs	git	apply.c	GPL-2.0-only
 crates/xgit-core/src/apply/worktree.rs	git	apply.c	GPL-2.0-only
 crates/xgit-core/src/apply/whitespace.rs	git	ws.c	GPL-2.0-only
+crates/xgit-cli/src/commands/blame.rs	git	builtin/blame.c blame.c line-range.c	GPL-2.0-only
+crates/xgit-cli/src/commands/blame.rs	grit-git	grit-git/src/commands/blame.rs	GPL-2.0-only
+crates/xgit-core/src/blame.rs	git	blame.c line-range.c oidset.c	GPL-2.0-only
+crates/xgit-core/src/blame.rs	grit	blame.rs blame_ignore_revs.rs	MIT
+crates/xgit-core/src/blame/ignore.rs	git	builtin/blame.c oidset.c	GPL-2.0-only
+crates/xgit-core/src/blame/range.rs	git	line-range.c	GPL-2.0-only
+crates/xgit-core/src/blame/fuzzy.rs	git	blame.c	GPL-2.0-only
 crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/commands/shell.rs	git	shell.c	GPL-2.0-only
 crates/xgit-core/src/shell.rs	git	shell.c alias.c	GPL-2.0-only

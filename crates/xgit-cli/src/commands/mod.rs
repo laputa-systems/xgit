@@ -10,6 +10,7 @@ use crate::context::Context;
 mod add;
 mod apply;
 mod archive;
+mod blame;
 mod branch;
 mod check_ignore;
 mod check_attr;
@@ -117,6 +118,8 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("add", add::run),
     ("apply", apply::run),
     ("archive", archive::run),
+    ("annotate", blame::annotate),
+    ("blame", blame::run),
     ("branch", branch::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),

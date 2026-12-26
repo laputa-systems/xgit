@@ -8,6 +8,7 @@ pub mod add;
 pub mod advice;
 pub mod apply;
 pub mod bisect;
+pub mod blame;
 pub mod bloom;
 pub mod archive;
 pub mod branch;
