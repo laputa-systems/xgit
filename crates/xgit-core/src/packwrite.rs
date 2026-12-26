@@ -328,6 +328,17 @@ impl Options {
                 return Err(Error::fatal("options '--stdin-packs' and '--cruft' cannot be used together"));
             }
         }
+        if !self.stdout {
+            self.use_bitmap_index = Some(false);
+        }
+        let default_bitmap = self.use_bitmap_index.unwrap_or(self.stdout && self.revs);
+        if !self.revs || self.write_bitmap_index != BitmapWrite::No || self.shallow {
+            let _ = default_bitmap;
+            self.use_bitmap_index = Some(false);
+        }
+        if self.stdout || !self.rev_list_all {
+            self.write_bitmap_index = BitmapWrite::No;
+        }
         if self.name_hash_version < 0 {
             self.name_hash_version = 1;
         }
@@ -338,15 +349,11 @@ impl Options {
             )));
         }
         if self.write_bitmap_index != BitmapWrite::No && self.name_hash_version != 1 {
+            let _ = writeln!(
+                stderr,
+                "warning: currently, --write-bitmap-index requires --name-hash-version=1"
+            );
             self.name_hash_version = 1;
-        }
-        if !self.stdout {
-            self.use_bitmap_index = Some(false);
-        }
-        let default_bitmap = self.use_bitmap_index.unwrap_or(self.stdout && self.revs);
-        if !self.revs || self.write_bitmap_index != BitmapWrite::No || self.shallow {
-            let _ = default_bitmap;
-            self.use_bitmap_index = Some(false);
         }
         if self.path_walk && !self.revs {
             self.path_walk = false;
@@ -375,9 +382,6 @@ pub fn run(
     out: Output<'_>,
     stderr: &mut dyn Write,
 ) -> Result<u8> {
-    if options.write_bitmap_index != BitmapWrite::No {
-        return Err(Error::unsupported("--write-bitmap-index"));
-    }
     if options.delta_islands {
         return Err(Error::unsupported("--delta-islands"));
     }
@@ -405,8 +409,13 @@ pub fn run(
         recent_hook_oids: None,
         recent_oids: std::collections::HashSet::new(),
         warnings: Vec::new(),
+        write_bitmap_index: options.write_bitmap_index,
     };
     packer.select()?;
+    // Bitmap writing depends on the bitmap module; quiet mode writes the pack without one.
+    if packer.write_bitmap_index == BitmapWrite::Yes {
+        return Err(Error::unsupported("--write-bitmap-index"));
+    }
     let empty = options.non_empty && packer.entries.nr_result == 0;
     let outcome = write::write_pack(&mut packer, out)?;
     if options.progress != Progress::None && !empty {
@@ -456,6 +465,7 @@ pub(super) struct PackWrite<'a> {
     pub recent_hook_oids: Option<std::collections::HashSet<Oid>>,
     pub recent_oids: std::collections::HashSet<Oid>,
     pub warnings: Vec<Vec<u8>>,
+    pub write_bitmap_index: BitmapWrite,
 }
 
 impl PackWrite<'_> {
@@ -463,6 +473,15 @@ impl PackWrite<'_> {
         let mut line = b"warning: ".to_vec();
         line.extend_from_slice(&text.into());
         self.warnings.push(line);
+    }
+
+    pub(super) fn skip_bitmap(&mut self, warning: &str) {
+        if self.write_bitmap_index != BitmapWrite::No {
+            if self.write_bitmap_index != BitmapWrite::Quiet {
+                self.warn(warning);
+            }
+            self.write_bitmap_index = BitmapWrite::No;
+        }
     }
 }
 
@@ -484,5 +503,72 @@ pub(super) fn object_kind_rank(kind: ObjectKind) -> u8 {
         ObjectKind::Tree => 2,
         ObjectKind::Blob => 3,
         ObjectKind::Tag => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> Options {
+        Options::from_config(
+            &Config::default(),
+            &Environment::new(Vec::<(std::ffi::OsString, std::ffi::OsString)>::new()),
+        )
+        .unwrap()
+    }
+
+    fn validated(modify: impl FnOnce(&mut Options)) -> (Options, Vec<u8>) {
+        let mut options = options();
+        options.revs = true;
+        modify(&mut options);
+        let mut stderr = Vec::new();
+        options.validate(&mut stderr).unwrap();
+        (options, stderr)
+    }
+
+    #[test]
+    fn bitmap_writing_is_cleared_unless_rev_list_all_writes_a_pack_file() {
+        for requested in [BitmapWrite::Yes, BitmapWrite::Quiet] {
+            let (options, stderr) = validated(|options| options.write_bitmap_index = requested);
+            assert_eq!(options.write_bitmap_index, BitmapWrite::No);
+            assert!(stderr.is_empty());
+
+            let (options, stderr) = validated(|options| {
+                options.stdout = true;
+                options.rev_list_all = true;
+                options.write_bitmap_index = requested;
+            });
+            assert_eq!(options.write_bitmap_index, BitmapWrite::No);
+            assert!(stderr.is_empty());
+
+            let (options, stderr) = validated(|options| {
+                options.rev_list_all = true;
+                options.write_bitmap_index = requested;
+            });
+            assert_eq!(options.write_bitmap_index, requested);
+            assert!(stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn active_bitmap_writing_forces_name_hash_version_one_with_a_warning() {
+        let (options, stderr) = validated(|options| {
+            options.rev_list_all = true;
+            options.name_hash_version = 2;
+            options.write_bitmap_index = BitmapWrite::Quiet;
+        });
+        assert_eq!(options.name_hash_version, 1);
+        assert_eq!(
+            stderr,
+            b"warning: currently, --write-bitmap-index requires --name-hash-version=1\n"
+        );
+
+        let (options, stderr) = validated(|options| {
+            options.name_hash_version = 2;
+            options.write_bitmap_index = BitmapWrite::Quiet;
+        });
+        assert_eq!(options.name_hash_version, 2);
+        assert!(stderr.is_empty());
     }
 }
