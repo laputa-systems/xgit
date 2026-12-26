@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::advice::{Advice, Topic};
-use crate::config::{Config, split_key};
+use crate::config::{Config, Pattern, split_key};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::fetch_pack::{self, Filter};
@@ -550,19 +550,6 @@ pub fn run(
     if args.no_filter {
         filter = Filter::None;
     }
-    let _ = &mut filter;
-    if filter != Filter::None {
-        return Err(Error::unsupported("partial clone fetch (--filter)"));
-    }
-    if odb.has_promisor_remote() {
-        for entry in config.entries() {
-            if let Some((Some(_name), sub)) = split_key(&entry.key, "remote")
-                && sub == b"partialclonefilter"
-            {
-                return Err(Error::unsupported("partial clone fetch from a promisor remote"));
-            }
-        }
-    }
 
     let mut state = remote::State::load(environment, repository, err)?;
     let mut list: Vec<Vec<u8>> = Vec::new();
@@ -695,9 +682,7 @@ pub fn run(
     let mut updated_tips: HashSet<Oid> = HashSet::new();
     let recurse_after = settings.recurse_submodules != RecurseSubmodules::Off;
     if let Some(mut selected) = remote {
-        if odb.has_promisor_remote() || filter != Filter::None {
-            return Err(Error::unsupported("partial clone fetch"));
-        }
+        let filter = fetch_one_setup_partial(environment, repository, &selected, &filter, args.no_filter)?;
         trace2::region_enter(&Region::new(
             "fetch",
             "fetch-one",
@@ -812,6 +797,7 @@ fn prepare_transport(
 struct TransferOptions {
     uploadpack: Vec<u8>,
     include_tag: bool,
+    from_promisor: bool,
     depth: i64,
     deepen_since: Option<Vec<u8>>,
     deepen_not: Vec<Vec<u8>>,
@@ -1635,6 +1621,7 @@ fn do_fetch(
     let transfer = TransferOptions {
         uploadpack,
         include_tag: tags == TagSetting::Default && autotags,
+        from_promisor: *filter != Filter::None,
         depth: fx.depth,
         deepen_since: if fx.deepen { fx.args.deepen_since.clone() } else { None },
         deepen_not: if fx.deepen { fx.args.deepen_not.clone() } else { Vec::new() },
@@ -1753,6 +1740,82 @@ fn do_fetch(
     }
     fh.close();
     Ok(retcode)
+}
+
+/// Whether a remote is a promisor remote here, and the filter spec it records.
+fn promisor_config(config: &Config, name: &[u8]) -> Result<(bool, Option<Vec<u8>>)> {
+    let mut promisor = false;
+    let mut filter = None;
+    for entry in config.entries() {
+        let Some((Some(section), sub)) = split_key(&entry.key, "remote") else { continue };
+        if section != name {
+            continue;
+        }
+        if sub == b"promisor" {
+            promisor = entry.flag()?;
+        } else if sub == b"partialclonefilter" {
+            filter = entry.value.clone();
+        }
+    }
+    Ok((promisor, filter))
+}
+
+/// Upstream `fetch_one_setup_partial`: registers a new partial clone for an explicit
+/// filter, or inherits the filter a promisor remote records.
+fn fetch_one_setup_partial(
+    environment: &Environment,
+    repository: &Repository,
+    remote: &remote::Remote,
+    requested: &Filter,
+    no_filter: bool,
+) -> Result<Filter> {
+    if no_filter {
+        return Ok(Filter::None);
+    }
+    if *requested != Filter::None {
+        partial_clone_register(environment, repository, &remote.name, requested)?;
+        return Ok(requested.clone());
+    }
+    let (promisor, spec) = promisor_config(&repository.config, &remote.name)?;
+    if promisor
+        && let Some(spec) = spec
+        && let Ok(parsed) = Filter::parse(&spec)
+    {
+        return Ok(parsed);
+    }
+    Ok(Filter::None)
+}
+
+/// Upstream `partial_clone_register`: makes the remote a promisor remote and records the
+/// filter spec as the default for later fetches.
+fn partial_clone_register(
+    environment: &Environment,
+    repository: &Repository,
+    remote_name: &[u8],
+    filter: &Filter,
+) -> Result<()> {
+    let (promisor, existing) = promisor_config(&repository.config, remote_name)?;
+    if promisor && existing.is_some() {
+        return Ok(());
+    }
+    if repository.config.integer("core.repositoryformatversion")?.unwrap_or(0) < 1 {
+        remote::set_config(
+            environment,
+            repository,
+            b"core.repositoryformatversion",
+            Some(b"1"),
+            Pattern::Any,
+        )?;
+    }
+    if !promisor {
+        let key = [b"remote." as &[u8], remote_name, b".promisor"].concat();
+        remote::set_config(environment, repository, &key, Some(b"true"), Pattern::Any)?;
+    }
+    let key = [b"remote." as &[u8], remote_name, b".partialCloneFilter"].concat();
+    if let Some(spec) = filter.spec() {
+        remote::set_config(environment, repository, &key, Some(&spec), Pattern::Any)?;
+    }
+    Ok(())
 }
 
 fn deref_commit(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {
@@ -2115,6 +2178,7 @@ fn transfer_refs(
     args.filter = options.filter.clone();
     args.negotiation_restrict_tips = options.negotiation_restrict_tips.clone();
     args.negotiation_include_tips = options.negotiation_include_tips.clone();
+    args.from_promisor = options.from_promisor;
     let environment = fx.environment;
     let repository = fx.repository;
     let directory = fx.directory;
@@ -2178,8 +2242,17 @@ fn fetch_and_consume_refs(
         "consume_refs",
         Some(RepositoryId::of(fx.repository)),
     ));
-    let result =
-        store_updated_refs(fx, display, false, url, ref_map, fetch_head, display_array, transaction);
+    let result = store_updated_refs(
+        fx,
+        display,
+        false,
+        url,
+        ref_map,
+        fetch_head,
+        display_array,
+        transaction,
+        transfer.from_promisor,
+    );
     trace2::region_leave(&Region::new(
         "fetch",
         "consume_refs",
@@ -2188,6 +2261,7 @@ fn fetch_and_consume_refs(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn store_updated_refs(
     fx: &mut Fetching<'_>,
@@ -2198,6 +2272,7 @@ fn store_updated_refs(
     fetch_head: &mut FetchHead,
     display_array: &mut Vec<DisplayInfo>,
     transaction: &mut Option<Transaction<'_>>,
+    from_promisor: bool,
 ) -> Result<bool> {
     let mut rc = false;
     if !connectivity_checked {
@@ -2208,7 +2283,7 @@ fn store_updated_refs(
             fx.environment,
             fx.directory,
             &roots,
-            &connectivity::Options::default(),
+            &connectivity::Options { allow_promisor: from_promisor, ..connectivity::Options::default() },
         )?;
         if !connected {
             let _ = fx
@@ -2353,7 +2428,7 @@ fn update_local_ref(
         && !old_local.is_null()
         && branch_checked_out(fx.repository, local_name)?.is_some()
     {
-        display_array.push(DisplayInfo::new(
+        let mut info = DisplayInfo::new(
             b'!',
             b'!',
             b"[rejected]",
@@ -2363,13 +2438,15 @@ fn update_local_ref(
             &remote_ref.name,
             old_local,
             new_oid,
-        ));
+        );
+        info.failed = true;
+        display_array.push(info);
         return Ok(true);
     }
     if !old_local.is_null() && local_name.starts_with(b"refs/tags/") {
         if fx.args.force || ref_force {
             let r = s_update_ref(fx, transaction, "updating tag", local_name, new_oid, None)?;
-            display_array.push(DisplayInfo::new(
+            let mut info = DisplayInfo::new(
                 b't',
                 b'!',
                 b"[tag update]",
@@ -2379,10 +2456,12 @@ fn update_local_ref(
                 &remote_ref.name,
                 old_local,
                 new_oid,
-            ));
+            );
+            info.failed = r;
+            display_array.push(info);
             return Ok(r);
         }
-        display_array.push(DisplayInfo::new(
+        let mut info = DisplayInfo::new(
             b'!',
             b'!',
             b"[rejected]",
@@ -2392,7 +2471,9 @@ fn update_local_ref(
             &remote_ref.name,
             old_local,
             new_oid,
-        ));
+        );
+        info.failed = true;
+        display_array.push(info);
         return Ok(true);
     }
     let current = deref_commit(fx.odb, &old_local)?;
@@ -2406,7 +2487,7 @@ fn update_local_ref(
             ("storing ref", b"[new ref]")
         };
         let r = s_update_ref(fx, transaction, msg, local_name, new_oid, None)?;
-        display_array.push(DisplayInfo::new(
+        let mut info = DisplayInfo::new(
             b'*',
             b'!',
             what,
@@ -2416,7 +2497,9 @@ fn update_local_ref(
             &remote_ref.name,
             old_local,
             new_oid,
-        ));
+        );
+        info.failed = r;
+        display_array.push(info);
         return Ok(r);
     };
     let fast_forward = if fx.show_forced_updates {
@@ -2433,7 +2516,7 @@ fn update_local_ref(
         quickref.extend_from_slice(b"..");
         quickref.extend_from_slice(&abbreviate(fx, &new_oid));
         let r = s_update_ref(fx, transaction, "fast-forward", local_name, new_oid, Some(old_local))?;
-        display_array.push(DisplayInfo::new(
+        let mut info = DisplayInfo::new(
             b' ',
             b'!',
             &quickref,
@@ -2443,14 +2526,16 @@ fn update_local_ref(
             &remote_ref.name,
             old_local,
             new_oid,
-        ));
+        );
+        info.failed = r;
+        display_array.push(info);
         Ok(r)
     } else if fx.args.force || ref_force {
         let mut quickref = abbreviate(fx, &current);
         quickref.extend_from_slice(b"...");
         quickref.extend_from_slice(&abbreviate(fx, &new_oid));
         let r = s_update_ref(fx, transaction, "forced-update", local_name, new_oid, Some(old_local))?;
-        display_array.push(DisplayInfo::new(
+        let mut info = DisplayInfo::new(
             b'+',
             b'!',
             &quickref,
@@ -2460,10 +2545,12 @@ fn update_local_ref(
             &remote_ref.name,
             old_local,
             new_oid,
-        ));
+        );
+        info.failed = r;
+        display_array.push(info);
         Ok(r)
     } else {
-        display_array.push(DisplayInfo::new(
+        let mut info = DisplayInfo::new(
             b'!',
             b'!',
             b"[rejected]",
@@ -2473,7 +2560,9 @@ fn update_local_ref(
             &remote_ref.name,
             old_local,
             new_oid,
-        ));
+        );
+        info.failed = true;
+        display_array.push(info);
         Ok(true)
     }
 }

@@ -312,7 +312,7 @@ pub fn assign_shallow_commits_to_refs(
     }
     info.theirs = kept_theirs;
 
-    let mut walk = crate::revwalk::Walk::new(odb, repository, environment, directory);
+    let temporary: HashSet<Oid> = info.shallow.iter().copied().collect();
     let mut kept_ours = Vec::new();
     for &index in &info.ours {
         let oid = info.shallow[index];
@@ -323,8 +323,20 @@ pub fn assign_shallow_commits_to_refs(
         let mut reached = false;
         if let Some(commit) = commit_of(odb, &oid)? {
             for local in &local_roots {
-                if walk.is_ancestor(commit, *local)? {
-                    reached = true;
+                let mut stack = vec![*local];
+                let mut seen: HashSet<Oid> = HashSet::new();
+                while let Some(part) = stack.pop() {
+                    if part == commit {
+                        reached = true;
+                        break;
+                    }
+                    if !seen.insert(part) || temporary.contains(&part) {
+                        continue;
+                    }
+                    let Some(parents) = parents_of(odb, &grafts, &part)? else { continue };
+                    stack.extend(parents);
+                }
+                if reached {
                     break;
                 }
             }

@@ -1424,6 +1424,11 @@ impl Client<'_> {
         let mut seen_ack = false;
         let mut state = 0u8;
         let mut self_contained = false;
+        let trace_repo =
+            crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
+        let v2_region = crate::trace2::Region::new("fetch-pack", "negotiation_v2", trace_repo);
+        let mut negotiation_started = false;
+        let mut negotiation_round: i64 = 0;
         loop {
             match state {
                 0 => {
@@ -1442,6 +1447,17 @@ impl Client<'_> {
                     self.mark_tips(&mut negotiator)?;
                 }
                 1 => {
+                    if !negotiation_started {
+                        negotiation_started = true;
+                        crate::trace2::region_enter(&v2_region);
+                    }
+                    negotiation_round += 1;
+                    let round_message = negotiation_round.to_string();
+                    let round = crate::trace2::Region {
+                        message: Some(round_message.as_bytes()),
+                        ..crate::trace2::Region::new("negotiation_v2", "round", trace_repo)
+                    };
+                    crate::trace2::region_enter(&round);
                     let done_sent = self.send_fetch_request(
                         reader,
                         &mut negotiator,
@@ -1451,7 +1467,12 @@ impl Client<'_> {
                         &mut in_vain,
                         seen_ack,
                     )?;
-                    state = if done_sent { 3 } else { 2 };
+                    if done_sent {
+                        crate::trace2::region_leave(&round);
+                        state = 3;
+                    } else {
+                        state = 2;
+                    }
                 }
                 2 => {
                     process_section_header(reader, b"acknowledgments", false)?;
@@ -1463,9 +1484,26 @@ impl Client<'_> {
                             common_order.push(oid);
                         }
                     }
+                    let round_message = negotiation_round.to_string();
+                    let round = crate::trace2::Region {
+                        message: Some(round_message.as_bytes()),
+                        ..crate::trace2::Region::new("negotiation_v2", "round", trace_repo)
+                    };
+                    crate::trace2::region_leave(&round);
                     state = if received_ready { 3 } else { 1 };
                 }
                 3 => {
+                    if negotiation_started {
+                        crate::trace2::region_leave(&v2_region);
+                        if let Some(id) = trace_repo {
+                            crate::trace2::data_integer(
+                                "negotiation_v2",
+                                Some(id),
+                                "total_rounds",
+                                negotiation_round,
+                            );
+                        }
+                    }
                     if process_section_header(reader, b"shallow-info", true)? {
                         self.receive_shallow_info(reader, &mut negotiator)?;
                     }
@@ -1607,6 +1645,10 @@ impl Client<'_> {
         }
         let haves_added = self.add_haves(negotiator, &mut request, haves_to_send);
         *in_vain += haves_added;
+        if let Some(id) = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository)) {
+            crate::trace2::data_integer("negotiation_v2", Some(id), "haves_added", haves_added);
+            crate::trace2::data_integer("negotiation_v2", Some(id), "in_vain", *in_vain);
+        }
         let done_sent = if haves_added == 0 || (seen_ack && *in_vain >= MAX_IN_VAIN) {
             push_line(&mut request, b"done");
             true

@@ -813,7 +813,7 @@ fn config_file(repository: &Repository) -> std::path::PathBuf {
     repository.common_dir.join("config")
 }
 
-fn set_config(
+pub(crate) fn set_config(
     environment: &Environment,
     repository: &Repository,
     key: &[u8],

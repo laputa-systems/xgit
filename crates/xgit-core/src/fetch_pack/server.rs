@@ -872,7 +872,7 @@ impl V0 {
             return Ok(());
         }
         let depth = if self.deepen_relative {
-            match current_shallow_depth(&self.service, &self.wants, &self.shallow_file)? {
+            match current_shallow_depth(&self.service, &self.wants, &self.client_shallows, &self.shallow_file)? {
                 Some(current) => depth.saturating_add(current),
                 None => {
                     let interior = HashSet::new();
@@ -1369,9 +1369,15 @@ fn shallow_by_rev_list(
     Ok((borders, included))
 }
 
-/// The shallow depth at which `server_shallow` first cuts the history of `heads`, in
-/// commits from a head, or `None` when no head reaches one.
-fn current_shallow_depth(service: &Service, heads: &[Oid], server_shallow: &BTreeSet<Oid>) -> Result<Option<i64>> {
+/// The shallow depth at which the client's shallow points first cut the history of `heads`,
+/// in commits from a head, or `None` when no head reaches one. Upstream `get_shallows_depth`.
+fn current_shallow_depth(
+    service: &Service,
+    heads: &[Oid],
+    client_shallows: &[Oid],
+    server_shallow: &BTreeSet<Oid>,
+) -> Result<Option<i64>> {
+    let client_set: HashSet<Oid> = client_shallows.iter().copied().collect();
     let mut best: std::collections::HashMap<Oid, i64> = std::collections::HashMap::new();
     let mut stack: Vec<Oid> = Vec::new();
     for head in heads {
@@ -1383,10 +1389,10 @@ fn current_shallow_depth(service: &Service, heads: &[Oid], server_shallow: &BTre
     let mut found: Option<i64> = None;
     while let Some(commit) = stack.pop() {
         let depth = best[&commit];
+        if client_set.contains(&commit) && found.is_none_or(|current| depth < current) {
+            found = Some(depth);
+        }
         if server_shallow.contains(&commit) {
-            if found.is_none_or(|current| depth < current) {
-                found = Some(depth);
-            }
             continue;
         }
         let Some((parents, _)) = commit_parents(service, &commit)? else { continue };
@@ -1947,7 +1953,7 @@ impl V2 {
             packet_line(out, b"shallow-info");
             if depth > 0 {
                 let depth = if deepen_relative {
-                    match current_shallow_depth(&self.service, wants, &server_shallow)? {
+                    match current_shallow_depth(&self.service, wants, client_shallows, &server_shallow)? {
                         Some(current) => depth.saturating_add(current),
                         None => 0,
                     }
