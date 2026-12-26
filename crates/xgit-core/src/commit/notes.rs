@@ -122,6 +122,56 @@ fn find_note(leaves: &BTreeMap<Vec<u8>, (Mode, Oid)>, oid: &Oid) -> Option<(Vec<
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RewriteMode {
+    Overwrite,
+    Ignore,
+    Concatenate,
+    CatSortUniq,
+}
+
+fn parse_rewrite_mode(value: &[u8]) -> Option<RewriteMode> {
+    match value.to_ascii_lowercase().as_slice() {
+        b"overwrite" => Some(RewriteMode::Overwrite),
+        b"ignore" => Some(RewriteMode::Ignore),
+        b"concatenate" => Some(RewriteMode::Concatenate),
+        b"cat_sort_uniq" => Some(RewriteMode::CatSortUniq),
+        _ => None,
+    }
+}
+
+fn combine_concatenate(existing: &[u8], new: &[u8]) -> Vec<u8> {
+    if new.is_empty() {
+        return existing.to_vec();
+    }
+    if existing.is_empty() {
+        return new.to_vec();
+    }
+    let mut out = existing.to_vec();
+    if out.last() == Some(&b'\n') {
+        out.pop();
+    }
+    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(new);
+    out
+}
+
+fn combine_cat_sort_uniq(existing: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut lines: Vec<&[u8]> = existing
+        .split(|&byte| byte == b'\n')
+        .chain(new.split(|&byte| byte == b'\n'))
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rewrite_ref(
     repository: &Repository,
@@ -132,6 +182,7 @@ fn rewrite_ref(
     name: &[u8],
     from: &Oid,
     to: &Oid,
+    mode: RewriteMode,
 ) -> Result<()> {
     let Resolution::Found { oid: branch, .. } = refs.resolve(name)? else { return Ok(()) };
     let Some((_, object)) = odb.read_peeled(&branch, ObjectKind::Commit).map_err(read_error)? else {
@@ -141,21 +192,48 @@ fn rewrite_ref(
     let mut leaves = BTreeMap::new();
     let mut prefix = Vec::new();
     read_leaves(odb, &notes_commit.tree, &mut prefix, &mut leaves)?;
-    let Some((old_path, old_blob)) = find_note(&leaves, from) else { return Ok(()) };
-    let Some(blob) = odb.read(&old_blob).map_err(read_error)? else { return Ok(()) };
-    let new_path = note_path_for(&old_path, to.to_string().as_bytes());
-    let data = if let Some((_, existing)) = leaves.get(&new_path) {
-        let existing_data = odb.read(existing).map_err(read_error)?.map_or_else(Vec::new, |object| object.data);
-        if existing_data.is_empty() {
-            blob.data
-        } else {
-            [existing_data.as_slice(), b"\n", blob.data.as_slice()].concat()
-        }
-    } else {
-        blob.data
+    let old_note = find_note(&leaves, from);
+    let new_path = old_note
+        .as_ref()
+        .map(|(old_path, _)| note_path_for(old_path, to.to_string().as_bytes()))
+        .unwrap_or_else(|| to.to_string().into_bytes());
+    let existing = leaves.get(&new_path).map(|(_, oid)| *oid);
+    let old_blob = match &old_note {
+        Some((_, oid)) => odb.read(oid).map_err(read_error)?,
+        None => None,
     };
-    let new_blob = writer.write(ObjectKind::Blob, &data, || Error::Status(1))?;
-    leaves.insert(new_path, (Mode::FILE, new_blob));
+    let new_data = match (&old_blob, existing) {
+        (Some(blob), Some(existing_oid)) => {
+            let existing_data = odb
+                .read(&existing_oid)
+                .map_err(read_error)?
+                .map_or_else(Vec::new, |object| object.data);
+            let combined = match mode {
+                RewriteMode::Ignore => None,
+                RewriteMode::Overwrite => Some(blob.data.clone()),
+                RewriteMode::Concatenate => Some(combine_concatenate(&existing_data, &blob.data)),
+                RewriteMode::CatSortUniq => Some(combine_cat_sort_uniq(&existing_data, &blob.data)),
+            };
+            match combined {
+                Some(data) => Some(data),
+                None => return Ok(()),
+            }
+        }
+        (Some(blob), None) => Some(blob.data.clone()),
+        (None, Some(_)) => {
+            if mode == RewriteMode::Overwrite {
+                leaves.remove(&new_path);
+                None
+            } else {
+                return Ok(());
+            }
+        }
+        (None, None) => return Ok(()),
+    };
+    if let Some(data) = new_data {
+        let new_blob = writer.write(ObjectKind::Blob, &data, || Error::Status(1))?;
+        leaves.insert(new_path, (Mode::FILE, new_blob));
+    }
     let entries: Vec<(&[u8], Oid)> = leaves.iter().map(|(path, (_, oid))| (path.as_slice(), *oid)).collect();
     let tree_oid = build_tree(writer, &entries)?;
     let settings = IdentSettings::from_config(&repository.config)?;
@@ -197,8 +275,20 @@ pub fn copy_notes_rewrite(
     to: &Oid,
 ) -> Result<()> {
     let mut enabled = true;
+    let mut mode = RewriteMode::Concatenate;
+    let mut mode_from_env = false;
     let mut refs_wanted: Vec<Vec<u8>> = Vec::new();
     let mut refs_from_env = false;
+    if let Some(value) = environment.get("GIT_NOTES_REWRITE_MODE") {
+        mode_from_env = true;
+        match parse_rewrite_mode(value.as_bytes()) {
+            Some(parsed) => mode = parsed,
+            None => {
+                let text = [b"error: Bad GIT_NOTES_REWRITE_MODE value: '".as_slice(), value.as_bytes(), b"'\n"].concat();
+                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &text);
+            }
+        }
+    }
     if let Some(value) = environment.get("GIT_NOTES_REWRITE_REF") {
         refs_from_env = true;
         let mut rest = value.as_bytes();
@@ -226,21 +316,22 @@ pub fn copy_notes_rewrite(
             } else {
                 warning(&[b"Refusing to rewrite notes in ".as_slice(), &value, b" (outside of refs/notes/)"].concat());
             }
-        } else if entry.key == b"notes.rewritemode"
-            && let Some(value) = entry.value.as_deref()
-            && !matches!(
-                value.to_ascii_lowercase().as_slice(),
-                b"overwrite" | b"ignore" | b"concatenate" | b"cat_sort_uniq"
-            )
-        {
-            let _ = Error::failed("bad notes.rewriteMode value");
+        } else if !mode_from_env && entry.key == b"notes.rewritemode" {
+            let value = entry.string()?.to_vec();
+            match parse_rewrite_mode(&value) {
+                Some(parsed) => mode = parsed,
+                None => {
+                    let text = [b"error: Bad notes.rewriteMode value: '".as_slice(), &value, b"'\n"].concat();
+                    let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &text);
+                }
+            }
         }
     }
     if !enabled || refs_wanted.is_empty() {
         return Ok(());
     }
     for name in refs_wanted {
-        rewrite_ref(repository, environment, refs, odb, writer, &name, from, to)?;
+        rewrite_ref(repository, environment, refs, odb, writer, &name, from, to, mode)?;
     }
     Ok(())
 }
