@@ -40,7 +40,7 @@ const LOCAL_REPO_ENV: [&str; 15] = [
     "GIT_COMMON_DIR",
 ];
 
-pub(super) fn ref_is_hidden(refname: &[u8], refname_full: &[u8], rules: &[Vec<u8>]) -> bool {
+pub(super) fn ref_is_hidden(refname: Option<&[u8]>, refname_full: &[u8], rules: &[Vec<u8>]) -> bool {
     for rule in rules.iter().rev() {
         let (negated, rule) = match rule.strip_prefix(b"!") {
             Some(rest) => (true, rest),
@@ -50,7 +50,8 @@ pub(super) fn ref_is_hidden(refname: &[u8], refname_full: &[u8], rules: &[Vec<u8
             Some(rest) => (true, rest),
             None => (false, rule),
         };
-        let subject = if full { refname_full } else { refname };
+        let subject = if full { Some(refname_full) } else { refname };
+        let Some(subject) = subject else { continue };
         if let Some(rest) = subject.strip_prefix(rule)
             && (rest.is_empty() || rest[0] == b'/')
         {
@@ -110,6 +111,7 @@ pub(super) fn write_head_info(
     entered_directory: &Path,
     hash: HashKind,
     settings: &Settings,
+    namespace: &super::namespace::Namespace,
     session_id: Option<&[u8]>,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
@@ -118,11 +120,23 @@ pub(super) fn write_head_info(
     let mut seen = std::collections::HashSet::new();
     let mut sent_capabilities = false;
     for reference in refs.list(b"refs/")? {
-        if ref_is_hidden(&reference.name, &reference.name, &settings.hidden_refs) {
+        let path = namespace.strip(&reference.name);
+        if ref_is_hidden(path, &reference.name, &settings.hidden_refs) {
             continue;
         }
-        seen.insert(reference.oid);
-        show_ref(out, &reference.name, &reference.oid, &caps, &mut sent_capabilities)?;
+        let advertised = match path {
+            None => {
+                if !seen.insert(reference.oid) {
+                    continue;
+                }
+                b".have".as_slice()
+            }
+            Some(logical) => {
+                seen.insert(reference.oid);
+                logical
+            }
+        };
+        show_ref(out, advertised, &reference.oid, &caps, &mut sent_capabilities)?;
     }
     for oid in alternate_have_oids(repository, odb, config, environment, entered_directory, hash, err)? {
         if seen.insert(oid) {

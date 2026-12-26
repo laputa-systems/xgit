@@ -140,7 +140,7 @@ fn next_line(input: &mut File) -> Result<Option<Vec<u8>>> {
             Ok(Some(data))
         }
         Ok(pktline::Packet::Flush | pktline::Packet::Delim | pktline::Packet::ResponseEnd) => Ok(None),
-        Err(pktline::ReadError::Closed) => Ok(None),
+        Err(pktline::ReadError::Closed) => Err(Error::fatal("the remote end hung up unexpectedly")),
         Err(error) => Err(Error::fatal(error.message())),
     }
 }
