@@ -537,3 +537,7 @@ crates/xgit-core/src/notes/rewrite.rs	git	notes-utils.c notes.c	GPL-2.0-only
 crates/xgit-core/src/notes/merge.rs	git	notes-merge.c notes-merge.h	GPL-2.0-only
 crates/xgit-core/src/notes/tests.rs	git	notes.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only
+crates/xgit-cli/src/commands/upload_pack.rs	git	builtin/upload-pack.c	GPL-2.0-only
+crates/xgit-core/src/serve.rs	git	serve.c ls-refs.c protocol-caps.c	GPL-2.0-only
+crates/xgit-core/src/upload_pack.rs	git	upload-pack.c	GPL-2.0-only
+crates/xgit-core/src/upload_pack/pack.rs	git	upload-pack.c builtin/pack-objects.c	GPL-2.0-only

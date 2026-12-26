@@ -90,6 +90,7 @@ mod update_server_info;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
+mod upload_pack;
 mod upload_archive_writer;
 mod var;
 mod url_parse;
@@ -189,6 +190,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),
+    ("upload-pack", upload_pack::run),
     ("upload-archive--writer", upload_archive_writer::run),
     ("var", var::run),
     ("url-parse", url_parse::run),

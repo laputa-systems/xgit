@@ -1,7 +1,7 @@
 //! Commits whose parents are not the ones they name, because the history was cut there.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::environment::Environment;
 use crate::error::message;
-use crate::odb::Commit;
+use crate::odb::{Commit, Odb};
 use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::{Error, Result};
@@ -81,4 +81,247 @@ fn read(path: &Path, hash: HashKind) -> Result<HashSet<Oid>> {
             id.ok_or_else(|| Error::Fatal(message([&"bad shallow line: " as _, &line as _])))
         })
         .collect()
+}
+
+/// Where the repository's shallow file is, or `None` when no file may cut history.
+/// Upstream `git_path_shallow` after `setup_git_directory` applies `GIT_SHALLOW_FILE`.
+pub fn shallow_path(repository: &Repository, environment: &Environment, directory: &Path) -> Option<PathBuf> {
+    match environment.get("GIT_SHALLOW_FILE") {
+        Some(path) if path == OsStr::new("") => None,
+        Some(path) => Some(directory.join(path)),
+        None => Some(repository.common_dir.join("shallow")),
+    }
+}
+
+/// The shallow boundaries of the served repository and whether its shallow file exists.
+/// Upstream `is_repository_shallow`: a file that opens is a shallow repository even when empty.
+pub fn repository_shallows(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    hash: HashKind,
+) -> Result<(bool, BTreeSet<Oid>)> {
+    let Some(path) = shallow_path(repository, environment, directory) else {
+        return Ok((false, BTreeSet::new()));
+    };
+    match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            let text = fs::read(&path).map_err(|error| Error::io("cannot read", &path, &error))?;
+            Ok((true, parse_ends(&text, hash)?))
+        }
+        Ok(_) => Ok((false, BTreeSet::new())),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok((false, BTreeSet::new()))
+        }
+        Err(error) => Err(Error::io("cannot read", &path, &error)),
+    }
+}
+
+fn parse_ends(text: &[u8], hash: HashKind) -> Result<BTreeSet<Oid>> {
+    text.split_inclusive(|byte| *byte == b'\n')
+        .flat_map(|line| line.chunks(LINE))
+        .map(|line| {
+            let id = line.get(..hash.hex_len()).and_then(|hex| Oid::from_hex(hash, hex));
+            id.ok_or_else(|| Error::Fatal(message([&"bad shallow line: " as _, &line as _])))
+        })
+        .collect()
+}
+
+fn commit_parents(odb: &Odb, oid: &Oid, cut: &BTreeSet<Oid>) -> Result<Vec<Oid>> {
+    if cut.contains(oid) {
+        return Ok(Vec::new());
+    }
+    let object = match odb.read(oid) {
+        Ok(Some(object)) if object.kind == crate::object::ObjectKind::Commit => object,
+        Ok(_) | Err(crate::odb::ReadError::Corrupt(_)) => {
+            return Err(Error::Fatal(format!("unable to parse commit {oid}").into_bytes()));
+        }
+        Err(crate::odb::ReadError::Failed(error)) => return Err(error),
+    };
+    Ok(crate::commit_object::Headers::parse(oid, &object.data)?.parents)
+}
+
+fn deref_commit(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {
+    let Some((target, object)) = odb.peel_tags(oid).map_err(Error::from)? else { return Ok(None) };
+    Ok((object.kind == crate::object::ObjectKind::Commit).then_some(target))
+}
+
+/// What a depth walk found: border commits marked shallow, and every other reachable commit,
+/// marked not shallow. Upstream `get_shallow_commits` with its `SHALLOW` and `NOT_SHALLOW`.
+pub struct ShallowWalk {
+    pub borders: Vec<Oid>,
+    pub interior: HashSet<Oid>,
+}
+
+/// Commits at `depth` from `heads`, stopping at repository shallow boundaries.
+pub fn depth_walk(
+    odb: &Odb,
+    registered_cuts: &BTreeSet<Oid>,
+    repository_is_shallow: bool,
+    heads: &[Oid],
+    depth: i64,
+) -> Result<ShallowWalk> {
+    let mut borders = Vec::new();
+    let mut border_set = HashSet::new();
+    let mut interior = HashSet::new();
+    let mut best: std::collections::HashMap<Oid, i64> = std::collections::HashMap::new();
+    let mut stack: Vec<Oid> = Vec::new();
+    let mut commit: Option<Oid> = None;
+    let mut cur_depth: i64 = 0;
+    let mut head_at = 0usize;
+    loop {
+        if commit.is_none() {
+            if head_at < heads.len() {
+                let head = heads[head_at];
+                head_at += 1;
+                let Some(commit_oid) = deref_commit(odb, &head)? else { continue };
+                best.insert(commit_oid, 0);
+                commit = Some(commit_oid);
+                cur_depth = 0;
+            } else if let Some(next) = stack.pop() {
+                cur_depth = best[&next];
+                commit = Some(next);
+            } else {
+                break;
+            }
+        }
+        let Some(oid) = commit.take() else { break };
+        cur_depth += 1;
+        let is_boundary = (depth != INFINITE_DEPTH && cur_depth >= depth)
+            || (repository_is_shallow && registered_cuts.contains(&oid) && repository_boundary(odb, &oid)?);
+        if is_boundary {
+            if border_set.insert(oid) {
+                borders.push(oid);
+            }
+            continue;
+        }
+        interior.insert(oid);
+        let parents = commit_parents(odb, &oid, registered_cuts)?;
+        let mut next_commit: Option<Oid> = None;
+        for (position, parent) in parents.iter().enumerate() {
+            match best.get(parent).copied() {
+                Some(known) => {
+                    if cur_depth >= known {
+                        continue;
+                    }
+                    best.insert(*parent, cur_depth);
+                }
+                None => {
+                    best.insert(*parent, cur_depth);
+                }
+            }
+            if position + 1 < parents.len() {
+                stack.push(*parent);
+            } else {
+                next_commit = Some(*parent);
+            }
+        }
+        if let Some(next) = next_commit {
+            cur_depth = best[&next];
+            commit = Some(next);
+        }
+    }
+    Ok(ShallowWalk { borders, interior })
+}
+
+fn repository_boundary(odb: &Odb, oid: &Oid) -> Result<bool> {
+    let object = match odb.read(oid) {
+        Ok(Some(object)) if object.kind == crate::object::ObjectKind::Commit => object,
+        Ok(_) => return Ok(false),
+        Err(crate::odb::ReadError::Corrupt(_)) => return Ok(false),
+        Err(crate::odb::ReadError::Failed(error)) => return Err(error),
+    };
+    let headers = crate::commit_object::Headers::parse(oid, &object.data)?;
+    Ok(headers.parents.is_empty())
+}
+
+/// The shallow depth a client's current shallow commits sit at, or 0 when none is under them.
+/// Upstream `get_shallows_depth`, for `deepen-relative`.
+pub fn shallows_depth(
+    odb: &Odb,
+    registered_cuts: &BTreeSet<Oid>,
+    repository_is_shallow: bool,
+    heads: &[Oid],
+    shallows: &[Oid],
+) -> Result<i64> {
+    let mut best: std::collections::HashMap<Oid, i64> = std::collections::HashMap::new();
+    let mut stack: Vec<Oid> = Vec::new();
+    let mut commit: Option<Oid> = None;
+    let mut cur_depth: i64 = 0;
+    let mut head_at = 0usize;
+    let mut result: i64 = 0;
+    loop {
+        if commit.is_none() {
+            if head_at < heads.len() {
+                let head = heads[head_at];
+                head_at += 1;
+                let Some(commit_oid) = deref_commit(odb, &head)? else { continue };
+                best.insert(commit_oid, 0);
+                commit = Some(commit_oid);
+                cur_depth = 0;
+            } else if let Some(next) = stack.pop() {
+                cur_depth = best[&next];
+                commit = Some(next);
+            } else {
+                break;
+            }
+        }
+        let Some(oid) = commit.take() else { break };
+        cur_depth += 1;
+        if shallows.contains(&oid) && (result == 0 || cur_depth < result) {
+            result = cur_depth;
+        }
+        if repository_is_shallow && registered_cuts.contains(&oid) && repository_boundary(odb, &oid)? {
+            continue;
+        }
+        let parents = commit_parents(odb, &oid, registered_cuts)?;
+        let mut next_commit: Option<Oid> = None;
+        for (position, parent) in parents.iter().enumerate() {
+            match best.get(parent).copied() {
+                Some(known) => {
+                    if cur_depth >= known {
+                        continue;
+                    }
+                    best.insert(*parent, cur_depth);
+                }
+                None => {
+                    best.insert(*parent, cur_depth);
+                }
+            }
+            if position + 1 < parents.len() {
+                stack.push(*parent);
+            } else {
+                next_commit = Some(*parent);
+            }
+        }
+        if let Some(next) = next_commit {
+            cur_depth = best[&next];
+            commit = Some(next);
+        }
+    }
+    Ok(result)
+}
+
+const INFINITE_DEPTH: i64 = 0x7fffffff;
+
+/// Upstream `get_shallow_commits`: depth borders, first extending `depth` by the depth of the
+/// client's shallow commits when `deepen_relative` is set.
+pub fn shallow_commits(
+    odb: &Odb,
+    registered_cuts: &BTreeSet<Oid>,
+    repository_is_shallow: bool,
+    heads: &[Oid],
+    shallows: &[Oid],
+    deepen_relative: bool,
+    depth: i64,
+) -> Result<ShallowWalk> {
+    let mut depth = depth;
+    if deepen_relative {
+        let current = shallows_depth(odb, registered_cuts, repository_is_shallow, heads, shallows)?;
+        if current == 0 {
+            return Ok(ShallowWalk { borders: Vec::new(), interior: HashSet::new() });
+        }
+        depth += current;
+    }
+    depth_walk(odb, registered_cuts, repository_is_shallow, heads, depth)
 }
