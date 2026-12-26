@@ -50,6 +50,7 @@ mod mktree;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
+mod log;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
@@ -80,6 +81,7 @@ mod restore;
 mod rerere;
 mod send_pack;
 mod sh_i18n_envsubst;
+mod shell;
 mod show_branch;
 mod show_index;
 mod sparse_checkout;
@@ -155,6 +157,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
+    ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
@@ -185,6 +188,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("send-pack", send_pack::run),
     ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
+    ("shell", shell::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
