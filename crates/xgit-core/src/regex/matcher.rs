@@ -17,6 +17,11 @@ pub(super) enum Want {
     Longest,
 }
 
+pub(super) struct Found {
+    pub range: Range<usize>,
+    pub slots: Vec<Option<usize>>,
+}
+
 pub(super) fn search(
     program: &Program,
     flags: Flags,
@@ -24,8 +29,24 @@ pub(super) fn search(
     line_start: LineStart,
     want: Want,
 ) -> Result<Option<Range<usize>>> {
-    let run = Run { program, flags, text, line_start, want };
-    if program.slots > 0 { run.backtrack() } else { Ok(run.simulate()) }
+    let run = Run { program, flags, text, line_start, want, captures: false };
+    if program.back_references {
+        Ok(run.backtrack()?.map(|found| found.range))
+    } else {
+        Ok(run.simulate().map(|found| found.range))
+    }
+}
+
+/// The leftmost-longest match together with what every group matched. Slot `2*i` and `2*i+1`
+/// hold the start and end of group `i + 1`.
+pub(super) fn search_captures(
+    program: &Program,
+    flags: Flags,
+    text: &[u8],
+    line_start: LineStart,
+) -> Result<Option<Found>> {
+    let run = Run { program, flags, text, line_start, want: Want::Longest, captures: true };
+    if program.back_references { run.backtrack() } else { Ok(run.simulate()) }
 }
 
 struct Run<'r> {
@@ -34,12 +55,19 @@ struct Run<'r> {
     text: &'r [u8],
     line_start: LineStart,
     want: Want,
+    captures: bool,
+}
+
+struct SimThread {
+    step: usize,
+    start: usize,
+    slots: Option<Vec<Option<usize>>>,
 }
 
 /// Where the automaton can be at one position. Threads that started earlier come first, and
 /// only the first thread at a step matters.
 struct Threads {
-    list: Vec<(usize, usize)>,
+    list: Vec<SimThread>,
     /// For each step, one more than the last position it was reached at.
     reached: Vec<usize>,
 }
@@ -57,26 +85,37 @@ impl Run<'_> {
         char.is_some_and(|char| contains(&self.program.sets[set], char, self.flags))
     }
 
-    fn simulate(&self) -> Option<Range<usize>> {
+    fn found(&self, start: usize, at: usize, slots: &Option<Vec<Option<usize>>>) -> Found {
+        Found {
+            range: start..at,
+            slots: if self.captures {
+                slots.clone().unwrap_or_else(|| vec![None; self.program.slots])
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn simulate(&self) -> Option<Found> {
         let steps = self.program.steps.len();
         let threads = || Threads { list: Vec::new(), reached: vec![0; steps] };
         let (mut current, mut next) = (threads(), threads());
         let mut pending = Vec::new();
-        let mut best: Option<Range<usize>> = None;
+        let mut best: Option<Found> = None;
         let mut at = 0;
         loop {
             if best.is_none() {
-                self.follow(&mut current, &mut pending, 0, at, at);
+                self.follow(&mut current, &mut pending, 0, at, at, None);
             }
             let char = decode(&self.text[at..], self.flags.utf8);
             next.list.clear();
-            for &(step, start) in &current.list {
-                if best.as_ref().is_some_and(|best| best.start < start) {
+            for thread in &current.list {
+                if best.as_ref().is_some_and(|best| best.range.start < thread.start) {
                     break;
                 }
-                match self.program.steps[step] {
+                match self.program.steps[thread.step] {
                     Step::Match => {
-                        best = Some(start..at);
+                        best = Some(self.found(thread.start, at, &thread.slots));
                         if self.want == Want::Any {
                             return best;
                         }
@@ -85,7 +124,14 @@ impl Run<'_> {
                         if let Some((char, length)) = char
                             && self.contains(set, char)
                         {
-                            self.follow(&mut next, &mut pending, step + 1, start, at + length);
+                            self.follow(
+                                &mut next,
+                                &mut pending,
+                                thread.step + 1,
+                                thread.start,
+                                at + length,
+                                thread.slots.as_deref(),
+                            );
                         }
                     }
                     _ => {}
@@ -101,26 +147,46 @@ impl Run<'_> {
     }
 
     /// Adds a thread and everywhere it can go without taking a character.
-    fn follow(&self, threads: &mut Threads, pending: &mut Vec<usize>, step: usize, start: usize, at: usize) {
-        pending.push(step);
-        while let Some(step) = pending.pop() {
+    fn follow(
+        &self,
+        threads: &mut Threads,
+        pending: &mut Vec<(usize, Option<Vec<Option<usize>>>)>,
+        step: usize,
+        start: usize,
+        at: usize,
+        initial: Option<&[Option<usize>]>,
+    ) {
+        let slots = if self.captures { Some(initial.map_or_else(|| vec![None; self.program.slots], <[_]>::to_vec)) } else { None };
+        pending.push((step, slots));
+        while let Some((step, mut slots)) = pending.pop() {
             if threads.reached[step] == at + 1 {
                 continue;
             }
             threads.reached[step] = at + 1;
             match self.program.steps[step] {
-                Step::Set(_) | Step::Match => threads.list.push((step, start)),
-                Step::Split(first, second) => pending.extend([second, first]),
-                Step::Jump(target) => pending.push(target),
-                Step::LineStart if self.starts_line(at) => pending.push(step + 1),
-                Step::LineEnd if self.ends_line(at) => pending.push(step + 1),
+                Step::Set(_) | Step::Match => threads.list.push(SimThread { step, start, slots }),
+                Step::Split(first, second) => {
+                    pending.push((second, slots.clone()));
+                    pending.push((first, slots));
+                }
+                Step::Jump(target) => pending.push((target, slots)),
+                Step::LineStart if self.starts_line(at) => pending.push((step + 1, slots)),
+                Step::LineEnd if self.ends_line(at) => pending.push((step + 1, slots)),
                 Step::LineStart | Step::LineEnd => {}
-                Step::Save(_) | Step::Progress(_) | Step::Again(_) => pending.push(step + 1),
+                Step::Save(slot) => {
+                    if let Some(slots) = slots.as_mut()
+                        && slot < slots.len()
+                    {
+                        slots[slot] = Some(at);
+                    }
+                    pending.push((step + 1, slots));
+                }
+                Step::Progress(_) | Step::Again(_) => pending.push((step + 1, slots)),
             }
         }
     }
 
-    fn backtrack(&self) -> Result<Option<Range<usize>>> {
+    fn backtrack(&self) -> Result<Option<Found>> {
         enum Undo {
             Goto(usize, usize),
             Restore(usize, Option<usize>),
@@ -130,7 +196,7 @@ impl Run<'_> {
         loop {
             let mut slots = vec![None; self.program.slots];
             let mut stack = vec![Undo::Goto(0, start)];
-            let mut longest = None;
+            let mut longest: Option<Found> = None;
             while let Some(undo) = stack.pop() {
                 let (mut step, mut at) = match undo {
                     Undo::Goto(step, at) => (step, at),
@@ -180,10 +246,16 @@ impl Run<'_> {
                             None => false,
                         },
                         Step::Match => {
+                            let found = Found {
+                                range: start..at,
+                                slots: if self.captures { slots.clone() } else { Vec::new() },
+                            };
                             if self.want == Want::Any {
-                                return Ok(Some(start..at));
+                                return Ok(Some(found));
                             }
-                            longest = longest.max(Some(at));
+                            if longest.as_ref().is_none_or(|best| at > best.range.end) {
+                                longest = Some(found);
+                            }
                             false
                         }
                     };
@@ -193,8 +265,8 @@ impl Run<'_> {
                     step += 1;
                 }
             }
-            if let Some(end) = longest {
-                return Ok(Some(start..end));
+            if let Some(found) = longest {
+                return Ok(Some(found));
             }
             match decode(&self.text[start..], self.flags.utf8) {
                 Some((_, length)) => start += length,
@@ -203,7 +275,7 @@ impl Run<'_> {
         }
     }
 
-    /// Where the text of a group ends when it stands at `at` once more.
+/// Where the text of a group ends when it stands at `at` once more.
     fn again(&self, begin: Option<usize>, end: Option<usize>, at: usize) -> Option<usize> {
         let mut wanted = self.text.get(begin?..end?)?;
         let mut found = &self.text[at..];

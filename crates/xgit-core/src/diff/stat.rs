@@ -6,6 +6,7 @@ use crate::xdiff;
 
 use super::format::pprint_rename;
 use super::patch::side_bytes;
+use crate::odb::Odb;
 use super::{
     FilePair, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
     STATUS_RENAMED, STATUS_UNKNOWN,
@@ -562,4 +563,139 @@ pub fn show_summary(options: &Options, pairs: &[FilePair], quote_path: bool, out
             }
         }
     }
+}
+
+struct DirstatFile {
+    name: Vec<u8>,
+    changed: u64,
+}
+
+struct Dirstat<'a> {
+    options: &'a Options,
+    out: &'a mut Vec<u8>,
+}
+
+impl Dirstat<'_> {
+    /// Upstream `gather_dirstat`.
+    fn gather(
+        &mut self,
+        files: &[DirstatFile],
+        pos: &mut usize,
+        changed: u64,
+        base: &[u8],
+    ) -> u64 {
+        let mut sum_changes = 0u64;
+        let mut sources = 0u32;
+        while *pos < files.len() {
+            let file = &files[*pos];
+            if file.name.len() < base.len() || &file.name[..base.len()] != base {
+                break;
+            }
+            let rest = &file.name[base.len()..];
+            let changes = match rest.iter().position(|&byte| byte == b'/') {
+                Some(slash) => {
+                    let newbase = &file.name[..base.len() + slash + 1];
+                    let inner = self.gather(files, pos, changed, newbase);
+                    sources += 1;
+                    inner
+                }
+                None => {
+                    let value = file.changed;
+                    *pos += 1;
+                    sources += 2;
+                    value
+                }
+            };
+            sum_changes += changes;
+        }
+        if !base.is_empty() && sources != 1 && sum_changes != 0 {
+            let permille = sum_changes * 1000 / changed;
+            if permille >= self.options.dirstat_permille as u64 {
+                self.out.extend_from_slice(&self.options.line_prefix);
+                self.out.extend_from_slice(
+                    format!("{:4}.{}% ", permille / 10, permille % 10).as_bytes(),
+                );
+                self.out.extend_from_slice(base);
+                self.out.push(b'\n');
+                if !self.options.dirstat_cumulative {
+                    return 0;
+                }
+            }
+        }
+        sum_changes
+    }
+
+    fn conclude(&mut self, mut files: Vec<DirstatFile>, changed: u64) {
+        if changed == 0 {
+            return;
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut pos = 0usize;
+        self.gather(&files, &mut pos, changed, b"");
+    }
+}
+
+/// Upstream `show_dirstat`.
+pub fn show_dirstat(
+    options: &Options,
+    pairs: &[FilePair],
+    odb: &Odb,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut files = Vec::new();
+    let mut changed = 0u64;
+    for pair in pairs {
+        let name = if !pair.two.path.is_empty() {
+            pair.two.path.clone()
+        } else {
+            pair.one.path.clone()
+        };
+        let damage;
+        if pair.one.oid_valid && pair.two.oid_valid && pair.one.oid == pair.two.oid {
+            damage = 0;
+        } else if options.dirstat_by_file {
+            damage = 1;
+        } else if pair.one.is_valid() && pair.two.is_valid() {
+            let data1 = side_bytes(options, odb, &pair.one)?;
+            let data2 = side_bytes(options, odb, &pair.two)?;
+            let (copied, added) = crate::diffcore::count_changes(&data1, &data2);
+            let mut value = (data1.len() as u64).saturating_sub(copied) + added;
+            if value == 0 {
+                value = 1;
+            }
+            damage = value;
+        } else if pair.one.is_valid() {
+            let data = side_bytes(options, odb, &pair.one)?;
+            damage = data.len() as u64;
+        } else if pair.two.is_valid() {
+            let data = side_bytes(options, odb, &pair.two)?;
+            damage = data.len() as u64;
+        } else {
+            continue;
+        }
+        changed += damage;
+        files.push(DirstatFile { name, changed: damage });
+    }
+    let mut dirstat = Dirstat { options, out };
+    dirstat.conclude(files, changed);
+    Ok(())
+}
+
+/// Upstream `show_dirstat_by_line`.
+pub fn show_dirstat_by_line(files: &[DiffstatFile], options: &Options, out: &mut Vec<u8>) {
+    if files.is_empty() {
+        return;
+    }
+    let mut entries = Vec::new();
+    let mut changed = 0u64;
+    for file in files {
+        let mut damage = file.added + file.deleted;
+        if file.is_binary {
+            damage = damage.div_ceil(64);
+        }
+        changed += damage;
+        entries.push(DirstatFile { name: file.name.clone(), changed: damage });
+    }
+    let mut dirstat = Dirstat { options, out };
+    dirstat.conclude(entries, changed);
 }

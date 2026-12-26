@@ -3,7 +3,7 @@
 //! `diffcore-order.c`, `diffcore-rotate.c` and the diffcore parts of `diff.c`.
 
 mod break_pairs;
-mod delta;
+pub mod delta;
 mod pickaxe;
 mod rename;
 
@@ -127,6 +127,10 @@ fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
     }
     *pairs = out;
     Ok(())
+}
+
+pub fn count_changes(src: &[u8], dst: &[u8]) -> (u64, u64) {
+    delta::count_changes(src, dst)
 }
 
 /// Upstream `diffcore_skip_stat_unmatch`: drops the pairs whose sides are the same bytes in

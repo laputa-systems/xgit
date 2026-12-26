@@ -5,7 +5,8 @@ use crate::{Error, Result};
 
 use super::{
     Filter, Options, Pickaxe, PickaxeKind, DEFAULT_BREAK_SCORE, DEFAULT_RENAME_SCORE,
-    DIFF_FORMAT_CHECKDIFF, DIFF_FORMAT_DIFFSTAT, DIFF_FORMAT_NAME, DIFF_FORMAT_NAME_STATUS,
+    DIFF_FORMAT_CHECKDIFF, DIFF_FORMAT_DIFFSTAT, DIFF_FORMAT_DIRSTAT, DIFF_FORMAT_NAME,
+    DIFF_FORMAT_NAME_STATUS,
     DIFF_FORMAT_NO_OUTPUT, DIFF_FORMAT_NUMSTAT, DIFF_FORMAT_PATCH, DIFF_FORMAT_RAW,
     DIFF_FORMAT_SHORTSTAT, DIFF_FORMAT_SUMMARY, MAX_SCORE,
 };
@@ -119,6 +120,84 @@ fn parse_filter(options: &mut Options, arg: &[u8]) -> Result<()> {
     }
     options.filter = Some(filter);
     Ok(())
+}
+
+/// Upstream `parse_dirstat_params`: applies comma separated parameters and returns the
+/// error lines it produced, each ending in a newline.
+pub fn parse_dirstat_params(options: &mut Options, params: &[u8]) -> Vec<u8> {
+    let mut errors = Vec::new();
+    if params.is_empty() {
+        return errors;
+    }
+    for p in params.split(|&byte| byte == b',') {
+        if p == b"changes" {
+            options.dirstat_by_line = false;
+            options.dirstat_by_file = false;
+        } else if p == b"lines" {
+            options.dirstat_by_line = true;
+            options.dirstat_by_file = false;
+        } else if p == b"files" {
+            options.dirstat_by_line = false;
+            options.dirstat_by_file = true;
+        } else if p == b"noncumulative" {
+            options.dirstat_cumulative = false;
+        } else if p == b"cumulative" {
+            options.dirstat_cumulative = true;
+        } else if p.first().is_some_and(u8::is_ascii_digit) {
+            let mut permille: i64 = 0;
+            let mut at = 0usize;
+            while at < p.len() && p[at].is_ascii_digit() {
+                permille = permille.saturating_mul(10).saturating_add(i64::from(p[at] - b'0'));
+                at += 1;
+            }
+            permille = permille.saturating_mul(10);
+            if at < p.len() && p[at] == b'.' && at + 1 < p.len() && p[at + 1].is_ascii_digit() {
+                permille += i64::from(p[at + 1] - b'0');
+                at += 2;
+                while at < p.len() && p[at].is_ascii_digit() {
+                    at += 1;
+                }
+            }
+            if at == p.len() {
+                options.dirstat_permille = permille;
+            } else {
+                errors.extend_from_slice(b"  Failed to parse dirstat cut-off percentage '");
+                errors.extend_from_slice(p);
+                errors.extend_from_slice(b"'\n");
+            }
+        } else {
+            errors.extend_from_slice(b"  Unknown dirstat parameter '");
+            errors.extend_from_slice(p);
+            errors.extend_from_slice(b"'\n");
+        }
+    }
+    errors
+}
+
+fn dirstat_or_die(options: &mut Options, errors: &[u8]) -> Result<()> {
+    let _ = options;
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let mut text = b"Failed to parse --dirstat/-X option parameter:\n".to_vec();
+    text.extend_from_slice(errors);
+    while text.last() == Some(&b'\n') {
+        text.pop();
+    }
+    Err(Error::Fatal(text))
+}
+
+fn parse_unified(value: &[u8]) -> Result<usize> {
+    let text = std::str::from_utf8(value).ok().and_then(|text| text.parse::<i64>().ok());
+    let Some(number) = text else {
+        let text = b"error: --unified expects a numerical value".to_vec();
+        return Err(Error::Failed { message: text, status: 129 });
+    };
+    if number < 0 {
+        let text = b"error: --unified expects a non-negative integer".to_vec();
+        return Err(Error::Failed { message: text, status: 129 });
+    }
+    Ok(number as usize)
 }
 
 fn parse_diff_algorithm(options: &mut Options, name: &str, value: Option<&[u8]>) -> Result<()> {
@@ -372,7 +451,7 @@ pub fn parse_long(
                 return Ok(None);
             }
             if let Some(value) = optional_attached(value) {
-                options.context = parse_uint("--unified", value)? as usize;
+                options.context = parse_unified(value)?;
             }
             enable_patch(options);
         }
@@ -541,7 +620,27 @@ pub fn parse_long(
             return Err(Error::unsupported("--output"));
         }
         "dirstat" | "cumulative" | "dirstat-by-file" => {
-            return Err(Error::unsupported("--dirstat"));
+            if negated {
+                return Ok(None);
+            }
+            if key == "cumulative" {
+                if value.is_some() {
+                    return Err(Error::Failed {
+                        message: b"error: --cumulative takes no value".to_vec(),
+                        status: 129,
+                    });
+                }
+                let errors = parse_dirstat_params(options, b"cumulative");
+                dirstat_or_die(options, &errors)?;
+            } else {
+                if key == "dirstat-by-file" {
+                    let errors = parse_dirstat_params(options, b"files");
+                    dirstat_or_die(options, &errors)?;
+                }
+                let errors = parse_dirstat_params(options, value.unwrap_or_default());
+                dirstat_or_die(options, &errors)?;
+            }
+            add_format(options, super::DIFF_FORMAT_DIRSTAT);
         }
         "word-diff" | "word-diff-regex" | "color-words" | "color-moved" | "color-moved-ws" => {
             return Err(Error::unsupported(format!("--{key}")));
@@ -628,7 +727,7 @@ pub fn parse_short(
         'D' => Err(Error::unsupported("-D/--irreversible-delete")),
         'U' => {
             if !rest.is_empty() {
-                options.context = parse_uint("--unified", rest)? as usize;
+                options.context = parse_unified(rest)?;
                 enable_patch(options);
                 return consumed(true, false);
             }
@@ -682,7 +781,12 @@ pub fn parse_short(
         }
         'O' => Err(Error::unsupported("-O/--orderfile")),
         'I' => Err(Error::unsupported("-I/--ignore-matching-lines")),
-        'X' => Err(Error::unsupported("-X/--dirstat")),
+        'X' => {
+            let errors = parse_dirstat_params(options, rest);
+            dirstat_or_die(options, &errors)?;
+            add_format(options, super::DIFF_FORMAT_DIRSTAT);
+            consumed(!rest.is_empty(), false)
+        }
         _ => Ok(None),
     }
 }
@@ -702,7 +806,7 @@ impl Options {
         if self.pickaxe.is_some() && self.find_object.is_some() {
             return Err(Error::fatal("options '-G', '-S', and '--find-object' cannot be used together"));
         }
-        if self.pickaxe_regex && self.pickaxe.as_ref().is_some_and(|p| p.kind == PickaxeKind::String) {
+        if self.pickaxe_regex && self.pickaxe.as_ref().is_some_and(|p| p.kind == PickaxeKind::Regex) {
             return Err(Error::fatal(
                 "options '-G' and '--pickaxe-regex' cannot be used together, use '--pickaxe-regex' with '-S'",
             ));
@@ -727,6 +831,7 @@ impl Options {
                 | DIFF_FORMAT_NUMSTAT
                 | DIFF_FORMAT_DIFFSTAT
                 | DIFF_FORMAT_SHORTSTAT
+                | DIFF_FORMAT_DIRSTAT
                 | DIFF_FORMAT_SUMMARY
                 | DIFF_FORMAT_PATCH);
         }
@@ -735,6 +840,7 @@ impl Options {
                 | DIFF_FORMAT_NUMSTAT
                 | DIFF_FORMAT_DIFFSTAT
                 | DIFF_FORMAT_SHORTSTAT
+                | DIFF_FORMAT_DIRSTAT
                 | DIFF_FORMAT_SUMMARY
                 | DIFF_FORMAT_CHECKDIFF)
             != 0

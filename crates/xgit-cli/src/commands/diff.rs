@@ -1496,6 +1496,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let result = if no_index != NoIndex::None {
         let hash = repository.format.hash;
         cli.diff.read_config(&repository.config, &environment)?;
+        for warning in cli.diff.pending_warnings.clone() {
+            odb.notices().warning(warning);
+        }
         cli.diff.allow_external = true;
         cli.diff.allow_textconv = true;
         let default_abbrev = core_abbrev(&repository.config, hash)?;
@@ -1567,6 +1570,9 @@ fn run_in_repository(
     let directory = context.directory()?.to_owned();
     let names = ObjectNames::new(&repository, environment, &directory, &refs, &odb);
     cli.diff.read_config(&repository.config, environment)?;
+    for warning in cli.diff.pending_warnings.clone() {
+        odb.notices().warning(warning);
+    }
     cli.diff.allow_external = true;
     cli.diff.allow_textconv = true;
     let hash = repository.format.hash;
@@ -1734,6 +1740,7 @@ fn symdiff_prepare(cli: &Cli) -> Result<(Vec<bool>, Option<Vec<u8>>)> {
                 lpos = Some(index);
                 if pending.symmetric_left {
                     is_symdiff = true;
+                    skip[index] = true;
                 }
             }
             Whence::Right => {

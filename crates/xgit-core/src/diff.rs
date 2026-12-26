@@ -207,6 +207,9 @@ pub struct Options {
     pub ignore_driver_algorithm: bool,
     pub ws_error_highlight: u32,
     pub dirstat_by_line: bool,
+    pub dirstat_by_file: bool,
+    pub dirstat_cumulative: bool,
+    pub dirstat_permille: i64,
     pub pathspec: Pathspec,
     pub prefix: Option<Vec<u8>>,
     pub prefix_length: usize,
@@ -215,6 +218,8 @@ pub struct Options {
     pub parallel_rename: bool,
     /// Blobs that have no object in the database, such as both sides of `--no-index`, by path.
     pub contents: std::collections::HashMap<Vec<u8>, std::rc::Rc<Vec<u8>>>,
+    /// Warnings the configuration produced, for the caller to print once.
+    pub pending_warnings: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +317,9 @@ impl Default for Options {
             ignore_driver_algorithm: false,
             ws_error_highlight: 0,
             dirstat_by_line: false,
+            dirstat_by_file: false,
+            dirstat_cumulative: false,
+            dirstat_permille: 30,
             pathspec: Pathspec::default(),
             prefix: None,
             prefix_length: 0,
@@ -319,6 +327,7 @@ impl Default for Options {
             degraded_cc_to_c: false,
             parallel_rename: false,
             contents: std::collections::HashMap::new(),
+            pending_warnings: Vec::new(),
         }
     }
 }
@@ -339,17 +348,17 @@ impl Options {
 
     pub fn read_config(&mut self, config: &Config, environment: &Environment) -> Result<()> {
         let _ = (config, environment);
-        if let Some(value) = config.integer("diff.context")? {
+        if let Some(entry) = config.get("diff.context") {
+            let value = entry.integer()?;
             if value < 0 {
-                return Err(Error::fatal(format!("invalid config value for diff.context: {value}")));
+                return Err(Error::Fatal(entry.refusal()));
             }
             self.context = value as usize;
         }
-        if let Some(value) = config.integer("diff.interhunkcontext")? {
+        if let Some(entry) = config.get("diff.interhunkcontext") {
+            let value = entry.integer()?;
             if value < 0 {
-                return Err(Error::fatal(format!(
-                    "invalid config value for diff.interhunkcontext: {value}"
-                )));
+                return Err(Error::Fatal(entry.refusal()));
             }
             self.interhunkcontext = value as usize;
         }
@@ -387,6 +396,17 @@ impl Options {
                 self.xdl_flags |= crate::xdiff::XDF_INDENT_HEURISTIC;
             } else {
                 self.xdl_flags &= !crate::xdiff::XDF_INDENT_HEURISTIC;
+            }
+        }
+        if let Some(entry) = config.get("diff.dirstat") {
+            let errors = options::parse_dirstat_params(self, entry.string()?);
+            if !errors.is_empty() {
+                let mut warning = b"Found errors in 'diff.dirstat' config variable:".to_vec();
+                for line in errors.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+                    warning.push(b'\n');
+                    warning.extend_from_slice(line);
+                }
+                self.pending_warnings.push(warning);
             }
         }
         if let Some(value) = config.string("diff.algorithm")? {
@@ -545,7 +565,10 @@ pub fn flush(
             }
             separator = true;
         }
-        if fmt & (DIFF_FORMAT_DIFFSTAT | DIFF_FORMAT_SHORTSTAT | DIFF_FORMAT_NUMSTAT) != 0 {
+        let dirstat_by_line = fmt & DIFF_FORMAT_DIRSTAT != 0 && options.dirstat_by_line;
+        if fmt & (DIFF_FORMAT_DIFFSTAT | DIFF_FORMAT_SHORTSTAT | DIFF_FORMAT_NUMSTAT) != 0
+            || dirstat_by_line
+        {
             let mut files = stat::compute_diffstat(options, pairs, env.odb)?;
             options.found_changes = !files.is_empty();
             if fmt & DIFF_FORMAT_NUMSTAT != 0 {
@@ -557,7 +580,13 @@ pub fn flush(
             if fmt & DIFF_FORMAT_SHORTSTAT != 0 {
                 stat::show_shortstats(&files, options, out);
             }
+            if dirstat_by_line {
+                stat::show_dirstat_by_line(&files, options, out);
+            }
             separator = true;
+        }
+        if fmt & DIFF_FORMAT_DIRSTAT != 0 && !options.dirstat_by_line {
+            stat::show_dirstat(options, pairs, env.odb, out)?;
         }
         if fmt & DIFF_FORMAT_SUMMARY != 0 && !stat::summary_is_empty(pairs) {
             stat::show_summary(options, pairs, env.quote_path, out);
