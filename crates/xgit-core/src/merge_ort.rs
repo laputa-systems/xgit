@@ -397,3 +397,29 @@ pub(crate) fn merge_bases(
     let mut walk = Walk::new(odb, repository, environment, directory);
     walk.merge_bases(one, two)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strategy_options_update_the_settings() {
+        let mut options = Options::default();
+        assert!(matches!(options.parse_strategy_option(b"ours"), Ok(true)));
+        assert_eq!(options.favor, Favor::Ours);
+        assert!(matches!(options.parse_strategy_option(b"find-renames=75%"), Ok(true)));
+        assert_eq!(options.rename_score, 45_000);
+        assert_eq!(options.detect_renames, Some(true));
+        assert!(matches!(options.parse_strategy_option(b"no-renames"), Ok(true)));
+        assert_eq!(options.detect_renames, Some(false));
+        assert!(matches!(options.parse_strategy_option(b"unknown"), Ok(false)));
+    }
+
+    #[test]
+    fn rename_score_rejects_invalid_values() {
+        assert!(parse_rename_score("50%").is_some());
+        assert!(parse_rename_score("101%").is_none());
+        assert!(parse_rename_score("-1").is_none());
+        assert!(parse_rename_score("abc").is_none());
+    }
+}

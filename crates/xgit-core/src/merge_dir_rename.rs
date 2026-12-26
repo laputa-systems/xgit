@@ -159,3 +159,69 @@ pub(crate) fn compute_collisions(dir_renames: &DirRenames, pairs: &[FilePair]) -
     }
     collisions
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(entries: &[(&[u8], u8)]) -> BTreeMap<Vec<u8>, u8> {
+        entries.iter().map(|(path, value)| (path.to_vec(), *value)).collect()
+    }
+
+    #[test]
+    fn apply_directory_rename_replaces_the_prefix() {
+        let rename = (b"old".to_vec(), b"new".to_vec());
+        assert_eq!(apply_dir_rename(&rename, b"old/a/b"), b"new/a/b");
+        let to_root = (b"old/sub".to_vec(), Vec::new());
+        assert_eq!(apply_dir_rename(&to_root, b"old/sub/file"), b"file");
+    }
+
+    #[test]
+    fn provisional_renames_choose_a_unique_majority() {
+        let mut counts: DirRenameMap = BTreeMap::new();
+        counts.insert(
+            b"old".to_vec(),
+            [(b"new".to_vec(), 2), (b"other".to_vec(), 1)].into_iter().collect(),
+        );
+        counts.insert(
+            b"split".to_vec(),
+            [(b"a".to_vec(), 1), (b"b".to_vec(), 1)].into_iter().collect(),
+        );
+        let (renames, splits) = provisional_renames(&counts);
+        assert_eq!(renames.get(b"old".as_slice()).map(Vec::as_slice), Some(b"new".as_slice()));
+        assert!(!renames.contains_key(b"split".as_slice()));
+        assert_eq!(splits, vec![b"split".to_vec()]);
+    }
+
+    #[test]
+    fn check_dir_renamed_finds_the_deepest_ancestor() {
+        let mut renames: DirRenames = BTreeMap::new();
+        renames.insert(b"a".to_vec(), b"x".to_vec());
+        renames.insert(b"a/b".to_vec(), b"y".to_vec());
+        assert_eq!(
+            check_dir_renamed(b"a/b/c/file", &renames),
+            Some((b"a/b".to_vec(), b"y".to_vec()))
+        );
+        assert_eq!(check_dir_renamed(b"z/f", &renames), None);
+    }
+
+    #[test]
+    fn update_dir_rename_counts_walks_matching_trailing_dirs() {
+        let removed = map(&[(b"old", RELEVANT_FOR_SELF), (b"old/sub", RELEVANT_FOR_ANCESTOR)]);
+        let mut counts = DirRenameMap::new();
+        update_dir_rename_counts(&removed, b"old/sub/x", b"new/sub/x", &mut counts);
+        let votes = |dir: &[u8], target: &[u8]| {
+            counts.get(dir).and_then(|targets| targets.get(target)).copied()
+        };
+        assert_eq!(votes(b"old/sub", b"new/sub"), Some(1));
+        assert_eq!(votes(b"old", b"new"), Some(1));
+    }
+
+    #[test]
+    fn update_dir_rename_counts_skips_unrelated_dirs() {
+        let removed = map(&[(b"old", RELEVANT_FOR_SELF)]);
+        let mut counts = DirRenameMap::new();
+        update_dir_rename_counts(&removed, b"other/x", b"new/x", &mut counts);
+        assert!(counts.is_empty());
+    }
+}
