@@ -21,6 +21,32 @@ fn bad_value(name: &str, value: &[u8]) -> Error {
     Error::Failed { message: text.into_bytes(), status: 129 }
 }
 
+fn parse_unsigned_value(value: &[u8]) -> Option<u64> {
+    if value.is_empty() || !value[0].is_ascii_digit() {
+        return None;
+    }
+    let mut end = 0usize;
+    while end < value.len() && value[end].is_ascii_digit() {
+        end += 1;
+    }
+    let mut number: u64 = value[..end]
+        .iter()
+        .try_fold(0u64, |acc, &byte| acc.checked_mul(10)?.checked_add(u64::from(byte - b'0')))?;
+    if end < value.len() {
+        let factor = match value[end] {
+            b'k' | b'K' => 1024u64,
+            b'm' | b'M' => 1024 * 1024,
+            b'g' | b'G' => 1024 * 1024 * 1024,
+            _ => return None,
+        };
+        if end + 1 != value.len() {
+            return None;
+        }
+        number = number.checked_mul(factor)?;
+    }
+    Some(number)
+}
+
 fn parse_uint(name: &str, value: &[u8]) -> Result<u64> {
     if value.is_empty() || !value.iter().all(|byte| byte.is_ascii_digit()) {
         return Err(bad_value(name, value));
@@ -468,7 +494,13 @@ pub fn parse_long(
         "default-prefix" => options.set_default_prefix(),
         "inter-hunk-context" => {
             let (val, consumed) = value_for(name, value, next)?;
-            options.interhunkcontext = parse_uint(name, val)? as usize;
+            let Some(value) = parse_unsigned_value(val) else {
+                return Err(Error::Failed {
+                    message: b"error: option `inter-hunk-context' expects a non-negative integer value with an optional k/m/g suffix".to_vec(),
+                    status: 129,
+                });
+            };
+            options.interhunkcontext = value as usize;
             return Ok(Some(consumed));
         }
         "relative" => {
@@ -491,6 +523,12 @@ pub fn parse_long(
             enable_patch(options);
         }
         "function-context" => options.funccontext = !negated,
+        "irreversible-delete" => {
+            if negated {
+                return Ok(None);
+            }
+            options.irreversible_delete = true;
+        }
         "text" => options.text = !negated,
         "reverse" => options.reverse = !negated,
         "exit-code" => options.exit_with_status = !negated,
@@ -802,7 +840,10 @@ pub fn parse_short(
             options.quick = true;
             consumed(false, false)
         }
-        'D' => Err(Error::unsupported("-D/--irreversible-delete")),
+        'D' => {
+            options.irreversible_delete = true;
+            consumed(false, false)
+        }
         'U' => {
             if !rest.is_empty() {
                 options.context = parse_unified(rest)?;

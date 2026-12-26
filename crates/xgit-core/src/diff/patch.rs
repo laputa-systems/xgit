@@ -277,6 +277,7 @@ fn emit_binary_body(one: &[u8], two: &[u8], out: &mut Vec<u8>) {
         out.push(b'\n');
         at += bytes;
     }
+    out.push(b'\n');
     let _ = one;
 }
 
@@ -380,7 +381,7 @@ fn emit_markup(
     ws_rule: u32,
     out: &mut Vec<u8>,
     set: &[u8],
-    sign: u8,
+    sign: Option<u8>,
     line: &[u8],
     highlight: u32,
     blank_at_eof: bool,
@@ -394,11 +395,11 @@ fn emit_markup(
         }
     }
     if ws.is_empty() {
-        emit_line_0(options, out, Some(set), None, false, reset, Some(sign), line);
+        emit_line_0(options, out, Some(set), None, false, reset, sign, line);
     } else if blank_at_eof {
-        emit_line_0(options, out, Some(ws), None, false, reset, Some(sign), line);
+        emit_line_0(options, out, Some(ws), None, false, reset, sign, line);
     } else {
-        emit_line_0(options, out, Some(set), None, false, reset, Some(sign), b"");
+        emit_line_0(options, out, Some(set), None, false, reset, sign, b"");
         whitespace::ws_check_emit(line, ws_rule, out, set, reset, ws);
     }
 }
@@ -447,7 +448,7 @@ fn emit_rewrite_lines(
                 ws_rule,
                 out,
                 options.slot(SLOT_OLD),
-                b'-',
+                Some(b'-'),
                 line,
                 WSEH_OLD,
                 false,
@@ -458,7 +459,7 @@ fn emit_rewrite_lines(
                 ws_rule,
                 out,
                 options.slot(SLOT_NEW),
-                b'+',
+                Some(b'+'),
                 line,
                 WSEH_NEW,
                 false,
@@ -998,7 +999,15 @@ fn emit_text_diff(
                     }
                 }
             }
-            emit_markup(options, ws_rule, out, set, sign, text, highlight, blank_at_eof);
+            let first = if options.suppress_blank_empty
+                && line.kind == xdiff::LineKind::Context
+                && text == b"\n"
+            {
+                None
+            } else {
+                Some(sign)
+            };
+            emit_markup(options, ws_rule, out, set, first, text, highlight, blank_at_eof);
             if missing_newline {
                 incomplete_marker(options, ws_rule, highlight, out);
             }
@@ -1189,7 +1198,16 @@ fn external_side(
     let mode = format!("{:06o}", spec.mode).into_bytes();
     let gitlink = spec.mode & S_IFMT == 0o160_000;
     if !gitlink && !spec.oid_valid {
-        let path = Path::new(std::ffi::OsStr::from_bytes(&spec.path));
+        if !spec.oid.is_null() {
+            let data = side_bytes(options, env.odb, spec)?;
+            let blob = make_temp_blob(options, env, &spec.path, &data, null, temps)?;
+            return Ok((blob, hex.to_string().into_bytes(), mode));
+        }
+        let path_bytes = match (&options.prefix, options.relative_name && options.prefix_length > 0) {
+            (Some(prefix), true) => [prefix.as_slice(), spec.path.as_slice()].concat(),
+            _ => spec.path.clone(),
+        };
+        let path = Path::new(std::ffi::OsStr::from_bytes(&path_bytes));
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1205,7 +1223,7 @@ fn external_side(
             let blob = make_temp_blob(options, env, &spec.path, data, oid, temps)?;
             return Ok((blob, hex.to_string().into_bytes(), format!("{:06o}", mode_bits).into_bytes()));
         }
-        return Ok((spec.path.clone(), hex.to_string().into_bytes(), mode));
+        return Ok((path_bytes, hex.to_string().into_bytes(), mode));
     }
     let data = side_bytes(options, env.odb, spec)?;
     let blob = make_temp_blob(options, env, &spec.path, &data, hex, temps)?;
@@ -1442,6 +1460,10 @@ pub fn process_pair(
 
     let mut data1 = side_bytes_for(options, odb, one, pair.one_dirty_submodule)?;
     let mut data2 = side_bytes_for(options, odb, two, pair.two_dirty_submodule)?;
+    if options.irreversible_delete && lbl1.first() == Some(&b'/') {
+        out.extend_from_slice(&header);
+        return Ok(found_changes);
+    }
     let converted1 = apply_textconv(options, env, userdiff, one, &mut data1)?;
     let converted2 = apply_textconv(options, env, userdiff, two, &mut data2)?;
     let binary1 = !converted1 && filespec_is_binary(env, userdiff, one, &data1)?;

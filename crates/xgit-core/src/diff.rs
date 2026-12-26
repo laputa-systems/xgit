@@ -244,6 +244,8 @@ pub struct Options {
     pub line_prefix: Vec<u8>,
     pub relative_name: bool,
     pub funccontext: bool,
+    pub irreversible_delete: bool,
+    pub suppress_blank_empty: bool,
     pub indent_heuristic: bool,
     pub diff_from_contents: bool,
     pub found_changes: bool,
@@ -386,6 +388,8 @@ impl Default for Options {
             line_prefix: Vec::new(),
             relative_name: false,
             funccontext: false,
+            irreversible_delete: false,
+            suppress_blank_empty: false,
             indent_heuristic: true,
             diff_from_contents: false,
             found_changes: false,
@@ -502,6 +506,12 @@ impl Options {
     pub fn read_config(&mut self, config: &Config, environment: &Environment) -> Result<()> {
         let _ = (config, environment);
         self.detect_rename = 1;
+        if let Some(entry) = config.get("diff.relative") {
+            self.relative_name = entry.flag()?;
+        }
+        if let Some(entry) = config.get("diff.suppressblankempty") {
+            self.suppress_blank_empty = entry.flag()?;
+        }
         if let Some(entry) = config.get("diff.context") {
             let value = entry.integer()?;
             if value < 0 {

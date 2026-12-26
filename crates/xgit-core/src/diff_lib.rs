@@ -1417,7 +1417,9 @@ fn flush_layered(
         let mut sub = options.clone();
         sub.output_format = check_bits;
         sub.diff_from_contents = false;
+        sub.found_changes = false;
         diff::flush(&mut sub, &selected, env, out)?;
+        found |= sub.found_changes;
         check_failed |= sub.check_failed;
         separator = !meta.is_empty() || !content.is_empty();
     }

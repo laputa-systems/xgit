@@ -168,6 +168,77 @@ pub fn compute_diffstat(
     Ok(files)
 }
 
+fn utf8_width(bytes: &[u8]) -> Option<(usize, i64)> {
+    let first = *bytes.first()?;
+    let (len, mut ch) = if first < 0x80 {
+        (1usize, u32::from(first))
+    } else if first & 0xe0 == 0xc0 {
+        (2, u32::from(first & 0x1f))
+    } else if first & 0xf0 == 0xe0 {
+        (3, u32::from(first & 0x0f))
+    } else if first & 0xf8 == 0xf0 {
+        (4, u32::from(first & 0x07))
+    } else {
+        return None;
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    for &byte in &bytes[1..len] {
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        ch = (ch << 6) | u32::from(byte & 0x3f);
+    }
+    let width = if ch == 0 {
+        0
+    } else if ch < 0x20 || (0x7f..0xa0).contains(&ch) {
+        -1
+    } else if (0x300..=0x36f).contains(&ch)
+        || (0x200b..=0x200f).contains(&ch)
+        || (0xfe00..=0xfe0f).contains(&ch)
+    {
+        0
+    } else if (0x1100..=0x115f).contains(&ch)
+        || (0x2e80..=0xa4cf).contains(&ch)
+        || (0xac00..=0xd7a3).contains(&ch)
+        || (0xf900..=0xfaff).contains(&ch)
+        || (0xfe10..=0xfe19).contains(&ch)
+        || (0xfe30..=0xfe6f).contains(&ch)
+        || (0xff00..=0xff60).contains(&ch)
+        || (0xffe0..=0xffe6).contains(&ch)
+        || (0x1f300..=0x1f64f).contains(&ch)
+        || (0x20000..=0x3fffd).contains(&ch)
+    {
+        2
+    } else {
+        1
+    };
+    Some((len, width))
+}
+
+fn strwidth(bytes: &[u8]) -> usize {
+    let mut width = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let Some((len, w)) = utf8_width(&bytes[at..]) else {
+            return bytes.len();
+        };
+        at += len;
+        if w > 0 {
+            width += w as usize;
+        }
+    }
+    width
+}
+
+fn ish_width(bytes: &[u8]) -> (usize, i64) {
+    match utf8_width(bytes) {
+        Some((len, w)) => (len, if w < 0 { 0 } else { w }),
+        None => (1, 1),
+    }
+}
+
 fn fill_print_name(file: &mut DiffstatFile, quote_path: bool) {
     if file.print_name.is_some() {
         return;
@@ -258,7 +329,7 @@ pub fn show_stats(
             continue;
         }
         fill_print_name(file, quote_path);
-        let len = file.print_name.as_ref().map_or(0, Vec::len);
+        let len = file.print_name.as_deref().map_or(0, strwidth);
         max_len = max_len.max(len);
         if file.is_unmerged {
             bin_width = bin_width.max(8);
@@ -329,7 +400,7 @@ pub fn show_stats(
         let mut prefix = &b""[..];
         let mut name = print_name.as_slice();
         let mut len = name_width;
-        let mut name_len = name.len() as i64;
+        let mut name_len = strwidth(name) as i64;
         if name_width < name_len {
             prefix = b"...";
             len -= 3;
@@ -337,14 +408,15 @@ pub fn show_stats(
                 len = 0;
             }
             while name_len > len && !name.is_empty() {
-                name = &name[1..];
-                name_len -= 1;
+                let (bytes_used, width) = ish_width(name);
+                name = &name[bytes_used..];
+                name_len -= width;
             }
             if let Some(slash) = name.iter().position(|&byte| byte == b'/') {
                 name = &name[slash..];
             }
         }
-        let mut padding = len - name.len() as i64;
+        let mut padding = len - strwidth(name) as i64;
         if padding < 0 {
             padding = 0;
         }

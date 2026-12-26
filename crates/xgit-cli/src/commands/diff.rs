@@ -783,6 +783,22 @@ fn parse_arguments(cli: &mut Cli, words: &[Vec<u8>], context: &ParseContext<'_>)
     Ok(())
 }
 
+fn warn_rename_limit(options: &diff::Options, odb: &Odb) {
+    let needed = options.needed_rename_limit;
+    if options.degraded_cc_to_c {
+        odb.notices().warning("only found copies from modified paths due to too many files.");
+    } else if needed != 0 {
+        odb.notices().warning("exhaustive rename detection was skipped due to too many files.");
+    } else {
+        return;
+    }
+    if needed > 0 {
+        odb.notices().warning(format!(
+            "you may want to set your diff.renameLimit variable to at least {needed} and retry the command."
+        ));
+    }
+}
+
 fn core_abbrev(config: &Config, hash: HashKind) -> Result<Option<usize>> {
     let Some(entry) = config.get("core.abbrev") else { return Ok(None) };
     let value = entry.string()?;
@@ -1782,6 +1798,7 @@ fn run_in_repository(
         runner.diff_combined(context, first_non_parent, &ent, &mut out)?;
     }
     let mut status = 0u8;
+    warn_rename_limit(&runner.cli.diff, &odb);
     if runner.cli.diff.exit_with_status && runner.cli.diff.has_changes {
         status |= 1;
     }
