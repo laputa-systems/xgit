@@ -12,13 +12,13 @@ use xgit_core::date;
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::diffcore;
 use xgit_core::object::ObjectKind;
+use xgit_core::notes::{self, DisplayNotes, DisplayOptions, Notes};
 use xgit_core::object_name::{Answer, Hint, ObjectNames};
 use xgit_core::odb::Odb;
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
-use xgit_core::tree;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -109,8 +109,10 @@ struct Cli {
     abbrev_commit: bool,
     always_show_header: bool,
     shown_one: bool,
+    notes: DisplayOptions,
     show_notes: bool,
     show_notes_given: bool,
+    show_notes_by_default: bool,
     pending: Vec<Pending>,
     paths: Vec<Vec<u8>>,
 }
@@ -138,8 +140,10 @@ impl Cli {
             abbrev_commit: false,
             always_show_header: false,
             shown_one: false,
+            notes: DisplayOptions::new(),
             show_notes: false,
             show_notes_given: false,
+            show_notes_by_default: false,
             pending: Vec::new(),
             paths: Vec::new(),
         }
@@ -261,17 +265,41 @@ fn parse_args(
                     }
                     "--abbrev-commit" => cli.abbrev_commit = true,
                     "--no-abbrev-commit" => cli.abbrev_commit = false,
-                    "--notes" | "--show-notes" | "--standard-notes" => {
-                        if value.is_some() {
-                            return Err(Error::unsupported("--notes=<ref>"));
+                    "--notes" => match value {
+                        None => {
+                            cli.notes.enable_default(&mut cli.show_notes);
+                            cli.show_notes_given = true;
                         }
-                        cli.show_notes = true;
+                        Some(reference) => {
+                            cli.notes.enable_ref(&mut cli.show_notes, reference);
+                            cli.show_notes_given = true;
+                        }
+                    },
+                    "--show-notes" => match value {
+                        None => {
+                            cli.notes.enable_default(&mut cli.show_notes);
+                            cli.show_notes_given = true;
+                        }
+                        Some(reference) => {
+                            if cli.notes.use_default_notes < 0 {
+                                cli.notes.use_default_notes = 1;
+                            }
+                            cli.notes.enable_ref(&mut cli.show_notes, reference);
+                            cli.show_notes_given = true;
+                        }
+                    },
+                    "--no-notes" => {
+                        cli.notes.disable(&mut cli.show_notes);
                         cli.show_notes_given = true;
                     }
-                    "--no-notes" | "--no-standard-notes" => {
-                        cli.show_notes = false;
+                    "--standard-notes" => {
                         cli.show_notes_given = true;
+                        cli.notes.use_default_notes = 1;
                     }
+                    "--no-standard-notes" => {
+                        cli.notes.use_default_notes = 0;
+                    }
+                    "--show-notes-by-default" => cli.show_notes_by_default = true,
                     "--find-object" => {
                         let (spec, consumed_next) = match (value, words.get(i + 1).copied()) {
                             (Some(value), _) => (value, false),
@@ -438,8 +466,9 @@ struct CommitData {
 struct Runner<'a> {
     cli: &'a mut Cli,
     odb: &'a Odb,
-    refs: &'a Refs,
-    notes_ref: Vec<u8>,
+    notes: Option<&'a Notes<'a>>,
+    display_notes: Option<DisplayNotes>,
+    output_encoding: Option<Vec<u8>>,
     repository: &'a Repository,
     attributes: Attributes,
     index: Index,
@@ -511,16 +540,6 @@ impl<'a> Runner<'a> {
         Ok(full[..digits.min(full.len())].to_vec())
     }
 
-    fn note_for(&self, commit_oid: &Oid) -> Result<Option<Vec<u8>>> {
-        let resolution = self.refs.resolve(&self.notes_ref)?;
-        let xgit_core::refs::Resolution::Found { oid, .. } = resolution else { return Ok(None) };
-        let Some((tree_oid, _)) = self.odb.read_peeled(&oid, ObjectKind::Tree)? else {
-            return Ok(None);
-        };
-        let path = commit_oid.to_string().into_bytes();
-        find_note_in_tree(self.odb, &tree_oid, &path)
-    }
-
     fn show_commit_header(
         &mut self,
         commit: &CommitData,
@@ -579,6 +598,15 @@ impl<'a> Runner<'a> {
                 }
                 out.push(b' ');
                 out.extend_from_slice(subject_of(&commit.commit.message));
+                if let (Some(display), Some(notes)) = (self.display_notes.as_mut(), self.notes) {
+                    display.format(
+                        notes,
+                        &commit.oid,
+                        out,
+                        self.output_encoding.as_deref(),
+                        false,
+                    )?;
+                }
                 out.push(self.cli.diff.line_termination);
             }
             Pretty::Medium => {
@@ -612,15 +640,31 @@ impl<'a> Runner<'a> {
                 out.push(b'\n');
                 out.push(b'\n');
                 append_indented_message(&commit.commit.message, out);
-                if self.cli.show_notes
-                    && let Some(note) = self.note_for(&commit.oid)?
-                {
-                    out.extend_from_slice(b"\nNotes:\n");
-                    append_indented_lines(&note, 4, out);
+                if let (Some(display), Some(notes)) = (self.display_notes.as_mut(), self.notes) {
+                    display.format(
+                        notes,
+                        &commit.oid,
+                        out,
+                        self.output_encoding.as_deref(),
+                        false,
+                    )?;
                 }
             }
             Pretty::User { format, terminator } => {
-                let note = if self.cli.show_notes { self.note_for(&commit.oid)? } else { None };
+                let note = match (self.display_notes.as_mut(), self.notes) {
+                    (Some(display), Some(notes)) => {
+                        let mut buffer = Vec::new();
+                        display.format(
+                            notes,
+                            &commit.oid,
+                            &mut buffer,
+                            self.output_encoding.as_deref(),
+                            true,
+                        )?;
+                        Some(buffer)
+                    }
+                    _ => None,
+                };
                 expand_user_format(
                     &format,
                     commit,
@@ -807,33 +851,6 @@ impl<'a> Runner<'a> {
     }
 }
 
-fn find_note_in_tree(odb: &Odb, tree_oid: &Oid, path: &[u8]) -> Result<Option<Vec<u8>>> {
-    let Some(object) = odb.read(tree_oid)? else { return Ok(None) };
-    if object.kind != ObjectKind::Tree {
-        return Ok(None);
-    }
-    let hash = tree_oid.kind();
-    for entry in tree::entries(&object.data, hash) {
-        let entry = entry?;
-        if entry.name == path {
-            if let Some(blob) = odb.read(&entry.oid)?
-                && blob.kind == ObjectKind::Blob
-            {
-                return Ok(Some(blob.data));
-            }
-            return Ok(None);
-        }
-        if path.len() > entry.name.len()
-            && path.starts_with(entry.name)
-            && entry.mode.is_directory()
-            && let Some(found) = find_note_in_tree(odb, &entry.oid, &path[entry.name.len()..])?
-        {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
 fn subject_of(message: &[u8]) -> &[u8] {
     let end = message.iter().position(|&byte| byte == b'\n').unwrap_or(message.len());
     &message[..end]
@@ -877,21 +894,6 @@ fn append_indented_message(message: &[u8], out: &mut Vec<u8>) {
             out.push(b'\n');
         } else {
             out.extend_from_slice(b"    ");
-            out.extend_from_slice(trimmed);
-            out.push(b'\n');
-        }
-    }
-}
-
-fn append_indented_lines(text: &[u8], indent: usize, out: &mut Vec<u8>) {
-    for line in text.split_inclusive(|&byte| byte == b'\n') {
-        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
-        if trimmed.is_empty() {
-            out.push(b'\n');
-        } else {
-            for _ in 0..indent {
-                out.push(b' ');
-            }
             out.extend_from_slice(trimmed);
             out.push(b'\n');
         }
@@ -1029,12 +1031,34 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             diff::DIFF_FORMAT_RAW
         };
     }
+    if !cli.show_notes_given && cli.show_notes_by_default {
+        cli.notes.enable_default(&mut cli.show_notes);
+        cli.show_notes_given = true;
+    }
     if !cli.show_notes_given
         && let Some(Pretty::User { format, .. }) = &cli.pretty
         && format_wants_notes(format)
     {
         cli.show_notes = true;
     }
+    let environment = context.environment.clone();
+    let notes = if cli.show_notes {
+        Some(Notes::new(&repository, &environment, &refs, &odb, &directory)?)
+    } else {
+        None
+    };
+    let display_notes = match notes.as_ref() {
+        Some(notes) => Some(notes::load_display_notes(notes, Some(&cli.notes))?),
+        None => None,
+    };
+    let output_encoding = if display_notes.is_some() {
+        match repository.config.string("i18n.logoutputencoding")? {
+            Some(value) => Some(value.to_vec()),
+            None => repository.config.string("i18n.commitencoding")?.map(|value| value.to_vec()),
+        }
+    } else {
+        None
+    };
     if cli.combined_all_paths && !cli.combine_merges() {
         return Err(Error::fatal("--combined-all-paths makes no sense without -c or --cc"));
     }
@@ -1100,11 +1124,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         .get("GIT_PRINT_SHA1_ELLIPSIS")
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"yes"));
 
-    let notes_ref = context
-        .environment
-        .get("GIT_NOTES_REF")
-        .map(|value| value.as_bytes().to_vec())
-        .unwrap_or_else(|| b"refs/notes/commits".to_vec());
     let mut attributes = Attributes::load(
         &context.environment,
         &repository.config,
@@ -1119,8 +1138,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let mut runner = Runner {
         cli: &mut cli,
         odb: &odb,
-        refs: &refs,
-        notes_ref,
+        notes: notes.as_ref(),
+        display_notes,
+        output_encoding,
         repository: &repository,
         attributes,
         index,
