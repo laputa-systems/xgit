@@ -1434,6 +1434,7 @@ fn get_common_commits<R: Read>(
             if data.have_obj.is_empty() || data.multi_ack != MultiAck::None {
                 packet_line(out, b"NAK")?;
             }
+            flush_output(out)?;
             if data.no_done && data.sent_ready {
                 if let Some(last) = data.have_obj.last() {
                     packet_line(out, format!("ACK {last}").as_bytes())?;
@@ -1743,6 +1744,66 @@ mod tests {
         let mut writer = PacketWriter { out: &mut out, sideband: false };
         data.send_unshallow(&mut writer, &service).unwrap();
         assert_eq!(out, format!("0036unshallow {oid}").as_bytes());
+    }
+
+    #[test]
+    fn v0_negotiation_flushes_each_round_before_waiting_for_more() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Sink(Rc<RefCell<Vec<u8>>>);
+
+        impl io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Input {
+            bytes: Vec<u8>,
+            position: usize,
+            boundary: usize,
+            written: Rc<RefCell<Vec<u8>>>,
+        }
+
+        impl Read for Input {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.position >= self.boundary && buffer.len() > 0 {
+                    assert!(
+                        !self.written.borrow().is_empty(),
+                        "round response was still buffered when the next round was read"
+                    );
+                }
+                let count = (self.bytes.len() - self.position).min(buffer.len());
+                buffer[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+                self.position += count;
+                Ok(count)
+            }
+        }
+
+        let fixture = Fixture::new("negotiation-flush");
+        let service = fixture.service();
+        let mut wire = Vec::new();
+        pktline::write(&mut wire, b"have 1111111111111111111111111111111111111111\n").unwrap();
+        pktline::write_flush(&mut wire).unwrap();
+        let boundary = wire.len();
+        pktline::write(&mut wire, b"done\n").unwrap();
+
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let input = Input { bytes: wire, position: 0, boundary, written: written.clone() };
+        let mut reader = pktline::Reader::new(input, service.hash);
+        let mut out = io::BufWriter::new(Sink(written.clone()));
+        let mut data = UploadData::new(&service);
+        data.multi_ack = MultiAck::Detailed;
+        let end = get_common_commits(&service, &mut data, &mut reader, &mut out).unwrap();
+        assert!(matches!(end, NegotiationEnd::SendPack));
+        out.flush().unwrap();
+        assert_eq!(written.borrow().as_slice(), b"0008NAK\n0008NAK\n");
     }
 
     #[test]
