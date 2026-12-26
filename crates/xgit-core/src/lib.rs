@@ -76,6 +76,7 @@ pub mod reftable;
 pub mod regex;
 pub mod replace;
 pub mod repo;
+pub mod repo_info;
 pub mod repository;
 pub mod rerere;
 pub mod revwalk;
