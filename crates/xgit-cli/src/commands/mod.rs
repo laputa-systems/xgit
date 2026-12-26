@@ -51,6 +51,7 @@ mod merge_index;
 mod name_rev;
 mod pack_refs;
 mod patch_id;
+mod prune;
 mod prune_packed;
 mod rev_parse;
 mod rev_list;
@@ -128,6 +129,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
+    ("prune", prune::run),
     ("prune-packed", prune_packed::run),
     ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),

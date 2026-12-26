@@ -33,6 +33,7 @@ crates/xgit-cli/src/commands/mailsplit.rs	git	builtin/mailsplit.c	GPL-2.0-only
 crates/xgit-cli/src/commands/read_tree.rs	git	builtin/read-tree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/rev_parse.rs	git	builtin/rev-parse.c path.c setup.c submodule.c	GPL-2.0-only
 crates/xgit-cli/src/commands/prune_packed.rs	git	builtin/prune-packed.c prune-packed.c	GPL-2.0-only
+crates/xgit-cli/src/commands/prune.rs	git	builtin/prune.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_index.rs	git	builtin/show-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_ref.rs	git	builtin/show-ref.c	GPL-2.0-only
@@ -415,6 +416,7 @@ crates/xgit-core/src/merge_ort/merge.rs	git	merge-ort.c merge-ll.c diffcore-rena
 crates/xgit-core/src/merge_dir_rename.rs	git	merge-ort.c diffcore-rename.c	GPL-2.0-only
 crates/xgit-cli/src/commands/rerere.rs	git	builtin/rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere.rs	git	rerere.c	GPL-2.0-only
+crates/xgit-core/src/reachable.rs	git	reachable.c list-objects.c revision.c shallow.c pack-mtimes.c	GPL-2.0-only
 crates/xgit-core/src/rerere/cache.rs	git	rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/conflict.rs	git	rerere.c merge-ll.c	GPL-2.0-only
 crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
