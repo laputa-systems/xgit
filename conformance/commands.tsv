@@ -43,7 +43,7 @@ checkout--worker	C	required	checkout-index	parallel-checkout	0
 add	C	required	ls-files,diff-files	add,interactive,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-core/src/untracked_cache.rs,crates/xgit-core/src/index/entries.rs,crates/xgit-core/src/index/read.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/worktree.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/index.rs,crates/xgit-core/src/index/tests.rs,conformance/commands.tsv	41	
 stage	C	required	add	-	2	alias of add
 rm	C	required	add	rm	9	
-mv	C	required	add	mv	5	
+mv	C	required	add	mv,crates/xgit-core/src/unpack_trees.rs,conformance/commands.tsv	5	
 diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore	2	
 diff-index	E	required	diff-tree,read-tree	diff-lib	1	
 diff-files	E	required	diff-index	diff-lib	0	

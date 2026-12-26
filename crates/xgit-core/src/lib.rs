@@ -73,6 +73,7 @@ pub mod merge_ort;
 pub mod mailmap;
 pub mod merge_strategies;
 pub mod midx;
+pub mod mv;
 pub mod name_rev;
 pub mod negotiator;
 pub mod notes;
