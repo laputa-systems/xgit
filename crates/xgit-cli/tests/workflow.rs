@@ -699,3 +699,239 @@ fn switch_and_restore_run_natively() {
     assert!(branches.contains("* main"), "{branches}");
     assert!(branches.contains("topic"), "{branches}");
 }
+
+/// Zip archives preserve Git's headers, attributes and EXTENDED_TIMESTAMP layout through rawzip.
+#[test]
+fn zip_archive_serialization_matches_git_layout() {
+    const MTIME: u32 = 1_700_000_000;
+    let workspace = Workspace::new("archive-zip");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+    repo.write("dir/file.txt", &"alpha\n".repeat(64));
+    fs::write(repo.path.join("data.bin"), b"binary\0content\n").unwrap();
+    repo.write("caf\u{e9}.txt", "unicode\n");
+    repo.write("repeat.txt", &"hello world\n".repeat(64));
+    repo.ok(&[
+        "update-index",
+        "--add",
+        "dir/file.txt",
+        "data.bin",
+        "caf\u{e9}.txt",
+        "repeat.txt",
+    ]);
+    let exec_oid =
+        repo.ok_stdin(&["hash-object", "-w", "--stdin"], b"#!/bin/sh\necho hi\n").trim().to_owned();
+    repo.ok(&["update-index", "--add", "--cacheinfo", &format!("100755,{exec_oid},exec.sh")]);
+    let link_oid = repo.ok_stdin(&["hash-object", "-w", "--stdin"], b"dir/file.txt").trim().to_owned();
+    repo.ok(&["update-index", "--add", "--cacheinfo", &format!("120000,{link_oid},link")]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let commit = repo.ok(&["commit-tree", &tree, "-m", "zip archive"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &commit]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let mtime = format!("--mtime=@{MTIME} +0000");
+    repo.ok(&["archive", "--format=zip", &mtime, "-o", "archive.zip", "HEAD"]);
+    let bytes = fs::read(repo.path.join("archive.zip")).unwrap();
+    let parsed = parse_zip(&bytes);
+    assert_eq!(parsed.comment, commit.as_bytes());
+    assert_eq!(parsed.entries.len(), 7);
+    assert!(parsed.entries.iter().all(|entry| entry.version_needed == 10));
+
+    let dir = parsed.entry(b"dir/");
+    assert_eq!((dir.made_by, dir.flags, dir.method), (0, 0, 0));
+    assert_eq!((dir.compressed, dir.uncompressed, dir.internal), (0, 0, 0));
+    assert_eq!(dir.external, 16);
+    assert_eq!((dir.time, dir.date), (45482, 22382));
+
+    let file = parsed.entry(b"dir/file.txt");
+    assert_eq!((file.made_by, file.flags, file.method), (0, 0, 8));
+    assert_eq!(file.internal, 1);
+    assert_eq!(file.external, 0);
+    assert_eq!(file.uncompressed, 384);
+    assert!(file.compressed < file.uncompressed);
+
+    let exec = parsed.entry(b"exec.sh");
+    assert_eq!(exec.made_by, 0x0317);
+    assert_eq!(exec.external, 0o100755 << 16);
+    assert_eq!(exec.internal, 1);
+    assert_eq!(exec.uncompressed, 18);
+
+    let link = parsed.entry(b"link");
+    assert_eq!(link.made_by, 0x0317);
+    assert_eq!(link.method, 0);
+    assert_eq!(link.external, (0o120777) << 16);
+    assert_eq!(link.uncompressed, b"dir/file.txt".len() as u32);
+
+    let binary = parsed.entry(b"data.bin");
+    assert_eq!(binary.internal, 0);
+    assert_eq!(binary.external, 0);
+    assert_eq!(binary.flags & 0x0800, 0);
+
+    let unicode = parsed.entry("caf\u{e9}.txt".as_bytes());
+    assert_eq!(unicode.flags & 0x0800, 0x0800);
+    assert_eq!(unicode.internal, 1);
+
+    let repeat = parsed.entry(b"repeat.txt");
+    assert_eq!(repeat.method, 8);
+    assert_eq!(repeat.uncompressed, 768);
+    assert!(repeat.compressed < repeat.uncompressed);
+
+    let ut = [1, MTIME.to_le_bytes()[0], MTIME.to_le_bytes()[1], MTIME.to_le_bytes()[2], MTIME.to_le_bytes()[3]];
+    for entry in &parsed.entries {
+        let local = parse_local(&bytes, entry);
+        assert_eq!(local.name, entry.name);
+        assert_eq!(
+            (local.version_needed, local.flags, local.method, local.crc),
+            (entry.version_needed, entry.flags, entry.method, entry.crc)
+        );
+        assert_eq!((local.compressed, local.uncompressed), (entry.compressed, entry.uncompressed));
+        assert_eq!(local.extra, entry.extra);
+        assert_eq!(extra_field(&entry.extra, 0x5455), Some(ut.as_slice()));
+    }
+
+    repo.ok(&["archive", "-0", "--format=zip", &mtime, "-o", "stored.zip", "HEAD"]);
+    let stored = fs::read(repo.path.join("stored.zip")).unwrap();
+    let stored = parse_zip(&stored);
+    assert!(stored.entries.iter().all(|entry| entry.method == 0));
+    let repeat = stored.entry(b"repeat.txt");
+    assert_eq!((repeat.compressed, repeat.uncompressed), (768, 768));
+
+    repo.ok(&[
+        "archive",
+        "--format=zip",
+        "--mtime=@2147483648 +0000",
+        "-o",
+        "late.zip",
+        "HEAD",
+    ]);
+    let late = fs::read(repo.path.join("late.zip")).unwrap();
+    let late = parse_zip(&late);
+    for entry in &late.entries {
+        assert_eq!(extra_field(&entry.extra, 0x5455), None);
+        let local = parse_local(&late.bytes, entry);
+        assert_eq!(extra_field(&local.extra, 0x5455), None);
+    }
+}
+
+struct ParsedZip<'a> {
+    bytes: &'a [u8],
+    entries: Vec<CentralEntry>,
+    comment: &'a [u8],
+}
+
+impl ParsedZip<'_> {
+    fn entry(&self, name: &[u8]) -> &CentralEntry {
+        self.entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("missing entry {}", String::from_utf8_lossy(name)))
+    }
+}
+
+struct CentralEntry {
+    name: Vec<u8>,
+    extra: Vec<u8>,
+    made_by: u16,
+    version_needed: u16,
+    flags: u16,
+    method: u16,
+    time: u16,
+    date: u16,
+    crc: u32,
+    compressed: u32,
+    uncompressed: u32,
+    internal: u16,
+    external: u32,
+    offset: u32,
+}
+
+struct LocalEntry {
+    name: Vec<u8>,
+    extra: Vec<u8>,
+    version_needed: u16,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    compressed: u32,
+    uncompressed: u32,
+}
+
+fn le16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+fn le32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn extra_field(extra: &[u8], wanted: u16) -> Option<&[u8]> {
+    let mut at = 0;
+    while at + 4 <= extra.len() {
+        let id = le16(extra, at);
+        let size = le16(extra, at + 2) as usize;
+        let body = &extra[at + 4..at + 4 + size];
+        if id == wanted {
+            return Some(body);
+        }
+        at += 4 + size;
+    }
+    None
+}
+
+fn parse_zip(bytes: &[u8]) -> ParsedZip<'_> {
+    let eocd = (0..=bytes.len() - 22).rev().find(|&at| le32(bytes, at) == 0x0605_4b50).unwrap();
+    let comment_len = le16(bytes, eocd + 20) as usize;
+    assert_eq!(eocd + 22 + comment_len, bytes.len());
+    assert_ne!(le32(bytes, eocd - 20), 0x0706_4b50);
+    let count = le16(bytes, eocd + 10);
+    let cd_size = le32(bytes, eocd + 12) as usize;
+    let cd_offset = le32(bytes, eocd + 16) as usize;
+    assert_eq!(eocd, cd_offset + cd_size);
+    let mut entries = Vec::new();
+    let mut at = cd_offset;
+    for _ in 0..count {
+        assert_eq!(le32(bytes, at), 0x0201_4b50);
+        let name_len = le16(bytes, at + 28) as usize;
+        let extra_len = le16(bytes, at + 30) as usize;
+        let comment_len = le16(bytes, at + 32) as usize;
+        let name = bytes[at + 46..at + 46 + name_len].to_vec();
+        let extra = bytes[at + 46 + name_len..at + 46 + name_len + extra_len].to_vec();
+        entries.push(CentralEntry {
+            name,
+            extra,
+            made_by: le16(bytes, at + 4),
+            version_needed: le16(bytes, at + 6),
+            flags: le16(bytes, at + 8),
+            method: le16(bytes, at + 10),
+            time: le16(bytes, at + 12),
+            date: le16(bytes, at + 14),
+            crc: le32(bytes, at + 16),
+            compressed: le32(bytes, at + 20),
+            uncompressed: le32(bytes, at + 24),
+            internal: le16(bytes, at + 36),
+            external: le32(bytes, at + 38),
+            offset: le32(bytes, at + 42),
+        });
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    assert_eq!(at, eocd);
+    ParsedZip { bytes, entries, comment: &bytes[eocd + 22..] }
+}
+
+fn parse_local(bytes: &[u8], entry: &CentralEntry) -> LocalEntry {
+    let at = entry.offset as usize;
+    assert_eq!(le32(bytes, at), 0x0403_4b50);
+    let name_len = le16(bytes, at + 26) as usize;
+    let extra_len = le16(bytes, at + 28) as usize;
+    LocalEntry {
+        name: bytes[at + 30..at + 30 + name_len].to_vec(),
+        extra: bytes[at + 30 + name_len..at + 30 + name_len + extra_len].to_vec(),
+        version_needed: le16(bytes, at + 4),
+        flags: le16(bytes, at + 6),
+        method: le16(bytes, at + 8),
+        crc: le32(bytes, at + 14),
+        compressed: le32(bytes, at + 18),
+        uncompressed: le32(bytes, at + 22),
+    }
+}

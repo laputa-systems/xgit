@@ -85,6 +85,13 @@
       "commit": "4eaead6094e3ea59fe6cd1521e8313eff677ac10",
       "license": "MIT OR Apache-2.0; elect MIT",
       "role": "secondary storage and transaction tests"
+    },
+    {
+      "name": "rawzip",
+      "repo": "laputa-systems/rawzip",
+      "commit": "b38611b6cddd4d16b7073c80a9305d2bce5c86c1",
+      "license": "MIT",
+      "role": "ZIP and ZIP64 archive serialization"
     }
   ]
 }

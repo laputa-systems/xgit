@@ -18,6 +18,7 @@ rustls-pki-types.workspace = true
 rustls-pemfile.workspace = true
 webpki-roots.workspace = true
 rustls-native-certs.workspace = true
+rawzip.workspace = true
 sha1-checked.workspace = true
 sha2.workspace = true
 zlib-rs.workspace = true
