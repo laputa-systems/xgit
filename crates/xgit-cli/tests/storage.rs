@@ -1,7 +1,5 @@
 //! Object publication under a full disk and when the process is killed, with a second hash.
 
-#![expect(clippy::unwrap_used, reason = "the lint exempts only functions marked as tests")]
-
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

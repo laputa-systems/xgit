@@ -27,12 +27,14 @@ mod diff_pairs;
 mod diff_files;
 mod diff_index;
 mod diff_tree;
+mod commit_graph;
 mod commit_tree;
 mod describe;
 mod fast_import;
 mod for_each_ref;
 mod fetch_pack;
 mod for_each_repo;
+mod fsck;
 mod get_tar_commit_id;
 mod grep;
 mod hash_object;
@@ -52,9 +54,12 @@ mod merge_file;
 mod merge_tree;
 mod merge_index;
 mod merge_ours;
+mod merge_recursive;
 mod merge_one_file;
+mod merge_resolve;
 mod name_rev;
 mod notes;
+mod pack_objects;
 mod pack_refs;
 mod patch_id;
 mod prune;
@@ -73,6 +78,7 @@ mod show_branch;
 mod show_index;
 mod sparse_checkout;
 mod show_ref;
+mod status;
 mod stripspace;
 mod symbolic_ref;
 mod tag;
@@ -115,12 +121,15 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
     ("diff-tree", diff_tree::run),
+    ("commit-graph", commit_graph::run),
     ("commit-tree", commit_tree::run),
     ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
+    ("fsck", fsck::run),
+    ("fsck-objects", fsck::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("grep", grep::run),
     ("hash-object", hash_object::run),
@@ -141,9 +150,12 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-tree", merge_tree::run),
     ("merge-index", merge_index::run),
     ("merge-ours", merge_ours::run),
+    ("merge-recursive", merge_recursive::run),
     ("merge-one-file", merge_one_file::run),
+    ("merge-resolve", merge_resolve::run),
     ("name-rev", name_rev::run),
     ("notes", notes::run),
+    ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
     ("prune", prune::run),
@@ -162,6 +174,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
+    ("status", status::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),

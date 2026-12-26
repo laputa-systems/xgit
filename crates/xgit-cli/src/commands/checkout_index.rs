@@ -274,7 +274,6 @@ fn checkout(
     Ok(0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn checkout_file(
     context: &mut Context<'_>,
     repository: &Repository,
@@ -363,7 +362,6 @@ fn checkout_file(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn checkout_all(
     context: &mut Context<'_>,
     repository: &Repository,

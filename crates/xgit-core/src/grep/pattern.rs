@@ -407,7 +407,6 @@ pub fn check_hit_marker(expr: &Expr) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn match_expr_eval(
     patterns: &[Pattern],
     header_patterns: &[Pattern],

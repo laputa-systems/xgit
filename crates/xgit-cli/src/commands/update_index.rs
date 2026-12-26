@@ -220,7 +220,6 @@ fn refuse_missing_features(mut steps: Steps<'_, Id>, hash: HashKind) -> Result<(
             }
             Id::Unresolve | Id::Again => break,
             Id::SplitIndex if !event.negated => "--split-index",
-            Id::UntrackedCache | Id::ForceUntrackedCache if !event.negated => "--untracked-cache",
             Id::TestUntrackedCache if !event.negated => "--test-untracked-cache",
             Id::Fsmonitor if !event.negated => "--fsmonitor",
             Id::FsmonitorValid | Id::NoFsmonitorValid => "--fsmonitor-valid",
@@ -231,14 +230,31 @@ fn refuse_missing_features(mut steps: Steps<'_, Id>, hash: HashKind) -> Result<(
     Ok(())
 }
 
-/// What the options leave to do after the last of them.
+/// `core.untrackedCache` as a boolean; "keep" and other values are neither true nor false.
+fn untracked_cache_configured(repository: &Repository) -> Option<bool> {
+    let entry = repository.config.get("core.untrackedcache")?;
+    match entry.value.as_deref() {
+        None => Some(true),
+        Some(value) => xgit_core::config::parse_bool(value),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UntrackedCacheMode {
+    #[default]
+    Unspecified,
+    Disable,
+    Enable,
+    Force,
+}
+
 #[derive(Default)]
 struct Last {
     reads_paths: bool,
     nul_terminated: bool,
     force_write: bool,
     refresh_is_quiet: bool,
-    disables_untracked_cache: bool,
+    untracked_cache: UntrackedCacheMode,
     disables_fsmonitor: bool,
     /// -1 to show the version, 0 to keep it.
     version: i32,
@@ -293,9 +309,43 @@ impl Command<'_, '_> {
             self.enter_work_tree()?;
             self.read_paths(last.nul_terminated)?;
         }
-        if last.disables_untracked_cache {
-            self.index.remove_untracked_cache();
-            self.report(&[b"Untracked cache disabled"])?;
+        match last.untracked_cache {
+            UntrackedCacheMode::Unspecified => {}
+            UntrackedCacheMode::Disable => {
+                if untracked_cache_configured(self.repository) == Some(true) {
+                    self.odb.notices().warning(
+                        "core.untrackedCache is set to true; remove or change it, if you really want to \
+                         disable the untracked cache",
+                    );
+                }
+                self.index.remove_untracked_cache();
+                self.report(&[b"Untracked cache disabled"])?;
+            }
+            UntrackedCacheMode::Enable | UntrackedCacheMode::Force => {
+                if untracked_cache_configured(self.repository) == Some(false) {
+                    self.odb.notices().warning(
+                        "core.untrackedCache is set to false; remove or change it, if you really want to \
+                         enable the untracked cache",
+                    );
+                }
+                if self.index.extension(*b"UNTR").is_none() {
+                    let work_tree = self.repository.work_tree.as_deref().ok_or_else(|| {
+                        Error::fatal("this operation must be run in a work tree")
+                    })?;
+                    let shell = xgit_core::untracked_cache::new_shell_for(
+                        self.repository,
+                        xgit_core::untracked_cache::config_flags(self.repository)?,
+                        self.odb.hash().raw_len(),
+                    )?;
+                    let encoded = shell.encode(self.odb.hash().raw_len());
+                    self.index.set_extension(*b"UNTR", encoded);
+                    self.report(&[
+                        b"Untracked cache enabled for '",
+                        work_tree.as_os_str().as_encoded_bytes(),
+                        b"'",
+                    ])?;
+                }
+            }
         }
         if last.disables_fsmonitor {
             self.report(&[b"fsmonitor disabled"])?;
@@ -354,9 +404,15 @@ impl Command<'_, '_> {
             Id::IndexVersion => last.version = options::small_integer("option `index-version'", event.value.as_deref())?,
             Id::ShowIndexVersion => last.version = if on { -1 } else { 0 },
             Id::ForceWriteIndex => last.force_write = on,
-            Id::UntrackedCache | Id::TestUntrackedCache | Id::ForceUntrackedCache => {
-                last.disables_untracked_cache = true;
+            Id::UntrackedCache => {
+                last.untracked_cache = if on {
+                    UntrackedCacheMode::Enable
+                } else {
+                    UntrackedCacheMode::Disable
+                };
             }
+            Id::ForceUntrackedCache => last.untracked_cache = UntrackedCacheMode::Force,
+            Id::TestUntrackedCache => {}
             Id::Fsmonitor => last.disables_fsmonitor = true,
             // Without the negation, `refuse_missing_features` has ended the command; with it,
             // there is nothing to do because no split index gets this far.
@@ -825,7 +881,7 @@ mod tests {
     fn missing_features_are_refused_before_earlier_words_act() {
         let root = repository("refused");
         let entry = format!("100644,{EMPTY_BLOB},a");
-        for option in ["--split-index", "--untracked-cache", "--fsmonitor", "--fsmonitor-valid"] {
+        for option in ["--split-index", "--fsmonitor", "--fsmonitor-valid"] {
             let (result, _) = update(&root, &["--add", "--cacheinfo", &entry, option]);
             assert!(matches!(result, Err(Error::Unsupported(_))), "{option}: {result:?}");
             assert!(!root.join(".git/index").exists());

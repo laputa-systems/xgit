@@ -137,7 +137,6 @@ fn index_format(config: &Config) -> Result<IndexOptions> {
     Ok(format)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn unpack_pack(
     quarantine: &Quarantine<'_>,
     odb: &Odb,
@@ -275,7 +274,6 @@ fn unpack_pack(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     repository: &Repository,
     environment: &Environment,

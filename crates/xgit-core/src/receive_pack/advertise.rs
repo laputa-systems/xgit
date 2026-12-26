@@ -101,7 +101,6 @@ fn show_ref(
     packet(out, &line)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_head_info(
     repository: &Repository,
     odb: &Odb,

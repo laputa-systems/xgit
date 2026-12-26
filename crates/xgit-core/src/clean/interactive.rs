@@ -414,7 +414,6 @@ struct Ui<'a> {
     input: &'a mut dyn BufRead,
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 pub(crate) fn main_loop(
     del_list: Vec<Vec<u8>>,
     settings: &Settings,

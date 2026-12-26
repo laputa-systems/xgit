@@ -217,7 +217,6 @@ pub fn queue_change<'a>(
 }
 
 /// Upstream `diff_queue` for a rename or copy already described by the input.
-#[allow(clippy::too_many_arguments)]
 pub fn queue_rename_copy<'a>(
     pairs: &'a mut Vec<FilePair>,
     mode_a: u16,

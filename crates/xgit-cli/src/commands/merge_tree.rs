@@ -228,7 +228,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute(
     options: &mut Options,
     other_options_seen: &mut bool,
@@ -301,7 +300,6 @@ fn execute(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_stdin(
     options: &mut Options,
     repository: &Repository,
@@ -370,7 +368,6 @@ fn run_stdin(
     Ok(0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn real_merge(
     options: &mut Options,
     merge_base: Option<&[u8]>,
