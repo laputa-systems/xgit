@@ -488,20 +488,7 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--reflog" {
-            let names = self.refs.reflog_names()?;
-            let mut seen = std::collections::HashSet::new();
-            for name in names {
-                let Some(log) = self.refs.reflog(&name)? else { continue };
-                for entry in log.entries.iter().rev() {
-                    for oid in [entry.new, entry.old] {
-                        if oid.is_null() || !seen.insert(oid) {
-                            continue;
-                        }
-                        let hex = oid.to_string().into_bytes();
-                        let _ = self.revision.add_revision_arg(&hex, self.flags)?;
-                    }
-                }
-            }
+            self.revision.add_reflogs_to_pending(self.flags)?;
             return Ok(true);
         }
         if arg == b"--not" {
@@ -1647,9 +1634,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             if !follow && !cli.simplify_by_decoration {
                 cli.revision.options_mut().prune = true;
             }
-            if !follow {
-                cli.revision.set_prune_data(pathspec.clone());
-            }
+            cli.revision.set_prune_data(pathspec.clone());
         } else if cli.simplify_by_decoration {
             cli.revision.options_mut().prune = false;
         }
@@ -2133,6 +2118,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
         }
         out.write_all(&out_bytes).map_err(|error| crate::context::write_error(&error))?;
+        let _ = refs.notices().write_to(&mut std::io::stderr().lock());
         if tree.options.diff.output_format & diff::DIFF_FORMAT_CHECKDIFF != 0
             && tree.options.diff.check_failed
         {
