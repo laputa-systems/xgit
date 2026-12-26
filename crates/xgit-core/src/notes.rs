@@ -359,4 +359,3 @@ pub(crate) fn error_text(error: &Error) -> Vec<u8> {
         Error::ClosedOutput => b"closed output".to_vec(),
     }
 }
-
