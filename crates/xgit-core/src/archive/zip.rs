@@ -4,8 +4,8 @@ use std::fmt;
 use std::io::{self, Write as _};
 
 use rawzip::extra_fields::ExtraFieldId;
-use rawzip::path::{EntryPath, ZipFilePath};
-use rawzip::time::{DosDateTime, UtcDateTime};
+use rawzip::path::EntryPath;
+use rawzip::time::DosDateTime;
 use rawzip::{
     CompressionMethod, DataDescriptorOutput, Header, KnownEntry, ZipArchiveWriter,
 };
@@ -53,12 +53,17 @@ impl<'a> ZipArchive<'a> {
         size: u64,
         binary: Option<bool>,
     ) -> Result<()> {
-        if !path.iter().all(|&byte| byte < 0x80) && std::str::from_utf8(path).is_err() {
+        let utf8 = if path.iter().all(|&byte| byte < 0x80) {
+            false
+        } else if std::str::from_utf8(path).is_ok() {
+            true
+        } else {
             let mut line = b"warning: path is not valid UTF-8: ".to_vec();
             line.extend_from_slice(path);
             line.push(b'\n');
             let _ = std::io::stderr().lock().write_all(&line);
-        }
+            false
+        };
         if path.len() > 0xffff {
             let text = if path.len() == 1 {
                 format!("path too long (1 char, SHA1: {oid}): ")
@@ -72,7 +77,7 @@ impl<'a> ZipArchive<'a> {
         let bits = u32::from(mode.bits());
         let kind = bits & 0o170000;
         if kind == 0o040000 || kind == 0o160000 {
-            return self.write_dir_like(path);
+            return self.write_dir_like(path, utf8);
         }
         if kind != 0o100000 && kind != 0o120000 {
             let text = format!("unsupported file mode: 0{o:o} (SHA1: ", o = bits);
@@ -123,7 +128,8 @@ impl<'a> ZipArchive<'a> {
         let version_needed = if need_zip64 { 45 } else { 10 };
         let builder = self
             .writer
-            .new_file(entry_path(path))
+            .new_file(EntryPath::verbatim(path))
+            .utf8_flag(utf8)
             .compression_method(method)
             .known_entry(KnownEntry::new(crc, compressed_size, size))
             .dos_datetime(self.dos)
@@ -152,10 +158,11 @@ impl<'a> ZipArchive<'a> {
         Ok(())
     }
 
-    fn write_dir_like(&mut self, path: &[u8]) -> Result<()> {
+    fn write_dir_like(&mut self, path: &[u8], utf8: bool) -> Result<()> {
         let builder = self
             .writer
-            .new_dir(entry_path(path))
+            .new_dir(EntryPath::verbatim(path))
+            .utf8_flag(utf8)
             .dos_datetime(self.dos)
             .auto_extended_timestamp(false)
             .version_made_by(0)
@@ -235,21 +242,6 @@ fn zip_error(error: rawzip::Error) -> Error {
     Error::fatal(format!("zip archive: {error}"))
 }
 
-fn entry_path(path: &[u8]) -> EntryPath<'_> {
-    if path.iter().all(|&byte| byte < 0x80) {
-        return EntryPath::verbatim(path);
-    }
-    let Ok(text) = std::str::from_utf8(path) else {
-        return EntryPath::verbatim(path);
-    };
-    let normalized = ZipFilePath::from_str(text);
-    if normalized.as_str().as_bytes() == path {
-        EntryPath::from(normalized)
-    } else {
-        EntryPath::verbatim(path)
-    }
-}
-
 fn dos_datetime(timestamp: i64) -> Result<DosDateTime> {
     if date_overflows(timestamp) {
         return Err(Error::fatal(format!("timestamp too large for this system: {timestamp}")));
@@ -257,21 +249,9 @@ fn dos_datetime(timestamp: i64) -> Result<DosDateTime> {
     let Some(local) = to_local_time(timestamp) else {
         return Err(Error::fatal(format!("timestamp too large for this system: {timestamp}")));
     };
-    let month = local.month as u8;
-    let day = local.day as u8;
-    let hour = local.hour as u8;
-    let minute = local.minute as u8;
-    let second = local.second as u8;
-    let year = u16::try_from(local.year).ok();
-    if let Some(dos) = year.and_then(|year| {
-        DosDateTime::from_components(year, month, day, hour, minute, second)
-    }) {
-        return Ok(dos);
-    }
-    let clamped = local.year.clamp(1980, 2107) as u16;
-    let utc = UtcDateTime::from_components(clamped, month, day, hour, minute, second, 0)
-        .ok_or_else(|| Error::fatal(format!("timestamp too large for this system: {timestamp}")))?;
-    Ok(DosDateTime::from(&utc))
+    let date = local.day + local.month * 32 + (local.year - 1980) * 512;
+    let time = local.second / 2 + local.minute * 32 + local.hour * 2048;
+    Ok(DosDateTime::from_raw(time as u16, date as u16))
 }
 
 fn deflate_raw(data: &[u8], level: i32) -> Option<Vec<u8>> {
@@ -289,4 +269,171 @@ fn deflate_raw(data: &[u8], level: i32) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::oid::HashKind;
+
+    struct Capture(Rc<RefCell<Vec<u8>>>);
+
+    impl Output for Capture {
+        fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn open(time: i64, level: i32) -> (ZipArchive<'static>, Rc<RefCell<Vec<u8>>>) {
+        let bytes = Rc::new(RefCell::new(Vec::new()));
+        let archive = ZipArchive::new(Box::new(Capture(bytes.clone())), time, level).unwrap();
+        (archive, bytes)
+    }
+
+    fn oid() -> Oid {
+        Oid::from_raw(HashKind::Sha1, &[0u8; 20]).unwrap()
+    }
+
+    fn le16(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+    }
+
+    fn le32(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    const LATE: i64 = 0x8000_0000;
+
+    #[test]
+    fn pre_1980_timestamp_writes_gits_raw_dos_date() {
+        let (mut zip, bytes) = open(0, 6);
+        zip.write_entry(&oid(), b"f", Mode::FILE, Some(b"hi\n"), 3, Some(true)).unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        assert_eq!(le16(&bytes, 4), 10);
+        assert_eq!(le16(&bytes, 6), 0);
+        assert_eq!(le16(&bytes, 8), 0);
+        assert_eq!(le32(&bytes, 18), 3);
+        let local = to_local_time(0).unwrap();
+        assert!(local.year < 1980);
+        let date = (local.day + local.month * 32 + (local.year - 1980) * 512) as u16;
+        let time = (local.second / 2 + local.minute * 32 + local.hour * 2048) as u16;
+        assert_eq!(le16(&bytes, 10), time);
+        assert_eq!(le16(&bytes, 12), date);
+        assert_ne!(date, 0x0021);
+        assert_eq!(le16(&bytes, 26), 1);
+        assert_eq!(le16(&bytes, 28), 9);
+        assert_eq!(&bytes[31..40], &[0x55, 0x54, 5, 0, 1, 0, 0, 0, 0]);
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(le32(&bytes, central), 0x0201_4b50);
+        assert_eq!(le16(&bytes, central + 12), time);
+        assert_eq!(le16(&bytes, central + 14), date);
+        assert_eq!(le16(&bytes, central + 30), 9);
+    }
+
+    #[test]
+    fn utf8_flag_keeps_exact_non_ascii_path_bytes() {
+        let path = b"caf\\\xc3\xa9.txt";
+        let (mut zip, bytes) = open(LATE, 6);
+        zip.write_entry(&oid(), path, Mode::FILE, Some(b"text\n"), 5, Some(false)).unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(le16(&bytes, 6), 0x0800);
+        let name_len = le16(&bytes, 26) as usize;
+        assert_eq!(name_len, path.len());
+        assert_eq!(&bytes[30..30 + name_len], path);
+        let eocd = bytes.len() - 22;
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(le16(&bytes, central + 8), 0x0800);
+        let central_name_len = le16(&bytes, central + 28) as usize;
+        assert_eq!(&bytes[central + 46..central + 46 + central_name_len], path);
+    }
+
+    #[test]
+    fn zip64_size_threshold_follows_git_strict_greater_than() {
+        let content = b"hello world hello world hello world hello world\n";
+        let (mut zip, bytes) = open(LATE, 6);
+        zip.write_entry(&oid(), b"boundary", Mode::FILE, Some(content), 0xffff_ffff, Some(true))
+            .unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(le16(&bytes, 4), 10);
+        assert_eq!(le16(&bytes, 28), 0);
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        assert_ne!(le32(&bytes, eocd - 20), 0x0706_4b50);
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(central, bytes.len() - 22 - le32(&bytes, eocd + 12) as usize);
+        assert_eq!(le16(&bytes, central + 6), 10);
+        assert_eq!(le32(&bytes, central + 24), 0xffff_ffff);
+        assert_eq!(le16(&bytes, central + 30), 0);
+
+        let (mut zip, bytes) = open(LATE, 6);
+        zip.write_entry(&oid(), b"over", Mode::FILE, Some(content), 0x1_0000_0000, Some(true))
+            .unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(le16(&bytes, 4), 45);
+        let name_len = le16(&bytes, 26) as usize;
+        assert_eq!(le16(&bytes, 28), 20);
+        let local_extra = 30 + name_len;
+        assert_eq!(le16(&bytes, local_extra), 1);
+        assert_eq!(le16(&bytes, local_extra + 2), 16);
+        assert_eq!(
+            u64::from_le_bytes(bytes[local_extra + 4..local_extra + 12].try_into().unwrap()),
+            0x1_0000_0000
+        );
+        let eocd = bytes.len() - 22;
+        assert_ne!(le32(&bytes, eocd - 20), 0x0706_4b50);
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(le16(&bytes, central + 6), 45);
+        assert_eq!(le32(&bytes, central + 24), 0xffff_ffff);
+        assert_eq!(le16(&bytes, central + 30), 12);
+        let central_name_len = le16(&bytes, central + 28) as usize;
+        let central_extra = central + 46 + central_name_len;
+        assert_eq!(le16(&bytes, central_extra), 1);
+        assert_eq!(le16(&bytes, central_extra + 2), 8);
+        assert_eq!(
+            u64::from_le_bytes(bytes[central_extra + 4..central_extra + 12].try_into().unwrap()),
+            0x1_0000_0000
+        );
+    }
+
+    #[test]
+    fn zip64_directory_trailer_starts_above_65535_entries() {
+        let (mut zip, bytes) = open(LATE, 6);
+        for _ in 0..65535 {
+            zip.write_entry(&oid(), b"d/", Mode::DIRECTORY, None, 0, None).unwrap();
+        }
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        assert_eq!(le16(&bytes, eocd + 8), 0xffff);
+        assert_eq!(le16(&bytes, eocd + 10), 0xffff);
+        assert_ne!(le32(&bytes, eocd - 20), 0x0706_4b50);
+
+        let (mut zip, bytes) = open(LATE, 6);
+        for _ in 0..65536 {
+            zip.write_entry(&oid(), b"d/", Mode::DIRECTORY, None, 0, None).unwrap();
+        }
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        assert_eq!(le16(&bytes, eocd + 8), 0xffff);
+        assert_eq!(le16(&bytes, eocd + 10), 0xffff);
+        let locator = eocd - 20;
+        assert_eq!(le32(&bytes, locator), 0x0706_4b50);
+        let record = locator - 56;
+        assert_eq!(le32(&bytes, record), 0x0606_4b50);
+        assert_eq!(u64::from_le_bytes(bytes[record + 32..record + 40].try_into().unwrap()), 65536);
+    }
 }

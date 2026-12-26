@@ -89,7 +89,7 @@
     {
       "name": "rawzip",
       "repo": "laputa-systems/rawzip",
-      "commit": "b38611b6cddd4d16b7073c80a9305d2bce5c86c1",
+      "commit": "a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d",
       "license": "MIT",
       "role": "ZIP and ZIP64 archive serialization"
     }

@@ -197,8 +197,8 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rawzip"
-version = "0.6.0"
-source = "git+https://github.com/laputa-systems/rawzip?rev=b38611b6cddd4d16b7073c80a9305d2bce5c86c1#b38611b6cddd4d16b7073c80a9305d2bce5c86c1"
+version = "0.7.0"
+source = "git+https://github.com/laputa-systems/rawzip?rev=a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d#a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d"
 
 [[package]]
 name = "ring"

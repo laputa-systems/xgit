@@ -711,6 +711,7 @@ fn zip_archive_serialization_matches_git_layout() {
     repo.write("dir/file.txt", &"alpha\n".repeat(64));
     fs::write(repo.path.join("data.bin"), b"binary\0content\n").unwrap();
     repo.write("caf\u{e9}.txt", "unicode\n");
+    repo.write("caf\\\u{e9}.txt", "backslash unicode\n");
     repo.write("repeat.txt", &"hello world\n".repeat(64));
     repo.ok(&[
         "update-index",
@@ -718,6 +719,7 @@ fn zip_archive_serialization_matches_git_layout() {
         "dir/file.txt",
         "data.bin",
         "caf\u{e9}.txt",
+        "caf\\\u{e9}.txt",
         "repeat.txt",
     ]);
     let exec_oid =
@@ -735,7 +737,7 @@ fn zip_archive_serialization_matches_git_layout() {
     let bytes = fs::read(repo.path.join("archive.zip")).unwrap();
     let parsed = parse_zip(&bytes);
     assert_eq!(parsed.comment, commit.as_bytes());
-    assert_eq!(parsed.entries.len(), 7);
+    assert_eq!(parsed.entries.len(), 8);
     assert!(parsed.entries.iter().all(|entry| entry.version_needed == 10));
 
     let dir = parsed.entry(b"dir/");
@@ -772,6 +774,11 @@ fn zip_archive_serialization_matches_git_layout() {
     assert_eq!(unicode.flags & 0x0800, 0x0800);
     assert_eq!(unicode.internal, 1);
 
+    let backslash = parsed.entry(b"caf\\\xc3\xa9.txt");
+    assert_eq!(backslash.flags & 0x0800, 0x0800);
+    assert_eq!(backslash.internal, 1);
+    assert_eq!(backslash.uncompressed, 18);
+
     let repeat = parsed.entry(b"repeat.txt");
     assert_eq!(repeat.method, 8);
     assert_eq!(repeat.uncompressed, 768);
@@ -786,6 +793,7 @@ fn zip_archive_serialization_matches_git_layout() {
             (entry.version_needed, entry.flags, entry.method, entry.crc)
         );
         assert_eq!((local.compressed, local.uncompressed), (entry.compressed, entry.uncompressed));
+        assert_eq!((local.time, local.date), (entry.time, entry.date));
         assert_eq!(local.extra, entry.extra);
         assert_eq!(extra_field(&entry.extra, 0x5455), Some(ut.as_slice()));
     }
@@ -811,6 +819,18 @@ fn zip_archive_serialization_matches_git_layout() {
         assert_eq!(extra_field(&entry.extra, 0x5455), None);
         let local = parse_local(&late.bytes, entry);
         assert_eq!(extra_field(&local.extra, 0x5455), None);
+    }
+
+    repo.ok(&["archive", "--format=zip", "--mtime=@0 +0000", "-o", "epoch.zip", "HEAD"]);
+    let epoch = fs::read(repo.path.join("epoch.zip")).unwrap();
+    let epoch = parse_zip(&epoch);
+    for entry in &epoch.entries {
+        assert_eq!((entry.time, entry.date), (0, 0xec21));
+        let local = parse_local(&epoch.bytes, entry);
+        let raw = &epoch.bytes[entry.offset as usize + 10..entry.offset as usize + 14];
+        assert_eq!(raw, [0, 0, 0x21, 0xec]);
+        assert_eq!(extra_field(&entry.extra, 0x5455), Some(&[1u8, 0, 0, 0, 0][..]));
+        assert_eq!(local.extra, entry.extra);
     }
 }
 
@@ -852,6 +872,8 @@ struct LocalEntry {
     version_needed: u16,
     flags: u16,
     method: u16,
+    time: u16,
+    date: u16,
     crc: u32,
     compressed: u32,
     uncompressed: u32,
@@ -930,6 +952,8 @@ fn parse_local(bytes: &[u8], entry: &CentralEntry) -> LocalEntry {
         version_needed: le16(bytes, at + 4),
         flags: le16(bytes, at + 6),
         method: le16(bytes, at + 8),
+        time: le16(bytes, at + 10),
+        date: le16(bytes, at + 12),
         crc: le32(bytes, at + 14),
         compressed: le32(bytes, at + 18),
         uncompressed: le32(bytes, at + 22),
