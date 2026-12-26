@@ -556,3 +556,10 @@ crates/xgit-core/src/upload_pack/pack.rs	git	upload-pack.c builtin/pack-objects.
 crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/update_worktree.rs	git	builtin/receive-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/restore.rs	git	builtin/checkout.c	GPL-2.0-only
+crates/xgit-cli/src/commands/blame.rs	git	builtin/blame.c blame.c line-range.c	GPL-2.0-only
+crates/xgit-cli/src/commands/blame.rs	grit-git	grit-git/src/commands/blame.rs	GPL-2.0-only
+crates/xgit-core/src/blame.rs	git	blame.c line-range.c oidset.c	GPL-2.0-only
+crates/xgit-core/src/blame.rs	grit	blame.rs blame_ignore_revs.rs	MIT
+crates/xgit-core/src/blame/ignore.rs	git	builtin/blame.c oidset.c	GPL-2.0-only
+crates/xgit-core/src/blame/range.rs	git	line-range.c	GPL-2.0-only
+crates/xgit-core/src/blame/fuzzy.rs	git	blame.c	GPL-2.0-only
