@@ -549,7 +549,7 @@ fn collect_changes_worktree(
             }
             continue;
         }
-        if worktree.matches(index, entry, &meta, Trust::Marks)? {
+        if !worktree.ie_modified(index, entry, &meta)? {
             if status.fsmonitor_active {
                 status.fsmonitor_valid.insert(entry.path.clone());
             }

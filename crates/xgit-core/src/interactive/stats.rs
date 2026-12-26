@@ -133,6 +133,9 @@ pub(crate) fn get_modified_files(
         options.output_format = crate::diff::DIFF_FORMAT_PATCH;
         options.detect_rename = 0;
         options.pathspec = pathspec.clone();
+        if !to_index {
+            options.ignore_dirty_submodules = true;
+        }
         options.finalize(session.odb.hash(), &session.repository.config)?;
         let patch = if to_index {
             session.diff_index_cached(&index, &tree, &mut options, true)?
