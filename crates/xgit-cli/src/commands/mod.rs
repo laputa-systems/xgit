@@ -30,6 +30,7 @@ mod fast_import;
 mod for_each_ref;
 mod fetch_pack;
 mod for_each_repo;
+mod fsck;
 mod get_tar_commit_id;
 mod grep;
 mod hash_object;
@@ -106,6 +107,8 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("for-each-ref", for_each_ref::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
+    ("fsck", fsck::run),
+    ("fsck-objects", fsck::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("grep", grep::run),
     ("hash-object", hash_object::run),
