@@ -33,6 +33,7 @@ pub mod environment;
 pub mod error;
 pub mod fast_import;
 pub mod fetch_pack;
+pub mod fsck;
 pub mod fsck_object;
 pub mod grep;
 pub mod help;
