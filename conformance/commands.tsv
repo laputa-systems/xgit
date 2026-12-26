@@ -53,7 +53,7 @@ patch-id	E	required	diff-tree	patch-id	0
 apply	E	required	diff	apply	23	
 blame	E	required	diff,rev-list	blame	2	
 annotate	E	required	blame	-	0	alias of blame
-status	C	required	diff-index,ls-files	wt-status,untracked-cache	67	
+status	C	required	diff-index,ls-files	wt-status,untracked-cache,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/index/tests.rs,crates/xgit-cli/src/commands/update_index.rs	67	
 commit	C	required	status,commit-tree,write-tree,hook	commit,trailer,editor	42	
 hook	B	required	config	hooks,run-command	3	
 reset	C	required	read-tree,diff-index	reset	18	
@@ -93,7 +93,7 @@ remote-https	F	required	remote-http	-	0
 ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28	
 upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
 fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator	0	
-fetch	F	required	fetch-pack,for-each-ref	fetch,remote	40	
+fetch	F	required	fetch-pack,for-each-ref	fetch,remote,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/	40	
 clone	F	required	fetch,checkout,init	clone	53	
 pull	F	required	fetch,merge,rebase	pull	14	
 remote	F	required	config,for-each-ref	remote	26	
@@ -110,7 +110,7 @@ shell	F	required	upload-pack,receive-pack	shell	0
 index-pack	A	required	cat-file	pack,index-pack	0	
 unpack-objects	A	required	cat-file	pack	1	
 verify-pack	A	required	index-pack	-	0	
-pack-objects	G	required	rev-list,index-pack	packwrite,delta,list-filter	2	
+pack-objects	G	required	rev-list,index-pack	packwrite,delta,list-filter,crates/xgit-core/src/loose.rs	2	
 repack	G	required	pack-objects,multi-pack-index	repack	2	
 prune-packed	G	required	cat-file	-	1	
 prune	G	required	rev-list,prune-packed	reachable	1	
