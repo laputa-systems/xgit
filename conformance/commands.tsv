@@ -138,7 +138,7 @@ mailinfo	E	required	-	mailinfo	0	run by am
 mailsplit	E	required	-	-	0	run by am
 range-diff	E	required	log	range-diff	2	callers: agent skills for upgrades and rebases
 replace	D	required	update-ref	replace	2	callers: git-build and XSH tests
-sparse-checkout	C	required	read-tree	sparse	2	callers: the CI checkout action on every run, git-build and agent harness tests
+sparse-checkout	C	required	read-tree	sparse,index,unpack-trees,conformance/commands.tsv,crates/xgit-cli/src/commands/cat_file.rs,crates/xgit-cli/src/commands/check_attr.rs,crates/xgit-cli/src/commands/checkout_index.rs,crates/xgit-cli/src/commands/clean.rs,crates/xgit-cli/src/commands/ls_files.rs,crates/xgit-cli/src/commands/read_tree.rs,crates/xgit-cli/src/commands/rev_parse.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/write_tree.rs,tools/conform/src/plan.rs	2	callers: the CI checkout action on every run, git-build and agent harness tests
 bisect	D	required	rev-list,checkout	bisect-cmd	4	callers: agent skills and a benchmark harness
 notes	D	required	merge-tree,commit-tree	notes	0	callers: note refs in live checkouts; rebase and commit --amend copy notes
 interpret-trailers	C	excluded	commit	trailer	0	owner decision 2026-12-24: no caller found by source scan or trace

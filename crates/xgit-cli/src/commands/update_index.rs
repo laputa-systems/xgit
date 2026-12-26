@@ -157,7 +157,13 @@ fn update(
     // A held lock matters only if there is something to write, but then the index that was read
     // may be out of date, so the lock is not tried again.
     let lock = Lock::acquire(&path, policy.lock_options());
-    let mut index = Index::read(&path, odb.hash(), odb.notices())?;
+    let mut index = Index::read_with_sparsity(
+        repository,
+        &context.environment,
+        odb,
+        &path,
+        xgit_core::index::FullIndex::NotRequired,
+    )?;
     index.mark_skip_worktree_updated();
     policy.prepare(&mut index)?;
     worktree.begin_transaction()?;
@@ -403,6 +409,7 @@ impl Command<'_, '_> {
         let path = path::prefix_path(self.repository, &self.prefix, argument)?;
         self.update_one(&path)?;
         if let Some(executable) = self.executable {
+            self.expand_to_path(&path)?;
             let flip: &[u8] = if executable { b"+" } else { b"-" };
             if !self.index.set_executable(&path, executable) {
                 return Err(Error::Fatal([b"git update-index: cannot chmod ", flip, b"x '", &path, b"'"].concat()));
@@ -413,7 +420,19 @@ impl Command<'_, '_> {
         Ok(())
     }
 
+    fn expand_to_path(&mut self, path: &[u8]) -> Result<()> {
+        let icase = self.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        self.index.expand_to_path(
+            self.repository,
+            &self.context.environment,
+            self.odb,
+            path,
+            icase,
+        )
+    }
+
     fn update_one(&mut self, path: &[u8]) -> Result<()> {
+        self.expand_to_path(path)?;
         let needs_file = self.mark_valid.is_none() && self.mark_skip_worktree.is_none() && !self.force_remove;
         let file = needs_file.then(|| self.worktree.lstat(path));
         let mode = match &file {
@@ -518,6 +537,7 @@ impl Command<'_, '_> {
         if !verify_path(path, mode, self.worktree.settings()) {
             return Err(Error::failed(message([&"Invalid path '" as _, &path as _, &"'" as _])));
         }
+        self.expand_to_path(path)?;
         let mut entry = Entry::new(path.to_vec(), stage, entry_mode(mode), oid);
         entry.assume_valid = self.worktree.settings().assume_unchanged;
         self.add_entry(entry)?;
@@ -557,6 +577,7 @@ impl Command<'_, '_> {
                 return Ok(());
             }
             if mode == 0 {
+                self.expand_to_path(&path)?;
                 return self.index.remove(&path);
             }
             let result = self.add_object(mode, oid, &path, stage);
@@ -627,6 +648,26 @@ impl Command<'_, '_> {
             at += 1;
             if entry.stage != Stage::Merged || !pathspec.matches(&entry.path, entry.mode == Mode::GITLINK) {
                 continue;
+            }
+            if entry.mode.is_directory() {
+                let unchanged = match &head {
+                    Some(head) => {
+                        let trimmed = entry.path.strip_suffix(b"/").unwrap_or(&entry.path);
+                        tree::find(self.odb, head, trimmed)?
+                            .is_some_and(|old| old.mode == Some(Mode::DIRECTORY) && old.oid == entry.oid)
+                    }
+                    None => false,
+                };
+                if !unchanged {
+                    xgit_core::index::ensure_full_index(
+                        &mut self.index,
+                        self.repository,
+                        &self.context.environment,
+                        self.odb,
+                    )?;
+                    at = 0;
+                    continue;
+                }
             }
             if let Some(head) = &head
                 && let Some(old) = tree::find(self.odb, head, &entry.path)?

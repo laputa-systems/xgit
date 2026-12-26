@@ -10,6 +10,7 @@ mod read;
 mod refresh;
 mod resolve_undo;
 mod settings;
+pub(crate) mod sparse;
 mod stat;
 mod verify;
 mod worktree;
@@ -18,6 +19,7 @@ mod write;
 use std::path::{Path, PathBuf};
 
 use crate::environment::Environment;
+use crate::Result;
 use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::tree::Mode;
@@ -35,9 +37,15 @@ pub use settings::Settings;
 #[doc(inline)]
 pub use stat::Stat;
 #[doc(inline)]
-pub use verify::{entry_mode, verify_path};
+pub use verify::{entry_mode, verify_index_path, verify_path};
 #[doc(inline)]
 pub use worktree::{checked_out_commit, is_missing, Storage, Trust, Worktree};
+#[doc(inline)]
+pub use sparse::{
+    FullIndex, MissingIndexPath, SparseIndexPath, SparseWrite, expand_index, ensure_full_index,
+    mark_new_index_sparse,
+    resolve_sparse_index_path,
+};
 
 const NAME_LENGTH: u16 = 0x0fff;
 const EXTENDED: u16 = 0x4000;
@@ -131,6 +139,8 @@ pub struct Index {
     changed: bool,
     /// Whether the command may have changed marks of skip-worktree, which a hook is told.
     updated_skip_worktree: bool,
+    /// Upstream `sparse_index`: whether entries stand for directories outside the cone.
+    pub(crate) sparsity: sparse::Sparsity,
 }
 
 impl Index {
@@ -152,6 +162,7 @@ impl Index {
             timestamp: (0, 0),
             changed: false,
             updated_skip_worktree: false,
+            sparsity: sparse::Sparsity::Expanded,
         }
     }
 
@@ -171,9 +182,77 @@ impl Index {
         &self.entries
     }
 
-    /// Whether some entries stand for whole directories outside a sparse checkout.
+    /// Whether the index is in sparse-index mode, collapsed or partially expanded.
     pub fn is_sparse(&self) -> bool {
-        self.extension(SPARSE_DIRECTORIES).is_some()
+        self.sparsity != sparse::Sparsity::Expanded
+    }
+
+    /// Whether some entries stand for whole directories outside the sparse checkout.
+    pub fn has_sparse_directories(&self) -> bool {
+        self.entries.iter().any(|entry| entry.mode.is_directory())
+    }
+
+    pub(crate) fn sparsity(&self) -> sparse::Sparsity {
+        self.sparsity
+    }
+
+    pub(crate) fn set_sparsity(&mut self, sparsity: sparse::Sparsity) {
+        self.sparsity = sparsity;
+    }
+
+    pub(crate) fn replace_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.changed = true;
+    }
+
+    /// Clears a skip-worktree mark without noting that the index changed, as upstream's
+    /// `clear_skip_worktree_from_present_files` does.
+    pub(crate) fn clear_skip_worktree(&mut self, path: &[u8]) {
+        if let Ok(at) = self.position(path, Stage::Merged) {
+            self.entries[at].skip_worktree = false;
+        }
+    }
+
+    /// Reads the index the way a command does: upstream `repo_read_index`. A
+    /// [`FullIndex::Required`] command expands a sparse index; [`FullIndex::NotRequired`]
+    /// keeps it sparse when configuration allows. Files that exist in the worktree lose their
+    /// skip-worktree marks either way.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the index cannot be read, the settings are invalid, or a sparse directory
+    /// cannot be expanded or collapsed.
+    /// Upstream `expand_to_path`: expands the index when `path` lies below a sparse
+    /// directory entry.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a sparse directory cannot be expanded.
+    pub fn expand_to_path(
+        &mut self,
+        repository: &Repository,
+        environment: &Environment,
+        odb: &crate::odb::Odb,
+        path: &[u8],
+        icase: bool,
+    ) -> Result<()> {
+        sparse::expand_to_path(self, repository, environment, odb, path, icase)
+    }
+
+    pub fn read_with_sparsity(
+        repository: &Repository,
+        environment: &Environment,
+        odb: &crate::odb::Odb,
+        path: &Path,
+        full: FullIndex,
+    ) -> Result<Self> {
+        let fresh = matches!(
+            std::fs::metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        let mut index = Self::read(path, odb.hash(), odb.notices())?;
+        sparse::after_read(&mut index, repository, environment, odb, full, fresh)?;
+        Ok(index)
     }
 
     pub fn extension(&self, signature: [u8; 4]) -> Option<&[u8]> {

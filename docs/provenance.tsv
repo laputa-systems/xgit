@@ -284,6 +284,12 @@ crates/xgit-core/src/fast_import/tree.rs	git	builtin/fast-import.c tree.c	GPL-2.
 crates/xgit-cli/src/commands/clean.rs	git	builtin/clean.c	GPL-2.0-only
 crates/xgit-cli/src/commands/checkout_worker.rs	git	builtin/checkout--worker.c	GPL-2.0-only
 crates/xgit-cli/src/commands/credential_store.rs	git	builtin/credential-store.c strbuf.c	GPL-2.0-only
+crates/xgit-cli/src/commands/sparse_checkout.rs	git	builtin/sparse-checkout.c	GPL-2.0-only
+crates/xgit-core/src/sparse.rs	git	sparse-index.c builtin/sparse-checkout.c	GPL-2.0-only
+crates/xgit-core/src/sparse/config.rs	git	worktree.c config.c sparse-index.c	GPL-2.0-only
+crates/xgit-core/src/index/sparse.rs	git	sparse-index.c read-cache.c	GPL-2.0-only
+crates/xgit-core/src/sparse/pattern.rs	git	dir.c builtin/sparse-checkout.c	GPL-2.0-only
+crates/xgit-core/src/sparse/update.rs	git	unpack-trees.c builtin/sparse-checkout.c	GPL-2.0-only
 crates/xgit-cli/src/commands/pack_refs.rs	git	builtin/pack-refs.c pack-refs.c refs.c revision.c refs/files-backend.c refs/reftable-backend.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_remote.rs	git	builtin/ls-remote.c ref-filter.c versioncmp.c	GPL-2.0-only
 crates/xgit-core/src/connect.rs	git	connect.c	GPL-2.0-only

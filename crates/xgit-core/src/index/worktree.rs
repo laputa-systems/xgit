@@ -66,6 +66,10 @@ impl<'a> Worktree<'a> {
         &self.settings
     }
 
+    pub(crate) fn odb(&self) -> &'a Odb {
+        self.odb
+    }
+
     /// Starts an object transaction for the objects staged through this worktree.
     pub fn begin_transaction(&self) -> Result<()> {
         self.writer.begin_transaction()

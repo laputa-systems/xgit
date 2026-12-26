@@ -51,6 +51,7 @@ mod replace;
 mod sh_i18n_envsubst;
 mod show_branch;
 mod show_index;
+mod sparse_checkout;
 mod show_ref;
 mod stripspace;
 mod symbolic_ref;
@@ -115,6 +116,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
+    ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),

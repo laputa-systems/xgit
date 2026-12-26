@@ -22,6 +22,16 @@ fn same_entry(a: &Arg, b: &Arg) -> bool {
     a.entry.mode == b.entry.mode && a.entry.oid == b.entry.oid
 }
 
+fn sparse_stages(stages: &[StageArg]) -> Vec<StageArg> {
+    stages
+        .iter()
+        .map(|stage| match stage {
+            StageArg::Conflict => StageArg::Missing,
+            other => other.clone(),
+        })
+        .collect()
+}
+
 fn same_arg(a: Option<&Arg>, b: Option<&Arg>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -157,6 +167,16 @@ impl Unpacker<'_> {
         {
             return self.merged_entry(new_arg, Some(current_arg));
         }
+        if let Some(new_arg) = newtree
+            && oldtree.is_none()
+            && current_arg.entry.mode.is_directory() != new_arg.entry.mode.is_directory()
+            && current_arg.entry.stage == Stage::Merged
+        {
+            return self.merged_entry(new_arg, Some(current_arg));
+        }
+        if current_arg.entry.mode.is_directory() {
+            return self.merged_sparse_dir(&sparse_stages(stages));
+        }
         self.reject_merge(current_arg)
     }
 
@@ -201,6 +221,9 @@ impl Unpacker<'_> {
                 && !same_entry(index_arg, remote_arg)
                 && !same_arg(Some(index_arg), head)
             {
+                if index_arg.entry.mode.is_directory() {
+                    return self.merged_sparse_dir(&sparse_stages(stages));
+                }
                 return self.reject_merge(index_arg);
             }
             return self.merged_entry(remote_arg, index);
@@ -208,6 +231,9 @@ impl Unpacker<'_> {
         if let Some(index_arg) = index
             && !same_arg(Some(index_arg), head)
         {
+            if index_arg.entry.mode.is_directory() {
+                return self.merged_sparse_dir(&sparse_stages(stages));
+            }
             return self.reject_merge(index_arg);
         }
         if let Some(head_arg) = head {
@@ -255,6 +281,9 @@ impl Unpacker<'_> {
             }
         }
         if let Some(index_arg) = index {
+            if index_arg.entry.mode.is_directory() {
+                return self.merged_sparse_dir(&sparse_stages(stages));
+            }
             self.verify_uptodate(index_arg, Reject::NotUptodateFile)?;
         }
         self.nontrivial_merge = true;
@@ -352,7 +381,7 @@ impl Unpacker<'_> {
     }
 
     fn verify_uptodate_1(&self, ce: &Arg, kind: Reject) -> Result<()> {
-        if self.options.index_only {
+        if self.options.index_only || ce.entry.mode.is_directory() {
             return Ok(());
         }
         let marked = ce.entry.assume_valid || ce.entry.skip_worktree;

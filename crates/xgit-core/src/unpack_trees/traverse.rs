@@ -202,10 +202,30 @@ pub(super) fn compare_entry(ce_path: &[u8], info: &TraverseInfo, name: &[u8], na
     if order != Ordering::Equal {
         return order;
     }
-    if ce_path.len() > info.path.len() + name.len() {
-        Ordering::Greater
+    let expected = info.path.len() + name.len();
+    if ce_path.len() > expected {
+        if ce_path.len() == expected + 1 && ce_path.last() == Some(&b'/') {
+            Ordering::Equal
+        } else {
+            Ordering::Greater
+        }
     } else {
         Ordering::Equal
+    }
+}
+
+/// Upstream `sparse_dir_matches_path`: whether the sparse directory entry `ce_path` (ending
+/// in `/`) names the directory `name` below `info`.
+pub(super) fn sparse_dir_matches_path(ce_path: &[u8], info: &TraverseInfo, name: &[u8]) -> bool {
+    if !ce_path.ends_with(b"/") {
+        return false;
+    }
+    if !info.path.is_empty() {
+        ce_path.len() == info.path.len() + name.len() + 1
+            && ce_path.starts_with(&info.path)
+            && &ce_path[info.path.len()..info.path.len() + name.len()] == name
+    } else {
+        ce_path.len() == name.len() + 1 && ce_path.starts_with(name)
     }
 }
 
@@ -223,6 +243,15 @@ pub(super) fn ce_in_traverse_path(ce_path: &[u8], info: &TraverseInfo) -> bool {
 
 impl Unpacker<'_> {
     pub(super) fn traverse_trees(&mut self, cursors: &mut [TreeCursor], info: &mut TraverseInfo) -> Result<()> {
+        self.traverse_trees_with(cursors, info, false)
+    }
+
+    pub(super) fn traverse_trees_with(
+        &mut self,
+        cursors: &mut [TreeCursor],
+        info: &mut TraverseInfo,
+        sparse: bool,
+    ) -> Result<()> {
         let n = cursors.len();
         loop {
             let mut first: Option<Vec<u8>> = None;
@@ -254,7 +283,11 @@ impl Unpacker<'_> {
             if mask == 0 {
                 return Ok(());
             }
-            let used = self.unpack_callback(n, mask, dirmask, &names, info)?;
+            let used = if sparse {
+                self.unpack_sparse_callback(n, mask, dirmask, &names, info)?
+            } else {
+                self.unpack_callback(n, mask, dirmask, &names, info)?
+            };
             for i in 0..n {
                 if used & (1_u64 << i) != 0
                     && let Some(idx) = matched[i]
@@ -281,7 +314,15 @@ impl Unpacker<'_> {
                 None => rel,
             };
             match name_compare(p_name, ce_name) {
-                Ordering::Equal => return if slash.is_none() { Some(idx) } else { None },
+                Ordering::Equal => {
+                    if slash.is_none() {
+                        return Some(idx);
+                    }
+                    if ce.mode.is_directory() {
+                        return Some(idx);
+                    }
+                    return None;
+                }
                 Ordering::Greater => continue,
                 Ordering::Less => {
                     if p_name.len() < ce_name.len()
@@ -342,7 +383,7 @@ impl Unpacker<'_> {
                 }
             }
         }
-        self.unpack_single_entry(n, mask, dirmask, &mut src, names, info)?;
+        let is_new_sparse_dir = self.unpack_single_entry(n, mask, dirmask, &mut src, names, info)?;
         if merge && let Some(idx) = matched_index {
             let same_name = self.src[idx].entry.stage != Stage::Merged;
             if same_name {
@@ -352,20 +393,59 @@ impl Unpacker<'_> {
             }
         }
         if dirmask != 0 {
-            let mut children = Vec::with_capacity(n);
-            for (i, name) in names.iter().enumerate() {
-                if dirmask & (1_u64 << i) != 0
-                    && let Some(entry) = name
-                {
-                    children.push(TreeCursor::open(self.odb, entry.oid)?);
-                } else {
-                    children.push(TreeCursor::empty());
+            let sparse_entry = match &src[0] {
+                StageArg::Entry(arg) => {
+                    arg.entry.mode.is_directory()
+                        && sparse_dir_matches_path(&arg.entry.path, info, &p.name)
                 }
+                _ => false,
+            };
+            if !sparse_entry && !is_new_sparse_dir {
+                let mut children = Vec::with_capacity(n);
+                for (i, name) in names.iter().enumerate() {
+                    if dirmask & (1_u64 << i) != 0
+                        && let Some(entry) = name
+                    {
+                        children.push(TreeCursor::open(self.odb, entry.oid)?);
+                    } else {
+                        children.push(TreeCursor::empty());
+                    }
+                }
+                let df_conflicts = info.df_conflicts | (mask & !dirmask);
+                let mut child = info.child(&p.name, p.mode.is_directory(), df_conflicts);
+                self.traverse_trees(&mut children, &mut child)?;
             }
-            let df_conflicts = info.df_conflicts | (mask & !dirmask);
-            let mut child = info.child(&p.name, p.mode.is_directory(), df_conflicts);
-            self.traverse_trees(&mut children, &mut child)?;
         }
+        Ok(mask)
+    }
+
+    /// Upstream `unpack_sparse_callback`: merge inside a sparse directory, with the old
+    /// sparse directory's tree as the "index" side.
+    fn unpack_sparse_callback(
+        &mut self,
+        n: usize,
+        mask: u64,
+        dirmask: u64,
+        names: &[Option<DirEntry>],
+        info: &TraverseInfo,
+    ) -> Result<u64> {
+        let mut src: Vec<StageArg> = vec![StageArg::Missing; n];
+        if let Some(entry) = names.first().and_then(Option::as_ref) {
+            let mut path = info.path.clone();
+            path.extend_from_slice(&entry.name);
+            if dirmask & 1 != 0 {
+                path.push(b'/');
+            }
+            let mut transient = crate::index::Entry::new(path, Stage::Merged, entry.mode, entry.oid);
+            transient.skip_worktree = true;
+            src[0] = StageArg::Entry(Arg {
+                entry: transient,
+                conflicted: false,
+                new_skip_worktree: true,
+            });
+        }
+        let shifted = &names[1.min(n)..];
+        self.unpack_single_entry(n.saturating_sub(1), mask >> 1, dirmask >> 1, &mut src, shifted, info)?;
         Ok(mask)
     }
 }

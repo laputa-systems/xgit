@@ -14,7 +14,7 @@ use xgit_core::dir::{Dir, DirEntry, Flags, index_name_is_other};
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
 use xgit_core::ignore::Dtype;
-use xgit_core::index::{Entry, Index, Stage, Worktree};
+use xgit_core::index::{Entry, FullIndex, Index, Stage, Worktree, expand_index};
 use xgit_core::number;
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{self, Answer, ObjectNames};
@@ -953,6 +953,11 @@ fn index_name_position(index: &Index, path: &[u8]) -> std::result::Result<usize,
     }
 }
 
+fn sparse_dir_in_range(index: &Index, max_prefix: Option<&[u8]>, max_prefix_len: usize) -> bool {
+    let range = prune_range(index, max_prefix, max_prefix_len);
+    index.entries()[range].iter().any(|entry| entry.mode.is_directory())
+}
+
 fn prune_range(index: &Index, max_prefix: Option<&[u8]>, max_prefix_len: usize) -> std::ops::Range<usize> {
     let entries = index.entries();
     let Some(prefix) = max_prefix else { return 0..entries.len() };
@@ -1059,28 +1064,34 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
     let index_path = Index::path(&repository, &context.environment, &directory);
-    let index = Index::read(&index_path, odb.hash(), odb.notices())?;
+    let mut index = Index::read_with_sparsity(
+        &repository,
+        &context.environment,
+        &odb,
+        &index_path,
+        FullIndex::NotRequired,
+    )?;
     if require_work_tree && !inside_work_tree {
         context.enter_work_tree(&repository)?;
     }
-    if !options.show_sparse_dirs && index.entries().iter().any(|entry| entry.mode.is_directory()) {
-        return Err(Error::unsupported("git ls-files with a sparse index"));
-    }
     let worktree = Worktree::open(&repository, &context.environment, &odb)?;
     let converter = Converter::load(&context.environment, &repository.config, Some(&repository), odb.notices())?;
-    let mut dir = Dir::new(&context.environment, &repository, &index, Some(&odb), odb.notices())?;
-    for action in &options.exclude_actions {
-        match action {
-            ExcludeAction::Pattern(pattern) => dir.add_command_line_pattern(pattern),
-            ExcludeAction::File(fname) => dir.add_exclude_file(fname)?,
-            ExcludeAction::Standard => dir.setup_standard_excludes()?,
-            ExcludeAction::PerDirectory(name) => dir.set_exclude_per_directory(name.clone()),
-        }
-    }
-    dir.flags.set(Flags::SHOW_IGNORED, options.show_ignored);
-    dir.flags.set(Flags::SHOW_OTHER_DIRECTORIES, options.show_other_directories);
-    dir.flags.set(Flags::HIDE_EMPTY_DIRECTORIES, options.hide_empty_directories);
-
+    let prefix_opt: Option<&[u8]> = if prefix_bytes.is_empty() { None } else { Some(&prefix_bytes) };
+    let globals = Global::from_environment(&context.environment)?;
+    let byte_arguments: Vec<&[u8]> = parsed.arguments.iter().map(|argument| argument.as_bytes()).collect();
+    let parse_options = ParseOptions {
+        flags: ParseFlags { prefer_cwd: true, ..ParseFlags::default() },
+        globals,
+        prefix: prefix_opt,
+        work_tree: repository.work_tree.as_deref(),
+        git_dir: Some(repository.git_dir.as_path()),
+    };
+    let pathspec = Pathspec::parse(&parse_options, Magic::NONE, &byte_arguments)?;
+    let max_prefix = pathspec.common_prefix().map(<[u8]>::to_vec);
+    let max_prefix_len = max_prefix.as_ref().map_or(0, |prefix| {
+        let len = prefix.len();
+        if prefix.last() == Some(&b'/') { len - 1 } else { len }
+    });
     if options.format.is_some()
         && (options.show_stage
             || options.show_others
@@ -1108,9 +1119,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if options.show_tag || options.show_stage {
         options.skipping_duplicates = false;
     }
-    if dir.exclude_per_directory().is_some() {
-        options.exc_given = true;
-    }
     if options.recurse_submodules
         && (options.show_deleted
             || options.show_others
@@ -1131,22 +1139,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(Error::unsupported("ls-files --recurse-submodules"));
     }
 
-    let prefix_opt: Option<&[u8]> = if prefix_bytes.is_empty() { None } else { Some(&prefix_bytes) };
-    let globals = Global::from_environment(&context.environment)?;
-    let byte_arguments: Vec<&[u8]> = parsed.arguments.iter().map(|argument| argument.as_bytes()).collect();
-    let parse_options = ParseOptions {
-        flags: ParseFlags { prefer_cwd: true, ..ParseFlags::default() },
-        globals,
-        prefix: prefix_opt,
-        work_tree: repository.work_tree.as_deref(),
-        git_dir: Some(repository.git_dir.as_path()),
-    };
-    let pathspec = Pathspec::parse(&parse_options, Magic::NONE, &byte_arguments)?;
-    let max_prefix = pathspec.common_prefix().map(<[u8]>::to_vec);
-    let max_prefix_len = max_prefix.as_ref().map_or(0, |prefix| {
-        let len = prefix.len();
-        if prefix.last() == Some(&b'/') { len - 1 } else { len }
-    });
     let ps_matched = if !pathspec.items.is_empty() && options.error_unmatch {
         Some(vec![Match::NONE; pathspec.items.len()])
     } else {
@@ -1181,6 +1173,28 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     };
     let quote_path = repository.config.flag("core.quotepath")?.unwrap_or(true);
     let prefix = if options.show_full_name { Vec::new() } else { prefix_bytes };
+
+    if !options.show_sparse_dirs
+        && (options.show_cached || options.show_stage || options.show_deleted || options.show_modified)
+        && sparse_dir_in_range(&index, max_prefix.as_deref(), max_prefix_len)
+    {
+        expand_index(&mut index, &repository, &context.environment, &odb, None)?;
+    }
+    let mut dir = Dir::new(&context.environment, &repository, &index, Some(&odb), odb.notices())?;
+    for action in &options.exclude_actions {
+        match action {
+            ExcludeAction::Pattern(pattern) => dir.add_command_line_pattern(pattern),
+            ExcludeAction::File(fname) => dir.add_exclude_file(fname)?,
+            ExcludeAction::Standard => dir.setup_standard_excludes()?,
+            ExcludeAction::PerDirectory(name) => dir.set_exclude_per_directory(name.clone()),
+        }
+    }
+    dir.flags.set(Flags::SHOW_IGNORED, options.show_ignored);
+    dir.flags.set(Flags::SHOW_OTHER_DIRECTORIES, options.show_other_directories);
+    dir.flags.set(Flags::HIDE_EMPTY_DIRECTORIES, options.hide_empty_directories);
+    if dir.exclude_per_directory().is_some() {
+        options.exc_given = true;
+    }
 
     let mut files = Files {
         repository: &repository,

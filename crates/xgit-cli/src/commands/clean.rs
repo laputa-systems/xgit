@@ -81,7 +81,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
     let index_path = Index::path(&repository, &context.environment, &directory);
-    let index = Index::read(&index_path, odb.hash(), odb.notices())?;
+    let index = Index::read_with_sparsity(
+        &repository,
+        &context.environment,
+        &odb,
+        &index_path,
+        xgit_core::index::FullIndex::NotRequired,
+    )?;
     let mut settings = clean::Settings::from_config(&repository.config)?;
     settings.columns.set_terminal_width(&context.environment);
     let colors_on =

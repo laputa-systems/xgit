@@ -133,7 +133,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, context.directory()?, &refs)?;
     let index_path = Index::path(&repository, &context.environment, &start);
-    let index = Index::read(&index_path, odb.hash(), odb.notices());
+    let index = Index::read_with_sparsity(
+        &repository,
+        &context.environment,
+        &odb,
+        &index_path,
+        xgit_core::index::FullIndex::NotRequired,
+    );
     let _ = odb.notices().write_to(&mut io::stderr().lock());
     let index = index?;
 

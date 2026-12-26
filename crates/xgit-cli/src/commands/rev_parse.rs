@@ -13,7 +13,7 @@ use xgit_core::date;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::Index;
-use xgit_core::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
+use xgit_core::object_name::{Answer, Hint, Named, ObjectNames, Options as NameOptions};
 use xgit_core::odb::Odb;
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::path::relative_path;
@@ -555,8 +555,13 @@ fn run_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> 
                 any_hash: state.output_algo.is_some(),
                 ..NameOptions::default()
             };
-            let names = names_for(world, &state);
-            let resolved = names.resolve(name, &options)?;
+            let resolved = match resolve_sparse_index_spec(world, &state, name, &options)? {
+                Some(answer) => answer,
+                None => {
+                    let names = names_for(world, &state);
+                    names.resolve(name, &options)?
+                }
+            };
             match resolved {
                 Answer::Found(named) => {
                     let oid = translate_output(world, state.output_algo, named.oid);
@@ -875,14 +880,47 @@ fn verify_filename(world: World<'_>, state: &mut State, arg: &[u8], diagnose: bo
     }
     let magic = arg.first() == Some(&b':') && !arg.get(1).is_some_and(u8::is_ascii_alphanumeric);
     if !magic {
-        let names = names_for(world, state);
-        names.explain_failure(arg)?;
+        let options = NameOptions { explain: true, ..NameOptions::default() };
+        if resolve_sparse_index_spec(world, state, arg, &options)?.is_none() {
+            let names = names_for(world, state);
+            names.explain_failure(arg)?;
+        }
     }
     Err(Error::Fatal(message([
         &"ambiguous argument '" as _,
         &arg as _,
         &"': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'" as _,
     ])))
+}
+
+fn resolve_sparse_index_spec(
+    world: World<'_>,
+    state: &State,
+    name: &[u8],
+    options: &NameOptions,
+) -> Result<Option<Answer>> {
+    let prefix = state.names_prefix.as_deref();
+    match xgit_core::index::resolve_sparse_index_path(
+        world.repository,
+        world.environment,
+        world.odb,
+        world.directory,
+        prefix,
+        name,
+    )? {
+        xgit_core::index::SparseIndexPath::NotApplicable => Ok(None),
+        xgit_core::index::SparseIndexPath::Found { oid, mode, path } => {
+            Ok(Some(Answer::Found(Named { oid, mode: Some(mode), path: Some(path) })))
+        }
+        xgit_core::index::SparseIndexPath::Missing(missing) => {
+            if options.explain
+                && let Some(error) = missing.error()
+            {
+                return Err(error);
+            }
+            Ok(Some(Answer::Missing))
+        }
+    }
 }
 
 fn emit_local_env_vars(output: &mut Vec<u8>) {

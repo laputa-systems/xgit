@@ -591,7 +591,34 @@ impl Session<'_> {
         Ok(Some(Info { size: self.content(object).len() as u64, ..info }))
     }
 
+    fn sparse_index_path(&self, name: &[u8]) -> Result<Option<xgit_core::index::SparseIndexPath>> {
+        let resolved = xgit_core::index::resolve_sparse_index_path(
+            self.repository,
+            self.environment,
+            self.odb,
+            self.directory,
+            None,
+            name,
+        )?;
+        Ok(match resolved {
+            xgit_core::index::SparseIndexPath::NotApplicable => None,
+            other => Some(other),
+        })
+    }
+
     fn resolve_one(&self, name: &[u8], require_path: bool) -> Result<Named> {
+        match self.sparse_index_path(name)? {
+            Some(xgit_core::index::SparseIndexPath::Found { oid, mode, path }) => {
+                return Ok(Named { oid, mode: Some(mode), path: Some(path) });
+            }
+            Some(xgit_core::index::SparseIndexPath::Missing(missing)) => {
+                return match missing.error() {
+                    Some(error) => Err(error),
+                    None => Err(not_a_name(name)),
+                };
+            }
+            Some(xgit_core::index::SparseIndexPath::NotApplicable) | None => {}
+        }
         match self.names.resolve(name, &Options { explain: true, require_path, any_hash: true, ..Options::default() })? {
             Answer::Found(named) => Ok(named),
             _ => Err(not_a_name(name)),
@@ -797,7 +824,14 @@ impl Session<'_> {
 
     fn batch_name(&mut self, batch: &Batch, name: &[u8], rest: Option<&[u8]>, contents: bool) -> Result<()> {
         let options = Options { follow_symlinks: batch.follow_symlinks, any_hash: true, ..Options::default() };
-        match self.names.resolve(name, &options)? {
+        let answer = match self.sparse_index_path(name)? {
+            Some(xgit_core::index::SparseIndexPath::Found { oid, mode, path }) => {
+                Answer::Found(Named { oid, mode: Some(mode), path: Some(path) })
+            }
+            Some(xgit_core::index::SparseIndexPath::Missing(_)) => Answer::Missing,
+            Some(xgit_core::index::SparseIndexPath::NotApplicable) | None => self.names.resolve(name, &options)?,
+        };
+        match answer {
             Answer::Found(named) => {
                 let row = Row { oid: named.oid, mode: named.mode, rest, info: None, storage: None };
                 self.batch_object(batch, Some(name), row, contents)
