@@ -31,7 +31,8 @@ pub use display::{
 };
 pub use merge::{
     MergeOptions, MergeOutcome, NotesMergeStrategy, find_merge_in_progress, merge_abort, merge_commit,
-    notes_merge, set_merge_ref, update_notes_ref, NOTES_MERGE_PARTIAL, NOTES_MERGE_REF, NOTES_MERGE_WORKTREE,
+    merge_worktree_display, notes_merge, set_merge_ref, update_notes_ref, NOTES_MERGE_PARTIAL,
+    NOTES_MERGE_REF, NOTES_MERGE_WORKTREE,
 };
 pub use rewrite::{RewriteConfig, RewriteTrees, init_copy_notes_for_rewrite};
 pub use tree::{

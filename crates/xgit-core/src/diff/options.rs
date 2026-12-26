@@ -467,7 +467,7 @@ pub fn parse_long(
                     return Err(bad_value("abbrev", value));
                 }
                 let mut len = parse_uint("abbrev", value)? as usize;
-                if len != 0 && len < 4 {
+                if len < 4 {
                     len = 4;
                 }
                 options.abbrev = len;
@@ -636,7 +636,7 @@ pub fn parse_long(
             }
             let value = value.unwrap_or(b"log");
             if value == b"log" || value == b"diff" || value == b"short" {
-                options.submodule_log = value == b"log" || value == b"short";
+                options.submodule_log = value == b"log";
                 options.submodule_diff = value == b"diff";
             } else {
                 let mut text = b"error: failed to parse --submodule option parameter: '".to_vec();
@@ -748,8 +748,39 @@ pub fn parse_long(
                 options.word_regex = Some(value.to_vec());
             }
         }
-        "color-moved" | "color-moved-ws" => {
-            return Err(Error::unsupported(format!("--{key}")));
+        "color-moved" => {
+            if negated {
+                options.color_moved = super::ColorMoved::No;
+            } else if let Some(value) = value {
+                let Some(moved) = super::moved::parse_color_moved(value) else {
+                    let mut text = super::moved::COLOR_MOVED_ERROR.to_vec();
+                    text.extend_from_slice(b"\nerror: bad --color-moved argument: ");
+                    text.extend_from_slice(value);
+                    return Err(Error::Failed { message: text, status: 129 });
+                };
+                options.color_moved = moved;
+            } else if options.color_moved == super::ColorMoved::No {
+                options.color_moved = super::ColorMoved::Zebra;
+            }
+        }
+        "color-moved-ws" => {
+            if negated {
+                options.color_moved_ws = 0;
+            } else {
+                let (value, consumed) = value_for(name, value, next)?;
+                let moved = match super::moved::parse_color_moved_ws_detailed(value) {
+                    Ok(moved) => moved,
+                    Err(detail) => {
+                        let mut text = detail;
+                        text.extend_from_slice(b"\nerror: invalid mode '");
+                        text.extend_from_slice(value);
+                        text.extend_from_slice(b"' in --color-moved-ws");
+                        return Err(Error::Failed { message: text, status: 129 });
+                    }
+                };
+                options.color_moved_ws = moved;
+                return Ok(Some(consumed));
+            }
         }
         "ws-error-highlight" => {
             let (val, consumed) = value_for(name, value, next)?;
@@ -1034,4 +1065,66 @@ pub fn handle_ignore_submodules_arg(options: &mut Options, arg: &[u8]) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&[u8]]) -> Options {
+        let mut options = Options::new();
+        let mut at = 0usize;
+        while at < arguments.len() {
+            let word = arguments[at];
+            let (name, value) = match word.iter().position(|&byte| byte == b'=') {
+                Some(eq) => (&word[..eq], Some(&word[eq + 1..])),
+                None => (word, None),
+            };
+            let next = arguments.get(at + 1).copied();
+            if let Some(consumed) = parse_long(&mut options, name, value, next).unwrap() {
+                at += usize::from(consumed);
+            }
+            at += 1;
+        }
+        options
+    }
+
+    #[test]
+    fn abbrev_zero_means_the_minimum_abbreviation() {
+        assert_eq!(parse(&[b"abbrev=0"]).abbrev, 4);
+        assert_eq!(parse(&[b"abbrev=1"]).abbrev, 4);
+        assert_eq!(parse(&[b"abbrev=3"]).abbrev, 4);
+        assert_eq!(parse(&[b"abbrev=4"]).abbrev, 4);
+        assert_eq!(parse(&[b"abbrev=7"]).abbrev, 7);
+        assert_eq!(parse(&[b"abbrev=100"]).abbrev, 100);
+        assert_eq!(parse(&[b"no-abbrev"]).abbrev, 0);
+        assert_eq!(parse(&[b"abbrev"]).abbrev, 7);
+    }
+
+    #[test]
+    fn submodule_formats_are_distinct() {
+        assert!(parse(&[b"submodule"]).submodule_log);
+        assert!(parse(&[b"submodule=log"]).submodule_log);
+        assert!(!parse(&[b"submodule=short"]).submodule_log);
+        assert!(parse(&[b"submodule=diff"]).submodule_diff);
+        assert!(!parse(&[b"submodule=diff"]).submodule_log);
+    }
+
+    #[test]
+    fn color_moved_options_parse_and_refuse_unknown_values() {
+        assert_eq!(parse(&[b"color-moved"]).color_moved, super::super::ColorMoved::Zebra);
+        assert_eq!(parse(&[b"color-moved=plain"]).color_moved, super::super::ColorMoved::Plain);
+        assert_eq!(parse(&[b"no-color-moved"]).color_moved, super::super::ColorMoved::No);
+        let bad = parse_long(&mut Options::new(), b"color-moved", Some(b"bogus"), None);
+        assert!(bad.is_err());
+        let bad = parse_long(&mut Options::new(), b"color-moved-ws", Some(b"bogus"), None);
+        assert!(bad.is_err());
+        let mixed = parse_long(
+            &mut Options::new(),
+            b"color-moved-ws",
+            Some(b"ignore-all-space,allow-indentation-change"),
+            None,
+        );
+        assert!(mixed.is_err());
+    }
 }
