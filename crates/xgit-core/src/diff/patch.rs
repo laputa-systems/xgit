@@ -1199,7 +1199,14 @@ fn external_side(
     let gitlink = spec.mode & S_IFMT == 0o160_000;
     if !gitlink && !spec.oid_valid {
         let path_bytes = match (&options.prefix, options.relative_name && options.prefix_length > 0) {
-            (Some(prefix), true) => [prefix.as_slice(), spec.path.as_slice()].concat(),
+            (Some(prefix), true) => {
+                let mut joined = prefix.clone();
+                if joined.last() != Some(&b'/') {
+                    joined.push(b'/');
+                }
+                joined.extend_from_slice(&spec.path);
+                joined
+            }
             _ => spec.path.clone(),
         };
         let path = Path::new(std::ffi::OsStr::from_bytes(&path_bytes));
