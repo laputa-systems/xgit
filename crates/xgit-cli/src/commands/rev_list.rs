@@ -267,6 +267,12 @@ impl MissingMap {
     }
 }
 
+enum HashCheck {
+    Intact,
+    Mismatch,
+    Missing,
+}
+
 struct Output<'a> {
     odb: &'a Odb,
     repository: &'a Repository,
@@ -314,16 +320,69 @@ impl Output<'_> {
         };
         if present {
             if self.options.verify_objects && kind != ObjectKind::Commit {
-                match self.odb.read_verified(&oid) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Err(fatal(format!("missing {} object '{oid}'", kind.name()))),
-                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
-                    Err(ReadError::Failed(error)) => return Err(error),
-                }
+                self.verify_listed_object(&oid, kind)?;
             }
             return Ok(true);
         }
         self.missing_object(oid, kind, path)
+    }
+
+    /// Upstream `finish_object` reads a listed object with `parse_object`: a bad stream or
+    /// hash prints `hash mismatch` but does not stop the walk.
+    fn verify_listed_object(&self, oid: &Oid, kind: ObjectKind) -> Result<()> {
+        match self.check_hash(oid)? {
+            HashCheck::Intact | HashCheck::Mismatch => Ok(()),
+            HashCheck::Missing => Err(fatal(format!("missing {} object '{oid}'", kind.name()))),
+        }
+    }
+
+    /// Upstream `get_reference` parses a referenced object with its hash checked and dies
+    /// `bad object <name>` when that fails under `--verify-objects`.
+    fn verify_referenced_object(&self, oid: &Oid, name: &[u8]) -> Result<()> {
+        match self.check_hash(oid)? {
+            HashCheck::Intact => Ok(()),
+            HashCheck::Mismatch | HashCheck::Missing => {
+                let _ = self.odb.notices().write_to(&mut io::stderr().lock());
+                Err(fatal([b"bad object ".as_slice(), name].concat()))
+            }
+        }
+    }
+
+    fn check_hash(&self, oid: &Oid) -> Result<HashCheck> {
+        let earlier = self.odb.notices().take();
+        let read = self.odb.read(oid);
+        let produced = self.odb.notices().take();
+        for notice in earlier {
+            self.odb.notices().push(notice);
+        }
+        match read {
+            Ok(Some(object)) => {
+                for notice in produced {
+                    self.odb.notices().push(notice);
+                }
+                Ok(if self.odb.is_intact(oid, &object)? {
+                    HashCheck::Intact
+                } else {
+                    HashCheck::Mismatch
+                })
+            }
+            Ok(None) => {
+                for notice in produced {
+                    self.odb.notices().push(notice);
+                }
+                Ok(HashCheck::Missing)
+            }
+            Err(ReadError::Corrupt(_)) => {
+                self.odb.notices().error(format!("hash mismatch {oid}"));
+                Ok(HashCheck::Mismatch)
+            }
+            Err(ReadError::Failed(error)) => {
+                for notice in produced {
+                    self.odb.notices().push(notice);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn missing_object(&mut self, oid: Oid, kind: ObjectKind, path: Option<&[u8]>) -> Result<bool> {
@@ -350,6 +409,10 @@ impl Output<'_> {
     }
 
     fn show_commit(&mut self, commit: &RevCommit) -> Result<()> {
+        if self.options.verify_objects {
+            let label = commit.oid.to_string();
+            self.verify_referenced_object(&commit.oid, label.as_bytes())?;
+        }
         if self.options.missing_only {
             return Ok(());
         }
@@ -1870,6 +1933,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if output.options.missing_action.collects() {
         for oid in missing_from_prepare {
             output.missing.add(oid, None, None);
+        }
+    }
+    if output.options.verify_objects {
+        let pending: Vec<(Oid, Vec<u8>)> = revision
+            .object_pending()
+            .iter()
+            .map(|entry| (entry.oid, entry.name.clone()))
+            .collect();
+        for (oid, name) in pending {
+            output.verify_referenced_object(&oid, &name)?;
         }
     }
     if revision.options().tree_objects {
