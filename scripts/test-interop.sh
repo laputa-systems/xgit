@@ -14,11 +14,24 @@ git=$2
 root=$PWD
 mkdir -p "$root/.work/tmp"
 fixture=$(mktemp -d "$root/.work/tmp/interop.XXXXXXXX")
-trap 'rm -rf "$fixture"' EXIT
+cleanup() {
+	status=$?
+	trap - EXIT
+	if ! rm -rf "$fixture"; then
+		echo "failed to remove fixture: $fixture" >&2
+		if [ "$status" -eq 0 ]; then
+			status=1
+		fi
+	fi
+	exit "$status"
+}
+trap cleanup EXIT
 interrupted() {
 	signal=$1
 	trap - EXIT HUP INT QUIT TERM
-	rm -rf "$fixture"
+	if ! rm -rf "$fixture"; then
+		echo "failed to remove fixture: $fixture" >&2
+	fi
 	kill -s "$signal" "$$"
 }
 trap 'interrupted HUP' HUP
