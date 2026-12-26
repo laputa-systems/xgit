@@ -397,6 +397,7 @@ crates/xgit-core/src/show_branch/render.rs	git	builtin/show-branch.c pretty.c co
 crates/xgit-core/src/show_branch/store.rs	git	builtin/show-branch.c commit.c pretty.c	GPL-2.0-only
 crates/xgit-core/src/upload_archive.rs	git	builtin/upload-archive.c archive.c	GPL-2.0-only
 crates/xgit-cli/src/commands/upload_archive.rs	git	builtin/upload-archive.c archive.c	GPL-2.0-only
+crates/xgit-cli/src/commands/upload_archive_writer.rs	git	builtin/upload-archive.c archive.c	GPL-2.0-only
 crates/xgit-core/src/upload_archive/tests.rs	git	builtin/upload-archive.c	GPL-2.0-only
 crates/xgit-cli/src/commands/patch_id.rs	git	builtin/patch-id.c	GPL-2.0-only
 crates/xgit-core/src/patch_id.rs	git	builtin/patch-id.c diff.c	GPL-2.0-only
