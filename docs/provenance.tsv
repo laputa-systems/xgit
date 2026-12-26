@@ -556,3 +556,9 @@ crates/xgit-core/src/upload_pack/pack.rs	git	upload-pack.c builtin/pack-objects.
 crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/update_worktree.rs	git	builtin/receive-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/restore.rs	git	builtin/checkout.c	GPL-2.0-only
+crates/xgit-cli/src/commands/apply.rs	git	builtin/apply.c apply.c	GPL-2.0-only
+crates/xgit-core/src/apply.rs	git	apply.c	GPL-2.0-only
+crates/xgit-core/src/apply/parse.rs	git	apply.c base85.c	GPL-2.0-only
+crates/xgit-core/src/apply/hunk.rs	git	apply.c	GPL-2.0-only
+crates/xgit-core/src/apply/worktree.rs	git	apply.c	GPL-2.0-only
+crates/xgit-core/src/apply/whitespace.rs	git	ws.c	GPL-2.0-only

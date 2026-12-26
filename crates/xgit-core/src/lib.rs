@@ -5,6 +5,7 @@
 //! of temporary files a signal must remove, and the trace of this process.
 
 pub mod advice;
+pub mod apply;
 pub mod bisect;
 pub mod bloom;
 pub mod archive;
