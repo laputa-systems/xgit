@@ -76,7 +76,7 @@ merge-one-file	E	required	merge-index,merge-file	merge-strategies	0	shell helper
 merge-resolve	E	required	merge-one-file	merge-strategies	0	shell helper upstream
 merge-octopus	E	required	merge-one-file	merge-strategies	0	shell helper upstream
 merge-ours	E	required	diff-index	-	0	
-merge-recursive	E	required	merge-tree	-	0	
+merge-recursive	E	required	merge-tree	crates/xgit-core/src/merge_ort.rs,conformance/commands.tsv	0	
 merge-recursive-ours	E	required	merge-recursive	-	0	
 merge-recursive-theirs	E	required	merge-recursive	-	0	
 merge-subtree	E	required	merge-recursive	-	0	

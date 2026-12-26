@@ -219,11 +219,12 @@ pub(crate) fn load_settings(config: &Config, options: &Options, odb: &Odb) -> Re
         rename_limit = value;
     }
     let mut detect_renames = true;
-    if let Some(value) = config.string("diff.renames")? {
-        detect_renames = crate::diff::parse_rename_value(value)? != 0;
-    }
-    if let Some(value) = config.string("merge.renames")? {
-        detect_renames = crate::diff::parse_rename_value(value)? != 0;
+    for key in ["diff.renames", "merge.renames"] {
+        let Some(entry) = config.get(key) else { continue };
+        detect_renames = match entry.value.as_deref() {
+            None => true,
+            Some(value) => crate::diff::parse_rename_value(value)? != 0,
+        };
     }
     if let Some(value) = options.detect_renames {
         detect_renames = value;
