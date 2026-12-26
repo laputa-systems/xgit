@@ -402,3 +402,32 @@ pub fn print_helper_status(refs: &[Ref], out: &mut dyn Write) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oid::{HashKind, Oid};
+
+    #[test]
+    fn urls_lose_only_the_user() {
+        assert_eq!(transport_anonymize_url(b"ssh://user@host/repo"), b"ssh://host/repo");
+        assert_eq!(transport_anonymize_url(b"user@host:repo"), b"host:repo");
+        assert_eq!(transport_anonymize_url(b"./local"), b"./local");
+        assert_eq!(transport_anonymize_url(b"http://host/path/user@x"), b"http://host/path/user@x");
+    }
+
+    #[test]
+    fn new_branch_status_lines_look_like_push() {
+        let hash = HashKind::Sha1;
+        let oid = Oid::from_hex(hash, b"0123456789abcdef0123456789abcdef01234567").unwrap();
+        let mut local = Ref::fresh(hash, b"refs/heads/main".to_vec());
+        local.new_oid = oid;
+        let mut remote = Ref::fresh(hash, b"refs/heads/main".to_vec());
+        remote.peer_ref = Some(Box::new(local));
+        remote.new_oid = oid;
+        remote.status = RefStatus::Ok;
+        let mut out = Vec::new();
+        print_push_status(b"./remote", std::slice::from_ref(&remote), false, false, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "To ./remote\n * [new branch]      main -> main\n");
+    }
+}

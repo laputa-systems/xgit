@@ -814,3 +814,17 @@ pub fn run(
     ret &= 0xff;
     Ok(ret as u8)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refs_are_only_normal_when_under_refs() {
+        assert!(check_ref_normal(b"refs/heads/main"));
+        assert!(check_ref_normal(b"refs/tags/v1"));
+        assert!(!check_ref_normal(b"HEAD"));
+        assert!(!check_ref_normal(b"refs/heads/bad..name"));
+        assert!(!check_ref_normal(b"refs/"));
+    }
+}
