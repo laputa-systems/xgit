@@ -18,7 +18,7 @@ use crate::object::ObjectKind;
 use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
 use crate::odb::{Odb, ReadError, Tag};
 use crate::oid::Oid;
-use crate::pathspec::Pathspec;
+use crate::pathspec::{Magic, Pathspec};
 use crate::refs::{Refs, Resolution};
 use crate::repository::{Discovery, Repository};
 use crate::run_command::{ChildProcess, Stream};
@@ -260,6 +260,13 @@ pub struct Revision<'a> {
     pub(super) reversed_commits: Option<Vec<RevCommit>>,
     pub(super) reversed_pos: usize,
     pub(super) bisect_distances: HashMap<Oid, i32>,
+    bloom_settings: Option<crate::bloom::BloomFilterSettings>,
+    bloom_keyvecs: Vec<crate::bloom::BloomKeyVec>,
+    bloom_active: bool,
+    bloom_not_present: u32,
+    bloom_maybe: u32,
+    bloom_definitely_not: u32,
+    bloom_false_positive: u32,
 }
 
 impl<'a> Revision<'a> {
@@ -311,6 +318,13 @@ impl<'a> Revision<'a> {
             reversed_commits: None,
             reversed_pos: 0,
             bisect_distances: HashMap::new(),
+            bloom_settings: None,
+            bloom_keyvecs: Vec::new(),
+            bloom_active: false,
+            bloom_not_present: 0,
+            bloom_maybe: 0,
+            bloom_definitely_not: 0,
+            bloom_false_positive: 0,
         }
     }
 
@@ -1080,6 +1094,161 @@ impl<'a> Revision<'a> {
         Ok(oids)
     }
 
+    /// Upstream `prepare_to_use_bloom_filter`: derive changed-path keys from the pathspec.
+    fn prepare_bloom_filters(&mut self) -> Result<()> {
+        if self.initial_commits.is_empty() {
+            return Ok(());
+        }
+        let allowed = Magic::FROM_TOP
+            .union(Magic::MAX_DEPTH)
+            .union(Magic::LITERAL)
+            .union(Magic::GLOB)
+            .union(Magic::ATTR);
+        if !self.prune_data.magic.without(allowed).is_empty() {
+            return Ok(());
+        }
+        for item in &self.prune_data.items {
+            if !item.magic.without(allowed).is_empty() {
+                return Ok(());
+            }
+        }
+        let Some(graph) = self.graph() else { return Ok(()) };
+        let Some(settings) = graph.get_bloom_filter_settings().copied() else { return Ok(()) };
+        if self.prune_data.items.is_empty() {
+            return Ok(());
+        }
+        let mut keyvecs = Vec::with_capacity(self.prune_data.items.len());
+        for item in &self.prune_data.items {
+            let pattern = &item.pattern;
+            let mut len = item.nowildcard_len;
+            if len != pattern.len() {
+                while len > 0 && pattern[len - 1] != b'/' {
+                    len -= 1;
+                }
+            }
+            if len > 0 && pattern[len - 1] == b'/' {
+                len -= 1;
+            }
+            if len == 0 {
+                return Ok(());
+            }
+            keyvecs.push(crate::bloom::bloom_keyvec_new(&pattern[..len], &settings));
+        }
+        self.bloom_settings = Some(settings);
+        self.bloom_keyvecs = keyvecs;
+        self.bloom_active = true;
+        Ok(())
+    }
+
+    /// Upstream `check_maybe_different_in_bloom_filter`.
+    fn check_maybe_different(&mut self, oid: Oid) -> Result<BloomLookup> {
+        let configured = commit_graph::get_changed_paths_version(self.config)?;
+        let result = {
+            let Some(settings) = self.bloom_settings else { return Ok(BloomLookup::NotInGraph) };
+            let Some(graph) = self.graph() else { return Ok(BloomLookup::NotInGraph) };
+            let Some(pos) = graph.find_position(&oid) else { return Ok(BloomLookup::NotInGraph) };
+            if let Some(filter) = graph.bloom_filter_at(pos, self.odb.notices())
+                && filter.len != 0
+                && (configured < 0 || i64::from(filter.version) == configured)
+            {
+                let mut maybe = false;
+                for keyvec in &self.bloom_keyvecs {
+                    if crate::bloom::bloom_filter_contains_vec(&filter, keyvec, &settings)
+                        .unwrap_or(false)
+                    {
+                        maybe = true;
+                        break;
+                    }
+                }
+                if maybe { BloomLookup::Maybe } else { BloomLookup::DefinitelyNot }
+            } else {
+                BloomLookup::NoFilter
+            }
+        };
+        match result {
+            BloomLookup::NoFilter => self.bloom_not_present += 1,
+            BloomLookup::Maybe => self.bloom_maybe += 1,
+            BloomLookup::DefinitelyNot => self.bloom_definitely_not += 1,
+            BloomLookup::NotInGraph => {}
+        }
+        Ok(result)
+    }
+
+    /// Consult the changed-path filter where `try_to_simplify_commit` would.
+    fn bloom_before_simplify(&mut self, commit: Oid) -> Result<()> {
+        if !self.bloom_active || !self.options.prune {
+            return Ok(());
+        }
+        let Some(&at) = self.index.get(&commit) else { return Ok(()) };
+        if !self.nodes[at].present {
+            return Ok(());
+        }
+        let parents = self.nodes[at].parents.clone();
+        if parents.is_empty() {
+            if self.check_maybe_different(commit)? == BloomLookup::Maybe {
+                let tree = self.nodes[at].tree;
+                let kind = self.trees_differ(Oid::null(self.odb.hash()), tree)?;
+                if kind == 0 {
+                    self.bloom_false_positive += 1;
+                }
+            }
+            return Ok(());
+        }
+        if !self.options.dense && parents.len() == 1 {
+            return Ok(());
+        }
+        if self.check_maybe_different(commit)? == BloomLookup::Maybe {
+            let parent = parents[0];
+            let commit_tree = self.nodes[at].tree;
+            let parent_tree = self
+                .index
+                .get(&parent)
+                .map(|&pat| (self.nodes[pat].present, self.nodes[pat].tree));
+            if let Some((true, parent_tree)) = parent_tree {
+                let kind = self.trees_differ(parent_tree, commit_tree)?;
+                if kind == 0 {
+                    self.bloom_false_positive += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Upstream `add_reflogs_to_pending`: every object named old or new by any reflog entry.
+    pub fn add_reflogs_to_pending(&mut self, flags: u32) -> Result<()> {
+        self.rev_input_given = true;
+        let names = self.refs.reflog_names()?;
+        for name in names {
+            let Some(log) = self.refs.reflog(&name)? else { continue };
+            let mut warned = false;
+            for entry in &log.entries {
+                for oid in [entry.old, entry.new] {
+                    if oid.is_null() {
+                        continue;
+                    }
+                    let info = match self.odb.info(&oid) {
+                        Ok(info) => info,
+                        Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                        Err(ReadError::Failed(error)) => return Err(error),
+                    };
+                    let Some(info) = info else {
+                        if !warned {
+                            let mut text = b"reflog of '".to_vec();
+                            text.extend_from_slice(&name);
+                            text.extend_from_slice(b"' references pruned commits");
+                            self.odb.notices().warning(text);
+                            warned = true;
+                        }
+                        continue;
+                    };
+                    self.set_flag(oid, flags);
+                    self.add_pending_kind(oid, info.kind, Vec::new(), None, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn add_bisect_refs(&mut self, flags: u32) -> Result<()> {
         self.rev_input_given = true;
         let terms_path = self.repository.git_dir.join("BISECT_TERMS");
@@ -1290,6 +1459,7 @@ impl<'a> Revision<'a> {
         for entry in pending {
             self.handle_pending(entry)?;
         }
+        self.prepare_bloom_filters()?;
         if !self.options.unsorted_input {
             self.sort_commits_by_date();
         }
@@ -1792,6 +1962,7 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
             }
             return Ok(());
         }
+        self.rev.bloom_before_simplify(commit)?;
         self.rev.try_to_simplify_commit(commit)?;
         if self.rev.options.no_walk {
             return Ok(());
@@ -2219,6 +2390,7 @@ impl<'a> Revision<'a> {
         loop {
             let Some(oid) = self.work.pop_front() else { return Ok(None) };
             if self.no_walk_mode {
+                self.bloom_before_simplify(oid)?;
                 self.try_to_simplify_commit(oid)?;
             }
             if self.simplify_commit(oid)? {
@@ -2294,5 +2466,41 @@ impl<'a> Revision<'a> {
             Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
             Err(ReadError::Failed(error)) => Err(error),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BloomLookup {
+    NotInGraph,
+    NoFilter,
+    DefinitelyNot,
+    Maybe,
+}
+
+impl Drop for Revision<'_> {
+    fn drop(&mut self) {
+        if !self.bloom_active {
+            return;
+        }
+        let mut object = crate::trace2::json::Object::new();
+        object.member(
+            "filter_not_present",
+            crate::trace2::json::Value::unsigned(u64::from(self.bloom_not_present)),
+        );
+        object.member(
+            "maybe",
+            crate::trace2::json::Value::unsigned(u64::from(self.bloom_maybe)),
+        );
+        object.member(
+            "definitely_not",
+            crate::trace2::json::Value::unsigned(u64::from(self.bloom_definitely_not)),
+        );
+        object.member(
+            "false_positive",
+            crate::trace2::json::Value::unsigned(u64::from(self.bloom_false_positive)),
+        );
+        let value = object.finish();
+        let id = crate::trace2::RepositoryId::of(self.repository);
+        crate::trace2::data_json("bloom", Some(id), "statistics", &value);
     }
 }

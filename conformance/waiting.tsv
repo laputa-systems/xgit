@@ -16,7 +16,7 @@ t5000-tar-tree	91	coordinator	streaming odb reads for blobs above bigFileThresho
 t5003-archive-zip	83	upload-archive	the oracle's upload-archive deflates with system zlib, xgit with zlib-rs; matches once upload-archive serves it
 t5318-commit-graph	109	commit-graph	rev-parse and walkers do not read the commit graph, so GIT_COMMIT_GRAPH_PARANOIA has none to check
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
-t5500-fetch-pack	378	fetch	378 needs HTTP transport
+t5500-fetch-pack	378	remote-http	378 needs HTTP transport
 t5400-send-pack	13	maintenance	receive-pack runs auto maintenance after receiving packs
 t1900-repo-info	17-19	repack	the test runs git repack -adb before repo info
 t6115-rev-list-du	1,11	repack	the test runs git repack -adb before rev-list --disk-usage
