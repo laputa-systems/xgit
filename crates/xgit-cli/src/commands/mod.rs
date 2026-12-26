@@ -53,6 +53,7 @@ mod index_pack;
 mod init;
 mod mktag;
 mod mktree;
+mod multi_pack_index;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
@@ -88,6 +89,7 @@ mod repo;
 mod restore;
 mod rerere;
 mod reset;
+mod rm;
 mod send_pack;
 mod sh_i18n_envsubst;
 mod shell;
@@ -172,6 +174,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("init-db", init::run),
     ("mktag", mktag::run),
     ("mktree", mktree::run),
+    ("multi-pack-index", multi_pack_index::run),
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
@@ -206,6 +209,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("repo", repo::run),
     ("rerere", rerere::run),
     ("reset", reset::run),
+    ("rm", rm::run),
     ("send-pack", send_pack::run),
     ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
