@@ -421,3 +421,4 @@ crates/xgit-core/src/reset.rs	git	reset.c builtin/reset.c	GPL-2.0-only
 crates/xgit-core/src/reset/paths.rs	git	builtin/reset.c diff-lib.c	GPL-2.0-only
 crates/xgit-core/src/reset/refs.rs	git	builtin/reset.c reset.c	GPL-2.0-only
 crates/xgit-core/src/reset/state.rs	git	branch.c sequencer.c	GPL-2.0-only
+crates/xgit-core/src/reset/worktree.rs	git	reset.c builtin/reset.c	GPL-2.0-only

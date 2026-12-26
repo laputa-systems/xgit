@@ -19,6 +19,7 @@ struct Leaf {
     oid: Oid,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_at(
     odb: &Odb,
     oid: &Oid,
@@ -247,12 +248,57 @@ fn plan(
                 Some(merged) => merged.skip_worktree,
                 None => sparse.outside(&path),
             };
-            actions.push(Action { path, kind: ActionKind::IntentToAdd { skip_worktree } });
-        } else if merged.is_some() || group.iter().any(|entry| entry.stage != Stage::Merged) {
-            actions.push(Action { path, kind: ActionKind::Remove });
-        } else if !group.is_empty() {
+            actions.push(Action {
+                path,
+                kind: ActionKind::IntentToAdd { skip_worktree },
+            });
+        } else {
             actions.push(Action { path, kind: ActionKind::Remove });
         }
     }
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oid::HashKind;
+    use crate::pathspec::{Global, Magic, ParseFlags, ParseOptions};
+
+    fn default_sparse() -> SparsePatterns {
+        SparsePatterns { list: None }
+    }
+
+    #[test]
+    fn tree_leaves_add_missing_index_paths() {
+        let index = Index::empty(HashKind::Sha1);
+        let oid = Oid::null(HashKind::Sha1);
+        let leaves = vec![Leaf { path: b"a".to_vec(), mode: Mode::FILE, oid }];
+        let actions = plan(&index, &leaves, &Pathspec::default(), false, &default_sparse());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].path, b"a");
+        assert!(matches!(
+            actions[0].kind,
+            ActionKind::Tree { mode: Mode::FILE, oid: got, skip_worktree: false } if got == oid
+        ));
+    }
+
+    #[test]
+    fn pathspec_limits_which_tree_leaves_change() {
+        let index = Index::empty(HashKind::Sha1);
+        let oid = Oid::null(HashKind::Sha1);
+        let leaves = vec![
+            Leaf { path: b"a".to_vec(), mode: Mode::FILE, oid },
+            Leaf { path: b"b".to_vec(), mode: Mode::FILE, oid },
+        ];
+        let options = ParseOptions {
+            flags: ParseFlags { prefer_full: true, ..ParseFlags::default() },
+            globals: Global::default(),
+            ..ParseOptions::default()
+        };
+        let pathspec = Pathspec::parse(&options, Magic::NONE, &[b"b".as_slice()]).unwrap();
+        let actions = plan(&index, &leaves, &pathspec, false, &default_sparse());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].path, b"b");
+    }
 }

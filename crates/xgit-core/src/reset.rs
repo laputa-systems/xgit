@@ -5,12 +5,13 @@
 mod paths;
 mod refs;
 mod state;
+mod worktree;
 
 pub use paths::update_index_from_tree;
 pub use refs::reset_refs;
-pub use state::{BranchStateOptions, is_merge, remove_branch_state};
+pub use worktree::{WorkingTreeFlags, WorkingTreeOptions, reset_working_tree, update_refs};
+pub use state::{BranchStateOptions, is_merge, refuse_pending_autostash, remove_branch_state};
 
-use std::io;
 use std::time::Instant;
 
 use crate::advice::{Advice, Topic};
@@ -51,6 +52,7 @@ pub fn tree_of(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {
     Ok(odb.read_peeled(oid, crate::object::ObjectKind::Tree)?.map(|(tree, _)| tree))
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Upstream `reset_index`: replaces the index with `tree`, and the work tree for the modes
 /// that update it. Errors recorded in `odb.notices()` explain a failure and are silent here.
 pub fn reset_index(
@@ -276,11 +278,6 @@ pub fn oneline_subject(message: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Writes the notices from `odb` to standard error, as every reset entry point does.
-pub fn flush_notices(odb: &Odb) {
-    let _ = odb.notices().write_to(&mut io::stderr().lock());
-}
-
 /// Upstream's error for a failed `refs_update_ref`, carrying its status.
 pub fn reflog_error(refname: &[u8], error: &Error) -> Error {
     let details: &[u8] = match error {
@@ -306,5 +303,48 @@ pub fn report_update_failure(notices: &Notices, refname: &[u8], error: &Error) {
     let line = reflog_error(refname, error);
     if let Error::Failed { message: text, .. } = line {
         notices.error(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oneline_subject_takes_the_first_paragraph() {
+        assert_eq!(oneline_subject(b"subject\n\nbody\n"), b"subject");
+        assert_eq!(oneline_subject(b"\n\nfirst line\nsecond line  \r\n\nbody"), b"first line second line");
+        assert_eq!(oneline_subject(b"one\n  \ntwo"), b"one");
+        assert_eq!(oneline_subject(b""), b"");
+    }
+
+    #[test]
+    fn reset_modes_have_upstream_names() {
+        assert_eq!(Mode::Mixed.name(), "mixed");
+        assert_eq!(Mode::Soft.name(), "soft");
+        assert_eq!(Mode::Hard.name(), "hard");
+        assert_eq!(Mode::Merge.name(), "merge");
+        assert_eq!(Mode::Keep.name(), "keep");
+    }
+
+    #[test]
+    fn reflog_messages_follow_the_action_and_revision() {
+        let mut environment = Environment::default();
+        assert_eq!(reflog_message(&environment, "updating HEAD", Some(b"HEAD^")), b"reset: moving to HEAD^");
+        assert_eq!(reflog_message(&environment, "updating HEAD", None), b"reset: updating HEAD");
+        environment.set("GIT_REFLOG_ACTION", "rebase");
+        assert_eq!(reflog_message(&environment, "updating HEAD", Some(b"HEAD^")), b"rebase: updating HEAD");
+    }
+
+    #[test]
+    fn failed_ref_updates_carry_their_status() {
+        let error = reflog_error(b"HEAD", &Error::fatal("lock held"));
+        assert_eq!(
+            error,
+            Error::Failed {
+                message: b"update_ref failed for ref 'HEAD': lock held".to_vec(),
+                status: 1
+            }
+        );
     }
 }

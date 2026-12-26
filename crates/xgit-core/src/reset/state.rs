@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::environment::Environment;
 use crate::odb::{Notices, Odb};
-use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext};
+use crate::refs::{LogPolicy, NewValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext};
 use crate::repository::Repository;
 use crate::{Error, Result};
 
@@ -75,6 +75,16 @@ pub struct BranchStateOptions {
     pub preserve_conflict_labels: bool,
 }
 
+/// Refuses a reset that would have to preserve a pending autostash by running stash.
+pub fn refuse_pending_autostash(refs: &Refs) -> Result<()> {
+    match refs.resolve(b"MERGE_AUTOSTASH")? {
+        Resolution::Found { .. } => Err(Error::unsupported(
+            "discarding MERGE_AUTOSTASH after reset (needs stash)",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Removes merge and cherry-pick/revert state from the current worktree.
 pub fn remove_branch_state(
     repository: &Repository,
@@ -128,21 +138,5 @@ pub fn remove_branch_state(
     unlink(&repository.git_dir.join("MERGE_RR"));
     unlink(&repository.git_dir.join("MERGE_MSG"));
     unlink(&repository.git_dir.join("MERGE_MODE"));
-    if let Ok(Resolution::Found { oid, .. }) = refs.resolve(b"AUTO_MERGE") {
-        let update = RefUpdate {
-            name: b"AUTO_MERGE".to_vec(),
-            new: Some(NewValue::Deleted),
-            old: Some(OldValue::Oid(oid)),
-            symbolic: SymbolicPolicy::Replace,
-            log: LogPolicy::Configured,
-            message: Vec::new(),
-        };
-        let _ = refs.update(vec![update], &context);
-    }
-    if let Ok(Resolution::Found { .. }) = refs.resolve(b"MERGE_AUTOSTASH") {
-        return Err(Error::unsupported(
-            "discarding MERGE_AUTOSTASH after reset (needs stash)",
-        ));
-    }
     Ok(())
 }

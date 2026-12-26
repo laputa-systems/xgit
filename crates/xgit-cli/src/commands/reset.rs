@@ -348,6 +348,9 @@ fn execute(
         }
     }
 
+    if !has_paths {
+        reset::refuse_pending_autostash(refs)?;
+    }
     if reset_type != Mode::Soft {
         let prefix_os = OsString::from_vec(prefix.clone());
         let policy = WritePolicy::load(repository, &context.environment, &prefix_os, odb.notices())?;
