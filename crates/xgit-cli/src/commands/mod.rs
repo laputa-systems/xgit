@@ -22,6 +22,7 @@ mod credential;
 mod credential_store;
 mod count_objects;
 mod diff_pairs;
+mod diff_files;
 mod diff_index;
 mod diff_tree;
 mod commit_tree;
@@ -49,6 +50,7 @@ mod merge_base;
 mod merge_file;
 mod merge_tree;
 mod merge_index;
+mod merge_one_file;
 mod name_rev;
 mod pack_refs;
 mod patch_id;
@@ -68,6 +70,7 @@ mod stripspace;
 mod symbolic_ref;
 mod update_index;
 mod update_ref;
+mod update_server_info;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
@@ -99,6 +102,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("diff-pairs", diff_pairs::run),
+    ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
     ("diff-tree", diff_tree::run),
     ("commit-tree", commit_tree::run),
@@ -127,6 +131,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-file", merge_file::run),
     ("merge-tree", merge_tree::run),
     ("merge-index", merge_index::run),
+    ("merge-one-file", merge_one_file::run),
     ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
@@ -146,6 +151,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("symbolic-ref", symbolic_ref::run),
     ("update-index", update_index::run),
     ("update-ref", update_ref::run),
+    ("update-server-info", update_server_info::run),
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),
