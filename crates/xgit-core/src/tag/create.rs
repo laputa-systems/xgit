@@ -1,11 +1,13 @@
 //! Creating annotated tag objects: header, message, editor and trailers.
 
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::advice::{Advice, Topic};
 use crate::environment::Environment;
 use crate::error::errno_text;
+use crate::gpg;
 use crate::ident::{self, IdentFlags, IdentSettings};
 use crate::loose;
 use crate::object::ObjectKind;
@@ -36,6 +38,8 @@ pub struct CreateRequest<'a> {
     pub previous: Option<Oid>,
     pub trailers: &'a [Vec<u8>],
     pub edit_path: &'a Path,
+    /// The signing key `-u` names, overriding the configured key.
+    pub keyid: Option<&'a [u8]>,
 }
 
 fn object_kind(odb: &Odb, object: &Oid) -> Result<ObjectKind> {
@@ -63,13 +67,10 @@ already a tag. If you meant to tag the object that it points to, use:\n"
 
 pub fn create_tag(mut request: CreateRequest<'_>) -> Result<Oid> {
     let options = request.options;
-    if options.sign {
-        return Err(Error::unsupported("signing a tag"));
-    }
     let kind = object_kind(request.odb, &request.object)?;
+    let notices = Notices::default();
     if kind == ObjectKind::Tag {
         let advice = Advice::load(request.environment, &request.repository.config)?;
-        let notices = Notices::default();
         advice.give(Topic::NestedTag, &nested_advice(request.tag, request.object_ref), &notices);
         let _ = notices.write_to(&mut std::io::stderr().lock());
     }
@@ -158,6 +159,31 @@ pub fn create_tag(mut request: CreateRequest<'_>) -> Result<Oid> {
     }
     let mut data = header;
     data.extend_from_slice(&message);
+
+    if options.sign {
+        let sign_settings = gpg::Settings::from_config(&request.repository.config, request.environment)?;
+        let signing_key = match request.keyid {
+            Some(keyid) => gpg::SigningKey::Explicit(keyid),
+            None => gpg::SigningKey::Default,
+        };
+        let mut signature = Vec::new();
+        let signed = gpg::sign_buffer(
+            &data,
+            &mut signature,
+            signing_key,
+            &sign_settings,
+            request.environment,
+            &request.repository.config,
+            &notices,
+        )?;
+        let _ = notices.write_to(&mut std::io::stderr().lock());
+        if !signed {
+            let mut message = b"unable to sign the tag\nThe tag message has been left in ".to_vec();
+            message.extend_from_slice(request.edit_path.as_os_str().as_bytes());
+            return Err(Error::Failed { message, status: 128 });
+        }
+        data.extend_from_slice(&signature);
+    }
 
     let writer = loose::Writer::open(request.odb, &request.repository.config, request.environment)?;
     writer.write(ObjectKind::Tag, &data, || Error::fatal("unable to write tag file"))

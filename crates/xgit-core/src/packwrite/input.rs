@@ -1,13 +1,22 @@
 //! Reading the object list from standard input: plain object names and revisions.
 
-use std::io::BufRead;
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::{BufRead, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 
+use crate::environment::Environment;
+use crate::error::message;
+use crate::interrupt::{create_temporary, finish_temporary};
 use crate::list_objects::{self, TraversalSink};
 use crate::object::ObjectKind;
 use crate::odb::ReadError;
-use crate::oid::Oid;
+use crate::oid::{HashKind, Oid};
+use crate::repository::Repository;
 use crate::revwalk::RevCommit;
-use crate::revwalk::{Revision, UNINTERESTING};
+use crate::revwalk::{Revision, SHOWN, UNINTERESTING};
+use crate::tempfile::random_suffix;
 use crate::{Error, Result};
 
 use super::Missing;
@@ -63,10 +72,44 @@ impl PackWrite<'_> {
         let missing = self.options.missing;
         let exclude_promisor = self.options.exclude_promisor_objects;
         let best_effort = self.options.exclude_promisor_best_effort;
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        while let Some(line) = read_line(&mut input)? {
+            if line.is_empty() {
+                break;
+            }
+            lines.push(line);
+        }
+        let mut shallow_oids: Vec<Oid> = Vec::new();
+        for line in &lines {
+            let Some(rest) = line.strip_prefix(b"--shallow ") else { continue };
+            if rest.len() != self.hash.hex_len() {
+                return Err(not_object_name(rest));
+            }
+            let Some(oid) = Oid::from_hex(self.hash, rest) else {
+                return Err(not_object_name(rest));
+            };
+            shallow_oids.push(oid);
+        }
+        let mut revision_environment = self.environment.clone();
+        let _temporary = if shallow_oids.is_empty() {
+            None
+        } else {
+            let mut ends = existing_shallow_ends(self.repository, self.environment, self.directory, self.hash)?;
+            for oid in &shallow_oids {
+                if !ends.contains(oid) {
+                    ends.push(*oid);
+                }
+            }
+            let path = write_shallow_file(&ends, self.hash)?;
+            revision_environment.set("GIT_SHALLOW_FILE", OsString::from(path.clone()));
+            Some(TemporaryShallow(path))
+        };
         let mut revision = Revision::new(
             self.odb,
             self.repository,
-            self.environment,
+            &revision_environment,
             self.directory,
             self.refs,
             &self.repository.config,
@@ -110,37 +153,58 @@ impl PackWrite<'_> {
             }
         }
         let mut flags = 0u32;
-        let stdin = std::io::stdin();
-        let mut input = stdin.lock();
-        while let Some(line) = read_line(&mut input)? {
-            if line.is_empty() {
-                break;
-            }
+        let mut uninteresting_roots: Vec<Oid> = Vec::new();
+        for line in &lines {
             if line.starts_with(b"-") {
                 if line == b"--not" {
                     flags ^= UNINTERESTING;
                     continue;
                 }
-                if let Some(rest) = line.strip_prefix(b"--shallow ") {
-                    if Oid::from_hex(self.hash, rest).is_none() {
-                        let text = format!("not an object name '{}'", String::from_utf8_lossy(rest));
-                        return Err(Error::fatal(text));
-                    }
-                    return Err(Error::unsupported("a shallow boundary on standard input"));
+                if line.starts_with(b"--shallow ") {
+                    continue;
                 }
-                let text = format!("not a rev '{}'", String::from_utf8_lossy(&line));
-                return Err(Error::fatal(text));
+                let mut text = b"not a rev '".to_vec();
+                text.extend_from_slice(line);
+                text.push(b'\'');
+                return Err(Error::Fatal(text));
             }
-            if !revision.add_revision_arg(&line, flags)? {
-                let text = format!("bad revision '{}'", String::from_utf8_lossy(&line));
-                return Err(Error::fatal(text));
+            if !revision.add_revision_arg(line, flags)? {
+                let mut text = b"bad revision '".to_vec();
+                text.extend_from_slice(line);
+                text.push(b'\'');
+                return Err(Error::Fatal(text));
+            }
+            if flags & UNINTERESTING != 0 {
+                let direct = if line.len() == self.hash.hex_len() {
+                    Oid::from_hex(self.hash, line)
+                } else {
+                    None
+                };
+                let resolved = match direct {
+                    Some(oid) => Some(oid),
+                    None => revision.resolve_committish(line)?,
+                };
+                if let Some(oid) = resolved {
+                    uninteresting_roots.push(oid);
+                }
             }
         }
         revision
             .prepare()
             .map_err(|_| Error::fatal("revision walk setup failed"))?;
+        for oid in &uninteresting_roots {
+            if !sparse_mode
+                && let Some(tree) = revision.tree_of(oid)
+            {
+                revision.mark_tree_uninteresting_public(tree)?;
+            }
+            if thin && shallow && revision.flags_of(oid) & SHOWN == 0 {
+                revision.set_flags(*oid, SHOWN);
+                self.add_preferred_base(oid);
+            }
+        }
         if sparse_mode {
-            sparse::mark_edges_sparse(&mut revision, self.odb, self.hash)?;
+            sparse::mark_edges_sparse(&mut revision, self.odb, self.hash, &uninteresting_roots)?;
         }
         if thin && shallow {
             for commit in revision.prepared_commits().to_vec() {
@@ -249,6 +313,62 @@ impl TraversalSink for RevisionSink<'_, '_> {
 
     fn trace_skip_tree(&mut self, _path: &[u8]) -> Result<()> {
         Ok(())
+    }
+}
+
+fn not_object_name(rest: &[u8]) -> Error {
+    let mut text = b"not an object name '".to_vec();
+    text.extend_from_slice(rest);
+    text.push(b'\'');
+    Error::Fatal(text)
+}
+
+fn existing_shallow_ends(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    hash: HashKind,
+) -> Result<Vec<Oid>> {
+    let path = match environment.get("GIT_SHALLOW_FILE") {
+        Some(value) if value.is_empty() => None,
+        Some(value) => Some(directory.join(value)),
+        None => Some(repository.common_dir.join("shallow")),
+    };
+    let Some(path) = path else { return Ok(Vec::new()) };
+    let text = match std::fs::read(&path) {
+        Ok(text) => text,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(Error::io("cannot read", &path, &error)),
+    };
+    text.split_inclusive(|byte| *byte == b'\n')
+        .flat_map(|line| line.chunks(1023))
+        .map(|line| {
+            let id = line.get(..hash.hex_len()).and_then(|hex| Oid::from_hex(hash, hex));
+            id.ok_or_else(|| Error::Fatal(message([&"bad shallow line: " as _, &line as _])))
+        })
+        .collect()
+}
+
+fn write_shallow_file(ends: &[Oid], _hash: HashKind) -> Result<PathBuf> {
+    let path = std::env::temp_dir().join(format!("xgit-shallow-{}-{}", std::process::id(), random_suffix()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = create_temporary(&path, || options.open(&path))
+        .map_err(|error| Error::io("unable to create", &path, &error))?;
+    for oid in ends {
+        writeln!(file, "{oid}").map_err(|error| Error::io("write error on", &path, &error))?;
+    }
+    drop(file);
+    Ok(path)
+}
+
+struct TemporaryShallow(PathBuf);
+
+impl Drop for TemporaryShallow {
+    fn drop(&mut self) {
+        let _ = finish_temporary(&self.0, || std::fs::remove_file(&self.0));
     }
 }
 

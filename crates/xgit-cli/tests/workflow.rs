@@ -3,6 +3,7 @@
 //! the resulting objects, refs and worktree state.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -75,6 +76,21 @@ impl Repo {
 
     fn ok(&self, arguments: &[&str]) -> String {
         let output = self.run(arguments);
+        assert!(
+            output.status.success(),
+            "xgit {arguments:?} failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn ok_stdin(&self, arguments: &[&str], input: &[u8]) -> String {
+        let mut command = self.command_in(&self.path, arguments);
+        let mut child =
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "xgit {arguments:?} failed: {}\n{}",
@@ -319,13 +335,7 @@ fn history_listing_search_and_merge_run_natively() {
     assert_eq!(matches.lines().collect::<Vec<_>>(), vec!["a.txt:1:alpha three"]);
 
     let patch = repo.ok(&["diff-tree", "-p", &first, &second]);
-    let mut identify = repo.command_in(&repo.path, &["patch-id"]);
-    let mut child = identify.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    use std::io::Write as _;
-    child.stdin.as_mut().unwrap().write_all(patch.as_bytes()).unwrap();
-    let identified = child.wait_with_output().unwrap();
-    assert!(identified.status.success(), "{}", String::from_utf8_lossy(&identified.stderr));
-    let id = String::from_utf8(identified.stdout).unwrap();
+    let id = repo.ok_stdin(&["patch-id"], patch.as_bytes());
     let fields: Vec<&str> = id.split_whitespace().collect();
     assert_eq!(fields.len(), 2, "{id}");
     assert_eq!(fields[0].len(), 40);
@@ -493,4 +503,136 @@ fn status_and_fsck_run_natively() {
     assert_eq!(corrupt.status.code(), Some(1));
     let errors = String::from_utf8(corrupt.stderr).unwrap();
     assert!(errors.contains("abcdef0123456789abcdef0123456789abcdef01"), "{errors}");
+}
+
+/// Checkout switches branches, detaches, creates an orphan branch and restores paths, notes
+/// annotate commits, and rev-list walks the history, all natively.
+#[test]
+fn checkout_notes_and_history_walk_run_natively() {
+    let workspace = Workspace::new("checkout");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let created = repo.run(&["checkout", "-b", "feature"]);
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert!(String::from_utf8_lossy(&created.stderr).contains("Switched to a new branch 'feature'"));
+    assert_eq!(repo.ok(&["symbolic-ref", "HEAD"]).trim(), "refs/heads/feature");
+
+    repo.write("a.txt", "alpha\nbeta\n");
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "a.txt", "b.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/feature", &second]);
+
+    let switched = repo.run(&["checkout", "main"]);
+    assert!(switched.status.success(), "{}", String::from_utf8_lossy(&switched.stderr));
+    assert_eq!(repo.head(), first);
+    assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "alpha\n");
+    assert!(!repo.exists("b.txt"));
+
+    let walk = repo.ok(&["rev-list", "feature"]);
+    assert_eq!(walk.lines().collect::<Vec<_>>(), vec![second.as_str(), first.as_str()]);
+    assert_eq!(repo.ok(&["rev-list", "--count", "feature"]).trim(), "2");
+    let objects = repo.ok(&["rev-list", "--objects", "feature"]);
+    assert!(objects.contains(" a.txt"), "{objects}");
+    assert!(objects.contains(" b.txt"), "{objects}");
+
+    repo.ok(&["notes", "add", "-m", "reviewed", "main"]);
+    assert_eq!(repo.ok(&["notes", "show", "main"]), "reviewed\n");
+    let listed = repo.ok(&["notes", "list"]);
+    let fields: Vec<&str> = listed.split_whitespace().collect();
+    assert_eq!(fields.len(), 2, "{listed}");
+    assert_eq!(fields[1], first);
+    repo.ok(&["notes", "copy", "main", "feature"]);
+    assert_eq!(repo.ok(&["notes", "show", "feature"]), "reviewed\n");
+    repo.ok(&["notes", "remove", "main"]);
+    let missing = repo.run(&["notes", "show", "main"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no note found"));
+
+    repo.write("a.txt", "dirty\n");
+    repo.ok(&["checkout", "--", "a.txt"]);
+    assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "alpha\n");
+
+    let detached = repo.run(&["checkout", "--detach", "HEAD"]);
+    assert!(detached.status.success(), "{}", String::from_utf8_lossy(&detached.stderr));
+    assert!(String::from_utf8_lossy(&detached.stderr).contains("HEAD is now at"));
+    assert!(!repo.run(&["symbolic-ref", "HEAD"]).status.success());
+    assert_eq!(repo.head(), first);
+
+    let orphan = repo.run(&["checkout", "--orphan", "fresh"]);
+    assert!(orphan.status.success(), "{}", String::from_utf8_lossy(&orphan.stderr));
+    assert_eq!(repo.ok(&["symbolic-ref", "HEAD"]).trim(), "refs/heads/fresh");
+
+    repo.ok(&["checkout", "main"]);
+    let reflog = repo.ok(&["reflog", "show", "HEAD"]);
+    assert!(reflog.contains("checkout: moving from main to feature"), "{reflog}");
+    assert!(reflog.contains("checkout: moving from fresh to main"), "{reflog}");
+}
+
+/// rev-list feeds pack-objects to write a pack, prune-packed removes the loose copies, and the
+/// packed history stays readable; index-pack installs the pack into a second repository natively.
+#[test]
+fn packing_and_pack_transfer_run_natively() {
+    let workspace = Workspace::new("pack");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.write("d/b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "a.txt", "d/b.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.write("a.txt", "alpha two\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &second]);
+
+    let objects = repo.ok(&["rev-list", "--objects", "main"]);
+    let object_count = objects.lines().count();
+    let packed = repo.ok_stdin(&["pack-objects", ".git/objects/pack/pack"], objects.as_bytes());
+    let pack = packed.trim().to_owned();
+    assert_eq!(pack.len(), 40, "{packed}");
+    let idx = format!(".git/objects/pack/pack-{pack}.idx");
+    assert!(repo.exists(&idx), "{idx}");
+    assert!(repo.exists(&format!(".git/objects/pack/pack-{pack}.pack")));
+    let verified = repo.ok(&["verify-pack", "-v", &idx]);
+    assert!(verified.contains(&first), "{verified}");
+    assert!(verified.contains(&second), "{verified}");
+    assert!(verified.contains(".pack: ok"), "{verified}");
+
+    repo.ok(&["prune-packed"]);
+    let counts = repo.ok(&["count-objects", "-v"]);
+    assert!(counts.lines().any(|line| line == "count: 0"), "{counts}");
+    assert!(counts.lines().any(|line| line == "packs: 1"), "{counts}");
+    assert!(counts.lines().any(|line| line == format!("in-pack: {object_count}")), "{counts}");
+    assert_eq!(repo.ok(&["cat-file", "-p", "main:a.txt"]), "alpha two\n");
+    assert_eq!(repo.ok(&["rev-list", "--count", "main"]).trim(), "2");
+    let clean = repo.run(&["fsck", "--no-dangling"]);
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+
+    let mirror = workspace.init("mirror");
+    let pack_bytes = fs::read(repo.path.join(format!(".git/objects/pack/pack-{pack}.pack"))).unwrap();
+    let installed = mirror.ok_stdin(&["index-pack", "--stdin"], &pack_bytes);
+    assert!(installed.contains(&pack), "{installed}");
+    mirror.ok(&["update-ref", "refs/heads/main", &second]);
+    assert_eq!(mirror.ok(&["cat-file", "-p", "main:a.txt"]), "alpha two\n");
+    assert_eq!(mirror.ok(&["rev-list", "--count", "main"]).trim(), "2");
+    let mirror_counts = mirror.ok(&["count-objects", "-v"]);
+    assert!(mirror_counts.lines().any(|line| line == format!("in-pack: {object_count}")), "{mirror_counts}");
+    let mirror_fsck = mirror.run(&["fsck", "--no-dangling"]);
+    assert!(mirror_fsck.status.success(), "{}", String::from_utf8_lossy(&mirror_fsck.stderr));
 }

@@ -13,6 +13,7 @@ mod check_ignore;
 mod check_attr;
 mod check_mailmap;
 mod check_ref_format;
+mod checkout;
 mod checkout_index;
 mod checkout_worker;
 mod cat_file;
@@ -57,8 +58,10 @@ mod merge_index;
 mod merge_ours;
 mod merge_recursive;
 mod merge_one_file;
+mod merge_octopus;
 mod merge_resolve;
 mod name_rev;
+mod notes;
 mod pack_objects;
 mod pack_refs;
 mod patch_id;
@@ -72,6 +75,7 @@ mod read_tree;
 mod receive_pack;
 mod replace;
 mod repo;
+mod restore;
 mod rerere;
 mod sh_i18n_envsubst;
 mod show_branch;
@@ -80,6 +84,7 @@ mod sparse_checkout;
 mod show_ref;
 mod status;
 mod stripspace;
+mod switch;
 mod symbolic_ref;
 mod tag;
 mod update_index;
@@ -92,6 +97,7 @@ mod upload_archive_writer;
 mod var;
 mod url_parse;
 mod verify_pack;
+mod verify_tag;
 mod version;
 mod write_tree;
 
@@ -107,6 +113,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
     ("check-ref-format", check_ref_format::run),
+    ("checkout", checkout::run),
     ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
@@ -153,8 +160,10 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-ours", merge_ours::run),
     ("merge-recursive", merge_recursive::run),
     ("merge-one-file", merge_one_file::run),
+    ("merge-octopus", merge_octopus::run),
     ("merge-resolve", merge_resolve::run),
     ("name-rev", name_rev::run),
+    ("notes", notes::run),
     ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
@@ -169,6 +178,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
+    ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
@@ -176,6 +186,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-ref", show_ref::run),
     ("status", status::run),
     ("stripspace", stripspace::run),
+    ("switch", switch::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
     ("update-index", update_index::run),
@@ -188,6 +199,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("verify-pack", verify_pack::run),
+    ("verify-tag", verify_tag::run),
     ("version", version::run),
     ("write-tree", write_tree::run),
 ];

@@ -331,6 +331,27 @@ pub(crate) enum Peeled {
     Malformed,
 }
 
+/// Formats one ref item and appends the line and its newline to `out`. Upstream
+/// `pretty_print_ref`: `name` is the ref or revision text shown by `%(refname)`, and
+/// `peeled_oid` is stored when the caller already knows the peeled target.
+pub fn pretty_print_ref(
+    workspace: &Workspace<'_>,
+    name: &[u8],
+    oid: crate::oid::Oid,
+    peeled_oid: Option<crate::oid::Oid>,
+    format: &Format,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut item = RefItem::new(name.to_vec(), oid);
+    if let Some(peeled) = peeled_oid {
+        item.peeled_oid = peeled;
+    }
+    item.kind = filter::ref_kind_from_refname(name);
+    format::format_ref_array_item(workspace, format, &mut item, out)?;
+    out.push(b'\n');
+    Ok(())
+}
+
 /// Maps a write failure on standard output to the command error.
 pub fn write_error(error: &std::io::Error) -> crate::Error {
     if error.kind() == std::io::ErrorKind::BrokenPipe {

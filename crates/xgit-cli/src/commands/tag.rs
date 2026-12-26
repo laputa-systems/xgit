@@ -12,6 +12,7 @@ use xgit_core::column::{self, Colopts, Options as ColumnOptions};
 use xgit_core::config::{Config, parse_integer};
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
+use xgit_core::gpg::{self, GPG_VERIFY_OMIT_STATUS, GPG_VERIFY_VERBOSE};
 use xgit_core::object_name::{Answer, Options as NameOptions};
 use xgit_core::oid::Oid;
 use xgit_core::reffilter::{
@@ -798,44 +799,27 @@ fn delete_tags(
     Ok(if had_error { 1 } else { 0 })
 }
 
-const VERIFY_SIGNATURE_HEADS: [&[u8]; 4] = [
-    b"-----BEGIN PGP SIGNATURE-----",
-    b"-----BEGIN SSH SIGNATURE-----",
-    b"-----BEGIN PGP MESSAGE-----",
-    b"-----BEGIN SIGNED MESSAGE-----",
-];
-
-fn has_signature(data: &[u8]) -> bool {
-    let mut at = 0usize;
-    while at < data.len() {
-        let end = data[at..].iter().position(|&byte| byte == b'\n').map_or(data.len(), |offset| at + offset);
-        if VERIFY_SIGNATURE_HEADS.iter().any(|head| data[at..].starts_with(head)) {
-            return true;
-        }
-        if end >= data.len() {
-            break;
-        }
-        at = end + 1;
-    }
-    false
-}
-
 fn verify_tags(
     context: &mut Context<'_>,
     workspace: &Workspace<'_>,
     settings: &Settings,
     arguments: &[OsString],
 ) -> Result<u8> {
+    let mut ref_format = Format::default();
+    let format_given = settings.format.is_some();
     if let Some(format) = &settings.format {
-        let mut parsed = Format::default();
-        parsed.format = Some(format.clone());
-        if let Err(error) = parsed.verify(workspace) {
+        ref_format.format = Some(format.clone());
+        if let Err(error) = ref_format.verify(workspace) {
             return Err(match error {
                 FormatVerifyError::Fatal(error) | FormatVerifyError::Usage(error) => error,
-                FormatVerifyError::Malformed(_) => Error::fatal("unable to parse format string"),
+                FormatVerifyError::Malformed(text) => {
+                    SYNTAX.misuse(Some(&message([&"malformed format string " as _, &text as _])))
+                }
             });
         }
     }
+    let flags = if format_given { GPG_VERIFY_OMIT_STATUS } else { GPG_VERIFY_VERBOSE };
+    let notices = xgit_core::odb::Notices::default();
     let mut had_error = false;
     for word in arguments {
         let name = word.as_bytes();
@@ -848,45 +832,61 @@ fn verify_tags(
                 continue;
             }
         };
-        let info = workspace.odb().info(&oid).map_err(Error::from)?;
-        let kind = match info {
-            Some(info) if info.kind == xgit_core::object::ObjectKind::Tag => info.kind,
-            Some(info) => {
-                write_stderr_line(&[
-                    name,
-                    b": cannot verify a non-tag object of type ",
-                    info.kind.name().as_bytes(),
-                    b".",
-                ]);
-                had_error = true;
-                continue;
-            }
-            None => {
-                write_stderr_line(&[name, b": cannot verify a non-tag object of type bad."]);
-                had_error = true;
-                continue;
-            }
-        };
-        let _ = kind;
-        let data = match workspace.odb().read(&oid) {
-            Ok(Some(object)) => object.data,
+        let kind = match workspace.odb().info(&oid) {
+            Ok(Some(info)) => info.kind,
             Ok(None) => {
-                write_stderr_line(&[name, b": unable to read file."]);
+                write_stderr_line(&[b"error: ", name, b": cannot verify a non-tag object of type bad."]);
                 had_error = true;
                 continue;
             }
             Err(xgit_core::odb::ReadError::Failed(error)) => return Err(error),
             Err(xgit_core::odb::ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
         };
-        if !has_signature(&data) {
-            if settings.format.is_none() {
-                let _ = context.write(&data);
-            }
-            write_stderr_line(&[b"error: no signature found"]);
+        if kind != xgit_core::object::ObjectKind::Tag {
+            write_stderr_line(&[
+                b"error: ",
+                name,
+                b": cannot verify a non-tag object of type ",
+                kind.name().as_bytes(),
+                b".",
+            ]);
             had_error = true;
             continue;
         }
-        return Err(Error::unsupported("verifying a signed tag"));
+        let data = match workspace.odb().read(&oid) {
+            Ok(Some(object)) => object.data,
+            Ok(None) => {
+                write_stderr_line(&[b"error: ", name, b": unable to read file."]);
+                had_error = true;
+                continue;
+            }
+            Err(xgit_core::odb::ReadError::Failed(error)) => return Err(error),
+            Err(xgit_core::odb::ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+        };
+        let outcome = gpg::run_gpg_verify(
+            &data,
+            flags,
+            &workspace.repository.config,
+            workspace.environment,
+            &notices,
+        )?;
+        let _ = notices.write_to(&mut io::stderr().lock());
+        context.write(&outcome.stdout)?;
+        if !outcome.stderr.is_empty() {
+            let _ = io::stderr().lock().write_all(&outcome.stderr);
+        }
+        if outcome.missing {
+            write_stderr_line(&[b"error: no signature found"]);
+        }
+        if !outcome.verified {
+            had_error = true;
+            continue;
+        }
+        if format_given {
+            let mut line = Vec::new();
+            reffilter::pretty_print_ref(workspace, name, oid, None, &ref_format, &mut line)?;
+            context.write(&line)?;
+        }
     }
     Ok(if had_error { 1 } else { 0 })
 }
@@ -956,9 +956,6 @@ fn create_tags(
         tag::create_reflog_message(environment, repository, workspace.odb(), &names, &object)?;
     let mut path_used: Option<std::path::PathBuf> = None;
     let new_oid = if create_tag_object {
-        if sign {
-            return Err(Error::unsupported("signing a tag"));
-        }
         let path = repository.git_dir.join("TAG_EDITMSG");
         let created = tag::create_tag(CreateRequest {
             repository,
@@ -977,6 +974,7 @@ fn create_tags(
             previous,
             trailers: &settings.trailers,
             edit_path: &path,
+            keyid: settings.keyid.as_deref(),
         })?;
         path_used = Some(path);
         created
