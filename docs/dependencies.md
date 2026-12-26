@@ -78,9 +78,14 @@ leaking the connection.
   added through Smolith crates the versions are pinned to the Smolith release).
 - `ring` appears in `Cargo.lock` only as an unresolved optional dependency of
   `rustls-webpki`; `cargo tree -p xgit-cli -i ring` is empty, so it is not compiled or
-  linked. G6 repeats this check on the resolved graph and on the built binaries (no
-  prohibited crypto provider symbols; Rustls with Graviola; collision-detecting SHA-1
-  retained).
+  linked. On 2026-12-26 the same check was empty for `openssl-sys`, `curl-sys`,
+  `libz-sys`, `aws-lc-rs` and `native-tls`; the resolved graph for `xgit-cli` has 37
+  packages and its only TLS/crypto crates are `rustls`, `laputa-rustls-graviola` (and
+  the Graviola it wraps, `laputa-graviola`), `rustls-webpki`, `rustls-pki-types`,
+  `rustls-native-certs` (with `security-framework` on macOS), `rustls-pemfile`,
+  `webpki-roots`, `sha1-checked` (on RustCrypto `sha1`), `sha2` and `zlib-rs`. G6 repeats
+  this check on the resolved graph and on the built binaries (no prohibited crypto
+  provider symbols; Rustls with Graviola; collision-detecting SHA-1 retained).
 - No new dependency is added for dogfooding alone: a migration lands when it replaces code
   or removes a maintenance burden and passes the compatibility evidence above.
 
