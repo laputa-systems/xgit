@@ -575,3 +575,7 @@ crates/xgit-core/src/http/tls.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/trace.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/url.rs	git	http.c	GPL-2.0-only
 crates/xgit-cli/src/commands/remote_http.rs	git	remote-curl.c	GPL-2.0-only
+crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/shell.rs	git	shell.c	GPL-2.0-only
+crates/xgit-core/src/shell.rs	git	shell.c alias.c	GPL-2.0-only
+crates/xgit-core/src/shell/split.rs	git	alias.c	GPL-2.0-only
