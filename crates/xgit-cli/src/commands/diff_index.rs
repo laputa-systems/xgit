@@ -330,7 +330,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             work_tree: repository.work_tree.as_deref(),
             git_dir: Some(repository.git_dir.as_path()),
         };
-        cli.diff.pathspec = pathspec::Pathspec::parse(&parse_options, Magic::ALL, &byte_args)?;
+        cli.diff.pathspec = pathspec::Pathspec::parse(&parse_options, Magic::NONE, &byte_args)?;
     }
     cli.diff.finalize(repository.format.hash, &repository.config)?;
     apply_diff_opts_context(&context.environment, &mut cli.diff);
