@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::parse_bool;
-use crate::index::Index;
+use crate::environment::Environment;
+use crate::index::{Index, Stage};
+use crate::odb::Odb;
+use crate::repository::Repository;
 use crate::run_command::{ChildProcess, Stream};
 use crate::trace2;
 use crate::tree::Mode;
@@ -120,22 +123,17 @@ pub(super) fn encode_ewah(bits: &[usize]) -> Vec<u8> {
         while at < words.len() && (words[at] == 0) == zero {
             at += 1;
         }
-        let count = at - start;
-        if zero {
-            let mut remaining = count;
-            while remaining > 0 {
-                let chunk = remaining.min(0xffff_ffff);
+        let mut remaining = at - start;
+        let mut from = start;
+        while remaining > 0 {
+            if zero {
+                let chunk = remaining.min(1usize << 32);
                 buffer.push((chunk as u64) << 1);
                 rlw_position = buffer.len() - 1;
                 remaining -= chunk;
-            }
-        } else {
-            let mut remaining = count;
-            let mut from = start;
-            while remaining > 0 {
+            } else {
                 let chunk = remaining.min(1usize << 31);
-                let rlw = (chunk as u64) << 33;
-                buffer.push(rlw);
+                buffer.push((chunk as u64) << 33);
                 rlw_position = buffer.len() - 1;
                 buffer.extend_from_slice(&words[from..from + chunk]);
                 from += chunk;
@@ -153,30 +151,51 @@ pub(super) fn encode_ewah(bits: &[usize]) -> Vec<u8> {
     out
 }
 
-fn hook_path(status: &Status<'_>) -> Result<Option<PathBuf>> {
-    let Some(entry) = status.repository.config.get("core.fsmonitor") else { return Ok(None) };
+/// Whether `core.fsmonitor` asks for a file system monitor.
+pub fn enabled(repository: &Repository, environment: &Environment) -> bool {
+    let Some(entry) = repository.config.get("core.fsmonitor") else {
+        return environment.get("GIT_TEST_FSMONITOR").is_some_and(|value| !value.is_empty());
+    };
+    match entry.value.as_deref().and_then(parse_bool) {
+        Some(flag) => flag,
+        None => entry
+            .value
+            .as_deref()
+            .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case(b"false")),
+    }
+}
+
+fn hook_path(repository: &Repository, environment: &Environment) -> Result<Option<PathBuf>> {
+    let Some(entry) = repository.config.get("core.fsmonitor") else { return Ok(None) };
     let Some(value) = entry.value.as_deref() else { return Ok(None) };
     if parse_bool(value).is_some() || value.is_empty() {
         return Ok(None);
     }
-    entry.path(status.environment)
+    entry.path(environment)
 }
 
-fn run_hook(status: &Status<'_>, path: &std::path::Path, version: &str, token: &[u8]) -> (i32, Vec<u8>) {
+fn run_hook(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    path: &std::path::Path,
+    version: &str,
+    token: &[u8],
+) -> (i32, Vec<u8>) {
     let arguments = vec![
         OsString::from(path.as_os_str()),
         OsString::from(version),
         OsString::from(std::ffi::OsStr::from_bytes(token)),
     ];
-    let mut process = ChildProcess::new(status.environment, arguments);
+    let mut process = ChildProcess::new(environment, arguments);
     process.shell = true;
-    process.directory = status.repository.work_tree.as_deref();
+    process.directory = repository.work_tree.as_deref();
     process.stdin = Stream::Null;
     process.stdout = Stream::Pipe;
     process.stderr = Stream::Inherit;
     let region = trace2::Region::new("fsm_hook", "query", None);
     trace2::region_enter(&region);
-    let result = match process.start(status.odb.notices()) {
+    let result = match process.start(odb.notices()) {
         Ok(mut running) => {
             let exchange = running.exchange(b"");
             let code = running.finish();
@@ -214,9 +233,16 @@ fn split_paths(rest: &[u8]) -> (bool, Vec<Vec<u8>>) {
     (false, paths)
 }
 
-fn query(status: &Status<'_>, path: &std::path::Path, version: Option<i64>, token: &[u8]) -> Option<Query> {
+fn query(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    path: &std::path::Path,
+    version: Option<i64>,
+    token: &[u8],
+) -> Option<Query> {
     let try_v2 = || -> Option<Query> {
-        let (code, output) = run_hook(status, path, "2", token);
+        let (code, output) = run_hook(repository, environment, odb, path, "2", token);
         if code != 0 {
             return None;
         }
@@ -231,7 +257,7 @@ fn query(status: &Status<'_>, path: &std::path::Path, version: Option<i64>, toke
     };
     let try_v1 = || -> Option<Query> {
         let token = now_token();
-        let (code, output) = run_hook(status, path, "1", &token);
+        let (code, output) = run_hook(repository, environment, odb, path, "1", &token);
         if code != 0 {
             return None;
         }
@@ -245,6 +271,101 @@ fn query(status: &Status<'_>, path: &std::path::Path, version: Option<i64>, toke
     }
 }
 
+/// What reading the index learned from the file system monitor.
+#[derive(Clone, Debug, Default)]
+struct FsmonitorState {
+    /// A monitor is configured and the index can carry its state.
+    pub active: bool,
+    /// The new token, present when the hook answered.
+    pub token: Option<Vec<u8>>,
+    /// Index positions of entries the monitor knows to be unchanged.
+    pub valid: HashSet<usize>,
+    /// Paths the monitor reported as changed.
+    pub reported: Vec<Vec<u8>>,
+    /// The answer named the changed paths and can be trusted for the untracked cache.
+    pub apply: bool,
+}
+
+/// Upstream `tweak_fsmonitor` followed by `refresh_fsmonitor`: the hook is asked for the
+/// paths that changed since the token stored in the `FSMN` extension.
+fn query_index(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &Index,
+) -> Result<FsmonitorState> {
+    if !enabled(repository, environment) {
+        return Ok(FsmonitorState::default());
+    }
+    let Some(path) = hook_path(repository, environment)? else {
+        return Ok(FsmonitorState::default());
+    };
+    let extension = index.extension(*b"FSMN").and_then(parse_token_and_bitmap);
+    let token = extension
+        .as_ref()
+        .map(|(token, _)| token.clone())
+        .unwrap_or_else(now_token);
+    let version = match repository.config.integer("core.fsmonitorhookversion") {
+        Ok(Some(1)) => Some(1),
+        Ok(Some(2)) => Some(2),
+        _ => None,
+    };
+    let Some(result) = query(repository, environment, odb, &path, version, &token) else {
+        return Ok(FsmonitorState { active: true, ..FsmonitorState::default() });
+    };
+    if result.trivial {
+        trace2::data_integer("fsm_hook", None, "query/trivial-response", 1);
+        return Ok(FsmonitorState { active: true, token: Some(result.token), ..FsmonitorState::default() });
+    }
+    let mut valid: HashSet<usize> = HashSet::new();
+    if let Some((_, dirty)) = &extension {
+        let dirty: HashSet<usize> = dirty.iter().copied().collect();
+        for (at, entry) in index.entries().iter().enumerate() {
+            if entry.mode != Mode::GITLINK && !dirty.contains(&at) {
+                valid.insert(at);
+            }
+        }
+    }
+    let entries = index.entries();
+    for reported in &result.paths {
+        invalidate_reported(&mut valid, entries, reported);
+    }
+    Ok(FsmonitorState {
+        active: true,
+        token: Some(result.token),
+        valid,
+        reported: result.paths,
+        apply: true,
+    })
+}
+
+/// Upstream `fsmonitor_refresh_callback`: a reported file, or a directory and all under it.
+fn invalidate_reported(valid: &mut HashSet<usize>, entries: &[crate::index::Entry], reported: &[u8]) {
+    if reported.ends_with(b"/") {
+        for (at, entry) in entries.iter().enumerate() {
+            if entry.path.starts_with(reported) {
+                valid.remove(&at);
+            }
+        }
+        return;
+    }
+    let exact = entries
+        .binary_search_by(|entry| (entry.path.as_slice(), entry.stage).cmp(&(reported, Stage::Merged)));
+    if let Ok(at) = exact
+        && entries[at].path == reported
+        && entries[at].stage == Stage::Merged
+    {
+        valid.remove(&at);
+        return;
+    }
+    let prefix = [reported, b"/"].concat();
+    for (at, entry) in entries.iter().enumerate() {
+        if entry.path.starts_with(&prefix) {
+            valid.remove(&at);
+        }
+    }
+}
+
 impl Status<'_> {
     pub fn run_fsmonitor_hook(&mut self, index: &Index) -> Result<()> {
         self.fsmonitor_valid.clear();
@@ -253,63 +374,16 @@ impl Status<'_> {
         self.fsmonitor_trusted = false;
         self.fsmonitor_suppress_untracked = false;
         self.fsmonitor_reported.clear();
-        if !self.fsmonitor_enabled() {
-            return Ok(());
-        }
-        let Some(path) = hook_path(self)? else { return Ok(()) };
-        self.fsmonitor_active = true;
-        let extension = index.extension(*b"FSMN").and_then(parse_token_and_bitmap);
-        let token = extension
-            .as_ref()
-            .map(|(token, _)| token.clone())
-            .unwrap_or_else(now_token);
-        let version = match self.repository.config.integer("core.fsmonitorhookversion") {
-            Ok(Some(1)) => Some(1),
-            Ok(Some(2)) => Some(2),
-            _ => None,
-        };
-        let Some(result) = query(self, &path, version, &token) else {
-            self.fsmonitor_active = false;
-            self.fsmonitor_token = None;
-            return Ok(());
-        };
-        self.fsmonitor_token = Some(result.token);
-        if result.trivial {
-            trace2::data_integer("fsm_hook", None, "query/trivial-response", 1);
-            return Ok(());
-        }
-        let mut valid: HashSet<Vec<u8>> = HashSet::new();
-        if let Some((_, dirty)) = &extension {
-            let dirty: HashSet<usize> = dirty.iter().copied().collect();
-            for (at, entry) in index.entries().iter().enumerate() {
-                if entry.mode == Mode::GITLINK || entry.stage != crate::index::Stage::Merged {
-                    continue;
-                }
-                if !dirty.contains(&at) {
-                    valid.insert(entry.path.clone());
-                }
-            }
-        } else {
-            for entry in index.entries() {
-                if entry.mode != Mode::GITLINK && entry.stage == crate::index::Stage::Merged {
-                    valid.insert(entry.path.clone());
-                }
+        let state = query_index(self.repository, self.environment, self.odb, index)?;
+        self.fsmonitor_active = state.active;
+        self.fsmonitor_token = state.token;
+        for at in &state.valid {
+            if let Some(entry) = index.entries().get(*at) {
+                self.fsmonitor_valid.insert(entry.path.clone());
             }
         }
-        let paths = result.paths;
-        for reported in &paths {
-            if reported.ends_with(b"/") {
-                valid.retain(|path| !path.starts_with(reported));
-            } else if valid.contains(reported.as_slice()) {
-                valid.remove(reported.as_slice());
-            } else {
-                let prefix = [reported.as_slice(), b"/"].concat();
-                valid.retain(|path| !path.starts_with(&prefix));
-            }
-        }
-        self.fsmonitor_valid = valid;
-        self.fsmonitor_trusted = current_untracked_cache_true(self);
-        self.fsmonitor_reported = paths;
+        self.fsmonitor_trusted = state.apply && current_untracked_cache_true(self);
+        self.fsmonitor_reported = state.reported;
         self.fsmonitor_suppress_untracked = self.fsmonitor_trusted && self.fsmonitor_reported.is_empty();
         Ok(())
     }
@@ -344,4 +418,14 @@ fn current_untracked_cache_true(status: &Status<'_>) -> bool {
         None => true,
         Some(value) => parse_bool(value).unwrap_or(false),
     }
+}
+
+/// The entries the monitor knows to be unchanged, by index position.
+pub fn valid_positions(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &Index,
+) -> Result<HashSet<usize>> {
+    Ok(query_index(repository, environment, odb, index)?.valid)
 }

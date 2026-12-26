@@ -18,6 +18,7 @@ mod tracking;
 
 pub use state::{State, Whence};
 pub use submodule::parse_ignore as validate_ignore_submodules;
+pub use fsmonitor::valid_positions as fsmonitor_valid_positions;
 pub use tracking::{TrackingInfo, stat_tracking_info, format_tracking_info};
 
 use std::collections::{BTreeMap, HashSet};
@@ -485,19 +486,7 @@ impl<'a> Status<'a> {
     }
 
     pub fn fsmonitor_enabled(&self) -> bool {
-        let Some(entry) = self.repository.config.get("core.fsmonitor") else {
-            return self
-                .environment
-                .get("GIT_TEST_FSMONITOR")
-                .is_some_and(|value| !value.is_empty());
-        };
-        match entry.value.as_deref().and_then(parse_bool) {
-            Some(flag) => flag,
-            None => entry
-                .value
-                .as_deref()
-                .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case(b"false")),
-        }
+        fsmonitor::enabled(self.repository, self.environment)
     }
 
     pub fn count_stash_entries(&self) -> Result<usize> {
