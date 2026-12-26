@@ -16,7 +16,10 @@ use crate::environment::Environment;
 use crate::odb::Notices;
 use crate::{Error, Result};
 
-pub use parse::{parse_signature, parse_signed_buffer, remove_signature, PayloadType, SignatureCheck};
+pub use parse::{
+    parse_buffer_signed_by_header, parse_signature, parse_signed_buffer, remove_signature,
+    PayloadType, SignatureCheck,
+};
 pub use signing::{get_signing_key, get_signing_key_id, sign_buffer, SigningKey};
 
 /// Print the tag contents before validating it. Upstream `GPG_VERIFY_VERBOSE`.
@@ -314,6 +317,28 @@ pub fn check_signature(
         bad = true;
     }
     Ok(!bad)
+}
+
+/// Checks the `gpgsig` header of a commit object, for `hash`. Upstream `verify_commit_buffer`.
+///
+/// An unsigned commit returns a check whose result is `N` and no output. Problems that
+/// upstream reports with `error()` go to `notices`.
+pub fn check_commit_signature(
+    content: &[u8],
+    hash: crate::oid::HashKind,
+    config: &Config,
+    environment: &Environment,
+    notices: &Notices,
+) -> Result<SignatureCheck> {
+    let mut sigc = SignatureCheck { result: b'N', ..SignatureCheck::default() };
+    let Some((payload, signature)) = parse_buffer_signed_by_header(content, hash) else {
+        return Ok(sigc);
+    };
+    let settings = Settings::from_config(config, environment)?;
+    sigc.payload = Some(payload);
+    sigc.payload_type = PayloadType::Commit;
+    check_signature(&mut sigc, &signature, &settings, environment, notices)?;
+    Ok(sigc)
 }
 
 /// The verifier's output chosen by `--raw`: status lines or the human-readable text.

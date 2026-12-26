@@ -373,7 +373,7 @@ crates/xgit-core/src/reffilter/track.rs	git	remote.c branch.c ref-filter.c	GPL-2
 crates/xgit-core/src/reffilter/trailer.rs	git	trailer.c pretty.c commit.c	GPL-2.0-only
 crates/xgit-core/src/reffilter/worktree.rs	git	worktree.c wt-status.c ref-filter.c	GPL-2.0-only
 crates/xgit-core/src/reffilter/values.rs	git	ref-filter.c	GPL-2.0-only
-crates/xgit-cli/src/commands/rev_list.rs	git	builtin/rev-list.c revision.c	GPL-2.0-only
+crates/xgit-cli/src/commands/rev_list.rs	git	builtin/rev-list.c revision.c pretty.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/revision.rs	git	revision.c commit.c prio-queue.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/simplify.rs	git	revision.c commit-reach.c	GPL-2.0-only
 crates/xgit-core/src/list_objects.rs	git	list-objects.c list-objects-filter.c list-objects-filter-options.c	GPL-2.0-only
@@ -513,7 +513,7 @@ crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-cli/src/commands/verify_tag.rs	git	builtin/verify-tag.c tag.c	GPL-2.0-only
-crates/xgit-core/src/gpg.rs	git	gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/gpg.rs	git	gpg-interface.c commit.c	GPL-2.0-only
 crates/xgit-core/src/gpg/parse.rs	git	gpg-interface.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/gpg/process.rs	git	gpg-interface.c tempfile.c run-command.c	GPL-2.0-only
 crates/xgit-core/src/gpg/openpgp.rs	git	gpg-interface.c	GPL-2.0-only

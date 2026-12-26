@@ -3,6 +3,7 @@
 //! Ported from upstream `gpg-interface.c`, `commit.c` and `tag.c`.
 
 use crate::ident;
+use crate::oid::HashKind;
 
 use super::{Format, TrustLevel};
 
@@ -112,6 +113,57 @@ pub fn remove_signature(buf: &mut Vec<u8>) -> bool {
     }
     *buf = final_buf;
     signature_found
+}
+
+/// Splits a signed commit into the payload that was signed and its `gpgsig` header value,
+/// for `hash`. Upstream `parse_buffer_signed_by_header`; `None` when there is no signature
+/// header for that hash.
+pub fn parse_buffer_signed_by_header(buffer: &[u8], hash: HashKind) -> Option<(Vec<u8>, Vec<u8>)> {
+    let header: &[u8] = if hash == HashKind::Sha1 { b"gpgsig" } else { b"gpgsig-sha256" };
+    let mut payload = Vec::new();
+    let mut signature = Vec::new();
+    let mut in_signature = false;
+    let mut other_signature = false;
+    let mut saw_signature = false;
+    let mut line_start = 0usize;
+    while line_start < buffer.len() {
+        let line_end = buffer[line_start..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(buffer.len(), |offset| line_start + offset + 1);
+        let line = &buffer[line_start..line_end];
+        let mut sig: Option<usize> = None;
+        if in_signature && line.first() == Some(&b' ') {
+            sig = Some(1);
+        } else if let Some(rest) = line.strip_prefix(header)
+            && rest.first() == Some(&b' ')
+        {
+            sig = Some(header.len() + 1);
+            other_signature = false;
+        } else if line.starts_with(b"gpgsig") {
+            other_signature = true;
+        } else if other_signature && line.first() != Some(&b' ') {
+            other_signature = false;
+        }
+        if let Some(start) = sig {
+            signature.extend_from_slice(&line[start..]);
+            saw_signature = true;
+            in_signature = true;
+        } else {
+            if line.first() == Some(&b'\n') {
+                payload.extend_from_slice(&buffer[line_start..]);
+                line_start = buffer.len();
+                in_signature = false;
+                continue;
+            }
+            if !other_signature {
+                payload.extend_from_slice(line);
+            }
+            in_signature = false;
+        }
+        line_start = line_end;
+    }
+    saw_signature.then_some((payload, signature))
 }
 
 /// Splits a signed tag (or signed message) into the signed payload and detached signature.

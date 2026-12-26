@@ -1,4 +1,7 @@
-use super::parse::{parse_signature, parse_signed_buffer, remove_signature, PayloadType, SignatureCheck};
+use super::parse::{
+    parse_buffer_signed_by_header, parse_signature, parse_signed_buffer, remove_signature,
+    PayloadType, SignatureCheck,
+};
 use super::ssh::parse_ssh_output;
 use super::TrustLevel;
 
@@ -14,6 +17,19 @@ fn signed_tag_splits_payload_and_signature_at_first_armor_line() {
     assert_eq!(signature, ARMOR);
     assert_eq!(parse_signed_buffer(&tag), payload.len());
     assert!(parse_signature(&payload).is_none());
+}
+
+#[test]
+fn signed_commit_splits_payload_and_gpgsig_for_its_hash() {
+    let commit = b"tree 1\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 2 +0100\ngpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\nsigned\n";
+    let (payload, signature) = parse_buffer_signed_by_header(commit, crate::oid::HashKind::Sha1).unwrap();
+    assert_eq!(
+        payload,
+        b"tree 1\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 2 +0100\n\nsigned\n"
+    );
+    assert_eq!(signature, ARMOR);
+    assert!(parse_buffer_signed_by_header(commit, crate::oid::HashKind::Sha256).is_none());
+    assert!(parse_buffer_signed_by_header(b"tree 1\n\nunsigned\n", crate::oid::HashKind::Sha1).is_none());
 }
 
 #[test]
