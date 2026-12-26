@@ -470,6 +470,14 @@ impl PackWrite<'_> {
         Ok(self.recent_hook_oids.as_ref().is_some_and(|set| set.contains(oid)))
     }
 
+    pub(super) fn recent_hook_oids(&mut self) -> Result<HashSet<Oid>> {
+        if self.recent_hook_oids.is_none() {
+            let oids = self.load_recent_hooks()?;
+            self.recent_hook_oids = Some(oids);
+        }
+        Ok(self.recent_hook_oids.clone().unwrap_or_default())
+    }
+
     fn load_recent_hooks(&mut self) -> Result<HashSet<Oid>> {
         let mut oids = HashSet::new();
         let programs: Vec<Vec<u8>> = self

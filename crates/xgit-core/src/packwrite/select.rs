@@ -344,6 +344,10 @@ impl PackWrite<'_> {
                 }
             }
         }
+        let extra = self.recent_hook_oids()?;
+        for oid in extra {
+            roots.push(oid);
+        }
         let mut stack = roots;
         while let Some(oid) = stack.pop() {
             if !self.recent_oids.insert(oid) {
@@ -387,50 +391,44 @@ impl PackWrite<'_> {
                 loose.insert(oid);
             }
         });
+        let writer = crate::loose::Writer::open(self.odb, &self.repository.config, self.environment)?;
         let count = self.packs.list.len();
-        let mut pending: Vec<(Oid, u32)> = Vec::new();
         for at in 0..count {
-            let pack = &self.packs.list[at];
-            if !pack.local || pack.keep || pack.keep_in_core || pack.keep_in_core_open {
+            if !self.packs.list[at].local
+                || self.packs.list[at].keep
+                || self.packs.list[at].keep_in_core
+                || self.packs.list[at].keep_in_core_open
+            {
                 continue;
             }
-            let pack_mtime = pack.mtime;
+            let pack_mtime = self.packs.list[at].mtime;
             let objects = self.packs.pack_order_objects(at);
-            for (oid, position) in objects {
-                if self.entries.find(&oid).is_some() || loose.contains(&oid) {
+            for (oid, _) in objects {
+                if self.entries.find(&oid).is_some()
+                    || loose.contains(&oid)
+                    || self.kept_elsewhere(&oid)
+                {
                     continue;
                 }
-                if self.kept_elsewhere(&oid) {
-                    continue;
-                }
-                let mtime = self.packs.list[at].mtime_at(position);
                 if expiration != 0
                     && i64::from(pack_mtime) <= expiration
                     && !self.recent_oids.contains(&oid)
                 {
                     continue;
                 }
-                let _ = mtime;
-                pending.push((oid, pack_mtime));
-            }
-        }
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let writer = crate::loose::Writer::open(self.odb, &self.repository.config, self.environment)?;
-        for (oid, pack_mtime) in pending {
-            let Some(object) = self.odb.read(&oid).map_err(Error::from)? else {
-                return Err(Error::fatal(format!("cannot read object for {oid}")));
-            };
-            writer.write(object.kind, &object.data, || {
-                Error::fatal(format!("unable to force loose object {oid}"))
-            })?;
-            let hex = oid.to_string();
-            let (shard, rest) = hex.split_at(2);
-            let path = self.odb.directory().0.join(shard).join(rest);
-            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
-                let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(pack_mtime));
-                let _ = file.set_modified(when);
+                let Some(object) = self.odb.read(&oid).map_err(Error::from)? else {
+                    return Err(Error::fatal(format!("cannot read object for {oid}")));
+                };
+                writer.write_unpacked(object.kind, &object.data, || {
+                    Error::fatal(format!("unable to force loose object {oid}"))
+                })?;
+                loose.insert(oid);
+                let hex = oid.to_string();
+                let (shard, rest) = hex.split_at(2);
+                let path = self.odb.directory().0.join(shard).join(rest);
+                let when = rustix::fs::Timespec { tv_sec: i64::from(pack_mtime), tv_nsec: 0 };
+                let timestamps = rustix::fs::Timestamps { last_access: when, last_modification: when };
+                let _ = rustix::fs::utimensat(rustix::fs::CWD, &path, &timestamps, rustix::fs::AtFlags::empty());
             }
         }
         Ok(())

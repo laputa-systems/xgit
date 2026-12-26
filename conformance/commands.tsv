@@ -110,7 +110,7 @@ shell	F	required	upload-pack,receive-pack	shell	0
 index-pack	A	required	cat-file	pack,index-pack	0	
 unpack-objects	A	required	cat-file	pack	1	
 verify-pack	A	required	index-pack	-	0	
-pack-objects	G	required	rev-list,index-pack	packwrite,delta,list-filter	2	
+pack-objects	G	required	rev-list,index-pack	packwrite,delta,list-filter,crates/xgit-core/src/loose.rs	2	
 repack	G	required	pack-objects,multi-pack-index	repack	2	
 prune-packed	G	required	cat-file	-	1	
 prune	G	required	rev-list,prune-packed	reachable	1	
