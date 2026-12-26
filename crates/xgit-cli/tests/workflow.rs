@@ -700,6 +700,85 @@ fn switch_and_restore_run_natively() {
     assert!(branches.contains("topic"), "{branches}");
 }
 
+/// Clone, fetch and send-pack compose natively over a local transport: a bare origin is seeded
+/// from a working repository, cloned into a working copy, a commit is pushed back to the
+/// origin, a second clone reads it, a new branch is pushed and fetched, and a bare clone
+/// mirrors the refs.
+#[test]
+fn clone_fetch_push_lifecycle_runs_natively() {
+    let workspace = Workspace::new("clone-fetch-push");
+    let bare_init = command_at(&workspace.home, &workspace.root, &workspace.root, &["init", "--bare", "origin.git"])
+        .output()
+        .unwrap();
+    assert!(bare_init.status.success(), "bare init failed: {}", String::from_utf8_lossy(&bare_init.stderr));
+    let origin = workspace.repo("origin.git");
+    let origin_path = origin.path.to_str().unwrap();
+
+    let seed = workspace.init("seed");
+    seed.write("hello.txt", "hello\n");
+    seed.write("dir/nested.txt", "nested\n");
+    seed.ok(&["update-index", "--add", "hello.txt", "dir/nested.txt"]);
+    let tree1 = seed.ok(&["write-tree"]).trim().to_owned();
+    let first = seed.ok(&["commit-tree", &tree1, "-m", "first"]).trim().to_owned();
+    seed.ok(&["update-ref", "refs/heads/main", &first]);
+    seed.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    seed.ok(&["send-pack", origin_path, "main"]);
+    origin.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    assert_eq!(origin.ok(&["rev-parse", "refs/heads/main"]).trim(), first);
+
+    let cloned = command_at(&workspace.home, &workspace.root, &workspace.root, &["clone", origin_path, "work"])
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "clone failed: {}", String::from_utf8_lossy(&cloned.stderr));
+    let work = workspace.repo("work");
+    assert!(work.path.join(".git").is_dir());
+    assert_eq!(work.head(), first);
+    assert_eq!(work.ok(&["symbolic-ref", "HEAD"]).trim(), "refs/heads/main");
+    assert_eq!(fs::read_to_string(work.path.join("hello.txt")).unwrap(), "hello\n");
+    assert_eq!(fs::read_to_string(work.path.join("dir/nested.txt")).unwrap(), "nested\n");
+    assert_eq!(work.ok(&["config", "remote.origin.url"]).trim(), origin_path);
+
+    work.write("hello.txt", "hello\nworld\n");
+    work.write("new.txt", "new\n");
+    work.ok(&["update-index", "--add", "hello.txt", "new.txt"]);
+    let tree2 = work.ok(&["write-tree"]).trim().to_owned();
+    let second = work.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second"]).trim().to_owned();
+    work.ok(&["update-ref", "refs/heads/main", &second]);
+    work.ok(&["send-pack", origin_path, "main"]);
+    assert_eq!(origin.ok(&["rev-parse", "refs/heads/main"]).trim(), second);
+    assert_eq!(origin.ok(&["cat-file", "-p", &format!("{second}:new.txt")]), "new\n");
+
+    let cloned2 = command_at(&workspace.home, &workspace.root, &workspace.root, &["clone", origin_path, "work2"])
+        .output()
+        .unwrap();
+    assert!(cloned2.status.success(), "second clone failed: {}", String::from_utf8_lossy(&cloned2.stderr));
+    let work2 = workspace.repo("work2");
+    assert_eq!(work2.head(), second);
+    assert_eq!(fs::read_to_string(work2.path.join("hello.txt")).unwrap(), "hello\nworld\n");
+
+    work2.write("topic.txt", "topic\n");
+    work2.ok(&["update-index", "--add", "topic.txt"]);
+    let tree3 = work2.ok(&["write-tree"]).trim().to_owned();
+    let third = work2.ok(&["commit-tree", &tree3, "-p", &second, "-m", "third"]).trim().to_owned();
+    work2.ok(&["update-ref", "refs/heads/topic", &third]);
+    work2.ok(&["send-pack", origin_path, "topic"]);
+    assert_eq!(origin.ok(&["rev-parse", "refs/heads/topic"]).trim(), third);
+
+    work.ok(&["fetch", "origin"]);
+    let listing = work.ok(&["ls-remote", origin_path]);
+    assert!(listing.contains(&format!("{third}\trefs/heads/topic")), "{listing}");
+    assert_eq!(work.ok(&["cat-file", "-p", &format!("{third}:topic.txt")]), "topic\n");
+    assert_eq!(work.ok(&["rev-parse", "refs/remotes/origin/topic"]).trim(), third);
+
+    let bare = command_at(&workspace.home, &workspace.root, &workspace.root, &["clone", "--bare", origin_path, "bare.git"])
+        .output()
+        .unwrap();
+    assert!(bare.status.success(), "bare clone failed: {}", String::from_utf8_lossy(&bare.stderr));
+    let bare_repo = workspace.repo("bare.git");
+    assert_eq!(bare_repo.ok(&["rev-parse", "refs/heads/main"]).trim(), second);
+    assert_eq!(bare_repo.ok(&["rev-parse", "refs/heads/topic"]).trim(), third);
+}
+
 /// Zip archives preserve Git's headers, attributes and EXTENDED_TIMESTAMP layout through rawzip.
 #[test]
 fn zip_archive_serialization_matches_git_layout() {
