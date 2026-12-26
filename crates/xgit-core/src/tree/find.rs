@@ -53,7 +53,6 @@ pub fn find(odb: &Odb, tree: &Oid, path: &[u8]) -> ReadResult<Option<Located>> {
 /// The entry that `path` starts with, and what follows its slash. `None` also when a path goes
 /// on below something that is no directory. Relies on the order of entries, and takes a name with
 /// a slash as it is, like upstream `find_tree_entry`.
-#[expect(clippy::type_complexity, reason = "an entry and the unread part of the path")]
 fn step<'t, 'p>(
     data: &'t [u8],
     path: &'p [u8],

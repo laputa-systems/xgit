@@ -1917,7 +1917,6 @@ impl V2 {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn send_pack_sections(
         &mut self,
         out: &mut Vec<u8>,

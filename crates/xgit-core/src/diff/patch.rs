@@ -284,7 +284,6 @@ fn hunk_header_text(hunk: &xdiff::Hunk, out: &mut Vec<u8>) {
     out.push(b'\n');
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_text_diff(
     options: &Options,
     one: &FileSpec,

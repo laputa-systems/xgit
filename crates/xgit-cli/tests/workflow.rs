@@ -2,8 +2,6 @@
 //! Each test builds a disposable repository with the commands that have landed and checks
 //! the resulting objects, refs and worktree state.
 
-#![expect(clippy::unwrap_used, reason = "the lint exempts only functions marked as tests")]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -402,4 +400,97 @@ fn merge_tree_runs_natively() {
     let output = String::from_utf8(conflicted.stdout).unwrap();
     assert!(output.contains("CONFLICT"), "{output}");
     assert!(output.contains("shared.txt"), "{output}");
+}
+
+/// Branch and tag management, patch-id cherry comparison, reflog --all and the repo
+/// inspection commands compose on one repository.
+#[test]
+fn branch_tag_cherry_and_repo_run_natively() {
+    let workspace = Workspace::new("refs");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/master", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/master"]);
+
+    repo.ok(&["branch", "feature"]);
+    let branches = repo.ok(&["branch", "--list"]);
+    assert!(branches.contains("* master"), "{branches}");
+    assert!(branches.contains("feature"), "{branches}");
+    let deleted = repo.ok(&["branch", "-d", "feature"]);
+    assert!(deleted.contains("Deleted branch feature"), "{deleted}");
+
+    repo.ok(&["branch", "topic"]);
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "b.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/topic", &second]);
+    let cherry = repo.ok(&["cherry", "master", "topic"]);
+    assert_eq!(cherry.trim(), format!("+ {second}"));
+    let verbose = repo.ok(&["cherry", "-v", "master", "topic"]);
+    assert_eq!(verbose.trim(), format!("+ {second} second"));
+    repo.ok(&["update-ref", "-d", "refs/heads/topic"]);
+    repo.ok(&["update-index", "--force-remove", "b.txt"]);
+
+    repo.ok(&["tag", "v1"]);
+    repo.ok(&["tag", "-a", "v2", "-m", "annotated tag"]);
+    let tags = repo.ok(&["tag", "--list"]);
+    assert_eq!(tags.lines().collect::<Vec<_>>(), vec!["v1", "v2"]);
+    let refs = repo.ok(&["show-ref"]);
+    assert!(refs.contains(&format!("{first} refs/heads/master")), "{refs}");
+    assert!(refs.contains(&format!("{first} refs/tags/v1")), "{refs}");
+    let annotated = repo.ok(&["rev-parse", "v2"]).trim().to_owned();
+    assert_ne!(annotated, first, "annotated tag points at its own object");
+    assert_eq!(repo.ok(&["cat-file", "-t", &annotated]).trim(), "tag");
+
+    let reflog = repo.ok(&["reflog", "show", "--all"]);
+    assert!(reflog.contains("refs/heads/master@{"), "{reflog}");
+    assert!(reflog.contains("HEAD@{"), "{reflog}");
+
+    let keys = repo.ok(&["repo", "info", "--keys"]);
+    assert!(keys.lines().any(|line| line == "layout.bare"), "{keys}");
+    assert!(keys.lines().any(|line| line == "object.format"), "{keys}");
+    let structure = repo.ok(&["repo", "structure"]);
+    assert!(structure.contains("Repository structure"), "{structure}");
+    assert!(structure.contains("Branches"), "{structure}");
+}
+
+/// Status reports tracked and untracked changes and fsck accepts a clean repository and
+/// reports a corrupted loose object, both without any other Git.
+#[test]
+fn status_and_fsck_run_natively() {
+    let workspace = Workspace::new("audit");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let commit = repo.ok(&["commit-tree", &tree, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/master", &commit]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/master"]);
+
+    assert_eq!(repo.ok(&["status", "--porcelain"]), "");
+    repo.write("a.txt", "alpha\nbeta\n");
+    repo.write("untracked.txt", "scratch\n");
+    let status = repo.ok(&["status", "--porcelain"]);
+    assert!(status.contains(" M a.txt"), "{status}");
+    assert!(status.contains("?? untracked.txt"), "{status}");
+
+    let clean = repo.run(&["fsck", "--no-dangling"]);
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+
+    fs::create_dir_all(repo.path.join(".git/objects/ab")).unwrap();
+    fs::write(repo.path.join(".git/objects/ab/cdef0123456789abcdef0123456789abcdef01"), "garbage").unwrap();
+    let corrupt = repo.run(&["fsck", "--no-dangling"]);
+    assert_eq!(corrupt.status.code(), Some(1));
+    let errors = String::from_utf8(corrupt.stderr).unwrap();
+    assert!(errors.contains("abcdef0123456789abcdef0123456789abcdef01"), "{errors}");
 }
