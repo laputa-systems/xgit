@@ -108,3 +108,15 @@ pub(super) fn amend(message: &mut Vec<u8>, args: &[Vec<u8>]) -> Result<()> {
     message.extend_from_slice(&added);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailers_are_appended_after_a_blank_line() {
+        let mut message = b"create tag with trailers\n".to_vec();
+        assert!(amend(&mut message, &[b"my-trailer=here".to_vec(), b"alt-trailer: there".to_vec()]).is_ok());
+        assert_eq!(message, b"create tag with trailers\n\nmy-trailer: here\nalt-trailer: there\n");
+    }
+}

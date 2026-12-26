@@ -113,3 +113,23 @@ fn message_read(path: &Path, error: &std::io::Error) -> Vec<u8> {
 }
 
 use crate::tag::CleanupMode;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_has_blank_first_line_and_only_comments_after_it() {
+        let text = template(b"tag-name", b"#", false);
+        assert_eq!(text[0], b'\n');
+        let rest = &text[1..];
+        assert!(rest.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).all(|line| line[0] == b'#'));
+        assert!(rest.windows(8).any(|window| window == b"tag-name"));
+    }
+
+    #[test]
+    fn signatures_are_cut_before_the_armor() {
+        let data = b"object x\ntype commit\n\nbody\n-----BEGIN PGP SIGNATURE-----\nx\n";
+        assert_eq!(strip_signature(data), b"object x\ntype commit\n\nbody\n");
+    }
+}

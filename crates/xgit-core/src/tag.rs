@@ -108,3 +108,26 @@ pub fn create_reflog_message(
     out.push(b')');
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_ref_names_reject_reserved_and_malformed_names() {
+        assert_eq!(ref_name(b"v1.0"), b"refs/tags/v1.0");
+        assert!(check_tag_ref(b"v1.0"));
+        assert!(check_tag_ref(b"nested/name"));
+        assert!(!check_tag_ref(b"HEAD"));
+        assert!(!check_tag_ref(b"-bad"));
+        assert!(!check_tag_ref(b""));
+        assert!(!check_tag_ref(b"bad~tag"));
+        assert!(!check_tag_ref(b"bad tag"));
+    }
+
+    #[test]
+    fn commit_subjects_skip_headers_and_leading_blank_lines() {
+        let data = b"tree 0\n\n\n\nfirst line\nsecond\n";
+        assert_eq!(commit_subject(data), b"first line");
+    }
+}

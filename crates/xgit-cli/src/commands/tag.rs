@@ -652,7 +652,7 @@ fn list_tags(
         .map(|keys| (keys, load_version_sort(&workspace.repository.config)));
 
     colopts.finalize(workspace.environment, None)?;
-    if lines != -1 {
+    if settings.lines != -1 {
         if column_given && colopts.active() {
             return Err(Error::fatal("options '--column' and '-n' cannot be used together"));
         }

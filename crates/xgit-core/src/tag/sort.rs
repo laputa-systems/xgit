@@ -129,3 +129,18 @@ impl VersionSort {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_order_matches_upstream_without_and_with_suffixes() {
+        let plain = VersionSort::new(Vec::new());
+        assert!(plain.compare(b"foo1.3", b"foo1.6") < 0);
+        assert!(plain.compare(b"foo1.6", b"foo1.10") < 0);
+        let prerelease = VersionSort::new(vec![b"-rc".to_vec()]);
+        assert!(prerelease.compare(b"foo1.6-rc1", b"foo1.6") < 0);
+        assert!(prerelease.compare(b"foo1.6-rc1", b"foo1.6-rc2") < 0);
+    }
+}

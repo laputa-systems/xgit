@@ -47,7 +47,7 @@ fn object_kind(odb: &Odb, object: &Oid) -> Result<ObjectKind> {
     }
 }
 
-const NESTED_TAIL: &[u8] = b"\n\n\tgit tag -f ";
+const NESTED_TAIL: &[u8] = b"\n\tgit tag -f ";
 
 fn nested_advice(tag: &[u8], object_ref: &[u8]) -> Vec<u8> {
     let mut text = b"You have created a nested tag. The object referred to by your new tag is\n\
