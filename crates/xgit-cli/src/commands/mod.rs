@@ -59,6 +59,7 @@ mod merge_one_file;
 mod merge_octopus;
 mod merge_resolve;
 mod name_rev;
+mod notes;
 mod pack_objects;
 mod pack_refs;
 mod patch_id;
@@ -155,6 +156,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-octopus", merge_octopus::run),
     ("merge-resolve", merge_resolve::run),
     ("name-rev", name_rev::run),
+    ("notes", notes::run),
     ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
