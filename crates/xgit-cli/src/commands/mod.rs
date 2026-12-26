@@ -15,6 +15,7 @@ mod check_ref_format;
 mod checkout_index;
 mod checkout_worker;
 mod cat_file;
+mod cherry;
 mod clean;
 mod column;
 mod config;
@@ -91,6 +92,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
+    ("cherry", cherry::run),
     ("clean", clean::run),
     ("column", column::run),
     ("config", config::run),
