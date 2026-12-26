@@ -14,9 +14,12 @@ pub const S_IFMT: u16 = 0o170_000;
 pub const GITLINK: u16 = 0o160_000;
 pub const DIRECTORY: u16 = 0o040_000;
 
-pub fn side_bytes(odb: &Odb, spec: &FileSpec) -> Result<Vec<u8>> {
+pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u8>> {
     if spec.mode == 0 {
         return Ok(Vec::new());
+    }
+    if let Some(content) = options.content_of(&spec.oid) {
+        return Ok(content.to_vec());
     }
     if spec.mode & S_IFMT == GITLINK {
         let mut text = b"Subproject commit ".to_vec();
@@ -131,8 +134,12 @@ fn metainfo(
             abbrev = hex_len;
         }
         if options.binary {
-            let one_binary = side_bytes(odb, &pair.one).map(|data| xdiff::is_binary(&data)).unwrap_or(false);
-            let two_binary = side_bytes(odb, &pair.two).map(|data| xdiff::is_binary(&data)).unwrap_or(false);
+            let one_binary = side_bytes(options, odb, &pair.one)
+                .map(|data| xdiff::is_binary(&data))
+                .unwrap_or(false);
+            let two_binary = side_bytes(options, odb, &pair.two)
+                .map(|data| xdiff::is_binary(&data))
+                .unwrap_or(false);
             if one_binary || two_binary {
                 abbrev = hex_len;
             }
@@ -414,8 +421,8 @@ pub fn process_pair(
         }
     }
 
-    let data1 = side_bytes(odb, one)?;
-    let data2 = side_bytes(odb, two)?;
+    let data1 = side_bytes(options, odb, one)?;
+    let data2 = side_bytes(options, odb, two)?;
     let binary = !options.text && (xdiff::is_binary(&data1) || xdiff::is_binary(&data2));
 
     let complete_rewrite = pair.status == super::STATUS_MODIFIED && pair.score != 0;

@@ -109,8 +109,8 @@ pub fn compute_diffstat(
             continue;
         }
         let may_differ = !(one.oid_valid && two.oid_valid && one.oid == two.oid);
-        let data1 = side_bytes(odb, one)?;
-        let data2 = side_bytes(odb, two)?;
+        let data1 = side_bytes(options, odb, one)?;
+        let data2 = side_bytes(options, odb, two)?;
         let binary = !options.text && (xdiff::is_binary(&data1) || xdiff::is_binary(&data2));
         if binary {
             file.is_binary = true;

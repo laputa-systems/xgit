@@ -123,15 +123,11 @@ fn parse_filter(options: &mut Options, arg: &[u8]) -> Result<()> {
 
 fn parse_diff_algorithm(options: &mut Options, name: &str, value: Option<&[u8]>) -> Result<()> {
     let value = value.unwrap_or(name.as_bytes());
-    if value == b"myers" {
-        options.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
-        Ok(())
-    } else if value == b"minimal" {
-        options.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
-        options.xdl_flags |= crate::xdiff::XDF_NEED_MINIMAL;
+    if options.set_algorithm(value) {
         Ok(())
     } else {
-        Err(Error::unsupported("diff algorithm other than myers/minimal"))
+        let text = "error: option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"";
+        Err(Error::Failed { message: text.as_bytes().to_vec(), status: 129 })
     }
 }
 
@@ -342,22 +338,20 @@ pub fn parse_long(
         "src-prefix" | "dst-prefix" | "line-prefix" => {
             let (val, consumed) = value_for(name, value, next)?;
             match key {
-                "src-prefix" => options.src_prefix = val.to_vec(),
-                "dst-prefix" => options.dst_prefix = val.to_vec(),
+                "src-prefix" => {
+                    options.src_prefix = val.to_vec();
+                    options.src_prefix_fixed = true;
+                }
+                "dst-prefix" => {
+                    options.dst_prefix = val.to_vec();
+                    options.dst_prefix_fixed = true;
+                }
                 _ => options.line_prefix = val.to_vec(),
             }
             return Ok(Some(consumed));
         }
-        "no-prefix" => {
-            options.no_prefix = true;
-            options.src_prefix.clear();
-            options.dst_prefix.clear();
-        }
-        "default-prefix" => {
-            options.no_prefix = false;
-            options.src_prefix = b"a/".to_vec();
-            options.dst_prefix = b"b/".to_vec();
-        }
+        "no-prefix" => options.set_no_prefix(),
+        "default-prefix" => options.set_default_prefix(),
         "inter-hunk-context" => {
             let (val, consumed) = value_for(name, value, next)?;
             options.interhunkcontext = parse_uint(name, val)? as usize;
@@ -425,8 +419,20 @@ pub fn parse_long(
             parse_diff_algorithm(options, "minimal", None)?;
             options.ignore_driver_algorithm = true;
         }
-        "patience" | "histogram" | "anchored" => {
-            return Err(Error::unsupported(format!("--{key} diff algorithm")));
+        "patience" => {
+            options.anchors.clear();
+            options.ignore_driver_algorithm = true;
+            parse_diff_algorithm(options, "patience", None)?;
+        }
+        "histogram" => {
+            options.ignore_driver_algorithm = true;
+            parse_diff_algorithm(options, "histogram", None)?;
+        }
+        "anchored" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            options.set_algorithm(b"patience");
+            options.anchors.push(val.to_vec());
+            return Ok(Some(consumed));
         }
         "ignore-all-space" => {
             if negated {

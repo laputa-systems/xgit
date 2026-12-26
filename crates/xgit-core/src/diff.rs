@@ -85,7 +85,13 @@ impl FileSpec {
     }
 
     pub fn present(path: Vec<u8>, mode: Mode, oid: Oid) -> Self {
-        Self { path, mode: mode.bits(), oid, oid_valid: true, rename_used: Default::default() }
+        Self {
+            path,
+            mode: mode.bits(),
+            oid,
+            oid_valid: true,
+            rename_used: Default::default(),
+        }
     }
 
     pub fn is_valid(&self) -> bool {
@@ -176,7 +182,10 @@ pub struct Options {
     pub no_prefix: bool,
     pub src_prefix: Vec<u8>,
     pub dst_prefix: Vec<u8>,
+    pub src_prefix_fixed: bool,
+    pub dst_prefix_fixed: bool,
     pub mnemonic_prefix: bool,
+    pub anchors: Vec<Vec<u8>>,
     pub line_prefix: Vec<u8>,
     pub relative_name: bool,
     pub funccontext: bool,
@@ -200,6 +209,8 @@ pub struct Options {
     pub needed_rename_limit: usize,
     pub degraded_cc_to_c: bool,
     pub parallel_rename: bool,
+    /// Blobs that have no object in the database, such as the files side of `--no-index`.
+    pub contents: std::collections::HashMap<Oid, std::rc::Rc<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,7 +285,10 @@ impl Default for Options {
             no_prefix: false,
             src_prefix: b"a/".to_vec(),
             dst_prefix: b"b/".to_vec(),
+            src_prefix_fixed: false,
+            dst_prefix_fixed: false,
             mnemonic_prefix: false,
+            anchors: Vec::new(),
             line_prefix: Vec::new(),
             relative_name: false,
             funccontext: false,
@@ -298,6 +312,7 @@ impl Default for Options {
             needed_rename_limit: 0,
             degraded_cc_to_c: false,
             parallel_rename: false,
+            contents: std::collections::HashMap::new(),
         }
     }
 }
@@ -305,6 +320,15 @@ impl Default for Options {
 impl Options {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remembers content that has no blob in any object database, under its blob id.
+    pub fn remember_content(&mut self, oid: Oid, data: Vec<u8>) {
+        self.contents.insert(oid, std::rc::Rc::new(data));
+    }
+
+    pub fn content_of(&self, oid: &Oid) -> Option<&[u8]> {
+        self.contents.get(oid).map(|data| data.as_slice())
     }
 
     pub fn read_config(&mut self, config: &Config, environment: &Environment) -> Result<()> {
@@ -329,21 +353,27 @@ impl Options {
         if let Some(value) = config.integer("diff.renamelimit")? {
             self.rename_limit = value;
         }
-        if let Some(entry) = config.get("diff.noprefix")
-            && entry.flag()?
-        {
+        let noprefix = config.get("diff.noprefix").is_some_and(|entry| entry.flag().unwrap_or(false));
+        let mnemonic = config.get("diff.mnemonicprefix").is_some_and(|entry| entry.flag().unwrap_or(false));
+        if noprefix {
             self.no_prefix = true;
-        }
-        if let Some(value) = config.string("diff.srcprefix")? {
-            self.src_prefix = value.to_vec();
-        }
-        if let Some(value) = config.string("diff.dstprefix")? {
-            self.dst_prefix = value.to_vec();
-        }
-        if let Some(entry) = config.get("diff.mnemonicprefix")
-            && entry.flag()?
-        {
+            self.src_prefix.clear();
+            self.dst_prefix.clear();
+            self.src_prefix_fixed = true;
+            self.dst_prefix_fixed = true;
+        } else if mnemonic {
             self.mnemonic_prefix = true;
+            self.src_prefix = b"a/".to_vec();
+            self.dst_prefix = b"b/".to_vec();
+        } else {
+            if let Some(value) = config.string("diff.srcprefix")? {
+                self.src_prefix = value.to_vec();
+                self.src_prefix_fixed = true;
+            }
+            if let Some(value) = config.string("diff.dstprefix")? {
+                self.dst_prefix = value.to_vec();
+                self.dst_prefix_fixed = true;
+            }
         }
         if let Some(entry) = config.get("diff.indentheuristic") {
             self.indent_heuristic = entry.flag()?;
@@ -353,12 +383,63 @@ impl Options {
                 self.xdl_flags &= !crate::xdiff::XDF_INDENT_HEURISTIC;
             }
         }
-        if let Some(value) = config.string("diff.algorithm")?
-            && !value.eq_ignore_ascii_case(b"myers")
-        {
-            return Err(Error::unsupported("diff.algorithm other than myers"));
+        if let Some(value) = config.string("diff.algorithm")? {
+            if !self.set_algorithm(value) {
+                return Err(Error::fatal(format!(
+                    "unknown value for config 'diff.algorithm': {}",
+                    String::from_utf8_lossy(value)
+                )));
+            }
         }
         Ok(())
+    }
+
+    /// Upstream `diff_set_mnemonic_prefix`: the caller's prefixes apply only when nothing chose
+    /// one before.
+    pub fn set_mnemonic_prefix(&mut self, a: &[u8], b: &[u8]) {
+        if self.mnemonic_prefix {
+            if !self.src_prefix_fixed {
+                self.src_prefix = a.to_vec();
+            }
+            if !self.dst_prefix_fixed {
+                self.dst_prefix = b.to_vec();
+            }
+        }
+    }
+
+    pub fn set_no_prefix(&mut self) {
+        self.no_prefix = true;
+        self.src_prefix.clear();
+        self.dst_prefix.clear();
+        self.src_prefix_fixed = true;
+        self.dst_prefix_fixed = true;
+    }
+
+    pub fn set_default_prefix(&mut self) {
+        self.no_prefix = false;
+        self.mnemonic_prefix = false;
+        self.src_prefix = b"a/".to_vec();
+        self.dst_prefix = b"b/".to_vec();
+        self.src_prefix_fixed = true;
+        self.dst_prefix_fixed = true;
+    }
+
+    /// Upstream `set_diff_algorithm`: a name it knows, after clearing the old choice.
+    pub fn set_algorithm(&mut self, name: &[u8]) -> bool {
+        let value = if name.eq_ignore_ascii_case(b"myers") {
+            0
+        } else if name.eq_ignore_ascii_case(b"minimal") {
+            crate::xdiff::XDF_NEED_MINIMAL
+        } else if name.eq_ignore_ascii_case(b"patience") {
+            crate::xdiff::XDF_PATIENCE_DIFF
+        } else if name.eq_ignore_ascii_case(b"histogram") {
+            crate::xdiff::XDF_HISTOGRAM_DIFF
+        } else {
+            return false;
+        };
+        self.xdl_flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+        self.xdl_flags |= value;
+        true
     }
 
     /// The settings that `git_diff_basic_config` reads; `diff-tree` has no UI options.

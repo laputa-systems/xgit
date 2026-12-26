@@ -119,15 +119,15 @@ fn pickaxe_match(options: &Options, pair: &FilePair, odb: &Odb, regex: Option<&R
     let is_grep = pickaxe.kind == PickaxeKind::Regex;
     if is_grep && !options.text {
         let one_binary = pair.one.is_valid()
-            && xdiff::is_binary(&side_bytes(odb, &pair.one).unwrap_or_default());
+            && xdiff::is_binary(&side_bytes(options, odb, &pair.one).unwrap_or_default());
         let two_binary = pair.two.is_valid()
-            && xdiff::is_binary(&side_bytes(odb, &pair.two).unwrap_or_default());
+            && xdiff::is_binary(&side_bytes(options, odb, &pair.two).unwrap_or_default());
         if one_binary || two_binary {
             return Ok(false);
         }
     }
-    let data1 = if pair.one.is_valid() { side_bytes(odb, &pair.one)? } else { Vec::new() };
-    let data2 = if pair.two.is_valid() { side_bytes(odb, &pair.two)? } else { Vec::new() };
+    let data1 = if pair.one.is_valid() { side_bytes(options, odb, &pair.one)? } else { Vec::new() };
+    let data2 = if pair.two.is_valid() { side_bytes(options, odb, &pair.two)? } else { Vec::new() };
     if is_grep {
         let Some(regex) = regex else { return Ok(false) };
         diff_grep(options, &data1, &data2, regex)

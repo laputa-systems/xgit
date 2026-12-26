@@ -135,6 +135,7 @@ impl State {
 }
 
 fn estimate_similarity(
+    options: &Options,
     odb: &Odb,
     one: &FileSpec,
     two: &FileSpec,
@@ -143,8 +144,8 @@ fn estimate_similarity(
     if !is_regular(one.mode) || !is_regular(two.mode) {
         return Ok(0);
     }
-    let Ok(data1) = side_bytes(odb, one) else { return Ok(0) };
-    let Ok(data2) = side_bytes(odb, two) else { return Ok(0) };
+    let Ok(data1) = side_bytes(options, odb, one) else { return Ok(0) };
+    let Ok(data2) = side_bytes(options, odb, two) else { return Ok(0) };
     let len1 = data1.len() as u64;
     let len2 = data2.len() as u64;
     let max_size = len1.max(len2);
@@ -311,7 +312,7 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
             let src_choice = src_choice as usize;
             let one = pairs[state.srcs[src_choice].pair].one.clone();
             let two = pairs[state.dsts[dst_index].pair].two.clone();
-            let score = estimate_similarity(odb, &one, &two, min_basename_score)?;
+            let score = estimate_similarity(options, odb, &one, &two, min_basename_score)?;
             if score < min_basename_score {
                 continue;
             }
@@ -367,7 +368,7 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
                 continue;
             }
             let one = pairs[source_pair].one.clone();
-            let score = estimate_similarity(odb, &one, &two, minimum_score)?;
+            let score = estimate_similarity(options, odb, &one, &two, minimum_score)?;
             let name_score = i32::from(basename_same(&one.path, &two.path));
             record_if_better(
                 &mut m,
