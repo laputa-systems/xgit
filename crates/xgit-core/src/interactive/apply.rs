@@ -58,8 +58,10 @@ fn unquote_path(text: &[u8]) -> Option<Vec<u8>> {
     Some(text[..end].to_vec())
 }
 
-fn strip_prefix(path: Vec<u8>, prefix: &[u8]) -> Vec<u8> {
-    match path.strip_prefix(prefix) {
+/// Removes the side's mnemonic prefix, or the other one when the diff was generated reversed,
+/// as `git reset -p <tree>` does: the old side then reads `b/` and the new side `a/`.
+fn strip_side(path: Vec<u8>, preferred: &[u8], other: &[u8]) -> Vec<u8> {
+    match path.strip_prefix(preferred).or_else(|| path.strip_prefix(other)) {
         Some(rest) => rest.to_vec(),
         None => path,
     }
@@ -72,12 +74,12 @@ pub(crate) fn parse_diff_git(line: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let (one, used) = quote::unquote_c_style(rest)?;
         let rest = rest.get(used..)?.strip_prefix(b" ")?;
         let (two, _) = quote::unquote_c_style(rest)?;
-        return Some((strip_prefix(one, b"a/"), strip_prefix(two, b"b/")));
+        return Some((strip_side(one, b"a/", b"b/"), strip_side(two, b"b/", b"a/")));
     }
     let space = rest.iter().position(|&byte| byte == b' ')?;
     let one = &rest[..space];
     let two = &rest[space + 1..];
-    Some((strip_prefix(one.to_vec(), b"a/"), strip_prefix(two.to_vec(), b"b/")))
+    Some((strip_side(one.to_vec(), b"a/", b"b/"), strip_side(two.to_vec(), b"b/", b"a/")))
 }
 
 fn parse_range(text: &[u8]) -> Option<(usize, usize, &[u8])> {
@@ -261,14 +263,14 @@ fn parse_patch(patch: &[u8], recount: bool) -> Option<Vec<FilePatch>> {
                 if path == b"/dev/null" {
                     file.is_new = true;
                 } else {
-                    file.path = Some(strip_prefix(path, b"a/"));
+                    file.path = Some(strip_side(path, b"a/", b"b/"));
                 }
             } else if let Some(rest) = line.strip_prefix(b"+++ ") {
                 let path = unquote_path(rest)?;
                 if path == b"/dev/null" {
                     file.is_delete = true;
                 } else {
-                    file.path = Some(strip_prefix(path, b"b/"));
+                    file.path = Some(strip_side(path, b"b/", b"a/"));
                 }
             } else if line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch") {
                 return None;
