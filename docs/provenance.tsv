@@ -599,6 +599,15 @@ crates/xgit-core/src/cow/clone.rs	git-build	src/git-2.56.0/worktree-cow.c src/gi
 crates/xgit-core/src/cow/tests.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/cow.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/system.rs	git-build	src/git-2.56.0/worktree-cow.c	MIT
+crates/xgit-cli/src/commands/multi_pack_index.rs	git	builtin/multi-pack-index.c	GPL-2.0-only
+crates/xgit-core/src/midx.rs	git	midx.c midx-write.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/midx/file.rs	git	midx.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/midx/verify.rs	git	midx.c	GPL-2.0-only
+crates/xgit-core/src/midx/write.rs	git	midx-write.c midx.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/bitmap.rs	git	pack-bitmap.c pack-bitmap-write.c ewah/	GPL-2.0-only
+crates/xgit-core/src/bitmap/ewah.rs	git	ewah/ewah_bitmap.c ewah/ewok_rlw.h ewah/ewah_io.c	GPL-2.0-only
+crates/xgit-core/src/bitmap/write.rs	git	pack-bitmap.c pack-bitmap-write.c	GPL-2.0-only
+crates/xgit-core/src/cow.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/worktree.rs	git	worktree.c builtin/worktree.c	GPL-2.0-only
 crates/xgit-core/src/worktree/add.rs	git	worktree.c builtin/worktree.c branch.c checkout.c setup.c	GPL-2.0-only
 crates/xgit-core/src/worktree/display.rs	git	builtin/worktree.c quote.c utf8.c	GPL-2.0-only
