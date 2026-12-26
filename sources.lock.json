@@ -92,6 +92,13 @@
       "commit": "38b1b08b7ed5080827a5c2cfd46b47d1fb3e3b79",
       "license": "MIT for the CoW donor files; GPL-2.0-only otherwise",
       "role": "primary CoW implementation and native filesystem helpers"
+    },
+    {
+      "name": "rawzip",
+      "repo": "laputa-systems/rawzip",
+      "commit": "a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d",
+      "license": "MIT",
+      "role": "ZIP and ZIP64 archive serialization"
     }
   ]
 }

@@ -54,6 +54,7 @@ mod init;
 mod mktag;
 mod mktree;
 mod multi_pack_index;
+mod mv;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
@@ -175,6 +176,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mktag", mktag::run),
     ("mktree", mktree::run),
     ("multi-pack-index", multi_pack_index::run),
+    ("mv", mv::run),
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
