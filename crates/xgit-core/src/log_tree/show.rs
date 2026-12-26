@@ -234,8 +234,15 @@ impl<'a> LogTree<'a> {
         Ok(full.as_bytes()[..digits.min(full.len())].to_vec())
     }
 
-    /// Upstream `commit_match`: searches a commit's message with the reflog message,
-    /// mailmapped headers and notes that upstream adds before matching.
+    /// Returns whether a commit matches the configured grep patterns.
+    ///
+    /// Searches the commit message together with the mailmapped headers, reflog message
+    /// and raw notes that upstream `commit_match` adds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the commit cannot be read, notes cannot be formatted, or the grep
+    /// patterns cannot be compiled or matched.
     pub fn commit_matches(
         &mut self,
         oid: &Oid,
