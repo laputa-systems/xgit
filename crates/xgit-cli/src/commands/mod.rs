@@ -13,6 +13,7 @@ mod check_ignore;
 mod check_attr;
 mod check_mailmap;
 mod check_ref_format;
+mod checkout;
 mod checkout_index;
 mod checkout_worker;
 mod cat_file;
@@ -23,6 +24,7 @@ mod config;
 mod credential;
 mod credential_store;
 mod count_objects;
+mod diff;
 mod diff_pairs;
 mod diff_files;
 mod diff_index;
@@ -47,6 +49,7 @@ mod mktree;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
+mod log;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
@@ -59,6 +62,7 @@ mod merge_one_file;
 mod merge_octopus;
 mod merge_resolve;
 mod name_rev;
+mod notes;
 mod pack_objects;
 mod pack_refs;
 mod patch_id;
@@ -72,8 +76,10 @@ mod read_tree;
 mod receive_pack;
 mod replace;
 mod repo;
+mod restore;
 mod rerere;
 mod reset;
+mod send_pack;
 mod sh_i18n_envsubst;
 mod show_branch;
 mod show_index;
@@ -81,6 +87,7 @@ mod sparse_checkout;
 mod show_ref;
 mod status;
 mod stripspace;
+mod switch;
 mod symbolic_ref;
 mod tag;
 mod update_index;
@@ -89,10 +96,12 @@ mod update_server_info;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
+mod upload_pack;
 mod upload_archive_writer;
 mod var;
 mod url_parse;
 mod verify_pack;
+mod verify_tag;
 mod version;
 mod write_tree;
 
@@ -108,6 +117,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
     ("check-ref-format", check_ref_format::run),
+    ("checkout", checkout::run),
     ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
@@ -118,6 +128,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential", credential::run),
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
+    ("diff", diff::run),
     ("diff-pairs", diff_pairs::run),
     ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
@@ -144,6 +155,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
+    ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
@@ -156,6 +168,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-octopus", merge_octopus::run),
     ("merge-resolve", merge_resolve::run),
     ("name-rev", name_rev::run),
+    ("notes", notes::run),
     ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
@@ -171,6 +184,8 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("repo", repo::run),
     ("rerere", rerere::run),
     ("reset", reset::run),
+    ("send-pack", send_pack::run),
+    ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
@@ -178,6 +193,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-ref", show_ref::run),
     ("status", status::run),
     ("stripspace", stripspace::run),
+    ("switch", switch::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
     ("update-index", update_index::run),
@@ -186,10 +202,12 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),
+    ("upload-pack", upload_pack::run),
     ("upload-archive--writer", upload_archive_writer::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("verify-pack", verify_pack::run),
+    ("verify-tag", verify_tag::run),
     ("version", version::run),
     ("write-tree", write_tree::run),
 ];

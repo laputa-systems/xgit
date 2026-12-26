@@ -19,6 +19,11 @@ use crate::{Error, Result};
 
 use super::wire::write_failure;
 
+pub(super) struct HookOutcome {
+    pub status: i32,
+    pub invoked: bool,
+}
+
 fn write_hook_input(directory: &Path, content: &[u8]) -> Result<PathBuf> {
     for _ in 0..32 {
         let path = directory.join(format!(".receive-hook-{}", tempfile::random_suffix()));
@@ -39,6 +44,7 @@ fn write_hook_input(directory: &Path, content: &[u8]) -> Result<PathBuf> {
 }
 
 /// Runs every hook of `event` with the given arguments and standard input.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_hook(
     repository: &Repository,
     config: &Config,
@@ -47,26 +53,25 @@ pub(super) fn run_hook(
     arguments: &[OsString],
     stdin_content: Option<&[u8]>,
     environment: &Environment,
-    err: &mut dyn std::io::Write,
-) -> Result<i32> {
+) -> Result<HookOutcome> {
     let notices = Notices::default();
     let place = Place { repository: Some(repository), directory, prefix: OsString::new() };
     let hooks = Hooks::load(place, config, environment, hooks::advises(config)?, &notices)?;
     if !hooks.exist(OsStr::new(event))? {
-        let _ = notices.write_to(err);
-        return Ok(0);
+        let _ = notices.write_to(&mut std::io::stderr());
+        return Ok(HookOutcome { status: 0, invoked: false });
     }
     let stdin_path = match stdin_content {
         Some(content) => Some(write_hook_input(directory, content)?),
         None => None,
     };
     let options = RunOptions { arguments, stdin: stdin_path.as_deref(), ..RunOptions::default() };
-    let result = hooks.run(OsStr::new(event), &options);
+    let status = hooks.run(OsStr::new(event), &options);
     if let Some(path) = stdin_path {
         let _ = interrupt::finish_temporary(&path, || fs::remove_file(&path));
     }
-    let _ = notices.write_to(err);
-    result
+    let _ = notices.write_to(&mut std::io::stderr());
+    Ok(HookOutcome { status: status?, invoked: true })
 }
 
 /// The environment of pre-receive and post-receive: push options are passed as variables.
