@@ -29,8 +29,8 @@ test:
 	cargo test -q --workspace
 
 lint: build
-	cargo clippy -q --workspace --all-targets -- -D warnings
-	cargo clippy -q -p xgit-cli --all-targets --features breaking-changes -- -D warnings
+	CARGO_BUILD_WARNINGS=deny cargo check -q --workspace --all-targets
+	CARGO_BUILD_WARNINGS=deny cargo check -q -p xgit-cli --all-targets --features breaking-changes
 	$(CONFORM) lint
 	$(CONFORM) audit
 
@@ -46,7 +46,7 @@ claim:
 
 # A lane's acceptance check.
 unit: test prefix
-	cargo clippy -q --workspace --all-targets -- -D warnings
+	CARGO_BUILD_WARNINGS=deny cargo check -q --workspace --all-targets
 	$(CONFORM) unit $(UNIT)
 
 # Coordinator only.

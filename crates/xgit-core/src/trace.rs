@@ -31,6 +31,7 @@ static BARE: TraceKey = TraceKey::new("GIT_TRACE_BARE");
 pub static SETUP: TraceKey = TraceKey::new("GIT_TRACE_SETUP");
 pub static PACKET: TraceKey = TraceKey::new("GIT_TRACE_PACKET");
 pub static PACKFILE: TraceKey = TraceKey::new("GIT_TRACE_PACKFILE");
+pub static TRACE: TraceKey = TraceKey::new("GIT_TRACE");
 
 impl TraceKey {
     pub const fn new(name: &'static str) -> Self {
@@ -187,6 +188,37 @@ fn prefix(location: &Location<'_>) -> Vec<u8> {
         text.push(' ');
     }
     text.into_bytes()
+}
+
+/// Upstream `sq_quote_buf_pretty`: quotes a word only when it has bytes outside letters,
+/// digits and `+,-./:=@_^`; the empty word becomes `''`.
+fn quote_pretty(word: &[u8], out: &mut Vec<u8>) {
+    const OK: &[u8] = b"+,-./:=@_^";
+    if word.is_empty() {
+        out.extend_from_slice(b"''");
+        return;
+    }
+    let plain = word.iter().all(|&byte| byte.is_ascii_alphanumeric() || OK.contains(&byte));
+    if plain {
+        out.extend_from_slice(word);
+    } else {
+        crate::quote::shell(word, out);
+    }
+}
+
+/// Upstream `trace_argv_printf(argv, "trace: built-in: git")`, written when `GIT_TRACE`
+/// names a destination.
+#[track_caller]
+pub fn builtin_argv(arguments: &[&[u8]]) {
+    if !TRACE.want() {
+        return;
+    }
+    let mut line = b"trace: built-in: git".to_vec();
+    for word in arguments {
+        line.push(b' ');
+        quote_pretty(word, &mut line);
+    }
+    TRACE.printf(&line);
 }
 
 const DEFAULT_IDENTITY: &[u8] = b"git";

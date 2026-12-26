@@ -91,6 +91,20 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Stores the object under its loose name even when a pack already holds it. Upstream
+    /// `force_object_loose` uses this to unpack unreachable objects.
+    pub fn write_unpacked(&self, kind: ObjectKind, data: &[u8], failure: impl FnOnce() -> Error) -> Result<Oid> {
+        let oid = object::hash_object(self.odb.hash(), kind, data)?;
+        match self.store_and_map(kind, data, oid) {
+            Ok(()) => Ok(oid),
+            Err(Error::Failed { message, .. }) => {
+                self.odb.notices().error(message);
+                Err(failure())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn store_and_map(&self, kind: ObjectKind, data: &[u8], oid: Oid) -> Result<()> {
         let Some(mapping) = self.odb.mapping() else { return self.store(kind, data, oid) };
         let compat = mapping.compat_id(kind, data).map_err(|error| match error {

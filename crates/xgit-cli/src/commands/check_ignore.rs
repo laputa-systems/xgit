@@ -163,7 +163,6 @@ fn execute(
     Ok(if num_ignored > 0 { 0 } else { 1 })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_stdin(
     context: &mut Context<'_>,
     repository: &Repository,
@@ -214,7 +213,6 @@ fn check_stdin(
     Ok(num_ignored)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_ignore(
     context: &mut Context<'_>,
     repository: &Repository,

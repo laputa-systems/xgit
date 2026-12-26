@@ -346,7 +346,6 @@ impl Searcher<'_, '_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_source_1(
     options: &mut GrepOptions,
     _environment: &SearchEnvironment<'_>,

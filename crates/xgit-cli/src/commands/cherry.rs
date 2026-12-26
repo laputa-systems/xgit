@@ -306,7 +306,6 @@ struct CommitInfo {
     patch_defined: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn walk_commits(
     odb: &Odb,
     repository: &Repository,

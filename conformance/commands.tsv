@@ -47,7 +47,7 @@ mv	C	required	add	mv	5
 diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore	2	
 diff-index	E	required	diff-tree,read-tree	diff-lib	1	
 diff-files	E	required	diff-index	diff-lib	0	
-diff	E	required	diff-files	diff-noindex,combined-diff,userdiff	49	
+diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/,crates/xgit-core/src/regex.rs	49	
 diff-pairs	E	required	diff-tree	diff	0	
 patch-id	E	required	diff-tree	patch-id	0	
 apply	E	required	diff	apply	23	
@@ -62,7 +62,7 @@ switch	C	required	checkout	-	14
 checkout	C	required	read-tree,diff-index,branch,merge-file	checkout	56	
 clean	C	required	ls-files	clean	14	
 worktree	C	required	checkout,update-ref	worktree,cow	35	
-log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager	36	
+log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs	36	
 show	D	required	log	-	43	
 whatchanged	D	required	log	-	0	removed in Git 3.0; keep the profile difference
 shortlog	D	required	log	shortlog	1	
@@ -76,7 +76,7 @@ merge-one-file	E	required	merge-index,merge-file	merge-strategies	0	shell helper
 merge-resolve	E	required	merge-one-file	merge-strategies	0	shell helper upstream
 merge-octopus	E	required	merge-one-file	merge-strategies	0	shell helper upstream
 merge-ours	E	required	diff-index	-	0	
-merge-recursive	E	required	merge-tree	-	0	
+merge-recursive	E	required	merge-tree	crates/xgit-core/src/merge_ort.rs,conformance/commands.tsv	0	
 merge-recursive-ours	E	required	merge-recursive	-	0	
 merge-recursive-theirs	E	required	merge-recursive	-	0	
 merge-subtree	E	required	merge-recursive	-	0	
@@ -93,7 +93,7 @@ remote-https	F	required	remote-http	-	0
 ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28	
 upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
 fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator	0	
-fetch	F	required	fetch-pack,for-each-ref	fetch,remote,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/	40	
+fetch	F	required	fetch-pack,for-each-ref	fetch,remote,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,crates/xgit-core/src/index_pack.rs,crates/xgit-core/src/index_pack/	40	
 clone	F	required	fetch,checkout,init	clone	53	
 pull	F	required	fetch,merge,rebase	pull	14	
 remote	F	required	config,for-each-ref	remote	26	
@@ -119,7 +119,7 @@ maintenance	G	required	gc	maintenance	0
 commit-graph	G	required	rev-list	commit-graph,bloom,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-cli/src/commands/rev_parse.rs	0	
 multi-pack-index	G	required	pack-objects	midx,bitmap	0	
 backfill	G	required	fetch	promisor	0	partial clone, used by the fleet
-fsck	A	required	rev-list,index-pack	fsck	4	
+fsck	A	required	rev-list,index-pack	fsck,crates/xgit-cli/src/commands/rev_list.rs	4	
 fsck-objects	A	required	fsck	-	0	alias of fsck
 scalar	G	required	clone,maintenance	scalar	0	
 submodule--helper	I	required	clone,status	submodule	0	
@@ -140,10 +140,10 @@ range-diff	E	required	log	range-diff	2	callers: agent skills for upgrades and re
 replace	D	required	update-ref	replace	2	callers: git-build and XSH tests
 sparse-checkout	C	required	read-tree	sparse,index,unpack-trees,conformance/commands.tsv,crates/xgit-cli/src/commands/cat_file.rs,crates/xgit-cli/src/commands/check_attr.rs,crates/xgit-cli/src/commands/checkout_index.rs,crates/xgit-cli/src/commands/clean.rs,crates/xgit-cli/src/commands/ls_files.rs,crates/xgit-cli/src/commands/read_tree.rs,crates/xgit-cli/src/commands/rev_parse.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/write_tree.rs,tools/conform/src/plan.rs	2	callers: the CI checkout action on every run, git-build and agent harness tests
 bisect	D	required	rev-list,checkout	bisect-cmd	4	callers: agent skills and a benchmark harness
-notes	D	required	merge-tree,commit-tree	notes	0	callers: note refs in live checkouts; rebase and commit --amend copy notes
+notes	D	required	merge-tree,commit-tree	notes,crates/xgit-cli/src/commands/diff_tree.rs	0	callers: note refs in live checkouts; rebase and commit --amend copy notes
 interpret-trailers	C	excluded	commit	trailer	0	owner decision 2026-12-24: no caller found by source scan or trace
 verify-commit	D	excluded	log	gpg	0	owner decision 2026-12-24: no caller found by source scan or trace
-verify-tag	D	required	tag	gpg	1	caller: a release runbook
+verify-tag	D	required	tag	gpg,crates/xgit-cli/src/commands/tag.rs,crates/xgit-core/src/tag/create.rs,crates/xgit-core/src/reffilter.rs,crates/xgit-core/src/reffilter/,crates/xgit-cli/src/commands/rev_list.rs	1	caller: a release runbook
 credential-cache	F	excluded	credential	-	0	owner decision 2026-12-24: no caller found by source scan or trace
 credential-cache--daemon	F	excluded	credential-cache	-	0	owner decision 2026-12-24: started only by credential-cache
 credential-store	F	required	credential	-	0	caller: the credential tests of gh

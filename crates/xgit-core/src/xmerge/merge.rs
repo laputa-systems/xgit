@@ -23,7 +23,6 @@ pub(crate) struct MergeHunk {
     pub chg2: isize,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_merge(
     changes: &mut Vec<MergeHunk>,
     mode: u8,

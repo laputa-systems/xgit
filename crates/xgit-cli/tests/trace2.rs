@@ -1,6 +1,5 @@
 //! Traces of whole commands. The expected lines are what upstream Git 2.98.0 prints for the same
 //! command, without `cmd_ancestry`, with times, process ids and the program name masked.
-#![expect(clippy::unwrap_used, reason = "helpers of tests may panic like the tests")]
 
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;

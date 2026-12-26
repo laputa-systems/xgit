@@ -1,0 +1,118 @@
+//! The status report sent to the client after the ref updates, with the receive-report hook
+//! that can rewrite it. Ported from `generate_report`, `report` and `run_receive_report_hook`
+//! of upstream `builtin/receive-pack.c`.
+
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+
+use crate::config::Config;
+use crate::environment::Environment;
+use crate::hooks::{self, Hooks, Place, Source};
+use crate::odb::Notices;
+use crate::pktline;
+use crate::repository::Repository;
+use crate::run_command::{ChildProcess, Stream};
+use crate::Result;
+
+use super::wire::{self, Diagnostics};
+use super::{Command, ReportVersion};
+
+fn put(buffer: &mut Vec<u8>, line: &[u8]) -> Result<()> {
+    pktline::write(buffer, line).map_err(|error| crate::Error::fatal(error.message()))
+}
+
+fn generate(
+    commands: &[Command],
+    unpack_status: Option<&[u8]>,
+    version: ReportVersion,
+) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let status = unpack_status.filter(|status| !status.is_empty()).unwrap_or(b"ok");
+    put(&mut buffer, &wire::concat(&[b"unpack ", status, b"\n"]))?;
+    for command in commands {
+        match &command.error_string {
+            Some(reason) => {
+                put(
+                    &mut buffer,
+                    &wire::concat(&[b"ng ", &command.ref_name, b" ", reason, b"\n"]),
+                )?;
+            }
+            None => {
+                put(&mut buffer, &wire::concat(&[b"ok ", &command.ref_name, b"\n"]))?;
+            }
+        }
+        let _ = version;
+    }
+    pktline::write_flush(&mut buffer).map_err(wire::write_failure)?;
+    Ok(buffer)
+}
+
+fn receive_report_hook(
+    repository: &Repository,
+    config: &Config,
+    directory: &Path,
+    environment: &Environment,
+    report: &mut Vec<u8>,
+    err: &mut dyn std::io::Write,
+) -> Result<bool> {
+    let notices = Notices::default();
+    let place = Place { repository: Some(repository), directory, prefix: OsString::new() };
+    let hooks = Hooks::load(place, config, environment, hooks::advises(config)?, &notices)?;
+    let program = hooks
+        .list(OsStr::new("receive-report"))?
+        .into_iter()
+        .find(|hook| hook.is_enabled())
+        .and_then(|hook| match hook.source {
+            Source::Directory(path) => Some(path),
+            Source::Configured(_) => None,
+        });
+    let Some(program) = program else {
+        let _ = notices.write_to(err);
+        return Ok(false);
+    };
+    let arguments = vec![program.into_os_string()];
+    let mut process = ChildProcess::new(environment, arguments);
+    process.base = Some(directory);
+    process.stdin = Stream::Pipe;
+    process.stdout = Stream::Pipe;
+    process.class = Some("hook");
+    process.hook = Some("receive-report");
+    let mut running = match process.start(&notices) {
+        Ok(running) => running,
+        Err(_) => {
+            let _ = notices.write_to(err);
+            return Ok(true);
+        }
+    };
+    let exchange = running.exchange(report);
+    let status = running.finish();
+    let _ = notices.write_to(err);
+    if status == 0 {
+        *report = exchange.output;
+        Ok(false)
+    } else {
+        Ok(true)
+    }
+}
+
+pub(super) fn report(
+    repository: &Repository,
+    config: &Config,
+    directory: &Path,
+    environment: &Environment,
+    commands: &mut [Command],
+    unpack_status: Option<&[u8]>,
+    version: ReportVersion,
+    diag: &mut Diagnostics<'_>,
+) -> Result<()> {
+    let mut buffer = generate(commands, unpack_status, version)?;
+    if receive_report_hook(repository, config, directory, environment, &mut buffer, &mut *diag.err)? {
+        for command in commands.iter_mut() {
+            command.error_string = Some(b"receive-report hook failed".to_vec());
+        }
+        buffer = generate(commands, unpack_status, version)?;
+    }
+    diag.write_report(&buffer)?;
+    diag.out.flush().map_err(wire::write_failure)?;
+    Ok(())
+}
