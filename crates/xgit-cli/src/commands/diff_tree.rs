@@ -265,13 +265,23 @@ fn parse_args(
                     }
                     "--abbrev-commit" => cli.abbrev_commit = true,
                     "--no-abbrev-commit" => cli.abbrev_commit = false,
-                    "--notes" | "--show-notes" => match value {
+                    "--notes" => match value {
                         None => {
                             cli.notes.enable_default(&mut cli.show_notes);
                             cli.show_notes_given = true;
                         }
                         Some(reference) => {
-                            if name_str == "--show-notes" && cli.notes.use_default_notes < 0 {
+                            cli.notes.enable_ref(&mut cli.show_notes, reference);
+                            cli.show_notes_given = true;
+                        }
+                    },
+                    "--show-notes" => match value {
+                        None => {
+                            cli.notes.enable_default(&mut cli.show_notes);
+                            cli.show_notes_given = true;
+                        }
+                        Some(reference) => {
+                            if cli.notes.use_default_notes < 0 {
                                 cli.notes.use_default_notes = 1;
                             }
                             cli.notes.enable_ref(&mut cli.show_notes, reference);
