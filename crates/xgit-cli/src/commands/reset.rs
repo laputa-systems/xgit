@@ -254,7 +254,7 @@ fn execute(
                 "'--pathspec-from-file' and pathspec arguments cannot be used together",
             ));
         }
-        let from_file = parse_pathspec_file(file, options.pathspec_file_nul)?;
+        let from_file = parse_pathspec_file(file, options.pathspec_file_nul, &prefix)?;
         let args: Vec<&[u8]> = from_file.iter().map(Vec::as_slice).collect();
         pathspec = Pathspec::parse(&parse_options, Magic::NONE, &args)?;
     } else if options.pathspec_file_nul {
@@ -651,7 +651,7 @@ fn verify_non_filename(repository: &Repository, prefix: &[u8], arg: &[u8]) -> Re
     ])))
 }
 
-fn parse_pathspec_file(file: &[u8], nul: bool) -> Result<Vec<Vec<u8>>> {
+fn parse_pathspec_file(file: &[u8], nul: bool, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
     let data = if file == b"-" {
         let mut data = Vec::new();
         io::stdin()
@@ -659,7 +659,12 @@ fn parse_pathspec_file(file: &[u8], nul: bool) -> Result<Vec<Vec<u8>>> {
             .map_err(|error| Error::fatal(format!("cannot read standard input: {}", xgit_core::error::errno_text(&error))))?;
         data
     } else {
-        let path = Path::new(OsStr::from_bytes(file));
+        let resolved = if prefix.is_empty() || file.first() == Some(&b'/') {
+            file.to_vec()
+        } else {
+            [prefix, file].concat()
+        };
+        let path = Path::new(OsStr::from_bytes(&resolved));
         std::fs::read(path).map_err(|error| Error::io("cannot open", path, &error))?
     };
     let mut items = Vec::new();

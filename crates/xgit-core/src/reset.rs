@@ -181,12 +181,12 @@ pub fn index_write_failed() -> Error {
 }
 
 /// Upstream `set_reflog_message`.
-pub fn reflog_message(environment: &Environment, action: &str, rev: Option<&[u8]>) -> Vec<u8> {
+pub fn reflog_message(environment: &Environment, what: &str, rev: Option<&[u8]>) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt as _;
     if let Some(override_action) = environment.get("GIT_REFLOG_ACTION") {
         let mut out = override_action.as_bytes().to_vec();
         out.extend_from_slice(b": ");
-        out.extend_from_slice(action.as_bytes());
+        out.extend_from_slice(what.as_bytes());
         out
     } else if let Some(rev) = rev {
         let mut out = b"reset: moving to ".to_vec();
@@ -194,7 +194,7 @@ pub fn reflog_message(environment: &Environment, action: &str, rev: Option<&[u8]
         out
     } else {
         let mut out = b"reset: ".to_vec();
-        out.extend_from_slice(action.as_bytes());
+        out.extend_from_slice(what.as_bytes());
         out
     }
 }
