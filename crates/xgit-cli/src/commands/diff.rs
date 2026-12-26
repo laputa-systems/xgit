@@ -706,6 +706,33 @@ fn parse_arguments(cli: &mut Cli, words: &[Vec<u8>], context: &ParseContext<'_>)
                         at += 1;
                     }
                     b'v' => at += 1,
+                    b'O' => {
+                        let value = if !rest.is_empty() {
+                            rest.to_vec()
+                        } else {
+                            match next {
+                                Some(next) => {
+                                    i += 1;
+                                    next.to_vec()
+                                }
+                                None => {
+                                    let text =
+                                        b"error: option `-O' requires a value".to_vec();
+                                    return Err(Error::Failed { message: text, status: 129 });
+                                }
+                            }
+                        };
+                        let resolved = if value.first() == Some(&b'/') {
+                            value
+                        } else {
+                            [context.prefix, value.as_slice()].concat()
+                        };
+                        cli.diff.orderfile = Some(resolved);
+                        if !rest.is_empty() {
+                            break;
+                        }
+                        at += 1;
+                    }
                     _ => match diff::options::parse_short(
                         &mut cli.diff,
                         char::from(byte),

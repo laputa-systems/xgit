@@ -635,13 +635,8 @@ pub fn parse_long(
         }
         "rotate-to" | "skip-to" => {
             let (val, consumed) = value_for(name, value, next)?;
-            if key == "rotate-to" {
-                options.rotate_to = Some(val.to_vec());
-                options.skip_to = None;
-            } else {
-                options.skip_to = Some(val.to_vec());
-                options.rotate_to = None;
-            }
+            options.skip_instead_of_rotate = key == "skip-to";
+            options.rotate_to = Some(val.to_vec());
             return Ok(Some(consumed));
         }
         "output" => {

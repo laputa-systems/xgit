@@ -164,7 +164,7 @@ fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
             at = index;
             break;
         }
-        if !options.rotate_to_strict && cmp.is_lt() {
+        if !options.rotate_to_strict && cmp.is_gt() {
             at = index;
             break;
         }
@@ -180,7 +180,7 @@ fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
     }
     let mut out = Vec::with_capacity(pairs.len());
     out.extend(pairs.drain(at..));
-    if options.skip_to.is_none() {
+    if !options.skip_instead_of_rotate {
         out.append(pairs);
     }
     *pairs = out;
