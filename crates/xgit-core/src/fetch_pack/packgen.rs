@@ -131,7 +131,6 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Builds a pack stream holding the objects selected for the wants. `tags` are the advertised
 /// annotated tags to consider when `include_tag` is set.
-#[allow(clippy::too_many_arguments)]
 pub fn build_pack(
     odb: &Odb,
     hash: HashKind,

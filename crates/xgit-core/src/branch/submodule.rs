@@ -201,7 +201,6 @@ fn error_lines(error: &Error) -> Vec<u8> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn create_submodule_branch(
     environment: &crate::environment::Environment,
     repository: &Repository,
@@ -268,7 +267,6 @@ fn create_submodule_branch(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn create_branches_recursively(
     workspace: &Workspace<'_>,
     name: &[u8],

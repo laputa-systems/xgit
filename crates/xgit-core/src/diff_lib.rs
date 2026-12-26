@@ -49,7 +49,6 @@ struct TreeLeaf {
 }
 
 
-#[allow(clippy::too_many_arguments)]
 fn collect_at(
     odb: &Odb,
     oid: &Oid,
@@ -168,7 +167,6 @@ impl<'a> Queue<'a> {
         self.push(pair);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn change(
         &mut self,
         old_mode: Mode,
@@ -336,7 +334,6 @@ fn strip_output_prefix(options: &DiffOptions, pairs: &mut [FilePair]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn do_oneway_diff(
     queue: &mut Queue<'_>,
     index: &Index,
@@ -400,7 +397,6 @@ fn do_oneway_diff(
 
 /// Upstream `run_diff_index`: compare `tree_oid` with the index, or with the worktree when not
 /// cached, then run diffcore and write the diff in the configured formats.
-#[allow(clippy::too_many_arguments)]
 pub fn run_diff_index(
     repository: &Repository,
     environment: &Environment,
@@ -594,7 +590,6 @@ pub fn run_diff_index(
 
 /// Upstream `run_diff_files`: compare every index entry with its worktree file, compare an
 /// unmerged path's stages, run diffcore and write the diff in the configured formats.
-#[allow(clippy::too_many_arguments)]
 pub fn run_diff_files(
     repository: &Repository,
     environment: &Environment,
