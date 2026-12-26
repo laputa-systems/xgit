@@ -56,7 +56,7 @@ annotate	E	required	blame	-	0	alias of blame
 status	C	required	diff-index,ls-files	wt-status,untracked-cache,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/index/tests.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/ls_files.rs	67	
 commit	C	required	status,commit-tree,write-tree,hook	commit,trailer,editor	42	
 hook	B	required	config	hooks,run-command	3	
-reset	C	required	read-tree,diff-index	reset,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/unpack_trees.rs,crates/xgit-core/src/interactive.rs,crates/xgit-core/src/interactive/	18	
+reset	C	required	read-tree,diff-index	reset,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/unpack_trees.rs,crates/xgit-core/src/interactive.rs,crates/xgit-core/src/interactive/,crates/xgit-core/src/checkout.rs,crates/xgit-core/src/checkout/switch.rs	18	
 restore	C	required	checkout	-	6	
 switch	C	required	checkout	-	14	
 checkout	C	required	read-tree,diff-index,branch,merge-file	checkout	56	
