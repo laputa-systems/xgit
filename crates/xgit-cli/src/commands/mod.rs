@@ -8,6 +8,7 @@ use xgit_core::Result;
 use crate::context::Context;
 
 mod archive;
+mod branch;
 mod check_ignore;
 mod check_attr;
 mod check_mailmap;
@@ -51,22 +52,28 @@ mod merge_base;
 mod merge_file;
 mod merge_tree;
 mod merge_index;
+mod merge_ours;
 mod merge_one_file;
 mod name_rev;
 mod pack_refs;
 mod patch_id;
+mod prune;
+mod refs;
 mod prune_packed;
 mod rev_parse;
 mod rev_list;
 mod reflog;
 mod read_tree;
+mod receive_pack;
 mod replace;
+mod repo;
 mod rerere;
 mod sh_i18n_envsubst;
 mod show_branch;
 mod show_index;
 mod sparse_checkout;
 mod show_ref;
+mod status;
 mod stripspace;
 mod symbolic_ref;
 mod tag;
@@ -90,6 +97,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
     ("archive", archive::run),
+    ("branch", branch::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
@@ -135,22 +143,28 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-file", merge_file::run),
     ("merge-tree", merge_tree::run),
     ("merge-index", merge_index::run),
+    ("merge-ours", merge_ours::run),
     ("merge-one-file", merge_one_file::run),
     ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
+    ("prune", prune::run),
     ("prune-packed", prune_packed::run),
     ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
+    ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
+    ("refs", refs::run),
     ("replace", replace::run),
+    ("repo", repo::run),
     ("rerere", rerere::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
+    ("status", status::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),

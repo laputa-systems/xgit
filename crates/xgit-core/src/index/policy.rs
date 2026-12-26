@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 
-use super::{FSMONITOR, Index, SPLIT_INDEX, UNTRACKED_CACHE};
+use super::{Extension, FSMONITOR, Index, SPLIT_INDEX, UNTRACKED_CACHE};
 use crate::config::{self, Config};
 use crate::durability::Durability;
 use crate::environment::Environment;
@@ -36,6 +36,7 @@ pub struct WritePolicy<'a> {
     lock: LockOptions,
     drops_untracked_cache: bool,
     drops_split_index: bool,
+    fsmonitor: bool,
     sparse_write: super::sparse::SparseWrite,
 }
 
@@ -60,12 +61,7 @@ impl<'a> WritePolicy<'a> {
         if split_index == Some(true) || environment.flag("GIT_TEST_SPLIT_INDEX", false)? {
             return Err(Error::unsupported("writing a split index (core.splitIndex)"));
         }
-        if untracked_cache == Some(true) {
-            return Err(Error::unsupported("the untracked cache (core.untrackedCache or feature.manyFiles)"));
-        }
-        if wants_fsmonitor(config, environment)? {
-            return Err(Error::unsupported("the file system monitor (core.fsmonitor)"));
-        }
+        let fsmonitor = wants_fsmonitor(config, environment)?;
         let threads = threads(config, environment)?;
         let has_threads = threads.is_some_and(|threads| threads != 1);
         Ok(Self {
@@ -86,6 +82,7 @@ impl<'a> WritePolicy<'a> {
             },
             drops_untracked_cache: untracked_cache == Some(false),
             drops_split_index: split_index == Some(false),
+            fsmonitor,
             sparse_write: super::sparse::SparseWrite::Config,
         })
     }
@@ -117,7 +114,9 @@ impl<'a> WritePolicy<'a> {
     ///
     /// [`Error::Unsupported`] for an index that could not be written back.
     pub fn prepare(&self, index: &mut Index) -> Result<()> {
-        index.remove_extension(FSMONITOR);
+        if !self.fsmonitor {
+            index.remove_extension(FSMONITOR);
+        }
         if self.drops_untracked_cache {
             index.remove_extension(UNTRACKED_CACHE);
         }
@@ -162,6 +161,13 @@ impl Index {
     /// Removes the untracked cache, as `core.untrackedCache=false` does.
     pub fn remove_untracked_cache(&mut self) {
         self.remove_extension(UNTRACKED_CACHE);
+    }
+
+    /// Replaces an extension's content, which is a reason to write the index.
+    pub fn set_extension(&mut self, signature: [u8; 4], data: Vec<u8>) {
+        self.remove_extension(signature);
+        self.extensions.push(Extension { signature, data });
+        self.changed = true;
     }
 }
 
