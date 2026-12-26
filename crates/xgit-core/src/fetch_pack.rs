@@ -344,74 +344,84 @@ pub fn run_sought(
     err: &mut dyn Write,
 ) -> Result<u8> {
     let config: &Config = &repository.config;
-    let refs = Refs::open(repository)?;
-    let odb = Odb::open(repository, environment, directory, &refs)?;
-    let version_requested = connect::client_protocol_version(environment, config)?;
-    let mut effective_args = args.clone();
-    let mut resume = None;
-    let mut link = if args.stateless_rpc {
-        link::Link::stdio()
-    } else if let Some(session) = crate::transport::take_http_session(dest) {
-        effective_args.stateless_rpc = true;
-        let (link, handoff) = link::Link::resume_http(session)?;
-        resume = handoff;
-        link
-    } else if crate::transport::is_http_url(dest) {
-        effective_args.stateless_rpc = true;
-        link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
-    } else {
-        link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
-    };
-    let args = &effective_args;
+    let (refs, odb) = (|| -> Result<_> {
+        let refs = Box::new(Refs::open(repository)?);
+        let odb = Box::new(Odb::open(repository, environment, directory, &refs)?);
+        Ok((refs, odb))
+    })()?;
+    let mut session = (|| -> Result<Box<FetchSession>> {
+        let version_requested = connect::client_protocol_version(environment, config)?;
+        let mut effective_args = args.clone();
+        let mut resume = None;
+        let link = if args.stateless_rpc {
+            link::Link::stdio()
+        } else if let Some(session) = crate::transport::take_http_session(dest) {
+            effective_args.stateless_rpc = true;
+            let (link, handoff) = link::Link::resume_http(session)?;
+            resume = handoff;
+            link
+        } else if crate::transport::is_http_url(dest) {
+            effective_args.stateless_rpc = true;
+            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+        } else {
+            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+        };
+        Ok(Box::new(FetchSession { effective_args, resume, link: Some(link) }))
+    })()?;
     let outcome = {
-        let mut reader = pktline::Reader::new(&mut link, HashKind::Sha1);
+        let FetchSession { effective_args, resume, link } = &mut *session;
+        let args: &Args = effective_args;
+        let link = link.as_mut().ok_or_else(|| Error::fatal("fetch link missing"))?;
+        let mut reader = pktline::Reader::new(link, HashKind::Sha1);
         reader.die_on_err = true;
         (|| -> Result<client::FetchResult> {
-            let (version, caps, remote_refs, server_shallow) = if let Some(handoff) = resume.take() {
-                reader.hash = handoff.advertisement.hash;
-                let caps = client::Caps::from_v2_lines(handoff.caps_lines);
-                let refs = handoff
-                    .advertisement
-                    .refs
-                    .iter()
-                    .map(|reference| Ref { name: reference.name.clone(), oid: reference.oid })
-                    .collect();
-                (ProtocolVersion::V2, caps, refs, Vec::new())
-            } else {
-                let (version, mut caps) = client::discover_version(&mut reader)?;
-                let (remote_refs, server_shallow) = match version {
-                    ProtocolVersion::V2 => {
-                        let refs = match &args.ref_prefixes {
-                            Some(prefixes) if prefixes.is_empty() => {
-                                client::prepare_v2_hash(&mut reader, &caps)?;
-                                Vec::new()
-                            }
-                            Some(prefixes) => client::get_remote_refs_v2(
-                                &mut reader,
-                                &caps,
-                                Some(prefixes),
-                                args.stateless_rpc,
-                                &mut *err,
-                            )?,
-                            None => client::get_remote_refs_v2(
-                                &mut reader,
-                                &caps,
-                                None,
-                                args.stateless_rpc,
-                                &mut *err,
-                            )?,
-                        };
-                        (refs, Vec::new())
-                    }
-                    _ => {
-                        let mut refs = Vec::new();
-                        let mut shallow = Vec::new();
-                        client::get_remote_heads(&mut reader, &mut caps, &mut refs, &mut shallow)?;
-                        (refs, shallow)
-                    }
-                };
-                (version, caps, remote_refs, server_shallow)
-            };
+            let (version, caps, remote_refs, server_shallow) = (|| -> Result<_> {
+                if let Some(handoff) = resume.take() {
+                    reader.hash = handoff.advertisement.hash;
+                    let caps = client::Caps::from_v2_lines(handoff.caps_lines);
+                    let refs = handoff
+                        .advertisement
+                        .refs
+                        .iter()
+                        .map(|reference| Ref { name: reference.name.clone(), oid: reference.oid })
+                        .collect();
+                    Ok((ProtocolVersion::V2, caps, refs, Vec::new()))
+                } else {
+                    let (version, mut caps) = client::discover_version(&mut reader)?;
+                    let (remote_refs, server_shallow) = match version {
+                        ProtocolVersion::V2 => {
+                            let refs = match &args.ref_prefixes {
+                                Some(prefixes) if prefixes.is_empty() => {
+                                    client::prepare_v2_hash(&mut reader, &caps)?;
+                                    Vec::new()
+                                }
+                                Some(prefixes) => client::get_remote_refs_v2(
+                                    &mut reader,
+                                    &caps,
+                                    Some(prefixes),
+                                    args.stateless_rpc,
+                                    &mut *err,
+                                )?,
+                                None => client::get_remote_refs_v2(
+                                    &mut reader,
+                                    &caps,
+                                    None,
+                                    args.stateless_rpc,
+                                    &mut *err,
+                                )?,
+                            };
+                            (refs, Vec::new())
+                        }
+                        _ => {
+                            let mut refs = Vec::new();
+                            let mut shallow = Vec::new();
+                            client::get_remote_heads(&mut reader, &mut caps, &mut refs, &mut shallow)?;
+                            (refs, shallow)
+                        }
+                    };
+                    Ok((version, caps, remote_refs, server_shallow))
+                }
+            })()?;
             let hash = reader.hash;
             let mut client = client::Client::new(
                 args,
@@ -428,6 +438,26 @@ pub fn run_sought(
             client.fetch(&mut reader, version, remote_refs, sought, server_shallow)
         })()
     };
+    let link = session.link.take().ok_or_else(|| Error::fatal("fetch link missing"))?;
+    finish_sought(link, &session.effective_args, outcome, sought, out, err)
+}
+
+struct FetchSession {
+    effective_args: Args,
+    resume: Option<link::HttpResume>,
+    link: Option<link::Link>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_sought(
+    link: link::Link,
+    args: &Args,
+    outcome: Result<client::FetchResult>,
+    sought: &mut Vec<Sought>,
+    out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    err: &mut dyn Write,
+) -> Result<u8> {
+    let mut link = link;
     let result = match outcome {
         Ok(result) => result,
         Err(error) => {

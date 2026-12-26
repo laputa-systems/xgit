@@ -94,7 +94,7 @@ ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28
 upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
 fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator,crates/xgit-core/src/http/remote.rs,crates/xgit-core/src/http/client.rs,conformance/commands.tsv	0	
 fetch	F	required	fetch-pack,for-each-ref	fetch,remote,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,crates/xgit-core/src/index_pack.rs,crates/xgit-core/src/index_pack/	40	
-clone	F	required	fetch,checkout,init	clone	53	
+clone	F	required	fetch,checkout,init	clone,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,conformance/commands.tsv,crates/xgit-core/src/credential/prompt.rs	53	
 pull	F	required	fetch,merge,rebase	pull	14	
 remote	F	required	config,for-each-ref	remote	26	
 receive-pack	F	required	unpack-objects,index-pack,rev-list	receive-pack,quarantine	1	

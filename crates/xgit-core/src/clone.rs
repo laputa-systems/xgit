@@ -23,6 +23,7 @@ use crate::odb::Odb;
 use crate::oid::HashKind;
 use crate::refs::Refs;
 use crate::remote::FetchRef;
+use crate::repository::Repository;
 use crate::transport::{LsRefsOptions, Transport};
 use crate::{Error, Result};
 
@@ -112,6 +113,15 @@ impl Default for Options {
             bundle_uri: None,
         }
     }
+}
+
+fn start_late_trace2(environment: &Environment) {
+    if crate::trace2::enabled() {
+        return;
+    }
+    let mut trace_environment = environment.clone();
+    let arguments: Vec<OsString> = std::env::args_os().collect();
+    crate::trace2::start(&mut trace_environment, &arguments);
 }
 
 fn bytes_osstr(bytes: &[u8]) -> &OsStr {
@@ -212,6 +222,51 @@ fn config_keys_for_clone(configs: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
     parsed
 }
 
+struct Early {
+    options: Options,
+    repo_name: Vec<u8>,
+    filter: Option<Filter>,
+    deepen: bool,
+    source_path: Option<PathBuf>,
+    is_bundle: bool,
+    repo_url: Vec<u8>,
+    config_tags: bool,
+    real_git_bytes: Option<Vec<u8>>,
+    depth_value: i64,
+    reflog_msg: Vec<u8>,
+    work_tree_path: Option<PathBuf>,
+    git_dir_path: PathBuf,
+    base_clone_config: setup::CloneConfig,
+    preview_remote: Vec<u8>,
+    source_unborn: Option<Vec<u8>>,
+    mirror: bool,
+    bare: bool,
+    revision: Option<Vec<u8>>,
+    branch: Option<Vec<u8>>,
+    final_tags: bool,
+    single_branch_explicit: bool,
+    source_ref_prefix_for_early: Vec<u8>,
+    early_branch_top: Vec<u8>,
+    junk: files::Junk,
+}
+
+struct Mid {
+    early_url: Vec<u8>,
+    repository: Repository,
+    reject_shallow: bool,
+    remote_name: Vec<u8>,
+    branch_single: bool,
+    branch_top: Vec<u8>,
+    advertised: Vec<FetchRef>,
+    refs: Refs,
+    mapped_option: Option<Vec<FetchRef>>,
+    remote_head: Option<FetchRef>,
+    remote_head_points_at: Option<FetchRef>,
+    no_checkout: bool,
+    unborn_target: Option<Vec<u8>>,
+    our_head_points_at: Option<FetchRef>,
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn run(
     environment: &Environment,
@@ -221,6 +276,7 @@ pub fn run(
     _out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8> {
+    let mut early = (|| -> Result<Box<Early>> {
     let repo_name = arguments.first().map(|word| word.as_bytes().to_vec()).unwrap_or_default();
 
     let filter = match &options.filter {
@@ -486,6 +542,7 @@ pub fn run(
             &errno_text(&error) as _,
         ]))
     })?;
+    start_late_trace2(environment);
 
     if options.verbosity >= 0 {
         let mut line = Vec::new();
@@ -500,6 +557,42 @@ pub fn run(
         let _ = err.flush();
     }
 
+        Ok(Box::new(Early {
+            options,
+            repo_name,
+            filter,
+            deepen,
+            source_path,
+            is_bundle,
+            repo_url,
+            config_tags,
+            real_git_bytes,
+            depth_value,
+            reflog_msg,
+            work_tree_path,
+            git_dir_path,
+            base_clone_config,
+            preview_remote,
+            source_unborn,
+            mirror,
+            bare,
+            revision,
+            branch,
+            final_tags,
+            single_branch_explicit,
+            source_ref_prefix_for_early,
+            early_branch_top,
+            junk,
+        }))
+    })()?;
+
+    let mid = (|| -> Result<Box<Mid>> {
+        let Early { options, repo_name, filter, repo_url, config_tags, real_git_bytes, work_tree_path, git_dir_path, base_clone_config, preview_remote, source_unborn, mirror, bare, revision, branch, final_tags, single_branch_explicit, source_ref_prefix_for_early, early_branch_top, .. } = &*early;
+        let config_tags = *config_tags;
+        let mirror = *mirror;
+        let bare = *bare;
+        let final_tags = *final_tags;
+        let single_branch_explicit = *single_branch_explicit;
     let submodule_entries = {
         let mut entries = options.configs.clone();
         if !options.recurse_submodules.is_empty() {
@@ -541,7 +634,7 @@ pub fn run(
         HashKind::Sha1,
         Some(&preview_remote),
     )?
-    .ok_or_else(|| Error::fatal(message([&"bad repository '" as _, &repo_name as _, &"'" as _])))?;
+    .ok_or_else(|| Error::fatal(message([&"bad repository '" as _, repo_name as _, &"'" as _])))?;
     let early_url = early_remote.url.first().cloned().unwrap_or_else(|| repo_url.clone());
     let configured_specs_early = configured_fetch_specs(&early_config, &preview_remote);
     let default_spec_early = if revision.is_none() {
@@ -599,6 +692,7 @@ pub fn run(
     };
     let notices = crate::odb::Notices::default();
     let created = crate::repo::create(&request, environment, &notices)?;
+    start_late_trace2(environment);
     let _ = notices.write_to(&mut *err);
     let worktree_abs = match &work_tree_path {
         Some(path) => Some(crate::config::real_path(path)?),
@@ -622,6 +716,7 @@ pub fn run(
         .also_filter_submodules
         .or(clone_config.filter_submodules)
         .unwrap_or(false);
+    let _ = filter_submodules;
     let remote_name = if let Some(origin) = &options.origin {
         origin.clone()
     } else if let Some(name) = &clone_config.default_remote_name {
@@ -693,11 +788,12 @@ pub fn run(
 
     let remote_head = advertised_option
         .as_deref()
-        .and_then(|refs| refs.iter().find(|reference| reference.name == b"HEAD"));
+        .and_then(|refs| refs.iter().find(|reference| reference.name == b"HEAD"))
+        .cloned();
     let remote_head_points_at = refs::guess_remote_head_single(
         environment,
         &repository,
-        remote_head,
+        remote_head.as_ref(),
         mapped,
     )?;
 
@@ -771,6 +867,29 @@ pub fn run(
         setup::partial_clone_register(environment, &mut repository, &remote_name, filter)?;
     }
 
+        Ok(Box::new(Mid {
+            early_url,
+            repository,
+            reject_shallow,
+            remote_name,
+            branch_single,
+            branch_top,
+            advertised,
+            refs,
+            mapped_option,
+            remote_head,
+            remote_head_points_at,
+            no_checkout,
+            unborn_target,
+            our_head_points_at,
+        }))
+    })()?;
+
+    let (is_local, progress) = (|| -> Result<_> {
+        let Early { options, filter, source_path, is_bundle, .. } = &*early;
+        let Mid { repository, reject_shallow, .. } = &*mid;
+        let is_bundle = *is_bundle;
+        let reject_shallow = *reject_shallow;
     let mut is_local = options.local != Some(false) && source_path.is_some() && !is_bundle;
     if is_local {
         if options.depth.is_some() {
@@ -822,8 +941,17 @@ pub fn run(
     )?;
     files::write_alternates(&repository, &alternates)?;
 
-    let progress = setup::progress_enabled(environment, options.progress, options.verbosity);
-    let mut lockfiles = Vec::new();
+        let progress = setup::progress_enabled(environment, options.progress, options.verbosity);
+        Ok((is_local, progress))
+    })()?;
+    let lockfiles = (|| -> Result<Vec<Vec<u8>>> {
+        let Early { options, filter, deepen, source_path, depth_value, .. } = &*early;
+        let Mid { early_url, repository, reject_shallow, branch_single, mapped_option, .. } = &*mid;
+        let deepen = *deepen;
+        let depth_value = *depth_value;
+        let reject_shallow = *reject_shallow;
+        let branch_single = *branch_single;
+        let mut lockfiles = Vec::new();
     if is_local {
         if !options.shared {
             let source = source_path.as_ref().unwrap();
@@ -874,6 +1002,17 @@ pub fn run(
         }
     }
 
+        Ok(lockfiles)
+    })()?;
+
+
+    let status = (|| -> Result<u8> {
+        let Early { options, reflog_msg, bare, revision, final_tags, .. } = &*early;
+        let Mid { mut repository, remote_name, branch_single, branch_top, advertised, refs, mapped_option, remote_head, remote_head_points_at, no_checkout, unborn_target, our_head_points_at, .. } = *mid;
+        let bare = *bare;
+        let final_tags = *final_tags;
+        let mapped_empty: Vec<FetchRef> = Vec::new();
+        let mapped: &[FetchRef] = mapped_option.as_deref().unwrap_or(&mapped_empty);
     let odb = Odb::open(&repository, environment, directory, &refs)?;
     odb.look_for_new_packs().map_err(Error::from)?;
     refs::update_remote_refs(
@@ -898,7 +1037,7 @@ pub fn run(
         &refs,
         &odb,
         our_head_points_at.as_ref(),
-        remote_head,
+        remote_head.as_ref(),
         unborn_target.as_deref(),
         &reflog_msg,
         revision.is_some(),
@@ -907,7 +1046,6 @@ pub fn run(
         err,
     )?;
     setup::unlock_pack(&lockfiles);
-    let _ = filter_submodules;
 
     setup::reload(&mut repository, environment)?;
     let checkout_options = checkout::CheckoutOptions {
@@ -917,9 +1055,11 @@ pub fn run(
         sparse: false,
     };
     let status = checkout::checkout(environment, &repository, err, &checkout_options)?;
+        Ok(status)
+    })()?;
     if status != 0 {
         return Ok(status);
     }
-    junk.keep();
+    early.junk.keep();
     Ok(0)
 }
