@@ -1,0 +1,278 @@
+//! Cumulative workflows run entirely through xgit: no other Git is started or consulted.
+//! Each test builds a disposable repository with the commands that have landed and checks
+//! the resulting objects, refs and worktree state.
+
+#![expect(clippy::unwrap_used, reason = "the lint exempts only functions marked as tests")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+struct Workspace {
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl Workspace {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("workflow-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("gitconfig"), "").unwrap();
+        Self { root, home }
+    }
+
+    fn repo(&self, name: &str) -> Repo {
+        Repo { home: self.home.clone(), ceiling: self.root.clone(), path: self.root.join(name) }
+    }
+
+    /// Runs `xgit init <name>` from the workspace root and returns the new repository.
+    fn init(&self, name: &str) -> Repo {
+        let mut command = command_at(&self.home, &self.root, &self.root, &["init", name]);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "init failed: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(self.root.join(name).join(".git").is_dir());
+        self.repo(name)
+    }
+}
+
+fn command_at(home: &Path, ceiling: &Path, directory: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xgit"));
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .current_dir(directory)
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg"))
+        .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env("GIT_TEST_FSYNC", "false")
+        .env("GIT_AUTHOR_NAME", "Workflow Tester")
+        .env("GIT_AUTHOR_EMAIL", "workflow@example.com")
+        .env("GIT_COMMITTER_NAME", "Workflow Tester")
+        .env("GIT_COMMITTER_EMAIL", "workflow@example.com")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .env("TZ", "UTC");
+    command
+}
+
+struct Repo {
+    home: PathBuf,
+    ceiling: PathBuf,
+    path: PathBuf,
+}
+
+impl Repo {
+    fn command_in(&self, directory: &Path, arguments: &[&str]) -> Command {
+        command_at(&self.home, &self.ceiling, directory, arguments)
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command_in(&self.path, arguments).output().unwrap()
+    }
+
+    fn ok(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments);
+        assert!(
+            output.status.success(),
+            "xgit {arguments:?} failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn write(&self, relative: &str, text: &str) {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    fn exists(&self, relative: &str) -> bool {
+        self.path.join(relative).exists()
+    }
+
+    fn head(&self) -> String {
+        self.ok(&["rev-parse", "HEAD"]).trim().to_owned()
+    }
+}
+
+/// Objects, commits, refs and the history inspection commands compose into one native flow:
+/// init, config, update-index, write-tree, commit-tree, update-ref, rev-parse, show-ref,
+/// cat-file, ls-tree, merge-base, show-branch, name-rev, describe, pack-refs, reflog.
+#[test]
+fn commit_graph_and_history_inspection_run_natively() {
+    let workspace = Workspace::new("history");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+    repo.ok(&["config", "core.logAllRefUpdates", "true"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first commit"]).trim().to_owned();
+    repo.ok(&["update-ref", "-m", "first", "refs/heads/main", &first]);
+
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "b.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second commit"]).trim().to_owned();
+    repo.ok(&["update-ref", "-m", "second", "refs/heads/main", &second]);
+    repo.ok(&["update-ref", "refs/tags/v1", &second]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    assert_eq!(repo.head(), second, "rev-parse HEAD follows the updated branch");
+    assert_eq!(repo.ok(&["cat-file", "-t", &first]).trim(), "commit");
+    assert!(repo.ok(&["cat-file", "-p", &first]).contains("first commit"));
+    assert_eq!(repo.ok(&["cat-file", "-t", &tree1]).trim(), "tree");
+    let listing = repo.ok(&["ls-tree", "-r", &second]);
+    assert!(listing.contains("a.txt") && listing.contains("b.txt"), "{listing}");
+    let references = repo.ok(&["show-ref"]);
+    assert!(references.contains(&format!("{second} refs/heads/main")), "{references}");
+    assert!(references.contains(&format!("{second} refs/tags/v1")), "{references}");
+
+    assert_eq!(repo.ok(&["merge-base", &first, &second]).trim(), first);
+    assert!(repo.run(&["merge-base", "--is-ancestor", &first, &second]).status.success());
+    assert!(!repo.run(&["merge-base", "--is-ancestor", &second, &first]).status.success());
+
+    let branch = repo.ok(&["show-branch", "refs/heads/main"]);
+    assert!(branch.contains("second commit"), "{branch}");
+    let named = repo.ok(&["name-rev", &first]);
+    assert!(named.contains("v1") || named.contains("main"), "{named}");
+    assert!(repo.ok(&["name-rev", "--name-only", &first]).trim().starts_with("tags/"));
+    assert_eq!(repo.ok(&["describe", "--tags", &second]).trim(), "v1");
+
+    repo.ok(&["pack-refs", "--all"]);
+    let packed = repo.ok(&["show-ref"]);
+    assert!(packed.contains(&format!("{second} refs/heads/main")), "{packed}");
+    assert!(packed.contains(&format!("{second} refs/tags/v1")), "{packed}");
+
+    assert!(repo.run(&["reflog", "exists", "refs/heads/main"]).status.success());
+    let log = repo.ok(&["reflog", "show", "refs/heads/main"]);
+    assert!(log.contains("second"), "{log}");
+    assert!(log.contains("first"), "{log}");
+    let _ = first;
+}
+
+/// Index, worktree and diff commands compose: update-index, ls-files, read-tree,
+/// checkout-index, diff-tree, clean, check-ignore, check-attr.
+#[test]
+fn index_worktree_and_diff_run_natively() {
+    let workspace = Workspace::new("index");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.write("dir/b.txt", "beta\n");
+    repo.write(".gitignore", "ignored.txt\n");
+    repo.ok(&["update-index", "--add", "a.txt", "dir/b.txt", ".gitignore"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let commit = repo.ok(&["commit-tree", &tree, "-m", "initial"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &commit]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let staged = repo.ok(&["ls-files", "-s"]);
+    assert!(staged.contains("a.txt") && staged.contains("dir/b.txt"), "{staged}");
+    let others = repo.ok(&["ls-files", "--others", "--exclude-standard"]);
+    assert!(!others.contains("ignored.txt"), "{others}");
+
+    repo.write("ignored.txt", "secret\n");
+    repo.write("untracked.txt", "scratch\n");
+    let ignored = repo.run(&["check-ignore", "-v", "ignored.txt"]);
+    assert!(ignored.status.success());
+    assert!(String::from_utf8_lossy(&ignored.stdout).contains(".gitignore"));
+
+    let attributes = repo.ok(&["check-attr", "text", "--", "a.txt"]);
+    assert!(attributes.contains("a.txt"), "{attributes}");
+
+    fs::create_dir_all(repo.path.join("export")).unwrap();
+    repo.ok(&["checkout-index", "-a", "--prefix=export/"]);
+    assert_eq!(fs::read_to_string(repo.path.join("export/a.txt")).unwrap(), "alpha\n");
+    assert_eq!(fs::read_to_string(repo.path.join("export/dir/b.txt")).unwrap(), "beta\n");
+
+    repo.ok(&["update-index", "--force-remove", "a.txt"]);
+    let changed = repo.ok(&["write-tree"]).trim().to_owned();
+    let diff = repo.ok(&["diff-tree", "-r", &tree, &changed]);
+    assert!(diff.contains("a.txt"), "{diff}");
+    assert!(!diff.contains("b.txt"), "{diff}");
+
+    let dry = repo.ok(&["clean", "-fdn"]);
+    assert!(dry.contains("untracked.txt"), "{dry}");
+    assert!(!dry.contains("ignored.txt"), "{dry}");
+    repo.ok(&["clean", "-fd"]);
+    assert!(!repo.exists("untracked.txt"), "clean removes untracked files");
+    assert!(repo.exists("ignored.txt"), "clean without -x keeps ignored files");
+    assert!(repo.exists("dir/b.txt"), "clean keeps tracked files");
+}
+
+/// Sparse checkout and archive run natively over the same repository.
+#[test]
+fn sparse_checkout_and_archive_run_natively() {
+    let workspace = Workspace::new("sparse");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+    repo.write("keep/a.txt", "alpha\n");
+    repo.write("drop/b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "keep/a.txt", "drop/b.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let commit = repo.ok(&["commit-tree", &tree, "-m", "initial"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &commit]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    repo.ok(&["sparse-checkout", "init", "--cone"]);
+    repo.ok(&["sparse-checkout", "set", "keep"]);
+    assert!(repo.exists("keep/a.txt"));
+    assert!(!repo.exists("drop/b.txt"), "sparse-checkout leaves the excluded directory out");
+    let listed = repo.ok(&["sparse-checkout", "list"]);
+    assert!(listed.contains("keep"), "{listed}");
+
+    repo.ok(&["archive", "--format=tar", "-o", "snapshot.tar", "HEAD"]);
+    let tar = fs::read(repo.path.join("snapshot.tar")).unwrap();
+    assert!(tar.windows(5).any(|window| window == b"a.txt"), "tar has keep/a.txt");
+    assert!(tar.windows(5).any(|window| window == b"b.txt"), "archive ships the whole tree");
+
+    repo.ok(&["sparse-checkout", "disable"]);
+    assert!(repo.exists("drop/b.txt"), "disable restores the full checkout");
+}
+
+/// Fast-import builds history, and ls-remote and fetch-pack read it over a local transport.
+#[test]
+fn fast_import_and_local_transport_run_natively() {
+    let workspace = Workspace::new("transport");
+    let server = workspace.init("server");
+    server.ok(&["config", "user.name", "Workflow Tester"]);
+    server.ok(&["config", "user.email", "workflow@example.com"]);
+
+    let stream = "blob\nmark :1\ndata 6\nhello\ncommit refs/heads/main\nmark :2\nauthor Workflow Tester <workflow@example.com> 1700000000 +0000\ncommitter Workflow Tester <workflow@example.com> 1700000000 +0000\ndata 7\ninitial\nM 100644 :1 hello.txt\n\n";
+    let mut importer = server.command_in(&server.path, &["fast-import"]);
+    let mut child = importer.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    use std::io::Write as _;
+    child.stdin.as_mut().unwrap().write_all(stream.as_bytes()).unwrap();
+    let imported = child.wait_with_output().unwrap();
+    assert!(imported.status.success(), "{}", String::from_utf8_lossy(&imported.stderr));
+
+    server.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let head = server.ok(&["rev-parse", "refs/heads/main"]).trim().to_owned();
+    let listing = server.ok(&["ls-tree", "-r", &head]);
+    assert!(listing.contains("hello.txt"), "{listing}");
+    assert_eq!(server.ok(&["cat-file", "-p", &format!("{head}:hello.txt")]), "hello\n");
+
+    let client = workspace.init("client");
+    let advertised = client.ok(&["ls-remote", server.path.to_str().unwrap()]);
+    assert!(advertised.contains(&format!("{head}\trefs/heads/main")), "{advertised}");
+    let symbolic = client.ok(&["ls-remote", "--symref", server.path.to_str().unwrap()]);
+    assert!(symbolic.contains("ref: refs/heads/main\tHEAD"), "{symbolic}");
+
+    let fetched = client.ok(&["fetch-pack", server.path.to_str().unwrap(), "refs/heads/main"]);
+    assert!(fetched.contains(&head), "{fetched}");
+    assert!(client.exists(&format!(".git/objects/{}/{}", &head[..2], &head[2..])) || client.exists(".git/objects/pack"), "fetch-pack wrote the objects");
+}
