@@ -1,6 +1,6 @@
 //! Reading and writing the index and producing diffs for the interactive commands.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io::{BufRead, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use crate::attributes::{Attributes, Sources};
 use crate::diff::{self, DiffEnv, Options as DiffOptions};
 use crate::diff_lib::{self, DiffFilesOptions, DiffIndexOptions};
 use crate::environment::Environment;
-use crate::index::{FullIndex, Index, RefreshOptions, Worktree, WritePolicy};
+use crate::index::{FullIndex, Index, Worktree, WritePolicy};
 use crate::lockfile::Lock;
 use crate::object::{self, ObjectKind};
 use crate::odb::Odb;
@@ -98,23 +98,6 @@ impl<'a> Session<'a> {
                 Err(error)
             }
         }
-    }
-
-    pub fn refresh_and_write(&self, index: &mut Index, worktree: &Worktree<'_>) -> Result<()> {
-        let _ = index.refresh(worktree, RefreshOptions::default())?;
-        let prefix = OsStr::from_bytes(&self.prefix);
-        let policy =
-            WritePolicy::load(self.repository, self.environment, prefix, self.odb.notices())?;
-        let path = self.index_path();
-        let lock = Lock::acquire(&path, policy.lock_options())?;
-        policy.prepare(index)?;
-        index.write(
-            lock,
-            &policy,
-            worktree,
-            self.odb.notices(),
-            || Error::fatal("unable to write new index file"),
-        )
     }
 
     pub fn diff_options(&self) -> DiffOptions {
@@ -285,9 +268,3 @@ pub(crate) fn write_bytes(out: &mut dyn Write, bytes: &[u8]) -> Result<()> {
     })
 }
 
-pub(crate) fn write_line(out: &mut dyn Write, bytes: &[u8]) -> Result<()> {
-    write_bytes(out, bytes)?;
-    write_bytes(out, b"\n")
-}
-
-pub(crate) fn _unused(_: OsString) {}

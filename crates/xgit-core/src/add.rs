@@ -172,9 +172,11 @@ fn file_exists(repository: &Repository, path: &[u8]) -> bool {
     fs::metadata(root.join(OsStr::from_bytes(path))).is_ok()
 }
 
+type GitmodulesEntry = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 #[derive(Default)]
 struct Gitmodules {
-    entries: BTreeMap<Vec<u8>, (Option<Vec<u8>>, Option<Vec<u8>>)>,
+    entries: BTreeMap<Vec<u8>, GitmodulesEntry>,
 }
 
 impl Gitmodules {
@@ -697,6 +699,9 @@ fn chmod_pathspec(
     failed
 }
 
+type CollectedFiles = (Vec<Vec<u8>>, Vec<Vec<u8>>, Option<Vec<Match>>);
+
+#[allow(clippy::too_many_arguments)]
 fn collect_new_files(
     repository: &Repository,
     environment: &Environment,
@@ -706,7 +711,7 @@ fn collect_new_files(
     sparse: &SparsePaths,
     ignored_too: bool,
     notices: &Notices,
-) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>, Option<Vec<Match>>)> {
+) -> Result<CollectedFiles> {
     let mut dir = Dir::new(environment, repository, index, Some(odb), notices)?;
     if !ignored_too {
         dir.setup_standard_excludes()?;
@@ -854,6 +859,7 @@ fn add_files(
     Ok(exit_status)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_index_subset(
     index: &mut Index,
     worktree: &Worktree<'_>,
@@ -1239,8 +1245,7 @@ pub fn run(
 
     if let Some(executable) = options.chmod
         && !pathspec.items.is_empty()
-    {
-        if chmod_pathspec(
+        && chmod_pathspec(
             index,
             pathspec,
             &sparse,
@@ -1248,9 +1253,9 @@ pub fn run(
             options.dry_run,
             options.include_sparse,
             notices,
-        ) {
-            exit_status |= 1;
-        }
+        )
+    {
+        exit_status |= 1;
     }
     Ok(exit_status)
 }

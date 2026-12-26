@@ -27,7 +27,6 @@ struct Hunk {
     new_offset: usize,
     preimage: Vec<Vec<u8>>,
     postimage: Vec<Vec<u8>>,
-    leading: usize,
     trailing: usize,
 }
 
@@ -148,7 +147,6 @@ fn parse_hunk_body(
 ) -> Option<Hunk> {
     let mut preimage: Vec<Vec<u8>> = Vec::new();
     let mut postimage: Vec<Vec<u8>> = Vec::new();
-    let mut leading = 0usize;
     let mut trailing = 0usize;
     let mut changed = false;
     while old_rem > 0 || new_rem > 0 {
@@ -156,9 +154,7 @@ fn parse_hunk_body(
         if line.starts_with(b"@@ ") || line.starts_with(b"diff --git ") {
             return None;
         }
-        let marker = if line.first() == Some(&b'\n') {
-            b' '
-        } else if line.starts_with(b"\r\n") {
+        let marker = if line.first() == Some(&b'\n') || line.starts_with(b"\r\n") {
             b' '
         } else {
             line.first().copied().unwrap_or(0)
@@ -185,9 +181,6 @@ fn parse_hunk_body(
                 }
                 old_rem -= 1;
                 new_rem -= 1;
-                if !changed {
-                    leading += 1;
-                }
                 trailing += 1;
                 preimage.push(content.clone());
                 postimage.push(content);
@@ -217,7 +210,7 @@ fn parse_hunk_body(
     if !changed && !recount {
         return None;
     }
-    Some(Hunk { old_offset, new_offset, preimage, postimage, leading, trailing })
+    Some(Hunk { old_offset, new_offset, preimage, postimage, trailing })
 }
 
 fn parse_patch(patch: &[u8], recount: bool) -> Option<Vec<FilePatch>> {
@@ -383,6 +376,7 @@ fn apply_hunks(content: &[u8], hunks: &[Hunk]) -> Option<Vec<u8>> {
     Some(image.into_iter().flatten().collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_cached(
     repository: &Repository,
     environment: &Environment,
@@ -419,13 +413,14 @@ pub(crate) fn apply_cached(
         let existing = target.find(&path, Stage::Merged)?.cloned();
         let old_content = if file.is_new {
             Vec::new()
-        } else if existing.as_ref().is_some_and(|entry| entry.mode == Mode::GITLINK) {
-            let entry = existing.as_ref().unwrap();
-            format!("Subproject commit {}\n", entry.oid).into_bytes()
         } else {
             let Some(entry) = &existing else { return Ok(false) };
-            let Some(object) = odb.read(&entry.oid)? else { return Ok(false) };
-            object.data
+            if entry.mode == Mode::GITLINK {
+                format!("Subproject commit {}\n", entry.oid).into_bytes()
+            } else {
+                let Some(object) = odb.read(&entry.oid)? else { return Ok(false) };
+                object.data
+            }
         };
         let Some(new_content) = apply_hunks(&old_content, &file.hunks) else {
             return Ok(false);

@@ -568,22 +568,19 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         context.out,
     );
     let result = match outcome {
-        Ok(status) => {
-            let write = (|| -> Result<u8> {
-                worktree.commit_transaction()?;
-                if index.is_changed() {
-                    index.write(
-                        lock,
-                        &policy,
-                        &worktree,
-                        odb.notices(),
-                        || Error::fatal("unable to write new index file"),
-                    )?;
-                }
-                Ok(status)
-            })();
-            write
-        }
+        Ok(status) => (|| -> Result<u8> {
+            worktree.commit_transaction()?;
+            if index.is_changed() {
+                index.write(
+                    lock,
+                    &policy,
+                    &worktree,
+                    odb.notices(),
+                    || Error::fatal("unable to write new index file"),
+                )?;
+            }
+            Ok(status)
+        })(),
         Err(error) => {
             worktree.abort_transaction();
             Err(error)

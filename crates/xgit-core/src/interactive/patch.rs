@@ -70,8 +70,9 @@ enum PromptMode {
     Hunk,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Use {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Decision {
+    #[default]
     Undecided,
     Skip,
     Use,
@@ -98,14 +99,8 @@ struct Hunk {
     colored_end: usize,
     splittable_into: usize,
     delta: i64,
-    use_: Use,
+    use_: Decision,
     header: HunkHeader,
-}
-
-impl Default for Use {
-    fn default() -> Self {
-        Use::Undecided
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -361,7 +356,7 @@ fn complete_file(marker: u8, hunk: &mut Hunk) {
     }
 }
 
-fn line_slice_with_newline<'a>(data: &'a [u8], start: usize) -> &'a [u8] {
+fn line_slice_with_newline(data: &[u8], start: usize) -> &[u8] {
     let end = find_next_line(data, start);
     &data[start..end]
 }
@@ -538,11 +533,8 @@ fn meta_line(out: &mut Vec<u8>, meta: &[u8], reset: &[u8], line: &[u8]) {
 
 fn meta_filepair(out: &mut Vec<u8>, meta: &[u8], reset: &[u8], line: &[u8]) {
     let body = line.strip_suffix(b"\n").unwrap_or(line);
-    let (prefix, label) = if body.starts_with(b"--- ") {
-        (&body[..4], &body[4..])
-    } else {
-        (&body[..4], &body[4..])
-    };
+    let prefix = body.get(..4).unwrap_or(body);
+    let label = body.get(4..).unwrap_or(&[]);
     if !meta.is_empty() {
         out.extend_from_slice(meta);
     }
@@ -784,16 +776,15 @@ fn parse_diff(state: &mut State<'_>, pathspec: &Pathspec) -> Result<()> {
         state.colored = colored;
     }
 
-    let result = parse_diff_lines(&state.plain, &state.colored, &mut state.file_diff);
-    result
+    parse_diff_lines(&state.plain, &state.colored, &mut state.file_diff)
 }
 
-fn current_hunk<'a>(
-    file_diff: &'a mut [FileDiff],
+fn current_hunk(
+    file_diff: &mut [FileDiff],
     file_index: usize,
     hunk_is_head: bool,
     hunk_index: usize,
-) -> &'a mut Hunk {
+) -> &mut Hunk {
     if hunk_is_head {
         &mut file_diff[file_index].head
     } else {
@@ -912,9 +903,7 @@ fn parse_diff_lines(plain: &[u8], colored: &[u8], out: &mut Vec<FileDiff>) -> Re
         if colored_present {
             if let Some(offset) = colored[colored_p..].iter().position(|&byte| byte == b'\n') {
                 colored_p += offset + 1;
-            } else if p != pend {
-                return mismatched_output();
-            } else if colored_p == colored_pend {
+            } else if p != pend || colored_p == colored_pend {
                 return mismatched_output();
             } else {
                 colored_p = colored_pend;
@@ -948,6 +937,7 @@ fn mismatched_output() -> Result<()> {
     Err(Error::failed(b"mismatched output from interactive.diffFilter"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_hunk(
     plain: &[u8],
     colored: &[u8],
@@ -1021,7 +1011,7 @@ fn render_diff_header(
     out: &mut Vec<u8>,
 ) {
     let skip_mode_change =
-        file_diff.mode_change && file_diff.hunk.first().is_some_and(|h| h.use_ != Use::Use);
+        file_diff.mode_change && file_diff.hunk.first().is_some_and(|h| h.use_ != Decision::Use);
     let head = &file_diff.head;
     if !skip_mode_change {
         render_hunk(plain, colored, cfg, reverse, head, 0, want_colored, out);
@@ -1045,7 +1035,7 @@ fn merge_hunks(
     merged: &mut Hunk,
 ) -> Result<bool> {
     let mut i = *hunk_index;
-    if !use_all && file_diff.hunk[i].use_ != Use::Use {
+    if !use_all && file_diff.hunk[i].use_ != Decision::Use {
         return Ok(false);
     }
     *merged = file_diff.hunk[i].clone();
@@ -1056,7 +1046,7 @@ fn merge_hunks(
         let header_new_offset = merged.header.new_offset as i64;
         let header_new_count = merged.header.new_count as i64;
         let next = &candidate.header;
-        if (!use_all && candidate.use_ != Use::Use)
+        if (!use_all && candidate.use_ != Decision::Use)
             || header_new_offset >= next.new_offset as i64 + merged.delta
             || header_new_offset + header_new_count < next.new_offset as i64 + merged.delta
         {
@@ -1144,22 +1134,21 @@ fn reassemble_patch(
     render_diff_header(plain, colored, cfg, reverse, file_diff, false, out);
     let mut i = usize::from(file_diff.mode_change);
     while i < file_diff.hunk.len() {
-        if !use_all && file_diff.hunk[i].use_ != Use::Use {
+        if !use_all && file_diff.hunk[i].use_ != Decision::Use {
             delta += file_diff.hunk[i].header.old_count as i64
                 - file_diff.hunk[i].header.new_count as i64;
             i += 1;
             continue;
         }
         let mut merged = Hunk::default();
-        let merged_delta;
-        if merge_hunks(plain, file_diff, &mut i, use_all, &mut merged)? {
+        let merged_delta = if merge_hunks(plain, file_diff, &mut i, use_all, &mut merged)? {
             render_hunk(plain, colored, cfg, reverse, &merged, delta, false, out);
-            merged_delta = merged.delta;
+            merged.delta
         } else {
             let hunk = &file_diff.hunk[i];
             render_hunk(plain, colored, cfg, reverse, hunk, delta, false, out);
-            merged_delta = hunk.delta;
-        }
+            hunk.delta
+        };
         plain.truncate(save_len);
         delta += merged_delta;
         i += 1;
@@ -1188,7 +1177,7 @@ fn split_hunk(plain: &[u8], colored: &[u8], file_diff: &mut FileDiff, hunk_index
         h.header.old_count = 0;
         h.header.new_count = 0;
         h.splittable_into = 1;
-        h.use_ = Use::Undecided;
+        h.use_ = Decision::Undecided;
         h.delta = orig.delta;
     }
     let mut hi = 0usize;
@@ -1263,7 +1252,7 @@ fn split_hunk(plain: &[u8], colored: &[u8], file_diff: &mut FileDiff, hunk_index
         }
         hi += 1;
         new_hunks[hi].splittable_into = 1;
-        new_hunks[hi].use_ = Use::Undecided;
+        new_hunks[hi].use_ = Decision::Undecided;
         new_hunks[hi].header.old_count = context_line_count;
         new_hunks[hi].header.new_count = context_line_count;
         new_hunks[hi].header.extra_start = orig.header.extra_start;
@@ -1323,7 +1312,7 @@ fn recolor_hunk(plain: &[u8], colored: &mut Vec<u8>, cfg: &Config, hunk: &mut Hu
 }
 
 fn commented(buf: &mut Vec<u8>, comment: &[u8], text: &[u8]) {
-    let incomplete = !buf.is_empty() && *buf.last().unwrap() != b'\n';
+    let incomplete = buf.last().is_some_and(|&byte| byte != b'\n');
     let added = stripspace::comment(text, comment);
     buf.extend_from_slice(&added);
     if incomplete {
@@ -1653,9 +1642,9 @@ fn display_hunks(
         let hunk = &file_diff.hunk[index];
         let mut buf = Vec::new();
         let mark = match hunk.use_ {
-            Use::Use => b'+',
-            Use::Skip => b'-',
-            Use::Undecided => b' ',
+            Decision::Use => b'+',
+            Decision::Skip => b'-',
+            Decision::Undecided => b' ',
         };
         buf.extend_from_slice(format!("{}{:2}: ", mark as char, index + 1).as_bytes());
         summarize_hunk(plain, hunk, &mut buf);
@@ -1666,9 +1655,9 @@ fn display_hunks(
 }
 
 fn apply_patch(state: &mut State<'_>, file_index: usize) -> Result<()> {
-    let selected = state.file_diff[file_index].hunk.iter().any(|h| h.use_ == Use::Use)
+    let selected = state.file_diff[file_index].hunk.iter().any(|h| h.use_ == Decision::Use)
         || (state.file_diff[file_index].hunk.is_empty()
-            && state.file_diff[file_index].head.use_ == Use::Use);
+            && state.file_diff[file_index].head.use_ == Decision::Use);
     if !selected {
         return Ok(());
     }
@@ -1735,7 +1724,7 @@ fn inc_mod(a: usize, m: usize) -> usize {
 }
 
 fn get_first_undecided(file_diff: &FileDiff) -> Option<usize> {
-    file_diff.hunk.iter().position(|hunk| hunk.use_ == Use::Undecided)
+    file_diff.hunk.iter().position(|hunk| hunk.use_ == Decision::Undecided)
 }
 
 fn page_bytes(state: &mut State<'_>, bytes: &[u8]) -> Result<()> {
@@ -1814,24 +1803,22 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
         }
         let mut undecided_previous: i64 = -1;
         let mut undecided_next: i64 = -1;
-        if hunk_nr > 0 {
-            if hunk_nr > 1 {
-                let mut i = dec_mod(hunk_index, hunk_nr);
-                while i != hunk_index {
-                    if state.file_diff[idx].hunk[i].use_ == Use::Undecided {
-                        undecided_previous = i as i64;
-                        break;
-                    }
-                    i = dec_mod(i, hunk_nr);
+        if hunk_nr > 1 {
+            let mut i = dec_mod(hunk_index, hunk_nr);
+            while i != hunk_index {
+                if state.file_diff[idx].hunk[i].use_ == Decision::Undecided {
+                    undecided_previous = i as i64;
+                    break;
                 }
-                let mut i = inc_mod(hunk_index, hunk_nr);
-                while i != hunk_index {
-                    if state.file_diff[idx].hunk[i].use_ == Use::Undecided {
-                        undecided_next = i as i64;
-                        break;
-                    }
-                    i = inc_mod(i, hunk_nr);
+                i = dec_mod(i, hunk_nr);
+            }
+            let mut i = inc_mod(hunk_index, hunk_nr);
+            while i != hunk_index {
+                if state.file_diff[idx].hunk[i].use_ == Decision::Undecided {
+                    undecided_next = i as i64;
+                    break;
                 }
+                i = inc_mod(i, hunk_nr);
             }
         }
         let head_use = if hunk_nr == 0 {
@@ -1839,13 +1826,12 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
         } else {
             state.file_diff[idx].hunk[hunk_index].use_
         };
-        if undecided_previous < 0 && undecided_next < 0 && head_use != Use::Undecided {
-            if !state.cfg.auto_advance {
-                all_decided = true;
-            } else {
+        if undecided_previous < 0 && undecided_next < 0 && head_use != Decision::Undecided {
+            if state.cfg.auto_advance {
                 patch_update_resp += 1;
                 break;
             }
+            all_decided = true;
         }
 
         state.buf.clear();
@@ -1944,8 +1930,8 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
         } else {
             state.file_diff[idx].hunk[hunk_index].use_
         };
-        if use_decision_status != Use::Undecided {
-            decision.extend_from_slice(if use_decision_status == Use::Use {
+        if use_decision_status != Decision::Undecided {
+            decision.extend_from_slice(if use_decision_status == Decision::Use {
                 b" (was: y)"
             } else {
                 b" (was: n)"
@@ -1979,9 +1965,9 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
         }
         if first == b'y' {
             if hunk_nr > 0 {
-                state.file_diff[idx].hunk[hunk_index].use_ = Use::Use;
+                state.file_diff[idx].hunk[hunk_index].use_ = Decision::Use;
             } else {
-                state.file_diff[idx].head.use_ = Use::Use;
+                state.file_diff[idx].head.use_ = Decision::Use;
             }
             hunk_index = if undecided_next < 0 {
                 state.file_diff[idx].hunk.len()
@@ -1990,9 +1976,9 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
             };
         } else if first == b'n' {
             if hunk_nr > 0 {
-                state.file_diff[idx].hunk[hunk_index].use_ = Use::Skip;
+                state.file_diff[idx].hunk[hunk_index].use_ = Decision::Skip;
             } else {
-                state.file_diff[idx].head.use_ = Use::Skip;
+                state.file_diff[idx].head.use_ = Decision::Skip;
             }
             hunk_index = if undecided_next < 0 {
                 state.file_diff[idx].hunk.len()
@@ -2002,8 +1988,8 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
         } else if first == b'a' {
             if hunk_nr > 0 {
                 while hunk_index < state.file_diff[idx].hunk.len() {
-                    if state.file_diff[idx].hunk[hunk_index].use_ == Use::Undecided {
-                        state.file_diff[idx].hunk[hunk_index].use_ = Use::Use;
+                    if state.file_diff[idx].hunk[hunk_index].use_ == Decision::Undecided {
+                        state.file_diff[idx].hunk[hunk_index].use_ = Decision::Use;
                     }
                     hunk_index += 1;
                 }
@@ -2011,14 +1997,14 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
                     Some(next) => hunk_index = next,
                     None => hunk_index = 0,
                 }
-            } else if state.file_diff[idx].head.use_ == Use::Undecided {
-                state.file_diff[idx].head.use_ = Use::Use;
+            } else if state.file_diff[idx].head.use_ == Decision::Undecided {
+                state.file_diff[idx].head.use_ = Decision::Use;
             }
         } else if first == b'd' {
             if hunk_nr > 0 {
                 while hunk_index < state.file_diff[idx].hunk.len() {
-                    if state.file_diff[idx].hunk[hunk_index].use_ == Use::Undecided {
-                        state.file_diff[idx].hunk[hunk_index].use_ = Use::Skip;
+                    if state.file_diff[idx].hunk[hunk_index].use_ == Decision::Undecided {
+                        state.file_diff[idx].hunk[hunk_index].use_ = Decision::Skip;
                     }
                     hunk_index += 1;
                 }
@@ -2026,8 +2012,8 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
                     Some(next) => hunk_index = next,
                     None => hunk_index = 0,
                 }
-            } else if state.file_diff[idx].head.use_ == Use::Undecided {
-                state.file_diff[idx].head.use_ = Use::Skip;
+            } else if state.file_diff[idx].head.use_ == Decision::Undecided {
+                state.file_diff[idx].head.use_ = Decision::Skip;
             }
         } else if first == b'q' {
             patch_update_resp = file_diff_nr;
@@ -2120,24 +2106,25 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
                 }
             }
             trim_whitespace(&mut state.answer);
-            let response = parse_unsigned(&state.answer);
-            if response.is_none() {
-                let mut text = b"Invalid number: '".to_vec();
-                text.extend_from_slice(&state.answer);
-                text.push(b'\'');
-                print_err(state.out, &state.cfg, &text)?;
-            } else {
-                let response = response.unwrap();
-                if response > 0 && response <= state.file_diff[idx].hunk.len() {
-                    hunk_index = response - 1;
-                } else {
-                    let count = state.file_diff[idx].hunk.len();
-                    let text = if count == 1 {
-                        format!("Sorry, only {count} hunk available.")
+            match parse_unsigned(&state.answer) {
+                None => {
+                    let mut text = b"Invalid number: '".to_vec();
+                    text.extend_from_slice(&state.answer);
+                    text.push(b'\'');
+                    print_err(state.out, &state.cfg, &text)?;
+                }
+                Some(response) => {
+                    if response > 0 && response <= state.file_diff[idx].hunk.len() {
+                        hunk_index = response - 1;
                     } else {
-                        format!("Sorry, only {count} hunks available.")
-                    };
-                    print_err(state.out, &state.cfg, text.as_bytes())?;
+                        let count = state.file_diff[idx].hunk.len();
+                        let text = if count == 1 {
+                            format!("Sorry, only {count} hunk available.")
+                        } else {
+                            format!("Sorry, only {count} hunks available.")
+                        };
+                        print_err(state.out, &state.cfg, text.as_bytes())?;
+                    }
                 }
             }
         } else if state.answer[0] == b'/' {
@@ -2228,7 +2215,7 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
             } else {
                 let res = edit_hunk_loop(state, idx, hunk_index)?;
                 if res >= 0 {
-                    state.file_diff[idx].hunk[hunk_index].use_ = Use::Use;
+                    state.file_diff[idx].hunk[hunk_index].use_ = Decision::Use;
                     hunk_index = if undecided_next < 0 {
                         state.file_diff[idx].hunk.len()
                     } else {
@@ -2253,13 +2240,13 @@ fn patch_update_file(state: &mut State<'_>, idx: usize, flags: u32) -> Result<us
                     .file_diff[idx]
                     .hunk
                     .iter()
-                    .filter(|hunk| hunk.use_ == Use::Use)
+                    .filter(|hunk| hunk.use_ == Decision::Use)
                     .count();
                 let skipped = state
                     .file_diff[idx]
                     .hunk
                     .iter()
-                    .filter(|hunk| hunk.use_ == Use::Skip)
+                    .filter(|hunk| hunk.use_ == Decision::Skip)
                     .count();
                 let text = format!("HUNKS SUMMARY - Hunks: {total}, USE: {used}, SKIP: {skipped}");
                 color_fprintf_ln(state.out, &state.cfg.help_color, text.as_bytes())?;
@@ -2296,6 +2283,7 @@ fn parse_unsigned(text: &[u8]) -> Option<usize> {
     std::str::from_utf8(text).ok()?.parse().ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_mode(
     session: &Session<'_>,
     cfg: &Config,
@@ -2308,8 +2296,8 @@ fn run_mode(
     err: &mut dyn Write,
 ) -> Result<i32> {
     if !mode.index_only() {
-        let _ = session.locked_index(true, |index, worktree| {
-            let _ = index.refresh(worktree, RefreshOptions::default())?;
+        session.locked_index(true, |index, worktree| {
+            index.refresh(worktree, RefreshOptions::default())?;
             Ok(())
         })?;
     }
@@ -2436,8 +2424,8 @@ pub(crate) fn run_edit(
     directory: &Path,
     prefix: &[u8],
     pathspec: &Pathspec,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
+    _out: &mut dyn Write,
+    _err: &mut dyn Write,
 ) -> Result<u8> {
     let session = Session::new(environment, repository, odb, directory, prefix);
     let mut options = session.diff_options();
@@ -2493,8 +2481,6 @@ pub(crate) fn run_edit(
     })?;
     let _ = fs::remove_file(&path);
     if !applied {
-        let _ = out;
-        let _ = err;
         return Err(Error::fatal(format!("could not apply '{}'", path.display())));
     }
     Ok(0)

@@ -17,14 +17,10 @@ use super::session::{read_line, write_bytes, Session};
 use super::stats::{get_modified_files, FileItem, Filter};
 
 pub(crate) trait PrefixItem {
-    fn prefix_length(&self) -> usize;
     fn set_prefix_length(&mut self, length: usize);
 }
 
 impl PrefixItem for FileItem {
-    fn prefix_length(&self) -> usize {
-        self.prefix_length
-    }
     fn set_prefix_length(&mut self, length: usize) {
         self.prefix_length = length;
     }
@@ -49,9 +45,6 @@ struct CommandItem {
 }
 
 impl PrefixItem for CommandItem {
-    fn prefix_length(&self) -> usize {
-        self.prefix_length
-    }
     fn set_prefix_length(&mut self, length: usize) {
         self.prefix_length = length;
     }
@@ -75,11 +68,6 @@ impl<T> Default for PrefixList<T> {
 }
 
 impl<T> PrefixList<T> {
-    fn clear(&mut self) {
-        self.items.clear();
-        self.sorted.clear();
-        self.selected.clear();
-    }
     fn is_sorted(&self) -> bool {
         self.sorted.len() == self.items.len()
     }
@@ -322,15 +310,14 @@ struct ChooseOptions<'a> {
     command_help: bool,
 }
 
-struct AddI<'a, 'b> {
-    session: &'b Session<'a>,
+struct AddI<'b> {
     cfg: Config,
     input: &'b mut dyn BufRead,
     out: &'b mut dyn Write,
     err: &'b mut dyn Write,
 }
 
-impl AddI<'_, '_> {
+impl AddI<'_> {
     fn out(&mut self, bytes: &[u8]) -> Result<()> {
         write_bytes(self.out, bytes)
     }
@@ -478,11 +465,11 @@ impl AddI<'_, '_> {
                         from = -1;
                     }
                 }
-                if from < 0 {
-                    if let Some(index) = items.find_unique(token) {
-                        from = index as i64;
-                        to = from + 1;
-                    }
+                if from < 0
+                    && let Some(index) = items.find_unique(token)
+                {
+                    from = index as i64;
+                    to = from + 1;
                 }
                 if from < 0
                     || from >= items.items.len() as i64
@@ -541,7 +528,7 @@ fn plural(count: i64, one: &str, many: &str) -> String {
     if count == 1 { one.to_owned() } else { many.to_owned() }
 }
 
-impl AddI<'_, '_> {
+impl AddI<'_> {
     fn fill_files(&self, files: &mut PrefixList<FileItem>, items: Vec<FileItem>) {
         *files = file_item_list(items);
     }
@@ -819,7 +806,7 @@ impl AddI<'_, '_> {
     }
 }
 
-impl AddI<'_, '_> {
+impl AddI<'_> {
     fn run_patch(
         &mut self,
         session: &Session<'_>,
@@ -965,7 +952,7 @@ pub(crate) fn run_add_i(
         options.interhunkcontext,
         options.auto_advance,
     )?;
-    let mut app = AddI { session, cfg, input, out, err };
+    let mut app = AddI { cfg, input, out, err };
     if session
         .locked_index(true, |index, worktree| {
             let _ = index.refresh(worktree, RefreshOptions::default())?;
@@ -984,7 +971,7 @@ pub(crate) fn run_add_i(
     let command_data = PrintCommandData { color, reset };
     let header = files_header();
     let mut files: PrefixList<FileItem> = file_item_list(Vec::new());
-    let mut res = app.run_status(session, pathspec, &mut files, &print_file, &header)?;
+    app.run_status(session, pathspec, &mut files, &print_file, &header)?;
     let command_names: [(&[u8], CommandKind); 8] = [
         (b"status", CommandKind::Status),
         (b"update", CommandKind::Update),
@@ -1026,11 +1013,10 @@ pub(crate) fn run_add_i(
         };
         if choice == -2 || kind == Some(CommandKind::Quit) {
             app.out(b"Bye.\n")?;
-            res = 0;
-            break;
+            return Ok(0);
         }
         if let Some(kind) = kind {
-            res = match kind {
+            let _ = match kind {
                 CommandKind::Status => {
                     app.run_status(session, pathspec, &mut files, &print_file, &header)?
                 }
@@ -1052,5 +1038,4 @@ pub(crate) fn run_add_i(
             };
         }
     }
-    Ok(u8::from(res < 0))
 }
