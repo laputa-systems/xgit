@@ -1198,11 +1198,6 @@ fn external_side(
     let mode = format!("{:06o}", spec.mode).into_bytes();
     let gitlink = spec.mode & S_IFMT == 0o160_000;
     if !gitlink && !spec.oid_valid {
-        if !spec.oid.is_null() {
-            let data = side_bytes(options, env.odb, spec)?;
-            let blob = make_temp_blob(options, env, &spec.path, &data, null, temps)?;
-            return Ok((blob, hex.to_string().into_bytes(), mode));
-        }
         let path_bytes = match (&options.prefix, options.relative_name && options.prefix_length > 0) {
             (Some(prefix), true) => [prefix.as_slice(), spec.path.as_slice()].concat(),
             _ => spec.path.clone(),

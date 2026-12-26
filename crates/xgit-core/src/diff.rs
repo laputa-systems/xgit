@@ -506,6 +506,10 @@ impl Options {
     pub fn read_config(&mut self, config: &Config, environment: &Environment) -> Result<()> {
         let _ = (config, environment);
         self.detect_rename = 1;
+        if let Some(entry) = config.get("diff.ignoresubmodules") {
+            let value = entry.string()?.to_vec();
+            crate::diff::options::handle_ignore_submodules_arg(self, &value)?;
+        }
         if let Some(entry) = config.get("diff.relative") {
             self.relative_name = entry.flag()?;
         }
