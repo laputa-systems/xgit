@@ -1,6 +1,7 @@
 //! `git rev-list`: list commits and objects in reverse chronological order. Ported from
 //! upstream `builtin/rev-list.c` and `revision.c`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write};
@@ -10,9 +11,10 @@ use xgit_core::commit_object::Commit;
 use xgit_core::config::Config;
 use xgit_core::date::{self, DateMode, DateModeType};
 use xgit_core::environment::Environment;
+use xgit_core::gpg::{self, SignatureCheck, TrustLevel};
 use xgit_core::list_objects::{self, TraversalSink};
 use xgit_core::object::ObjectKind;
-use xgit_core::odb::{Odb, ReadError};
+use xgit_core::odb::{Notices, Odb, ReadError};
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
 use xgit_core::refs::Refs;
@@ -742,6 +744,8 @@ impl Output<'_> {
             committer: &committer,
             encoding: original_encoding.as_deref(),
             message,
+            raw: &original,
+            signature: RefCell::new(None),
             options: &self.options,
             now: self.now,
             output: self,
@@ -774,6 +778,8 @@ struct FormatContext<'a, 'b> {
     committer: &'a Ident,
     encoding: Option<&'a [u8]>,
     message: &'a [u8],
+    raw: &'a [u8],
+    signature: RefCell<Option<std::result::Result<SignatureCheck, Error>>>,
     options: &'a OutputOptions,
     now: i64,
     output: &'a Output<'b>,
@@ -1049,6 +1055,7 @@ impl FormatContext<'_, '_> {
                 }
                 Ok((2, true))
             }
+            b'G' => self.expand_signature(out, placeholder),
             b'm' => {
                 let flags = self.output_commit_flags(self.oid);
                 let mark = if flags & xgit_core::revwalk::BOUNDARY != 0 {
@@ -1067,6 +1074,80 @@ impl FormatContext<'_, '_> {
             }
             _ => Ok((0, false)),
         }
+    }
+
+    fn expand_signature(&self, out: &mut Vec<u8>, placeholder: &[u8]) -> Result<(usize, bool)> {
+        let Some(&second) = placeholder.get(1) else {
+            return Ok((0, false));
+        };
+        let check = self.signature_check()?;
+        match second {
+            b'G' => {
+                if let Some(output) = &check.output {
+                    out.extend_from_slice(output);
+                }
+            }
+            b'?' => match check.result {
+                b'G' => {
+                    let grade = if matches!(check.trust_level, TrustLevel::Undefined | TrustLevel::Never)
+                    {
+                        b'U'
+                    } else {
+                        b'G'
+                    };
+                    out.push(grade);
+                }
+                b'B' | b'E' | b'N' | b'X' | b'Y' | b'R' => out.push(check.result),
+                _ => {}
+            },
+            b'S' => {
+                if let Some(signer) = &check.signer {
+                    out.extend_from_slice(signer);
+                }
+            }
+            b'K' => {
+                if let Some(key) = &check.key {
+                    out.extend_from_slice(key);
+                }
+            }
+            b'F' => {
+                if let Some(fingerprint) = &check.fingerprint {
+                    out.extend_from_slice(fingerprint);
+                }
+            }
+            b'P' => {
+                if let Some(fingerprint) = &check.primary_key_fingerprint {
+                    out.extend_from_slice(fingerprint);
+                }
+            }
+            b'T' => out.extend_from_slice(check.trust_level.name().as_bytes()),
+            _ => return Ok((0, false)),
+        }
+        Ok((2, true))
+    }
+
+    fn signature_check(&self) -> Result<SignatureCheck> {
+        if let Some(computed) = self.signature.borrow().as_ref() {
+            return match computed {
+                Ok(check) => Ok(check.clone()),
+                Err(error) => Err(error.clone()),
+            };
+        }
+        let notices = Notices::default();
+        let computed = gpg::check_commit_signature(
+            self.raw,
+            self.oid.kind(),
+            &self.output.repository.config,
+            self.output.environment,
+            &notices,
+        );
+        let _ = notices.write_to(&mut io::stderr().lock());
+        let outcome = match &computed {
+            Ok(check) => Ok(check.clone()),
+            Err(error) => Err(error.clone()),
+        };
+        *self.signature.borrow_mut() = Some(computed);
+        outcome
     }
 
     fn maybe_auto_color(&self, out: &mut Vec<u8>) {
