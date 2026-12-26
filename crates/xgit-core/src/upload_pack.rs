@@ -801,7 +801,7 @@ impl UploadData {
             if self.client_shallow_flag.contains(oid) || self.not_shallow.contains(oid) {
                 continue;
             }
-            writer.write_line(format!("shallow {oid}").as_bytes())?;
+            writer.write(format!("shallow {oid}").as_bytes())?;
             self.register_shallow(*oid);
             self.sent_shallows.insert(*oid);
             self.shallow_nr += 1;
@@ -813,7 +813,7 @@ impl UploadData {
         let client = self.client_shallows.clone();
         for oid in client {
             if self.not_shallow.contains(&oid) {
-                writer.write_line(format!("unshallow {oid}").as_bytes())?;
+                writer.write(format!("unshallow {oid}").as_bytes())?;
                 self.client_shallow_flag.remove(&oid);
                 self.unregister_shallow(&oid);
                 for parent in raw_parents(service, &oid)? {
@@ -1722,6 +1722,27 @@ mod tests {
             fixture.service().policy.pack_objects_hook.as_deref(),
             Some(b"./global-hook".as_slice())
         );
+    }
+
+    #[test]
+    fn shallow_lines_in_negotiation_carry_no_newline() {
+        let fixture = Fixture::new("shallow-line");
+        let service = fixture.service();
+        let writer = crate::loose::Writer::open(&service.odb, &service.repository.config, &service.environment).unwrap();
+        let tree = writer.write(ObjectKind::Tree, b"", || Error::fatal("write")).unwrap();
+        let text = format!("tree {tree}\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 1 +0000\n\nm\n");
+        let oid = writer.write(ObjectKind::Commit, text.as_bytes(), || Error::fatal("write")).unwrap();
+        let mut data = UploadData::new(&service);
+        let mut out = Vec::new();
+        let mut writer = PacketWriter { out: &mut out, sideband: false };
+        data.send_shallow(&mut writer, &[oid]).unwrap();
+        assert_eq!(out, format!("0034shallow {oid}").as_bytes());
+        out.clear();
+        data.client_shallows.push(oid);
+        data.not_shallow.insert(oid);
+        let mut writer = PacketWriter { out: &mut out, sideband: false };
+        data.send_unshallow(&mut writer, &service).unwrap();
+        assert_eq!(out, format!("0036unshallow {oid}").as_bytes());
     }
 
     #[test]
