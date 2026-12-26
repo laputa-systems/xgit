@@ -627,8 +627,17 @@ fn pp_remainder(
     }
 }
 
+fn decimal_width(mut number: usize) -> usize {
+    let mut width = 1usize;
+    while number >= 10 {
+        number /= 10;
+        width += 1;
+    }
+    width
+}
+
 fn pp_email_subject(
-    _context: &PrettyContext<'_>,
+    context: &PrettyContext<'_>,
     raw: &[u8],
     at: &mut usize,
     out: &mut Vec<u8>,
@@ -638,7 +647,30 @@ fn pp_email_subject(
 ) {
     let mut title = Vec::new();
     *at += format_subject(&mut title, &raw[*at..], b" ");
-    out.extend_from_slice(b"Subject: ");
+    let (nr, total) = context.rev_nr.unwrap_or((0, 0));
+    let prefix = context.subject_prefix.as_slice();
+    if total > 0 {
+        let width = decimal_width(total);
+        out.extend_from_slice(b"Subject: [");
+        out.extend_from_slice(prefix);
+        if !prefix.is_empty() {
+            out.push(b' ');
+        }
+        let number = nr.to_string();
+        for _ in number.len()..width {
+            out.push(b'0');
+        }
+        out.extend_from_slice(number.as_bytes());
+        out.push(b'/');
+        out.extend_from_slice(total.to_string().as_bytes());
+        out.extend_from_slice(b"] ");
+    } else if total == 0 && !prefix.is_empty() {
+        out.extend_from_slice(b"Subject: [");
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(b"] ");
+    } else {
+        out.extend_from_slice(b"Subject: ");
+    }
     if needs_rfc2047_encoding(&title) {
         add_rfc2047(out, &title, encoding, Rfc2047Type::Subject);
     } else {

@@ -349,6 +349,7 @@ pub struct PrettyContext<'a> {
     pub now: i64,
     pub rev_nr: Option<(usize, usize)>,
     pub shows_signature: bool,
+    pub subject_prefix: Vec<u8>,
 }
 
 /// One commit's raw content and whatever the walk attached to it.

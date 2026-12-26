@@ -1914,6 +1914,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             graph_max_lanes: cli.graph_max_lanes,
             follow_renames: cli.follow != FollowMode::None,
             follow_merges: cli.follow == FollowMode::Merges,
+            subject_prefix: config
+                .string("format.subjectprefix")?
+                .unwrap_or(b"PATCH")
+                .to_vec(),
         };
         log_options.graph = cli.graph;
         let mut tree = LogTree::new(
@@ -2093,8 +2097,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 pretty.parents = rev.parents.clone();
                 pretty.tree = rev.tree;
                 pretty.children = rev.children.clone();
-                tree.rev_nr = displayed + 1;
-                tree.rev_total = commits.len();
                 let shown = tree.show_commit(&pretty, &mut out_bytes)?;
                 if shown {
                     displayed += 1;

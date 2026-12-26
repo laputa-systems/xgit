@@ -67,6 +67,7 @@ pub struct LogTreeOptions {
     pub graph_max_lanes: i64,
     pub follow_renames: bool,
     pub follow_merges: bool,
+    pub subject_prefix: Vec<u8>,
 }
 
 impl Default for LogTreeOptions {
@@ -110,6 +111,7 @@ impl Default for LogTreeOptions {
             graph_max_lanes: 0,
             follow_renames: false,
             follow_merges: false,
+            subject_prefix: b"PATCH".to_vec(),
         }
     }
 }
@@ -233,6 +235,7 @@ impl<'a> LogTree<'a> {
             now: self.now,
             rev_nr: Some((self.rev_nr, self.rev_total)),
             shows_signature: self.options.show_signature,
+            subject_prefix: self.options.subject_prefix.clone(),
         }
     }
 
