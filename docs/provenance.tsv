@@ -439,6 +439,16 @@ crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_ours.rs	git	builtin/merge-ours.c	GPL-2.0-only
+crates/xgit-cli/src/commands/receive_pack.rs	git	builtin/receive-pack.c	GPL-2.0-only
+crates/xgit-core/src/quarantine.rs	git	tmp-objdir.c odb/transaction.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack.rs	git	builtin/receive-pack.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/advertise.rs	git	builtin/receive-pack.c odb.c refs.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/config.rs	git	builtin/receive-pack.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/execute.rs	git	builtin/receive-pack.c connected.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/report.rs	git	builtin/receive-pack.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/run_hooks.rs	git	builtin/receive-pack.c hook.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/updates.rs	git	builtin/receive-pack.c refs.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/wire.rs	git	builtin/receive-pack.c pkt-line.c sideband.c	GPL-2.0-only
 crates/xgit-cli/src/commands/tag.rs	git	builtin/tag.c tag.c	GPL-2.0-only
 crates/xgit-core/src/tag.rs	git	builtin/tag.c tag.c	GPL-2.0-only
 crates/xgit-core/src/tag/create.rs	git	builtin/tag.c tag.c	GPL-2.0-only
