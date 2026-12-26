@@ -8,7 +8,9 @@ mod status;
 mod wire;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{Read as _, Write};
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
 use crate::config::Config;
@@ -17,15 +19,74 @@ use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::object::ObjectKind;
 use crate::object_name::{self, ObjectNames};
-use crate::odb::{Odb, ReadError};
+use crate::odb::{Notices, Odb, ReadError};
 use crate::oid::{HashKind, Oid};
 use crate::refs::{Refs, Resolution, Target};
 use crate::refname::{RefNameOptions, check_refname_format};
 use crate::refspec::{self, Refspec, RefspecItem};
 use crate::repository::Repository;
 use crate::revwalk::Walk;
-use crate::transport::Remote;
+use crate::run_command::{ChildProcess, Stream as ChildStream};
+use crate::transport::{Remote, RemoteHelper, StdioStream};
 use crate::{Error, Result};
+
+enum SendStream {
+    Tunnel(crate::connect::Tunnel),
+    Helper(RemoteHelper),
+    Stdio(StdioStream),
+}
+
+impl SendStream {
+    fn half_close(&mut self) {
+        match self {
+            Self::Tunnel(tunnel) => tunnel.close_write(),
+            Self::Helper(helper) => helper.close_write(),
+            Self::Stdio(_) => {}
+        }
+    }
+
+    fn finish(self) -> i32 {
+        match self {
+            Self::Tunnel(tunnel) => tunnel.finish(),
+            Self::Helper(helper) => helper.finish(),
+            Self::Stdio(_) => 0,
+        }
+    }
+}
+
+impl std::io::Read for SendStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tunnel(tunnel) => tunnel.read(buffer),
+            Self::Helper(helper) => helper.read(buffer),
+            Self::Stdio(stdio) => stdio.read(buffer),
+        }
+    }
+}
+
+impl std::io::Write for SendStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tunnel(tunnel) => tunnel.write(bytes),
+            Self::Helper(helper) => helper.write(bytes),
+            Self::Stdio(stdio) => stdio.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tunnel(tunnel) => tunnel.flush(),
+            Self::Helper(helper) => helper.flush(),
+            Self::Stdio(stdio) => stdio.flush(),
+        }
+    }
+}
+
+impl wire::WireStream for SendStream {
+    fn half_close(&mut self) {
+        SendStream::half_close(self);
+    }
+}
 
 pub use status::{print_helper_status, print_push_status, refs_pushed};
 
@@ -647,6 +708,63 @@ fn shallow_entries(
     Ok(oids)
 }
 
+fn get_commons_through_negotiation(
+    environment: &Environment,
+    repository: &Repository,
+    url: &[u8],
+    remote_refs: &[Ref],
+    err: &mut dyn Write,
+) -> Result<Vec<Oid>> {
+    let mut arguments: Vec<OsString> = Vec::new();
+    let mut count = 0usize;
+    for reference in remote_refs {
+        if reference.new_oid.is_null() {
+            continue;
+        }
+        let mut argument = b"--negotiation-restrict=".to_vec();
+        argument.extend_from_slice(reference.new_oid.to_string().as_bytes());
+        arguments.push(OsString::from_vec(argument));
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut child_environment = environment.clone();
+    child_environment.set("GIT_DIR", repository.git_dir.as_os_str());
+    let program = crate::transport::git_program(&mut child_environment);
+    let mut words = vec![program, OsString::from("fetch"), OsString::from("--negotiate-only")];
+    words.append(&mut arguments);
+    words.push(OsString::from_vec(url.to_vec()));
+    let mut process = ChildProcess::new(&child_environment, words);
+    process.stdin = ChildStream::Null;
+    process.stdout = ChildStream::Pipe;
+    process.stderr = ChildStream::Inherit;
+    let notices = Notices::default();
+    let mut running = process.start(&notices).map_err(|error| {
+        let _ = notices.write_to(&mut std::io::stderr().lock());
+        Error::fatal(format!("send-pack: unable to fork off fetch subprocess: {}", errno_text(&error)))
+    })?;
+    let mut output = Vec::new();
+    if let Some(mut stdout) = running.stdout.take() {
+        let _ = stdout.read_to_end(&mut output);
+    }
+    let status = running.finish();
+    if status != 0 {
+        warning_line(err, b"push negotiation failed; proceeding anyway with push")?;
+    }
+    let mut commons = Vec::new();
+    for line in output.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(oid) = Oid::from_hex(repository.format.hash, line) else {
+            return Err(Error::fatal("invalid hash"));
+        };
+        commons.push(oid);
+    }
+    Ok(commons)
+}
+
 fn is_url_local(destination: &[u8]) -> bool {
     match connect::parse_connect_url(destination) {
         Ok(parsed) => matches!(
@@ -699,9 +817,6 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8> {
-    if args.stateless_rpc {
-        return Err(Error::unsupported("--stateless-rpc"));
-    }
     if args.push_cert != PushCertificate::Never {
         return Err(Error::unsupported("signed pushes"));
     }
@@ -716,25 +831,34 @@ pub fn run(
         ])));
     }
     let config: &Config = &repository.config;
-    if config.flag("push.negotiate")?.unwrap_or(false) {
-        return Err(Error::unsupported("push negotiation"));
-    }
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
-    let program = receive_program(&args.receivepack, destination)?;
-    let connection =
-        connect::connect(environment, config, destination, &program, ProtocolVersion::V0)?;
-    let mut tunnel = match connection {
-        Connection::Tunnel(tunnel) => tunnel,
-        Connection::Local(_) => {
-            return Err(Error::unsupported("local upload-pack used as receive-pack"));
+    let mut effective_args = args.clone();
+    let mut stream = if args.stateless_rpc {
+        SendStream::Stdio(StdioStream)
+    } else if let Some(scheme) = crate::transport::http_scheme(destination) {
+        connect::check_transport_allowed(environment, config, scheme)?;
+        let mut helper = RemoteHelper::spawn(environment, Some(repository), destination)?;
+        helper.write_line(b"stateless-rpc git-receive-pack")?;
+        effective_args.stateless_rpc = true;
+        SendStream::Helper(helper)
+    } else {
+        let program = receive_program(&args.receivepack, destination)?;
+        let connection =
+            connect::connect(environment, config, destination, &program, ProtocolVersion::V0)?;
+        match connection {
+            Connection::Tunnel(tunnel) => SendStream::Tunnel(tunnel),
+            Connection::Local(_) => {
+                return Err(Error::unsupported("local upload-pack used as receive-pack"));
+            }
         }
     };
-    let advertised = match wire::advertisement(&mut tunnel, repository.format.hash) {
+    let args = &effective_args;
+    let advertised = match wire::advertisement(&mut stream, repository.format.hash) {
         Ok(advertised) => advertised,
         Err(error) => {
-            tunnel.close_write();
-            let _ = tunnel.finish();
+            stream.half_close();
+            let _ = stream.finish();
             return Err(error);
         }
     };
@@ -754,8 +878,8 @@ pub fn run(
         err,
     )?;
     if !matched {
-        tunnel.close_write();
-        let _ = tunnel.finish();
+        stream.half_close();
+        let _ = stream.finish();
         return Ok(255);
     }
     set_ref_status_for_push(
@@ -769,6 +893,13 @@ pub fn run(
     )?;
     let shallow_oids =
         shallow_entries(repository, environment, directory, repository.format.hash)?;
+    let commons = if config.flag("push.negotiate")?.unwrap_or(false) {
+        get_commons_through_negotiation(environment, repository, destination, &remote_refs, err)?
+    } else {
+        Vec::new()
+    };
+    let mut extra_have = advertised.extra_have.clone();
+    extra_have.extend(commons);
     let exchanged = if remote_refs.is_empty() {
         put(
             err,
@@ -777,14 +908,14 @@ pub fn run(
         Ok(0)
     } else {
         wire::exchange(
-            &mut tunnel,
+            &mut stream,
             repository,
             environment,
             directory,
             &odb,
             args,
             &mut remote_refs,
-            &advertised.extra_have,
+            &extra_have,
             &shallow_oids,
             &advertised.capabilities,
             err,
@@ -793,16 +924,16 @@ pub fn run(
     let ret = match exchanged {
         Ok(ret) => ret,
         Err(error) => {
-            tunnel.close_write();
-            let _ = tunnel.finish();
+            stream.half_close();
+            let _ = stream.finish();
             return Err(error);
         }
     };
     if helper_status {
         print_helper_status(&remote_refs, out)?;
     }
-    tunnel.close_write();
-    let finish_status = tunnel.finish();
+    stream.half_close();
+    let finish_status = stream.finish();
     let mut ret = ret | finish_status;
     if !helper_status {
         print_push_status(destination, &remote_refs, args.verbose, false, err)?;

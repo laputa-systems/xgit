@@ -7,7 +7,6 @@ use std::ffi::OsString;
 use std::io::{self, Read as _, Write};
 use std::path::Path;
 
-use crate::connect::Tunnel;
 use crate::environment::Environment;
 use crate::odb::{Notices, Odb, ReadError};
 use crate::oid::Oid;
@@ -31,7 +30,7 @@ fn io_failure(action: &str, error: &io::Error) -> Error {
 
 #[allow(clippy::too_many_arguments)]
 pub fn send_pack_data(
-    tunnel: &mut Tunnel,
+    out: &mut dyn Write,
     repository: &Repository,
     environment: &Environment,
     directory: &Path,
@@ -68,10 +67,10 @@ pub fn send_pack_data(
     for reference in refs {
         append_have(reference.old_oid, &mut input)?;
     }
-    let exe = std::env::current_exe()
-        .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
+    let mut child_environment = environment.clone();
+    let program = crate::transport::git_program(&mut child_environment);
     let mut arguments: Vec<OsString> = vec![
-        exe.into_os_string(),
+        program,
         OsString::from("pack-objects"),
         OsString::from("--stdout"),
         OsString::from("--revs"),
@@ -90,7 +89,7 @@ pub fn send_pack_data(
     } else {
         arguments.push(OsString::from("-q"));
     }
-    let mut process = ChildProcess::new(environment, arguments);
+    let mut process = ChildProcess::new(&child_environment, arguments);
     process.directory = Some(directory);
     process.stdin = Stream::Pipe;
     process.stdout = Stream::Pipe;
@@ -114,7 +113,7 @@ pub fn send_pack_data(
             loop {
                 match stdout.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => tunnel
+                    Ok(count) => out
                         .write_all(&buffer[..count])
                         .map_err(|error| io_failure("write failure", &error))?,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

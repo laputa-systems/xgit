@@ -8,6 +8,9 @@ use std::rc::Rc;
 use crate::config::Config;
 use crate::connect::{self, Connection, ProtocolVersion, Tunnel};
 use crate::environment::Environment;
+use crate::error::message;
+use crate::repository::Repository;
+use crate::transport::{HttpSession, RefsAdvertisement, RemoteHelper, StdioStream};
 use crate::{Error, Result};
 
 use super::server::LocalServer;
@@ -81,27 +84,82 @@ impl Write for LocalLink {
 
 pub trait Transport: Read + Write {
     fn half_close(&mut self) {}
+    fn stateless(&self) -> bool {
+        false
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for &mut T {
     fn half_close(&mut self) {
         (**self).half_close();
     }
+
+    fn stateless(&self) -> bool {
+        (**self).stateless()
+    }
 }
 
 pub enum Link {
     Local(Box<LocalLink>),
     Tunnel(Tunnel),
+    Http(Box<RemoteHelper>),
+    Stdio(StdioStream),
+}
+
+pub struct HttpResume {
+    pub caps_lines: Vec<Vec<u8>>,
+    pub advertisement: RefsAdvertisement,
 }
 
 impl Link {
+    pub fn stdio() -> Self {
+        Self::Stdio(StdioStream)
+    }
+
+    pub fn resume_http(session: HttpSession) -> Result<(Self, Option<HttpResume>)> {
+        let mut helper = session.helper;
+        if let Some(streaming) = session.streaming {
+            return Ok((
+                Self::Http(Box::new(helper)),
+                Some(HttpResume {
+                    caps_lines: streaming.caps_lines,
+                    advertisement: streaming.advertisement,
+                }),
+            ));
+        }
+        helper.write_line(b"stateless-rpc git-upload-pack")?;
+        Ok((Self::Http(Box::new(helper)), None))
+    }
+
     pub fn connect(
         environment: &Environment,
         config: &Config,
+        repository: &Repository,
         url: &[u8],
         program: &[u8],
         version: ProtocolVersion,
     ) -> Result<Self> {
+        if let Some(scheme) = crate::transport::http_scheme(url) {
+            connect::check_transport_allowed(environment, config, scheme)?;
+            let mut helper = RemoteHelper::spawn(environment, Some(repository), url)?;
+            if version == ProtocolVersion::V2 {
+                helper.write_line(b"stateless-connect git-upload-pack")?;
+                let Some(response) = helper.read_line()? else {
+                    return Err(Error::fatal("remote helper 'http' aborted session"));
+                };
+                if response.is_empty() {
+                    return Ok(Self::Http(Box::new(helper)));
+                }
+                if response != b"fallback" {
+                    return Err(Error::fatal(message([
+                        &"unknown response to connect: " as _,
+                        &response as _,
+                    ])));
+                }
+            }
+            helper.write_line(b"stateless-rpc git-upload-pack")?;
+            return Ok(Self::Http(Box::new(helper)));
+        }
         match connect::connect(environment, config, url, program, version)? {
             Connection::Local(service) => {
                 let server_version = server_version(&service.environment);
@@ -112,11 +170,17 @@ impl Link {
         }
     }
 
+    pub fn is_stateless(&self) -> bool {
+        matches!(self, Self::Http(_) | Self::Stdio(_))
+    }
+
     /// Closes our writing end, as upstream does before reading a protocol v2 pack.
     pub fn close_write(&mut self) {
         match self {
             Self::Local(local) => local.server.close_input(),
             Self::Tunnel(tunnel) => tunnel.close_write(),
+            Self::Http(helper) => helper.close_write(),
+            Self::Stdio(_) => {}
         }
     }
 
@@ -126,6 +190,8 @@ impl Link {
         match self {
             Self::Local(_) => 0,
             Self::Tunnel(tunnel) => tunnel.finish(),
+            Self::Http(helper) => helper.finish(),
+            Self::Stdio(_) => 0,
         }
     }
 
@@ -133,7 +199,7 @@ impl Link {
     pub fn take_error(&mut self) -> Option<Error> {
         match self {
             Self::Local(local) => local.error.borrow_mut().take(),
-            Self::Tunnel(_) => None,
+            Self::Tunnel(_) | Self::Http(_) | Self::Stdio(_) => None,
         }
     }
 }
@@ -142,6 +208,10 @@ impl Transport for Link {
     fn half_close(&mut self) {
         Link::close_write(self);
     }
+
+    fn stateless(&self) -> bool {
+        self.is_stateless()
+    }
 }
 
 impl Read for Link {
@@ -149,6 +219,8 @@ impl Read for Link {
         match self {
             Self::Local(local) => local.read(buffer),
             Self::Tunnel(tunnel) => tunnel.read(buffer),
+            Self::Http(helper) => helper.read(buffer),
+            Self::Stdio(stdio) => stdio.read(buffer),
         }
     }
 }
@@ -158,6 +230,8 @@ impl Write for Link {
         match self {
             Self::Local(local) => local.write(bytes),
             Self::Tunnel(tunnel) => tunnel.write(bytes),
+            Self::Http(helper) => helper.write(bytes),
+            Self::Stdio(stdio) => stdio.write(bytes),
         }
     }
 
@@ -165,6 +239,8 @@ impl Write for Link {
         match self {
             Self::Local(local) => local.flush(),
             Self::Tunnel(tunnel) => tunnel.flush(),
+            Self::Http(helper) => helper.flush(),
+            Self::Stdio(stdio) => stdio.flush(),
         }
     }
 }
