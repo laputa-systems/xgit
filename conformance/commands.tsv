@@ -143,7 +143,7 @@ bisect	D	required	rev-list,checkout	bisect-cmd	4	callers: agent skills and a ben
 notes	D	required	merge-tree,commit-tree	notes	0	callers: note refs in live checkouts; rebase and commit --amend copy notes
 interpret-trailers	C	excluded	commit	trailer	0	owner decision 2026-12-24: no caller found by source scan or trace
 verify-commit	D	excluded	log	gpg	0	owner decision 2026-12-24: no caller found by source scan or trace
-verify-tag	D	required	tag	gpg	1	caller: a release runbook
+verify-tag	D	required	tag	gpg,crates/xgit-cli/src/commands/tag.rs,crates/xgit-core/src/tag/create.rs,crates/xgit-core/src/reffilter.rs,crates/xgit-core/src/reffilter/	1	caller: a release runbook
 credential-cache	F	excluded	credential	-	0	owner decision 2026-12-24: no caller found by source scan or trace
 credential-cache--daemon	F	excluded	credential-cache	-	0	owner decision 2026-12-24: started only by credential-cache
 credential-store	F	required	credential	-	0	caller: the credential tests of gh

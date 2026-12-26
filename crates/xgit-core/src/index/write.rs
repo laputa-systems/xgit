@@ -5,8 +5,9 @@ use std::io::Write as _;
 use std::thread;
 
 use super::{
-    ASSUME_VALID, CACHE_TREE, END_OF_ENTRIES, ENTRY_OFFSETS, EXTENDED, Entry, INTENT_TO_ADD, Index, NAME_LENGTH,
-    RESOLVE_UNDO, SKIP_WORKTREE, SPARSE_DIRECTORIES, Stat, UNTRACKED_CACHE, WritePolicy, Worktree, resolve_undo,
+    ASSUME_VALID, CACHE_TREE, END_OF_ENTRIES, ENTRY_OFFSETS, EXTENDED, Entry, FSMONITOR, INTENT_TO_ADD, Index,
+    NAME_LENGTH, RESOLVE_UNDO, SKIP_WORKTREE, SPARSE_DIRECTORIES, Stat, UNTRACKED_CACHE, WritePolicy, Worktree,
+    resolve_undo,
 };
 use crate::durability::Component;
 use crate::error::{errno_text, message};
@@ -135,6 +136,9 @@ impl Index {
         }
         if let Some(content) = self.extension(UNTRACKED_CACHE) {
             extensions.push(UNTRACKED_CACHE, content)?;
+        }
+        if let Some(content) = self.extension(FSMONITOR) {
+            extensions.push(FSMONITOR, content)?;
         }
         if self.sparsity != super::sparse::Sparsity::Expanded {
             extensions.push(SPARSE_DIRECTORIES, &[])?;
