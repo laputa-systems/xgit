@@ -1562,11 +1562,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let mut cli = Cli::new();
     let result = if no_index != NoIndex::None {
         let hash = repository.format.hash;
-        cli.diff.read_config(&repository.config, &environment)?;
+        let read = cli.diff.read_config(&repository.config, &environment);
+        cli.diff.report_pending(odb.notices());
+        read?;
         cli.diff.set_runtime(&environment, &repository, odb.notices())?;
-        for warning in cli.diff.pending_warnings.clone() {
-            odb.notices().warning(warning);
-        }
         cli.diff.allow_external = true;
         cli.diff.allow_textconv = true;
         let default_abbrev = core_abbrev(&repository.config, hash)?;
@@ -1579,11 +1578,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Some(ObjectNames::new(&repository, &environment, &original_directory, &refs, &odb))
         };
         let paths = parse_no_index_arguments(&mut cli.diff, &words, explicit, no_index_names.as_ref())?;
-        let attributes = if nongit {
-            None
-        } else {
-            Some(load_attributes(&environment, &repository, false)?)
-        };
+        let attributes = Some(load_attributes(&environment, &repository, false)?);
         let env = diff::DiffEnv {
             odb: &odb,
             config: &repository.config,
@@ -1649,11 +1644,10 @@ fn run_in_repository(
     }
     let directory = context.directory()?.to_owned();
     let names = ObjectNames::new(&repository, environment, &directory, &refs, &odb);
-    cli.diff.read_config(&repository.config, environment)?;
+    let read = cli.diff.read_config(&repository.config, environment);
+    cli.diff.report_pending(odb.notices());
+    read?;
     cli.diff.set_runtime(environment, &repository, odb.notices())?;
-    for warning in cli.diff.pending_warnings.clone() {
-        odb.notices().warning(warning);
-    }
     cli.diff.allow_external = true;
     cli.diff.allow_textconv = true;
     let hash = repository.format.hash;
