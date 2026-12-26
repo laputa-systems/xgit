@@ -119,7 +119,7 @@ maintenance	G	required	gc	maintenance	0
 commit-graph	G	required	rev-list	commit-graph,bloom,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-cli/src/commands/rev_parse.rs	0	
 multi-pack-index	G	required	pack-objects	midx,bitmap	0	
 backfill	G	required	fetch	promisor	0	partial clone, used by the fleet
-fsck	A	required	rev-list,index-pack	fsck	4	
+fsck	A	required	rev-list,index-pack	fsck,crates/xgit-cli/src/commands/rev_list.rs	4	
 fsck-objects	A	required	fsck	-	0	alias of fsck
 scalar	G	required	clone,maintenance	scalar	0	
 submodule--helper	I	required	clone,status	submodule	0	
