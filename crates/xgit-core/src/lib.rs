@@ -108,6 +108,7 @@ pub mod send_pack;
 pub mod serve;
 pub mod server_info;
 pub mod shallow;
+pub mod shell;
 pub mod sparse;
 pub mod show_branch;
 pub mod stripspace;
