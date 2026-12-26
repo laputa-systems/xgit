@@ -56,6 +56,8 @@ pub fn resolve_rename_copy(pairs: &mut [FilePair]) {
         } else if pair.one.oid != pair.two.oid
             || pair.one.mode != pair.two.mode
             || pair.one.oid.is_null()
+            || pair.one_dirty_submodule != 0
+            || pair.two_dirty_submodule != 0
         {
             pair.status = STATUS_MODIFIED;
         } else {
@@ -195,6 +197,9 @@ fn skip_stat_unmatch(options: &Options, pairs: &mut Vec<FilePair>, odb: &Odb) {
     use crate::diff::patch::side_bytes;
     pairs.retain(|pair| {
         if !pair.one.is_valid() || !pair.two.is_valid() || pair.one.mode != pair.two.mode {
+            return true;
+        }
+        if pair.one.oid_valid && pair.two.oid_valid {
             return true;
         }
         let Ok(one) = side_bytes(options, odb, &pair.one) else { return true };

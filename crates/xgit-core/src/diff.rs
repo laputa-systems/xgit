@@ -112,6 +112,9 @@ pub struct FilePair {
     pub renamed_pair: bool,
     pub broken_pair: bool,
     pub is_unmerged: bool,
+    /// Upstream `diff_filespec.dirty_submodule` of each side.
+    pub one_dirty_submodule: u8,
+    pub two_dirty_submodule: u8,
 }
 
 impl FilePair {
@@ -124,6 +127,8 @@ impl FilePair {
             renamed_pair: false,
             broken_pair: false,
             is_unmerged: false,
+            one_dirty_submodule: 0,
+            two_dirty_submodule: 0,
         }
     }
 
@@ -206,7 +211,11 @@ pub struct Options {
     pub submodule_log: bool,
     pub submodule_diff: bool,
     pub ignore_submodule_set: bool,
-    pub ignore_submodules: Ignores,
+    pub ignore_submodules: bool,
+    pub ignore_untracked_in_submodules: bool,
+    pub ignore_dirty_submodules: bool,
+    pub override_submodule_config: bool,
+    pub dirty_submodules: bool,
     pub detect_rename: u8,
     pub rename_score: i32,
     pub rename_limit: i64,
@@ -300,14 +309,6 @@ pub enum WordDiff {
     Porcelain,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ignores {
-    None,
-    Untracked,
-    Dirty,
-    All,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pickaxe {
     pub kind: PickaxeKind,
@@ -352,7 +353,11 @@ impl Default for Options {
             submodule_log: false,
             submodule_diff: false,
             ignore_submodule_set: false,
-            ignore_submodules: Ignores::None,
+            ignore_submodules: false,
+            ignore_untracked_in_submodules: false,
+            ignore_dirty_submodules: false,
+            override_submodule_config: false,
+            dirty_submodules: false,
             detect_rename: 0,
             rename_score: DEFAULT_RENAME_SCORE,
             rename_limit: -1,

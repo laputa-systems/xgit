@@ -170,6 +170,9 @@ pub(crate) fn diff_unmodified_pair(pair: &FilePair) -> bool {
     {
         return false;
     }
+    if pair.one_dirty_submodule != 0 || pair.two_dirty_submodule != 0 {
+        return false;
+    }
     if pair.one.oid_valid && pair.two.oid_valid && pair.one.oid == pair.two.oid {
         return true;
     }

@@ -8,8 +8,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use crate::diff::combine::{self, CombinedParent, CombinedPath};
+use crate::config::TextEntry;
+use crate::diff::options::handle_ignore_submodules_arg;
 use crate::diff::{
-    self, DiffEnv, FilePair, FileSpec, Ignores, Options as DiffOptions,
+    self, DiffEnv, FilePair, FileSpec, Options as DiffOptions,
 };
 use crate::environment::Environment;
 use crate::index::{Entry, Index, Stage, Storage, Trust, Worktree, is_missing};
@@ -17,7 +19,8 @@ use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
 use crate::pathspec::{Interesting, Pathspec};
-use crate::repository::Repository;
+use crate::refs::Refs;
+use crate::repository::{Discovery, Repository};
 use crate::tree::{self, Mode};
 use crate::{Error, Result};
 
@@ -108,11 +111,24 @@ struct Queue<'a> {
     options: &'a mut DiffOptions,
     hash: HashKind,
     pairs: Vec<FilePair>,
+    repository: &'a Repository,
+    submodules: Submodules,
 }
 
 impl<'a> Queue<'a> {
-    fn new(options: &'a mut DiffOptions, hash: HashKind) -> Self {
-        Self { options, hash, pairs: Vec::new() }
+    fn new(
+        options: &'a mut DiffOptions,
+        hash: HashKind,
+        repository: &'a Repository,
+        index: &Index,
+    ) -> Self {
+        Self {
+            options,
+            hash,
+            pairs: Vec::new(),
+            repository,
+            submodules: Submodules::load(repository, index),
+        }
     }
 
     fn prefix_ok(&self, path: &[u8]) -> bool {
@@ -125,11 +141,11 @@ impl<'a> Queue<'a> {
         }
     }
 
-    fn submodule_ignored(&self, path: &[u8], mode: Mode) -> bool {
-        let _ = path;
-        mode == Mode::GITLINK
-            && self.options.ignore_submodule_set
-            && self.options.ignore_submodules == Ignores::All
+    fn submodule_ignored(&self, path: &[u8], mode: Mode) -> Result<bool> {
+        if mode != Mode::GITLINK {
+            return Ok(false);
+        }
+        self.submodules.ignore_all(self.options, self.repository, path)
     }
 
     fn spec(&self, path: &[u8], mode: Mode, oid: Oid, valid: bool) -> FileSpec {
@@ -148,25 +164,37 @@ impl<'a> Queue<'a> {
     fn push(&mut self, mut pair: FilePair) {
         if self.options.reverse {
             std::mem::swap(&mut pair.one, &mut pair.two);
+            std::mem::swap(&mut pair.one_dirty_submodule, &mut pair.two_dirty_submodule);
         }
         self.pairs.push(pair);
     }
 
-    fn addremove(&mut self, sign: u8, path: &[u8], mode: Mode, oid: Oid, oid_valid: bool) {
-        if self.submodule_ignored(path, mode) || !self.prefix_ok(path) {
-            return;
+    fn addremove(
+        &mut self,
+        sign: u8,
+        path: &[u8],
+        mode: Mode,
+        oid: Oid,
+        oid_valid: bool,
+        dirty_submodule: u8,
+    ) -> Result<()> {
+        if self.submodule_ignored(path, mode)? || !self.prefix_ok(path) {
+            return Ok(());
         }
         let absent = FileSpec::absent(path.to_vec(), self.hash);
         let present = self.spec(path, mode, oid, oid_valid);
-        let (one, two) = if sign == b'+' {
-            (absent, present)
+        let mut pair = if sign == b'+' {
+            FilePair::new(absent, present)
         } else {
-            (present, absent)
+            FilePair::new(present, absent)
         };
-        let pair = FilePair::new(one, two);
+        let dirty = if sign == b'+' { &mut pair.two_dirty_submodule } else { &mut pair.one_dirty_submodule };
+        *dirty = dirty_submodule;
         self.push(pair);
+        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn change(
         &mut self,
         old_mode: Mode,
@@ -175,31 +203,37 @@ impl<'a> Queue<'a> {
         new_oid: Oid,
         old_valid: bool,
         new_valid: bool,
+        old_dirty_submodule: u8,
+        new_dirty_submodule: u8,
         path: &[u8],
-    ) {
+    ) -> Result<()> {
         if old_mode == Mode::GITLINK
             && new_mode == Mode::GITLINK
-            && self.submodule_ignored(path, old_mode)
+            && self.submodule_ignored(path, old_mode)?
         {
-            return;
+            return Ok(());
         }
         if !self.prefix_ok(path) {
-            return;
+            return Ok(());
         }
         let one = self.spec(path, old_mode, old_oid, old_valid);
         let two = self.spec(path, new_mode, new_oid, new_valid);
-        let pair = FilePair::new(one, two);
+        let mut pair = FilePair::new(one, two);
+        pair.one_dirty_submodule = old_dirty_submodule;
+        pair.two_dirty_submodule = new_dirty_submodule;
         self.push(pair);
+        Ok(())
     }
 
-    fn same(&mut self, path: &[u8], mode: Mode, oid: Oid) {
-        if self.submodule_ignored(path, mode) || !self.prefix_ok(path) {
-            return;
+    fn same(&mut self, path: &[u8], mode: Mode, oid: Oid) -> Result<()> {
+        if self.submodule_ignored(path, mode)? || !self.prefix_ok(path) {
+            return Ok(());
         }
         let one = self.spec(path, mode, oid, true);
         let two = one.clone();
         let pair = FilePair::new(one, two);
         self.push(pair);
+        Ok(())
     }
 
     fn unmerged(&mut self, path: &[u8], tree: Option<&TreeLeaf>) {
@@ -229,6 +263,7 @@ impl<'a> Queue<'a> {
 struct StatData {
     oid: Oid,
     mode: Mode,
+    dirty_submodule: u8,
 }
 
 enum Removed {
@@ -255,51 +290,271 @@ fn check_removed(worktree: &Worktree<'_>, entry: &Entry) -> Result<Removed> {
     Ok(Removed::Present(meta))
 }
 
+/// The `.gitmodules` settings that decide a submodule's ignore rules. Upstream
+/// `set_diffopt_flags_from_submodule_config`.
+struct Submodules {
+    entries: Vec<TextEntry>,
+    unmerged: bool,
+}
+
+impl Submodules {
+    fn load(repository: &Repository, index: &Index) -> Self {
+        let entries = repository
+            .work_tree
+            .as_deref()
+            .and_then(|root| std::fs::read(root.join(".gitmodules")).ok())
+            .map(|text| crate::config::parse_text(&text).0)
+            .unwrap_or_default();
+        let unmerged = index
+            .entries()
+            .iter()
+            .any(|entry| entry.path == b".gitmodules" && entry.stage != Stage::Merged);
+        Self { entries, unmerged }
+    }
+
+    fn name_for_path(&self, path: &[u8]) -> Option<&[u8]> {
+        for entry in &self.entries {
+            let Some(key) = entry.key.strip_prefix(b"submodule.") else { continue };
+            let Some(dot) = key.iter().rposition(|&byte| byte == b'.') else { continue };
+            if &key[dot + 1..] == b"path" && entry.value.as_deref() == Some(path) {
+                return Some(&key[..dot]);
+            }
+        }
+        None
+    }
+
+    /// The `submodule.<name>.ignore` value: the repository config wins over `.gitmodules`.
+    fn ignore_for_name(&self, repository: &Repository, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        let key = [b"submodule.".as_slice(), name, b".ignore".as_slice()].concat();
+        if let Some(entry) = repository.config.entries().iter().rev().find(|entry| entry.key == key)
+        {
+            return Ok(Some(entry.string()?.to_vec()));
+        }
+        let entry = self.entries.iter().rev().find(|entry| entry.key == key);
+        Ok(entry.map(|entry| entry.value.clone().unwrap_or_default()))
+    }
+
+    /// Upstream `set_diffopt_flags_from_submodule_config`.
+    fn apply_config(
+        &self,
+        options: &mut DiffOptions,
+        repository: &Repository,
+        path: &[u8],
+    ) -> Result<()> {
+        let Some(name) = self.name_for_path(path) else { return Ok(()) };
+        if let Some(ignore) = self.ignore_for_name(repository, name)? {
+            handle_ignore_submodules_arg(options, &ignore)?;
+        } else if self.unmerged {
+            options.ignore_submodules = true;
+        }
+        Ok(())
+    }
+
+    /// Upstream `is_submodule_ignored`.
+    fn ignore_all(&self, options: &DiffOptions, repository: &Repository, path: &[u8]) -> Result<bool> {
+        if options.override_submodule_config {
+            return Ok(options.ignore_submodules);
+        }
+        if options.ignore_submodules {
+            return Ok(true);
+        }
+        let Some(name) = self.name_for_path(path) else { return Ok(false) };
+        Ok(match self.ignore_for_name(repository, name)?.as_deref() {
+            Some(b"all") => true,
+            None => self.unmerged,
+            _ => false,
+        })
+    }
+}
+
+/// Upstream `prepare_submodule_repo_env`: the environment for running commands in a submodule.
+fn submodule_env(environment: &Environment) -> Environment {
+    let mut env = environment.clone();
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        env.remove(name);
+    }
+    env
+}
+
+/// Upstream `is_submodule_modified`: how the submodule at `path` differs from its index, as the
+/// `DIRTY_SUBMODULE_*` bits.
+fn submodule_is_modified(
+    repository: &Repository,
+    environment: &Environment,
+    path: &[u8],
+    ignore_untracked: bool,
+) -> Result<u8> {
+    let env = submodule_env(environment);
+    let Some(root) = repository.work_tree.as_deref() else { return Ok(0) };
+    let directory = root.join(std::ffi::OsStr::from_bytes(path));
+    let dot_git = directory.join(".git");
+    if std::fs::symlink_metadata(&dot_git).is_err() {
+        return Ok(0);
+    }
+    let submodule = match Repository::discover(&env, &directory)? {
+        Discovery::Found(submodule) => submodule,
+        Discovery::NotFound(error) => {
+            if dot_git.is_dir() {
+                return Err(Error::Fatal(crate::error::message([
+                    &"'" as _,
+                    &dot_git.as_os_str().as_bytes() as _,
+                    &"' not recognized as a git repository" as _,
+                ])));
+            }
+            let _ = error;
+            return Ok(0);
+        }
+    };
+    if submodule.work_tree.is_none() {
+        return Ok(0);
+    }
+    let refs = Refs::open(&submodule)?;
+    let odb = Odb::open(&submodule, &env, &directory, &refs)?;
+    let index_path = Index::path(&submodule, &env, &directory);
+    let index = Index::read_with_sparsity(
+        &submodule,
+        &env,
+        &odb,
+        &index_path,
+        crate::index::FullIndex::NotRequired,
+    )?;
+    let worktree = Worktree::open(&submodule, &env, &odb)?;
+    let mut child = crate::wt_status::Status::new(&submodule, &env, &odb, &refs, b"")?;
+    child.show_untracked_files = if ignore_untracked {
+        crate::wt_status::ShowUntracked::No
+    } else {
+        crate::wt_status::ShowUntracked::Normal
+    };
+    child.status_format = crate::wt_status::Format::PorcelainV2;
+    child.relative_paths = false;
+    child.hints = false;
+    child.collect(&index, &worktree)?;
+    let mut dirty = 0u8;
+    if !child.untracked.is_empty() {
+        dirty |= crate::wt_status::DIRTY_SUBMODULE_UNTRACKED;
+    }
+    for data in child.change.values() {
+        if data.stagemask != 0 {
+            dirty |= crate::wt_status::DIRTY_SUBMODULE_MODIFIED;
+            continue;
+        }
+        if data.index_status == 0 && data.worktree_status == 0 {
+            continue;
+        }
+        let gitlink = [data.mode_head, data.mode_index, data.mode_worktree]
+            .iter()
+            .any(|&mode| Mode::from_bits(mode) == Mode::GITLINK && mode != 0);
+        let token_untracked_only = gitlink
+            && !data.new_submodule_commits
+            && data.dirty_submodule == crate::wt_status::DIRTY_SUBMODULE_UNTRACKED;
+        if token_untracked_only {
+            dirty |= crate::wt_status::DIRTY_SUBMODULE_UNTRACKED;
+        } else {
+            dirty |= crate::wt_status::DIRTY_SUBMODULE_MODIFIED;
+        }
+    }
+    Ok(dirty)
+}
+
 fn match_stat_with_submodule(
+    repository: &Repository,
+    environment: &Environment,
     worktree: &Worktree<'_>,
     index: &Index,
     entry: &Entry,
     meta: &std::fs::Metadata,
-    options: &DiffOptions,
-) -> Result<bool> {
+    submodules: &Submodules,
+    options: &mut DiffOptions,
+) -> Result<(bool, u8)> {
     let mut changed = !worktree.matches(index, entry, meta, Trust::Marks)?;
-    if entry.mode == Mode::GITLINK
-        && options.ignore_submodule_set
-        && options.ignore_submodules == Ignores::All
-    {
-        changed = false;
+    let mut dirty_submodule = 0u8;
+    if entry.mode == Mode::GITLINK {
+        let saved = (
+            options.ignore_submodule_set,
+            options.ignore_submodules,
+            options.ignore_untracked_in_submodules,
+            options.ignore_dirty_submodules,
+        );
+        if !options.override_submodule_config {
+            submodules.apply_config(options, repository, &entry.path)?;
+        }
+        if options.ignore_submodules {
+            changed = false;
+        } else if !options.ignore_dirty_submodules && (!changed || options.dirty_submodules) {
+            dirty_submodule = submodule_is_modified(
+                repository,
+                environment,
+                &entry.path,
+                options.ignore_untracked_in_submodules,
+            )?;
+        }
+        options.ignore_submodule_set = saved.0;
+        options.ignore_submodules = saved.1;
+        options.ignore_untracked_in_submodules = saved.2;
+        options.ignore_dirty_submodules = saved.3;
     }
-    Ok(changed)
+    Ok((changed, dirty_submodule))
 }
 
 fn get_stat_data(
+    repository: &Repository,
+    environment: &Environment,
     worktree: Option<&Worktree<'_>>,
     index: &Index,
     entry: &Entry,
     cached: bool,
     match_missing: bool,
-    options: &DiffOptions,
+    submodules: &Submodules,
+    options: &mut DiffOptions,
 ) -> Result<Option<StatData>> {
     let mut oid = entry.oid;
     let mut mode = entry.mode;
+    let mut dirty_submodule = 0u8;
     if !cached && !entry.uptodate {
         let Some(worktree) = worktree else { return Ok(None) };
         let meta = match check_removed(worktree, entry)? {
             Removed::Present(meta) => meta,
             Removed::Gone => {
                 if match_missing {
-                    return Ok(Some(StatData { oid, mode }));
+                    return Ok(Some(StatData { oid, mode, dirty_submodule }));
                 }
                 return Ok(None);
             }
             Removed::Failed => return Ok(None),
         };
-        if match_stat_with_submodule(worktree, index, entry, &meta, options)? {
+        let (changed, dirty) = match_stat_with_submodule(
+            repository,
+            environment,
+            worktree,
+            index,
+            entry,
+            &meta,
+            submodules,
+            options,
+        )?;
+        dirty_submodule = dirty;
+        if changed {
             mode = worktree.mode(Some(entry), &meta);
             oid = Oid::null(oid.kind());
         }
     }
-    Ok(Some(StatData { oid, mode }))
+    Ok(Some(StatData { oid, mode, dirty_submodule }))
 }
 
 fn prefix_matches(options: &DiffOptions, path: &[u8]) -> bool {
@@ -336,6 +591,8 @@ fn strip_output_prefix(options: &DiffOptions, pairs: &mut [FilePair]) {
 
 fn do_oneway_diff(
     queue: &mut Queue<'_>,
+    repository: &Repository,
+    environment: &Environment,
     index: &Index,
     worktree: Option<&Worktree<'_>>,
     idx: Option<&Entry>,
@@ -359,26 +616,43 @@ fn do_oneway_diff(
     }
     let Some(tree) = tree else {
         let Some(entry) = idx else { return Ok(()) };
-        let Some(data) =
-            get_stat_data(worktree, index, entry, cached, match_missing, queue.options)?
-        else {
+        let Some(data) = get_stat_data(
+            repository,
+            environment,
+            worktree,
+            index,
+            entry,
+            cached,
+            match_missing,
+            &queue.submodules,
+            queue.options,
+        )? else {
             return Ok(());
         };
         let valid = !data.oid.is_null();
         let path = entry.path.clone();
-        queue.addremove(b'+', &path, data.mode, data.oid, valid);
+        queue.addremove(b'+', &path, data.mode, data.oid, valid, data.dirty_submodule)?;
         return Ok(());
     };
     let Some(entry) = idx else {
-        queue.addremove(b'-', &tree.path, tree.mode, tree.oid, true);
+        queue.addremove(b'-', &tree.path, tree.mode, tree.oid, true, 0)?;
         return Ok(());
     };
-    let Some(data) = get_stat_data(worktree, index, entry, cached, match_missing, queue.options)?
-    else {
-        queue.addremove(b'-', &tree.path, tree.mode, tree.oid, true);
+    let Some(data) = get_stat_data(
+        repository,
+        environment,
+        worktree,
+        index,
+        entry,
+        cached,
+        match_missing,
+        &queue.submodules,
+        queue.options,
+    )? else {
+        queue.addremove(b'-', &tree.path, tree.mode, tree.oid, true, 0)?;
         return Ok(());
     };
-    if data.mode != tree.mode || data.oid != tree.oid {
+    if data.mode != tree.mode || data.oid != tree.oid || data.dirty_submodule != 0 {
         queue.change(
             tree.mode,
             data.mode,
@@ -386,11 +660,13 @@ fn do_oneway_diff(
             data.oid,
             true,
             !data.oid.is_null(),
+            0,
+            data.dirty_submodule,
             &tree.path,
-        );
+        )?;
     } else if queue.options.find_copies_harder {
         let path = tree.path.clone();
-        queue.same(&path, data.mode, data.oid);
+        queue.same(&path, data.mode, data.oid)?;
     }
     Ok(())
 }
@@ -415,6 +691,7 @@ pub fn run_diff_index(
     if options.max_depth_valid {
         return Err(Error::fatal("max-depth is not supported for index diffs"));
     }
+    options.set_runtime(environment, repository, odb.notices())?;
     let Some((root_oid, root_object)) = odb.read_peeled(tree_oid, ObjectKind::Tree)? else {
         let mut message = b"bad tree object ".to_vec();
         message.extend_from_slice(tree_label);
@@ -468,20 +745,22 @@ pub fn run_diff_index(
         }
         at = end;
     }
-    let mut queue = Queue::new(options, odb.hash());
+    let mut queue = Queue::new(options, odb.hash(), repository, index);
     let mut ti = 0usize;
     let mut ii = 0usize;
     loop {
         match (leaves.get(ti), groups.get(ii)) {
             (None, None) => break,
             (Some(leaf), None) => {
-                do_oneway_diff(&mut queue, index, worktree.as_ref(), None, Some(leaf), flags)?;
+                do_oneway_diff(&mut queue, repository, environment, index, worktree.as_ref(), None, Some(leaf), flags)?;
                 ti += 1;
             }
             (None, Some(&(start, _))) => {
                 let entry = &entries[start];
                 do_oneway_diff(
                     &mut queue,
+                    repository,
+                    environment,
                     index,
                     worktree.as_ref(),
                     Some(entry),
@@ -496,6 +775,8 @@ pub fn run_diff_index(
                     std::cmp::Ordering::Less => {
                         do_oneway_diff(
                             &mut queue,
+                            repository,
+                            environment,
                             index,
                             worktree.as_ref(),
                             None,
@@ -507,6 +788,8 @@ pub fn run_diff_index(
                     std::cmp::Ordering::Greater => {
                         do_oneway_diff(
                             &mut queue,
+                            repository,
+                            environment,
                             index,
                             worktree.as_ref(),
                             Some(entry),
@@ -518,6 +801,8 @@ pub fn run_diff_index(
                     std::cmp::Ordering::Equal => {
                         do_oneway_diff(
                             &mut queue,
+                            repository,
+                            environment,
                             index,
                             worktree.as_ref(),
                             Some(entry),
@@ -603,11 +888,12 @@ pub fn run_diff_files(
     if options.max_depth_valid {
         return Err(Error::fatal("max-depth is not supported for worktree diffs"));
     }
+    options.set_runtime(environment, repository, odb.notices())?;
     let worktree = Worktree::open(repository, environment, odb)?;
     let mut materializer = Materializer { worktree: &worktree, index, started: false };
     let hash = odb.hash();
     let entries = index.entries();
-    let mut queue = Queue::new(options, hash);
+    let mut queue = Queue::new(options, hash, repository, index);
     let mut i = 0usize;
     while i < entries.len() {
         let first = &entries[i];
@@ -678,17 +964,24 @@ pub fn run_diff_files(
         if entry.uptodate || entry.skip_worktree {
             if queue.options.find_copies_harder {
                 let path = entry.path.clone();
-                queue.same(&path, entry.mode, entry.oid);
+                queue.same(&path, entry.mode, entry.oid)?;
             }
             continue;
         }
-        let (changed, newmode) = if entry.assume_valid {
-            (false, entry.mode)
+        let (changed, newmode, dirty_submodule) = if entry.assume_valid {
+            (false, entry.mode, 0u8)
         } else {
             match check_removed(&worktree, entry)? {
                 Removed::Gone => {
                     let path = entry.path.clone();
-                    queue.addremove(b'-', &path, entry.mode, entry.oid, !entry.oid.is_null());
+                    queue.addremove(
+                        b'-',
+                        &path,
+                        entry.mode,
+                        entry.oid,
+                        !entry.oid.is_null(),
+                        0,
+                    )?;
                     continue;
                 }
                 Removed::Failed => continue,
@@ -696,34 +989,45 @@ pub fn run_diff_files(
                     if flags.ita_invisible_in_index && entry.intent_to_add {
                         let newmode = worktree.mode(Some(entry), &meta);
                         let path = entry.path.clone();
-                        queue.addremove(b'+', &path, newmode, Oid::null(hash), false);
+                        queue.addremove(b'+', &path, newmode, Oid::null(hash), false, 0)?;
                         continue;
                     }
-                    let changed =
-                        match_stat_with_submodule(&worktree, index, entry, &meta, queue.options)?;
+                    let (changed, dirty) = match_stat_with_submodule(
+                        repository,
+                        environment,
+                        &worktree,
+                        index,
+                        entry,
+                        &meta,
+                        &queue.submodules,
+                        queue.options,
+                    )?;
                     let newmode = worktree.mode(Some(entry), &meta);
-                    (changed, newmode)
+                    (changed, newmode, dirty)
                 }
             }
         };
-        if !changed {
+        if !changed && dirty_submodule == 0 {
             if queue.options.find_copies_harder {
                 let path = entry.path.clone();
-                queue.same(&path, newmode, entry.oid);
+                queue.same(&path, newmode, entry.oid)?;
             }
             continue;
         }
         let path = entry.path.clone();
         let old_oid = entry.oid;
+        let new_oid = if changed { Oid::null(hash) } else { old_oid };
         queue.change(
             entry.mode,
             newmode,
             old_oid,
-            Oid::null(hash),
+            new_oid,
             !old_oid.is_null(),
-            false,
+            !new_oid.is_null(),
+            0,
+            dirty_submodule,
             &path,
-        );
+        )?;
     }
     let mut pairs = queue.pairs;
     let core_content = options.break_opt != -1
@@ -986,6 +1290,7 @@ fn output_needs_content(options: &DiffOptions) -> bool {
         | diff::DIFF_FORMAT_DIFFSTAT
         | diff::DIFF_FORMAT_NUMSTAT
         | diff::DIFF_FORMAT_SHORTSTAT
+        | diff::DIFF_FORMAT_DIRSTAT
         | diff::DIFF_FORMAT_CHECKDIFF)
         != 0
         || (fmt & diff::DIFF_FORMAT_NO_OUTPUT != 0
@@ -1064,7 +1369,11 @@ fn flush_layered(
     let stat_bits = fmt
         & (diff::DIFF_FORMAT_DIFFSTAT
             | diff::DIFF_FORMAT_NUMSTAT
-            | diff::DIFF_FORMAT_SHORTSTAT);
+            | diff::DIFF_FORMAT_SHORTSTAT)
+        | match fmt & diff::DIFF_FORMAT_DIRSTAT {
+            bits if bits != 0 && options.dirstat_by_line => bits,
+            _ => 0,
+        };
     let sum_bits = fmt & diff::DIFF_FORMAT_SUMMARY;
     let patch_bits = fmt & diff::DIFF_FORMAT_PATCH;
     let no_output = fmt & diff::DIFF_FORMAT_NO_OUTPUT;
@@ -1128,6 +1437,17 @@ fn flush_layered(
         sub.diff_from_contents = false;
         sub.found_changes = false;
         diff::flush(&mut sub, meta, env, out)?;
+        if out.len() != before {
+            separator = true;
+        }
+    }
+    if fmt & diff::DIFF_FORMAT_DIRSTAT != 0 && !options.dirstat_by_line {
+        let mut sub = options.clone();
+        sub.output_format = diff::DIFF_FORMAT_DIRSTAT;
+        sub.diff_from_contents = false;
+        sub.found_changes = false;
+        let before = out.len();
+        diff::flush(&mut sub, content, env, out)?;
         if out.len() != before {
             separator = true;
         }

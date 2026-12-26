@@ -5,7 +5,7 @@ use crate::Result;
 use crate::xdiff;
 
 use super::format::pprint_rename;
-use super::patch::{driver_algorithm_flags, side_bytes};
+use super::patch::{driver_algorithm_flags, side_bytes_for};
 use super::DiffEnv;
 use crate::odb::Odb;
 use super::{
@@ -120,8 +120,8 @@ pub fn compute_diffstat(
             continue;
         }
         let may_differ = !(one.oid_valid && two.oid_valid && one.oid == two.oid);
-        let data1 = side_bytes(options, odb, one)?;
-        let data2 = side_bytes(options, odb, two)?;
+        let data1 = side_bytes_for(options, odb, one, pair.one_dirty_submodule)?;
+        let data2 = side_bytes_for(options, odb, two, pair.two_dirty_submodule)?;
         let binary = !options.text && (xdiff::is_binary(&data1) || xdiff::is_binary(&data2));
         if binary {
             file.is_binary = true;
@@ -667,8 +667,8 @@ pub fn show_dirstat(
         } else if options.dirstat_by_file {
             damage = 1;
         } else if pair.one.is_valid() && pair.two.is_valid() {
-            let data1 = side_bytes(options, odb, &pair.one)?;
-            let data2 = side_bytes(options, odb, &pair.two)?;
+            let data1 = side_bytes_for(options, odb, &pair.one, pair.one_dirty_submodule)?;
+            let data2 = side_bytes_for(options, odb, &pair.two, pair.two_dirty_submodule)?;
             let (copied, added) = crate::diffcore::count_changes(&data1, &data2);
             let mut value = (data1.len() as u64).saturating_sub(copied) + added;
             if value == 0 {
@@ -676,10 +676,10 @@ pub fn show_dirstat(
             }
             damage = value;
         } else if pair.one.is_valid() {
-            let data = side_bytes(options, odb, &pair.one)?;
+            let data = side_bytes_for(options, odb, &pair.one, pair.one_dirty_submodule)?;
             damage = data.len() as u64;
         } else if pair.two.is_valid() {
-            let data = side_bytes(options, odb, &pair.two)?;
+            let data = side_bytes_for(options, odb, &pair.two, pair.two_dirty_submodule)?;
             damage = data.len() as u64;
         } else {
             continue;

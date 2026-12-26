@@ -611,15 +611,8 @@ pub fn parse_long(
             if negated {
                 return Ok(None);
             }
-            options.ignore_submodule_set = true;
-            let value = value.unwrap_or(b"all");
-            options.ignore_submodules = match value {
-                b"all" => super::Ignores::All,
-                b"dirty" => super::Ignores::Dirty,
-                b"untracked" => super::Ignores::Untracked,
-                b"none" => super::Ignores::None,
-                _ => return Err(Error::unsupported("--ignore-submodules value")),
-            };
+            options.override_submodule_config = true;
+            handle_ignore_submodules_arg(options, value.unwrap_or(b"all"))?;
         }
         "pickaxe-all" => options.pickaxe_all = !negated,
         "pickaxe-regex" => options.pickaxe_regex = !negated,
@@ -976,6 +969,33 @@ impl Options {
         if self.pathspec.has_wildcard && self.max_depth_valid {
             return Err(Error::fatal("max-depth cannot be used with wildcard pathspecs"));
         }
+        if self.output_format & DIFF_FORMAT_PATCH != 0 {
+            self.dirty_submodules = true;
+        }
+        if !self.ignore_submodule_set {
+            self.ignore_untracked_in_submodules = true;
+        }
         Ok(())
     }
+}
+
+/// Upstream `handle_ignore_submodules_arg`: resets the submodule ignore flags and sets the one
+/// the argument names.
+pub fn handle_ignore_submodules_arg(options: &mut Options, arg: &[u8]) -> Result<()> {
+    options.ignore_submodule_set = true;
+    options.ignore_submodules = false;
+    options.ignore_untracked_in_submodules = false;
+    options.ignore_dirty_submodules = false;
+    match arg {
+        b"all" => options.ignore_submodules = true,
+        b"untracked" => options.ignore_untracked_in_submodules = true,
+        b"dirty" => options.ignore_dirty_submodules = true,
+        b"none" => {}
+        other => {
+            let mut message = b"bad --ignore-submodules argument: ".to_vec();
+            message.extend_from_slice(other);
+            return Err(Error::Fatal(message));
+        }
+    }
+    Ok(())
 }

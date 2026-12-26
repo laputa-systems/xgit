@@ -84,6 +84,24 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
     Err(Error::fatal(format!("unable to read blob object {}", spec.oid)))
 }
 
+pub(crate) fn side_bytes_for(
+    options: &Options,
+    odb: &Odb,
+    spec: &FileSpec,
+    dirty_submodule: u8,
+) -> Result<Vec<u8>> {
+    let mut data = side_bytes(options, odb, spec)?;
+    if dirty_submodule != 0 && spec.mode & S_IFMT == GITLINK {
+        if data.last() == Some(&b'\n') {
+            let at = data.len() - 1;
+            data.splice(at..at, b"-dirty".iter().copied());
+        } else {
+            data.extend_from_slice(b"-dirty");
+        }
+    }
+    Ok(data)
+}
+
 pub(crate) fn quote_two(prefix: &[u8], path: &[u8], quote_path: bool) -> Vec<u8> {
     let mut qp = Vec::new();
     quote::quote_c_style(prefix, quote_path, &mut qp);
@@ -1400,8 +1418,8 @@ pub fn process_pair(
         }
     }
 
-    let mut data1 = side_bytes(options, odb, one)?;
-    let mut data2 = side_bytes(options, odb, two)?;
+    let mut data1 = side_bytes_for(options, odb, one, pair.one_dirty_submodule)?;
+    let mut data2 = side_bytes_for(options, odb, two, pair.two_dirty_submodule)?;
     let converted1 = apply_textconv(options, env, userdiff, one, &mut data1)?;
     let converted2 = apply_textconv(options, env, userdiff, two, &mut data2)?;
     let binary1 = !converted1 && filespec_is_binary(env, userdiff, one, &data1)?;
