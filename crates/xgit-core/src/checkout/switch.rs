@@ -488,6 +488,7 @@ fn merge_working_tree(
             drop(lock);
             return Ok(None);
         }
+        policy.mark_worktree_updated();
         super::submodule::update_after_switch(session, options, &old_entries, index.entries(), true)?;
     } else {
         let stale = index.refresh(&worktree, RefreshOptions { ignore_missing: true, ..RefreshOptions::default() })?;
@@ -547,6 +548,7 @@ fn merge_working_tree(
             Err(Error::Status(128)) => return Ok(None),
             Err(error) => return Err(error),
         }
+        policy.mark_worktree_updated();
         super::submodule::update_after_switch(session, options, &old_entries, index.entries(), false)?;
     }
     let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
