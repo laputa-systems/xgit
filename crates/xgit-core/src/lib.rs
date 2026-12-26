@@ -89,6 +89,7 @@ pub mod url;
 pub mod userdiff;
 pub mod wildmatch;
 pub mod xdiff;
+pub mod xmerge;
 pub mod zlib;
 
 pub use error::{Error, Result};

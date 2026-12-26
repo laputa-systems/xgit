@@ -42,6 +42,7 @@ mod ls_tree;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
+mod merge_file;
 mod name_rev;
 mod pack_refs;
 mod patch_id;
@@ -110,6 +111,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
+    ("merge-file", merge_file::run),
     ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
