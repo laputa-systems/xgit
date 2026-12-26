@@ -733,7 +733,6 @@ impl Session {
         grep::search_source(options, &search, &source, out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn search_file(
         &self,
         options: &mut GrepOptions,
@@ -1031,7 +1030,6 @@ fn effective_skip(entry: &xgit_core::index::Entry, session: &Session, apply_spar
     fs::symlink_metadata(path).is_err()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_cache(
     session: &Session,
     options: &mut GrepOptions,
@@ -1161,7 +1159,6 @@ fn grep_cache(
     Ok(hit)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_submodule_worktree(
     parent: &Session,
     options: &mut GrepOptions,
@@ -1184,7 +1181,6 @@ fn grep_submodule_worktree(
     grep_cache(&sub, options, pathspec, max_depth, prefix, cached, recurse_submodules, environment, out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_submodule_tree(
     parent: &Session,
     options: &mut GrepOptions,
@@ -1233,7 +1229,6 @@ fn grep_submodule_tree(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_tree(
     session: &Session,
     options: &mut GrepOptions,
@@ -1343,7 +1338,6 @@ fn grep_tree(
     Ok(hit)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_objects(
     session: &mut Session,
     options: &mut GrepOptions,
@@ -1433,7 +1427,6 @@ fn grep_objects(
     Ok(hit)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn repository_for_worktree(base: &Repository, work_tree: &Path, git_dir: PathBuf) -> Repository {
     Repository {
         git_dir: git_dir.clone(),
@@ -1450,7 +1443,6 @@ fn repository_for_worktree(base: &Repository, work_tree: &Path, git_dir: PathBuf
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grep_directory(
     session: &Session,
     options: &mut GrepOptions,

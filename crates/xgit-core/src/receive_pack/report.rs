@@ -95,7 +95,6 @@ fn receive_report_hook(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn report(
     repository: &Repository,
     config: &Config,

@@ -475,7 +475,6 @@ fn rtrim(mut text: Vec<u8>) -> Vec<u8> {
     text
 }
 
-#[allow(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 fn show_date_normal(
     buffer: &mut Vec<u8>,
     time: i64,
@@ -923,7 +922,6 @@ fn maybe_iso8601(tm: &Tm) -> bool {
     tm.hour == -1 && tm.min == 0 && tm.sec == 0
 }
 
-#[allow(clippy::too_many_arguments, reason = "mirrors upstream match_multi_number")]
 fn match_multi_number(
     num: u64,
     separator: u8,
@@ -1360,7 +1358,6 @@ fn alpha_word_len(date: &[u8]) -> usize {
     end
 }
 
-#[allow(clippy::too_many_arguments, reason = "mirrors upstream approxidate_alpha")]
 fn approxidate_alpha(
     date: &[u8],
     tm: &mut Tm,
