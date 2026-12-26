@@ -649,7 +649,6 @@ crates/xgit-core/src/http/client.rs	git	http.c remote-curl.c	GPL-2.0-only
 crates/xgit-core/src/http/config.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/cookies.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/remote.rs	git	remote-curl.c	GPL-2.0-only
-crates/xgit-core/src/http/tls.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/trace.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/url.rs	git	http.c	GPL-2.0-only
 crates/xgit-cli/src/commands/remote_http.rs	git	remote-curl.c	GPL-2.0-only

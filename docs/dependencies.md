@@ -13,8 +13,8 @@ the resolved feature and linker graph is re-checked.
 
 | Subsystem | Decision | Fleet library | xgit keeps | Status |
 | --- | --- | --- | --- | --- |
-| Generic HTTP/1.1 client, connections, TLS, trust, pinning, client identity, protocol selection | **Replace** | Smolith `h12tiny-client-sync` (feature `tls`), `h12tiny-tls-system`, Rustls with `laputa-rustls-graviola` | Git config (`http.*`, `http.<url>.*`), credentials, pkt-line framing, smart v0/v1/v2 discovery and stateless-connect, negotiation and transport policy, redirect/cookie/retry policy, `GIT_TRACE_CURL` redaction | In progress (`hill/smolith-http` planned; gap list sent to Smolith captain 2026-12-26) |
-| Generic TLS hardening (CA dir/file fail closed, public-key pinning, protocol-version selection, client identities, insecure opt-in) | **Fold into Smolith** | `h12tiny-tls-system` | Only the Git config mapping (`http.sslVerify`, `sslCAInfo`, `sslCAPath`, `sslCert`, `sslKey`, `pinnedPubKey`, `sslVersion`) | Gap list sent; xgit's `http/tls.rs` is deleted, not hardened in place |
+| Generic HTTP/1.1 client, connections, TLS, trust, pinning, client identity, protocol selection | **Replace** | Smolith `h12tiny-client-sync` (features `tls`, `decode`), `h12tiny-tls-system`, Rustls with `laputa-rustls-graviola` | Git config (`http.*`, `http.<url>.*`), credentials, pkt-line framing, smart v0/v1/v2 discovery and stateless-connect, negotiation and transport policy, redirect/cookie/retry policy, `GIT_TRACE_CURL` redaction | Migrated: `http/client.rs` sends through h12tiny; `http/tls.rs` deleted |
+| Generic TLS hardening (CA dir/file fail closed, public-key pinning, protocol-version selection, client identities, insecure opt-in) | **Fold into Smolith** | `h12tiny-tls-system` | Only the Git config mapping (`http.sslVerify`, `sslCAInfo`, `sslCAPath`, `sslCert`, `sslKey`, `pinnedPubKey`, `sslVersion`) | Migrated: `http/tls.rs` deleted; config mapping stays |
 | ZIP archive serialization (`archive/zip.rs`) | **Replace, extending rawzip where Git needs it** | `laputa-systems/rawzip` (main `2112a04`, 0.5.2) | Git archive policy: `export-ignore`/`export-subst`, path prefix, compression level mapping, byte-exact stream order | Pending rawzip extension lane; preserve t5000/t5001 assertions |
 | CoW worktree clone | **Reuse the existing git-build implementation** | git-build `worktree-cow.c` + `src/worktree_cow.rs` (MIT donor, notices preserved) | `crates/xgit-core/src/cow.rs` interface, `worktree add --cow/--no-cow`, `worktree.cow` config, trace2 `worktree-cow` region | In progress (`hill/cow` worker) |
 | CLI argument parsing | **Keep `lexopt`** | `lexopt` is the fleet preference | Git option grammar: abbreviation, negation, usage output, option tables | Already compliant |
@@ -37,31 +37,30 @@ Mandatory direction (principal, 2026-12-26): generic HTTP and TLS infrastructure
 Smolith `h12tiny-client-sync` with the `tls` feature plus `h12tiny-tls-system`, on Rustls
 with the fleet-approved Graviola provider. No parallel HTTP/TLS backends remain in xgit.
 
-xgit today has about 3.7k lines under `crates/xgit-core/src/http*`:
+`http/tls.rs` (about 1.1k lines) is deleted; the remaining `crates/xgit-core/src/http*`
+files hold only Git policy and glue to `h12tiny-client-sync`:
 
-- `client.rs` — HTTP/1.1 connection management, proxy parsing, basic auth, gzip/deflate
-  decoding, redirect and retry plumbing: generic, **deleted** and replaced by h12tiny calls.
-- `tls.rs` — Rustls client configuration, root store, client identity, insecure verifier:
-  generic, **deleted**; Smolith owns system trust, explicit CA roots (file and directory,
-  fail-closed), client identities, protocol selection, public-key pinning and the explicit
-  insecure opt-in.
+- `client.rs` — parses proxy/cookie/auth policy, builds one h12tiny request per HTTP hop,
+  runs Git's redirect, credential, retry and trace rules, and maps h12tiny errors to Git
+  messages. Connections, TLS, proxy CONNECT, timeouts, content decoding and interrupted
+  stream errors come from h12tiny.
+- `config.rs` — `http.*` and `http.<url>.*` parsing and URL-scoped matching, including
+  `pinnedPubKey` parsing into `h12tiny-tls-system::SpkiPin` values: Git policy, stays.
 - `cookies.rs` — cookie jar storage and matching; Git's `http.cookieFile`/`saveCookies`
-  policy stays in xgit. Whether the generic jar lives in Smolith is under discussion.
-- `url.rs` — URL parsing/joining: generic parts move to the `http` crate re-exported by
-  h12tiny; Git URL quoting and credential-in-URL handling stay in xgit.
-- `config.rs` — `http.*` and `http.<url>.*` parsing and URL-scoped matching: Git policy,
-  stays.
+  policy stays in xgit.
+- `url.rs` — URL parsing/joining and Git URL quoting: stays in xgit; requests use the
+  `http` crate re-exported by h12tiny.
 - `remote.rs` — `git-remote-http` helper command loop, discovery, v2 stateless-connect
   bridge, pkt-line checks: Git protocol, stays.
 - `trace.rs` — `GIT_TRACE_CURL`/`GIT_CURL_VERBOSE` output and redaction: Git format, stays
-  and hooks into the h12tiny request/response path.
+  and consumes the request/response headers of the h12tiny path.
 
-Gap list sent to the Smolith captain: proxy with HTTPS CONNECT and proxy auth; explicit CA
-file/directory loaders and PEM client identities that fail closed; libcurl-compatible
-`http.pinnedPubKey` (`sha256//<base64>` and public-key file); documented insecure
-(`sslVerify=false`) opt-in; transparent gzip/deflate response decoding; distinct interrupted
-stream error kinds with socket close on drop; optional generic cookie jar. xgit maps
-`http.sslVersion` to the tls-system protocol selection and refuses other values.
+Smolith owns system trust, explicit CA roots (file and directory, fail closed), PEM client
+identities, protocol selection, public-key pinning, the explicit insecure opt-in, proxy
+CONNECT with authentication, transparent gzip/deflate decoding and interrupted-stream
+kinds. Remaining xgit refusals: SOCKS and HTTPS proxies, `http.sslCipherList`, and
+password-protected client certificates. Note that `root_store_from_pem_directory` accepts
+strict PEM files only (no DER files in a CA directory).
 
 Negative controls required with the replacement: certificate validation failure (expired,
 wrong host, unknown CA); explicit CA file/directory trusts only its roots and fails closed
@@ -74,18 +73,22 @@ leaking the connection.
 ## Dependency pins and graph
 
 - Pins follow fleet releases: the workspace uses `laputa-rustix` (registry `mycrates`),
-  `laputa-rustls-graviola = "=0.4.0"`, `signal-hook`, `rustls`, `zlib-rs`, `lexopt` (once
-  added through Smolith crates the versions are pinned to the Smolith release).
+  `h12tiny-client-sync = "=0.11.0"` (features `tls`, `decode`),
+  `h12tiny-tls-system = "=0.11.0"`, `laputa-rustls-graviola = "=0.4.0"`, `rustls`,
+  `signal-hook`, `zlib-rs`, `lexopt` (once added through Smolith crates the versions are
+  pinned to the Smolith release).
 - `ring` appears in `Cargo.lock` only as an unresolved optional dependency of
   `rustls-webpki`; `cargo tree -p xgit-cli -i ring` is empty, so it is not compiled or
-  linked. On 2026-12-26 the same check was empty for `openssl-sys`, `curl-sys`,
-  `libz-sys`, `aws-lc-rs` and `native-tls`; the resolved graph for `xgit-cli` has 37
-  packages and its only TLS/crypto crates are `rustls`, `laputa-rustls-graviola` (and
-  the Graviola it wraps, `laputa-graviola`), `rustls-webpki`, `rustls-pki-types`,
-  `rustls-native-certs` (with `security-framework` on macOS), `rustls-pemfile`,
-  `webpki-roots`, `sha1-checked` (on RustCrypto `sha1`), `sha2` and `zlib-rs`. G6 repeats
-  this check on the resolved graph and on the built binaries (no prohibited crypto
-  provider symbols; Rustls with Graviola; collision-detecting SHA-1 retained).
+  linked. After the Smolith migration the same check is empty for `openssl-sys`,
+  `curl-sys`, `libz-sys`, `aws-lc-rs` and `native-tls`; the resolved graph for `xgit-cli`
+  has 60 packages and its HTTP/TLS path is `h12tiny-client-sync` and
+  `h12tiny-tls-system` over `rustls`, `laputa-rustls-graviola` (and the Graviola it wraps,
+  `laputa-graviola`), `rustls-webpki`, `rustls-pki-types`, `rustls-native-certs` (with
+  `security-framework` on macOS), `rustls-platform-verifier` and `http`, plus
+  `sha1-checked` (on RustCrypto `sha1`), `sha2` and `zlib-rs`. `rustls-pemfile` and
+  `webpki-roots` are no longer in the graph. G6 repeats this check on the resolved graph
+  and on the built binaries (no prohibited crypto provider symbols; Rustls with
+  Graviola; collision-detecting SHA-1 retained).
 - No new dependency is added for dogfooding alone: a migration lands when it replaces code
   or removes a maintenance burden and passes the compatibility evidence above.
 

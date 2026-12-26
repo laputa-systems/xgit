@@ -99,7 +99,7 @@ impl Trace {
         if !self.enabled() {
             return;
         }
-        self.dump_headers(b"<= Recv header", block, false);
+        self.dump_headers(b"<= Recv header", block, true);
     }
 
     fn dump_headers(&mut self, prefix: &[u8], block: &[u8], redact: bool) {
@@ -175,7 +175,9 @@ fn redact_header(line: &[u8]) -> Vec<u8> {
         out.extend_from_slice(b" <redacted>");
         return out;
     }
-    if let Some(rest) = starts_iprefix(line, b"Cookie:") {
+    if let Some(rest) = starts_iprefix(line, b"Cookie:")
+        .or_else(|| starts_iprefix(line, b"Set-Cookie:"))
+    {
         let space = rest.iter().take_while(|byte| byte.is_ascii_whitespace()).count();
         let prefix_len = line.len() - rest.len() + space;
         let mut out = line[..prefix_len].to_vec();
@@ -212,6 +214,7 @@ mod tests {
         assert_eq!(redact_header(b"Authorization: Basic abc=="), b"Authorization: Basic <redacted>");
         assert_eq!(redact_header(b"Proxy-Authorization: Basic abc"), b"Proxy-Authorization: Basic <redacted>");
         assert_eq!(redact_header(b"Cookie: Foo=1; Bar="), b"Cookie: Foo=<redacted>; Bar=<redacted>");
+        assert_eq!(redact_header(b"Set-Cookie: Foo=1; Path=/"), b"Set-Cookie: Foo=<redacted>; Path=<redacted>");
         assert_eq!(redact_header(b"Content-Type: a/b"), b"Content-Type: a/b");
     }
 }
