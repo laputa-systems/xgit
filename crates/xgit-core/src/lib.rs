@@ -6,6 +6,7 @@
 
 pub mod advice;
 pub mod bisect;
+pub mod bitmap;
 pub mod bloom;
 pub mod archive;
 pub mod branch;
@@ -57,6 +58,7 @@ pub mod merge_dir_rename;
 pub mod merge_ort;
 pub mod mailmap;
 pub mod merge_strategies;
+pub mod midx;
 pub mod name_rev;
 pub mod negotiator;
 pub mod notes;

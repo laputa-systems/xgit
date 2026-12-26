@@ -537,3 +537,11 @@ crates/xgit-core/src/notes/rewrite.rs	git	notes-utils.c notes.c	GPL-2.0-only
 crates/xgit-core/src/notes/merge.rs	git	notes-merge.c notes-merge.h	GPL-2.0-only
 crates/xgit-core/src/notes/tests.rs	git	notes.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only
+crates/xgit-cli/src/commands/multi_pack_index.rs	git	builtin/multi-pack-index.c	GPL-2.0-only
+crates/xgit-core/src/midx.rs	git	midx.c midx-write.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/midx/file.rs	git	midx.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/midx/verify.rs	git	midx.c	GPL-2.0-only
+crates/xgit-core/src/midx/write.rs	git	midx-write.c midx.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/bitmap.rs	git	pack-bitmap.c pack-bitmap-write.c ewah/	GPL-2.0-only
+crates/xgit-core/src/bitmap/ewah.rs	git	ewah/ewah_bitmap.c ewah/ewok_rlw.h ewah/ewah_io.c	GPL-2.0-only
+crates/xgit-core/src/bitmap/write.rs	git	pack-bitmap.c pack-bitmap-write.c	GPL-2.0-only
