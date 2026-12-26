@@ -16,6 +16,7 @@ mod check_ref_format;
 mod checkout_index;
 mod checkout_worker;
 mod cat_file;
+mod cherry;
 mod clean;
 mod column;
 mod config;
@@ -68,6 +69,7 @@ mod sparse_checkout;
 mod show_ref;
 mod stripspace;
 mod symbolic_ref;
+mod tag;
 mod update_index;
 mod update_ref;
 mod update_server_info;
@@ -96,6 +98,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
+    ("cherry", cherry::run),
     ("clean", clean::run),
     ("column", column::run),
     ("config", config::run),
@@ -149,6 +152,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
+    ("tag", tag::run),
     ("update-index", update_index::run),
     ("update-ref", update_ref::run),
     ("update-server-info", update_server_info::run),
