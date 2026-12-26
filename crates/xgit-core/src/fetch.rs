@@ -268,6 +268,7 @@ fn load_settings(config: &Config) -> Result<Settings> {
             _ => {}
         }
     }
+    crate::negotiator::algorithm(config)?;
     Ok(settings)
 }
 
