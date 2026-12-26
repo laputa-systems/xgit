@@ -422,6 +422,14 @@ crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_ours.rs	git	builtin/merge-ours.c	GPL-2.0-only
+crates/xgit-cli/src/commands/tag.rs	git	builtin/tag.c tag.c	GPL-2.0-only
+crates/xgit-core/src/tag.rs	git	builtin/tag.c tag.c	GPL-2.0-only
+crates/xgit-core/src/tag/create.rs	git	builtin/tag.c tag.c	GPL-2.0-only
+crates/xgit-core/src/tag/editor.rs	git	editor.c	GPL-2.0-only
+crates/xgit-core/src/tag/message.rs	git	builtin/tag.c strbuf.c	GPL-2.0-only
+crates/xgit-core/src/tag/sort.rs	git	versioncmp.c	GPL-2.0-only
+crates/xgit-core/src/tag/trailer.rs	git	trailer.c	GPL-2.0-only
+crates/xgit-cli/src/commands/cherry.rs	git	builtin/log.c diff.c patch-ids.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_one_file.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
 crates/xgit-core/src/merge_strategies.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
 crates/xgit-cli/src/commands/update_server_info.rs	git	builtin/update-server-info.c	GPL-2.0-only
