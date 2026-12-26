@@ -430,18 +430,23 @@ fn paths_that_could_reach_the_git_directory_are_refused() {
 
 #[test]
 fn settings_for_parts_that_are_missing_are_refused_and_the_others_are_honored() {
-    let refused = [
-        "[core]\nsplitIndex=true",
+    let refused = ["[core]\nsplitIndex=true"];
+    for text in refused {
+        let mut fixture = Fixture::new("index-refused", HashKind::Sha1);
+        fixture.configure(text);
+        assert!(matches!(policy(&fixture), Err(Error::Unsupported(_))), "{text}");
+    }
+    let accepted = [
         "[core]\nuntrackedCache=true",
         "[core]\nfsmonitor=true",
         "[core]\nfsmonitor=/a/hook",
         "[feature]\nmanyFiles=true",
         "[feature]\nmanyFiles=true\n[core]\nuntrackedCache=keep",
     ];
-    for text in refused {
-        let mut fixture = Fixture::new("index-refused", HashKind::Sha1);
+    for text in accepted {
+        let mut fixture = Fixture::new("index-accepted", HashKind::Sha1);
         fixture.configure(text);
-        assert!(matches!(policy(&fixture), Err(Error::Unsupported(_))), "{text}");
+        assert!(policy(&fixture).is_ok(), "{text}");
     }
     let default_version = |text: &str| {
         let mut fixture = Fixture::new("index-honored", HashKind::Sha1);
@@ -471,6 +476,15 @@ fn extensions_are_dropped_kept_or_refused_before_a_change() {
     let mut untracked = with(b"UNTR\0\0\0\x01x");
     assert_eq!(keeping.prepare(&mut untracked), Ok(()));
     assert!(!untracked.is_changed());
+    let mut fixture_monitored = Fixture::new("index-fsmonitor", hash);
+    fixture_monitored.configure("[core]\nfsmonitor=/a/hook");
+    let monitoring = policy(&fixture_monitored).unwrap();
+    let mut monitored = with(b"FSMN\0\0\0\x01x");
+    assert_eq!(monitoring.prepare(&mut monitored), Ok(()));
+    assert_eq!(
+        (monitored.extension(FSMONITOR), monitored.is_changed()),
+        (Some(&b"x"[..]), false)
+    );
     let added = untracked.add(entry("a", Stage::Merged, hash), ADD, &settings());
     assert!(matches!((added, untracked.remove(b"a")), (Err(Error::Unsupported(_)), Err(Error::Unsupported(_)))));
     let link = [&b"link\0\0\0\x14"[..], &[0; 20]].concat();
