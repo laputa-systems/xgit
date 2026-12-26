@@ -83,6 +83,7 @@ mod sparse_checkout;
 mod show_ref;
 mod status;
 mod stripspace;
+mod switch;
 mod symbolic_ref;
 mod tag;
 mod update_index;
@@ -183,6 +184,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-ref", show_ref::run),
     ("status", status::run),
     ("stripspace", stripspace::run),
+    ("switch", switch::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
     ("update-index", update_index::run),
