@@ -45,27 +45,40 @@ fn strip_newline(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
-fn read_head_file(dir: &Path) -> Option<Vec<u8>> {
-    let text = fs::read(dir.join("HEAD")).ok()?;
-    Some(strip_newline(&text).to_vec())
-}
-
-fn resolve_head_for(refs: &Refs, dir: &Path, raw: &[u8], hash: HashKind) -> Option<(Option<Vec<u8>>, Oid)> {
-    if let Some(target) = raw.strip_prefix(b"ref: ") {
-        let mut name = target.to_vec();
-        for _ in 0..5 {
-            match refs.read(&name) {
-                Ok(Some(Target::Symbolic(next))) => name = next,
-                Ok(Some(Target::Oid(oid))) => return Some((Some(name), oid)),
-                Ok(Some(Target::Broken)) | Err(_) => return None,
-                Ok(None) => return Some((Some(name), Oid::null(hash))),
+fn head_info(repository: &Repository, dir: &Path, hash: HashKind) -> (Option<Vec<u8>>, Oid, bool) {
+    let refs = match crate::worktree::worktree_refs(repository, dir) {
+        Ok(refs) => refs,
+        Err(_) => return (None, Oid::null(hash), false),
+    };
+    let mut name = b"HEAD".to_vec();
+    let mut is_symref = false;
+    for _ in 0..5 {
+        match refs.read(&name) {
+            Ok(Some(Target::Symbolic(next))) => {
+                if !crate::refname::check_refname_format(
+                    &next,
+                    crate::refname::RefNameOptions { allow_onelevel: true, refspec_pattern: false },
+                ) {
+                    return (None, Oid::null(hash), false);
+                }
+                is_symref = true;
+                name = next;
             }
+            Ok(Some(Target::Oid(oid))) => {
+                return if is_symref { (Some(name), oid, false) } else { (None, oid, true) };
+            }
+            Ok(Some(Target::Broken)) => return (None, Oid::null(hash), false),
+            Ok(None) => {
+                if is_symref {
+                    return (Some(name), Oid::null(hash), false);
+                }
+                let detached = name == b"HEAD";
+                return (None, Oid::null(hash), detached);
+            }
+            Err(_) => return (None, Oid::null(hash), false),
         }
-        let _ = dir;
-        return None;
     }
-    let oid = Oid::from_hex(hash, raw)?;
-    Some((None, oid))
+    (None, Oid::null(hash), false)
 }
 
 fn worktree_config_bare(worktree_config: &Path) -> bool {
@@ -90,7 +103,7 @@ fn canonical_or(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-pub(crate) fn read_worktrees(repository: &Repository, refs: &Refs) -> Result<Vec<Worktree>> {
+pub(crate) fn read_worktrees(repository: &Repository, _refs: &Refs) -> Result<Vec<Worktree>> {
     let hash = repository.format.hash;
     let common = &repository.common_dir;
     let current_git_dir = canonical_or(&repository.git_dir);
@@ -103,22 +116,10 @@ pub(crate) fn read_worktrees(repository: &Repository, refs: &Refs) -> Result<Vec
     let main_git_dir = common.clone();
     let is_current = canonical_or(&main_git_dir) == current_git_dir;
     let worktree_config = common.join("config.worktree");
-    let raw_main_head = read_head_file(common);
     let main_bare = repository.is_bare()
         || repository.config.flag("core.bare")? == Some(true)
         || (!is_current && worktree_config_bare(&worktree_config));
-    let (head_ref, head_oid) = match raw_main_head.as_deref() {
-        Some(raw) => {
-            let resolved = resolve_head_for(refs, common, raw, hash);
-            match resolved {
-                Some((Some(name), oid)) => (Some(name), oid),
-                Some((None, oid)) => (None, oid),
-                None => (None, Oid::null(hash)),
-            }
-        }
-        None => (None, Oid::null(hash)),
-    };
-    let main_detached = head_ref.is_none() && raw_main_head.as_deref().is_some_and(|raw| !raw.starts_with(b"ref: "));
+    let (head_ref, head_oid, main_detached) = head_info(repository, common, hash);
     entries.push(Worktree {
         path: main_path,
         git_dir: main_git_dir,
@@ -148,17 +149,7 @@ pub(crate) fn read_worktrees(repository: &Repository, refs: &Refs) -> Result<Vec
             {
                 path = path.parent().map(Path::to_path_buf).unwrap_or(path);
             }
-            let raw_head = read_head_file(&dir);
-            let (head_ref, head_oid) = match raw_head.as_deref() {
-                Some(raw) => match resolve_head_for(refs, &dir, raw, hash) {
-                    Some((Some(name), oid)) => (Some(name), oid),
-                    Some((None, oid)) => (None, oid),
-                    None => (None, Oid::null(hash)),
-                },
-                None => (None, Oid::null(hash)),
-            };
-            let detached = head_ref.is_none()
-                && raw_head.as_deref().is_some_and(|raw| !raw.starts_with(b"ref: "));
+            let (head_ref, head_oid, detached) = head_info(repository, &dir, hash);
             entries.push(Worktree {
                 path: path.as_os_str().as_bytes().to_vec(),
                 git_dir: dir,
@@ -238,21 +229,19 @@ pub(crate) fn checked_out(worktrees: &[Worktree]) -> Vec<CheckedOut> {
                 kind: CheckoutKind::Checkout,
             });
         }
-        if wt.detached {
-            if let Some(branch) = rebase_branch(wt) {
-                entries.push(CheckedOut {
-                    refname: [b"refs/heads/".as_slice(), &branch].concat(),
-                    path: wt.path.clone(),
-                    kind: CheckoutKind::Rebase,
-                });
-            }
-            if let Some(branch) = bisect_branch(wt) {
-                entries.push(CheckedOut {
-                    refname: [b"refs/heads/".as_slice(), &branch].concat(),
-                    path: wt.path.clone(),
-                    kind: CheckoutKind::Bisect,
-                });
-            }
+        if let Some(branch) = rebase_branch(wt) {
+            entries.push(CheckedOut {
+                refname: [b"refs/heads/".as_slice(), &branch].concat(),
+                path: wt.path.clone(),
+                kind: CheckoutKind::Rebase,
+            });
+        }
+        if let Some(branch) = bisect_branch(wt) {
+            entries.push(CheckedOut {
+                refname: [b"refs/heads/".as_slice(), &branch].concat(),
+                path: wt.path.clone(),
+                kind: CheckoutKind::Bisect,
+            });
         }
         for name in update_refs(&wt.git_dir) {
             entries.push(CheckedOut {
