@@ -90,9 +90,9 @@ pub struct Unresolved {
 /// A ref as a backend stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stored {
-    name: Vec<u8>,
-    target: Target,
-    peeled: Peeled,
+    pub(crate) name: Vec<u8>,
+    pub(crate) target: Target,
+    pub(crate) peeled: Peeled,
 }
 
 /// One way to store refs. Names passed in are valid full names.
@@ -100,6 +100,8 @@ pub(crate) trait Backend {
     fn read(&self, name: &[u8]) -> Result<Option<Target>>;
     /// Every ref below `refs/` whose name starts with `prefix`, sorted by name.
     fn list(&self, prefix: &[u8]) -> Result<Vec<Stored>>;
+    /// Every root ref such as `HEAD` or `ORIG_HEAD`, sorted by name.
+    fn list_root(&self) -> Result<Vec<Stored>>;
     fn read_log(&self, name: &[u8]) -> Result<Option<Reflog>>;
 
     /// Every name with a reflog, in the order of upstream.
@@ -299,6 +301,11 @@ impl Refs {
             found.push(reference);
         }
         Ok(found)
+    }
+
+    /// Every root ref such as `HEAD` or `ORIG_HEAD`, sorted by name.
+    pub(crate) fn list_root(&self) -> Result<Vec<Stored>> {
+        self.backend.list_root()
     }
 
     /// The object a listed ref leads to once tags are peeled, or `None` if it is not a tag.

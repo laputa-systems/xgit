@@ -51,6 +51,8 @@ pub struct ShowOptions {
     pub now: i64,
     /// The worktree prefix, ending in `/`, for pathspecs.
     pub prefix: Vec<u8>,
+    /// Show the reflogs of every ref that has one, as `git reflog --all` does.
+    pub all_refs: bool,
 }
 
 impl ShowOptions {
@@ -64,6 +66,7 @@ impl ShowOptions {
             pathspecs: Vec::new(),
             now,
             prefix: Vec::new(),
+            all_refs: false,
         }
     }
 }
@@ -224,11 +227,46 @@ pub fn show(
     options: &ShowOptions,
     argument: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    if options.all_refs {
+        let mut out = Vec::new();
+        let mut shown_total = 0usize;
+        let mut with_logs: Vec<Vec<u8>> = Vec::new();
+        for entry in context.refs.list_all(b"refs/")? {
+            if let Ok(reference) = entry
+                && context.refs.reflog(&reference.name)?.is_some_and(|log| !log.entries.is_empty())
+            {
+                with_logs.push(reference.name);
+            }
+        }
+        if context.refs.reflog(b"HEAD")?.is_some_and(|log| !log.entries.is_empty()) {
+            with_logs.push(b"HEAD".to_vec());
+        }
+        for name in with_logs {
+            let remaining = options.max_count.map(|limit| limit.saturating_sub(shown_total));
+            if remaining == Some(0) {
+                break;
+            }
+            let options = ShowOptions { max_count: remaining, ..options.clone() };
+            let (text, shown) = show_one(context, names, &options, Some(&name))?;
+            out.extend(text);
+            shown_total += shown;
+        }
+        return Ok(out);
+    }
+    Ok(show_one(context, names, options, argument)?.0)
+}
+
+fn show_one(
+    context: &ShowContext<'_>,
+    names: &ObjectNames<'_>,
+    options: &ShowOptions,
+    argument: Option<&[u8]>,
+) -> Result<(Vec<u8>, usize)> {
     resolve_argument(context.refs, names, argument)?;
     let text = argument.unwrap_or(b"HEAD");
     let split = walk::split_name(text, options.now);
     let log = walk::read_for_walk(context.refs, &split.branch)?;
-    let Some(start) = log.start(&split.selector) else { return Ok(Vec::new()) };
+    let Some(start) = log.start(&split.selector) else { return Ok((Vec::new(), 0)) };
     let pathspec = if options.pathspecs.is_empty() {
         None
     } else {
@@ -269,7 +307,7 @@ pub fn show(
             break;
         }
     }
-    Ok(out)
+    Ok((out, shown))
 }
 
 struct ShownEntry<'a> {

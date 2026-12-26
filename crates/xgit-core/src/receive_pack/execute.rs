@@ -1,0 +1,320 @@
+//! Executing the commands of a push: connectivity, hidden refs, the pre-receive hook, object
+//! migration and the ref updates. Ported from `execute_commands`, `set_connectivity_errors`
+//! and `run_receive_hook` of upstream `builtin/receive-pack.c`.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::Path;
+
+use crate::config::Config;
+use crate::environment::Environment;
+use crate::list_objects::{self, TraversalSink};
+use crate::object::ObjectKind;
+use crate::odb::Odb;
+use crate::oid::Oid;
+use crate::quarantine::Quarantine;
+use crate::refs::Refs;
+use crate::repository::Repository;
+use crate::revwalk::{RevCommit, Revision, RevOptions, UNINTERESTING};
+use crate::{Error, Result};
+
+use super::advertise::ref_is_hidden;
+use super::config::Settings;
+use super::run_hooks;
+use super::updates::{self, State};
+use super::wire::{self, Diagnostics, Sink};
+use super::{Client, Command};
+
+struct NullSink;
+
+impl TraversalSink for NullSink {
+    fn show_commit(&mut self, _commit: &RevCommit) -> Result<()> {
+        Ok(())
+    }
+
+    fn show_object(&mut self, _oid: Oid, _kind: ObjectKind, _path: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn show_edge(&mut self, _oid: Oid) -> Result<()> {
+        Ok(())
+    }
+
+    fn trace_skip_tree(&mut self, _path: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn traversal_error(diagnostics: &mut dyn std::io::Write, error: &Error) -> Result<()> {
+    let line = match error {
+        Error::Unsupported(text) => return Err(Error::Unsupported(text.clone())),
+        Error::Fatal(text) => wire::concat(&[b"fatal: ", text, b"\n"]),
+        Error::Failed { message, .. } => {
+            let mut line = message.clone();
+            if !line.ends_with(b"\n") {
+                line.push(b'\n');
+            }
+            line
+        }
+        Error::Usage { text, .. } => wire::concat(&[b"fatal: ", text, b"\n"]),
+        Error::Status(status) => format!("fatal: status {status}\n").into_bytes(),
+        Error::ClosedOutput => b"fatal: closed output\n".to_vec(),
+    };
+    wire::write_all(diagnostics, &line)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connectivity(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    config: &Config,
+    refs: &Refs,
+    odb: &Odb,
+    starts: &[Oid],
+    exclude_hidden: bool,
+    diagnostics: &mut dyn std::io::Write,
+) -> Result<bool> {
+    if starts.is_empty() {
+        return Ok(true);
+    }
+    for oid in starts {
+        if !odb.exists(oid).map_err(Error::from)? {
+            let line = wire::concat(&[b"fatal: bad object ", oid.to_string().as_bytes(), b"\n"]);
+            wire::write_all(diagnostics, &line)?;
+            return Ok(false);
+        }
+    }
+    let attempt = (|| -> Result<()> {
+        let mut revision = Revision::new(odb, repository, environment, directory, refs, config);
+        {
+            let options: &mut RevOptions = revision.options_mut();
+            options.tag_objects = true;
+            options.tree_objects = true;
+            options.blob_objects = true;
+        }
+        if exclude_hidden {
+            revision.add_exclude_hidden(b"receive")?;
+        }
+        revision.add_all_refs(UNINTERESTING)?;
+        revision.add_alternate_refs(UNINTERESTING)?;
+        for oid in starts {
+            let text = oid.to_string().into_bytes();
+            let _ = revision.add_revision_arg(&text, 0)?;
+        }
+        revision.prepare()?;
+        let _ = list_objects::traverse_commit_list_filtered(&mut revision, &mut NullSink, false)?;
+        Ok(())
+    })();
+    match attempt {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            traversal_error(diagnostics, &error)?;
+            Ok(false)
+        }
+    }
+}
+
+fn hook_stdin(commands: &[&Command]) -> Vec<u8> {
+    let mut text = Vec::new();
+    for command in commands {
+        text.extend_from_slice(command.old_oid.to_string().as_bytes());
+        text.push(b' ');
+        text.extend_from_slice(command.new_oid.to_string().as_bytes());
+        text.push(b' ');
+        text.extend_from_slice(&command.ref_name);
+        text.push(b'\n');
+    }
+    text
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_commands(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    config: &Config,
+    settings: &Settings,
+    refs: &Refs,
+    odb: &Odb,
+    commands: &mut [Command],
+    client: &Client,
+    push_options: &[Vec<u8>],
+    skip_connectivity_check: bool,
+    unpacker_error: bool,
+    quarantine: Option<&mut Quarantine<'_>>,
+    diag: &mut Diagnostics<'_>,
+) -> Result<()> {
+    if unpacker_error {
+        for command in commands.iter_mut() {
+            command.error_string = Some(b"unpacker error".to_vec());
+        }
+        return Ok(());
+    }
+    if !skip_connectivity_check {
+        let starts: Vec<Oid> = commands
+            .iter()
+            .filter(|command| !command.new_oid.is_null() && !command.skip_update)
+            .map(|command| command.new_oid)
+            .collect();
+        if !starts.is_empty() {
+            let connected = {
+                let mut sink = Sink {
+                    out: &mut *diag.out,
+                    err: &mut *diag.err,
+                    use_sideband: diag.use_sideband,
+                };
+                connectivity(
+                    repository, environment, directory, config, refs, odb, &starts, true, &mut sink,
+                )?
+            };
+            if !connected {
+                for command in commands.iter_mut() {
+                    let start = command.new_oid;
+                    if start.is_null() {
+                        continue;
+                    }
+                    let connected = connectivity(
+                        repository,
+                        environment,
+                        directory,
+                        config,
+                        refs,
+                        odb,
+                        &[start],
+                        false,
+                        &mut *diag.err,
+                    )?;
+                    if !connected {
+                        command.error_string = Some(b"missing necessary objects".to_vec());
+                    }
+                }
+            }
+        }
+    }
+    for command in commands.iter_mut() {
+        if command.error_string.is_some() {
+            continue;
+        }
+        let name = command.ref_name.as_slice();
+        if ref_is_hidden(name, name, &settings.hidden_refs) {
+            command.error_string = Some(if command.new_oid.is_null() {
+                b"deny deleting a hidden ref".to_vec()
+            } else {
+                b"deny updating a hidden ref".to_vec()
+            });
+        }
+    }
+    let hook_base = match quarantine.as_deref() {
+        Some(quarantine) => quarantine.environment().clone(),
+        None => environment.clone(),
+    };
+    let pre_environment = run_hooks::with_push_options(&hook_base, push_options);
+    let all: Vec<&Command> = commands.iter().collect();
+    let pre_stdin = hook_stdin(&all);
+    let status = run_hooks::run_hook(
+        repository,
+        config,
+        directory,
+        "pre-receive",
+        &[],
+        Some(&pre_stdin),
+        &pre_environment,
+        diag.err,
+    )?;
+    if status != 0 {
+        for command in commands.iter_mut() {
+            if command.error_string.is_none() {
+                command.error_string = Some(b"pre-receive hook declined".to_vec());
+            }
+        }
+        return Ok(());
+    }
+    if commands.iter().all(|command| command.error_string.is_some()) {
+        return Ok(());
+    }
+    if let Some(quarantine) = quarantine {
+        match quarantine.commit() {
+            Ok(()) => {
+                odb.look_for_new_packs().map_err(Error::from)?;
+                let _ = odb.notices().write_to(&mut *diag.err);
+            }
+            Err(Error::Unsupported(text)) => return Err(Error::Unsupported(text)),
+            Err(_) => {
+                let _ = odb.notices().write_to(&mut *diag.err);
+                for command in commands.iter_mut() {
+                    if command.error_string.is_none() {
+                        command.error_string =
+                            Some(b"unable to migrate objects to permanent storage".to_vec());
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    updates::check_aliased_updates(refs, odb, commands, diag)?;
+    let head_name = updates::head_name(refs)?;
+    let worktrees = updates::worktrees(repository, config)?;
+    let state = State {
+        repository,
+        environment,
+        directory,
+        config,
+        settings,
+        refs,
+        odb,
+        worktrees: &worktrees,
+        head_name: head_name.as_deref(),
+    };
+    if client.use_atomic {
+        updates::execute_atomic(&state, commands, diag)?;
+    } else {
+        updates::execute_non_atomic(&state, commands, diag)?;
+    }
+    Ok(())
+}
+
+pub(super) fn post_hooks(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    config: &Config,
+    commands: &[Command],
+    push_options: &[Vec<u8>],
+    diag: &mut Diagnostics<'_>,
+) -> Result<()> {
+    let valid: Vec<&Command> = commands
+        .iter()
+        .filter(|command| command.error_string.is_none() && !command.did_not_exist)
+        .collect();
+    if valid.is_empty() {
+        return Ok(());
+    }
+    let post_environment = run_hooks::with_push_options(environment, push_options);
+    let stdin = hook_stdin(&valid);
+    let _ = run_hooks::run_hook(
+        repository,
+        config,
+        directory,
+        "post-receive",
+        &[],
+        Some(&stdin),
+        &post_environment,
+        diag.err,
+    )?;
+    let arguments: Vec<OsString> = valid
+        .iter()
+        .map(|command| OsString::from_vec(command.ref_name.clone()))
+        .collect();
+    let _ = run_hooks::run_hook(
+        repository,
+        config,
+        directory,
+        "post-update",
+        &arguments,
+        None,
+        environment,
+        diag.err,
+    )?;
+    Ok(())
+}

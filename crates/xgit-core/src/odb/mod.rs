@@ -154,6 +154,8 @@ pub struct Odb {
     notices: Notices,
     /// Missing objects may be fetched from a promisor remote, which xgit cannot do yet.
     promised: bool,
+    /// Whether a missing object triggers that fetch. Upstream `fetch_if_missing`.
+    lazy_fetch: bool,
     transaction: RefCell<Option<transaction::Transaction>>,
 }
 
@@ -216,6 +218,7 @@ impl Odb {
             replacements,
             notices,
             promised,
+            lazy_fetch: promised,
             transaction,
         })
     }
@@ -223,6 +226,13 @@ impl Odb {
     /// The same database with every object as it is stored.
     pub fn without_replacements(self) -> Self {
         Self { replacements: Replacements::default(), ..self }
+    }
+
+    /// The same database without asking a promisor remote for missing objects. Upstream
+    /// `fetch_if_missing = 0`, which rev-list sets whenever --missing is given.
+    pub fn without_lazy_fetch(mut self) -> Self {
+        self.lazy_fetch = false;
+        self
     }
 
     pub fn hash(&self) -> HashKind {
@@ -602,7 +612,7 @@ impl Odb {
     }
 
     fn or_promised<T>(&self, oid: &Oid, found: Option<T>) -> ReadResult<Option<T>> {
-        if found.is_none() && self.promised && !oid.is_null() {
+        if found.is_none() && self.lazy_fetch && !oid.is_null() {
             let text = format!("fetching the missing object {oid} from a promisor remote");
             return Err(Error::unsupported(text).into());
         }

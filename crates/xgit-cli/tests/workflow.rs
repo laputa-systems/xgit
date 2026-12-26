@@ -276,3 +276,130 @@ fn fast_import_and_local_transport_run_natively() {
     assert!(fetched.contains(&head), "{fetched}");
     assert!(client.exists(&format!(".git/objects/{}/{}", &head[..2], &head[2..])) || client.exists(".git/objects/pack"), "fetch-pack wrote the objects");
 }
+
+/// History listing, ref listing, index comparison, content search, patch identification and
+/// three-way merge compose natively on one repository.
+#[test]
+fn history_listing_search_and_merge_run_natively() {
+    let workspace = Workspace::new("query");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha one\n");
+    repo.write("d/b.txt", "beta two\n");
+    repo.ok(&["update-index", "--add", "a.txt", "d/b.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first alpha"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.write("a.txt", "alpha two\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second alpha"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &second]);
+
+    let history = repo.ok(&["rev-list", "--all"]);
+    assert_eq!(history.lines().collect::<Vec<_>>(), vec![second.as_str(), first.as_str()]);
+
+    let refs = repo.ok(&["for-each-ref", "--format=%(refname) %(objectname:short)"]);
+    assert_eq!(refs.trim(), format!("refs/heads/main {}", &second[..7]));
+
+    assert_eq!(repo.ok(&["diff-index", "--cached", "HEAD"]), "");
+    let staged = repo.run(&["diff-index", "--cached", "HEAD"]);
+    assert!(staged.status.success());
+    repo.write("a.txt", "alpha three\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let changed = repo.run(&["diff-index", "--cached", "HEAD"]);
+    assert!(changed.status.success());
+    let raw = String::from_utf8(changed.stdout).unwrap();
+    assert!(raw.contains("a.txt"), "{raw}");
+    let quiet = repo.run(&["diff-index", "--cached", "--quiet", "HEAD"]);
+    assert_eq!(quiet.status.code(), Some(1));
+
+    let matches = repo.ok(&["grep", "-n", "alpha"]);
+    assert_eq!(matches.lines().collect::<Vec<_>>(), vec!["a.txt:1:alpha three"]);
+
+    let patch = repo.ok(&["diff-tree", "-p", &first, &second]);
+    let mut identify = repo.command_in(&repo.path, &["patch-id"]);
+    let mut child = identify.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    use std::io::Write as _;
+    child.stdin.as_mut().unwrap().write_all(patch.as_bytes()).unwrap();
+    let identified = child.wait_with_output().unwrap();
+    assert!(identified.status.success(), "{}", String::from_utf8_lossy(&identified.stderr));
+    let id = String::from_utf8(identified.stdout).unwrap();
+    let fields: Vec<&str> = id.split_whitespace().collect();
+    assert_eq!(fields.len(), 2, "{id}");
+    assert_eq!(fields[0].len(), 40);
+    assert_ne!(fields[0], "0".repeat(40));
+    assert_eq!(fields[1], "0".repeat(40));
+
+    repo.write("ours.txt", "a\nb\n");
+    repo.write("base.txt", "a\nc\n");
+    repo.write("theirs.txt", "a\nc\n");
+    let merged = repo.ok(&["merge-file", "-p", "ours.txt", "base.txt", "theirs.txt"]);
+    assert_eq!(merged, "a\nb\n");
+    repo.write("theirs.txt", "a\nd\n");
+    let conflict = repo.run(&["merge-file", "-p", "ours.txt", "base.txt", "theirs.txt"]);
+    assert_eq!(conflict.status.code(), Some(1));
+    let text = String::from_utf8(conflict.stdout).unwrap();
+    assert!(text.contains("<<<<<<<") && text.contains(">>>>>>>"), "{text}");
+}
+
+/// A clean three-way merge through merge-tree --write-tree produces a mergeable tree, and a
+/// conflicting one reports the conflicted path with a non-zero status, all natively.
+#[test]
+fn merge_tree_runs_natively() {
+    let workspace = Workspace::new("merge");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("shared.txt", "one\ntwo\nthree\n");
+    repo.ok(&["update-index", "--add", "shared.txt"]);
+    let base_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let base = repo.ok(&["commit-tree", &base_tree, "-m", "base"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &base]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    repo.write("shared.txt", "one\ntwo\nthree\nfour\n");
+    repo.ok(&["update-index", "--add", "shared.txt"]);
+    let left_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let left = repo.ok(&["commit-tree", &left_tree, "-p", &base, "-m", "left"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/left", &left]);
+
+    repo.ok(&["read-tree", &base_tree]);
+    repo.write("shared.txt", "zero\none\ntwo\nthree\n");
+    repo.ok(&["update-index", "--add", "shared.txt"]);
+    let right_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let right = repo.ok(&["commit-tree", &right_tree, "-p", &base, "-m", "right"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/right", &right]);
+
+    let merged = repo.ok(&["merge-tree", "--write-tree", "--no-messages", &left, &right]);
+    let tree = merged.lines().next().unwrap().trim().to_owned();
+    assert_eq!(tree.len(), 40);
+    let listing = repo.ok(&["ls-tree", "-r", &tree]);
+    assert!(listing.contains("shared.txt"), "{listing}");
+    assert_eq!(repo.ok(&["cat-file", "-p", &format!("{tree}:shared.txt")]), "zero\none\ntwo\nthree\nfour\n");
+
+    repo.ok(&["read-tree", &base_tree]);
+    repo.write("shared.txt", "one\nTWO-LEFT\nthree\n");
+    repo.ok(&["update-index", "--add", "shared.txt"]);
+    let left_conflict_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let left_conflict =
+        repo.ok(&["commit-tree", &left_conflict_tree, "-p", &base, "-m", "left conflict"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/left-conflict", &left_conflict]);
+
+    repo.ok(&["read-tree", &base_tree]);
+    repo.write("shared.txt", "one\nTWO-RIGHT\nthree\n");
+    repo.ok(&["update-index", "--add", "shared.txt"]);
+    let other_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let other = repo.ok(&["commit-tree", &other_tree, "-p", &base, "-m", "other"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/other", &other]);
+
+    let conflicted = repo.run(&["merge-tree", "--write-tree", &left_conflict, &other]);
+    assert_eq!(conflicted.status.code(), Some(1));
+    let output = String::from_utf8(conflicted.stdout).unwrap();
+    assert!(output.contains("CONFLICT"), "{output}");
+    assert!(output.contains("shared.txt"), "{output}");
+}
