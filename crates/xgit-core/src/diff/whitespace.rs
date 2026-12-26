@@ -306,3 +306,101 @@ pub fn blank_at_eof(data1: &[u8], data2: &[u8]) -> Option<usize> {
     let post = (at2 as isize - l2 as isize) + 1;
     (post > 0).then_some(post as usize)
 }
+
+/// Upstream `ws_check_emit`: writes `line` with whitespace errors highlighted, and returns
+/// the rules that matched. `set` colors ordinary text, `ws` the offending spaces.
+pub fn ws_check_emit(
+    line: &[u8],
+    ws_rule: u32,
+    out: &mut Vec<u8>,
+    set: &[u8],
+    reset: &[u8],
+    ws: &[u8],
+) -> u32 {
+    let mut result = 0u32;
+    let mut written = 0usize;
+    let mut trailing_whitespace: isize = -1;
+    let mut trailing_newline = false;
+    let mut trailing_carriage_return = false;
+    let mut len = line.len();
+    if len > 0 && line[len - 1] == b'\n' {
+        trailing_newline = true;
+        len -= 1;
+    }
+    if ws_rule & WS_CR_AT_EOL != 0 && len > 0 && line[len - 1] == b'\r' {
+        trailing_carriage_return = true;
+        len -= 1;
+    }
+    if ws_rule & WS_BLANK_AT_EOL != 0 {
+        let mut i = len as isize - 1;
+        while i >= 0 {
+            if is_space(line[i as usize]) {
+                trailing_whitespace = i;
+                result |= WS_BLANK_AT_EOL;
+            } else {
+                break;
+            }
+            i -= 1;
+        }
+    }
+    if trailing_whitespace == -1 {
+        trailing_whitespace = len as isize;
+    }
+    if !trailing_newline && ws_rule & WS_INCOMPLETE_LINE != 0 {
+        result |= WS_INCOMPLETE_LINE;
+    }
+    let mut i = 0usize;
+    while (i as isize) < trailing_whitespace {
+        if line[i] == b' ' {
+            i += 1;
+            continue;
+        }
+        if line[i] != b'\t' {
+            break;
+        }
+        if ws_rule & WS_SPACE_BEFORE_TAB != 0 && written < i {
+            result |= WS_SPACE_BEFORE_TAB;
+            out.extend_from_slice(ws);
+            out.extend_from_slice(&line[written..i]);
+            out.extend_from_slice(reset);
+            out.push(line[i]);
+        } else if ws_rule & WS_TAB_IN_INDENT != 0 {
+            result |= WS_TAB_IN_INDENT;
+            out.extend_from_slice(&line[written..i]);
+            out.extend_from_slice(ws);
+            out.push(line[i]);
+            out.extend_from_slice(reset);
+        } else {
+            out.extend_from_slice(&line[written..=i]);
+        }
+        written = i + 1;
+        i += 1;
+    }
+    if ws_rule & WS_INDENT_WITH_NON_TAB != 0
+        && i.saturating_sub(written) >= tab_width(ws_rule) as usize
+    {
+        result |= WS_INDENT_WITH_NON_TAB;
+        out.extend_from_slice(ws);
+        out.extend_from_slice(&line[written..i]);
+        out.extend_from_slice(reset);
+        written = i;
+    }
+    let trailing_whitespace = trailing_whitespace as usize;
+    if trailing_whitespace > written {
+        out.extend_from_slice(set);
+        out.extend_from_slice(&line[written..trailing_whitespace]);
+        out.extend_from_slice(reset);
+    }
+    if trailing_whitespace != len {
+        out.extend_from_slice(ws);
+        out.extend_from_slice(&line[trailing_whitespace..len]);
+        out.extend_from_slice(reset);
+    }
+    if trailing_carriage_return {
+        out.push(b'\r');
+    }
+    if trailing_newline {
+        out.push(b'\n');
+    }
+    result
+}

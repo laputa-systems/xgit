@@ -134,9 +134,6 @@ impl Settings {
         if shallow_update {
             return Err(Error::unsupported("receive.shallowUpdate in receive-pack"));
         }
-        if settings.deny_current_branch == DenyAction::UpdateInstead {
-            return Err(Error::unsupported("receive.denyCurrentBranch=updateInstead"));
-        }
         Ok(settings)
     }
 

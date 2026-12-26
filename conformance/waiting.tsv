@@ -16,7 +16,8 @@ t5000-tar-tree	91	coordinator	streaming odb reads for blobs above bigFileThresho
 t5003-archive-zip	83	upload-archive	the oracle's upload-archive deflates with system zlib, xgit with zlib-rs; matches once upload-archive serves it
 t5318-commit-graph	109	commit-graph	rev-parse and walkers do not read the commit graph, so GIT_COMMIT_GRAPH_PARANOIA has none to check
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
-t5500-fetch-pack	377-378	repack	377 needs fetch landing; 378 needs HTTP transport
+t5500-fetch-pack	378	fetch	378 needs HTTP transport
+t5400-send-pack	13	maintenance	receive-pack runs auto maintenance after receiving packs
 t1900-repo-info	17-19	repack	the test runs git repack -adb before repo info
 t6115-rev-list-du	1,11	repack	the test runs git repack -adb before rev-list --disk-usage
 t3500-cherry	5	coordinator	upstream cherry prefetches through a spawned `git fetch` child and the test asserts its trace2 child_start event; xgit prefetches in-process
@@ -24,6 +25,7 @@ t5616-partial-clone	15,17,20,23,35-36,45,49	fetch	fetching missing objects from 
 t5702-protocol-v2	37-89	fetch	fetching missing objects from the promisor remote
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58	status	the untracked cache
 t6135-pathspec-with-attrs	3,7-20,30-35	coordinator	pathspec :(attr:...) magic is not implemented
+t4216-log-bloom	131	coordinator	pathspec :(attr:...) magic is not implemented
 t7425-submodule-gitdir-path-extension	7,9	submodule--helper	extensions.submodulePathConfig
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36	fsmonitor--daemon	the file system monitor extension of the index
 t7527-builtin-fsmonitor	1-4,7-70	fsmonitor--daemon	the file system monitor

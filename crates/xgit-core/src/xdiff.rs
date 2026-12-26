@@ -3,6 +3,8 @@
 
 mod emit;
 mod engine;
+mod histogram;
+mod patience;
 
 /// Flags accepted by the xdiff engine, matching upstream `XDF_*`.
 pub const XDF_NEED_MINIMAL: u32 = 1 << 0;
@@ -90,11 +92,24 @@ pub(crate) struct Change {
 
 /// Runs the line diff and emits grouped hunks. Upstream `xdl_diff` plus `xdl_emit_diff`.
 pub fn diff(old: &[u8], new: &[u8], flags: u32, emit: &EmitOptions<'_>) -> Vec<Hunk> {
+    diff_ignoring(old, new, flags, emit, &[], &[])
+}
+
+/// Like [`diff`], and changes whose every line matches one of `ignore_regex` are ignorable, as
+/// `-I` asks. `anchors` are the lines `--anchored` pins for patience diff.
+pub fn diff_ignoring(
+    old: &[u8],
+    new: &[u8],
+    flags: u32,
+    emit: &EmitOptions<'_>,
+    ignore_regex: &[crate::regex::Regex],
+    anchors: &[Vec<u8>],
+) -> Vec<Hunk> {
     let (mut old, mut new) = (old, new);
     if emit.ctxlen == 0 && !emit.funccontext {
         trim_common_tail(&mut old, &mut new);
     }
-    let changes = engine::edit_script(old, new, flags);
+    let changes = engine::edit_script_ignoring(old, new, flags, ignore_regex, anchors);
     emit::hunks(old, new, changes, flags, emit)
 }
 

@@ -6,7 +6,7 @@ use crate::tree::Mode;
 use crate::{Error, Result};
 
 use super::{
-    FilePair, FileSpec, Ignores, Options, MAX_SCORE, STATUS_COPIED,
+    FilePair, FileSpec, Options, MAX_SCORE, STATUS_COPIED,
 };
 
 const S_IFMT: u16 = 0o170_000;
@@ -157,7 +157,7 @@ pub fn queue_addremove<'a>(
     oid: &Oid,
     path: Vec<u8>,
 ) -> Option<&'a mut FilePair> {
-    if is_gitlink(mode) && options.ignore_submodules != Ignores::None {
+    if is_gitlink(mode) && options.ignore_submodules {
         return None;
     }
     let addremove = if options.reverse {
@@ -198,7 +198,7 @@ pub fn queue_change<'a>(
     oid_b: &Oid,
     path: Vec<u8>,
 ) -> Option<&'a mut FilePair> {
-    if is_gitlink(mode_a) && is_gitlink(mode_b) && options.ignore_submodules != Ignores::None {
+    if is_gitlink(mode_a) && is_gitlink(mode_b) && options.ignore_submodules {
         return None;
     }
     let (mode_a, mode_b, oid_a, oid_b) = if options.reverse {
