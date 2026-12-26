@@ -320,6 +320,7 @@ crates/xgit-cli/src/commands/archive.rs	git	builtin/archive.c	GPL-2.0-only
 crates/xgit-core/src/archive/remote.rs	git	builtin/archive.c sideband.c connect.c transport.c	GPL-2.0-only
 crates/xgit-core/src/archive/http.rs	git	remote-curl.c http.c credential.c	GPL-2.0-only
 crates/xgit-cli/src/commands/diff_pairs.rs	git	builtin/diff-pairs.c	GPL-2.0-only
+crates/xgit-cli/src/commands/diff_files.rs	git	builtin/diff-files.c	GPL-2.0-only
 crates/xgit-cli/src/commands/diff_index.rs	git	builtin/diff-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/diff_tree.rs	git	builtin/diff-tree.c revision.c diff-lib.c log-tree.c pretty.c	GPL-2.0-only
 crates/xgit-core/src/diff.rs	git	diff.c ws.c tree-diff.c	GPL-2.0-only
@@ -409,6 +410,10 @@ crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_tree.rs	git	builtin/merge-tree.c	GPL-2.0-only
+crates/xgit-core/src/merge_ort.rs	git	merge-ort.c merge-ort.h	GPL-2.0-only
+crates/xgit-core/src/merge_ort/merge.rs	git	merge-ort.c merge-ll.c diffcore-rename.c xdiff-interface.c	GPL-2.0-only
+crates/xgit-core/src/merge_dir_rename.rs	git	merge-ort.c diffcore-rename.c	GPL-2.0-only
 crates/xgit-cli/src/commands/rerere.rs	git	builtin/rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere.rs	git	rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/cache.rs	git	rerere.c	GPL-2.0-only
