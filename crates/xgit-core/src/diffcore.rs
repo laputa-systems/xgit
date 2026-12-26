@@ -51,7 +51,10 @@ pub fn resolve_rename_copy(pairs: &mut [FilePair]) {
                     pair.status = STATUS_RENAMED;
                 }
             }
-        } else if pair.one.oid != pair.two.oid || pair.one.mode != pair.two.mode {
+        } else if pair.one.oid != pair.two.oid
+            || pair.one.mode != pair.two.mode
+            || pair.one.oid.is_null()
+        {
             pair.status = STATUS_MODIFIED;
         } else {
             pair.status = STATUS_UNKNOWN;

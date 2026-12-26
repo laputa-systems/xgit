@@ -122,6 +122,24 @@ fn parse_filter(options: &mut Options, arg: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Upstream `parse_ws_error_highlight`: comma separated `none`, `default`, `all`, `new`,
+/// `old` and `context`, in any order. `None` when a word is not one of them.
+pub fn parse_ws_error_highlight(text: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for word in text.split(|&byte| byte == b',') {
+        match word {
+            b"none" => value = 0,
+            b"default" => value = super::WSEH_NEW,
+            b"all" => value = super::WSEH_ALL,
+            b"new" => value |= super::WSEH_NEW,
+            b"old" => value |= super::WSEH_OLD,
+            b"context" => value |= super::WSEH_CONTEXT,
+            _ => return None,
+        }
+    }
+    Some(value)
+}
+
 /// Upstream `parse_dirstat_params`: applies comma separated parameters and returns the
 /// error lines it produced, each ending in a newline.
 pub fn parse_dirstat_params(options: &mut Options, params: &[u8]) -> Vec<u8> {
@@ -185,6 +203,23 @@ fn dirstat_or_die(options: &mut Options, errors: &[u8]) -> Result<()> {
         text.pop();
     }
     Err(Error::Fatal(text))
+}
+
+/// Upstream `diff_opt_ignore_regex`: compiles one extended regex with `REG_NEWLINE`.
+fn parse_ignore_regex(options: &mut Options, arg: &[u8]) -> Result<()> {
+    let flags = crate::regex::Flags { ignore_case: false, newline: true, utf8: false };
+    match crate::regex::Regex::compile(arg, crate::regex::Syntax::Extended, flags) {
+        Ok(regex) => {
+            options.ignore_regex.push(regex);
+            Ok(())
+        }
+        Err(_) => {
+            let mut text = b"error: invalid regex given to -I: '".to_vec();
+            text.extend_from_slice(arg);
+            text.extend_from_slice(b"'\n");
+            Err(Error::Usage { text, requested: false })
+        }
+    }
 }
 
 fn parse_unified(value: &[u8]) -> Result<usize> {
@@ -617,8 +652,11 @@ pub fn parse_long(
             return Ok(Some(consumed));
         }
         "output" => {
-            return Err(Error::unsupported("--output"));
+            let (val, consumed) = value_for(name, value, next)?;
+            options.output_file = Some(val.to_vec());
+            return Ok(Some(consumed));
         }
+        "ext-diff" => options.allow_external = !negated,
         "dirstat" | "cumulative" | "dirstat-by-file" => {
             if negated {
                 return Ok(None);
@@ -642,15 +680,67 @@ pub fn parse_long(
             }
             add_format(options, super::DIFF_FORMAT_DIRSTAT);
         }
-        "word-diff" | "word-diff-regex" | "color-words" | "color-moved" | "color-moved-ws" => {
+        "word-diff" => {
+            if negated {
+                return Ok(None);
+            }
+            match value {
+                Some(b"plain") => options.word_diff = super::WordDiff::Plain,
+                Some(b"color") => {
+                    options.color = true;
+                    options.word_diff = super::WordDiff::Color;
+                }
+                Some(b"porcelain") => options.word_diff = super::WordDiff::Porcelain,
+                Some(b"none") => options.word_diff = super::WordDiff::None,
+                Some(other) => {
+                    let mut text = b"error: bad --word-diff argument: ".to_vec();
+                    text.extend_from_slice(other);
+                    return Err(Error::Failed { message: text, status: 129 });
+                }
+                None => {
+                    if options.word_diff == super::WordDiff::None {
+                        options.word_diff = super::WordDiff::Plain;
+                    }
+                }
+            }
+        }
+        "word-diff-regex" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            if options.word_diff == super::WordDiff::None {
+                options.word_diff = super::WordDiff::Plain;
+            }
+            options.word_regex = Some(val.to_vec());
+            return Ok(Some(consumed));
+        }
+        "color-words" => {
+            if negated {
+                return Ok(None);
+            }
+            options.color = true;
+            options.word_diff = super::WordDiff::Color;
+            if let Some(value) = value {
+                options.word_regex = Some(value.to_vec());
+            }
+        }
+        "color-moved" | "color-moved-ws" => {
             return Err(Error::unsupported(format!("--{key}")));
         }
         "ws-error-highlight" => {
-            let (_, consumed) = value_for(name, value, next)?;
+            let (val, consumed) = value_for(name, value, next)?;
+            options.ws_error_highlight = parse_ws_error_highlight(val).ok_or_else(|| {
+                let mut text = b"error: unknown value after ws-error-highlight=".to_vec();
+                text.extend_from_slice(val);
+                Error::Failed { message: text, status: 129 }
+            })?;
             return Ok(Some(consumed));
         }
-        "ignore-matching-lines" | "output-indicator-new" | "output-indicator-old"
-        | "output-indicator-context" | "follow" | "ext-diff" => {
+        "ignore-matching-lines" => {
+            let (val, consumed) = value_for(name, value, next)?;
+            parse_ignore_regex(options, val)?;
+            return Ok(Some(consumed));
+        }
+        "output-indicator-new" | "output-indicator-old" | "output-indicator-context"
+        | "follow" => {
             return Err(Error::unsupported(format!("--{key}")));
         }
         "ita-invisible-in-index" | "ita-visible-in-index" => {}
@@ -780,7 +870,11 @@ pub fn parse_short(
             consumed(took_rest, took_next)
         }
         'O' => Err(Error::unsupported("-O/--orderfile")),
-        'I' => Err(Error::unsupported("-I/--ignore-matching-lines")),
+        'I' => {
+            let (value, took_rest, took_next) = required("-I", rest, next)?;
+            parse_ignore_regex(options, value)?;
+            consumed(took_rest, took_next)
+        }
         'X' => {
             let errors = parse_dirstat_params(options, rest);
             dirstat_or_die(options, &errors)?;
@@ -816,13 +910,8 @@ impl Options {
                 "options '--pickaxe-all' and '--find-object' cannot be used together, use '--pickaxe-all' with '-G' and '-S'",
             ));
         }
-        self.diff_from_contents = (self.xdl_flags & crate::xdiff::XDF_WHITESPACE_FLAGS) != 0;
-        if self.funccontext {
-            return Err(Error::unsupported("--function-context"));
-        }
-        if self.color {
-            return Err(Error::unsupported("diff color"));
-        }
+        self.diff_from_contents = (self.xdl_flags & crate::xdiff::XDF_WHITESPACE_FLAGS) != 0
+            || !self.ignore_regex.is_empty();
         if self.output_format
             & (DIFF_FORMAT_NAME | DIFF_FORMAT_NAME_STATUS | DIFF_FORMAT_CHECKDIFF | DIFF_FORMAT_NO_OUTPUT)
             != 0
@@ -868,6 +957,9 @@ impl Options {
             self.exit_with_status = true;
             self.detect_rename = 0;
             self.find_copies_harder = false;
+        }
+        if self.allow_external && self.exit_with_status {
+            self.diff_from_contents = true;
         }
         if self.relative_name {
             if let Some(prefix) = &self.prefix {

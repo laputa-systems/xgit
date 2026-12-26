@@ -17,6 +17,7 @@ use crate::environment::Environment;
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
 use crate::pathspec::Pathspec;
+use crate::repository::Repository;
 use crate::tree::Mode;
 use crate::{Error, Result};
 
@@ -137,6 +138,45 @@ impl FilePair {
     }
 }
 
+pub const SLOT_CONTEXT: usize = 0;
+pub const SLOT_METAINFO: usize = 1;
+pub const SLOT_FRAGINFO: usize = 2;
+pub const SLOT_OLD: usize = 3;
+pub const SLOT_NEW: usize = 4;
+pub const SLOT_COMMIT: usize = 5;
+pub const SLOT_WHITESPACE: usize = 6;
+pub const SLOT_FUNCINFO: usize = 7;
+
+/// Which kinds of hunk lines get whitespace errors highlighted. Upstream `WSEH_*`.
+pub const WSEH_NEW: u32 = 1 << 16;
+pub const WSEH_CONTEXT: u32 = 1 << 17;
+pub const WSEH_OLD: u32 = 1 << 18;
+pub const WSEH_ALL: u32 = WSEH_NEW | WSEH_CONTEXT | WSEH_OLD;
+
+pub const GIT_COLOR_RESET: &[u8] = b"\x1b[m";
+
+fn default_colors() -> [Vec<u8>; 8] {
+    [
+        Vec::new(),
+        b"\x1b[1m".to_vec(),
+        b"\x1b[36m".to_vec(),
+        b"\x1b[31m".to_vec(),
+        b"\x1b[32m".to_vec(),
+        b"\x1b[33m".to_vec(),
+        b"\x1b[41m".to_vec(),
+        Vec::new(),
+    ]
+}
+
+/// The config name of a diff color slot. Upstream `color_diff_slots`.
+fn color_slot(name: &[u8]) -> Option<usize> {
+    let names: [&[u8]; 8] = [b"context", b"meta", b"frag", b"old", b"new", b"commit", b"whitespace", b"func"];
+    if name.eq_ignore_ascii_case(b"plain") {
+        return Some(SLOT_CONTEXT);
+    }
+    names.iter().position(|slot| name.eq_ignore_ascii_case(slot))
+}
+
 /// What upstream puts in `struct diff_options` for the behavior this crate implements.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -206,6 +246,28 @@ pub struct Options {
     pub color: bool,
     pub ignore_driver_algorithm: bool,
     pub ws_error_highlight: u32,
+    /// `-I`: changes whose every line matches one of these regexes are ignored.
+    pub ignore_regex: Vec<crate::regex::Regex>,
+    /// The colors of each slot when `color` is set. Upstream `diff_colors`.
+    pub colors: [Vec<u8>; 8],
+    /// `--output-indicator-new`, `-old` and `-context`.
+    pub output_indicators: [u8; 3],
+    /// `--word-diff`: which word-diff style, if any.
+    pub word_diff: WordDiff,
+    /// `--word-diff-regex` or `--color-words=<regex>`.
+    pub word_regex: Option<Vec<u8>>,
+    /// `diff.wordRegex` from the configuration.
+    pub word_regex_config: Option<Vec<u8>>,
+    /// `diff.external`: the command that replaces the built-in diff output.
+    pub external_command: Option<Vec<u8>>,
+    /// `diff.trustExitCode`.
+    pub external_trust_exit_code: bool,
+    /// `--output`: where the diff is written instead of standard output.
+    pub output_file: Option<Vec<u8>>,
+    /// `GIT_DIFF_PATH_COUNTER`: set before each external diff command.
+    pub diff_path_counter: usize,
+    /// `GIT_DIFF_PATH_TOTAL`: the number of pairs being diffed.
+    pub diff_path_total: usize,
     pub dirstat_by_line: bool,
     pub dirstat_by_file: bool,
     pub dirstat_cumulative: bool,
@@ -218,8 +280,22 @@ pub struct Options {
     pub parallel_rename: bool,
     /// Blobs that have no object in the database, such as both sides of `--no-index`, by path.
     pub contents: std::collections::HashMap<Vec<u8>, std::rc::Rc<Vec<u8>>>,
+    /// The ids of those blobs for regular files. Raw output shows zeros until a patch fills
+    /// each side in; stdin and pipes have none. Upstream `diff_fill_oid_info`.
+    pub content_oids: std::collections::HashMap<Vec<u8>, Oid>,
+    /// What passes inside diffcore need to run textconv commands, when the caller supplies it.
+    pub runtime: Option<std::rc::Rc<Runtime>>,
     /// Warnings the configuration produced, for the caller to print once.
     pub pending_warnings: Vec<Vec<u8>>,
+}
+
+/// What `--word-diff` shows. Upstream `enum diff_words_type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordDiff {
+    None,
+    Color,
+    Plain,
+    Porcelain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,7 +391,18 @@ impl Default for Options {
             compact_summary: false,
             color: false,
             ignore_driver_algorithm: false,
-            ws_error_highlight: 0,
+            ws_error_highlight: WSEH_NEW,
+            ignore_regex: Vec::new(),
+            colors: default_colors(),
+            output_indicators: [b'+', b'-', b' '],
+            word_diff: WordDiff::None,
+            word_regex: None,
+            word_regex_config: None,
+            external_command: None,
+            external_trust_exit_code: false,
+            output_file: None,
+            diff_path_counter: 0,
+            diff_path_total: 0,
             dirstat_by_line: false,
             dirstat_by_file: false,
             dirstat_cumulative: false,
@@ -327,6 +414,8 @@ impl Default for Options {
             degraded_cc_to_c: false,
             parallel_rename: false,
             contents: std::collections::HashMap::new(),
+            content_oids: std::collections::HashMap::new(),
+            runtime: None,
             pending_warnings: Vec::new(),
         }
     }
@@ -337,9 +426,66 @@ impl Options {
         Self::default()
     }
 
-    /// Remembers content that has no blob in any object database, under its path.
-    pub fn remember_content(&mut self, path: &[u8], data: Vec<u8>) {
+    /// The escape of one color slot, or nothing when color is off.
+    pub fn slot(&self, slot: usize) -> &[u8] {
+        if self.color { &self.colors[slot] } else { b"" }
+    }
+
+    /// The escape that ends a colored run, or nothing when color is off.
+    pub fn reset(&self) -> &[u8] {
+        if self.color { GIT_COLOR_RESET } else { b"" }
+    }
+
+    /// Upstream `want_color` for the color settings already resolved to on or off.
+    pub fn want_color(&self) -> bool {
+        self.color
+    }
+
+    /// Carries the invocation's environment for `GIT_DIFF_OPTS` and textconv commands that
+    /// only need the environment.
+    pub fn set_environment(&mut self, environment: &Environment) {
+        self.runtime = Some(std::rc::Rc::new(Runtime {
+            environment: environment.clone(),
+            repository: None,
+            notices: crate::odb::Notices::default(),
+            userdiff: crate::userdiff::UserDiff::default(),
+        }));
+    }
+
+    /// Carries everything textconv commands in patch and pickaxe need.
+    pub fn set_runtime(
+        &mut self,
+        environment: &Environment,
+        repository: &Repository,
+        notices: &crate::odb::Notices,
+    ) -> Result<()> {
+        let userdiff = crate::userdiff::UserDiff::load(&repository.config)?;
+        self.runtime = Some(std::rc::Rc::new(Runtime {
+            environment: environment.clone(),
+            repository: Some(snapshot_repository(repository)),
+            notices: notices.clone(),
+            userdiff,
+        }));
+        Ok(())
+    }
+
+    pub fn environment(&self) -> Option<&Environment> {
+        self.runtime.as_deref().map(|runtime| &runtime.environment)
+    }
+
+    pub fn runtime(&self) -> Option<&Runtime> {
+        self.runtime.as_deref()
+    }
+
+    /// Remembers content that has no blob in any object database, under its path. `oid` is
+    /// its blob id when it has one, which patch output fills in.
+    pub fn remember_content(&mut self, path: &[u8], data: Vec<u8>, oid: Option<Oid>) {
         self.contents.insert(path.to_vec(), std::rc::Rc::new(data));
+        if let Some(oid) = oid {
+            self.content_oids.insert(path.to_vec(), oid);
+        } else {
+            self.content_oids.remove(path);
+        }
     }
 
     pub fn content_of(&self, path: &[u8]) -> Option<&[u8]> {
@@ -397,6 +543,41 @@ impl Options {
             } else {
                 self.xdl_flags &= !crate::xdiff::XDF_INDENT_HEURISTIC;
             }
+        }
+        if let Some(entry) = config.get("diff.color").or_else(|| config.get("color.diff")) {
+            self.color = crate::color::ColorBool::from_entry(entry)? == crate::color::ColorBool::Always;
+        }
+        for entry in config.entries() {
+            let Some(name) = entry
+                .key
+                .strip_prefix(b"diff.color.")
+                .or_else(|| entry.key.strip_prefix(b"color.diff."))
+            else {
+                continue;
+            };
+            let Some(slot) = color_slot(name) else { continue };
+            let value = entry.string()?;
+            self.colors[slot] = crate::color::parse(value).ok_or_else(|| {
+                Error::fatal(format!("invalid color value: {}", String::from_utf8_lossy(value)))
+            })?;
+        }
+        if let Some(value) = config.string("diff.external")? {
+            self.external_command = Some(value.to_vec());
+        }
+        if let Some(entry) = config.get("diff.trustexitcode") {
+            self.external_trust_exit_code = entry.flag()?;
+        }
+        if let Some(value) = config.string("diff.wordregex")? {
+            self.word_regex_config = Some(value.to_vec());
+        }
+        if let Some(entry) = config.get("diff.wserrorhighlight") {
+            let value = entry.string()?;
+            self.ws_error_highlight = options::parse_ws_error_highlight(value).ok_or_else(|| {
+                Error::fatal(format!(
+                    "unknown value for config 'diff.wserrorhighlight': {}",
+                    String::from_utf8_lossy(value)
+                ))
+            })?;
         }
         if let Some(entry) = config.get("diff.dirstat") {
             let errors = options::parse_dirstat_params(self, entry.string()?);
@@ -499,6 +680,29 @@ pub fn parse_rename_value(value: &[u8]) -> Result<u8> {
 }
 
 
+/// The parts of a repository that running a textconv command needs, copied so that the options
+/// can carry them without borrowing.
+#[derive(Debug)]
+pub struct Runtime {
+    pub environment: Environment,
+    pub repository: Option<Repository>,
+    pub notices: crate::odb::Notices,
+    pub userdiff: crate::userdiff::UserDiff,
+}
+
+/// A copy of a repository's paths, format and settings.
+pub fn snapshot_repository(repository: &Repository) -> Repository {
+    Repository {
+        git_dir: repository.git_dir.clone(),
+        common_dir: repository.common_dir.clone(),
+        work_tree: repository.work_tree.clone(),
+        worktree_config_is_bogus: repository.worktree_config_is_bogus,
+        format: repository.format.clone(),
+        config: repository.config.clone(),
+        setup: repository.setup.clone(),
+    }
+}
+
 /// The repository state a diff output needs beyond its options.
 pub struct DiffEnv<'a> {
     pub odb: &'a Odb,
@@ -597,6 +801,7 @@ pub fn flush(
                 out.extend_from_slice(&options.line_prefix);
                 out.push(options.line_termination);
             }
+            options.diff_path_total = pairs.len();
             let mut any = false;
             for pair in pairs {
                 if pair.status == STATUS_UNKNOWN {
@@ -614,6 +819,7 @@ pub fn flush(
             && options.exit_with_status
             && options.diff_from_contents
         {
+            options.diff_path_total = pairs.len();
             for pair in pairs {
                 if pair.status == STATUS_UNKNOWN {
                     continue;

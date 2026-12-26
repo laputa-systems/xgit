@@ -1,9 +1,12 @@
 //! Pickaxe filtering (`-S`, `-G`), ported from upstream `diffcore-pickaxe.c`.
 
+use crate::attributes::{Attributes, Direction, Sources};
+use crate::convert::Converter;
 use crate::diff::patch::side_bytes;
-use crate::diff::{FilePair, Options, PickaxeKind};
+use crate::diff::{FilePair, FileSpec, Options, PickaxeKind, Runtime};
 use crate::odb::Odb;
 use crate::regex::{Flags as RegexFlags, LineStart, Regex, Syntax};
+use crate::userdiff::Textconv;
 use crate::xdiff;
 use crate::{Error, Result};
 
@@ -107,6 +110,83 @@ fn diff_grep(
     Ok(false)
 }
 
+/// The attributes a pickaxe textconv needs, loaded from the runtime repository snapshot.
+fn pickaxe_attributes(runtime: &Runtime) -> Result<Option<Attributes>> {
+    let Some(repository) = &runtime.repository else { return Ok(None) };
+    let mut attributes = Attributes::load(
+        &runtime.environment,
+        &repository.config,
+        repository.work_tree.as_deref(),
+        Some(&repository.common_dir),
+    )?;
+    if repository.work_tree.is_none()
+        && !repository.config.flag("core.bare")?.unwrap_or(false)
+    {
+        attributes.set_direction(Direction::Index);
+    }
+    Ok(Some(attributes))
+}
+
+fn textconv_command(
+    runtime: Option<&Runtime>,
+    attributes: Option<&Attributes>,
+    sources: Sources<'_>,
+    spec: &FileSpec,
+) -> Result<Option<Vec<u8>>> {
+    let (Some(runtime), Some(attributes)) = (runtime, attributes) else { return Ok(None) };
+    if !spec.is_valid() || spec.mode & 0o170_000 != 0o100_000 {
+        return Ok(None);
+    }
+    runtime.userdiff.textconv_driver(attributes, sources, &spec.path, spec.mode)
+}
+
+fn side_is_binary(
+    runtime: Option<&Runtime>,
+    attributes: Option<&Attributes>,
+    sources: Sources<'_>,
+    spec: &FileSpec,
+    data: &[u8],
+) -> Result<bool> {
+    if !spec.is_valid() {
+        return Ok(false);
+    }
+    let configured = match (runtime, attributes) {
+        (Some(runtime), Some(attributes)) => {
+            runtime.userdiff.load_driver(attributes, sources, &spec.path, spec.mode)?.binary
+        }
+        _ => None,
+    };
+    Ok(configured.unwrap_or_else(|| xdiff::is_binary(data)))
+}
+
+fn fill_textconv(
+    runtime: Option<&Runtime>,
+    attributes: Option<&Attributes>,
+    sources: Sources<'_>,
+    spec: &FileSpec,
+    data: Vec<u8>,
+    command: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let Some(command) = command else { return Ok(data) };
+    let Some(runtime) = runtime else { return Ok(data) };
+    let Some(attributes) = attributes else { return Ok(data) };
+    let Some(repository) = &runtime.repository else { return Ok(data) };
+    let converter = Converter::load(
+        &runtime.environment,
+        &repository.config,
+        Some(repository),
+        &runtime.notices,
+    )?;
+    let context = Textconv {
+        attributes,
+        sources,
+        environment: &runtime.environment,
+        converter: &converter,
+        notices: &runtime.notices,
+    };
+    runtime.userdiff.run_command(&context, command, &spec.path, spec.oid, &data)
+}
+
 fn pickaxe_match(options: &Options, pair: &FilePair, odb: &Odb, regex: Option<&Regex>) -> Result<bool> {
     if !pair.one.is_valid() && !pair.two.is_valid() {
         return Ok(false);
@@ -117,17 +197,48 @@ fn pickaxe_match(options: &Options, pair: &FilePair, odb: &Odb, regex: Option<&R
     }
     let Some(pickaxe) = &options.pickaxe else { return Ok(false) };
     let is_grep = pickaxe.kind == PickaxeKind::Regex;
+    let runtime = if options.allow_textconv { options.runtime() } else { None };
+    let attributes = match runtime {
+        Some(runtime) => pickaxe_attributes(runtime)?,
+        None => None,
+    };
+    let sources = Sources {
+        repository: runtime.and_then(|runtime| runtime.repository.as_ref()),
+        odb: Some(odb),
+        index: None,
+    };
+    let textconv_one = textconv_command(runtime, attributes.as_ref(), sources, &pair.one)?;
+    let textconv_two = textconv_command(runtime, attributes.as_ref(), sources, &pair.two)?;
+    if textconv_one == textconv_two && crate::diffcore::diff_unmodified_pair(pair) {
+        return Ok(false);
+    }
+    let mut raw1 = if pair.one.is_valid() { side_bytes(options, odb, &pair.one)? } else { Vec::new() };
+    let mut raw2 = if pair.two.is_valid() { side_bytes(options, odb, &pair.two)? } else { Vec::new() };
     if is_grep && !options.text {
-        let one_binary = pair.one.is_valid()
-            && xdiff::is_binary(&side_bytes(options, odb, &pair.one).unwrap_or_default());
-        let two_binary = pair.two.is_valid()
-            && xdiff::is_binary(&side_bytes(options, odb, &pair.two).unwrap_or_default());
+        let one_binary = textconv_one.is_none()
+            && side_is_binary(runtime, attributes.as_ref(), sources, &pair.one, &raw1)?;
+        let two_binary = textconv_two.is_none()
+            && side_is_binary(runtime, attributes.as_ref(), sources, &pair.two, &raw2)?;
         if one_binary || two_binary {
             return Ok(false);
         }
     }
-    let data1 = if pair.one.is_valid() { side_bytes(options, odb, &pair.one)? } else { Vec::new() };
-    let data2 = if pair.two.is_valid() { side_bytes(options, odb, &pair.two)? } else { Vec::new() };
+    let data1 = fill_textconv(
+        runtime,
+        attributes.as_ref(),
+        sources,
+        &pair.one,
+        std::mem::take(&mut raw1),
+        textconv_one.as_deref(),
+    )?;
+    let data2 = fill_textconv(
+        runtime,
+        attributes.as_ref(),
+        sources,
+        &pair.two,
+        std::mem::take(&mut raw2),
+        textconv_two.as_deref(),
+    )?;
     if is_grep {
         let Some(regex) = regex else { return Ok(false) };
         diff_grep(options, &data1, &data2, regex)

@@ -181,12 +181,16 @@ impl Walk<'_, '_> {
                 }
             }
         };
-        self.options.remember_content(&name, data.clone());
         let oid = match side.special {
             Special::None => object::hash_object(self.hash, ObjectKind::Blob, &data)?,
             Special::Stdin | Special::Pipe => Oid::null(self.hash),
         };
-        Ok(FileSpec::present(name, canonical, oid))
+        self.options
+            .remember_content(&name, data, (side.special == Special::None).then_some(oid));
+        let _ = oid;
+        let mut spec = FileSpec::present(name, canonical, Oid::null(self.hash));
+        spec.oid_valid = false;
+        Ok(spec)
     }
 
     fn could_not_access(&mut self, path: &[u8]) {
@@ -205,8 +209,16 @@ impl Walk<'_, '_> {
         self.pairs.push(pair);
     }
 
-    /// Upstream `queue_diff`: compare two sides, recursing into directories.
-    fn queue(&mut self, side1: Side, side2: Side, recursing: bool) -> Result<()> {
+    /// Upstream `queue_diff`: compare two sides, recursing into directories. `match1` and
+    /// `match2` are the paths from each compared root for pathspec matching.
+    fn queue(
+        &mut self,
+        side1: Side,
+        side2: Side,
+        recursing: bool,
+        match1: &[u8],
+        match2: &[u8],
+    ) -> Result<()> {
         let mut side1 = side1;
         let mut side2 = side2;
         if side1.is_valid() && side2.is_valid() && side1.is_dir() != side2.is_dir() {
@@ -232,11 +244,11 @@ impl Walk<'_, '_> {
             return Ok(());
         }
         let entries1 = match side1.path.as_deref() {
-            Some(path) if side1.is_dir() => self.directory_contents(path),
+            Some(path) if side1.is_dir() => self.directory_contents(path, match1),
             _ => Vec::new(),
         };
         let entries2 = match side2.path.as_deref() {
-            Some(path) if side2.is_dir() => self.directory_contents(path),
+            Some(path) if side2.is_dir() => self.directory_contents(path, match2),
             _ => Vec::new(),
         };
         let mut buffer1 = side1.path.clone().unwrap_or_default();
@@ -277,7 +289,17 @@ impl Walk<'_, '_> {
             let _ = recursing;
             let s1 = self.side_for(n1.as_deref(), false);
             let s2 = self.side_for(n2.as_deref(), false);
-            self.queue(s1, s2, true)?;
+            let mut child1 = match1.to_vec();
+            if n1.is_some() {
+                child1.extend_from_slice(entries1.get(i1 - 1).map(Vec::as_slice).unwrap_or_default());
+                child1.push(b'/');
+            }
+            let mut child2 = match2.to_vec();
+            if n2.is_some() {
+                child2.extend_from_slice(entries2.get(i2 - 1).map(Vec::as_slice).unwrap_or_default());
+                child2.push(b'/');
+            }
+            self.queue(s1, s2, true, &child1, &child2)?;
             if self.failed {
                 return Ok(());
             }
@@ -296,8 +318,8 @@ impl Walk<'_, '_> {
     }
 
     /// Upstream `read_directory_contents`: the sorted names of a directory, filtered by the
-    /// pathspec when there is one.
-    fn directory_contents(&mut self, path: &[u8]) -> Vec<Vec<u8>> {
+    /// pathspec when there is one. `match_prefix` is the path of `path` from its compared root.
+    fn directory_contents(&mut self, path: &[u8], match_prefix: &[u8]) -> Vec<Vec<u8>> {
         let mut names = Vec::new();
         let directory = Path::new(OsStr::from_bytes(path));
         let read = match fs::read_dir(directory) {
@@ -310,10 +332,6 @@ impl Walk<'_, '_> {
                 return names;
             }
         };
-        let mut prefix = path.to_vec();
-        if !prefix.is_empty() && prefix.last() != Some(&b'/') {
-            prefix.push(b'/');
-        }
         for entry in read {
             let Ok(entry) = entry else { continue };
             let name = entry.file_name().as_bytes().to_vec();
@@ -321,7 +339,7 @@ impl Walk<'_, '_> {
                 continue;
             }
             if let Some(pathspec) = self.pathspec {
-                let mut full = prefix.clone();
+                let mut full = match_prefix.to_vec();
                 full.extend_from_slice(&name);
                 let is_dir = fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir());
                 if !pathspec.match_leading_pathspec(&full, 0, None, is_dir).is_matched() {
@@ -415,11 +433,11 @@ pub fn run(
         walk.could_not_access(&pair[0]);
     } else {
         let s2 = walk.side_for(Some(&pair[1]), true);
-        if !s2.is_valid() && pair[1] != b"/dev/null" && pair[1] != STDIN {
-            walk.could_not_access(&pair[1]);
-        } else {
-            walk.queue(s1, s2, false)?;
-        }
+            if !s2.is_valid() && pair[1] != b"/dev/null" && pair[1] != STDIN {
+                walk.could_not_access(&pair[1]);
+            } else {
+                walk.queue(s1, s2, false, &[], &[])?;
+            }
     }
     if walk.failed {
         return Ok(1);

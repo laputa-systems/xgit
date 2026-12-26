@@ -1061,7 +1061,12 @@ fn change_compact(xdf: &mut XdfFile, xdfo: &mut XdfFile, flags: u32) {
     }
 }
 
-fn build_script(file1: &XdfFile, file2: &XdfFile, flags: u32) -> Vec<Change> {
+fn build_script(
+    file1: &XdfFile,
+    file2: &XdfFile,
+    flags: u32,
+    ignore_regex: &[crate::regex::Regex],
+) -> Vec<Change> {
     let mut changes = Vec::new();
     let mut i1 = file1.recs.len() as isize;
     let mut i2 = file2.recs.len() as isize;
@@ -1087,6 +1092,17 @@ fn build_script(file1: &XdfFile, file2: &XdfFile, flags: u32) -> Vec<Change> {
             };
             change.ignore = blank(file1, change.i1, change.chg1)
                 && blank(file2, change.i2, change.chg2);
+            if !change.ignore && !ignore_regex.is_empty() {
+                let matches = |file: &XdfFile, start: usize, count: usize| {
+                    (start..start + count).all(|i| {
+                        ignore_regex
+                            .iter()
+                            .any(|regex| regex.is_match(&file.recs[i].line).unwrap_or(false))
+                    })
+                };
+                change.ignore = matches(file1, change.i1, change.chg1)
+                    && matches(file2, change.i2, change.chg2);
+            }
             changes.push(change);
         }
         i1 -= 1;
@@ -1096,9 +1112,14 @@ fn build_script(file1: &XdfFile, file2: &XdfFile, flags: u32) -> Vec<Change> {
     changes
 }
 
-pub(crate) fn edit_script(old: &[u8], new: &[u8], flags: u32) -> Vec<Change> {
+pub(crate) fn edit_script_ignoring(
+    old: &[u8],
+    new: &[u8],
+    flags: u32,
+    ignore_regex: &[crate::regex::Regex],
+) -> Vec<Change> {
     let (mut file1, mut file2) = do_diff(old, new, flags);
     change_compact(&mut file1, &mut file2, flags);
     change_compact(&mut file2, &mut file1, flags);
-    build_script(&file1, &file2, flags)
+    build_script(&file1, &file2, flags, ignore_regex)
 }

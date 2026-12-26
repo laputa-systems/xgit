@@ -22,6 +22,7 @@ use xgit_core::refs::Refs;
 use xgit_core::repository::{Format, RefFormat, Repository, SetupPaths};
 use xgit_core::tree::Mode;
 use xgit_core::{Error, Result};
+use std::io::Write as _;
 
 use crate::context::Context;
 
@@ -989,7 +990,7 @@ fn worktree_file_side(
         converter.convert_to_git(sources, path, raw, Storage::HashOnly)?
     };
     let oid = object::hash_object(odb.hash(), ObjectKind::Blob, &data)?;
-    options.remember_content(path, data);
+    options.remember_content(path, data, Some(oid));
     Ok((mode, oid))
 }
 
@@ -1006,11 +1007,23 @@ struct Run<'r> {
     ellipsis: bool,
 }
 
-fn flush_out(context: &mut Context<'_>, out: &mut Vec<u8>) -> Result<()> {
-    if !out.is_empty() {
-        context.write(out)?;
-        out.clear();
+fn flush_out(context: &mut Context<'_>, options: &DiffOptions, out: &mut Vec<u8>) -> Result<()> {
+    if out.is_empty() {
+        return Ok(());
     }
+    match &options.output_file {
+        Some(path) => {
+            let path = Path::new(OsStr::from_bytes(path));
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .map_err(|error| Error::io("cannot open", path, &error))?;
+            file.write_all(out)
+                .map_err(|error| Error::io("cannot write", path, &error))?;
+        }
+        None => context.write(out)?,
+    }
+    out.clear();
     Ok(())
 }
 
@@ -1033,6 +1046,13 @@ fn make_env<'e>(
 }
 
 impl Run<'_> {
+    /// Writes whatever was produced before an error, as upstream prints output before it dies.
+    fn finish(&mut self, context: &mut Context<'_>, out: &mut Vec<u8>, result: Result<()>) -> Result<()> {
+        let flushed = flush_out(context, &self.cli.diff, out);
+        result?;
+        flushed
+    }
+
     fn diff_files(&mut self, context: &mut Context<'_>, out: &mut Vec<u8>) -> Result<()> {
         let mut unmerged_stage = 2i64;
         for word in &self.cli.leftover {
@@ -1066,7 +1086,7 @@ impl Run<'_> {
             dense_combined: self.cli.dense_combined(),
             combined_all_paths: self.cli.combined_all_paths,
         };
-        diff_lib::run_diff_files(
+        let result = diff_lib::run_diff_files(
             self.repository,
             self.environment,
             self.odb,
@@ -1075,8 +1095,8 @@ impl Run<'_> {
             &mut self.cli.diff,
             &env,
             out,
-        )?;
-        flush_out(context, out)
+        );
+        self.finish(context, out, result)
     }
 
     fn diff_index(&mut self, context: &mut Context<'_>, ent: &Ent, out: &mut Vec<u8>) -> Result<()> {
@@ -1115,7 +1135,7 @@ impl Run<'_> {
             ita_invisible_in_index: true,
             combine_merges: false,
         };
-        diff_lib::run_diff_index(
+        let result = diff_lib::run_diff_index(
             self.repository,
             self.environment,
             self.odb,
@@ -1126,8 +1146,8 @@ impl Run<'_> {
             &mut self.cli.diff,
             &env,
             out,
-        )?;
-        flush_out(context, out)
+        );
+        self.finish(context, out, result)
     }
 
     fn tree(&mut self, context: &mut Context<'_>, old: Option<Oid>, new: Oid, out: &mut Vec<u8>) -> Result<()> {
@@ -1139,18 +1159,20 @@ impl Run<'_> {
         let env = make_env(self.repository, self.odb, Some(&attributes), None, self.quote_path, self.ellipsis);
         self.cli.diff.set_mnemonic_prefix(b"a/", b"b/");
         let mut pairs = Vec::new();
-        diff::diff_trees(
-            self.odb,
-            &mut pairs,
-            old,
-            Some(new),
-            b"",
-            &mut self.cli.diff,
-            self.max_depth,
-        )?;
-        diffcore::standard(&mut self.cli.diff, &mut pairs, self.odb)?;
-        diff::flush(&mut self.cli.diff, &pairs, &env, out)?;
-        flush_out(context, out)
+        let result = (|| -> Result<()> {
+            diff::diff_trees(
+                self.odb,
+                &mut pairs,
+                old,
+                Some(new),
+                b"",
+                &mut self.cli.diff,
+                self.max_depth,
+            )?;
+            diffcore::standard(&mut self.cli.diff, &mut pairs, self.odb)?;
+            diff::flush(&mut self.cli.diff, &pairs, &env, out)
+        })();
+        self.finish(context, out, result)
     }
 
     fn diff_tree(&mut self, context: &mut Context<'_>, ent0: &Ent, ent1: &Ent, out: &mut Vec<u8>) -> Result<()> {
@@ -1203,14 +1225,14 @@ impl Run<'_> {
             combined_all_paths: self.cli.combined_all_paths,
             max_depth: self.max_depth,
         };
-        xgit_core::combined_diff::tree_combined(
+        let result = xgit_core::combined_diff::tree_combined(
             self.odb,
             &request,
             &mut self.cli.diff,
             &env,
             out,
-        )?;
-        flush_out(context, out)
+        );
+        self.finish(context, out, result)
     }
 
     fn stuff_change(
@@ -1260,9 +1282,11 @@ impl Run<'_> {
         let mut pairs = vec![diff::FilePair::new(one, two)];
         let attributes = load_attributes(self.environment, self.repository, false)?;
         let env = make_env(self.repository, self.odb, Some(&attributes), None, self.quote_path, self.ellipsis);
-        diffcore::standard(&mut self.cli.diff, &mut pairs, self.odb)?;
-        diff::flush(&mut self.cli.diff, &pairs, &env, out)?;
-        flush_out(context, out)
+        let result = (|| -> Result<()> {
+            diffcore::standard(&mut self.cli.diff, &mut pairs, self.odb)?;
+            diff::flush(&mut self.cli.diff, &pairs, &env, out)
+        })();
+        self.finish(context, out, result)
     }
 
     fn diff_blobs(&mut self, context: &mut Context<'_>, blobs: &[BlobArg], out: &mut Vec<u8>) -> Result<()> {
@@ -1496,6 +1520,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let result = if no_index != NoIndex::None {
         let hash = repository.format.hash;
         cli.diff.read_config(&repository.config, &environment)?;
+        cli.diff.set_runtime(&environment, &repository, odb.notices())?;
         for warning in cli.diff.pending_warnings.clone() {
             odb.notices().warning(warning);
         }
@@ -1532,13 +1557,25 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             implicit: no_index == NoIndex::Implicit,
         };
         let status = xgit_core::diff_noindex::run(request, &env, &mut out);
-        if let Ok(status) = &status {
-            if !out.is_empty() {
-                context.write(&out)?;
+        let flushed = if let Some(path) = &cli.diff.output_file {
+            let path = Path::new(OsStr::from_bytes(path));
+            let previous = std::fs::read(path).unwrap_or_default();
+            let mut file = std::fs::File::create(path)
+                .map_err(|error| Error::io("cannot open", path, &error))?;
+            let _ = previous;
+            file.write_all(&out)
+                .map_err(|error| Error::io("cannot write", path, &error))
+                .map(|_| ())
+        } else {
+            flush_out(context, &cli.diff, &mut out)
+        };
+        match status {
+            Ok(value) => {
+                flushed?;
+                Ok(value)
             }
-            let _ = status;
+            Err(error) => Err(error),
         }
-        status
     } else {
         run_in_repository(context, repository, refs, odb, cli, &words, &original_directory, &environment)
     };
@@ -1570,6 +1607,7 @@ fn run_in_repository(
     let directory = context.directory()?.to_owned();
     let names = ObjectNames::new(&repository, environment, &directory, &refs, &odb);
     cli.diff.read_config(&repository.config, environment)?;
+    cli.diff.set_runtime(environment, &repository, odb.notices())?;
     for warning in cli.diff.pending_warnings.clone() {
         odb.notices().warning(warning);
     }
@@ -1586,6 +1624,16 @@ fn run_in_repository(
         in_work_tree,
     };
     parse_arguments(&mut cli, words, &parse_context)?;
+    if let Some(raw) = cli.diff.output_file.take() {
+        let resolved = if raw.first() == Some(&b'/') {
+            raw
+        } else {
+            [prefix.as_slice(), raw.as_slice()].concat()
+        };
+        let path = Path::new(OsStr::from_bytes(&resolved));
+        std::fs::File::create(path).map_err(|error| Error::io("cannot open", path, &error))?;
+        cli.diff.output_file = Some(resolved);
+    }
     if cli.diff.output_format == 0 {
         cli.diff.output_format = diff::DIFF_FORMAT_PATCH;
     }
