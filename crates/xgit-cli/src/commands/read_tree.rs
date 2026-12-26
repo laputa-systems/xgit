@@ -356,6 +356,7 @@ fn read_tree(
         kind,
         super_prefix: options.super_prefix.clone(),
         recurse_submodules,
+        worktree_cow_commit: None,
     };
     index.clear_resolve_undo();
     unpack_trees(repository, &context.environment, odb, &mut index, &trees, &unpack_options, &settings)?;

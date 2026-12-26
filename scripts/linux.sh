@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs conform on Linux in a container, over this worktree's files as they are now.
+# Runs conform on Linux in a container, over this worktree's files as they are now, through
+# the fleet's ctrs Docker context.
 # Usage: linux.sh CONFORM-ARGUMENT...
 #   LINUX_CPUS  processors the container may use (default 6). Its script slots are its own,
 #               not the pool that macOS runs share, so leave room for those.
@@ -8,6 +9,8 @@
 # All state is in the volume xgit-linux-ARCH: the pinned sources, both oracle builds, Cargo's
 # home and one worktree per checkout. Score files for Linux are written back to conformance/.
 set -eu
+
+export DOCKER_CONTEXT=${DOCKER_CONTEXT:-ctrs}
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"

@@ -1,12 +1,9 @@
-//! Remotes, branch tracking and ref maps for `fetch`.
+//! Remotes, branch tracking, configuration and ref maps.
 //!
-//! Ported from upstream `remote.c`, `refspec.c`, `refs.c` and `branch.c`. The remote's URLs
-//! and configured refspecs come from the shared transport reader; this module adds the
-//! settings a fetch uses, branches, and the map from advertised refs to local refs.
+//! Ported from upstream `remote.c`, `refspec.c`, `refs.c` and `branch.c`.
 
-use std::os::unix::ffi::OsStrExt as _;
 
-use crate::config::{Pattern, WriteOptions, split_key, set_multivar};
+use crate::config::{Pattern, WriteOptions, rename_section, set_multivar};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::object_name::ObjectNames;
@@ -16,8 +13,12 @@ use crate::refs::{Refs, Target};
 use crate::refname::{RefNameOptions, check_refname_format};
 use crate::refspec::{self, Refspec, RefspecItem};
 use crate::repository::Repository;
-use crate::transport::{self, Remote as TransportRemote};
-use crate::{BREAKING_CHANGES, Error, Result};
+use crate::transport::Remote as TransportRemote;
+use crate::{Error, Result};
+
+mod config;
+pub mod builtin;
+pub use config::{BranchInfo, RebaseValue, branch_infos};
 
 /// Upstream `TAG_REFSPEC`.
 pub const TAG_REFSPEC: &[u8] = b"refs/tags/*:refs/tags/*";
@@ -31,12 +32,13 @@ pub enum FollowRemoteHead {
     Always,
 }
 
-/// A mutable list of fetch refspec items. The shared `Refspec` reads and matches; this owns
-/// the items so `fetch` can append and rewrite them.
+/// A mutable list of refspec items in one direction. The shared `Refspec` reads and matches;
+/// this owns the items so callers can append and rewrite them.
 #[derive(Clone, Debug)]
 pub struct RefList {
     pub hash: HashKind,
     pub items: Vec<RefspecItem>,
+    fetch: bool,
 }
 
 fn serialize_item(item: &RefspecItem) -> Vec<u8> {
@@ -62,11 +64,29 @@ fn serialize_item(item: &RefspecItem) -> Vec<u8> {
 
 impl RefList {
     pub fn new(hash: HashKind) -> Self {
-        Self { hash, items: Vec::new() }
+        Self { hash, items: Vec::new(), fetch: true }
+    }
+
+    pub fn new_push(hash: HashKind) -> Self {
+        Self { hash, items: Vec::new(), fetch: false }
     }
 
     pub fn from_refspec(rs: &Refspec, hash: HashKind) -> Self {
-        Self { hash, items: rs.items().to_vec() }
+        Self { hash, items: rs.items().to_vec(), fetch: rs.fetch }
+    }
+
+    pub fn is_push(&self) -> bool {
+        !self.fetch
+    }
+
+    /// Each item as written in configuration. Upstream keeps the original text; serializing
+    /// the parsed item gives the same text for every refspec that parses.
+    pub fn raw_items(&self) -> Vec<Vec<u8>> {
+        self.items.iter().map(serialize_item).collect()
+    }
+
+    pub fn raw(&self, index: usize) -> Vec<u8> {
+        serialize_item(&self.items[index])
     }
 
     pub fn is_empty(&self) -> bool {
@@ -78,7 +98,7 @@ impl RefList {
     }
 
     pub fn append(&mut self, spec: &[u8]) -> Result<()> {
-        let Some(item) = refspec::parse_refspec(spec, self.hash, true) else {
+        let Some(item) = refspec::parse_refspec(spec, self.hash, self.fetch) else {
             return Err(Error::fatal(message([
                 &"invalid refspec '" as _,
                 &spec as _,
@@ -94,7 +114,7 @@ impl RefList {
     }
 
     pub fn to_refspec(&self) -> Result<Refspec> {
-        let mut rs = Refspec::new_fetch(self.hash);
+        let mut rs = if self.fetch { Refspec::new_fetch(self.hash) } else { Refspec::new_push(self.hash) };
         for item in &self.items {
             rs.append(&serialize_item(item))?;
         }
@@ -220,7 +240,17 @@ impl FetchRef {
     }
 }
 
-/// A remote's settings, as `git fetch` reads them.
+/// Where a remote's settings came from. Upstream `enum { REMOTE_CONFIG, REMOTE_REMOTES,
+/// REMOTE_BRANCHES }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteOrigin {
+    Unset,
+    Config,
+    Remotes,
+    Branches,
+}
+
+/// A remote's settings. Upstream `struct remote`.
 #[derive(Clone, Debug)]
 pub struct Remote {
     pub name: Vec<u8>,
@@ -229,9 +259,13 @@ pub struct Remote {
     pub fetch: RefList,
     pub push: RefList,
     pub uploadpack: Option<Vec<u8>>,
+    pub receivepack: Option<Vec<u8>>,
     pub server_options: Vec<Vec<u8>>,
     pub negotiation_restrict: Vec<Vec<u8>>,
     pub negotiation_include: Vec<Vec<u8>>,
+    pub http_proxy: Option<Vec<u8>>,
+    pub http_proxy_authmethod: Option<Vec<u8>>,
+    pub foreign_vcs: Option<Vec<u8>>,
     /// -1 never fetch tags, 0 auto-follow, 1 always auto-follow, 2 always fetch tags.
     pub fetch_tags: i32,
     pub skip_default_update: bool,
@@ -240,7 +274,41 @@ pub struct Remote {
     pub prune_tags: Option<bool>,
     pub follow_remote_head: FollowRemoteHead,
     pub no_warn_branch: Option<Vec<u8>>,
+    /// Whether configuration or a legacy file gave this remote settings at all.
     pub configured: bool,
+    /// Whether the repository's own configuration or a legacy file defines it.
+    pub configured_in_repo: bool,
+    pub origin: RemoteOrigin,
+}
+
+impl Remote {
+    pub fn unset(name: &[u8], hash: HashKind) -> Self {
+        Self {
+            name: name.to_vec(),
+            url: Vec::new(),
+            pushurl: Vec::new(),
+            fetch: RefList::new(hash),
+            push: RefList::new_push(hash),
+            uploadpack: None,
+            receivepack: None,
+            server_options: Vec::new(),
+            negotiation_restrict: Vec::new(),
+            negotiation_include: Vec::new(),
+            http_proxy: None,
+            http_proxy_authmethod: None,
+            foreign_vcs: None,
+            fetch_tags: 0,
+            skip_default_update: false,
+            mirror: false,
+            prune: None,
+            prune_tags: None,
+            follow_remote_head: FollowRemoteHead::Unconfigured,
+            no_warn_branch: None,
+            configured: false,
+            configured_in_repo: false,
+            origin: RemoteOrigin::Unset,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -256,12 +324,9 @@ pub struct State {
     pub remotes: Vec<Vec<u8>>,
     pub branches: Vec<Branch>,
     pub current_branch: Option<Vec<u8>>,
-}
-
-fn remote_warning(err: &mut dyn std::io::Write, text: &[u8]) {
-    let _ = err.write_all(b"warning: ");
-    let _ = err.write_all(text);
-    let _ = err.write_all(b"\n");
+    configured: Vec<Remote>,
+    rewrites: Vec<config::Rewrite>,
+    push_rewrites: Vec<config::Rewrite>,
 }
 
 impl State {
@@ -270,50 +335,12 @@ impl State {
         repository: &Repository,
         err: &mut dyn std::io::Write,
     ) -> Result<Self> {
-        let _ = environment;
-        let refs = Refs::open(repository)?;
-        let current_branch = match refs.read(b"HEAD")? {
-            Some(Target::Symbolic(target)) => target.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec),
-            _ => None,
-        };
-        let mut state = Self { remotes: Vec::new(), branches: Vec::new(), current_branch };
-        for entry in repository.config.entries() {
-            let key = entry.key.as_slice();
-            if let Some((Some(name), sub)) = split_key(key, "branch") {
-                if name.is_empty() {
-                    continue;
-                }
-                let branch = state.branch_named(name);
-                if sub == b"remote" {
-                    branch.remote_name = Some(entry.string()?.to_vec());
-                } else if sub == b"pushremote" {
-                    branch.pushremote_name = Some(entry.string()?.to_vec());
-                } else if sub == b"merge" {
-                    let value = entry.string()?.to_vec();
-                    branch.merge.push(RefspecItem { src: Some(value), ..RefspecItem::default() });
-                }
-                continue;
-            }
-            if let Some((Some(name), _)) = split_key(key, "remote") {
-                if name.is_empty() {
-                    continue;
-                }
-                if name.first() == Some(&b'/') {
-                    remote_warning(
-                        err,
-                        &message([
-                            &"config remote shorthand cannot begin with '/': " as _,
-                            &name as _,
-                        ]),
-                    );
-                    continue;
-                }
-                if !state.remotes.iter().any(|remote| remote == name) {
-                    state.remotes.push(name.to_vec());
-                }
-            }
-        }
-        Ok(state)
+        config::load(environment, repository, err)
+    }
+
+    /// Every remote the configuration defines, in the order first seen.
+    pub fn configured_remotes(&self) -> &[Remote] {
+        &self.configured
     }
 
     fn branch_named(&mut self, name: &[u8]) -> &mut Branch {
@@ -336,124 +363,11 @@ impl State {
         &mut self,
         environment: &Environment,
         repository: &Repository,
-        hash: HashKind,
+        _hash: HashKind,
         name: Option<&[u8]>,
         err: &mut dyn std::io::Write,
     ) -> Result<Option<Remote>> {
-        let base = transport::remote_get(environment, &repository.config, Some(repository), hash, name)?;
-        let Some(base) = base else { return Ok(None) };
-        let configured = self.remotes.iter().any(|remote| remote == &base.name)
-            || legacy_nonbreaking_file(repository, &base.name);
-        Ok(Some(self.build_remote(repository, base, configured, hash, err)?))
-    }
-
-    fn build_remote(
-        &self,
-        repository: &Repository,
-        base: TransportRemote,
-        configured: bool,
-        hash: HashKind,
-        err: &mut dyn std::io::Write,
-    ) -> Result<Remote> {
-        let mut remote = Remote {
-            name: base.name.clone(),
-            url: base.url.clone(),
-            pushurl: base.pushurl.clone(),
-            fetch: RefList::from_refspec(&base.fetch, hash),
-            push: RefList::from_refspec(&base.push, hash),
-            uploadpack: base.uploadpack.clone(),
-            server_options: base.server_options.clone(),
-            negotiation_restrict: Vec::new(),
-            negotiation_include: Vec::new(),
-            fetch_tags: 0,
-            skip_default_update: false,
-            mirror: false,
-            prune: None,
-            prune_tags: None,
-            follow_remote_head: FollowRemoteHead::Unconfigured,
-            no_warn_branch: None,
-            configured,
-        };
-        if legacy_branches_autofollow(repository, &base.name) {
-            remote.fetch_tags = 1;
-        }
-        for entry in repository.config.entries() {
-            let Some((Some(name), sub)) = split_key(&entry.key, "remote") else { continue };
-            if name != base.name.as_slice() {
-                continue;
-            }
-            match sub {
-                b"mirror" => remote.mirror = entry.flag()?,
-                b"skipdefaultupdate" | b"skipfetchall" => remote.skip_default_update = entry.flag()?,
-                b"prune" => remote.prune = Some(entry.flag()?),
-                b"prunetags" => remote.prune_tags = Some(entry.flag()?),
-                b"tagopt" => {
-                    let Some(value) = entry.value.as_deref() else {
-                        remote_warning(err, &message([&"missing value for '" as _, &entry.key as _, &"'" as _]));
-                        continue;
-                    };
-                    if value == b"--no-tags" {
-                        remote.fetch_tags = -1;
-                    } else if value == b"--tags" {
-                        remote.fetch_tags = 2;
-                    }
-                }
-                b"serveroption" => {
-                    let value = entry.string()?;
-                    if value.is_empty() {
-                        remote.server_options.clear();
-                    } else {
-                        remote.server_options.push(value.to_vec());
-                    }
-                }
-                b"negotiationrestrict" => {
-                    let value = entry.string()?;
-                    if value.is_empty() {
-                        remote.negotiation_restrict.clear();
-                    } else {
-                        remote.negotiation_restrict.push(value.to_vec());
-                    }
-                }
-                b"negotiationinclude" => {
-                    let value = entry.string()?;
-                    if value.is_empty() {
-                        remote.negotiation_include.clear();
-                    } else {
-                        remote.negotiation_include.push(value.to_vec());
-                    }
-                }
-                b"followremotehead" => {
-                    let Some(value) = entry.value.as_deref() else {
-                        remote_warning(err, b"unrecognized followRemoteHEAD value '' ignored");
-                        continue;
-                    };
-                    let parsed = match value {
-                        b"never" => Some((FollowRemoteHead::Never, None)),
-                        b"create" => Some((FollowRemoteHead::Create, None)),
-                        b"warn" => Some((FollowRemoteHead::Warn, None)),
-                        b"always" => Some((FollowRemoteHead::Always, None)),
-                        _ => value
-                            .strip_prefix(b"warn-if-not-")
-                            .map(|rest| (FollowRemoteHead::Warn, Some(rest.to_vec()))),
-                    };
-                    if let Some((setting, no_warn)) = parsed {
-                        remote.follow_remote_head = setting;
-                        remote.no_warn_branch = no_warn;
-                    } else {
-                        remote_warning(
-                            err,
-                            &message([
-                                &"unrecognized followRemoteHEAD value '" as _,
-                                &value as _,
-                                &"' ignored" as _,
-                            ]),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(remote)
+        config::remote_get(self, environment, repository, name, err)
     }
 
     /// Upstream `branch_get`. `None`, `Some(b"")` or `Some(b"HEAD")` means the current branch.
@@ -516,25 +430,6 @@ impl State {
         }
         Ok(Some(branch))
     }
-}
-
-fn legacy_nonbreaking_file(repository: &Repository, name: &[u8]) -> bool {
-    if BREAKING_CHANGES {
-        return false;
-    }
-    let valid_nick = !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/');
-    if !valid_nick {
-        return false;
-    }
-    let path = |dir: &str| repository.git_dir.join(dir).join(std::ffi::OsStr::from_bytes(name));
-    path("remotes").is_file() || path("branches").is_file()
-}
-
-fn legacy_branches_autofollow(repository: &Repository, name: &[u8]) -> bool {
-    if BREAKING_CHANGES || name.is_empty() || name.contains(&b'/') {
-        return false;
-    }
-    repository.git_dir.join("branches").join(std::ffi::OsStr::from_bytes(name)).is_file()
 }
 
 /// Upstream `refname_match`: how well `abbrev` names `full`, higher is better, 0 no match.
@@ -813,16 +708,17 @@ fn config_file(repository: &Repository) -> std::path::PathBuf {
     repository.common_dir.join("config")
 }
 
-pub(crate) fn set_config(
+pub(crate) fn config_apply(
     environment: &Environment,
     repository: &Repository,
     key: &[u8],
     value: Option<&[u8]>,
     pattern: Pattern<'_>,
+    replace_all: bool,
 ) -> Result<()> {
     let options = WriteOptions::new(environment, &repository.config)?;
     let notices = crate::odb::Notices::default();
-    let change = crate::config::Change { key, value, pattern, comment: None, replace_all: false };
+    let change = crate::config::Change { key, value, pattern, comment: None, replace_all };
     set_multivar(
         &config_file(repository),
         std::path::Path::new("config"),
@@ -830,6 +726,71 @@ pub(crate) fn set_config(
         options,
         &notices,
     )
+}
+
+pub(crate) fn set_config(
+    environment: &Environment,
+    repository: &Repository,
+    key: &[u8],
+    value: Option<&[u8]>,
+    pattern: Pattern<'_>,
+) -> Result<()> {
+    config_apply(environment, repository, key, value, pattern, false)
+}
+
+pub(crate) fn config_rename_section(
+    environment: &Environment,
+    repository: &Repository,
+    old: &[u8],
+    new: Option<&[u8]>,
+) -> Result<usize> {
+    let options = WriteOptions::new(environment, &repository.config)?;
+    let notices = crate::odb::Notices::default();
+    rename_section(
+        &config_file(repository),
+        std::path::Path::new("config"),
+        old,
+        new,
+        options,
+        &notices,
+    )
+}
+
+/// Upstream `push_url_of_remote`.
+pub fn push_url_of_remote(remote: &Remote) -> &[Vec<u8>] {
+    if remote.pushurl.is_empty() { &remote.url } else { &remote.pushurl }
+}
+
+/// Upstream `remote_is_configured`.
+pub fn remote_is_configured(remote: Option<&Remote>, in_repo: bool) -> bool {
+    match remote {
+        None => false,
+        Some(remote) => if in_repo { remote.configured_in_repo } else { remote.origin != RemoteOrigin::Unset },
+    }
+}
+
+/// Upstream `valid_remote_name`.
+pub fn valid_remote_name(name: &[u8], hash: HashKind) -> bool {
+    let refspec = [&b"refs/heads/test:refs/remotes/"[..], name, b"/test"].concat();
+    refspec::valid_fetch_refspec(&refspec, hash)
+}
+
+/// Upstream `remote_find_tracking`.
+pub fn find_tracking(remote: &Remote, query: &mut RefspecItem) -> Result<bool> {
+    remote.fetch.find_match(query)
+}
+
+/// The transport settings of a configured remote.
+pub fn transport_of(remote: &Remote) -> Result<TransportRemote> {
+    Ok(TransportRemote {
+        name: remote.name.clone(),
+        url: remote.url.clone(),
+        pushurl: remote.pushurl.clone(),
+        uploadpack: remote.uploadpack.clone(),
+        server_options: remote.server_options.clone(),
+        fetch: remote.fetch.to_refspec()?,
+        push: remote.push.to_refspec()?,
+    })
 }
 
 fn should_setup_rebase(repository: &Repository, origin: Option<&[u8]>) -> Result<bool> {

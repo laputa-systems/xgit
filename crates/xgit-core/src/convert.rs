@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::attributes::{Attributes, Sources};
+use crate::attributes::{Attributes, Direction as AttributeDirection, Sources};
 use crate::config::Config;
 use crate::environment::Environment;
 use crate::error::message;
@@ -53,6 +53,16 @@ pub struct Converter {
     notices: Notices,
     /// Problems with attribute files, each reported once.
     warned: RefCell<BTreeSet<Vec<u8>>>,
+}
+
+/// What a checkout of a path asks of conversion, from the same attributes as `convert_attrs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckoutConversion {
+    /// A configured filter driver applies. Upstream `ca->drv`.
+    pub filter: bool,
+    /// Writing the blob to the worktree can change its bytes: `ident`, an encoding, or line
+    /// endings written as CRLF. Upstream `!no_checkout_conversion(ca)` without the driver.
+    pub rewrites: bool,
 }
 
 /// What a file gets.
@@ -197,6 +207,27 @@ impl Converter {
     /// --eol` prints them.
     pub fn convert_attr_ascii(&self, sources: Sources<'_>, path: &[u8]) -> Result<&'static str> {
         Ok(self.actions(sources, path)?.attr.ascii())
+    }
+
+    /// Upstream `git_attr_set_direction` for the attributes this converter reads.
+    pub fn set_direction(&mut self, direction: AttributeDirection) {
+        self.attributes.set_direction(direction);
+    }
+
+    /// The conversion attributes a checkout of `path` uses. Upstream `convert_attrs`.
+    pub fn checkout_conversion(&self, sources: Sources<'_>, path: &[u8]) -> Result<CheckoutConversion> {
+        let actions = self.actions(sources, path)?;
+        Ok(CheckoutConversion {
+            filter: actions.driver.is_some(),
+            rewrites: actions.ident
+                || actions.encoding.is_some()
+                || match actions.attr {
+                    EolAttr::Binary | EolAttr::TextLf | EolAttr::AutoLf => false,
+                    EolAttr::Auto | EolAttr::AutoCrlf | EolAttr::TextCrlf => true,
+                    EolAttr::Text => matches!(actions.line_endings, line_endings::Action::Text(line_endings::Eol::Crlf)),
+                    EolAttr::Undefined => matches!(actions.line_endings, line_endings::Action::Auto(line_endings::Eol::Crlf)),
+                },
+        })
     }
 
     /// Upstream `convert_attrs`.
