@@ -1487,11 +1487,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let out: &mut dyn Write = &mut **out;
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, environment, &directory, &refs)?;
+    let raw_args: Vec<Vec<u8>> = arguments.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+    let no_lazy_fetch = raw_args.iter().any(|arg| {
+        arg == b"--exclude-promisor-objects"
+            || arg.strip_prefix(b"--missing=").is_some_and(|value| value != b"error")
+    });
+    let odb = if no_lazy_fetch { odb.without_lazy_fetch() } else { odb };
     let config: &Config = &repository.config;
     let mut revision = Revision::new(&odb, &repository, environment, &directory, &refs, config);
     let mut options = OutputOptions::default();
-
-    let raw_args: Vec<Vec<u8>> = arguments.iter().map(|arg| arg.as_bytes().to_vec()).collect();
 
     for arg in &raw_args {
         if *arg == b"-z" {
