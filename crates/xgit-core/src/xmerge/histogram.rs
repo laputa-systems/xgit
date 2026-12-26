@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use super::compact::change_compact;
+use super::raw_engine;
 use super::script::{self, recmatch};
 use super::ScriptChange;
 use crate::xdiff;
@@ -293,16 +295,10 @@ fn classic_fallback(
 ) {
     let old_bytes: Vec<u8> = old_lines[start1..start1 + count1].concat();
     let new_bytes: Vec<u8> = new_lines[start2..start2 + count2].concat();
-    let changes =
-        script::classic_changes(&old_bytes, &new_bytes, flags & !xdiff::XDF_DIFF_ALGORITHM_MASK);
-    for change in changes {
-        for value in &mut changed1[start1 + change.i1..start1 + change.i1 + change.chg1] {
-            *value = true;
-        }
-        for value in &mut changed2[start2 + change.i2..start2 + change.i2 + change.chg2] {
-            *value = true;
-        }
-    }
+    let (first, second) =
+        raw_engine::changed_flags(&old_bytes, &new_bytes, flags & !xdiff::XDF_DIFF_ALGORITHM_MASK);
+    changed1[start1..start1 + count1].copy_from_slice(&first);
+    changed2[start2..start2 + count2].copy_from_slice(&second);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -429,5 +425,8 @@ pub(crate) fn changes(old: &[u8], new: &[u8], flags: u32) -> Vec<ScriptChange> {
         new_lines.len(),
         flags,
     );
+    change_compact(&old_lines, &mut changed1, &new_lines, &mut changed2, flags);
+    change_compact(&new_lines, &mut changed2, &old_lines, &mut changed1, flags);
     build_script(&changed1, &changed2)
 }
+

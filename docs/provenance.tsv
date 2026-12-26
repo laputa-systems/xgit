@@ -360,8 +360,10 @@ crates/xgit-core/src/show_branch/reflog.rs	git	builtin/show-branch.c refs.c pret
 crates/xgit-core/src/show_branch/render.rs	git	builtin/show-branch.c pretty.c color.c	GPL-2.0-only
 crates/xgit-core/src/show_branch/store.rs	git	builtin/show-branch.c commit.c pretty.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_file.rs	git	builtin/merge-file.c	GPL-2.0-only
-crates/xgit-core/src/xmerge.rs	git	xdiff/xmerge.c merge-ll.c xdiff-interface.c	GPL-2.0-only
+crates/xgit-core/src/xmerge.rs	git	xdiff/xmerge.c xdiff-interface.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/script.rs	git	xdiff/xutils.c xdiff/xdiffi.c xdiff/xprepare.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/merge.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
+crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
+crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only

@@ -1,7 +1,10 @@
 //! Three-way file merge and conflict rendering, ported from upstream Git
 //! `xdiff/xmerge.c` and the built-in low-level merge drivers in `merge-ll.c`.
 
+mod compact;
 mod histogram;
+#[allow(dead_code, reason = "shares the xdiff engine for raw changed flags")]
+mod raw_engine;
 mod merge;
 mod render;
 mod script;
@@ -183,4 +186,6 @@ mod tests {
         let conflicting = merge_with(b"a\nb\n", b"a\n\nb\n", b"a\n \nb\n", |_| {});
         assert_eq!(conflicting.conflicts, 1);
     }
+
+
 }
