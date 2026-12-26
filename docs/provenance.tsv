@@ -566,4 +566,12 @@ crates/xgit-core/src/upload_pack/pack.rs	git	upload-pack.c builtin/pack-objects.
 crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/update_worktree.rs	git	builtin/receive-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/restore.rs	git	builtin/checkout.c	GPL-2.0-only
-crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/http.rs	git	http.c remote-curl.c	GPL-2.0-only
+crates/xgit-core/src/http/client.rs	git	http.c remote-curl.c	GPL-2.0-only
+crates/xgit-core/src/http/config.rs	git	http.c	GPL-2.0-only
+crates/xgit-core/src/http/cookies.rs	git	http.c	GPL-2.0-only
+crates/xgit-core/src/http/remote.rs	git	remote-curl.c	GPL-2.0-only
+crates/xgit-core/src/http/tls.rs	git	http.c	GPL-2.0-only
+crates/xgit-core/src/http/trace.rs	git	http.c	GPL-2.0-only
+crates/xgit-core/src/http/url.rs	git	http.c	GPL-2.0-only
+crates/xgit-cli/src/commands/remote_http.rs	git	remote-curl.c	GPL-2.0-only
