@@ -1147,7 +1147,18 @@ pub(super) mod autostash {
                 if mode == Mode::GITLINK || mode.is_directory() {
                     continue;
                 }
-                let entry = Entry::new(path, Stage::Merged, mode, oid);
+                let entry = match worktree.lstat(&path) {
+                    Ok(meta) if !meta.is_dir() => {
+                        let seen_mode = worktree.mode(None, &meta);
+                        let seen_oid = worktree.hash_file(&index, &path, &meta, Storage::HashOnly)?;
+                        if seen_mode == mode && seen_oid == oid {
+                            worktree.entry(&path, mode, oid, &meta)
+                        } else {
+                            Entry::new(path, Stage::Merged, mode, oid)
+                        }
+                    }
+                    _ => Entry::new(path, Stage::Merged, mode, oid),
+                };
                 index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
             }
             ApplyResult::Clean
