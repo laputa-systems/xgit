@@ -56,6 +56,7 @@ mod rev_list;
 mod reflog;
 mod read_tree;
 mod replace;
+mod rerere;
 mod sh_i18n_envsubst;
 mod show_branch;
 mod show_index;
@@ -131,6 +132,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("read-tree", read_tree::run),
     ("reflog", reflog::run),
     ("replace", replace::run),
+    ("rerere", rerere::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
