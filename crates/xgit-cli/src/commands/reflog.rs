@@ -330,6 +330,7 @@ fn show_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8>
                     options.max_count = Some(parse_usize("max-count", &text)?);
                 }
                 b"--walk-reflogs" => {}
+                b"--all" => options.all_refs = true,
                 other => {
                     return Err(Error::unsupported(format!(
                         "reflog show option {}",
