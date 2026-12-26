@@ -1657,6 +1657,7 @@ mod tests {
             b"one\nTWO\nthree\nfour\n",
             b"a/f",
             b"b/f",
+            0,
             &mut out,
         )
         .unwrap();
