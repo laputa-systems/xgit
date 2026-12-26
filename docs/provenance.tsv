@@ -318,6 +318,7 @@ crates/xgit-core/src/archive/pretty.rs	git	pretty.c builtin/archive.c describe.c
 crates/xgit-core/src/archive/run_local.rs	git	archive.c	GPL-2.0-only
 crates/xgit-core/src/archive/tar.rs	git	archive-tar.c tar.h	GPL-2.0-only
 crates/xgit-core/src/archive/zip.rs	git	archive-zip.c xdiff-interface.c userdiff.c	GPL-2.0-only
+crates/xgit-core/src/archive/zip.rs	rawzip	src/writer.rs src/path.rs src/extra_fields.rs src/time.rs	MIT
 crates/xgit-cli/src/commands/archive.rs	git	builtin/archive.c	GPL-2.0-only
 crates/xgit-core/src/archive/remote.rs	git	builtin/archive.c sideband.c connect.c transport.c	GPL-2.0-only
 crates/xgit-core/src/archive/http.rs	git	remote-curl.c http.c credential.c	GPL-2.0-only
@@ -599,6 +600,15 @@ crates/xgit-core/src/cow/clone.rs	git-build	src/git-2.56.0/worktree-cow.c src/gi
 crates/xgit-core/src/cow/tests.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/cow.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/system.rs	git-build	src/git-2.56.0/worktree-cow.c	MIT
+crates/xgit-cli/src/commands/multi_pack_index.rs	git	builtin/multi-pack-index.c	GPL-2.0-only
+crates/xgit-core/src/midx.rs	git	midx.c midx-write.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/midx/file.rs	git	midx.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/midx/verify.rs	git	midx.c	GPL-2.0-only
+crates/xgit-core/src/midx/write.rs	git	midx-write.c midx.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/bitmap.rs	git	pack-bitmap.c pack-bitmap-write.c ewah/	GPL-2.0-only
+crates/xgit-core/src/bitmap/ewah.rs	git	ewah/ewah_bitmap.c ewah/ewok_rlw.h ewah/ewah_io.c	GPL-2.0-only
+crates/xgit-core/src/bitmap/write.rs	git	pack-bitmap.c pack-bitmap-write.c	GPL-2.0-only
+crates/xgit-core/src/cow.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/worktree.rs	git	worktree.c builtin/worktree.c	GPL-2.0-only
 crates/xgit-core/src/worktree/add.rs	git	worktree.c builtin/worktree.c branch.c checkout.c setup.c	GPL-2.0-only
 crates/xgit-core/src/worktree/display.rs	git	builtin/worktree.c quote.c utf8.c	GPL-2.0-only
@@ -647,6 +657,11 @@ crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/commands/shell.rs	git	shell.c	GPL-2.0-only
 crates/xgit-core/src/shell.rs	git	shell.c alias.c	GPL-2.0-only
 crates/xgit-core/src/shell/split.rs	git	alias.c	GPL-2.0-only
+crates/xgit-cli/src/commands/mv.rs	git	builtin/mv.c	GPL-2.0-only
+crates/xgit-core/src/mv.rs	git	builtin/mv.c	GPL-2.0-only
+crates/xgit-core/src/mv/plan.rs	git	builtin/mv.c	GPL-2.0-only
+crates/xgit-core/src/mv/check.rs	git	builtin/mv.c	GPL-2.0-only
+crates/xgit-core/src/mv/submodule.rs	git	builtin/mv.c submodule.c submodule-config.c dir.c setup.c	GPL-2.0-only
 crates/xgit-cli/src/commands/clone.rs	git	builtin/clone.c	GPL-2.0-only
 crates/xgit-core/src/clone.rs	git	builtin/clone.c	GPL-2.0-only
 crates/xgit-core/src/clone/checkout.rs	git	builtin/clone.c advice.c	GPL-2.0-only
@@ -667,3 +682,7 @@ crates/xgit-core/src/sequencer/commit.rs	git	sequencer.c builtin/commit.c	GPL-2.
 crates/xgit-core/src/sequencer/pick.rs	git	sequencer.c	GPL-2.0-only
 crates/xgit-core/src/sequencer/control.rs	git	sequencer.c	GPL-2.0-only
 crates/xgit-cli/src/commands/cherry_pick.rs	git	builtin/revert.c sequencer.c	GPL-2.0-only
+crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
+crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
+crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only
+crates/xgit-core/src/rm/tests.rs	original	-	GPL-2.0-only

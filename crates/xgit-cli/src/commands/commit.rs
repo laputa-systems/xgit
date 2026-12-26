@@ -2670,6 +2670,24 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 &real_path,
                 "repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover.",
             )?;
+            if let Ok(mut rerere_index) = Index::read_with_sparsity(
+                &repository,
+                &environment,
+                &odb,
+                &real_path,
+                FullIndex::NotRequired,
+            ) {
+                let mut err = io::stderr();
+                let _ = xgit_core::rerere::repo_rerere(
+                    &repository,
+                    &environment,
+                    &odb,
+                    &mut rerere_index,
+                    &directory,
+                    xgit_core::rerere::Flags::default(),
+                    &mut err,
+                );
+            }
         }
 
         let root = repository.work_tree.as_deref().unwrap_or(repository.git_dir.as_path());
