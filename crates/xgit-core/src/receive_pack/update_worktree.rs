@@ -243,8 +243,11 @@ fn push_to_deploy(
         &settings,
     );
     let _ = notices.write_to(&mut *diag.err);
-    if result.is_err() {
-        return Ok(Some(b"Could not update working tree to new HEAD".to_vec()));
+    if let Err(error) = result {
+        return match error {
+            Error::Unsupported(text) => Err(Error::Unsupported(text)),
+            _ => Ok(Some(b"Could not update working tree to new HEAD".to_vec())),
+        };
     }
     let writer = loose::Writer::open(&odb, &repository.config, &view_environment)?;
     let flags = WriteFlags { missing_ok: true, ..WriteFlags::default() };
