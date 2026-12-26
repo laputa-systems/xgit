@@ -146,7 +146,15 @@ fn collect_tree(
     tree_oid: &Oid,
     prefix: &mut Vec<u8>,
     output: &mut HashMap<Vec<u8>, (Mode, Oid)>,
+    subtrees: &mut HashMap<Vec<u8>, Oid>,
 ) -> Result<()> {
+    if !prefix.is_empty() {
+        let mut directory = prefix.to_vec();
+        if directory.last() == Some(&b'/') {
+            directory.pop();
+        }
+        subtrees.insert(directory, *tree_oid);
+    }
     let object = match odb.read(tree_oid) {
         Ok(Some(object)) => object,
         Ok(None) => {
@@ -177,7 +185,7 @@ fn collect_tree(
         prefix.extend_from_slice(&name);
         if mode == Mode::DIRECTORY {
             prefix.push(b'/');
-            collect_tree(odb, &oid, prefix, output)?;
+            collect_tree(odb, &oid, prefix, output, subtrees)?;
         } else {
             output.insert(prefix.clone(), (mode, oid));
         }
@@ -253,9 +261,6 @@ fn check_repository(
     };
     let index_path = Index::path(repository, environment, directory);
     let mut index = Index::read(&index_path, repository.format.hash, odb.notices())?;
-    if index.is_sparse() {
-        return Err(Error::unsupported("describe --dirty in a sparse checkout"));
-    }
     let worktree = Worktree::open(repository, environment, odb)?;
     let stale = index.refresh(
         &worktree,
@@ -284,11 +289,23 @@ fn check_repository(
         Err(crate::odb::ReadError::Failed(error)) => return Err(error),
     };
     let mut in_tree: HashMap<Vec<u8>, (Mode, Oid)> = HashMap::new();
+    let mut subtrees: HashMap<Vec<u8>, Oid> = HashMap::new();
     let mut prefix = Vec::new();
-    collect_tree(odb, &tree_oid, &mut prefix, &mut in_tree)?;
+    collect_tree(odb, &tree_oid, &mut prefix, &mut in_tree, &mut subtrees)?;
     let mut links: Vec<(Vec<u8>, Oid)> = Vec::new();
     for entry in index.entries() {
         if entry.stage != Stage::Merged {
+            continue;
+        }
+        if entry.mode == Mode::DIRECTORY {
+            // A sparse directory stands for the whole subtree in HEAD: it matches when
+            // HEAD's tree at that path is the same object. The index keeps its trailing slash.
+            let directory = entry.path.strip_suffix(b"/").unwrap_or(&entry.path);
+            let prefix = [directory, b"/"].concat();
+            in_tree.retain(|path, _| !path.starts_with(&prefix));
+            if subtrees.get(directory) != Some(&entry.oid) {
+                dirty = true;
+            }
             continue;
         }
         if entry.mode == Mode::GITLINK {
