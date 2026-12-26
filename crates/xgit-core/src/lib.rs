@@ -6,6 +6,7 @@
 
 pub mod advice;
 pub mod bisect;
+pub mod bloom;
 pub mod archive;
 pub mod branch;
 pub mod attributes;
@@ -14,6 +15,7 @@ pub mod clean;
 pub mod color;
 pub mod column;
 pub mod commit_object;
+pub mod commit_graph;
 pub mod compat_object;
 pub mod config;
 pub mod connect;
