@@ -9,7 +9,7 @@ use std::io::{BufRead, Write};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
-use crate::diff::{self, Ignores};
+use crate::diff;
 use crate::editor;
 use crate::environment::Environment;
 use crate::error::message;
@@ -703,20 +703,14 @@ fn run_diff_filter(session: &Session<'_>, command: &[u8], input: &[u8]) -> Resul
 }
 
 fn parse_diff(state: &mut State<'_>, pathspec: &Pathspec) -> Result<()> {
-    if let Some(algorithm) = state.cfg.diff_algorithm.clone() {
-        match algorithm.as_slice() {
-            b"myers" | b"minimal" => {}
-            b"patience" | b"histogram" => {
-                return Err(Error::unsupported("diff algorithm other than myers/minimal"));
-            }
-            _ => {
-                return Err(Error::failed(
-                    b"option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"",
-                ));
-            }
-        }
-    }
     let mut options = state.session.diff_options();
+    if let Some(algorithm) = state.cfg.diff_algorithm.clone()
+        && !options.set_algorithm(&algorithm)
+    {
+        return Err(Error::failed(
+            b"option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"",
+        ));
+    }
     options.output_format = diff::DIFF_FORMAT_PATCH;
     options.detect_rename = 0;
     options.pathspec = pathspec.clone();
@@ -726,8 +720,7 @@ fn parse_diff(state: &mut State<'_>, pathspec: &Pathspec) -> Result<()> {
     if state.cfg.interhunkcontext != -1 {
         options.interhunkcontext = state.cfg.interhunkcontext as usize;
     }
-    options.ignore_submodule_set = true;
-    options.ignore_submodules = Ignores::Dirty;
+    crate::diff::options::handle_ignore_submodules_arg(&mut options, b"dirty")?;
     if state.mode == ModeKind::ResetNotHead {
         options.reverse = true;
     }
@@ -2427,8 +2420,7 @@ pub(crate) fn run_edit(
     options.detect_rename = 0;
     options.context = 7;
     options.pathspec = pathspec.clone();
-    options.ignore_submodule_set = true;
-    options.ignore_submodules = Ignores::Dirty;
+    crate::diff::options::handle_ignore_submodules_arg(&mut options, b"dirty")?;
     options.finalize(odb.hash(), &repository.config)?;
     let diff_bytes = {
         let index = session.read_index()?;
