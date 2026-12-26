@@ -97,7 +97,8 @@ impl<R: Read> Read for Sideband<'_, R> {
                         }
                         2 => self.progress.extend_from_slice(payload),
                         3 => {
-                            let text = payload.to_vec();
+                            let mut text = b"remote error: ".to_vec();
+                            text.extend_from_slice(payload);
                             return Err(self.fail(Error::fatal(text)));
                         }
                         other => {
@@ -222,6 +223,38 @@ fn parse_lockfile(output: &[u8], objects_display: &[u8]) -> Result<Option<Vec<u8
     Ok(Some(path))
 }
 
+/// Upstream `demultiplex_sideband` display of band 2: every line carries the
+/// `remote: ` prefix, and non-tty output pads each nonempty line.
+fn remote_progress(raw: &[u8]) -> Vec<u8> {
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let dumb_term = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+    let (prefix, suffix): (&[u8], &[u8]) = if tty && !dumb_term {
+        (b"\x1b[Kremote: ", b"")
+    } else {
+        (b"remote: ", b"        ")
+    };
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    let mut pending = Vec::new();
+    for &byte in raw {
+        if byte == b'\n' || byte == b'\r' {
+            out.extend_from_slice(prefix);
+            if !pending.is_empty() {
+                out.extend_from_slice(&pending);
+                out.extend_from_slice(suffix);
+            }
+            out.push(byte);
+            pending.clear();
+        } else {
+            pending.push(byte);
+        }
+    }
+    if !pending.is_empty() {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&pending);
+    }
+    out
+}
+
 pub fn receive_pack<R: Read + Write>(
     intake: &mut Intake<'_>,
     reader: &mut crate::pktline::Reader<R>,
@@ -251,7 +284,8 @@ pub fn receive_pack<R: Read + Write>(
         );
         let output = std::mem::take(&mut stream.progress);
         if !output.is_empty() {
-            let _ = intake.err.write_all(&output);
+            let text = remote_progress(&output);
+            let _ = intake.err.write_all(&text);
         }
         if let Some(error) = failure.borrow_mut().take() {
             return Err(error);

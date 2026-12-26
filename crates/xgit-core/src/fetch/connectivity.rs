@@ -19,12 +19,89 @@ use crate::{Error, Result};
 pub struct Options {
     pub is_deepening_fetch: bool,
     pub allow_promisor: bool,
+    pub quiet: bool,
+    pub shallow_file: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { is_deepening_fetch: false, allow_promisor: false }
+        Self { is_deepening_fetch: false, allow_promisor: false, quiet: false, shallow_file: None }
     }
+}
+
+/// Upstream `check_connected` runs `git rev-list` for this check; the walk here is in
+/// process, and this trace records the equivalent command for `GIT_TRACE`.
+pub(crate) fn trace_rev_list(repository: &Repository, options: &Options) {
+    static TRACE: crate::trace::TraceKey = crate::trace::TraceKey::new("GIT_TRACE");
+    if !TRACE.want() {
+        return;
+    }
+    let mut argv: Vec<Vec<u8>> = Vec::new();
+    if let Some(shallow) = &options.shallow_file {
+        argv.push(b"--shallow-file".to_vec());
+        argv.push(shallow.as_os_str().as_encoded_bytes().to_vec());
+    }
+    argv.push(b"rev-list".to_vec());
+    argv.push(b"--objects".to_vec());
+    argv.push(b"--stdin".to_vec());
+    argv.push(b"--not".to_vec());
+    if !options.is_deepening_fetch {
+        argv.push(b"--exclude-hidden=fetch".to_vec());
+        argv.push(b"--all".to_vec());
+    }
+    argv.push(b"--alternate-refs".to_vec());
+    if options.quiet {
+        argv.push(b"--quiet".to_vec());
+    }
+    let algorithm = repository
+        .config
+        .get("transfer.connectivitycheck")
+        .and_then(|entry| entry.value.clone())
+        .unwrap_or_else(|| b"full".to_vec());
+    let mode = match algorithm.to_ascii_lowercase().as_slice() {
+        b"full" => "full".to_string(),
+        b"incremental" => "incremental".to_string(),
+        b"auto" => "auto".to_string(),
+        other => match other.strip_prefix(b"auto=").and_then(|cutoff| {
+            std::str::from_utf8(cutoff).ok().and_then(|text| text.parse::<u64>().ok())
+        }) {
+            Some(limit) => format!("auto={limit}"),
+            None => {
+                let mut line = b"warning: unknown transfer.connectivityCheck algorithm '".to_vec();
+                line.extend_from_slice(&algorithm);
+                line.extend_from_slice(b"', using 'full'\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &line);
+                "full".to_string()
+            }
+        },
+    };
+    argv.push(format!("--connectivity-check={mode}").into_bytes());
+    let mut line = b"trace: run_command: git".to_vec();
+    for arg in &argv {
+        line.push(b' ');
+        line.extend_from_slice(&quote(&arg));
+    }
+    TRACE.printf(&line);
+}
+
+fn quote(arg: &[u8]) -> Vec<u8> {
+    let safe = !arg.is_empty()
+        && arg.iter().all(|&byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'=' | b'@' | b'+' | b',')
+        });
+    if safe {
+        return arg.to_vec();
+    }
+    let mut quoted = vec![b'\''];
+    for &byte in arg {
+        if byte == b'\'' {
+            quoted.extend_from_slice(b"'\\''");
+        } else {
+            quoted.push(byte);
+        }
+    }
+    quoted.push(b'\'');
+    quoted
 }
 
 fn walk_reachable(
@@ -96,6 +173,7 @@ pub fn check_connected(
     if roots.is_empty() {
         return Ok(true);
     }
+    trace_rev_list(repository, options);
     let allow_promisor = options.allow_promisor || odb.has_promisor_remote();
     let grafts = Grafts::new(repository, environment, directory);
     walk_reachable(
@@ -103,7 +181,7 @@ pub fn check_connected(
         &grafts,
         repository.format.hash,
         roots,
-        &Options { is_deepening_fetch: options.is_deepening_fetch, allow_promisor },
+        &Options { is_deepening_fetch: options.is_deepening_fetch, allow_promisor, ..Options::default() },
     )
 }
 
@@ -134,7 +212,14 @@ pub fn exists_and_connected(
         }
     }
     let roots: Vec<Oid> = head_oids(ref_map);
-    check_connected(odb, repository, environment, directory, &roots, &Options::default())
+    check_connected(
+        odb,
+        repository,
+        environment,
+        directory,
+        &roots,
+        &Options { quiet: true, ..Options::default() },
+    )
 }
 
 /// Whether the pack a fetch just received holds every object it should. The ids of the
@@ -154,7 +239,7 @@ pub fn fetched_connected(
         environment,
         directory,
         &roots,
-        &Options { is_deepening_fetch, allow_promisor: false },
+        &Options { is_deepening_fetch, allow_promisor: false, ..Options::default() },
     )
 }
 

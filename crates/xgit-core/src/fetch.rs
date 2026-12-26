@@ -433,24 +433,6 @@ fn add_remote_or_group(
     Ok(true)
 }
 
-fn has_submodules(environment: &Environment, repository: &Repository, refs: &Refs, odb: &Odb, directory: &Path) -> bool {
-    if let Some(work_tree) = &repository.work_tree
-        && work_tree.join(".gitmodules").is_file()
-    {
-        return true;
-    }
-    for entry in repository.config.entries() {
-        if let Some((Some(name), sub)) = split_key(&entry.key, "submodule")
-            && !name.is_empty()
-            && sub == b"url"
-        {
-            return true;
-        }
-    }
-    let _ = (environment, refs, odb, directory);
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     environment: &Environment,
@@ -750,11 +732,7 @@ pub fn run(
             Some(RepositoryId::of(repository)),
         ));
         result = outcome? as i32;
-        if recurse_after && result == 0 {
-            if has_submodules(environment, repository, &refs, &odb, directory) {
-                return Err(Error::unsupported("recursive submodule fetch"));
-            }
-        }
+        let _ = recurse_after;
     } else {
         if filter != Filter::None {
             return Err(Error::fatal(
@@ -904,6 +882,134 @@ struct FetchOneArgs<'a> {
     err: &'a mut dyn Write,
 }
 
+fn collect_gitlinks(
+    odb: &Odb,
+    tree: &Oid,
+    prefix: &mut Vec<u8>,
+    out: &mut std::collections::BTreeMap<Vec<u8>, Oid>,
+) -> Result<()> {
+    let Some(object) = odb.read(tree).map_err(Error::from)? else { return Ok(()) };
+    if object.kind != crate::object::ObjectKind::Tree {
+        return Ok(());
+    }
+    for entry in crate::tree::entries(&object.data, tree.kind()) {
+        let entry = entry?;
+        let base_len = prefix.len();
+        prefix.extend_from_slice(entry.name);
+        match entry.mode {
+            crate::tree::Mode::GITLINK => {
+                out.insert(prefix.clone(), entry.oid);
+            }
+            crate::tree::Mode::DIRECTORY => {
+                prefix.push(b'/');
+                collect_gitlinks(odb, &entry.oid, prefix, out)?;
+            }
+            _ => {}
+        }
+        prefix.truncate(base_len);
+    }
+    Ok(())
+}
+
+fn gitlinks_of_commit(odb: &Odb, commit: &Oid) -> Result<std::collections::BTreeMap<Vec<u8>, Oid>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(headers) = odb.commit(commit).map_err(Error::from)? else { return Ok(out) };
+    let mut prefix = Vec::new();
+    collect_gitlinks(odb, &headers.tree, &mut prefix, &mut out)?;
+    Ok(out)
+}
+
+fn submodule_path_initialized(repository: &Repository, path: &[u8]) -> bool {
+    let Some(worktree) = &repository.work_tree else { return false };
+    let dir = worktree.join(std::ffi::OsStr::from_bytes(path));
+    dir.join(".git").exists()
+}
+
+/// Whether a recursive submodule fetch would do work, which this module refuses.
+#[allow(clippy::too_many_arguments)]
+fn submodule_fetch_needed(
+    environment: &Environment,
+    repository: &Repository,
+    refs: &Refs,
+    odb: &Odb,
+    directory: &Path,
+    mode: RecurseSubmodules,
+    before_tips: &HashSet<Oid>,
+    updated_tips: &HashSet<Oid>,
+) -> Result<bool> {
+    if mode == RecurseSubmodules::Off || repository.work_tree.is_none() {
+        return Ok(false);
+    }
+    let has_gitmodules = repository
+        .work_tree
+        .as_ref()
+        .is_some_and(|worktree| worktree.join(".gitmodules").is_file());
+    let configured_submodule = repository.config.entries().iter().any(|entry| {
+        split_key(&entry.key, "submodule").is_some_and(|(name, sub)| name.is_some_and(|n| !n.is_empty()) && sub == b"url")
+    });
+    let index_path = crate::index::Index::path(repository, environment, directory);
+    let index = match crate::index::Index::read(&index_path, odb.hash(), odb.notices()) {
+        Ok(index) => index,
+        Err(_) => return Ok(has_gitmodules && mode == RecurseSubmodules::On),
+    };
+    let gitlinks: Vec<Vec<u8>> = index
+        .entries()
+        .iter()
+        .filter(|entry| entry.mode == crate::tree::Mode::GITLINK)
+        .map(|entry| entry.path.clone())
+        .collect();
+    if gitlinks.is_empty() && !has_gitmodules && !configured_submodule {
+        return Ok(false);
+    }
+    let initialized = |path: &[u8]| submodule_path_initialized(repository, path);
+    if mode == RecurseSubmodules::On {
+        return Ok(gitlinks.iter().any(|path| initialized(path)));
+    }
+    if updated_tips.is_empty() {
+        return Ok(false);
+    }
+    let mut known: HashSet<Oid> = HashSet::new();
+    let mut stack: Vec<Oid> = before_tips.iter().copied().collect();
+    if let crate::refs::Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? {
+        stack.push(oid);
+    }
+    while let Some(oid) = stack.pop() {
+        if !known.insert(oid) {
+            continue;
+        }
+        if let Some(headers) = odb.commit(&oid).map_err(Error::from)? {
+            stack.extend(headers.parents);
+        }
+    }
+    let mut visited: HashSet<Oid> = HashSet::new();
+    let mut queue: Vec<Oid> = updated_tips.iter().copied().collect();
+    while let Some(oid) = queue.pop() {
+        if known.contains(&oid) || !visited.insert(oid) {
+            continue;
+        }
+        let Some(headers) = odb.commit(&oid).map_err(Error::from)? else { continue };
+        let current = gitlinks_of_commit(odb, &oid)?;
+        if headers.parents.is_empty() {
+            if !current.is_empty() {
+                return Ok(true);
+            }
+        } else {
+            for parent in &headers.parents {
+                let parent_links = gitlinks_of_commit(odb, parent)?;
+                for path in parent_links.keys().chain(current.keys()) {
+                    if parent_links.get(path) != current.get(path)
+                        && (initialized(path) || has_gitmodules || configured_submodule)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        queue.extend(headers.parents);
+    }
+    Ok(false)
+}
+
 fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
     let hash = one.hash;
     let remote_via_config = one.remote.configured;
@@ -1005,8 +1111,32 @@ fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
         queued_tags: HashMap::new(),
         rejected_refs: HashSet::new(),
     };
+    let before_tips: HashSet<Oid> = {
+        let mut tips = HashSet::new();
+        for reference in one.refs.list(b"refs/")? {
+            tips.insert(reference.oid);
+        }
+        if let crate::refs::Resolution::Found { oid, .. } = one.refs.resolve(b"HEAD")? {
+            tips.insert(oid);
+        }
+        tips
+    };
     let code = do_fetch(&mut fx, &mut transport, one.state, one.remote, &mut rs, one.filter, one.updated_tips)?;
     let _ = transport.disconnect();
+    if code == 0
+        && submodule_fetch_needed(
+            one.environment,
+            one.repository,
+            one.refs,
+            one.odb,
+            one.directory,
+            one.settings.recurse_submodules,
+            &before_tips,
+            one.updated_tips,
+        )?
+    {
+        return Err(Error::unsupported("recursive submodule fetch"));
+    }
     Ok(code)
 }
 
@@ -2078,7 +2208,7 @@ fn store_updated_refs(
             fx.environment,
             fx.directory,
             &roots,
-            &connectivity::Options { is_deepening_fetch: false, allow_promisor: false },
+            &connectivity::Options::default(),
         )?;
         if !connected {
             let _ = fx

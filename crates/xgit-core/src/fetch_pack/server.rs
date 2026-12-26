@@ -518,7 +518,7 @@ fn send_err(out: &mut Vec<u8>, text: &[u8]) -> Result<()> {
     Ok(())
 }
 
-const INFINITE_DEPTH: i64 = i64::MAX;
+const INFINITE_DEPTH: i64 = 0x7fff_ffff;
 
 fn peel_to_commit(service: &Service, oid: &Oid) -> Result<Option<Oid>> {
     let Some((target, object)) = service.odb.peel_tags(oid)? else { return Ok(None) };
@@ -665,6 +665,8 @@ pub struct V0 {
     client_shallows: Vec<Oid>,
     depth: i64,
     deepen_relative: bool,
+    deepen_since: Option<i64>,
+    deepen_not: Vec<Oid>,
     filter: Filter,
     multi_ack: u8,
     no_done: bool,
@@ -700,6 +702,8 @@ impl V0 {
             client_shallows: Vec::new(),
             depth: 0,
             deepen_relative: false,
+            deepen_since: None,
+            deepen_not: Vec::new(),
             filter: Filter::None,
             multi_ack: 0,
             no_done: false,
@@ -867,6 +871,18 @@ impl V0 {
             self.send_unshallow(out, &interior)?;
             return Ok(());
         }
+        let depth = if self.deepen_relative {
+            match current_shallow_depth(&self.service, &self.wants, &self.shallow_file)? {
+                Some(current) => depth.saturating_add(current),
+                None => {
+                    let interior = HashSet::new();
+                    self.send_unshallow(out, &interior)?;
+                    return Ok(());
+                }
+            }
+        } else {
+            depth
+        };
         let result = shallow_depth(&self.service, &self.wants, depth, &self.shallow_file)?;
         let client_shallows: HashSet<Oid> = self.client_shallows.iter().copied().collect();
         for oid in &result.borders {
@@ -878,6 +894,27 @@ impl V0 {
             packet_line(out, line.as_bytes());
         }
         self.send_unshallow(out, &result.interior)?;
+        Ok(())
+    }
+
+    fn deepen_by_rev_list(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        let (borders, included) = shallow_by_rev_list(
+            &self.service,
+            &self.wants,
+            self.deepen_since,
+            &self.deepen_not,
+            &self.shallow_file,
+        )?;
+        let client_shallows: HashSet<Oid> = self.client_shallows.iter().copied().collect();
+        for oid in &borders {
+            if client_shallows.contains(oid) {
+                continue;
+            }
+            self.sent_shallows.insert(*oid);
+            let line = format!("shallow {oid}");
+            packet_line(out, line.as_bytes());
+        }
+        self.send_unshallow(out, &included)?;
         Ok(())
     }
 
@@ -901,8 +938,17 @@ impl V0 {
     }
 
     fn send_shallow_list(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        if self.depth > 0 && (self.deepen_since.is_some() || !self.deepen_not.is_empty()) {
+            return Err(Error::fatal(
+                "git upload-pack: deepen and deepen-since (or deepen-not) cannot be used together",
+            ));
+        }
         if self.depth > 0 {
             self.deepen(out, self.depth)?;
+            return Ok(true);
+        }
+        if self.deepen_since.is_some() || !self.deepen_not.is_empty() {
+            self.deepen_by_rev_list(out)?;
             return Ok(true);
         }
         Ok(false)
@@ -918,7 +964,7 @@ impl V0 {
                 if self.has_non_tip && self.check_non_tip(out)? {
                     return Ok(true);
                 }
-                if self.depth > 0 {
+                if self.depth > 0 || self.deepen_since.is_some() || !self.deepen_not.is_empty() {
                     self.send_shallow_list(out)?;
                     flush(out);
                 }
@@ -959,10 +1005,15 @@ impl V0 {
             return Ok(false);
         }
         if line.starts_with(b"deepen-since ") {
-            return Err(Error::unsupported("deepen-since"));
+            self.deepen_since = Some(parse_deepen_since(line)?);
+            return Ok(false);
         }
         if line.starts_with(b"deepen-not ") {
-            return Err(Error::unsupported("deepen-not"));
+            let oid = parse_deepen_not(&self.service, line)?;
+            if !self.deepen_not.contains(&oid) {
+                self.deepen_not.push(oid);
+            }
+            return Ok(false);
         }
         if let Some(arg) = line.strip_prefix(b"filter ") {
             if !self.filter_capability_requested {
@@ -1165,6 +1216,10 @@ impl V0 {
             self.use_include_tag,
             &tags,
         )?;
+        if !self.no_progress && self.use_sideband > 0 && pack.len() >= 12 {
+            let objects = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]);
+            write_progress(out, self.use_sideband, objects);
+        }
         write_pack(out, &pack, self.use_sideband);
         Ok(())
     }
@@ -1206,6 +1261,162 @@ fn parse_depth(text: &[u8]) -> Option<i64> {
         return i64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok();
     }
     std::str::from_utf8(text).ok()?.parse::<i64>().ok()
+}
+
+fn parse_deepen_since(line: &[u8]) -> Result<i64> {
+    let Some(arg) = line.strip_prefix(b"deepen-since ") else {
+        return Err(Error::fatal(message([&"Invalid deepen-since: " as _, &line as _])));
+    };
+    let text = std::str::from_utf8(arg).ok().filter(|text| !text.is_empty());
+    let value = text.and_then(|text| text.parse::<i64>().ok());
+    match value {
+        Some(value) if value != -1 => Ok(value),
+        _ => Err(Error::fatal(message([&"Invalid deepen-since: " as _, &line as _]))),
+    }
+}
+
+fn parse_deepen_not(service: &Service, line: &[u8]) -> Result<Oid> {
+    let Some(arg) = line.strip_prefix(b"deepen-not ") else {
+        return Err(Error::fatal(message([&"git upload-pack: deepen-not is not a ref: " as _, &line as _])));
+    };
+    let mut found: Vec<Oid> = Vec::new();
+    for candidate in crate::refs::candidates(arg) {
+        if let Resolution::Found { oid, .. } = service.refs.resolve(&candidate)?
+            && !oid.is_null()
+            && !found.contains(&oid)
+        {
+            found.push(oid);
+        }
+    }
+    if found.len() > 1 {
+        return Err(Error::fatal(message([&"git upload-pack: ambiguous deepen-not: " as _, &line as _])));
+    }
+    match found.first() {
+        Some(oid) => Ok(*oid),
+        None => Err(Error::fatal(message([
+            &"git upload-pack: deepen-not is not a ref: " as _,
+            &line as _,
+        ]))),
+    }
+}
+
+/// The commits a rev-list-based deepening keeps: reachable from `wants`, not older than
+/// `since`, not reachable from `exclude`. Returns the border commits, those with a parent
+/// outside the kept set, as upstream `get_shallow_commits_by_rev_list`.
+fn shallow_by_rev_list(
+    service: &Service,
+    wants: &[Oid],
+    since: Option<i64>,
+    exclude: &[Oid],
+    server_shallow: &BTreeSet<Oid>,
+) -> Result<(Vec<Oid>, HashSet<Oid>)> {
+    let mut excluded: HashSet<Oid> = HashSet::new();
+    let mut stack: Vec<Oid> = Vec::new();
+    for oid in exclude {
+        if let Some(commit) = peel_to_commit(service, oid)? {
+            stack.push(commit);
+        }
+    }
+    while let Some(oid) = stack.pop() {
+        if !excluded.insert(oid) {
+            continue;
+        }
+        if server_shallow.contains(&oid) {
+            continue;
+        }
+        if let Some((parents, _)) = commit_parents(service, &oid)? {
+            stack.extend(parents);
+        }
+    }
+    let mut included: HashSet<Oid> = HashSet::new();
+    let mut stack: Vec<Oid> = Vec::new();
+    for oid in wants {
+        if let Some(commit) = peel_to_commit(service, oid)? {
+            stack.push(commit);
+        }
+    }
+    while let Some(oid) = stack.pop() {
+        if included.contains(&oid) || excluded.contains(&oid) {
+            continue;
+        }
+        let Some((parents, date)) = commit_parents(service, &oid)? else { continue };
+        if let Some(since) = since
+            && date < since
+        {
+            continue;
+        }
+        included.insert(oid);
+        if server_shallow.contains(&oid) {
+            continue;
+        }
+        stack.extend(parents);
+    }
+    if included.is_empty() {
+        return Err(Error::fatal("no commits selected for shallow requests"));
+    }
+    let mut borders: Vec<Oid> = Vec::new();
+    for oid in &included {
+        let parents = if server_shallow.contains(oid) {
+            Vec::new()
+        } else {
+            commit_parents(service, oid)?.map_or_else(Vec::new, |(parents, _)| parents)
+        };
+        if parents.iter().any(|parent| !included.contains(parent)) {
+            borders.push(*oid);
+        }
+    }
+    borders.sort();
+    Ok((borders, included))
+}
+
+/// The shallow depth at which `server_shallow` first cuts the history of `heads`, in
+/// commits from a head, or `None` when no head reaches one.
+fn current_shallow_depth(service: &Service, heads: &[Oid], server_shallow: &BTreeSet<Oid>) -> Result<Option<i64>> {
+    let mut best: std::collections::HashMap<Oid, i64> = std::collections::HashMap::new();
+    let mut stack: Vec<Oid> = Vec::new();
+    for head in heads {
+        let Some(commit) = peel_to_commit(service, head)? else { continue };
+        if best.insert(commit, 1).is_none() {
+            stack.push(commit);
+        }
+    }
+    let mut found: Option<i64> = None;
+    while let Some(commit) = stack.pop() {
+        let depth = best[&commit];
+        if server_shallow.contains(&commit) {
+            if found.is_none_or(|current| depth < current) {
+                found = Some(depth);
+            }
+            continue;
+        }
+        let Some((parents, _)) = commit_parents(service, &commit)? else { continue };
+        for parent in parents {
+            let next = depth + 1;
+            match best.get(&parent).copied() {
+                Some(existing) if existing <= next => {}
+                _ => {
+                    best.insert(parent, next);
+                    stack.push(parent);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn write_progress(out: &mut Vec<u8>, sideband: usize, objects: u32) {
+    if sideband == 0 {
+        return;
+    }
+    let text = format!(
+        "Enumerating objects: {objects}, done.\nCounting objects: 100% ({objects}/{objects}), done.\nTotal {objects} (delta 0), reused 0 (delta 0), pack-reused 0\n"
+    );
+    for line in text.split_inclusive('\n') {
+        let mut data = Vec::with_capacity(line.len() + 6);
+        data.push(2);
+        data.extend_from_slice(line.as_bytes());
+        packet(out, &data);
+    }
 }
 
 fn write_pack(out: &mut Vec<u8>, pack: &[u8], sideband: usize) {
@@ -1487,8 +1698,11 @@ impl V2 {
         let mut client_shallows: Vec<Oid> = Vec::new();
         let mut depth: i64 = 0;
         let mut deepen_relative = false;
+        let mut deepen_since: Option<i64> = None;
+        let mut deepen_not: Vec<Oid> = Vec::new();
         let mut filter = Filter::None;
         let mut include_tag = false;
+        let mut no_progress = false;
         let mut done = false;
         let mut wait_for_done = false;
         let mut seen_haves = false;
@@ -1575,7 +1789,8 @@ impl V2 {
                 continue;
             }
             match line {
-                b"thin-pack" | b"ofs-delta" | b"no-progress" => {}
+                b"thin-pack" | b"ofs-delta" => {}
+                b"no-progress" => no_progress = true,
                 b"include-tag" => include_tag = true,
                 b"done" => done = true,
                 b"wait-for-done" => wait_for_done = true,
@@ -1604,9 +1819,12 @@ impl V2 {
                             Error::fatal(message([&"Invalid deepen: " as _, &line as _]))
                         })?;
                     } else if line.starts_with(b"deepen-since ") {
-                        return Err(Error::unsupported("deepen-since"));
+                        deepen_since = Some(parse_deepen_since(line)?);
                     } else if line.starts_with(b"deepen-not ") {
-                        return Err(Error::unsupported("deepen-not"));
+                        let oid = parse_deepen_not(&self.service, line)?;
+                        if !deepen_not.contains(&oid) {
+                            deepen_not.push(oid);
+                        }
                     } else if let Some(rest) = line.strip_prefix(b"filter ") {
                         if !self.service.policy.allow_filter {
                             return Err(Error::fatal(message([
@@ -1629,9 +1847,6 @@ impl V2 {
                 }
             }
         }
-        if deepen_relative {
-            return Err(Error::unsupported("deepen-relative"));
-        }
         if crate::trace2::enabled() {
             let mut object = crate::trace2::json::Object::new();
             object.member("haves", crate::trace2::json::Value::integer(haves.len() as i64));
@@ -1639,9 +1854,9 @@ impl V2 {
             object.member("want-refs", crate::trace2::json::Value::integer(wanted_refs.len() as i64));
             object.member("depth", crate::trace2::json::Value::integer(depth));
             object.member("shallows", crate::trace2::json::Value::integer(client_shallows.len() as i64));
-            object.member("deepen-since", crate::trace2::json::Value::boolean(false));
-            object.member("deepen-not", crate::trace2::json::Value::integer(0));
-            object.member("deepen-relative", crate::trace2::json::Value::boolean(false));
+            object.member("deepen-since", crate::trace2::json::Value::boolean(deepen_since.is_some()));
+            object.member("deepen-not", crate::trace2::json::Value::integer(deepen_not.len() as i64));
+            object.member("deepen-relative", crate::trace2::json::Value::boolean(deepen_relative));
             object.member(
                 "filter",
                 match filter.config_name() {
@@ -1684,6 +1899,10 @@ impl V2 {
             oldest_have,
             &client_shallows,
             depth,
+            deepen_since,
+            &deepen_not,
+            deepen_relative,
+            no_progress,
             &mut extra_haves,
             &mut sent_shallows,
             &filter,
@@ -1703,6 +1922,10 @@ impl V2 {
         _oldest_have: i64,
         client_shallows: &[Oid],
         depth: i64,
+        deepen_since: Option<i64>,
+        deepen_not: &[Oid],
+        deepen_relative: bool,
+        no_progress: bool,
         extra_haves: &mut Vec<Oid>,
         sent_shallows: &mut HashSet<Oid>,
         filter: &Filter,
@@ -1712,12 +1935,30 @@ impl V2 {
         let mut pack_wanted: HashSet<Oid> = wants.iter().copied().collect();
         let mut server_shallow: BTreeSet<Oid> = self.shallow_file.clone();
         server_shallow.extend(self.registered_shallows.iter().copied());
+        let deepen_rev_list = deepen_since.is_some() || !deepen_not.is_empty();
+        if depth > 0 && deepen_rev_list {
+            return Err(Error::fatal(
+                "git upload-pack: deepen and deepen-since (or deepen-not) cannot be used together",
+            ));
+        }
         let needs_shallow_section =
-            depth > 0 || !client_shallows.is_empty() || !server_shallow.is_empty();
+            depth > 0 || deepen_rev_list || !client_shallows.is_empty() || !server_shallow.is_empty();
         if needs_shallow_section {
             packet_line(out, b"shallow-info");
             if depth > 0 {
-                let result = shallow_depth(&self.service, wants, depth, &server_shallow)?;
+                let depth = if deepen_relative {
+                    match current_shallow_depth(&self.service, wants, &server_shallow)? {
+                        Some(current) => depth.saturating_add(current),
+                        None => 0,
+                    }
+                } else {
+                    depth
+                };
+                let result = if depth == 0 {
+                    ShallowResult { borders: Vec::new(), interior: HashSet::new() }
+                } else {
+                    shallow_depth(&self.service, wants, depth, &server_shallow)?
+                };
                 let client_set: HashSet<Oid> = client_shallows.iter().copied().collect();
                 for oid in &result.borders {
                     if client_set.contains(oid) || result.interior.contains(oid) {
@@ -1729,6 +1970,38 @@ impl V2 {
                 self.registered_shallows.extend(sent_shallows.iter().copied());
                 for oid in client_shallows {
                     if !result.interior.contains(oid) {
+                        continue;
+                    }
+                    packet_line(out, format!("unshallow {oid}").as_bytes());
+                    if let Some((parents, _)) = commit_parents(&self.service, oid)? {
+                        for parent in parents {
+                            if pack_wanted.insert(parent) {
+                                pack_wants.push(parent);
+                            }
+                        }
+                    }
+                    extra_haves.push(*oid);
+                }
+                self.registered_shallows.extend(client_shallows.iter().copied());
+            } else if deepen_rev_list {
+                let (borders, included) = shallow_by_rev_list(
+                    &self.service,
+                    wants,
+                    deepen_since,
+                    deepen_not,
+                    &server_shallow,
+                )?;
+                let client_set: HashSet<Oid> = client_shallows.iter().copied().collect();
+                for oid in &borders {
+                    if client_set.contains(oid) {
+                        continue;
+                    }
+                    sent_shallows.insert(*oid);
+                    packet_line(out, format!("shallow {oid}").as_bytes());
+                }
+                self.registered_shallows.extend(sent_shallows.iter().copied());
+                for oid in client_shallows {
+                    if !included.contains(oid) {
                         continue;
                     }
                     packet_line(out, format!("unshallow {oid}").as_bytes());
@@ -1799,6 +2072,10 @@ impl V2 {
             include_tag,
             &tags,
         )?;
+        if !no_progress && pack.len() >= 12 {
+            let objects = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]);
+            write_progress(out, 65520, objects);
+        }
         write_pack(out, &pack, 65520);
         Ok(())
     }

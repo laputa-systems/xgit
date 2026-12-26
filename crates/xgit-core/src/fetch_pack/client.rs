@@ -1134,7 +1134,11 @@ impl Client<'_> {
             send_request(reader.input_mut(), &request)?;
         }
         request.clear();
+        let trace_repo = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
+        let fetch_pack_region = crate::trace2::Region::new("fetch-pack", "negotiation_v0_v1", trace_repo);
+        crate::trace2::region_enter(&fetch_pack_region);
         let mut count: i64 = 0;
+        let mut haves: i64 = 0;
         for oid in self.args.negotiation_include_tips.clone() {
             if !self.odb.exists(&oid).map_err(Error::from)? {
                 return Err(Error::fatal(format!("the object {oid} does not exist")));
@@ -1155,9 +1159,21 @@ impl Client<'_> {
             push_line(&mut request, format!("have {oid}").as_bytes());
             self.verbose(format!("have {oid}").as_bytes());
             in_vain += 1;
+            haves += 1;
             count += 1;
             if flush_at <= count {
                 negotiation_round += 1;
+                let round_message = negotiation_round.to_string();
+                let round = crate::trace2::Region {
+                    message: Some(round_message.as_bytes()),
+                    ..crate::trace2::Region::new("negotiation_v0_v1", "round", trace_repo)
+                };
+                crate::trace2::region_enter(&round);
+                if trace_repo.is_some() {
+                    crate::trace2::data_integer("negotiation_v0_v1", trace_repo, "haves_added", haves);
+                    crate::trace2::data_integer("negotiation_v0_v1", trace_repo, "in_vain", in_vain);
+                    haves = 0;
+                }
                 push_flush(&mut request);
                 send_request(reader.input_mut(), &request)?;
                 request.clear();
@@ -1181,6 +1197,7 @@ impl Client<'_> {
                     match ack {
                         Ack::Nak => break,
                         Ack::Single => {
+                            crate::trace2::region_leave(&round);
                             flushes = 0;
                             self.multi_ack = 0;
                             retval = 0;
@@ -1201,6 +1218,7 @@ impl Client<'_> {
                     }
                 }
                 flushes -= 1;
+                crate::trace2::region_leave(&round);
                 if got_continue && MAX_IN_VAIN < in_vain {
                     self.verbose(b"giving up");
                     break;
@@ -1209,6 +1227,10 @@ impl Client<'_> {
                     break;
                 }
             }
+        }
+        crate::trace2::region_leave(&fetch_pack_region);
+        if let Some(id) = trace_repo {
+            crate::trace2::data_integer("negotiation_v0_v1", Some(id), "total_rounds", negotiation_round);
         }
         if !got_ready || !self.no_done {
             push_line(&mut request, b"done");
@@ -1220,7 +1242,6 @@ impl Client<'_> {
             flushes += 1;
         }
         request.clear();
-        let _ = negotiation_round;
         while flushes != 0 || self.multi_ack != 0 {
             let (ack, ack_oid) = get_ack(reader, self.hash)?;
             if ack != Ack::Nak {
@@ -1672,6 +1693,14 @@ impl Client<'_> {
     }
 
     fn check_connected(&self, fetched: &[Ref]) -> Result<bool> {
+        crate::fetch::connectivity::trace_rev_list(
+            self.repository,
+            &crate::fetch::connectivity::Options {
+                is_deepening_fetch: true,
+                shallow_file: self.shallow.alternate_path().map(<std::path::Path>::to_path_buf),
+                ..crate::fetch::connectivity::Options::default()
+            },
+        );
         let mut stack: Vec<Oid> = fetched.iter().map(|reference| reference.oid).collect();
         let mut seen = HashSet::new();
         while let Some(oid) = stack.pop() {
