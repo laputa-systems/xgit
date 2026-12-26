@@ -81,6 +81,7 @@ pub mod repository;
 pub mod rerere;
 pub mod revwalk;
 pub mod run_command;
+pub mod server_info;
 pub mod shallow;
 pub mod sparse;
 pub mod show_branch;
