@@ -411,6 +411,21 @@ crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-cli/src/commands/pack_objects.rs	git	builtin/pack-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite.rs	git	builtin/pack-objects.c pack-objects.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/delta_search.rs	git	builtin/pack-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/entry.rs	git	builtin/pack-objects.c pack-objects.h	GPL-2.0-only
+crates/xgit-core/src/packwrite/input.rs	git	builtin/pack-objects.c revision.c list-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/modes.rs	git	builtin/pack-objects.c reachable.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/packs.rs	git	packfile.c pack-mtimes.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/select.rs	git	builtin/pack-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/sparse.rs	git	revision.c list-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/write.rs	git	builtin/pack-objects.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/list_filter.rs	git	list-objects-filter-options.c	GPL-2.0-only
+crates/xgit-core/src/delta.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/delta/format.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/delta/encode.rs	grit	pack_roll_delta.rs	MIT
+crates/xgit-core/src/delta/roll_tables.rs	grit	roll_hash_tables.rs	MIT
 crates/xgit-cli/src/commands/status.rs	git	builtin/commit.c wt-status.c	GPL-2.0-only
 crates/xgit-core/src/wt_status.rs	git	wt-status.c wt-status.h builtin/commit.c	GPL-2.0-only
 crates/xgit-core/src/wt_status/collect.rs	git	wt-status.c diff-lib.c	GPL-2.0-only
@@ -452,6 +467,13 @@ crates/xgit-core/src/rerere/conflict.rs	git	rerere.c merge-ll.c	GPL-2.0-only
 crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
+crates/xgit-cli/src/commands/commit_graph.rs	git	builtin/commit-graph.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph.rs	git	commit-graph.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph/file.rs	git	commit-graph.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph/verify.rs	git	commit-graph.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph/write.rs	git	commit-graph.c	GPL-2.0-only
+crates/xgit-core/src/bloom.rs	git	bloom.c	GPL-2.0-only
+crates/xgit-core/src/bloom/filter.rs	git	bloom.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fsck.rs	git	builtin/fsck.c	GPL-2.0-only
 crates/xgit-core/src/fsck.rs	git	builtin/fsck.c fsck.c	GPL-2.0-only
 crates/xgit-core/src/fsck/graph.rs	git	builtin/fsck.c fsck.c commit.c tree-walk.c	GPL-2.0-only
@@ -483,7 +505,10 @@ crates/xgit-core/src/tag/sort.rs	git	versioncmp.c	GPL-2.0-only
 crates/xgit-core/src/tag/trailer.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-cli/src/commands/cherry.rs	git	builtin/log.c diff.c patch-ids.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_one_file.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
-crates/xgit-core/src/merge_strategies.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_octopus.rs	git	git-merge-octopus.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-core/src/merge_strategies.rs	git	git-merge-octopus.sh git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_resolve.rs	git	git-merge-resolve.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-core/src/merge_strategies.rs	git	git-merge-one-file.sh git-merge-resolve.sh git-sh-setup.sh	GPL-2.0-only
 crates/xgit-cli/src/commands/update_server_info.rs	git	builtin/update-server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
@@ -501,3 +526,4 @@ crates/xgit-core/src/trailer/process.rs	git	trailer.c sequencer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/lists.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/tests.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/commit/notes.rs	git	notes-utils.c notes.c sequencer.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only

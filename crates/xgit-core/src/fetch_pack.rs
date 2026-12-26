@@ -231,7 +231,6 @@ fn report_unmatched_refs(sought: &[Sought], err: &mut dyn Write) -> u8 {
     ret
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     args: &Args,
     environment: &Environment,

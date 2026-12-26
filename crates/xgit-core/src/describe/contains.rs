@@ -139,7 +139,6 @@ fn parse_tag(odb: &Odb, oid: &Oid) -> Option<Tag> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn name_rev(
     store: &mut CommitStore<'_>,
     names: &mut HashMap<Oid, RevName>,
@@ -219,7 +218,6 @@ fn revision_name(names: &HashMap<Oid, RevName>, oid: &Oid) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn contains(
     repository: &Repository,
     environment: &Environment,

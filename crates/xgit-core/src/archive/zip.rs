@@ -246,7 +246,6 @@ impl<'a> ZipArchive<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments, reason = "mirrors the fields of upstream's central directory entry")]
     fn push_dir_entry(
         &mut self,
         creator_version: u16,

@@ -857,7 +857,6 @@ impl Attributes {
         AttrFile { base: base.to_vec(), rules, macros }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn parse_line(
         &self,
         line: &[u8],

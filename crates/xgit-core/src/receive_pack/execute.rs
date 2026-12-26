@@ -63,7 +63,6 @@ fn traversal_error(diagnostics: &mut dyn std::io::Write, error: &Error) -> Resul
     wire::write_all(diagnostics, &line)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn connectivity(
     repository: &Repository,
     environment: &Environment,
@@ -128,7 +127,6 @@ fn hook_stdin(commands: &[&Command]) -> Vec<u8> {
     text
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_commands(
     repository: &Repository,
     environment: &Environment,

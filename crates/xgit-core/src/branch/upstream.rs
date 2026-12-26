@@ -17,7 +17,6 @@ struct Tracking {
 
 /// Upstream `setup_tracking`. Returns `Err(Error::Status(1))` when tracking config could
 /// not be written, after printing what upstream prints.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn setup_tracking(
     workspace: &Workspace<'_>,
     model: &Model,
@@ -148,7 +147,6 @@ pub(crate) fn setup_tracking(
 
 /// Upstream `install_branch_config`. Returns false when writing failed and the errors and
 /// advice have been printed.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_branch_config(
     workspace: &Workspace<'_>,
     local: &[u8],

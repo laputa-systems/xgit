@@ -411,7 +411,6 @@ fn nested_storage(workspace: &Workspace, oid: &Oid) -> Result<(u64, Oid)> {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 fn fill_common(
     workspace: &Workspace,
     atoms: &[UsedAtom],
@@ -448,7 +447,6 @@ fn fill_common(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream grab_values arguments")]
 fn grab_values(
     workspace: &Workspace,
     atoms: &[UsedAtom],

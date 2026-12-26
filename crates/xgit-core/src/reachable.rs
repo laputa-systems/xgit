@@ -69,7 +69,6 @@ pub struct Reachability<'a> {
 }
 
 impl<'a> Reachability<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         odb: &'a Odb,
         repository: &'a Repository,

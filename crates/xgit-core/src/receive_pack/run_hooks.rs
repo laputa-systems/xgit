@@ -39,7 +39,6 @@ fn write_hook_input(directory: &Path, content: &[u8]) -> Result<PathBuf> {
 }
 
 /// Runs every hook of `event` with the given arguments and standard input.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_hook(
     repository: &Repository,
     config: &Config,

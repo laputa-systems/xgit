@@ -453,7 +453,6 @@ fn consider_reference(
     consider(context, odb, show, patterns, show_head, found, &reference.name, &reference.oid, reference.peeled)
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 fn consider(
     context: &mut Context<'_>,
     odb: &Odb,

@@ -144,7 +144,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     Ok(0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prune(
     context: &mut Context<'_>,
     environment: &Environment,
@@ -364,7 +363,6 @@ fn remove_temporary_files(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
