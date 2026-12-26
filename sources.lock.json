@@ -85,6 +85,13 @@
       "commit": "4eaead6094e3ea59fe6cd1521e8313eff677ac10",
       "license": "MIT OR Apache-2.0; elect MIT",
       "role": "secondary storage and transaction tests"
+    },
+    {
+      "name": "git-build",
+      "repo": "laputa-systems/git-build",
+      "commit": "38b1b08b7ed5080827a5c2cfd46b47d1fb3e3b79",
+      "license": "MIT for the CoW donor files; GPL-2.0-only otherwise",
+      "role": "primary CoW implementation and native filesystem helpers"
     }
   ]
 }

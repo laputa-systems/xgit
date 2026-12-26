@@ -322,6 +322,7 @@ pub fn reset_working_tree(
         kind: if flags.hard { Merge::OneWay } else { Merge::TwoWay },
         super_prefix: None,
         recurse_submodules: recurse,
+        worktree_cow_commit: None,
     };
     let settings = crate::index::Settings::from_config(&repository.config)?;
     unpack_trees(repository, environment, odb, &mut index, &trees, &unpack_options, &settings)?;

@@ -80,6 +80,9 @@ pub struct UnpackOptions {
     pub kind: Merge,
     pub super_prefix: Option<Vec<u8>>,
     pub recurse_submodules: bool,
+    /// Upstream `worktree_cow_commit`: a fresh checkout of this commit may clone from another
+    /// worktree with copy-on-write.
+    pub worktree_cow_commit: Option<Oid>,
 }
 
 impl Default for UnpackOptions {
@@ -107,6 +110,7 @@ impl Default for UnpackOptions {
             kind: Merge::None,
             super_prefix: None,
             recurse_submodules: false,
+            worktree_cow_commit: None,
         }
     }
 }
@@ -828,14 +832,75 @@ impl<'a> Unpacker<'a> {
         self.result.retain(|pending| !pending.remove);
         let updates: Vec<Entry> =
             self.result.iter().filter(|pending| pending.update).map(|pending| pending.entry.clone()).collect();
+        let destination = self.repository.work_tree.as_deref();
+        let clones = match (self.options.worktree_cow_commit, destination) {
+            (Some(commit), Some(root)) => crate::cow::prepare(
+                self.repository,
+                self.environment,
+                self.odb,
+                &updates,
+                root,
+                commit,
+            )?,
+            (Some(_), None) => return Err(Error::fatal("this operation must be run in a work tree")),
+            (None, _) => None,
+        };
         let mut checkout = Checkout::new(self.repository, self.environment, self.odb)?;
         checkout.force = true;
         checkout.quiet = true;
         checkout.refresh_cache = true;
         let mut failed = false;
-        for entry in updates {
-            if !checkout.checkout_entry(index, &entry, None)? {
+        let mut verified = 0usize;
+        let mut clone_rejected = 0usize;
+        let mut verification_rejected = 0usize;
+        let mut filter_fallback = 0usize;
+        for (pos, entry) in updates.iter().enumerate() {
+            let outcome = match (clones.as_ref(), destination) {
+                (Some(prepared), Some(root)) => crate::cow::accept(
+                    prepared,
+                    pos,
+                    entry,
+                    self.repository,
+                    self.odb,
+                    index,
+                    self.settings,
+                    root,
+                )?,
+                _ => crate::cow::Outcome::NotCandidate,
+            };
+            match outcome {
+                crate::cow::Outcome::Verified => verified += 1,
+                crate::cow::Outcome::CloneRejected => clone_rejected += 1,
+                crate::cow::Outcome::VerificationRejected => verification_rejected += 1,
+                crate::cow::Outcome::FilterFallback => filter_fallback += 1,
+                crate::cow::Outcome::NotCandidate => {}
+            }
+            if outcome != crate::cow::Outcome::Verified
+                && !checkout.checkout_entry(index, entry, None)?
+            {
                 failed = true;
+            }
+        }
+        if clones.is_some() {
+            if verified > 0 && index.version() == 0 {
+                let explicit = self.environment.get("GIT_INDEX_VERSION").is_some()
+                    || matches!(self.repository.config.integer("index.version")?, Some(version) if version >= 0);
+                if !explicit {
+                    index.set_version(4);
+                }
+            }
+            if crate::trace2::enabled() {
+                let id = crate::trace2::RepositoryId::of(self.repository);
+                let count = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+                crate::trace2::data_integer("worktree-cow", Some(id), "verified", count(verified));
+                crate::trace2::data_integer("worktree-cow", Some(id), "clone_rejected", count(clone_rejected));
+                crate::trace2::data_integer(
+                    "worktree-cow",
+                    Some(id),
+                    "verification_rejected",
+                    count(verification_rejected),
+                );
+                crate::trace2::data_integer("worktree-cow", Some(id), "filter_fallback", count(filter_fallback));
             }
         }
         if failed {

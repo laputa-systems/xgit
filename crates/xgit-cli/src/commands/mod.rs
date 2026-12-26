@@ -12,11 +12,13 @@ mod apply;
 mod archive;
 mod blame;
 mod branch;
+mod bundle;
 mod check_ignore;
 mod check_attr;
 mod check_mailmap;
 mod check_ref_format;
 mod checkout;
+mod clone;
 mod checkout_index;
 mod checkout_worker;
 mod cat_file;
@@ -80,6 +82,7 @@ mod rev_list;
 mod reflog;
 mod read_tree;
 mod receive_pack;
+mod remote;
 mod remote_http;
 mod replace;
 mod repo;
@@ -127,6 +130,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("annotate", blame::annotate),
     ("blame", blame::run),
     ("branch", branch::run),
+    ("bundle", bundle::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
@@ -134,6 +138,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("checkout", checkout::run),
     ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
+    ("clone", clone::run),
     ("cat-file", cat_file::run),
     ("cherry", cherry::run),
     ("clean", clean::run),
@@ -197,6 +202,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
     ("refs", refs::run),
+    ("remote", remote::run),
     ("remote-http", remote_http::run),
     ("replace", replace::run),
     ("repo", repo::run),

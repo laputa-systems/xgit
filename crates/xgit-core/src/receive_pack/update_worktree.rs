@@ -230,6 +230,7 @@ fn push_to_deploy(
         kind: Merge::OneWay,
         super_prefix: None,
         recurse_submodules,
+        worktree_cow_commit: None,
     };
     let result = unpack_trees(
         &repository,

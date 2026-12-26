@@ -116,6 +116,7 @@ pub fn reset_index(
         kind: if two_way { Merge::TwoWay } else { Merge::OneWay },
         super_prefix: None,
         recurse_submodules,
+        worktree_cow_commit: None,
     };
     unpack_trees(repository, environment, odb, index, &trees, &options, &settings)?;
     Ok(())

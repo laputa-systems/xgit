@@ -73,12 +73,14 @@ other Git. The daemon ends with its client or with the script.
 ## Linux
 
 `make linux` runs conform in a container over this worktree's files, uncommitted ones included. It
-needs Docker with user namespaces and builds the pinned oracle and xgit for musl on first use.
+runs through the fleet's `ctrs` Docker context (`DOCKER_CONTEXT=ctrs`, set by `scripts/linux.sh`
+unless already given) with user namespaces, and builds the pinned oracle and xgit for musl on first
+use. Use `LINUX_ARCH=amd64` for the amd64 profile. Do not use Colima or a Docker Desktop VM.
 
 ```sh
+LINUX_ARCH=amd64 make linux LINUX_RUN=baseline   # coordinator only
 make linux LINUX_RUN=self-check
 make linux LINUX_RUN='run --pure t1006'
-make linux LINUX_RUN=baseline            # coordinator only
 ```
 
 `tools/linux/Dockerfile` pins the image and packages. The volume `xgit-linux-ARCH` holds all state;
