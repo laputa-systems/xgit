@@ -161,12 +161,11 @@ fn summary_files(status: &Status<'_>, out: &mut Vec<u8>) -> Result<()> {
             if is_gitlink(entry.mode.bits()) {
                 let env = submodule_env(status);
                 let mut head = None;
-                if let Some((_, refs, _)) = open_submodule(status, &entry.path, &env)? {
-                    if let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? {
-                        if !oid.is_null() {
-                            head = Some(oid);
-                        }
-                    }
+                if let Some((_, refs, _)) = open_submodule(status, &entry.path, &env)?
+                    && let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")?
+                    && !oid.is_null()
+                {
+                    head = Some(oid);
                 }
                 match head {
                     Some(oid) if oid != entry.oid => entries.push(Entry {
@@ -329,12 +328,13 @@ fn generate(status: &Status<'_>, out: &mut Vec<u8>, cached: bool, entry: &Entry)
     let sub = open_submodule(status, &entry.path, &env)?;
     let sub_odb = sub.as_ref().map(|(_, _, odb)| odb);
     let mut oid_dst = entry.oid_dst;
-    if !cached && oid_dst.is_null() && is_gitlink(entry.mod_dst) {
-        if let Some((_, refs, _)) = &sub {
-            if let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? {
-                oid_dst = oid;
-            }
-        }
+    if !cached
+        && oid_dst.is_null()
+        && is_gitlink(entry.mod_dst)
+        && let Some((_, refs, _)) = &sub
+        && let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")?
+    {
+        oid_dst = oid;
     }
     let mut missing_src = false;
     let mut missing_dst = false;
@@ -366,15 +366,16 @@ fn generate(status: &Status<'_>, out: &mut Vec<u8>, cached: bool, entry: &Entry)
         fallback_abbrev(&oid_dst)
     };
     let mut total_commits: i32 = -1;
-    if !missing_src && !missing_dst {
-        if let Some(odb) = sub_odb {
-            if is_gitlink(entry.mod_src) && is_gitlink(entry.mod_dst) {
-                total_commits = symmetric_first_parent_count(odb, entry.oid_src, oid_dst) as i32;
-            } else if is_gitlink(entry.mod_src) {
-                total_commits = chain_len(odb, entry.oid_src) as i32;
-            } else if is_gitlink(entry.mod_dst) {
-                total_commits = chain_len(odb, oid_dst) as i32;
-            }
+    if !missing_src
+        && !missing_dst
+        && let Some(odb) = sub_odb
+    {
+        if is_gitlink(entry.mod_src) && is_gitlink(entry.mod_dst) {
+            total_commits = symmetric_first_parent_count(odb, entry.oid_src, oid_dst) as i32;
+        } else if is_gitlink(entry.mod_src) {
+            total_commits = chain_len(odb, entry.oid_src) as i32;
+        } else if is_gitlink(entry.mod_dst) {
+            total_commits = chain_len(odb, oid_dst) as i32;
         }
     }
     let mut errmsg = Vec::new();
@@ -424,8 +425,9 @@ fn generate(status: &Status<'_>, out: &mut Vec<u8>, cached: bool, entry: &Entry)
     out.extend_from_slice(&line);
     if !errmsg.is_empty() {
         out.extend_from_slice(&errmsg);
-    } else if total_commits > 0 {
-        if let Some(odb) = sub_odb {
+    } else if total_commits > 0
+        && let Some(odb) = sub_odb
+    {
             if is_gitlink(entry.mod_src) && is_gitlink(entry.mod_dst) {
                 if let Some((sub_repo, sub_refs, _)) = &sub {
                     let mut revision = Revision::new(
@@ -469,7 +471,6 @@ fn generate(status: &Status<'_>, out: &mut Vec<u8>, cached: bool, entry: &Entry)
                     out.push(b'\n');
                 }
             }
-        }
     }
     out.push(b'\n');
     Ok(())

@@ -34,7 +34,15 @@ pub fn collect(status: &mut Status<'_>, index: &Index, worktree: &Worktree<'_>) 
     } else {
         collect_changes_index(status, &entries)?;
     }
-    collect_untracked(status, index, worktree)?;
+    let region = crate::trace2::Region::new(
+        "status",
+        "untracked",
+        Some(crate::trace2::RepositoryId::of(status.repository)),
+    );
+    crate::trace2::region_enter(&region);
+    let untracked_result = collect_untracked(status, index, worktree);
+    crate::trace2::region_leave(&region);
+    untracked_result?;
     let get_detached = status.branch.as_deref() == Some(b"HEAD");
     status.get_state(get_detached, index)?;
     if status.state.merge_in_progress && !has_unmerged(status) {
@@ -52,6 +60,17 @@ pub(super) fn expanded_entries(status: &Status<'_>, index: &Index) -> Result<Vec
     if !entries.iter().any(|entry| entry.mode.is_directory()) {
         return Ok(entries.to_vec());
     }
+    let sparse_reported = status.fsmonitor_reported.iter().any(|reported| {
+        entries.iter().any(|entry| entry.mode.is_directory() && reported.starts_with(&entry.path))
+    });
+    let region = crate::trace2::Region::new(
+        "index",
+        "ensure_full_index",
+        Some(crate::trace2::RepositoryId::of(status.repository)),
+    );
+    if sparse_reported {
+        crate::trace2::region_enter(&region);
+    }
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         if !entry.mode.is_directory() {
@@ -68,6 +87,9 @@ pub(super) fn expanded_entries(status: &Status<'_>, index: &Index) -> Result<Vec
         expand_tree(status, &root, &object.data, &mut base, entry, &mut out)?;
     }
     out.sort_by(|a, b| (a.path.as_slice(), a.stage).cmp(&(b.path.as_slice(), b.stage)));
+    if sparse_reported {
+        crate::trace2::region_leave(&region);
+    }
     Ok(out)
 }
 
@@ -441,6 +463,9 @@ fn collect_changes_worktree(
         if entry.mode.is_directory() || entry.skip_worktree {
             continue;
         }
+        if status.fsmonitor_valid.contains(&entry.path) {
+            continue;
+        }
         let ignore = match arg_ignore {
             Some(mode) => mode,
             None => submodule::configured_ignore(status, index, &entry.path)?,
@@ -506,6 +531,9 @@ fn collect_changes_worktree(
             continue;
         }
         if worktree.matches(index, entry, &meta, Trust::Marks)? {
+            if status.fsmonitor_active {
+                status.fsmonitor_valid.insert(entry.path.clone());
+            }
             continue;
         }
         status.workdir_dirty = true;
@@ -543,6 +571,9 @@ fn collect_untracked(status: &mut Status<'_>, index: &Index, worktree: &Worktree
     if status.show_untracked_files == super::ShowUntracked::No {
         return Ok(());
     }
+    if status.fsmonitor_suppress_untracked {
+        return Ok(());
+    }
     let start = std::time::Instant::now();
     let pathspec = status.pathspec.clone();
     let mut normal_flags = Flags::default();
@@ -551,7 +582,15 @@ fn collect_untracked(status: &mut Status<'_>, index: &Index, worktree: &Worktree
         normal_flags.insert(Flags::HIDE_EMPTY_DIRECTORIES);
     }
     let _ = worktree;
-    {
+    if let Some(entries) = crate::untracked_cache::collect(status, index)? {
+        for entry in entries {
+            if dir::index_name_is_other(index, &entry)? {
+                status.untracked.push(entry);
+            }
+        }
+        status.untracked.sort();
+        status.untracked.dedup();
+    } else {
         let mut dir = Dir::new(
             status.environment,
             status.repository,
@@ -561,13 +600,25 @@ fn collect_untracked(status: &mut Status<'_>, index: &Index, worktree: &Worktree
         )?;
         dir.flags = normal_flags;
         dir.setup_standard_excludes()?;
-        dir.fill_directory(&pathspec)?;
+        if crate::trace2::enabled() {
+            let repo_id = crate::trace2::RepositoryId::of(status.repository);
+            let region = crate::trace2::Region::new("dir", "read_directory", Some(repo_id));
+            crate::trace2::region_enter(&region);
+            let filled = dir.fill_directory(&pathspec);
+            crate::trace2::data("read_directory", Some(repo_id), "path", b"");
+            crate::trace2::data_integer("read_directory", Some(repo_id), "directories-visited", 1);
+            crate::trace2::region_leave(&region);
+            filled?;
+        } else {
+            dir.fill_directory(&pathspec)?;
+        }
         for entry in dir.entries() {
             if dir::index_name_is_other(index, &entry.name)? {
                 status.untracked.push(entry.name.clone());
             }
         }
         status.untracked.sort();
+        status.untracked.dedup();
     }
     if status.show_ignored_mode.is_on() {
         status.ignored = super::ignored::collect(status, index)?;

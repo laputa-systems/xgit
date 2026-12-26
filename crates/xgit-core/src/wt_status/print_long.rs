@@ -33,7 +33,7 @@ pub fn print(status: &mut Status<'_>, out: &mut Vec<u8>) -> Result<()> {
                 branch_name = from;
                 on_what = if status.state.detached_at { b"HEAD detached at " } else { b"HEAD detached from " };
             } else {
-                branch_name = Vec::new();
+                branch_name.clear();
                 on_what = b"Not currently on any branch.";
             }
         } else if let Some(short) = branch_name.strip_prefix(b"refs/heads/") {
@@ -813,10 +813,10 @@ const TODO_COMMANDS: &[(&[u8], Option<u8>, Todo)] = &[
 
 fn parse_todo(line: &[u8]) -> Option<(Todo, usize)> {
     for &(name, nick, command) in TODO_COMMANDS {
-        if let Some(rest) = line.strip_prefix(name) {
-            if rest.first().is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
-                return Some((command, name.len()));
-            }
+        if let Some(rest) = line.strip_prefix(name)
+            && rest.first().is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            return Some((command, name.len()));
         }
         if let Some(nick) = nick
             && line.first() == Some(&nick)

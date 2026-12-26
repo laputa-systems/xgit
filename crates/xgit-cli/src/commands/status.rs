@@ -271,7 +271,7 @@ fn execute(
     if !status.relative_paths || matches!(status.status_format, Format::Porcelain | Format::PorcelainV2) {
         status.prefix = None;
     }
-    let index_path = Index::path(repository, &context.environment, &context.directory()?);
+    let index_path = Index::path(repository, &context.environment, context.directory()?);
     let index_before = std::fs::read(&index_path).ok();
     let mut index = Index::read_with_sparsity(
         repository,
@@ -287,6 +287,14 @@ fn execute(
     };
     index.refresh(&worktree, refresh)?;
     status.collect(&index, &worktree)?;
+    if let Some(extension) = status.untracked_extension.take() {
+        index.set_extension(*b"UNTR", extension);
+    } else if status.drop_untracked_cache {
+        index.remove_untracked_cache();
+    }
+    if let Some(extension) = status.fsmonitor_extension(&index) {
+        index.set_extension(*b"FSMN", extension);
+    }
     if context.environment.flag("GIT_OPTIONAL_LOCKS", true)? {
         let settings = worktree.settings();
         let needs_write = index.is_changed() || index.has_racy_entries(settings);

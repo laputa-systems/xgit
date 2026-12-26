@@ -20,7 +20,7 @@ pub use state::{State, Whence};
 pub use submodule::parse_ignore as validate_ignore_submodules;
 pub use tracking::{TrackingInfo, stat_tracking_info, format_tracking_info};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::advice::{Advice, Topic};
 use crate::color::{self, ColorBool};
@@ -155,6 +155,14 @@ pub struct Status<'a> {
     pub state: State,
     pub index: Option<Index>,
     pub index_entries: Vec<crate::index::Entry>,
+    pub fsmonitor_valid: HashSet<Vec<u8>>,
+    pub fsmonitor_active: bool,
+    pub fsmonitor_token: Option<Vec<u8>>,
+    pub fsmonitor_trusted: bool,
+    pub fsmonitor_suppress_untracked: bool,
+    pub fsmonitor_reported: Vec<Vec<u8>>,
+    pub untracked_extension: Option<Vec<u8>>,
+    pub drop_untracked_cache: bool,
     pub change: BTreeMap<Vec<u8>, ChangeData>,
     pub untracked: Vec<Vec<u8>>,
     pub ignored: Vec<Vec<u8>>,
@@ -247,6 +255,14 @@ impl<'a> Status<'a> {
             state: State::default(),
             index: None,
             index_entries: Vec::new(),
+            fsmonitor_valid: HashSet::new(),
+            fsmonitor_active: false,
+            fsmonitor_token: None,
+            fsmonitor_trusted: false,
+            fsmonitor_suppress_untracked: false,
+            fsmonitor_reported: Vec::new(),
+            untracked_extension: None,
+            drop_untracked_cache: false,
             change: BTreeMap::new(),
             untracked: Vec::new(),
             ignored: Vec::new(),
@@ -326,19 +342,19 @@ impl<'a> Status<'a> {
                 }
             } else if key == b"status.renames" {
                 self.detect_rename = rename_value(entry)?;
-            } else if let Some(slot) = key.strip_prefix(b"status.color.").or_else(|| key.strip_prefix(b"color.status.")) {
-                if let Some(index) = status_slot(slot) {
-                    let value = entry.string()?;
-                    self.color_palette[index] = color::parse(value).ok_or_else(|| Error::Failed {
-                        message: crate::error::message([
-                            &"invalid color value: " as _,
-                            &value as _,
-                            &"\nfatal: " as _,
-                            &entry.refusal() as _,
-                        ]),
-                        status: 128,
-                    })?;
-                }
+            } else if let Some(slot) = key.strip_prefix(b"status.color.").or_else(|| key.strip_prefix(b"color.status."))
+                && let Some(index) = status_slot(slot)
+            {
+                let value = entry.string()?;
+                self.color_palette[index] = color::parse(value).ok_or_else(|| Error::Failed {
+                    message: crate::error::message([
+                        &"invalid color value: " as _,
+                        &value as _,
+                        &"\nfatal: " as _,
+                        &entry.refusal() as _,
+                    ]),
+                    status: 128,
+                })?;
             }
         }
         Ok(())
@@ -392,28 +408,31 @@ impl<'a> Status<'a> {
     pub fn finalize_config(&mut self) {
         let use_deferred = !matches!(self.status_format, Format::Porcelain | Format::PorcelainV2)
             && !self.null_termination;
-        if self.null_termination {
-            if matches!(self.status_format, Format::None | Format::Unspecified) {
-                self.status_format = Format::Porcelain;
-            }
+        if self.null_termination
+            && matches!(self.status_format, Format::None | Format::Unspecified)
+        {
+            self.status_format = Format::Porcelain;
         }
-        if use_deferred && self.status_format == Format::Unspecified {
-            if let Some(format) = self.deferred.status_format {
-                self.status_format = format;
-            }
+        if use_deferred
+            && self.status_format == Format::Unspecified
+            && let Some(format) = self.deferred.status_format
+        {
+            self.status_format = format;
         }
         if self.status_format == Format::Unspecified {
             self.status_format = Format::None;
         }
-        if use_deferred && !self.show_branch_explicit {
-            if let Some(show_branch) = self.deferred.show_branch {
-                self.show_branch = show_branch;
-            }
+        if use_deferred
+            && !self.show_branch_explicit
+            && let Some(show_branch) = self.deferred.show_branch
+        {
+            self.show_branch = show_branch;
         }
-        if use_deferred && self.ahead_behind_flags == AheadBehind::Unspecified {
-            if let Some(ahead) = self.deferred.ahead_behind {
-                self.ahead_behind_flags = ahead;
-            }
+        if use_deferred
+            && self.ahead_behind_flags == AheadBehind::Unspecified
+            && let Some(ahead) = self.deferred.ahead_behind
+        {
+            self.ahead_behind_flags = ahead;
         }
         if self.ahead_behind_flags == AheadBehind::Unspecified {
             self.ahead_behind_flags = AheadBehind::Full;
