@@ -1722,7 +1722,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn nonrecursive(
+    pub(super) fn nonrecursive(
         &self,
         base_tree: Oid,
         side1_tree: Oid,

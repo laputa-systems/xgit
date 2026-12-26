@@ -649,7 +649,6 @@ crates/xgit-core/src/http/client.rs	git	http.c remote-curl.c	GPL-2.0-only
 crates/xgit-core/src/http/config.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/cookies.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/remote.rs	git	remote-curl.c	GPL-2.0-only
-crates/xgit-core/src/http/tls.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/trace.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/url.rs	git	http.c	GPL-2.0-only
 crates/xgit-cli/src/commands/remote_http.rs	git	remote-curl.c	GPL-2.0-only
@@ -672,6 +671,16 @@ crates/xgit-core/src/clone/urls.rs	git	builtin/clone.c dir.c setup.c transport.c
 crates/xgit-cli/src/commands/bundle.rs	git	builtin/bundle.c	GPL-2.0-only
 crates/xgit-core/src/bundle.rs	git	bundle.c	GPL-2.0-only
 crates/xgit-core/src/bundle/create.rs	git	bundle.c	GPL-2.0-only
+crates/xgit-core/src/sequencer.rs	git	sequencer.c builtin/revert.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/options.rs	git	sequencer.c builtin/revert.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/state.rs	git	sequencer.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/todo.rs	git	sequencer.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/message.rs	git	sequencer.c trailer.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/merge.rs	git	sequencer.c merge-ort.c merge.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/commit.rs	git	sequencer.c builtin/commit.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/pick.rs	git	sequencer.c	GPL-2.0-only
+crates/xgit-core/src/sequencer/control.rs	git	sequencer.c	GPL-2.0-only
+crates/xgit-cli/src/commands/cherry_pick.rs	git	builtin/revert.c sequencer.c	GPL-2.0-only
 crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
 crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
 crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only

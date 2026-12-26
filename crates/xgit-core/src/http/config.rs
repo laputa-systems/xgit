@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use h12tiny_tls_system::SpkiPin;
+
 use crate::config::{Config, Entry, split_key};
 use crate::environment::Environment;
 use crate::url::{UrlInfo, UrlMatchItem, compare_matches, match_urls, url_normalize, url_normalize_pattern};
@@ -21,12 +23,6 @@ pub enum ProactiveAuth {
     None,
     Auto,
     Basic,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PinnedPubKey {
-    Hashes(Vec<u8>),
-    Path(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +46,7 @@ pub struct Settings {
     pub ssl_version: Option<Vec<u8>>,
     pub ssl_cipher_list: Option<Vec<u8>>,
     pub ssl_try: bool,
-    pub pinned_pubkey: Option<PinnedPubKey>,
+    pub pinned_pubkey: Option<Vec<SpkiPin>>,
     pub proactive_auth: ProactiveAuth,
     pub empty_auth: Option<bool>,
     pub retry_after: i64,
@@ -118,16 +114,36 @@ fn path_value(entry: &Entry, environment: &Environment) -> Result<Option<PathBuf
     entry.path(environment)
 }
 
-fn pinned_pubkey_value(entry: &Entry, environment: &Environment) -> Result<Option<PinnedPubKey>> {
+fn malformed_pin(value: &[u8]) -> Error {
+    Error::fatal(format!(
+        "malformed http.pinnedPubKey value '{}'",
+        String::from_utf8_lossy(value)
+    ))
+}
+
+fn pinned_pubkey_value(entry: &Entry, environment: &Environment) -> Result<Option<Vec<SpkiPin>>> {
     let value = entry.string()?;
     let without_optional = value.strip_prefix(b":(optional)").unwrap_or(value);
     if without_optional.starts_with(b"sha256//") {
         if without_optional.len() != value.len() {
-            return Err(Error::fatal("malformed http.pinnedPubKey value"));
+            return Err(malformed_pin(value));
         }
-        return Ok(Some(PinnedPubKey::Hashes(value.to_vec())));
+        let mut pins = Vec::new();
+        for token in value.split(|&byte| byte == b';') {
+            let text = std::str::from_utf8(token).map_err(|_| malformed_pin(value))?;
+            let pin = SpkiPin::parse_sha256_base64(text).map_err(|_| malformed_pin(value))?;
+            pins.push(pin);
+        }
+        return Ok(Some(pins));
     }
-    Ok(path_value(entry, environment)?.map(PinnedPubKey::Path))
+    let Some(path) = path_value(entry, environment)? else { return Ok(None) };
+    let pin = SpkiPin::from_public_key_file(&path).map_err(|error| {
+        Error::fatal(format!(
+            "unable to load pinned public key file {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(vec![pin]))
 }
 
 impl Settings {
@@ -361,28 +377,78 @@ mod tests {
         Settings::load(environment, &config, b"https://example.com/repo.git")
     }
 
+    const LEAF_PUB_PEM: &str = r#"-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxNJhUHtfuudaz2IjIdaq
+sPwH9bWS32fFNyZiCzRsH2JH/WweD2Gio9WSt2uh/ZLM3bAVZ36HpP2wi56MDB9S
+ELn2g8lT9ahlehlZW5hQVkqMkNm7nzjPltM0pIcKMht3TUwebJJ6BF4/Hzt7kJCu
+R0y/odQEV7eQ5ckJbZ2YwDmImVQmclsQ2pRH8y2OzPzEKGZ2R83cQgIc9iRlyj2/
+w6ART/cUU9IG7dOpvdlFUwiAzh7tg8r5enfOVCjHgfH/+fwkYcXS6dga+M7mQaXl
+6vZ8IvtqhxpqAv7g72wL0VZ7Yw8H72xXeYJlZu59FOyMHUlDFP384GWiSSoAnmKk
+qwIDAQAB
+-----END PUBLIC KEY-----
+"#;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("xgit-http-config-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
     #[test]
     fn pinned_pubkey_accepts_hashes_and_paths() {
-        let hash = b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=";
+        let expected = SpkiPin::parse_sha256_base64("sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=").unwrap();
         let mut hashes = environment();
-        hashes.push_config(b"http.pinnedPubKey", Some(hash));
-        assert_eq!(load(&mut hashes).unwrap().pinned_pubkey, Some(PinnedPubKey::Hashes(hash.to_vec())));
+        hashes.push_config(b"http.pinnedPubKey", Some(b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8="));
+        let pins = load(&mut hashes).unwrap().pinned_pubkey.unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].digest(), expected.digest());
 
-        let multiple = b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=;sha256//ovcGeqPjtWfvLWTNF+zAT5bj1Qhr4Gtl44Xs8+sQAP0=";
         let mut hashes = environment();
-        hashes.push_config(b"http.pinnedPubKey", Some(multiple));
-        assert_eq!(load(&mut hashes).unwrap().pinned_pubkey, Some(PinnedPubKey::Hashes(multiple.to_vec())));
-
-        let mut path = environment();
-        path.push_config(b"http.pinnedPubKey", Some(b"~/keys/pin.pem"));
-        assert_eq!(
-            load(&mut path).unwrap().pinned_pubkey,
-            Some(PinnedPubKey::Path(PathBuf::from("/home/tester/keys/pin.pem")))
+        hashes.push_config(
+            b"http.pinnedPubKey",
+            Some(b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=;sha256//ovcGeqPjtWfvLWTNF+zAT5bj1Qhr4Gtl44Xs8+sQAP0="),
         );
+        assert_eq!(load(&mut hashes).unwrap().pinned_pubkey.unwrap().len(), 2);
+
+        let dir = temp_dir("pin-path");
+        std::fs::write(dir.join("pin.pem"), LEAF_PUB_PEM).unwrap();
+        let mut path = environment();
+        path.set("HOME", dir.to_str().unwrap());
+        path.push_config(b"http.pinnedPubKey", Some(b"~/pin.pem"));
+        let pins = load(&mut path).unwrap().pinned_pubkey.unwrap();
+        assert_eq!(pins, vec![SpkiPin::from_public_key_file(&dir.join("pin.pem")).unwrap()]);
+        let _ = std::fs::remove_dir_all(&dir);
 
         let mut optional_hash = environment();
         optional_hash.push_config(b"http.pinnedPubKey", Some(b":(optional)sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8="));
         assert!(load(&mut optional_hash).is_err());
+    }
+
+    #[test]
+    fn malformed_pinned_pubkeys_fail_closed() {
+        let dir = temp_dir("pin-bad");
+        let missing = dir.join("missing.pem");
+        std::fs::write(dir.join("garbage.pem"), b"not a public key").unwrap();
+        for value in [
+            b"".as_slice(),
+            b"sha256//",
+            b"sha256//AAAA",
+            b"sha256//*******************************************=",
+            b"md5//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=",
+            b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=;",
+            b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=;garbage",
+        ] {
+            let mut env = environment();
+            env.push_config(b"http.pinnedPubKey", Some(value));
+            assert!(load(&mut env).is_err(), "{:?} was accepted", String::from_utf8_lossy(value));
+        }
+        for path in [missing, dir.join("garbage.pem"), dir.clone()] {
+            let mut env = environment();
+            env.push_config(b"http.pinnedPubKey", Some(path.to_str().unwrap().as_bytes()));
+            assert!(load(&mut env).is_err(), "{} was accepted", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

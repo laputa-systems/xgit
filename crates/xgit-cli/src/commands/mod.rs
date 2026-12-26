@@ -23,6 +23,7 @@ mod checkout_index;
 mod checkout_worker;
 mod cat_file;
 mod cherry;
+mod cherry_pick;
 mod clean;
 mod column;
 mod commit;
@@ -143,6 +144,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("clone", clone::run),
     ("cat-file", cat_file::run),
     ("cherry", cherry::run),
+    ("cherry-pick", cherry_pick::run),
     ("clean", clean::run),
     ("column", column::run),
     ("commit", commit::run),

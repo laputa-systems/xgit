@@ -118,6 +118,7 @@ pub mod revwalk;
 pub mod rm;
 pub mod run_command;
 pub mod send_pack;
+pub mod sequencer;
 pub mod serve;
 pub mod server_info;
 pub mod shallow;
