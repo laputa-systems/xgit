@@ -514,6 +514,13 @@ crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-core/src/checkout.rs	git	builtin/checkout.c checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/switch.rs	git	builtin/checkout.c checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/paths.rs	git	builtin/checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/patch.rs	git	add-patch.c builtin/checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/tracking.rs	git	checkout.c remote.c	GPL-2.0-only
+crates/xgit-core/src/checkout/submodule.rs	git	submodule.c entry.c unpack-trees.c	GPL-2.0-only
+crates/xgit-cli/src/commands/checkout.rs	git	builtin/checkout.c	GPL-2.0-only
 crates/xgit-cli/src/commands/notes.rs	git	builtin/notes.c notes.c notes-utils.c notes-merge.c	GPL-2.0-only
 crates/xgit-core/src/notes.rs	git	notes.c notes-utils.c builtin/notes.c	GPL-2.0-only
 crates/xgit-core/src/notes/tree.rs	git	notes.c	GPL-2.0-only

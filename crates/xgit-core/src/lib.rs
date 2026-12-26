@@ -11,6 +11,7 @@ pub mod archive;
 pub mod branch;
 pub mod attributes;
 pub mod cache_tree;
+pub mod checkout;
 pub mod clean;
 pub mod color;
 pub mod column;
