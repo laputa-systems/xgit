@@ -1624,6 +1624,9 @@ fn run_in_repository(
         in_work_tree,
     };
     parse_arguments(&mut cli, words, &parse_context)?;
+    if !prefix.is_empty() {
+        cli.diff.prefix = Some(prefix.clone());
+    }
     if let Some(raw) = cli.diff.output_file.take() {
         let resolved = if raw.first() == Some(&b'/') {
             raw

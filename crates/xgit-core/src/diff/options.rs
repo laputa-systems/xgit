@@ -869,7 +869,11 @@ pub fn parse_short(
             });
             consumed(took_rest, took_next)
         }
-        'O' => Err(Error::unsupported("-O/--orderfile")),
+        'O' => {
+            let (value, took_rest, took_next) = required("-O", rest, next)?;
+            options.orderfile = Some(value.to_vec());
+            consumed(took_rest, took_next)
+        }
         'I' => {
             let (value, took_rest, took_next) = required("-I", rest, next)?;
             parse_ignore_regex(options, value)?;

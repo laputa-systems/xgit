@@ -9,12 +9,14 @@ mod rename;
 
 pub(crate) use rename::diff_unmodified_pair;
 
+use std::os::unix::ffi::OsStrExt as _;
+
 use crate::diff::{
     FilePair, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
     STATUS_RENAMED, STATUS_TYPE_CHANGED, STATUS_UNKNOWN, STATUS_UNMERGED,
 };
 use crate::odb::Odb;
-use crate::Result;
+use crate::{Error, Result};
 
 fn filter_letters() -> [u8; 10] {
     *b"ACDMRTXU*B"
@@ -97,6 +99,57 @@ pub fn apply_filter(options: &Options, pairs: &mut Vec<FilePair>) {
     pairs.retain(|pair| match_filter(bits, pair));
 }
 
+/// Upstream `diffcore-order.c`: sorts the pairs by the patterns of an order file. A pattern
+/// matches a path or any of its leading directories; pairs that match none keep their order at
+/// the end.
+fn order(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
+    let Some(orderfile) = &options.orderfile else { return Ok(()) };
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(orderfile));
+    let data = std::fs::read(path).map_err(|error| Error::io("failed to read orderfile", path, &error))?;
+    let mut patterns: Vec<&[u8]> = Vec::new();
+    for line in data.split(|&byte| byte == b'\n') {
+        if line.first() == Some(&b'#') {
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        patterns.push(line);
+    }
+    let flags = crate::wildmatch::Flags::default();
+    let match_order = |name: &[u8]| -> usize {
+        for (index, pattern) in patterns.iter().enumerate() {
+            let mut candidate = name.to_vec();
+            loop {
+                if crate::wildmatch::matches(pattern, &candidate, flags) {
+                    return index;
+                }
+                match candidate.iter().rposition(|&byte| byte == b'/') {
+                    Some(at) => candidate.truncate(at),
+                    None => break,
+                }
+            }
+        }
+        patterns.len()
+    };
+    let mut ranked: Vec<(usize, usize)> = pairs
+        .iter()
+        .enumerate()
+        .map(|(index, pair)| (match_order(&pair.two.path), index))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let taken = std::mem::take(pairs);
+    let mut slots: Vec<Option<FilePair>> = taken.into_iter().map(Some).collect();
+    *pairs = ranked
+        .into_iter()
+        .filter_map(|(_, index)| slots[index].take())
+        .collect();
+    Ok(())
+}
+
 fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
     let Some(path) = &options.rotate_to else { return Ok(()) };
     if pairs.is_empty() {
@@ -167,6 +220,9 @@ pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> 
     }
     if options.pickaxe.is_some() || options.find_object.is_some() {
         pickaxe::diffcore_pickaxe(options, pairs, odb)?;
+    }
+    if options.orderfile.is_some() {
+        order(options, pairs)?;
     }
     if options.rotate_to.is_some() {
         rotate(options, pairs)?;

@@ -11,6 +11,8 @@ mod stat;
 mod tree;
 mod whitespace;
 
+use std::os::unix::ffi::OsStrExt as _;
+
 use crate::attributes::{Attributes, Sources};
 use crate::config::Config;
 use crate::environment::Environment;
@@ -561,6 +563,16 @@ impl Options {
                 Error::fatal(format!("invalid color value: {}", String::from_utf8_lossy(value)))
             })?;
         }
+        if let Some(entry) = config.get("diff.autorefreshindex") {
+            self.skip_stat_unmatch = entry.flag()?;
+        } else {
+            self.skip_stat_unmatch = true;
+        }
+        if let Some(entry) = config.get("diff.orderfile") {
+            if let Some(path) = entry.path(environment)? {
+                self.orderfile = Some(path.as_os_str().as_bytes().to_vec());
+            }
+        }
         if let Some(value) = config.string("diff.external")? {
             self.external_command = Some(value.to_vec());
         }
@@ -713,6 +725,18 @@ pub struct DiffEnv<'a> {
     pub ellipsis: bool,
 }
 
+/// Whether the patch of a pair is nonempty, the way `diff_from_contents` asks for raw output.
+fn content_differs(options: &Options, pair: &FilePair, env: &DiffEnv<'_>) -> Result<bool> {
+    if pair.status == STATUS_UNKNOWN {
+        return Ok(false);
+    }
+    let mut probe = options.clone();
+    probe.output_format = DIFF_FORMAT_PATCH;
+    probe.diff_from_contents = false;
+    let mut sink = Vec::new();
+    patch::process_pair(&mut probe, pair, env, &mut sink)
+}
+
 /// Outputs a diff queue in the configured formats, in upstream `diff_flush` order.
 pub fn flush(
     options: &mut Options,
@@ -748,11 +772,8 @@ pub fn flush(
                     if pair.status == STATUS_UNKNOWN {
                         continue;
                     }
-                    if options.diff_from_contents {
-                        let mut sink = Vec::new();
-                        if !patch::process_pair(options, pair, env, &mut sink)? {
-                            continue;
-                        }
+                    if options.diff_from_contents && !content_differs(options, pair, env)? {
+                        continue;
                     }
                     let formatting =
                         Formatting::new(options, env.odb, env.quote_path, env.ellipsis);

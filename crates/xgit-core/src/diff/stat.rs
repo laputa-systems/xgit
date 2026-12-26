@@ -130,7 +130,7 @@ pub fn compute_diffstat(
                 funccontext: false,
                 find_func: None,
             };
-            let hunks = xdiff::diff_ignoring(&data1, &data2, options.xdl_flags, &emit, &options.ignore_regex);
+            let hunks = xdiff::diff_ignoring(&data1, &data2, options.xdl_flags, &emit, &options.ignore_regex, &options.anchors);
             let mut added = 0u64;
             let mut deleted = 0u64;
             for hunk in hunks {

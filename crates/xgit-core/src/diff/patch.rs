@@ -459,6 +459,7 @@ fn emit_filepair_lines(
 fn hunk_header_text(options: &Options, hunk: &xdiff::Hunk, out: &mut Vec<u8>) {
     let frag = options.slot(SLOT_FRAGINFO);
     let reset = options.reset();
+    out.extend_from_slice(&options.line_prefix);
     out.extend_from_slice(frag);
     out.extend_from_slice(b"@@ -");
     out.extend_from_slice(hunk.old_start.to_string().as_bytes());
@@ -880,8 +881,14 @@ fn emit_text_diff(
         funccontext: options.funccontext,
         find_func: funcname.map(|_| &find as &dyn Fn(&[u8]) -> Option<Vec<u8>>),
     };
-    let hunks =
-        xdiff::diff_ignoring(data1, data2, options.xdl_flags, &emit_options, &options.ignore_regex);
+    let hunks = xdiff::diff_ignoring(
+        data1,
+        data2,
+        options.xdl_flags,
+        &emit_options,
+        &options.ignore_regex,
+        &options.anchors,
+    );
     if hunks.is_empty() {
         return Ok(false);
     }

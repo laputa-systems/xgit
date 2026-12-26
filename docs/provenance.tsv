@@ -336,6 +336,9 @@ crates/xgit-core/src/diff/tree.rs	git	tree-diff.c	GPL-2.0-only
 crates/xgit-core/src/diff/whitespace.rs	git	ws.c diff.c merge-ll.c	GPL-2.0-only
 crates/xgit-core/src/diff_lib.rs	git	diff-lib.c read-cache.c	GPL-2.0-only
 crates/xgit-core/src/diff_noindex.rs	git	diff-no-index.c	GPL-2.0-only
+crates/xgit-core/src/xdiff/patience.rs	git	xdiff/xpatience.c	GPL-2.0-only
+crates/xgit-core/src/xdiff/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
+crates/xgit-core/src/userdiff/builtin.rs	git	userdiff.c	GPL-2.0-only
 crates/xgit-core/src/combined_diff.rs	git	combine-diff.c	GPL-2.0-only
 crates/xgit-core/src/diffcore.rs	git	diffcore.h diff.c	GPL-2.0-only
 crates/xgit-core/src/diffcore/break_pairs.rs	git	diffcore-break.c	GPL-2.0-only
