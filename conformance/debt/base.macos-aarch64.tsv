@@ -6,6 +6,7 @@ t0002-gitfile	14
 t0020-crlf	27
 t0035-safe-bare-repository	2,4-7,9,11-14
 t0090-cache-tree	22
+t0210-trace2-normal	14
 t0410-partial-clone	11,13-17,34,41
 t0411-clone-from-partial	1,5-7
 t0611-reftable-httpd	1
@@ -68,6 +69,7 @@ t5617-clone-submodules-remote	3-9
 t5619-clone-local-ambiguous-transport	1-2
 t5700-protocol-v1	20,22-24
 t5702-protocol-v2	37-89
+t5703-upload-pack-ref-in-want	9,11,25,27
 t6020-bundle-misc	14,17,19-23,33
 t6115-rev-list-du	1,11
 t6120-describe	95
@@ -83,6 +85,7 @@ t7528-signed-commit-ssh	1,4
 t7706-repack-drop-filtered	1
 t7810-grep	265
 t7814-grep-recurse-submodules	33
+t8002-blame	135
 t9210-scalar	7
 t9350-fast-export	36-37
 x5584-http-retry-after-zero	2
