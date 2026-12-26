@@ -2,10 +2,11 @@
 //! the status report. Ported from upstream `connect.c` (`discover_version`,
 //! `get_remote_heads`) and `send-pack.c`.
 
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
 use crate::connect::{ProtocolVersion, Tunnel};
+use crate::transport::{RemoteHelper, StdioStream};
 use crate::environment::Environment;
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
@@ -16,6 +17,32 @@ use crate::{Error, Result};
 
 use super::pack;
 use super::{put, warning_line, Args, PushReport, Ref, RefStatus};
+
+pub trait WireStream: Read + Write {
+    fn half_close(&mut self);
+}
+
+impl WireStream for Tunnel {
+    fn half_close(&mut self) {
+        self.close_write();
+    }
+}
+
+impl WireStream for RemoteHelper {
+    fn half_close(&mut self) {
+        self.close_write();
+    }
+}
+
+impl WireStream for StdioStream {
+    fn half_close(&mut self) {}
+}
+
+impl<T: WireStream + ?Sized> WireStream for &mut T {
+    fn half_close(&mut self) {
+        (**self).half_close();
+    }
+}
 
 pub struct Advertised {
     pub refs: Vec<Ref>,
@@ -105,7 +132,7 @@ fn process_shallow(line: &[u8], hash: HashKind, shallow: &mut Vec<Oid>) -> Resul
     Ok(true)
 }
 
-pub fn advertisement(tunnel: &mut Tunnel, repository_hash: HashKind) -> Result<Advertised> {
+pub fn advertisement<R: Read>(tunnel: &mut R, repository_hash: HashKind) -> Result<Advertised> {
     let mut reader = pktline::Reader::new(&mut *tunnel, HashKind::Sha1);
     reader.die_on_err = true;
     let version = match reader.peek()? {
@@ -281,8 +308,8 @@ fn finish_sideband(pending: &mut Vec<u8>, err: &mut dyn Write) -> Result<()> {
     put(err, &shown)
 }
 
-fn collect_report(
-    tunnel: &mut Tunnel,
+fn collect_report<R: Read>(
+    tunnel: &mut R,
     use_sideband: bool,
     err: &mut dyn Write,
 ) -> Result<Option<std::collections::VecDeque<pktline::Packet>>> {
@@ -370,8 +397,8 @@ fn find_ref_from(refs: &[Ref], start: usize, name: &[u8]) -> Option<usize> {
     refs.iter().enumerate().skip(start).find(|(_, reference)| reference.name == name).map(|(at, _)| at)
 }
 
-fn receive_status(
-    tunnel: &mut Tunnel,
+fn receive_status<R: Read>(
+    tunnel: &mut R,
     hash: HashKind,
     refs: &mut [Ref],
     use_sideband: bool,
@@ -518,8 +545,8 @@ fn receive_status(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn exchange(
-    tunnel: &mut Tunnel,
+pub fn exchange<S: WireStream>(
+    tunnel: &mut S,
     repository: &Repository,
     environment: &Environment,
     directory: &Path,
@@ -656,11 +683,9 @@ pub fn exchange(
                 &format!(". status: {status}") as _,
             ]),
         )?;
-        let mut out = Vec::new();
-        flush(&mut out)?;
-        tunnel.write_all(&out).map_err(|error| {
-            Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
-        })?;
+        pktline::write_flush(tunnel)
+            .and_then(|()| tunnel.flush())
+            .map_err(|error| Error::fatal(format!("write failure: {}", crate::error::errno_text(&error))))?;
         return Ok(1);
     }
     let _ = disable_bitmaps;
@@ -693,34 +718,70 @@ pub fn exchange(
         }
     }
     flush(&mut request)?;
-    tunnel.write_all(&request).map_err(|error| {
-        Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
-    })?;
-    if need_pack_data && cmds_sent > 0 {
-        let pack_result = pack::send_pack_data(
-            tunnel,
-            repository,
-            environment,
-            directory,
-            odb,
-            remote_refs,
-            extra_have,
-            shallow_oids,
-            use_thin_pack,
-            use_ofs_delta,
-            args,
-            err,
-        );
-        if let Err(error) = pack_result {
-            tunnel.close_write();
-            return Err(error);
+    let mut ret = if args.stateless_rpc {
+        let send_body = !args.dry_run && (cmds_sent > 0 || !shallow_oids.is_empty());
+        if send_body {
+            let mut body = std::mem::take(&mut request);
+            if need_pack_data && cmds_sent > 0 {
+                pack::send_pack_data(
+                    &mut body,
+                    repository,
+                    environment,
+                    directory,
+                    odb,
+                    remote_refs,
+                    extra_have,
+                    shallow_oids,
+                    use_thin_pack,
+                    use_ofs_delta,
+                    args,
+                    err,
+                )?;
+            }
+            for chunk in body.chunks(pktline::MAX_DATA - 1) {
+                pktline::write(tunnel, chunk).map_err(|error| Error::fatal(error.message()))?;
+            }
+            if cmds_sent > 0 {
+                pktline::write_flush(tunnel)
+                    .and_then(|()| tunnel.flush())
+                    .map_err(|error| Error::fatal(format!("write failure: {}", crate::error::errno_text(&error))))?;
+            }
         }
-    }
-    tunnel.close_write();
-    let mut ret = if status_report != 0 && cmds_sent > 0 {
-        receive_status(tunnel, repository.format.hash, remote_refs, use_sideband, err)?
+        let received = if status_report != 0 && cmds_sent > 0 {
+            receive_status(tunnel, repository.format.hash, remote_refs, use_sideband, err)?
+        } else {
+            0
+        };
+        pktline::write_flush(tunnel)
+            .and_then(|()| tunnel.flush())
+            .map_err(|error| Error::fatal(format!("write failure: {}", crate::error::errno_text(&error))))?;
+        received
     } else {
-        0
+        tunnel.write_all(&request).map_err(|error| {
+            Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
+        })?;
+        if need_pack_data && cmds_sent > 0 {
+            pack::send_pack_data(
+                tunnel,
+                repository,
+                environment,
+                directory,
+                odb,
+                remote_refs,
+                extra_have,
+                shallow_oids,
+                use_thin_pack,
+                use_ofs_delta,
+                args,
+                err,
+            )?;
+        }
+        tunnel.half_close();
+        if status_report != 0 && cmds_sent > 0 {
+            receive_status(tunnel, repository.format.hash, remote_refs, use_sideband, err)?
+        } else {
+            0
+        }
     };
     if ret < 0 {
         return Ok(ret);

@@ -210,7 +210,7 @@ pub fn negotiate_only(
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
     let version_requested = connect::client_protocol_version(environment, config)?;
-    let mut link = link::Link::connect(environment, config, url, program, version_requested)?;
+    let mut link = link::Link::connect(environment, config, repository, url, program, version_requested)?;
     let mut acked: Vec<Oid> = Vec::new();
     let outcome = (|| -> Result<u8> {
         let mut reader = pktline::Reader::new(&mut link, HashKind::Sha1);
@@ -327,9 +327,6 @@ pub fn run(
         out(&text)?;
         return Ok(0);
     }
-    if args.stateless_rpc {
-        return Err(Error::unsupported("--stateless-rpc"));
-    }
     run_sought(args, environment, repository, directory, dest, &mut sought, out, err)
 }
 
@@ -350,7 +347,16 @@ pub fn run_sought(
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
     let version_requested = connect::client_protocol_version(environment, config)?;
-    let mut link = link::Link::connect(environment, config, dest, &args.uploadpack, version_requested)?;
+    let mut effective_args = args.clone();
+    let mut link = if args.stateless_rpc {
+        link::Link::stdio()
+    } else if crate::transport::is_http_url(dest) {
+        effective_args.stateless_rpc = true;
+        link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+    } else {
+        link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+    };
+    let args = &effective_args;
     let outcome = {
         let mut reader = pktline::Reader::new(&mut link, HashKind::Sha1);
         reader.die_on_err = true;
@@ -364,9 +370,21 @@ pub fn run_sought(
                             Vec::new()
                         }
                         Some(prefixes) => {
-                            client::get_remote_refs_v2(&mut reader, &caps, Some(prefixes), &mut *err)?
+                            client::get_remote_refs_v2(
+                                &mut reader,
+                                &caps,
+                                Some(prefixes),
+                                args.stateless_rpc,
+                                &mut *err,
+                            )?
                         }
-                        None => client::get_remote_refs_v2(&mut reader, &caps, None, &mut *err)?,
+                        None => client::get_remote_refs_v2(
+                            &mut reader,
+                            &caps,
+                            None,
+                            args.stateless_rpc,
+                            &mut *err,
+                        )?,
                     };
                     (refs, Vec::new())
                 }

@@ -1165,6 +1165,17 @@ impl Client {
                 let allowed = self.settings.follow == Follow::Always
                     || (self.settings.follow == Follow::Initial && req.initial);
                 if allowed && redirects < 20 {
+                    let scheme = redirect_scheme(&url, location);
+                    let mut redirect_environment = self.environment.clone();
+                    redirect_environment.set("GIT_PROTOCOL_FROM_USER", "0");
+                    let scheme_text = String::from_utf8_lossy(&scheme).into_owned();
+                    let allowed_protocol = (scheme == b"http" || scheme == b"https")
+                        && crate::connect::transport_allowed(&redirect_environment, &self.config, &scheme_text)?;
+                    if !allowed_protocol {
+                        return Err(Error::fatal(format!(
+                            "unable to access URL: protocol '{scheme_text}' is disabled"
+                        )));
+                    }
                     let next = url::resolve(&url, location)?;
                     if req.update_base {
                         self.update_base_after_redirect(&url, &next)?;
@@ -1194,6 +1205,15 @@ impl Client {
             }
             return Ok(response);
         }
+    }
+}
+
+fn redirect_scheme(base: &HttpUrl, location: &[u8]) -> Vec<u8> {
+    let trimmed = location.trim_ascii();
+    if let Some(sep) = trimmed.windows(3).position(|window| window == b"://") {
+        trimmed[..sep].iter().map(|byte| byte.to_ascii_lowercase()).collect()
+    } else {
+        base.scheme.clone()
     }
 }
 
