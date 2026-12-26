@@ -6,6 +6,7 @@
 use std::io::{self, Read, Write};
 
 use crate::error::{errno_text, message};
+use crate::trace;
 
 /// The longest packet, including its length.
 pub const MAX_PACKET: usize = 65520;
@@ -80,12 +81,22 @@ pub fn read(input: &mut impl Read) -> Result<Packet, ReadError> {
     let digit = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as usize);
     let length = digits.iter().try_fold(0, |length, &byte| Some(length * 16 + digit(byte)?));
     match length.ok_or(ReadError::Digits(digits))? {
-        0 => Ok(Packet::Flush),
-        1 => Ok(Packet::Delim),
-        2 => Ok(Packet::ResponseEnd),
+        0 => {
+            trace::packet_trace(b"0000", false);
+            Ok(Packet::Flush)
+        }
+        1 => {
+            trace::packet_trace(b"0001", false);
+            Ok(Packet::Delim)
+        }
+        2 => {
+            trace::packet_trace(b"0002", false);
+            Ok(Packet::ResponseEnd)
+        }
         length @ LENGTH_SIZE..=MAX_PACKET => {
             let mut data = vec![0; length - LENGTH_SIZE];
             fill(input, &mut data)?;
+            trace::packet_trace(&data, false);
             Ok(Packet::Data(data))
         }
         length => Err(ReadError::Length(length)),
@@ -124,6 +135,7 @@ pub fn write(output: &mut impl Write, data: &[u8]) -> Result<(), WriteError> {
     if data.len() > MAX_DATA {
         return Err(WriteError::TooLong);
     }
+    trace::packet_trace(data, true);
     let length = format!("{:04x}", data.len() + LENGTH_SIZE);
     output.write_all(length.as_bytes()).and_then(|()| output.write_all(data)).map_err(WriteError::Io)
 }
@@ -135,14 +147,17 @@ pub fn write_data(output: &mut impl Write, data: &[u8]) -> Result<(), WriteError
 }
 
 pub fn write_flush(output: &mut impl Write) -> io::Result<()> {
+    trace::packet_trace(b"0000", true);
     output.write_all(b"0000")
 }
 
 pub fn write_delim(output: &mut impl Write) -> io::Result<()> {
+    trace::packet_trace(b"0001", true);
     output.write_all(b"0001")
 }
 
 pub fn write_response_end(output: &mut impl Write) -> io::Result<()> {
+    trace::packet_trace(b"0002", true);
     output.write_all(b"0002")
 }
 

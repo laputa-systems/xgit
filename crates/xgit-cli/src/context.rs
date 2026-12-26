@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use xgit_core::config::Config;
@@ -7,7 +9,7 @@ use xgit_core::environment::Environment;
 use xgit_core::error::errno_text;
 use xgit_core::odb::Notices;
 use xgit_core::repository::{Discovery, Repository, RepositoryForConfig};
-use xgit_core::{Error, Result, trace2};
+use xgit_core::{Error, Result, trace, trace2};
 
 /// Everything one invocation may use. There is no global state beside it.
 pub struct Context<'a> {
@@ -17,6 +19,7 @@ pub struct Context<'a> {
     directory: Result<PathBuf>,
     /// Buffered standard output, flushed when the command ends.
     pub out: &'a mut dyn Write,
+    setup_traced: Cell<bool>,
 }
 
 #[allow(dead_code, reason = "setup steps, available to every command")]
@@ -25,7 +28,7 @@ impl<'a> Context<'a> {
         let directory = current_directory().map_err(|e| {
             Error::fatal(format!("Unable to read current working directory: {}", errno_text(&e)))
         });
-        Self { environment, is_forced_bare: false, directory, out }
+        Self { environment, is_forced_bare: false, directory, out, setup_traced: Cell::new(false) }
     }
 
     /// The current directory, absolute and free of symlinks. Commands that do not need one
@@ -54,8 +57,35 @@ impl<'a> Context<'a> {
         let discovery = Repository::discover(&self.environment, self.directory()?)?;
         if let Discovery::Found(repository) = &discovery {
             trace2::define_repository(repository);
+            self.trace_repo_setup(repository);
         }
         Ok(discovery)
+    }
+
+    /// Upstream `trace_repo_setup`: the five `setup:` lines on `GIT_TRACE_SETUP`.
+    fn trace_repo_setup(&self, repository: &Repository) {
+        if self.setup_traced.get() || !trace::SETUP.want() {
+            return;
+        }
+        let Ok(original) = self.directory() else { return };
+        self.setup_traced.set(true);
+        let prefix = repository.prefix(original).filter(|prefix| !prefix.is_empty());
+        let line = |label: &str, value: &[u8]| {
+            let mut line = b"setup: ".to_vec();
+            line.extend_from_slice(label.as_bytes());
+            line.extend_from_slice(b": ");
+            quote_crnl(value, &mut line);
+            line.push(b'\n');
+            trace::SETUP.printf(&line);
+        };
+        line("git_dir", repository.setup.git_dir.as_os_str().as_bytes());
+        line("git_common_dir", repository.setup.common_dir.as_os_str().as_bytes());
+        line(
+            "worktree",
+            repository.work_tree.as_deref().map_or(b"(null)" as &[u8], |path| path.as_os_str().as_bytes()),
+        );
+        line("cwd", repository.setup.directory.as_os_str().as_bytes());
+        line("prefix", prefix.as_deref().map_or(b"(null)" as &[u8], |prefix| prefix.as_bytes()));
     }
 
     /// Names the command in the trace, together with the settings the user asked to see there.
@@ -76,6 +106,7 @@ impl<'a> Context<'a> {
         let found = RepositoryForConfig::discover(&self.environment, self.directory()?, notices)?;
         if let Some(Ok(repository)) = found.as_ref().map(|found| found.view().contents()) {
             trace2::define_repository(repository);
+            self.trace_repo_setup(repository);
         }
         Ok(found)
     }
@@ -126,6 +157,17 @@ impl<'a> Context<'a> {
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes).map_err(|e| write_error(&e))
+    }
+}
+
+fn quote_crnl(text: &[u8], out: &mut Vec<u8>) {
+    for &byte in text {
+        match byte {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            _ => out.push(byte),
+        }
     }
 }
 

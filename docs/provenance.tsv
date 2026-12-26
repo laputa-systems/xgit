@@ -47,7 +47,7 @@ crates/xgit-cli/src/commands/url_parse.rs	git	builtin/url-parse.c	GPL-2.0-only
 crates/xgit-cli/src/commands/verify_pack.rs	git	builtin/verify-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/commands/write_tree.rs	git	builtin/write-tree.c	GPL-2.0-only
-crates/xgit-cli/src/context.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/context.rs	git	trace.c	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/config.rs	original	-	GPL-2.0-only
@@ -234,6 +234,7 @@ crates/xgit-core/src/reftable/tests/stack.rs	git	t/unit-tests/u-reftable-stack.c
 crates/xgit-core/src/reftable/tests/table.rs	git	t/unit-tests/u-reftable-table.c	GPL-2.0-only
 crates/xgit-core/src/repository.rs	git	setup.c	GPL-2.0-only
 crates/xgit-core/src/stripspace.rs	git	strbuf.c	GPL-2.0-only
+crates/xgit-core/src/trace.rs	git	trace.c pkt-line.c	GPL-2.0-only
 crates/xgit-core/src/trace2.rs	git	trace2.c trace2/tr2_cfg.c trace2/tr2_cmd_name.c quote.c	GPL-2.0-only
 crates/xgit-core/src/trace2/destination.rs	git	trace2/tr2_dst.c	GPL-2.0-only
 crates/xgit-core/src/trace2/event.rs	git	trace2/tr2_tgt_event.c	GPL-2.0-only

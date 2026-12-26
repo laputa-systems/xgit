@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::fetch_pack::{self, Args, Filter};
 use xgit_core::pktline;
+use xgit_core::trace;
 use xgit_core::Error;
 use xgit_core::Result;
 
@@ -45,6 +46,7 @@ fn parse_c_long(text: &[u8]) -> i64 {
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     usage_if_asked(arguments, USAGE)?;
+    trace::packet_trace_identity("fetch-pack");
     let repository = context.repository()?;
     let hash = repository.format.hash;
     let mut args = Args::default();

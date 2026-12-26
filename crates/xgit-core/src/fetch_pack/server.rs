@@ -12,7 +12,6 @@ use crate::environment::Environment;
 use crate::error::message;
 use crate::odb::{Object, Odb};
 use crate::oid::{HashKind, Oid};
-use crate::pktline;
 use crate::refs::{Refs, Resolution, Target};
 use crate::repository::Repository;
 use crate::{Error, Result};
@@ -252,7 +251,53 @@ impl Service {
 }
 
 fn packet(out: &mut Vec<u8>, data: &[u8]) {
-    let _ = pktline::write(out, data);
+    if data.len() > crate::pktline::MAX_DATA {
+        return;
+    }
+    let length = format!("{:04x}", data.len() + 4);
+    out.extend_from_slice(length.as_bytes());
+    out.extend_from_slice(data);
+}
+
+fn advertisement_lines(policy: &Policy, hash: HashKind) -> Vec<Vec<u8>> {
+    let mut lines = vec![b"version 2".to_vec(), format!("agent=git/{}", crate::COMPATIBLE_WITH).into_bytes()];
+    if policy.lsrefs_unborn == Unborn::Advertise {
+        lines.push(b"ls-refs=unborn".to_vec());
+    } else {
+        lines.push(b"ls-refs".to_vec());
+    }
+    let mut fetch = b"shallow wait-for-done".to_vec();
+    if policy.allow_filter {
+        fetch.extend_from_slice(b" filter");
+    }
+    if policy.allow_ref_in_want {
+        fetch.extend_from_slice(b" ref-in-want");
+    }
+    if policy.allow_sideband_all {
+        fetch.extend_from_slice(b" sideband-all");
+    }
+    if policy.allow_packfile_uris {
+        fetch.extend_from_slice(b" packfile-uris");
+    }
+    let mut line = b"fetch=".to_vec();
+    line.extend_from_slice(&fetch);
+    lines.push(line);
+    lines.push(b"server-option".to_vec());
+    lines.push(format!("object-format={}", hash.name()).into_bytes());
+    if let Some(session) = &policy.session_id {
+        let mut line = b"session-id=".to_vec();
+        line.extend_from_slice(session);
+        lines.push(line);
+    }
+    lines
+}
+
+pub(crate) fn v2_advertisement_lines(
+    config: &Config,
+    environment: &Environment,
+    hash: HashKind,
+) -> Result<Vec<Vec<u8>>> {
+    Ok(advertisement_lines(&Policy::read(config, environment)?, hash))
 }
 
 fn packet_line(out: &mut Vec<u8>, line: &[u8]) {
@@ -1226,36 +1271,8 @@ impl V2 {
     }
 
     fn advertise(&self, out: &mut Vec<u8>) {
-        packet_line(out, b"version 2");
-        packet_line(out, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
-        let policy = &self.service.policy;
-        if policy.lsrefs_unborn == Unborn::Advertise {
-            packet_line(out, b"ls-refs=unborn");
-        } else {
-            packet_line(out, b"ls-refs");
-        }
-        let mut fetch = b"shallow wait-for-done".to_vec();
-        if policy.allow_filter {
-            fetch.extend_from_slice(b" filter");
-        }
-        if policy.allow_ref_in_want {
-            fetch.extend_from_slice(b" ref-in-want");
-        }
-        if policy.allow_sideband_all {
-            fetch.extend_from_slice(b" sideband-all");
-        }
-        if policy.allow_packfile_uris {
-            fetch.extend_from_slice(b" packfile-uris");
-        }
-        let mut line = b"fetch=".to_vec();
-        line.extend_from_slice(&fetch);
-        packet_line(out, &line);
-        packet_line(out, b"server-option");
-        packet_line(out, format!("object-format={}", self.service.hash.name()).as_bytes());
-        if let Some(session) = &policy.session_id {
-            let mut line = b"session-id=".to_vec();
-            line.extend_from_slice(session);
-            packet_line(out, &line);
+        for line in &advertisement_lines(&self.service.policy, self.service.hash) {
+            packet_line(out, line);
         }
         flush(out);
     }
