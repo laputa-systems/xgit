@@ -8,7 +8,7 @@ use std::io::BufRead;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::attributes::{Attributes, Sources};
-use crate::diff::{self, DiffEnv, Ignores};
+use crate::diff::{self, DiffEnv};
 use crate::diff_lib::{self, DiffFilesOptions, DiffIndexOptions};
 use crate::index::{AddOptions, Entry, FullIndex, RefreshOptions, Settings, Stage, Worktree};
 use crate::lockfile::Lock;
@@ -302,8 +302,7 @@ pub fn checkout_patch(session: &mut Session<'_, '_>, options: &mut Options, _inf
     diff_options.output_format = diff::DIFF_FORMAT_PATCH;
     diff_options.recursive = true;
     diff_options.rotate_to_strict = true;
-    diff_options.ignore_submodule_set = true;
-    diff_options.ignore_submodules = Ignores::Dirty;
+    diff::options::handle_ignore_submodules_arg(&mut diff_options, b"dirty")?;
     diff_options.pathspec = options.pathspec.clone();
     if options.patch_context >= 0 {
         diff_options.context = options.patch_context as usize;
