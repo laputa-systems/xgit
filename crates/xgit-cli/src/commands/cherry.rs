@@ -14,6 +14,7 @@ use xgit_core::ctype;
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
+use xgit_core::fetch_pack::{self, Args as FetchArgs};
 use xgit_core::number::leading_decimal;
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
@@ -168,7 +169,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         upstream_oid,
         limit_oid,
     )?;
-    prefetch_cherry_blobs(&odb, &repository, environment, directory, &refs, &commits, &ids)?;
+    prefetch_cherry_blobs(&odb, &repository, environment, directory, &commits, &ids)?;
 
     let mut output = Vec::new();
     for info in commits.iter().rev() {
@@ -227,10 +228,10 @@ fn current_branch(refs: &Refs) -> Result<Option<Vec<u8>>> {
 fn config_values(config: &xgit_core::config::Config, key: &[u8]) -> Vec<Vec<u8>> {
     let mut values = Vec::new();
     for entry in config.entries() {
-        if entry.key == key {
-            if let Some(value) = &entry.value {
-                values.push(value.clone());
-            }
+        if entry.key == key
+            && let Some(value) = &entry.value
+        {
+            values.push(value.clone());
         }
     }
     values
@@ -374,9 +375,7 @@ fn oneline_subject(message: &[u8]) -> Vec<u8> {
         let end = rest.iter().position(|&byte| byte == b'\n').map_or(rest.len(), |at| at + 1);
         let (line, tail) = rest.split_at(end);
         rest = tail;
-        let trimmed = match ctype::trim_end(line) {
-            trimmed => trimmed,
-        };
+        let trimmed = ctype::trim_end(line);
         if trimmed.is_empty() {
             if started {
                 break;
@@ -441,9 +440,7 @@ fn add_mode(builder: &mut PatchIdBuilder, mode: u32) {
 }
 
 fn diff_pairs(odb: &Odb, tree: Oid, parent_tree: Option<Oid>) -> Result<Vec<diff::FilePair>> {
-    let mut options = DiffOptions::default();
-    options.recursive = true;
-    options.detect_rename = 0;
+    let mut options = DiffOptions { recursive: true, detect_rename: 0, ..DiffOptions::default() };
     let mut pairs = Vec::new();
     diff::diff_trees(
         odb,
@@ -630,19 +627,133 @@ impl PatchIds {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prefetch_cherry_blobs(
     odb: &Odb,
     repository: &Repository,
-    _environment: &Environment,
-    _directory: &Path,
-    _refs: &Refs,
-    _commits: &[CommitInfo],
-    _ids: &PatchIds,
+    environment: &Environment,
+    directory: &Path,
+    commits: &[CommitInfo],
+    ids: &PatchIds,
 ) -> Result<()> {
     if !odb.has_promisor_remote() {
         return Ok(());
     }
-    let _ = repository;
+    let mut blobs: Vec<Oid> = Vec::new();
+    let mut seen: HashSet<Oid> = HashSet::new();
+    for info in commits {
+        if !info.patch_defined {
+            continue;
+        }
+        let header = commit_patch_id(odb, info.tree, info.parent_tree, true)?;
+        let Some(indices) = ids.buckets.get(&header) else { continue };
+        for &index in indices {
+            let entry = &ids.entries[index];
+            collect_missing_blobs(odb, entry.tree, entry.parent_tree, &mut blobs, &mut seen)?;
+        }
+        collect_missing_blobs(odb, info.tree, info.parent_tree, &mut blobs, &mut seen)?;
+    }
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    fetch_promisor_objects(odb, repository, environment, directory, &blobs)
+}
+
+fn collect_missing_blobs(
+    odb: &Odb,
+    tree: Oid,
+    parent_tree: Option<Oid>,
+    blobs: &mut Vec<Oid>,
+    seen: &mut HashSet<Oid>,
+) -> Result<()> {
+    for pair in diff_pairs(odb, tree, parent_tree)? {
+        for spec in [&pair.one, &pair.two] {
+            if !spec.is_valid() {
+                continue;
+            }
+            if !odb.exists(&spec.oid)? && seen.insert(spec.oid) {
+                blobs.push(spec.oid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn promisor_remotes(repository: &Repository) -> Result<Vec<Vec<u8>>> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for entry in repository.config.entries() {
+        let Some(rest) = entry.key.strip_prefix(b"remote.") else { continue };
+        let Some(name) = rest.strip_suffix(b".promisor") else { continue };
+        if name.is_empty() || !entry.flag()? {
+            continue;
+        }
+        if !names.iter().any(|known| known.as_slice() == name) {
+            names.push(name.to_vec());
+        }
+    }
+    if let Some(name) = &repository.format.partial_clone {
+        if let Some(at) = names.iter().position(|known| known == name) {
+            let moved = names.remove(at);
+            names.push(moved);
+        } else {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
+fn remote_url(repository: &Repository, remote: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut key = b"remote.".to_vec();
+    key.extend_from_slice(remote);
+    key.extend_from_slice(b".url");
+    Ok(config_values(&repository.config, &key).into_iter().next())
+}
+
+fn fetch_promisor_objects(
+    odb: &Odb,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    oids: &[Oid],
+) -> Result<()> {
+    let remotes = promisor_remotes(repository)?;
+    let mut remaining = oids.to_vec();
+    let repo_id = xgit_core::trace2::RepositoryId::of(repository);
+    for remote in &remotes {
+        let Some(url) = remote_url(repository, remote)? else { continue };
+        let args = FetchArgs { quiet: true, no_progress: true, refetch: true, ..FetchArgs::default() };
+        let mut sought = Vec::new();
+        for oid in &remaining {
+            fetch_pack::add_sought_entry(&mut sought, odb.hash(), oid.to_string().as_bytes());
+        }
+        xgit_core::trace2::data_integer(
+            "promisor",
+            Some(repo_id),
+            "fetch_count",
+            remaining.len() as i64,
+        );
+        let mut out = |_bytes: &[u8]| -> Result<()> { Ok(()) };
+        let mut err = Vec::new();
+        let status = fetch_pack::run(
+            &args,
+            environment,
+            repository,
+            directory,
+            &url,
+            sought,
+            &mut out,
+            &mut err,
+        )?;
+        if status == 0 {
+            odb.look_for_new_packs().map_err(Error::from)?;
+            return Ok(());
+        }
+        remaining.retain(|oid| !odb.exists(oid).unwrap_or(false));
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    if let Some(oid) = remaining.first() {
+        return Err(Error::fatal(format!("could not fetch {oid} from promisor remote").into_bytes()));
+    }
     Ok(())
 }
