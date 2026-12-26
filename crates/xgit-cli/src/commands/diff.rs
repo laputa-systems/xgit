@@ -1578,11 +1578,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Some(ObjectNames::new(&repository, &environment, &original_directory, &refs, &odb))
         };
         let paths = parse_no_index_arguments(&mut cli.diff, &words, explicit, no_index_names.as_ref())?;
-        let attributes = if nongit {
-            None
-        } else {
-            Some(load_attributes(&environment, &repository, false)?)
-        };
+        let attributes = Some(load_attributes(&environment, &repository, false)?);
         let env = diff::DiffEnv {
             odb: &odb,
             config: &repository.config,

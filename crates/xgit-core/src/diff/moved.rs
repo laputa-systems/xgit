@@ -213,8 +213,6 @@ fn fill_indent(record: &mut Record) {
                 width += tab_width;
                 off += 1;
             }
-        } else if record.content[off] == b'\t' {
-            break;
         } else {
             break;
         }
@@ -473,9 +471,9 @@ fn mark_color_as_moved(options: &Options, records: &mut [Record]) {
                     }
                     None => false,
                 };
-                if good {
-                    let mut block = MovedBlock { node: cur.unwrap(), wsd: pmb[i].wsd };
-                    pmb[j] = std::mem::replace(&mut block, MovedBlock { node: cur.unwrap(), wsd: 0 });
+                if let (true, Some(cur)) = (good, cur) {
+                    let wsd = pmb[i].wsd;
+                    pmb[j] = MovedBlock { node: cur, wsd };
                     j += 1;
                 }
                 i += 1;
@@ -497,18 +495,18 @@ fn mark_color_as_moved(options: &Options, records: &mut [Record]) {
                     pmb.push(MovedBlock { node: m, wsd });
                     cursor = nodes[m].next_match;
                 }
-                if contiguous && !pmb.is_empty() && moved_symbol == symbol {
-                    flipped_block = (flipped_block + 1) % 2;
-                } else {
-                    flipped_block = 0;
-                }
-                if !pmb.is_empty() {
-                    moved_symbol = symbol;
-                } else {
-                    moved_symbol = Symbol::Other;
-                }
-                block_length = 0;
             }
+            if contiguous && !pmb.is_empty() && moved_symbol == symbol {
+                flipped_block = (flipped_block + 1) % 2;
+            } else {
+                flipped_block = 0;
+            }
+            if !pmb.is_empty() {
+                moved_symbol = symbol;
+            } else {
+                moved_symbol = Symbol::Other;
+            }
+            block_length = 0;
         }
         if !pmb.is_empty() {
             block_length += 1;
@@ -535,11 +533,12 @@ fn replace_color(out: &mut Vec<u8>, record: &Record, from: &[u8], to: &[u8], pre
         return;
     }
     let mut search = record.range.0 + prefix_len;
-    let end = record.range.1.min(out.len());
+    let mut end = record.range.1.min(out.len());
     while search + from.len() <= end {
         let Some(found) = find(&out[search..end], from) else { break };
         let at = search + found;
         out.splice(at..at + from.len(), to.iter().copied());
+        end = end + to.len() - from.len();
         search = at + to.len();
     }
 }
