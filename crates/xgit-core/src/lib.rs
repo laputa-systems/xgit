@@ -4,6 +4,7 @@
 //! here prints, exits, reads the process environment or keeps global state, except the list
 //! of temporary files a signal must remove, and the trace of this process.
 
+pub mod add;
 pub mod advice;
 pub mod bisect;
 pub mod archive;
@@ -40,6 +41,7 @@ pub mod ignore;
 pub mod index;
 pub mod index_pack;
 pub mod ident;
+pub mod interactive;
 pub mod interrupt;
 pub mod list_objects;
 pub mod lockfile;

@@ -436,3 +436,7 @@ crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-cli/src/commands/add.rs	git	builtin/add.c	GPL-2.0-only
+crates/xgit-core/src/add.rs	git	builtin/add.c read-cache.c dir.c pathspec.c	GPL-2.0-only
+crates/xgit-core/src/add/stage.rs	git	read-cache.c builtin/add.c	GPL-2.0-only
+crates/xgit-core/src/interactive.rs	git	add-interactive.c add-patch.c	GPL-2.0-only
