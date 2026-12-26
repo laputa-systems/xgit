@@ -42,6 +42,7 @@ mod mktree;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
+mod log;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
@@ -115,6 +116,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
+    ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
