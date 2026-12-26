@@ -56,6 +56,7 @@ mod rev_parse;
 mod rev_list;
 mod reflog;
 mod read_tree;
+mod receive_pack;
 mod replace;
 mod rerere;
 mod sh_i18n_envsubst;
@@ -132,6 +133,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
+    ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
     ("replace", replace::run),
     ("rerere", rerere::run),
