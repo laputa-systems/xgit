@@ -357,6 +357,9 @@ crates/xgit-core/src/fetch/display.rs	git	builtin/fetch.c transport.c	GPL-2.0-on
 crates/xgit-core/src/fetch/fetch_head.rs	git	builtin/fetch.c	GPL-2.0-only
 crates/xgit-core/src/fetch/connectivity.rs	git	connected.c fetch-pack.c	GPL-2.0-only
 crates/xgit-core/src/remote.rs	git	remote.c refspec.c refs.c branch.c	GPL-2.0-only
+crates/xgit-core/src/remote/config.rs	git	remote.c config.c branch.c transport.c refspec.c	GPL-2.0-only
+crates/xgit-core/src/remote/builtin.rs	git	builtin/remote.c remote.c commit-reach.c send-pack.c refs.c	GPL-2.0-only
+crates/xgit-cli/src/commands/remote.rs	git	builtin/remote.c parse-options.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fetch.rs	git	builtin/fetch.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack.rs	git	fetch-pack.c connected.c upload-pack.c connect.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/client.rs	git	fetch-pack.c connect.c remote.c	GPL-2.0-only
