@@ -1,0 +1,93 @@
+//! Sparse reachability: mark only paths that differ across the uninteresting boundary.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::odb::{Odb, ReadError};
+use crate::oid::{HashKind, Oid};
+use crate::revwalk::{Revision, UNINTERESTING};
+use crate::tree;
+use crate::{Error, Result};
+
+fn flags(revision: &Revision<'_>, oid: &Oid) -> u32 {
+    revision.flags_of(oid)
+}
+
+fn mark_sparse_groups(
+    revision: &mut Revision<'_>,
+    odb: &Odb,
+    hash: HashKind,
+    trees: &HashSet<Oid>,
+) -> Result<()> {
+    let mut has_interesting = false;
+    let mut has_uninteresting = false;
+    for oid in trees {
+        if flags(revision, oid) & UNINTERESTING != 0 {
+            has_uninteresting = true;
+        } else {
+            has_interesting = true;
+        }
+        if has_interesting && has_uninteresting {
+            break;
+        }
+    }
+    if !has_uninteresting || !has_interesting {
+        return Ok(());
+    }
+    let mut children: HashMap<Vec<u8>, HashSet<Oid>> = HashMap::new();
+    for oid in trees {
+        let uninteresting = flags(revision, oid) & UNINTERESTING != 0;
+        let object = match odb.read(oid) {
+            Ok(Some(object)) => object,
+            Ok(None) => continue,
+            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => return Err(error),
+        };
+        if object.kind != crate::object::ObjectKind::Tree {
+            continue;
+        }
+        for entry in tree::entries(&object.data, hash) {
+            let entry = entry?;
+            match entry.mode {
+                tree::Mode::DIRECTORY => {
+                    children.entry(entry.name.to_vec()).or_default().insert(entry.oid);
+                    if uninteresting {
+                        revision.set_object_flags(entry.oid, UNINTERESTING);
+                    }
+                }
+                tree::Mode::GITLINK => {}
+                _ => {
+                    if uninteresting {
+                        revision.set_object_flags(entry.oid, UNINTERESTING);
+                    }
+                }
+            }
+        }
+    }
+    for group in children.values() {
+        mark_sparse_groups(revision, odb, hash, group)?;
+    }
+    Ok(())
+}
+
+/// Upstream `mark_edges_uninteresting` with `sparse=1`.
+pub fn mark_edges_sparse(revision: &mut Revision<'_>, odb: &Odb, hash: HashKind) -> Result<()> {
+    let commits = revision.prepared_commits().to_vec();
+    let mut trees: HashSet<Oid> = HashSet::new();
+    for commit in &commits {
+        let uninteresting = flags(revision, commit) & UNINTERESTING != 0;
+        if let Some(tree) = revision.tree_of(commit) {
+            if uninteresting {
+                revision.set_object_flags(tree, UNINTERESTING);
+            }
+            trees.insert(tree);
+        }
+        for parent in revision.parents_of(commit) {
+            let Some(tree) = revision.tree_of(&parent) else { continue };
+            trees.insert(tree);
+            if flags(revision, &parent) & UNINTERESTING != 0 {
+                revision.set_object_flags(tree, UNINTERESTING);
+            }
+        }
+    }
+    mark_sparse_groups(revision, odb, hash, &trees)
+}

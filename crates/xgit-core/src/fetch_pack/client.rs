@@ -403,7 +403,6 @@ pub struct FetchResult {
 }
 
 impl<'a> Client<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         args: &'a Args,
         environment: &'a Environment,
@@ -1382,7 +1381,6 @@ impl Client<'_> {
         added
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn send_fetch_request<R: Transport>(
         &mut self,
         reader: &mut pktline::Reader<R>,

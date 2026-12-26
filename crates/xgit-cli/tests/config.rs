@@ -1,7 +1,5 @@
 //! Settings reach every command through the one reader of configuration.
 
-#![allow(clippy::unwrap_used, reason = "the lint exempts only functions marked as tests")]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

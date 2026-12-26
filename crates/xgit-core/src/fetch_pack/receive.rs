@@ -261,7 +261,6 @@ pub fn receive_pack<R: Read + Write>(
     receive_stream(intake, reader.input_mut(), &pack_environment, do_keep, limit, shallow_path, lockfiles, hash)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn receive_stream(
     intake: &mut Intake<'_>,
     stream: &mut dyn Read,
@@ -299,7 +298,6 @@ fn receive_stream(
     unpack_receive(intake, stream, pack_environment, &header, pass_header, shallow_path, hash)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn index_pack_receive(
     intake: &mut Intake<'_>,
     stream: &mut dyn Read,

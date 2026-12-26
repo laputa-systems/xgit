@@ -482,7 +482,6 @@ struct Split {
     min_hi: bool,
 }
 
-#[allow(clippy::too_many_arguments, reason = "mirrors upstream xdl_split arguments")]
 fn split(
     file1: &XdfFile,
     off1: isize,
@@ -697,7 +696,6 @@ fn split(
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "mirrors upstream xdl_recs_cmp arguments")]
 fn recs_cmp(
     file1: &mut XdfFile,
     off1: isize,

@@ -118,7 +118,6 @@ fn push_pair(pairs: &mut Vec<FilePair>, pair: FilePair, opts: &mut Options) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_path(
     odb: &Odb,
     pairs: &mut Vec<FilePair>,
@@ -200,7 +199,6 @@ fn emit_path(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn walk(
     odb: &Odb,
     pairs: &mut Vec<FilePair>,
@@ -281,7 +279,6 @@ fn walk(
 }
 
 /// Upstream `diff_tree_oid`: collect the differences between two trees.
-#[allow(clippy::too_many_arguments)]
 pub fn diff_trees(
     odb: &Odb,
     pairs: &mut Vec<FilePair>,
