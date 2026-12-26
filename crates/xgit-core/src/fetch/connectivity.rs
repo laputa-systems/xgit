@@ -16,17 +16,12 @@ use crate::shallow::Grafts;
 use crate::tree;
 use crate::{Error, Result};
 
+#[derive(Default)]
 pub struct Options {
     pub is_deepening_fetch: bool,
     pub allow_promisor: bool,
     pub quiet: bool,
     pub shallow_file: Option<std::path::PathBuf>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self { is_deepening_fetch: false, allow_promisor: false, quiet: false, shallow_file: None }
-    }
 }
 
 /// Upstream `check_connected` runs `git rev-list` for this check; the walk here is in
@@ -79,7 +74,7 @@ pub(crate) fn trace_rev_list(repository: &Repository, options: &Options) {
     let mut line = b"trace: run_command: git".to_vec();
     for arg in &argv {
         line.push(b' ');
-        line.extend_from_slice(&quote(&arg));
+        line.extend_from_slice(&quote(arg));
     }
     TRACE.printf(&line);
 }
@@ -135,11 +130,7 @@ fn walk_reachable(
                 let Ok(mut headers) = crate::commit_object::Headers::parse(&oid, &object.data) else {
                     return Ok(false);
                 };
-                if options.is_deepening_fetch {
-                    grafts.apply(&oid, &mut headers)?;
-                } else {
-                    grafts.apply(&oid, &mut headers)?;
-                }
+                grafts.apply(&oid, &mut headers)?;
                 stack.push(headers.tree);
                 stack.extend(headers.parents);
             }

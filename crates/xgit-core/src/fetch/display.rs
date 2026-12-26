@@ -184,9 +184,7 @@ impl DisplayState {
         if i > 4 && url[..i].ends_with(b".git") {
             url_len = i - 4;
         }
-        let refcol_width = if verbosity < 0 {
-            0
-        } else if format == DisplayFormat::Porcelain {
+        let refcol_width = if verbosity < 0 || format == DisplayFormat::Porcelain {
             0
         } else {
             refcol_width(ref_map, format == DisplayFormat::Compact, verbosity, environment)

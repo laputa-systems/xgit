@@ -530,10 +530,10 @@ pub fn run(
     };
     let _ = max_jobs;
 
-    if let Some(uri) = config.string("fetch.bundleuri")? {
-        if !uri.is_empty() {
-            return Err(Error::unsupported("fetch.bundleURI"));
-        }
+    if let Some(uri) = config.string("fetch.bundleuri")?
+        && !uri.is_empty()
+    {
+        return Err(Error::unsupported("fetch.bundleURI"));
     }
 
     let write_commit_graph = args.write_commit_graph.unwrap_or(false)
@@ -568,10 +568,10 @@ pub fn run(
             return Err(Error::fatal("fetch --all does not make sense with refspecs"));
         }
         for name in state.remotes.clone() {
-            if let Some(candidate) = state.remote_get(environment, repository, hash, Some(&name), err)? {
-                if !candidate.skip_default_update {
-                    list.push(candidate.name);
-                }
+            if let Some(candidate) = state.remote_get(environment, repository, hash, Some(&name), err)?
+                && !candidate.skip_default_update
+            {
+                list.push(candidate.name);
             }
         }
         if list.len() == 1 {
@@ -1004,20 +1004,14 @@ fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
         Some(prune) => prune,
         None => match one.remote.prune {
             Some(prune) => prune,
-            None => match one.settings.prune {
-                Some(prune) => prune,
-                None => false,
-            },
+            None => one.settings.prune.unwrap_or_default(),
         },
     };
     let prune_tags = match one.args.prune_tags {
         Some(prune) => prune,
         None => match one.remote.prune_tags {
             Some(prune) => prune,
-            None => match one.settings.prune_tags {
-                Some(prune) => prune,
-                None => false,
-            },
+            None => one.settings.prune_tags.unwrap_or_default(),
         },
     };
     let maybe_prune_tags = one.prune_tags_ok && prune_tags;
@@ -1210,10 +1204,10 @@ fn fetch_multiple(
             Ok(0) => {}
             Ok(code) => {
                 if parallel {
-                    let _ = write!(err, "could not fetch '{}' (exit code: {})\n", String::from_utf8_lossy(name), code);
+                    let _ = writeln!(err, "could not fetch '{}' (exit code: {})", String::from_utf8_lossy(name), code);
                     result = -1;
                 } else {
-                    let _ = write!(err, "error: could not fetch {}\n", String::from_utf8_lossy(name));
+                    let _ = writeln!(err, "error: could not fetch {}", String::from_utf8_lossy(name));
                     result = 1;
                 }
             }
@@ -1231,10 +1225,10 @@ fn fetch_multiple(
                 }
                 let status = error.status();
                 if parallel {
-                    let _ = write!(err, "could not fetch '{}' (exit code: {})\n", String::from_utf8_lossy(name), status);
+                    let _ = writeln!(err, "could not fetch '{}' (exit code: {})", String::from_utf8_lossy(name), status);
                     result = -1;
                 } else {
-                    let _ = write!(err, "error: could not fetch {}\n", String::from_utf8_lossy(name));
+                    let _ = writeln!(err, "error: could not fetch {}", String::from_utf8_lossy(name));
                     result = 1;
                 }
             }
@@ -2016,13 +2010,12 @@ pub fn checked_out_branches(repository: &Repository) -> Result<Vec<(Vec<u8>, Vec
         let path = repository.work_tree.clone().unwrap_or_else(|| repository.git_dir.clone());
         checked.push((branch, path_bytes(&path)));
     }
-    if !current_is_main {
-        if repository.common_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
-            && let Some(branch) = read_head_branch(&repository.common_dir.join("HEAD"))
-        {
-            let path = repository.common_dir.parent().unwrap_or(&repository.common_dir).to_path_buf();
-            checked.push((branch, path_bytes(&path)));
-        }
+    if !current_is_main
+        && repository.common_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
+        && let Some(branch) = read_head_branch(&repository.common_dir.join("HEAD"))
+    {
+        let path = repository.common_dir.parent().unwrap_or(&repository.common_dir).to_path_buf();
+        checked.push((branch, path_bytes(&path)));
     }
     let worktrees = repository.common_dir.join("worktrees");
     if let Ok(entries) = std::fs::read_dir(&worktrees) {
@@ -2160,8 +2153,7 @@ fn transfer_refs(
         });
         sought_index.push(index);
     }
-    let mut args = fetch_pack::Args::default();
-    args.uploadpack = options.uploadpack.clone();
+    let mut args = fetch_pack::Args { uploadpack: options.uploadpack.clone(), ..fetch_pack::Args::default() };
     args.quiet = options.quiet;
     args.lock_pack = true;
     args.keep_pack = options.keep;
@@ -2191,10 +2183,10 @@ fn transfer_refs(
     let status =
         fetch_pack::run_sought(&args, environment, repository, directory, url, &mut sought, &mut out, err)?;
     for (position, entry) in sought.iter().enumerate() {
-        if entry.status == fetch_pack::MatchStatus::RejectedShallow {
-            if let Some(&index) = sought_index.get(position) {
-                ref_map[index].status = RefStatus::RejectShallow;
-            }
+        if entry.status == fetch_pack::MatchStatus::RejectedShallow
+            && let Some(&index) = sought_index.get(position)
+        {
+            ref_map[index].status = RefStatus::RejectShallow;
         }
     }
     Ok(status)
@@ -2205,7 +2197,7 @@ fn fetch_and_consume_refs(
     fx: &mut Fetching<'_>,
     display: &mut DisplayState,
     url: &[u8],
-    ref_map: &mut Vec<FetchRef>,
+    ref_map: &mut [FetchRef],
     fetch_head: &mut FetchHead,
     display_array: &mut Vec<DisplayInfo>,
     transaction: &mut Option<Transaction<'_>>,
@@ -2262,7 +2254,6 @@ fn fetch_and_consume_refs(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn store_updated_refs(
     fx: &mut Fetching<'_>,
     display: &mut DisplayState,
@@ -2300,8 +2291,7 @@ fn store_updated_refs(
         }
     }
     for want in [FetchHeadStatus::Merge, FetchHeadStatus::NotForMerge, FetchHeadStatus::Ignore] {
-        for index in 0..ref_map.len() {
-            let reference = ref_map[index].clone();
+        for reference in ref_map.iter().cloned() {
             if reference.status == RefStatus::RejectShallow {
                 if want == FetchHeadStatus::Merge {
                     let name = reference
