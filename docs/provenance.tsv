@@ -411,6 +411,21 @@ crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-cli/src/commands/pack_objects.rs	git	builtin/pack-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite.rs	git	builtin/pack-objects.c pack-objects.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/delta_search.rs	git	builtin/pack-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/entry.rs	git	builtin/pack-objects.c pack-objects.h	GPL-2.0-only
+crates/xgit-core/src/packwrite/input.rs	git	builtin/pack-objects.c revision.c list-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/modes.rs	git	builtin/pack-objects.c reachable.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/packs.rs	git	packfile.c pack-mtimes.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/select.rs	git	builtin/pack-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/sparse.rs	git	revision.c list-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/write.rs	git	builtin/pack-objects.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/list_filter.rs	git	list-objects-filter-options.c	GPL-2.0-only
+crates/xgit-core/src/delta.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/delta/format.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/delta/encode.rs	grit	pack_roll_delta.rs	MIT
+crates/xgit-core/src/delta/roll_tables.rs	grit	roll_hash_tables.rs	MIT
 crates/xgit-cli/src/commands/status.rs	git	builtin/commit.c wt-status.c	GPL-2.0-only
 crates/xgit-core/src/wt_status.rs	git	wt-status.c wt-status.h builtin/commit.c	GPL-2.0-only
 crates/xgit-core/src/wt_status/collect.rs	git	wt-status.c diff-lib.c	GPL-2.0-only

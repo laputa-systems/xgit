@@ -58,6 +58,7 @@ mod merge_recursive;
 mod merge_one_file;
 mod merge_resolve;
 mod name_rev;
+mod pack_objects;
 mod pack_refs;
 mod patch_id;
 mod prune;
@@ -152,6 +153,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-one-file", merge_one_file::run),
     ("merge-resolve", merge_resolve::run),
     ("name-rev", name_rev::run),
+    ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
     ("prune", prune::run),
