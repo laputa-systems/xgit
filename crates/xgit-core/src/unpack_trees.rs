@@ -860,7 +860,11 @@ impl<'a> Unpacker<'a> {
                 return Ok(());
             }
             let reason = errno_text(&error);
-            let mut text = b"unable to unlink '".to_vec();
+            let mut text = if mode == Mode::GITLINK {
+                b"unable to rmdir '".to_vec()
+            } else {
+                b"unable to unlink '".to_vec()
+            };
             text.extend_from_slice(path);
             text.extend_from_slice(b"': ");
             text.extend_from_slice(reason.as_bytes());
