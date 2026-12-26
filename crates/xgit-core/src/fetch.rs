@@ -8,10 +8,10 @@ pub mod fetch_head;
 pub mod connectivity;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::advice::{Advice, Topic};
 use crate::config::{Config, Pattern, split_key};
@@ -25,6 +25,7 @@ use crate::remote::{self, FetchHeadStatus, FetchRef, RefList, RefStatus};
 use crate::repository::Repository;
 use crate::trace2::{self, Region, RepositoryId};
 use crate::transport::{LsRefsOptions, Remote as TransportRemote, Transport};
+use crate::worktree::{get_worktrees, worktree_refs};
 use crate::{Error, Result};
 
 use display::{DisplayFormat, DisplayInfo, DisplayState};
@@ -2065,7 +2066,7 @@ fn check_not_current_branch(fx: &mut Fetching<'_>, ref_map: &[FetchRef]) -> Resu
         if !peer.name.starts_with(b"refs/heads/") {
             continue;
         }
-        if let Some(path) = branch_checked_out(fx.repository, &peer.name)? {
+        if let Some(path) = branch_checked_out(fx.repository, fx.environment, fx.odb, fx.refs, &peer.name)? {
             return Err(Error::fatal(message([
                 &"refusing to fetch into branch '" as _,
                 &peer.name as _,
@@ -2078,56 +2079,87 @@ fn check_not_current_branch(fx: &mut Fetching<'_>, ref_map: &[FetchRef]) -> Resu
     Ok(())
 }
 
-fn read_head_branch(path: &Path) -> Option<Vec<u8>> {
-    let content = std::fs::read(path).ok()?;
-    let line = content.split(|&byte| byte == b'\n').next().unwrap_or_default();
-    let line = crate::ctype::trim_end(line);
-    let target = line.strip_prefix(b"ref: ")?;
-    target.strip_prefix(b"refs/heads/").map(|_| target.to_vec())
+fn next_line<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let bytes: &'a [u8] = *rest;
+    if bytes.is_empty() {
+        return None;
+    }
+    let end = bytes.iter().position(|&byte| byte == b'\n').unwrap_or(bytes.len());
+    *rest = if end < bytes.len() { &bytes[end + 1..] } else { &[] };
+    let line = &bytes[..end];
+    Some(line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+fn update_refs(git_dir: &Path, hash: HashKind) -> Option<Vec<Vec<u8>>> {
+    let Ok(text) = std::fs::read(git_dir.join("rebase-merge/update-refs")) else {
+        return Some(Vec::new());
+    };
+    let mut rest = text.as_slice();
+    let mut names = Vec::new();
+    while let Some(name) = next_line(&mut rest) {
+        let before = next_line(&mut rest)?;
+        if Oid::from_hex(hash, before).is_none() {
+            return None;
+        }
+        let after = next_line(&mut rest)?;
+        if Oid::from_hex(hash, after).is_none() {
+            return None;
+        }
+        names.push(name.to_vec());
+    }
+    Some(names)
 }
 
 /// Every branch checked out in this or another worktree, with the worktree's path.
-pub fn checked_out_branches(repository: &Repository) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub fn checked_out_branches(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    refs: &Refs,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let hash = repository.format.hash;
     let mut checked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let path_bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
-    let current_is_main = repository.git_dir == repository.common_dir;
-    if !repository.is_bare()
-        && let Some(branch) = read_head_branch(&repository.git_dir.join("HEAD"))
-    {
-        let path = repository.work_tree.clone().unwrap_or_else(|| repository.git_dir.clone());
-        checked.push((branch, path_bytes(&path)));
-    }
-    if !current_is_main
-        && repository.common_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
-        && let Some(branch) = read_head_branch(&repository.common_dir.join("HEAD"))
-    {
-        let path = repository.common_dir.parent().unwrap_or(&repository.common_dir).to_path_buf();
-        checked.push((branch, path_bytes(&path)));
-    }
-    let worktrees = repository.common_dir.join("worktrees");
-    if let Ok(entries) = std::fs::read_dir(&worktrees) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if dir == repository.git_dir {
-                continue;
-            }
-            let Some(branch) = read_head_branch(&dir.join("HEAD")) else { continue };
-            let path = std::fs::read(dir.join("gitdir"))
-                .ok()
-                .and_then(|content| {
-                    let line = content.split(|&byte| byte == b'\n').next().unwrap_or_default();
-                    let line = crate::ctype::trim_end(line);
-                    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(line)).parent().map(Path::to_path_buf)
-                })
-                .unwrap_or_else(|| dir.clone());
-            checked.push((branch, path_bytes(&path)));
+    for wt in get_worktrees(repository, refs)?.iter().filter(|wt| !wt.is_bare) {
+        if let Some(head_ref) = &wt.head_ref {
+            checked.push((head_ref.clone(), wt.path.clone()));
+        }
+        let git_dir = wt.git_dir(repository);
+        let wt_refs = worktree_refs(repository, &git_dir)?;
+        let wt_repository = Repository {
+            git_dir: git_dir.clone(),
+            common_dir: repository.common_dir.clone(),
+            work_tree: Some(PathBuf::from(OsStr::from_bytes(&wt.path))),
+            worktree_config_is_bogus: repository.worktree_config_is_bogus,
+            format: repository.format.clone(),
+            config: repository.config.clone(),
+            setup: repository.setup.clone(),
+        };
+        let mut status = crate::wt_status::Status::new(&wt_repository, environment, odb, &wt_refs, b"")?;
+        status.get_state(false, &crate::index::Index::empty(hash))?;
+        let rebasing = status.state.rebase_in_progress || status.state.rebase_interactive_in_progress;
+        if rebasing
+            && let Some(branch) = &status.state.branch
+        {
+            checked.push(([b"refs/heads/".as_slice(), branch].concat(), wt.path.clone()));
+        }
+        if let Some(branch) = &status.state.bisecting_from {
+            checked.push(([b"refs/heads/".as_slice(), branch].concat(), wt.path.clone()));
+        }
+        for name in update_refs(&git_dir, hash).unwrap_or_default() {
+            checked.push((name, wt.path.clone()));
         }
     }
     Ok(checked)
 }
 
-fn branch_checked_out(repository: &Repository, refname: &[u8]) -> Result<Option<Vec<u8>>> {
-    Ok(checked_out_branches(repository)?
+fn branch_checked_out(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    refs: &Refs,
+    refname: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    Ok(checked_out_branches(repository, environment, odb, refs)?
         .into_iter()
         .find(|(branch, _)| branch == refname)
         .map(|(_, path)| path))
@@ -2503,7 +2535,7 @@ fn update_local_ref(
     }
     if !fx.args.update_head_ok
         && !old_local.is_null()
-        && branch_checked_out(fx.repository, local_name)?.is_some()
+        && branch_checked_out(fx.repository, fx.environment, fx.odb, fx.refs, local_name)?.is_some()
     {
         let mut info = DisplayInfo::new(
             b'!',

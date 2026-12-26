@@ -23,6 +23,7 @@ mod cat_file;
 mod cherry;
 mod clean;
 mod column;
+mod commit;
 mod config;
 mod credential;
 mod credential_store;
@@ -110,6 +111,7 @@ mod verify_pack;
 mod verify_tag;
 mod version;
 mod write_tree;
+mod worktree;
 
 /// Runs a command on the words after its name and returns the exit status.
 pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
@@ -134,6 +136,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("cherry", cherry::run),
     ("clean", clean::run),
     ("column", column::run),
+    ("commit", commit::run),
     ("config", config::run),
     ("credential", credential::run),
     ("credential-store", credential_store::run),
@@ -222,6 +225,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("verify-pack", verify_pack::run),
     ("verify-tag", verify_tag::run),
     ("version", version::run),
+    ("worktree", worktree::run),
     ("write-tree", write_tree::run),
 ];
 
