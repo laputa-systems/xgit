@@ -28,12 +28,14 @@ mod diff_pairs;
 mod diff_files;
 mod diff_index;
 mod diff_tree;
+mod commit_graph;
 mod commit_tree;
 mod describe;
 mod fast_import;
 mod for_each_ref;
 mod fetch_pack;
 mod for_each_repo;
+mod fsck;
 mod get_tar_commit_id;
 mod grep;
 mod hash_object;
@@ -73,6 +75,7 @@ mod show_branch;
 mod show_index;
 mod sparse_checkout;
 mod show_ref;
+mod status;
 mod stripspace;
 mod symbolic_ref;
 mod tag;
@@ -116,12 +119,15 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
     ("diff-tree", diff_tree::run),
+    ("commit-graph", commit_graph::run),
     ("commit-tree", commit_tree::run),
     ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
+    ("fsck", fsck::run),
+    ("fsck-objects", fsck::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("grep", grep::run),
     ("hash-object", hash_object::run),
@@ -162,6 +168,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
+    ("status", status::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
