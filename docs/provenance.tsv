@@ -521,6 +521,7 @@ crates/xgit-core/src/checkout/patch.rs	git	add-patch.c builtin/checkout.c	GPL-2.
 crates/xgit-core/src/checkout/tracking.rs	git	checkout.c remote.c	GPL-2.0-only
 crates/xgit-core/src/checkout/submodule.rs	git	submodule.c entry.c unpack-trees.c	GPL-2.0-only
 crates/xgit-cli/src/commands/checkout.rs	git	builtin/checkout.c	GPL-2.0-only
+crates/xgit-cli/src/commands/switch.rs	git	builtin/checkout.c	GPL-2.0-only
 crates/xgit-cli/src/commands/verify_tag.rs	git	builtin/verify-tag.c tag.c	GPL-2.0-only
 crates/xgit-core/src/gpg.rs	git	gpg-interface.c commit.c	GPL-2.0-only
 crates/xgit-core/src/gpg/parse.rs	git	gpg-interface.c commit.c tag.c	GPL-2.0-only
@@ -542,3 +543,6 @@ crates/xgit-core/src/send_pack.rs	git	send-pack.c builtin/send-pack.c remote.c t
 crates/xgit-core/src/send_pack/pack.rs	git	send-pack.c	GPL-2.0-only
 crates/xgit-core/src/send_pack/status.rs	git	transport.c builtin/send-pack.c	GPL-2.0-only
 crates/xgit-core/src/send_pack/wire.rs	git	send-pack.c connect.c pkt-line.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/update_worktree.rs	git	builtin/receive-pack.c	GPL-2.0-only
+crates/xgit-cli/src/commands/restore.rs	git	builtin/checkout.c	GPL-2.0-only
