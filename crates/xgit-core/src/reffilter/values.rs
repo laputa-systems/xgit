@@ -810,7 +810,7 @@ fn grab_signature(
         }
         let Some(check) = check.as_ref() else { continue };
         let value = match option {
-            SignatureOption::Bare => check.output.clone(),
+            SignatureOption::Bare => check.output.clone().unwrap_or_default(),
             SignatureOption::Grade => {
                 let byte = match check.result {
                     b'G' if matches!(
