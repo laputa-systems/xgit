@@ -22,6 +22,7 @@ use crate::options::{self, Event, Opt, Rules, Syntax};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Id {
+    Group,
     DryRun,
     Verbose,
     Interactive,
@@ -52,6 +53,7 @@ static SYNTAX: Syntax<Id> = Syntax {
     options: &[
         Opt::new(Id::DryRun, "n", "dry-run", "dry run"),
         Opt::new(Id::Verbose, "v", "verbose", "be verbose"),
+        Opt::group(Id::Group, ""),
         Opt::new(Id::Interactive, "i", "interactive", "interactive picking"),
         Opt::new(Id::Patch, "p", "patch", "select hunks interactively"),
         Opt::new(
@@ -129,8 +131,7 @@ static SYNTAX: Syntax<Id> = Syntax {
             "chmod",
             "override the executable bit of the listed files",
         )
-        .takes("(+|-)x")
-        .no_negation(),
+        .takes("(+|-)x"),
         Opt::new(
             Id::WarnEmbeddedRepo,
             "",
@@ -144,8 +145,7 @@ static SYNTAX: Syntax<Id> = Syntax {
             "pathspec-from-file",
             "read pathspec from file",
         )
-        .takes("file")
-        .no_negation(),
+        .takes("file"),
         Opt::new(
             Id::PathspecFileNul,
             "",
@@ -212,6 +212,7 @@ impl ParsedAdd {
     fn apply(&mut self, event: Event<Id>) -> Result<()> {
         let on = !event.negated;
         match event.id {
+            Id::Group => {}
             Id::DryRun => self.dry_run = on,
             Id::Verbose => self.verbose += if on { 1 } else { -1 },
             Id::Interactive => self.add_interactive = on,
@@ -353,7 +354,15 @@ fn parse_pathspec_from_file(
     Pathspec::parse(&parse_options, Magic::NONE, &borrowed)
 }
 
+fn answer_help(environment: &Environment, arguments: &[OsString]) -> Option<Result<u8>> {
+    matches!(arguments, [word] if word == "-h" || word == "--help-all")
+        .then(|| SYNTAX.parse(environment, arguments).map(|_| 0))
+}
+
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    if let Some(answer) = answer_help(&context.environment, arguments) {
+        return answer;
+    }
     let repository = context.repository()?;
     let default_ignore = default_ignore_errors(&repository.config)?;
     let parsed_options = SYNTAX.parse(&context.environment, arguments)?;
@@ -588,4 +597,30 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     };
     let _ = odb.notices().write_to(&mut io::stderr().lock());
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_is_answered_without_a_repository() {
+        for (word, hidden) in [("-h", false), ("--help-all", true)] {
+            let answer = answer_help(&Environment::default(), &[OsString::from(word)]);
+            let Some(Err(Error::Usage { text, requested: true })) = answer else {
+                panic!("{word} was not answered as requested usage");
+            };
+            let text = String::from_utf8(text).unwrap();
+            assert!(text.starts_with("usage: git add [<options>] [--] <pathspec>...\n\n"));
+            assert!(text.contains("-v, --[no-]verbose    be verbose\n\n    -i,"));
+            assert_eq!(text.contains("--[no-]warn-embedded-repo"), hidden);
+        }
+        for arguments in [
+            vec![OsString::from("-h"), OsString::from("x")],
+            vec![OsString::from("-n")],
+            vec![],
+        ] {
+            assert!(answer_help(&Environment::default(), &arguments).is_none());
+        }
+    }
 }
