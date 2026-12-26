@@ -19,6 +19,7 @@ use xgit_core::graph::{Graph, GraphCommit, GraphOptions};
 use xgit_core::index::Index;
 use xgit_core::log_tree::{self, DecorationFilter, LogTree, LogTreeOptions};
 use xgit_core::mailmap::Mailmap;
+use xgit_core::notes::{self, DisplayOptions, Notes};
 use xgit_core::object_name::{Answer, ObjectNames};
 use xgit_core::odb::Odb;
 use xgit_core::oid::Oid;
@@ -34,6 +35,40 @@ use crate::context::Context;
 
 fn fatal(text: impl Into<Vec<u8>>) -> Error {
     Error::Fatal(text.into())
+}
+
+fn output_indicator_field(arg: &[u8]) -> Option<usize> {
+    let key = match arg.iter().position(|&byte| byte == b'=') {
+        Some(at) => &arg[..at],
+        None => arg,
+    };
+    match key {
+        b"--output-indicator-new" => Some(0),
+        b"--output-indicator-old" => Some(1),
+        b"--output-indicator-context" => Some(2),
+        _ => None,
+    }
+}
+
+fn usage_text(help_all: bool) -> Vec<u8> {
+    let mut text = b"usage: git log [<options>] [<revision-range>] [[--] <path>...]\n   or: git show [<options>] <object>...\n\n    -q, --[no-]quiet      suppress diff output\n    --[no-]source         show source\n    --[no-]use-mailmap    use mail map file\n".to_vec();
+    if help_all && !xgit_core::BREAKING_CHANGES {
+        text.extend_from_slice(b"    --[no-]i-still-use-this\n                          <use this deprecated command>\n");
+    }
+    text.extend_from_slice(
+        b"    --[no-]mailmap        alias of --use-mailmap\n    --clear-decorations   clear all previously-defined decoration filters\n    --[no-]decorate-refs <pattern>\n                          only decorate refs that match <pattern>\n    --[no-]decorate-refs-exclude <pattern>\n                          do not decorate refs that match <pattern>\n    --[no-]decorate[=...] decorate options\n    -L <range:file>       trace the evolution of line range <start>,<end> or function :<funcname> in <file>\n\n",
+    );
+    text
+}
+
+fn usage_if_asked(arguments: &[OsString]) -> Result<()> {
+    match arguments {
+        [word] if word == "-h" || word == "--help-all" => Err(Error::Usage {
+            text: usage_text(word == "--help-all"),
+            requested: true,
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn unrecognized(arg: &[u8]) -> Error {
@@ -111,6 +146,17 @@ struct LogConfig {
     decoration_style: DecorationStyle,
     default_date_mode: Option<Vec<u8>>,
     graph_indent: bool,
+    diff_merges_default: DiffMergesDefault,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffMergesDefault {
+    None,
+    Separate,
+    FirstParent,
+    Combined,
+    DenseCombined,
+    Remerge,
 }
 
 fn read_log_config(config: &Config, interactive: bool) -> Result<LogConfig> {
@@ -124,6 +170,7 @@ fn read_log_config(config: &Config, interactive: bool) -> Result<LogConfig> {
         decoration_style: if interactive { DecorationStyle::Short } else { DecorationStyle::None },
         default_date_mode: None,
         graph_indent: true,
+        diff_merges_default: DiffMergesDefault::Separate,
     };
     for entry in config.entries() {
         match entry.key.as_slice() {
@@ -160,6 +207,19 @@ fn read_log_config(config: &Config, interactive: bool) -> Result<LogConfig> {
                 };
             }
             b"log.graphindent" => cfg.graph_indent = entry.flag()?,
+            b"log.diffmerges" => {
+                let value = entry.string()?.to_vec();
+                match value.as_slice() {
+                    b"off" | b"none" => cfg.diff_merges_default = DiffMergesDefault::None,
+                    b"separate" => cfg.diff_merges_default = DiffMergesDefault::Separate,
+                    b"1" | b"first-parent" => cfg.diff_merges_default = DiffMergesDefault::FirstParent,
+                    b"c" | b"combined" => cfg.diff_merges_default = DiffMergesDefault::Combined,
+                    b"cc" | b"dense-combined" => cfg.diff_merges_default = DiffMergesDefault::DenseCombined,
+                    b"r" | b"remerge" => cfg.diff_merges_default = DiffMergesDefault::Remerge,
+                    b"m" | b"on" => {}
+                    _ => return Err(Error::Fatal(entry.refusal())),
+                }
+            }
             _ => {}
         }
     }
@@ -211,6 +271,12 @@ struct Cli<'a> {
     first_parent_merges: bool,
     combined_all_paths: bool,
     explicit_diff_merges: bool,
+    diff_merges_default: DiffMergesDefault,
+    notes: DisplayOptions,
+    show_notes: bool,
+    show_notes_given: bool,
+    show_notes_by_default: bool,
+    use_reflog_filter: bool,
     merges_need_diff: bool,
     merges_imply_patch: bool,
     max_count_oldest: Option<i64>,
@@ -385,9 +451,8 @@ impl<'a> Cli<'a> {
         match name {
             "grep" => grep::append_pattern(&mut self.grep, &value, Some(b"command line"), 0, PatternToken::PatternBody),
             "grep-reflog" => {
-                return Err(Error::Fatal(
-                    b"the option '--grep-reflog' requires '--walk-reflogs'".to_vec(),
-                ))
+                self.use_reflog_filter = true;
+                grep::append_header_pattern(&mut self.grep, HeaderField::Reflog, &value);
             }
             "author" => grep::append_header_pattern(&mut self.grep, HeaderField::Author, &value),
             "committer" => grep::append_header_pattern(&mut self.grep, HeaderField::Committer, &value),
@@ -842,98 +907,107 @@ impl<'a> Cli<'a> {
         Ok(false)
     }
 
-    fn diff_merge_option(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
-        let set_separate = |cli: &mut Self, explicit: bool| {
-            cli.separate_merges = true;
-            cli.first_parent_merges = false;
-            cli.combine_merges = false;
-            cli.dense_combined = false;
-            cli.merges_need_diff = true;
-            cli.merges_imply_patch = false;
-            cli.revision.options_mut().simplify_history = false;
-            if explicit {
-                cli.explicit_diff_merges = true;
+    fn clear_merge_modes(&mut self) {
+        self.separate_merges = false;
+        self.first_parent_merges = false;
+        self.combine_merges = false;
+        self.dense_combined = false;
+        self.combined_all_paths = false;
+        self.merges_imply_patch = false;
+        self.merges_need_diff = false;
+    }
+
+    fn select_separate(&mut self) {
+        self.clear_merge_modes();
+        self.merges_need_diff = true;
+        self.separate_merges = true;
+        self.revision.options_mut().simplify_history = false;
+    }
+
+    fn select_first_parent(&mut self) {
+        self.select_separate();
+        self.first_parent_merges = true;
+    }
+
+    fn select_combined(&mut self) {
+        self.clear_merge_modes();
+        self.merges_need_diff = true;
+        self.combine_merges = true;
+        self.dense_combined = false;
+    }
+
+    fn select_dense_combined(&mut self) {
+        self.clear_merge_modes();
+        self.merges_need_diff = true;
+        self.combine_merges = true;
+        self.dense_combined = true;
+    }
+
+    fn apply_diff_merges_default(&mut self) -> Result<()> {
+        match self.diff_merges_default {
+            DiffMergesDefault::None => self.clear_merge_modes(),
+            DiffMergesDefault::Separate => self.select_separate(),
+            DiffMergesDefault::FirstParent => self.select_first_parent(),
+            DiffMergesDefault::Combined => self.select_combined(),
+            DiffMergesDefault::DenseCombined => self.select_dense_combined(),
+            DiffMergesDefault::Remerge => {
+                return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
             }
-        };
+        }
+        Ok(())
+    }
+
+    fn diff_merge_option(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
         if arg == b"-m" {
-            set_separate(self, true);
+            self.apply_diff_merges_default()?;
             self.merges_need_diff = false;
+            self.explicit_diff_merges = true;
             return Ok(true);
         }
         if arg == b"-c" {
-            self.combine_merges = true;
-            self.dense_combined = false;
-            self.separate_merges = false;
-            self.first_parent_merges = false;
-            self.merges_need_diff = true;
+            self.select_combined();
             self.merges_imply_patch = true;
             self.explicit_diff_merges = true;
             return Ok(true);
         }
         if arg == b"--cc" {
-            self.combine_merges = true;
-            self.dense_combined = true;
-            self.separate_merges = false;
-            self.first_parent_merges = false;
-            self.merges_need_diff = true;
+            self.select_dense_combined();
             self.merges_imply_patch = true;
             self.explicit_diff_merges = true;
             return Ok(true);
         }
         if arg == b"--dd" {
-            set_separate(self, true);
-            self.first_parent_merges = true;
+            self.select_first_parent();
             self.merges_imply_patch = true;
+            self.explicit_diff_merges = true;
             return Ok(true);
         }
+        if arg == b"--remerge-diff" {
+            return Err(Error::Unsupported(b"--remerge-diff".to_vec()));
+        }
         if arg == b"--no-diff-merges" {
-            self.combine_merges = false;
-            self.dense_combined = false;
-            self.separate_merges = false;
-            self.first_parent_merges = false;
-            self.merges_need_diff = false;
-            self.merges_imply_patch = false;
+            self.clear_merge_modes();
             self.explicit_diff_merges = true;
             return Ok(true);
         }
         if arg == b"--combined-all-paths" {
             self.combined_all_paths = true;
+            self.explicit_diff_merges = true;
             return Ok(true);
         }
         if let Some(value) = long_value(argv, i, "diff-merges", arg)? {
             match value.as_slice() {
-                b"off" | b"none" => {
-                    self.combine_merges = false;
-                    self.dense_combined = false;
-                    self.separate_merges = false;
-                    self.first_parent_merges = false;
-                    self.merges_need_diff = false;
-                    self.merges_imply_patch = false;
-                }
-                b"separate" | b"m" | b"on" => set_separate(self, true),
-                b"1" | b"first-parent" => {
-                    set_separate(self, true);
-                    self.first_parent_merges = true;
-                }
-                b"c" | b"combined" => {
-                    self.combine_merges = true;
-                    self.dense_combined = false;
-                    self.separate_merges = false;
-                    self.merges_need_diff = true;
-                    self.merges_imply_patch = true;
-                }
-                b"cc" | b"dense-combined" => {
-                    self.combine_merges = true;
-                    self.dense_combined = true;
-                    self.separate_merges = false;
-                    self.merges_need_diff = true;
-                    self.merges_imply_patch = true;
-                }
+                b"off" | b"none" => self.clear_merge_modes(),
+                b"separate" => self.select_separate(),
+                b"1" | b"first-parent" => self.select_first_parent(),
+                b"c" | b"combined" => self.select_combined(),
+                b"cc" | b"dense-combined" => self.select_dense_combined(),
+                b"m" | b"on" => self.apply_diff_merges_default()?,
                 b"r" | b"remerge" => {
                     return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
                 }
                 other => {
-                    let mut text = b"fatal: invalid value for '--diff-merges': '".to_vec();
+                    let mut text = b"invalid value for '--diff-merges': '".to_vec();
                     text.extend_from_slice(other);
                     text.push(b'\'');
                     return Err(Error::Fatal(text));
@@ -1140,13 +1214,41 @@ impl<'a> Cli<'a> {
             self.show_signature = false;
             return Ok(true);
         }
-        if arg == b"--no-notes" || arg == b"--standard-notes" || arg == b"--no-standard-notes" {
+        if arg == b"--no-notes" {
+            self.notes.disable(&mut self.show_notes);
+            self.show_notes_given = true;
             return Ok(true);
         }
-        if arg == b"--notes" || arg.starts_with(b"--notes=") || arg == b"--show-notes"
-            || arg.starts_with(b"--show-notes=")
-        {
-            return Err(Error::Unsupported(b"log --notes needs the notes module".to_vec()));
+        if arg == b"--standard-notes" {
+            self.show_notes_given = true;
+            self.notes.use_default_notes = 1;
+            return Ok(true);
+        }
+        if arg == b"--no-standard-notes" {
+            self.notes.use_default_notes = 0;
+            return Ok(true);
+        }
+        if arg == b"--show-notes-by-default" {
+            self.show_notes_by_default = true;
+            return Ok(true);
+        }
+        if arg == b"--notes" || arg == b"--show-notes" {
+            self.notes.enable_default(&mut self.show_notes);
+            self.show_notes_given = true;
+            return Ok(true);
+        }
+        if let Some(reference) = arg.strip_prefix(b"--notes=") {
+            self.notes.enable_ref(&mut self.show_notes, reference);
+            self.show_notes_given = true;
+            return Ok(true);
+        }
+        if let Some(reference) = arg.strip_prefix(b"--show-notes=") {
+            if self.notes.use_default_notes < 0 {
+                self.notes.use_default_notes = 1;
+            }
+            self.notes.enable_ref(&mut self.show_notes, reference);
+            self.show_notes_given = true;
+            return Ok(true);
         }
         if arg == b"--log-size" {
             self.log_size = true;
@@ -1295,6 +1397,38 @@ impl<'a> Cli<'a> {
             self.find_object_set = true;
             return Ok(true);
         }
+        if let Some(field) = output_indicator_field(arg) {
+            let (key, attached) = match arg.iter().position(|&byte| byte == b'=') {
+                Some(at) => (&arg[..at], Some(&arg[at + 1..])),
+                None => (arg, None),
+            };
+            let name = String::from_utf8_lossy(&key[2..]);
+            let value = match attached {
+                Some(value) => value.to_vec(),
+                None => {
+                    *i += 1;
+                    let Some(value) = argv.get(*i) else {
+                        return Err(Error::Failed {
+                            message: format!("option `{name}' requires a value").into_bytes(),
+                            status: 129,
+                        });
+                    };
+                    value.clone()
+                }
+            };
+            if value.len() != 1 {
+                return Err(Error::Failed {
+                    message: format!(
+                        "{name} expects a character, got '{}'",
+                        String::from_utf8_lossy(&value)
+                    )
+                    .into_bytes(),
+                    status: 129,
+                });
+            }
+            self.diff.output_indicators[field] = value[0];
+            return Ok(true);
+        }
         if self.diff_merge_option(argv, i, arg)? {
             return Ok(true);
         }
@@ -1420,6 +1554,7 @@ impl<'a> Cli<'a> {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    usage_if_asked(arguments)?;
     let repository = context.repository()?;
     let directory = context.directory()?.to_owned();
     let prefix = repository.prefix(&directory);
@@ -1480,7 +1615,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             interactive,
             flags: 0,
             format,
-            format_given: cfg.fmt_pretty.is_some(),
+            format_given: false,
             abbrev: None,
             abbrev_commit: cfg.default_abbrev_commit,
             abbrev_commit_given: false,
@@ -1514,6 +1649,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             first_parent_merges: false,
             combined_all_paths: false,
             explicit_diff_merges: false,
+            diff_merges_default: cfg.diff_merges_default,
+            notes: DisplayOptions::new(),
+            show_notes: false,
+            show_notes_given: false,
+            show_notes_by_default: false,
+            use_reflog_filter: false,
             merges_need_diff: false,
             merges_imply_patch: false,
             max_count_oldest: None,
@@ -1586,6 +1727,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 cli.path_arguments.push(path.clone());
             }
             break;
+        }
+        if cli.use_reflog_filter && !cli.walk_reflogs {
+            return Err(fatal("the option '--grep-reflog' requires '--walk-reflogs'"));
+        }
+        if !cli.show_notes_given && cli.show_notes_by_default {
+            cli.notes.enable_default(&mut cli.show_notes);
+            cli.show_notes_given = true;
         }
         // Pathspec parsing and finishing.
         if !cli.seen_dashdash
@@ -1662,6 +1810,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if cli.quiet {
             cli.diff.output_format |= diff::DIFF_FORMAT_NO_OUTPUT;
         }
+        if cli.revision.options().first_parent_only && !cli.explicit_diff_merges {
+            cli.separate_merges = true;
+        }
+        if cli.revision.options().first_parent_only && cli.separate_merges {
+            cli.first_parent_merges = true;
+        }
+        if cli.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0 {
+            cli.diff_enabled = true;
+        }
+        if cli.diff.pickaxe.is_some() || cli.diff.find_object.is_some() || cli.diff.filter.is_some() || follow {
+            cli.diff_enabled = true;
+        }
         // Merge diff defaults.
         if !cli.combine_merges {
             cli.dense_combined = false;
@@ -1677,18 +1837,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         if (cli.merges_imply_patch || cli.merges_need_diff) && cli.diff.output_format == 0 {
             cli.diff.output_format = diff::DIFF_FORMAT_PATCH;
-        }
-        if cli.revision.options().first_parent_only && !cli.explicit_diff_merges {
-            cli.separate_merges = true;
-        }
-        if cli.revision.options().first_parent_only && cli.separate_merges {
-            cli.first_parent_merges = true;
-        }
-        if cli.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0 {
-            cli.diff_enabled = true;
-        }
-        if cli.diff.pickaxe.is_some() || cli.diff.find_object.is_some() || cli.diff.filter.is_some() || follow {
-            cli.diff_enabled = true;
         }
         if cli.saw_g && cli.saw_s {
             return Err(fatal("options '-G', '-S', and '--find-object' cannot be used together"));
@@ -1784,6 +1932,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if cli.format.format == CommitFormat::UserFormat {
             want = pretty::userformat_find_requirements(&cli.format.user_format);
         }
+        if !cli.show_notes_given && (!cli.format_given || want.notes) {
+            cli.show_notes = true;
+        }
         let mut decoration_style = cli.decoration_style;
         if cli.format_given && cli.format.format == CommitFormat::Raw {
             if !cli.decoration_given {
@@ -1876,6 +2027,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             odb.hash(),
             odb.notices(),
         )?;
+        let notes = if cli.show_notes {
+            Some(Notes::new(&repository, environment, &refs, &odb, &directory)?)
+        } else {
+            None
+        };
+        let display_notes = match notes.as_ref() {
+            Some(notes) => Some(notes::load_display_notes(notes, Some(&cli.notes))?),
+            None => None,
+        };
         let show_decorations = decoration_style != DecorationStyle::None;
         let decoration_full = decoration_style == DecorationStyle::Full;
         let mut log_options = LogTreeOptions {
@@ -1921,6 +2081,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 .string("format.subjectprefix")?
                 .unwrap_or(b"PATCH")
                 .to_vec(),
+            show_notes: cli.show_notes,
+            merges_need_diff: cli.merges_need_diff,
         };
         log_options.graph = cli.graph;
         let mut tree = LogTree::new(
@@ -1936,6 +2098,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             decorations.as_ref(),
             sources,
             Some(&cli.grep),
+            notes.as_ref(),
+            display_notes,
             &attributes,
             Some(&index),
             date::now(environment),
@@ -1982,6 +2146,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 if object.kind != xgit_core::object::ObjectKind::Commit {
                     continue;
                 }
+                let reflog_message = cli.use_reflog_filter.then_some(view.entry.message.as_slice());
+                if !tree.commit_matches(&oid, reflog_message, &output_encoding)? {
+                    continue;
+                }
                 let mut commit = PrettyCommit::load(&odb, oid, 0)?;
                 commit.reflog = Some(view);
                 if log_max_count >= 0 && displayed as i64 >= log_max_count {
@@ -2003,7 +2171,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             if !cli.grep.patterns.is_empty() || !cli.grep.header_patterns.is_empty() {
                 let mut kept = Vec::new();
                 for commit in commits {
-                    if commit_matches(&cli.grep, &odb, &commit.oid, &output_encoding)? {
+                    if tree.commit_matches(&commit.oid, None, &output_encoding)? {
                         kept.push(commit);
                     }
                 }
@@ -2403,32 +2571,3 @@ fn select_oldest(commits: Vec<xgit_core::revwalk::RevCommit>, limit: i64) -> Vec
         .collect()
 }
 
-fn commit_matches(
-    grep: &GrepOptions,
-    odb: &Odb,
-    oid: &Oid,
-    output_encoding: &[u8],
-) -> Result<bool> {
-    let Some(object) = odb.read(oid)? else { return Ok(false) };
-    let (message, _) = pretty::logmsg_reencode(&object.data, Some(output_encoding));
-    let mut options = rebuild_grep(grep)?;
-    let mut out = Vec::new();
-    grep::grep_buffer(&mut options, &message, &mut out)
-}
-
-fn rebuild_grep(source: &GrepOptions) -> Result<GrepOptions> {
-    let mut fresh = GrepOptions::new(&Environment::default())?;
-    fresh.pattern_type = source.pattern_type;
-    fresh.extended_regexp = source.extended_regexp;
-    fresh.ignore_case = source.ignore_case;
-    fresh.word_regexp = source.word_regexp;
-    fresh.invert = source.invert;
-    fresh.all_match = source.all_match;
-    fresh.no_body_match = source.no_body_match;
-    fresh.utf8 = source.utf8;
-    fresh.colors = source.colors.clone();
-    fresh.patterns = source.patterns.clone();
-    fresh.header_patterns = source.header_patterns.clone();
-    grep::compile_patterns(&mut fresh)?;
-    Ok(fresh)
-}
