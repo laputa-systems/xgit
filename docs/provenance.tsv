@@ -468,3 +468,4 @@ crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only
