@@ -96,6 +96,7 @@ pub mod repository;
 pub mod rerere;
 pub mod revwalk;
 pub mod run_command;
+pub mod send_pack;
 pub mod server_info;
 pub mod shallow;
 pub mod sparse;
