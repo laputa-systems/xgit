@@ -421,3 +421,5 @@ crates/xgit-core/src/rerere/conflict.rs	git	rerere.c merge-ll.c	GPL-2.0-only
 crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_one_file.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-core/src/merge_strategies.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only

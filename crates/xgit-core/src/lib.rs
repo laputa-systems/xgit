@@ -48,6 +48,7 @@ pub mod mailinfo;
 pub mod merge_dir_rename;
 pub mod merge_ort;
 pub mod mailmap;
+pub mod merge_strategies;
 pub mod name_rev;
 pub mod negotiator;
 pub mod number;
