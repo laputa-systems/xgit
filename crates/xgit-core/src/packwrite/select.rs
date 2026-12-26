@@ -23,6 +23,20 @@ impl PackWrite<'_> {
         } else {
             self.read_revisions()?;
         }
+        if self.options.revs {
+            if self.options.unpack_unreachable && self.options.unpack_unreachable_expiration != 0 {
+                self.collect_recent_objects()?;
+            }
+            if self.options.keep_unreachable {
+                self.add_objects_in_unpacked_packs()?;
+            }
+            if self.options.pack_loose_unreachable {
+                self.add_loose_unreachable()?;
+            }
+            if self.options.unpack_unreachable {
+                self.loosen_unused_packed_objects()?;
+            }
+        }
         if self.options.include_tag && self.entries.nr_result > 0 {
             self.add_ref_tags()?;
         }
@@ -272,6 +286,161 @@ impl PackWrite<'_> {
                 }
             }
         }
+    }
+
+    fn add_objects_in_unpacked_packs(&mut self) -> Result<()> {
+        let count = self.packs.list.len();
+        for at in 0..count {
+            let pack = &self.packs.list[at];
+            if !pack.local || pack.keep || pack.keep_in_core || pack.keep_in_core_open {
+                continue;
+            }
+            let objects = self.packs.pack_order_objects(at);
+            for (oid, _) in objects {
+                self.add_object_entry(oid, None, b"", false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_loose_unreachable(&mut self) -> Result<()> {
+        let mut found: Vec<Oid> = Vec::new();
+        self.odb.loose_files(&mut |file| {
+            if let Some(oid) = file.oid {
+                found.push(oid);
+            }
+        });
+        for oid in found {
+            self.add_object_entry(oid, None, b"", false)?;
+        }
+        Ok(())
+    }
+
+    fn collect_recent_objects(&mut self) -> Result<()> {
+        let expiration = self.options.unpack_unreachable_expiration;
+        let mut roots: Vec<Oid> = Vec::new();
+        let mut files = Vec::new();
+        self.odb.loose_files(&mut |file| {
+            if let Some(oid) = file.oid {
+                files.push((oid, file.path.clone()));
+            }
+        });
+        for (oid, path) in files {
+            let Some(mtime) = super::packs::loose_object_mtime(&path) else { continue };
+            if i64::from(mtime) > expiration {
+                roots.push(oid);
+            }
+        }
+        let count = self.packs.list.len();
+        for at in 0..count {
+            if !self.packs.list[at].local {
+                continue;
+            }
+            let objects = self.packs.pack_order_objects(at);
+            for (oid, position) in objects {
+                let mtime = self.packs.list[at].mtime_at(position);
+                if i64::from(mtime) > expiration {
+                    roots.push(oid);
+                }
+            }
+        }
+        let mut stack = roots;
+        while let Some(oid) = stack.pop() {
+            if !self.recent_oids.insert(oid) {
+                continue;
+            }
+            let exists = self.odb.exists(&oid).map_err(Error::from)?;
+            if !exists {
+                continue;
+            }
+            let Some(object) = self.odb.read(&oid).map_err(Error::from)? else { continue };
+            match object.kind {
+                crate::object::ObjectKind::Commit => {
+                    let headers = crate::commit_object::Headers::parse(&oid, &object.data)?;
+                    stack.push(headers.tree);
+                    stack.extend(headers.parents);
+                }
+                crate::object::ObjectKind::Tree => {
+                    for entry in tree::entries(&object.data, self.hash) {
+                        let entry = entry?;
+                        if entry.mode != tree::Mode::GITLINK {
+                            stack.push(entry.oid);
+                        }
+                    }
+                }
+                crate::object::ObjectKind::Tag => {
+                    if let Some(tag) = crate::odb::Tag::parse(&oid, &object.data)? {
+                        stack.push(tag.target);
+                    }
+                }
+                crate::object::ObjectKind::Blob => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn loosen_unused_packed_objects(&mut self) -> Result<()> {
+        let expiration = self.options.unpack_unreachable_expiration;
+        let mut loose: std::collections::HashSet<Oid> = std::collections::HashSet::new();
+        self.odb.loose_files(&mut |file| {
+            if let Some(oid) = file.oid {
+                loose.insert(oid);
+            }
+        });
+        let count = self.packs.list.len();
+        let mut pending: Vec<(Oid, u32)> = Vec::new();
+        for at in 0..count {
+            let pack = &self.packs.list[at];
+            if !pack.local || pack.keep || pack.keep_in_core || pack.keep_in_core_open {
+                continue;
+            }
+            let pack_mtime = pack.mtime;
+            let objects = self.packs.pack_order_objects(at);
+            for (oid, position) in objects {
+                if self.entries.find(&oid).is_some() || loose.contains(&oid) {
+                    continue;
+                }
+                if self.kept_elsewhere(&oid) {
+                    continue;
+                }
+                let mtime = self.packs.list[at].mtime_at(position);
+                if expiration != 0
+                    && i64::from(pack_mtime) <= expiration
+                    && !self.recent_oids.contains(&oid)
+                {
+                    continue;
+                }
+                let _ = mtime;
+                pending.push((oid, pack_mtime));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let writer = crate::loose::Writer::open(self.odb, &self.repository.config, self.environment)?;
+        for (oid, pack_mtime) in pending {
+            let Some(object) = self.odb.read(&oid).map_err(Error::from)? else {
+                return Err(Error::fatal(format!("cannot read object for {oid}")));
+            };
+            writer.write(object.kind, &object.data, || {
+                Error::fatal(format!("unable to force loose object {oid}"))
+            })?;
+            let hex = oid.to_string();
+            let (shard, rest) = hex.split_at(2);
+            let path = self.odb.directory().0.join(shard).join(rest);
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(pack_mtime));
+                let _ = file.set_modified(when);
+            }
+        }
+        Ok(())
+    }
+
+    fn kept_elsewhere(&self, oid: &Oid) -> bool {
+        self.packs.list.iter().any(|pack| {
+            (!pack.local || pack.keep || pack.keep_in_core || pack.keep_in_core_open)
+                && pack.holds(oid).is_some()
+        })
     }
 
     fn add_ref_tags(&mut self) -> Result<()> {

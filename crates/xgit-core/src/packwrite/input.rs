@@ -183,14 +183,14 @@ pub(super) struct RevisionSink<'p, 'a> {
 }
 
 impl RevisionSink<'_, '_> {
-    fn skip_missing(&self, oid: &Oid, kind: ObjectKind) -> Result<bool> {
+    fn skip_missing(&self, oid: &Oid) -> Result<bool> {
         let exists = self.packer.odb.exists(oid).map_err(Error::from)?;
         if exists {
             return Ok(false);
         }
         match self.missing {
             Missing::AllowAny => Ok(true),
-            Missing::AllowPromisor => Ok(kind != ObjectKind::Commit || self.is_promisor(oid)),
+            Missing::AllowPromisor => Ok(self.is_promisor(oid)),
             Missing::Error => {
                 if self.best_effort {
                     Ok(true)
@@ -220,7 +220,7 @@ impl RevisionSink<'_, '_> {
 
 impl TraversalSink for RevisionSink<'_, '_> {
     fn show_commit(&mut self, commit: &RevCommit) -> Result<()> {
-        if self.skip_missing(&commit.oid, ObjectKind::Commit)? {
+        if self.skip_missing(&commit.oid)? {
             return Ok(());
         }
         if (self.exclude_promisor || self.best_effort) && self.in_promisor_pack(&commit.oid) {
@@ -231,7 +231,7 @@ impl TraversalSink for RevisionSink<'_, '_> {
     }
 
     fn show_object(&mut self, oid: Oid, kind: ObjectKind, path: &[u8]) -> Result<()> {
-        if self.skip_missing(&oid, kind)? {
+        if self.skip_missing(&oid)? {
             return Ok(());
         }
         if (self.exclude_promisor || self.best_effort) && self.in_promisor_pack(&oid) {

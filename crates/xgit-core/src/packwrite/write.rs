@@ -352,18 +352,18 @@ fn compute_write_order(packer: &PackWrite<'_>) -> Result<Vec<usize>> {
         add(first, &mut order, &mut filled, entries);
         first += 1;
     }
-    for at in first..count {
-        if tagged[at] {
+    for (at, &is_tagged) in tagged.iter().enumerate().skip(first) {
+        if is_tagged {
             add(at, &mut order, &mut filled, entries);
         }
     }
-    for at in first..count {
-        if matches!(entries[at].kind, Some(ObjectKind::Commit | ObjectKind::Tag)) {
+    for (at, entry) in entries.iter().enumerate().skip(first) {
+        if matches!(entry.kind, Some(ObjectKind::Commit | ObjectKind::Tag)) {
             add(at, &mut order, &mut filled, entries);
         }
     }
-    for at in first..count {
-        if entries[at].kind == Some(ObjectKind::Tree) {
+    for (at, entry) in entries.iter().enumerate().skip(first) {
+        if entry.kind == Some(ObjectKind::Tree) {
             add(at, &mut order, &mut filled, entries);
         }
     }

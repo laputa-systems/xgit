@@ -325,9 +325,6 @@ impl Options {
                 return Err(Error::fatal("options '--stdin-packs' and '--cruft' cannot be used together"));
             }
         }
-        if self.unpack_unreachable && self.unpack_unreachable_expiration == 0 {
-            self.unpack_unreachable_expiration = i64::MAX;
-        }
         if self.name_hash_version < 0 {
             self.name_hash_version = 1;
         }
@@ -403,6 +400,7 @@ pub fn run(
         stdin_packs_found: 0,
         stdin_packs_hints: 0,
         recent_hook_oids: None,
+        recent_oids: std::collections::HashSet::new(),
         warnings: Vec::new(),
     };
     packer.select()?;
@@ -445,6 +443,7 @@ pub(super) struct PackWrite<'a> {
     pub stdin_packs_found: i64,
     pub stdin_packs_hints: i64,
     pub recent_hook_oids: Option<std::collections::HashSet<Oid>>,
+    pub recent_oids: std::collections::HashSet<Oid>,
     pub warnings: Vec<Vec<u8>>,
 }
 

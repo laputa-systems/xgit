@@ -41,12 +41,12 @@ impl Slot {
         Ok(data)
     }
 
-    fn index(&mut self, base: Arc<[u8]>) -> &DeltaIndex {
+    fn index(&mut self, base: Arc<[u8]>) -> Option<&DeltaIndex> {
         if self.index.is_none() {
             self.mem += base.len() as u64;
             self.index = Some(DeltaIndex::from_shared(base));
         }
-        self.index.as_ref().expect("index was just built")
+        self.index.as_ref()
     }
 }
 
@@ -144,13 +144,14 @@ pub(super) fn prepare(packer: &mut PackWrite<'_>) -> Result<()> {
             used_memory = slots.iter().map(|slot| slot.mem).sum();
             let delta = {
                 let index = slots[source].index(Arc::clone(&source_data));
-                index.encode(&target_data, max_size as usize)
+                index.and_then(|index| index.encode(&target_data, max_size as usize))
             };
             let Some(delta) = delta else { continue };
-            if let Some(old) = &best_delta {
-                if delta.len() == old.len() && slots[source].depth + 1 >= target_depth {
-                    continue;
-                }
+            if let Some(old) = &best_delta
+                && delta.len() == old.len()
+                && slots[source].depth + 1 >= target_depth
+            {
+                continue;
             }
             target_depth = slots[source].depth + 1;
             best_base = Some(source_entry);
