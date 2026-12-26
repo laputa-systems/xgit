@@ -299,7 +299,6 @@ pub(crate) fn without_submodule_recurse(
 }
 
 /// Runs `git checkout`. `arguments` are the words left after option parsing, including `--`.
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     workspace: &Workspace<'_>,
     index_path: &Path,

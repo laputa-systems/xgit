@@ -375,7 +375,6 @@ fn empty_tree(session: &Session<'_, '_>) -> Result<Oid> {
 }
 
 /// Upstream `reset_tree`.
-#[allow(clippy::too_many_arguments)]
 fn reset_tree(
     session: &mut Session<'_, '_>,
     options: &Options,
@@ -568,7 +567,6 @@ fn merge_working_tree(
     Ok(Some(0))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_local_changes(
     session: &mut Session<'_, '_>,
     options: &Options,

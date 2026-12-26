@@ -506,7 +506,6 @@ fn conflict_style(options: &Options, config: &crate::config::Config) -> Conflict
     ConflictStyle::Merge
 }
 
-#[allow(clippy::too_many_arguments)]
 fn checkout_merged(
     session: &mut Session<'_, '_>,
     options: &Options,
