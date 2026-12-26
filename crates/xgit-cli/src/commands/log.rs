@@ -23,10 +23,11 @@ use xgit_core::object_name::{Answer, ObjectNames};
 use xgit_core::odb::Odb;
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
+use xgit_core::repository::Repository;
 use xgit_core::pretty::{self, CommitFormat, FormatSpec, PrettyCommit, ReflogView};
 use xgit_core::refs::{Refs, Resolution, Target};
 use xgit_core::reflog::walk::{self, Selector};
-use xgit_core::revwalk::{Revision, SortOrder, BOTTOM, UNINTERESTING};
+use xgit_core::revwalk::{Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -166,6 +167,7 @@ fn read_log_config(config: &Config, interactive: bool) -> Result<LogConfig> {
 }
 
 struct Cli<'a> {
+    repository: &'a Repository,
     environment: &'a Environment,
     refs: &'a Refs,
     odb: &'a Odb,
@@ -230,6 +232,7 @@ struct Cli<'a> {
     graph_indent_config: bool,
     simplify_by_decoration: bool,
     source_map: HashMap<Oid, Vec<u8>>,
+    ambiguous_args: Vec<Vec<u8>>,
     path_arguments: Vec<Vec<u8>>,
     seen_dashdash: bool,
     end_of_options: bool,
@@ -284,12 +287,7 @@ impl<'a> Cli<'a> {
             if !self.seen_dashdash && !self.end_of_options {
                 let check_name = if let Some(rest) = arg.strip_prefix(b"^") { rest } else { arg };
                 if self.check_filename(check_name) {
-                    let mut text = b"ambiguous argument '".to_vec();
-                    text.extend_from_slice(arg);
-                    text.extend_from_slice(
-                        b"': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
-                    );
-                    return Err(Error::Fatal(text));
+                    self.ambiguous_args.push(arg.to_vec());
                 }
             }
             self.add_source(arg, self.flags);
@@ -466,12 +464,26 @@ impl<'a> Cli<'a> {
         }
         if arg == b"--bisect" {
             self.revision.add_bisect_refs(self.flags)?;
-            for reference in self.refs.list(b"refs/bisect/")? {
-                let oid = match self.refs.resolve(&reference.name)? {
-                    Resolution::Found { oid, .. } => oid,
-                    _ => continue,
-                };
-                self.source_map.insert(oid, reference.name.clone());
+            let terms_path = self.repository.git_dir.join("BISECT_TERMS");
+            let (bad, good) = match std::fs::read(&terms_path) {
+                Ok(data) => {
+                    let mut lines = data.split(|&byte| byte == b'\n');
+                    let bad = lines.next().unwrap_or_default().to_vec();
+                    let good = lines.next().unwrap_or_default().to_vec();
+                    (bad, good)
+                }
+                Err(_) => (b"bad".to_vec(), b"good".to_vec()),
+            };
+            for term in [bad, good] {
+                let mut prefix = b"refs/bisect/".to_vec();
+                prefix.extend_from_slice(&term);
+                for reference in self.refs.list(&prefix)? {
+                    let oid = match self.refs.resolve(&reference.name)? {
+                        Resolution::Found { oid, .. } => oid,
+                        _ => continue,
+                    };
+                    self.source_map.entry(oid).or_insert(reference.name.clone());
+                }
             }
             return Ok(true);
         }
@@ -665,6 +677,11 @@ impl<'a> Cli<'a> {
         }
         if arg == b"--simplify-by-decoration" {
             self.simplify_by_decoration = true;
+            let options_mut = self.revision.options_mut();
+            options_mut.topo_order = true;
+            options_mut.rewrite_parents = true;
+            options_mut.simplify_history = false;
+            options_mut.limited = true;
             return Ok(true);
         }
         if arg == b"--parents" {
@@ -1355,7 +1372,7 @@ impl<'a> Cli<'a> {
                     };
                     if value.is_empty() {
                         return Err(Error::Failed {
-                            message: format!("error: -{ch} requires a non-empty argument").into_bytes(),
+                            message: format!("-{ch} requires a non-empty argument").into_bytes(),
                             status: 129,
                         });
                     }
@@ -1435,6 +1452,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         grep.apply_config(&config)?;
         let mut diff = DiffOptions::new();
         diff.read_config(&config, environment)?;
+        if config.string("diff.renames")?.is_none() {
+            diff.detect_rename = 1;
+        }
+        diff.recursive = true;
+        diff.allow_textconv = true;
         let mut date_mode = DateMode::default();
         let mut format = FormatSpec::default();
         if let Some(fmt) = &cfg.fmt_pretty {
@@ -1448,6 +1470,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         let revision = Revision::new(&odb, &repository, environment, &directory, &refs, &config);
         let mut cli = Cli {
+            repository: &repository,
             environment,
             refs: &refs,
             odb: &odb,
@@ -1512,6 +1535,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             graph_indent_config: cfg.graph_indent,
             simplify_by_decoration: false,
             source_map: HashMap::new(),
+            ambiguous_args: Vec::new(),
             path_arguments: Vec::new(),
             seen_dashdash: false,
             end_of_options: false,
@@ -1523,6 +1547,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let mut i = 0usize;
         while i < raw_args.len() {
             let arg = raw_args[i].clone();
+            if !cli.end_of_options && arg == b"--end-of-options" {
+                cli.end_of_options = true;
+                i += 1;
+                continue;
+            }
             if !cli.end_of_options && arg == b"--" {
                 cli.seen_dashdash = true;
                 cli.end_of_options = true;
@@ -1559,6 +1588,17 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             break;
         }
         // Pathspec parsing and finishing.
+        if !cli.seen_dashdash
+            && !cli.end_of_options
+            && let Some(arg) = cli.ambiguous_args.first()
+        {
+            let mut text = b"ambiguous argument '".to_vec();
+            text.extend_from_slice(arg);
+            text.extend_from_slice(
+                b"': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+            );
+            return Err(Error::Fatal(text));
+        }
         let parse_options = ParseOptions {
             flags: pathspec::ParseFlags::default(),
             globals: pathspec::Global::from_environment(environment)?,
@@ -1693,7 +1733,27 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if cli.graph {
             cli.revision.options_mut().graph = false;
         }
+        let configured = pretty::configured_abbrev(&config, cli.abbrev)?;
+        let hex_len = odb.hash().hex_len();
+        cli.diff.abbrev = if configured < 0 {
+            7
+        } else if configured as usize >= hex_len {
+            hex_len
+        } else {
+            configured as usize
+        };
+        let literal_icase = cli.diff.pickaxe_ignore_case
+            && cli.diff.pickaxe.as_ref().is_some_and(|p| p.kind == diff::PickaxeKind::String)
+            && !cli.diff.pickaxe_regex;
+        if literal_icase
+            && let Some(pickaxe) = cli.diff.pickaxe.as_mut()
+        {
+            pickaxe.pattern = regex_escape(&pickaxe.pattern);
+        }
+        let restore_pickaxe_regex = cli.diff.pickaxe_regex || literal_icase;
+        cli.diff.pickaxe_regex = false;
         cli.diff.finalize(odb.hash(), &config)?;
+        cli.diff.pickaxe_regex = restore_pickaxe_regex;
         if cli.expand_tabs < 0 {
             cli.expand_tabs = cli.format.expand_tabs_default as i64;
         }
@@ -1747,10 +1807,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             for entry in config.entries() {
                 if entry.key == b"log.excludedecoration" {
                     let Some(value) = entry.value.as_deref() else {
-                        return Err(Error::Failed {
-                            message: b"missing value for 'log.excludeDecoration'".to_vec(),
-                            status: 128,
-                        });
+                        let _ = std::io::stderr()
+                            .lock()
+                            .write_all(b"error: missing value for 'log.excludeDecoration'\n");
+                        continue;
                     };
                     filter.exclude_config.push(value.to_vec());
                 }
@@ -1760,7 +1820,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                     filter.use_default = false;
                 }
             }
-            filter.fill_defaults();
+            filter.fill_defaults(&xgit_core::replace::ref_base(environment));
             Some(log_tree::load_ref_decorations(&refs, &odb, &config, environment, &filter)?)
         } else {
             None
@@ -1852,6 +1912,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             combined_all_paths: cli.combined_all_paths,
             graph_indent: cli.graph_indent.unwrap_or(cli.graph_indent_config),
             graph_max_lanes: cli.graph_max_lanes,
+            follow_renames: cli.follow != FollowMode::None,
+            follow_merges: cli.follow == FollowMode::Merges,
         };
         log_options.graph = cli.graph;
         let mut tree = LogTree::new(
@@ -1865,7 +1927,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             &config,
             mailmap.as_ref(),
             decorations.as_ref(),
-            sources.as_ref(),
+            sources,
             Some(&cli.grep),
             &attributes,
             Some(&index),
@@ -1941,20 +2003,17 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 commits = kept;
             }
             if cli.simplify_by_decoration {
-                let decorated = decorations.as_ref();
-                let mut kept = Vec::new();
-                for commit in commits {
-                    let is_root = commit.parents.is_empty();
-                    let has_decoration = decorated.is_some_and(|map| map.contains_key(&commit.oid));
-                    if has_decoration {
-                        kept.push(commit);
-                        continue;
-                    }
-                    if is_root && !pretty::tree_is_empty(&odb, commit.tree)? {
-                        kept.push(commit);
+                simplify_by_decorations(&mut commits, decorations.as_ref(), &odb)?;
+            }
+            if show_source
+                && let Some(map) = tree.sources.as_mut()
+            {
+                for commit in &commits {
+                    let Some(source) = map.get(&commit.oid).cloned() else { continue };
+                    for parent in &commit.parents {
+                        map.entry(*parent).or_insert_with(|| source.clone());
                     }
                 }
-                commits = kept;
             }
             let reverse = log_reverse;
             if let Some(limit) = cli.max_count_oldest {
@@ -1986,6 +2045,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 let mut child_shown = std::collections::HashSet::new();
                 if cli.revision.options().boundary != 0 {
                     for commit in &commits {
+                        if commit.flags & BOUNDARY != 0 {
+                            continue;
+                        }
                         for parent in &commit.parents {
                             child_shown.insert(*parent);
                         }
@@ -2095,17 +2157,228 @@ fn check_follow_pathspec(pathspec: &Pathspec) -> Result<()> {
     Ok(())
 }
 
+struct SimplifyNode {
+    parents: Vec<Oid>,
+    treesame: bool,
+    treesame_vec: Option<Vec<bool>>,
+    simplified: Option<Oid>,
+}
+
+fn simplify_by_decorations(
+    commits: &mut Vec<xgit_core::revwalk::RevCommit>,
+    decorations: Option<&pretty::Decorations>,
+    odb: &Odb,
+) -> Result<()> {
+    let original_parents: HashMap<Oid, Vec<Oid>> =
+        commits.iter().map(|commit| (commit.oid, commit.parents.clone())).collect();
+    let mut nodes: HashMap<Oid, SimplifyNode> = HashMap::new();
+    for commit in commits.iter() {
+        let treesame = if commit.parents.is_empty() {
+            pretty::tree_is_empty(odb, commit.tree)?
+        } else {
+            !decorations.is_some_and(|map| map.contains_key(&commit.oid))
+        };
+        nodes.insert(
+            commit.oid,
+            SimplifyNode {
+                parents: commit.parents.clone(),
+                treesame,
+                treesame_vec: if commit.parents.len() > 1 {
+                    Some(vec![treesame; commit.parents.len()])
+                } else {
+                    None
+                },
+                simplified: None,
+            },
+        );
+    }
+    let is_ancestor = |ancestor: Oid, descendant: Oid| -> bool {
+        if ancestor == descendant {
+            return true;
+        }
+        let mut stack = vec![descendant];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !seen.insert(oid) {
+                continue;
+            }
+            let Some(parents) = original_parents.get(&oid) else { continue };
+            for parent in parents {
+                if *parent == ancestor {
+                    return true;
+                }
+                stack.push(*parent);
+            }
+        }
+        false
+    };
+    let mut order: Vec<Oid> = commits.iter().map(|commit| commit.oid).collect();
+    order.reverse();
+    for oid in order {
+        let Some(node) = nodes.get(&oid) else { continue };
+        if node.simplified.is_some() {
+            continue;
+        }
+        let original = node.parents.clone();
+        if original.is_empty() {
+            if let Some(node) = nodes.get_mut(&oid) {
+                node.simplified = Some(oid);
+            }
+            continue;
+        }
+        let mut parents: Vec<Oid> = Vec::new();
+        let mut treesame_vec_values: Vec<bool> = Vec::new();
+        let had_vec = node.treesame_vec.is_some();
+        for (index, parent) in original.iter().enumerate() {
+            let simplified = nodes.get(parent).and_then(|node| node.simplified).unwrap_or(*parent);
+            if parents.contains(&simplified) {
+                continue;
+            }
+            parents.push(simplified);
+            if had_vec {
+                treesame_vec_values.push(node.treesame);
+            }
+            let _ = index;
+        }
+        let mut treesame = node.treesame;
+        let mut treesame_vec = had_vec.then_some(treesame_vec_values);
+        let mut count = parents.len();
+        if count > 1 {
+            let mut marked_count = 0usize;
+            let mut marked_parents = Vec::new();
+            for (index, parent) in parents.iter().enumerate() {
+                let redundant = parents.iter().enumerate().any(|(other_index, other)| {
+                    other_index != index && is_ancestor(*parent, *other)
+                });
+                if redundant {
+                    marked_count += 1;
+                    marked_parents.push(*parent);
+                }
+            }
+            for parent in &parents {
+                let is_root_treesame = nodes
+                    .get(parent)
+                    .is_some_and(|node| node.parents.is_empty() && node.treesame);
+                if is_root_treesame && !marked_parents.contains(parent) {
+                    marked_count += 1;
+                    marked_parents.push(*parent);
+                }
+            }
+            if marked_count > 0 {
+                if let Some(values) = &treesame_vec {
+                    let mut unmarked_found = false;
+                    for (index, parent) in parents.iter().enumerate() {
+                        if values.get(index).copied().unwrap_or(false)
+                            && !marked_parents.contains(parent)
+                        {
+                            unmarked_found = true;
+                            break;
+                        }
+                    }
+                    if !unmarked_found
+                        && let Some((_, parent)) = parents.iter().enumerate().find(|(index, parent)| {
+                            marked_parents.contains(*parent)
+                                && values.get(*index).copied().unwrap_or(false)
+                        })
+                    {
+                        let parent = *parent;
+                        marked_parents.retain(|p| p != &parent);
+                        marked_count -= 1;
+                    }
+                }
+                if marked_count > 0 {
+                    let mut kept = Vec::new();
+                    let mut compact = Vec::new();
+                    for (index, parent) in parents.iter().enumerate() {
+                        if marked_parents.contains(parent) {
+                            continue;
+                        }
+                        kept.push(*parent);
+                        if let Some(values) = &treesame_vec {
+                            compact.push(values.get(index).copied().unwrap_or(false));
+                        }
+                    }
+                    parents = kept;
+                    count = parents.len();
+                    if treesame_vec.is_some() {
+                        if compact.len() == 1 {
+                            treesame = compact[0];
+                            treesame_vec = None;
+                        } else {
+                            treesame_vec = Some(compact);
+                        }
+                    }
+                }
+            }
+        }
+        let chosen = if parents.len() == 1 { Some(parents[0]) } else { None };
+        let keep = count == 0 || !treesame || chosen.is_none();
+        let simplified = if keep {
+            oid
+        } else if let Some(parent) = chosen {
+            nodes.get(&parent).and_then(|node| node.simplified).unwrap_or(parent)
+        } else {
+            oid
+        };
+        if let Some(node) = nodes.get_mut(&oid) {
+            node.parents = parents;
+            node.treesame = treesame;
+            node.treesame_vec = treesame_vec;
+            node.simplified = Some(simplified);
+        }
+    }
+    let mut kept = Vec::new();
+    for commit in commits.drain(..) {
+        let Some(node) = nodes.get(&commit.oid) else { continue };
+        if node.simplified != Some(commit.oid) {
+            continue;
+        }
+        if node.treesame && node.parents.len() < 2 {
+            continue;
+        }
+        let mut commit = commit;
+        commit.parents = node.parents.clone();
+        kept.push(commit);
+    }
+    *commits = kept;
+    Ok(())
+}
+
+fn regex_escape(pattern: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pattern.len());
+    for &byte in pattern {
+        if matches!(byte, b'.' | b'[' | b'\\' | b'*' | b'^' | b'$' | b'+' | b'?' | b'(' | b')' | b'{' | b'}' | b'|') {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out
+}
+
 fn select_oldest(commits: Vec<xgit_core::revwalk::RevCommit>, limit: i64) -> Vec<xgit_core::revwalk::RevCommit> {
     let mut selected = vec![false; commits.len()];
     let mut counted = 0i64;
     for index in (0..commits.len()).rev() {
         if commits[index].flags & xgit_core::revwalk::BOUNDARY != 0 {
-            selected[index] = true;
             continue;
         }
         if counted < limit {
             selected[index] = true;
             counted += 1;
+        }
+    }
+    let mut boundary_parents = std::collections::HashSet::new();
+    for (index, commit) in commits.iter().enumerate() {
+        if selected[index] {
+            for parent in &commit.parents {
+                boundary_parents.insert(*parent);
+            }
+        }
+    }
+    for (index, commit) in commits.iter().enumerate() {
+        if commit.flags & xgit_core::revwalk::BOUNDARY != 0 && boundary_parents.contains(&commit.oid)
+        {
+            selected[index] = true;
         }
     }
     commits

@@ -124,7 +124,7 @@ pub fn logmsg_reencode(raw: &[u8], output_encoding: Option<&[u8]>) -> (Vec<u8>, 
 
 /// The encoding commit output uses: `i18n.commitEncoding`, or UTF-8.
 pub fn commit_output_encoding(config: &Config) -> Result<Vec<u8>> {
-    Ok(match config.string("i18n.commitEncoding")? {
+    Ok(match config.string("i18n.commitencoding")? {
         Some(value) => value.to_vec(),
         None => b"UTF-8".to_vec(),
     })
@@ -139,7 +139,7 @@ pub fn output_encoding(config: &Config, explicit: Option<&[u8]>) -> Result<Vec<u
         }
         return Ok(value.to_vec());
     }
-    if let Some(value) = config.string("i18n.logOutputEncoding")? {
+    if let Some(value) = config.string("i18n.logoutputencoding")? {
         return Ok(value.to_vec());
     }
     commit_output_encoding(config)

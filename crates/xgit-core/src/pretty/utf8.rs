@@ -608,7 +608,7 @@ pub fn wrapped_text(out: &mut Vec<u8>, text: &[u8], indent1: i32, indent2: i32, 
                             continue;
                         } else if !next_byte.is_ascii_alphanumeric() {
                             out.push(b'\n');
-                            text_at = next;
+                            text_at = next + usize::from(is_space(next_byte));
                             bol = text_at;
                             space = None;
                             indent = indent2;

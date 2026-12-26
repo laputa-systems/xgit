@@ -18,6 +18,7 @@ use crate::object::ObjectKind;
 use crate::object_name::ObjectNames;
 use crate::odb::Odb;
 use crate::oid::Oid;
+use crate::pathspec::{Magic, ParseFlags, ParseOptions, Pathspec};
 use crate::pretty::{
     self, CommitFormat, PrettyCommit, PrettyContext, ReflogView,
 };
@@ -64,6 +65,8 @@ pub struct LogTreeOptions {
     pub combined_all_paths: bool,
     pub graph_indent: bool,
     pub graph_max_lanes: i64,
+    pub follow_renames: bool,
+    pub follow_merges: bool,
 }
 
 impl Default for LogTreeOptions {
@@ -105,6 +108,8 @@ impl Default for LogTreeOptions {
             combined_all_paths: false,
             graph_indent: true,
             graph_max_lanes: 0,
+            follow_renames: false,
+            follow_merges: false,
         }
     }
 }
@@ -120,7 +125,7 @@ pub struct LogTree<'a> {
     pub config: &'a Config,
     pub mailmap: Option<&'a Mailmap>,
     pub decorations: Option<&'a Decorations>,
-    pub sources: Option<&'a HashMap<Oid, Vec<u8>>>,
+    pub sources: Option<HashMap<Oid, Vec<u8>>>,
     pub grep: Option<&'a GrepOptions>,
     pub attributes: &'a Attributes,
     pub index: Option<&'a Index>,
@@ -134,6 +139,8 @@ pub struct LogTree<'a> {
     pub linear: bool,
     pub graph: Option<crate::graph::Graph>,
     pub shown_diff: bool,
+    pub follow_paths: HashMap<Oid, Vec<u8>>,
+    pub abbrev_value: i32,
 }
 
 impl<'a> LogTree<'a> {
@@ -149,13 +156,14 @@ impl<'a> LogTree<'a> {
         config: &'a Config,
         mailmap: Option<&'a Mailmap>,
         decorations: Option<&'a Decorations>,
-        sources: Option<&'a HashMap<Oid, Vec<u8>>>,
+        sources: Option<HashMap<Oid, Vec<u8>>>,
         grep: Option<&'a GrepOptions>,
         attributes: &'a Attributes,
         index: Option<&'a Index>,
         now: i64,
     ) -> Result<Self> {
         let max_depth = config.integer("core.maxtreedepth")?.unwrap_or(2048);
+        let abbrev_value = crate::pretty::configured_abbrev(config, options.abbrev)?;
         Ok(Self {
             options,
             repository,
@@ -181,34 +189,13 @@ impl<'a> LogTree<'a> {
             linear: true,
             graph: None,
             shown_diff: false,
+            follow_paths: HashMap::new(),
+            abbrev_value,
         })
     }
 
     fn abbrev_len(&self, oid: Oid) -> Result<usize> {
-        match self.options.abbrev {
-            Some(0) => Ok(oid.kind().hex_len()),
-            Some(digits) => Ok(self.odb.unique_digits(&oid, digits.clamp(4, oid.kind().hex_len()))?),
-            None => Ok(self.default_digits(oid)?),
-        }
-    }
-
-    fn default_digits(&self, oid: Oid) -> Result<usize> {
-        let default = self.config.string("core.abbrev")?;
-        if let Some(value) = default {
-            if value.eq_ignore_ascii_case(b"auto") {
-                return Ok(self.odb.unique_digits(&oid, 7)?);
-            }
-            if let Some(flag) = crate::config::parse_bool(value)
-                && !flag
-            {
-                return Ok(oid.kind().hex_len());
-            }
-            if let Some(number) = crate::config::parse_integer(value) {
-                let digits = number.clamp(4, oid.kind().hex_len() as i64) as usize;
-                return Ok(self.odb.unique_digits(&oid, digits)?);
-            }
-        }
-        Ok(self.odb.unique_digits(&oid, 7)?)
+        Ok(crate::pretty::abbreviate_for(self.names, &oid, self.abbrev_value)?.len())
     }
 
     fn format_oid(&self, oid: Oid, abbrev_commit: bool) -> Result<Vec<u8>> {
@@ -226,7 +213,7 @@ impl<'a> LogTree<'a> {
             user_format: &self.options.user_format,
             date_mode: self.options.date_mode.clone(),
             date_mode_explicit: self.options.date_mode_explicit,
-            abbrev: self.options.abbrev.unwrap_or(7),
+            abbrev: self.abbrev_value,
             use_color: self.options.use_color,
             expand_tabs_in_log: self.options.expand_tabs_in_log,
             output_encoding: self.options.output_encoding.clone(),
@@ -234,7 +221,7 @@ impl<'a> LogTree<'a> {
             mailmap: self.mailmap,
             decorations: self.decorations,
             decoration_full: self.options.decoration_full,
-            sources: self.sources,
+            sources: self.sources.as_ref(),
             grep: self.grep,
             config: self.config,
             repository: self.repository,
@@ -251,7 +238,7 @@ impl<'a> LogTree<'a> {
 
     fn write_decorations(&self, oid: Oid, out: &mut Vec<u8>) {
         if self.options.show_source
-            && let Some(sources) = self.sources
+            && let Some(sources) = self.sources.as_ref()
             && let Some(source) = sources.get(&oid)
             && !source.is_empty()
         {
@@ -509,6 +496,7 @@ impl<'a> LogTree<'a> {
 
     fn diff_pairs(&mut self, old_tree: Option<Oid>, new_tree: Option<Oid>) -> Result<Vec<diff::FilePair>> {
         let mut pairs = Vec::new();
+        let mut pathspec = self.options.diff.pathspec.clone();
         diff::diff_trees(
             self.odb,
             &mut pairs,
@@ -518,8 +506,100 @@ impl<'a> LogTree<'a> {
             &mut self.options.diff,
             self.max_depth,
         )?;
-        diffcore::standard(&mut self.options.diff, &mut pairs, self.odb)?;
+        let mut followed = false;
+        if self.options.follow_renames {
+            followed = try_to_follow_renames(
+                self.odb,
+                self.max_depth,
+                &self.options.diff,
+                old_tree,
+                new_tree,
+                &mut pairs,
+                &mut pathspec,
+            )?;
+            self.options.diff.pathspec = pathspec;
+        }
+        if followed {
+            let mut options = self.options.diff.clone();
+            options.detect_rename = 0;
+            options.break_opt = -1;
+            let saved: Vec<(u8, i32, bool, bool, i32, i32)> = pairs
+                .iter()
+                .map(|pair| {
+                    (
+                        pair.status,
+                        pair.score,
+                        pair.renamed_pair,
+                        pair.broken_pair,
+                        pair.one.rename_used.get(),
+                        pair.two.rename_used.get(),
+                    )
+                })
+                .collect();
+            diffcore::standard(&mut options, &mut pairs, self.odb)?;
+            if pairs.len() == saved.len() {
+                for (pair, state) in pairs.iter_mut().zip(saved) {
+                    pair.status = state.0;
+                    pair.score = state.1;
+                    pair.renamed_pair = state.2;
+                    pair.broken_pair = state.3;
+                    pair.one.rename_used.set(state.4);
+                    pair.two.rename_used.set(state.5);
+                }
+            }
+            self.options.diff.has_changes = options.has_changes;
+            self.options.diff.check_failed = options.check_failed;
+        } else {
+            diffcore::standard(&mut self.options.diff, &mut pairs, self.odb)?;
+        }
         Ok(pairs)
+    }
+
+    fn record_follow_paths(&mut self, commit: &PrettyCommit) -> Result<()> {
+        if commit.parents.len() > 1 {
+            for parent in commit.parents.clone() {
+                self.propagate_follow_path(commit, parent)?;
+            }
+        } else if let Some(parent) = commit.parents.first().copied()
+            && let Some(path) = single_path(&self.options.diff.pathspec)
+        {
+            self.follow_paths.insert(parent, path);
+        }
+        Ok(())
+    }
+
+    fn propagate_follow_path(&mut self, commit: &PrettyCommit, parent: Oid) -> Result<()> {
+        let Some(parent_tree) = self.parent_tree(parent)? else { return Ok(()) };
+        let mut options = diff::Options::new();
+        options.pathspec = self.options.diff.pathspec.clone();
+        options.recursive = true;
+        options.detect_rename = 1;
+        options.rename_score = self.options.diff.rename_score;
+        options.rename_limit = self.options.diff.rename_limit;
+        let mut pairs = Vec::new();
+        diff::diff_trees(
+            self.odb,
+            &mut pairs,
+            Some(parent_tree),
+            Some(commit.tree),
+            b"",
+            &mut options,
+            self.max_depth,
+        )?;
+        let mut pathspec = options.pathspec.clone();
+        try_to_follow_renames(
+            self.odb,
+            self.max_depth,
+            &options,
+            Some(parent_tree),
+            Some(commit.tree),
+            &mut pairs,
+            &mut pathspec,
+        )?;
+        if let Some(path) = single_path(&pathspec) {
+            self.follow_paths.insert(parent, path);
+        }
+        Ok(())
     }
 
     fn flush_pairs(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<()> {
@@ -773,6 +853,15 @@ impl<'a> LogTree<'a> {
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         let mut commit = commit.clone();
+        if self.options.follow_renames
+            && self.options.follow_merges
+            && let Some(stored) = self.follow_paths.get(&commit.oid).cloned()
+        {
+            let current = single_path(&self.options.diff.pathspec);
+            if current.as_deref() != Some(stored.as_slice()) {
+                self.options.diff.pathspec = literal_pathspec(&stored)?;
+            }
+        }
         if commit.parent_label.is_none() && commit.parents.len() > 1 && !self.options.separate_merges {
             commit.parent_label = None;
         }
@@ -782,12 +871,71 @@ impl<'a> LogTree<'a> {
             out.extend_from_slice(b"\n");
         }
         let shown = self.log_tree_diff(&commit, out)?;
+        let mut shown = shown;
         if !shown && self.options.always_show_header {
             let mut single = commit.clone();
             single.parent_label = None;
             self.show_log(&single, out)?;
-            return Ok(true);
+            shown = true;
+        }
+        if self.options.follow_renames && self.options.follow_merges {
+            self.record_follow_paths(&commit)?;
         }
         Ok(shown)
     }
+}
+
+fn single_path(pathspec: &Pathspec) -> Option<Vec<u8>> {
+    match pathspec.items.as_slice() {
+        [item] => Some(item.pattern.clone()),
+        _ => None,
+    }
+}
+
+fn literal_pathspec(path: &[u8]) -> Result<Pathspec> {
+    let options = ParseOptions {
+        flags: ParseFlags { literal_path: true, ..Default::default() },
+        ..Default::default()
+    };
+    Pathspec::parse(&options, Magic::NONE, &[path])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_to_follow_renames(
+    odb: &Odb,
+    max_depth: i64,
+    options: &diff::Options,
+    old_tree: Option<Oid>,
+    new_tree: Option<Oid>,
+    pairs: &mut Vec<diff::FilePair>,
+    pathspec: &mut Pathspec,
+) -> Result<bool> {
+    if pairs.len() != 1 || pairs[0].one.is_valid() {
+        return Ok(false);
+    }
+    let Some(current_path) = single_path(pathspec) else { return Ok(false) };
+    let Some(choice) = pairs.pop() else { return Ok(false) };
+    let mut search = diff::Options::new();
+    search.recursive = true;
+    search.find_copies_harder = true;
+    search.detect_rename = 2;
+    search.rename_score = options.rename_score;
+    search.rename_limit = options.rename_limit;
+    search.break_opt = options.break_opt;
+    let mut all = Vec::new();
+    diff::diff_trees(odb, &mut all, old_tree, new_tree, b"", &mut search, max_depth)?;
+    all.retain(|pair| pair.one.is_valid() || pair.two.path == current_path);
+    diffcore::standard(&mut search, &mut all, odb)?;
+    if let Some(index) = all.iter().position(|pair| {
+        (pair.status == diff::STATUS_RENAMED || pair.status == diff::STATUS_COPIED)
+            && pair.two.path == current_path
+    }) {
+        let renamed = all.swap_remove(index);
+        let old_path = renamed.one.path.clone();
+        *pathspec = literal_pathspec(&old_path)?;
+        pairs.push(renamed);
+        return Ok(true);
+    }
+    pairs.push(choice);
+    Ok(false)
 }

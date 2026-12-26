@@ -107,7 +107,7 @@ impl DecorationFilter {
     }
 
     /// Whether the default include list applies (`set_default_decoration_filter`).
-    pub fn fill_defaults(&mut self) {
+    pub fn fill_defaults(&mut self, replace_base: &[u8]) {
         if !self.use_default
             || !self.exclude.is_empty()
             || !self.include.is_empty()
@@ -121,10 +121,10 @@ impl DecorationFilter {
             b"refs/tags/",
             b"refs/remotes/",
             b"refs/stash",
-            b"refs/replace/",
         ] {
             self.include.push(pattern.to_vec());
         }
+        self.include.push(replace_base.to_vec());
     }
 }
 
@@ -182,7 +182,7 @@ pub fn diff_color(config: &Config, use_color: bool, slot: &[u8]) -> Vec<u8> {
     }
     for (name, default) in DIFF_COLOR_SLOTS {
         if name.eq_ignore_ascii_case(slot) {
-            return color::parse(default).unwrap_or_default();
+            return default.to_vec();
         }
     }
     Vec::new()

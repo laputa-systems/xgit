@@ -7,6 +7,7 @@
 mod encode;
 mod format;
 mod message;
+mod trailers;
 mod utf8;
 
 use std::collections::HashMap;
@@ -328,7 +329,7 @@ pub struct PrettyContext<'a> {
     pub user_format: &'a [u8],
     pub date_mode: DateMode,
     pub date_mode_explicit: bool,
-    pub abbrev: usize,
+    pub abbrev: i32,
     pub use_color: bool,
     pub expand_tabs_in_log: usize,
     pub output_encoding: Vec<u8>,
@@ -454,6 +455,48 @@ pub fn revision_mark(flags: u32, graph: bool, left_right: bool, cherry_mark: boo
 /// `core.abbrev` when `None`), clamped as upstream does.
 pub fn abbrev_oid(names: &ObjectNames<'_>, oid: Oid, min: Option<usize>) -> Result<Vec<u8>> {
     names.abbreviate(&oid, min)
+}
+
+/// Upstream `repo_find_unique_abbrev` length rules: negative is automatic, zero is full.
+pub fn abbreviate_for(
+    names: &ObjectNames<'_>,
+    oid: &Oid,
+    abbrev: i32,
+) -> Result<Vec<u8>> {
+    if abbrev == 0 {
+        return Ok(oid.to_string().into_bytes());
+    }
+    if abbrev > 0 && abbrev as usize >= oid.kind().hex_len() {
+        return Ok(oid.to_string().into_bytes());
+    }
+    if abbrev < 0 {
+        names.abbreviate(oid, None)
+    } else {
+        names.abbreviate(oid, Some(abbrev as usize))
+    }
+}
+
+/// The value of `DEFAULT_ABBREV` after `core.abbrev` and `--abbrev` options.
+pub fn configured_abbrev(config: &Config, chosen: Option<usize>) -> Result<i32> {
+    if let Some(digits) = chosen {
+        return Ok(digits as i32);
+    }
+    let Some(entry) = config.get("core.abbrev") else { return Ok(-1) };
+    let value = entry.string()?;
+    if value.eq_ignore_ascii_case(b"auto") {
+        return Ok(-1);
+    }
+    if [b"no".as_slice(), b"off", b"false", b""]
+        .iter()
+        .any(|no| value.eq_ignore_ascii_case(no))
+    {
+        return Ok(64);
+    }
+    let digits = entry.integer()?;
+    if digits < 4 {
+        return Err(Error::fatal(format!("abbrev length out of range: {digits}")));
+    }
+    Ok(digits as i32)
 }
 
 /// Whether a tree is the empty tree for its hash.

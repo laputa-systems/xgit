@@ -352,7 +352,9 @@ fn colorize_line(
             if pattern.token == PatternToken::PatternHead {
                 continue;
             }
-            fresh.patterns.push(pattern.clone());
+            let mut copy = pattern.clone();
+            copy.token = PatternToken::Pattern;
+            fresh.patterns.push(copy);
         }
     }
     if fresh.patterns.is_empty() {
@@ -479,11 +481,11 @@ fn add_merge_info(context: &PrettyContext<'_>, out: &mut Vec<u8>, commit: &Prett
     out.extend_from_slice(b"Merge:");
     for parent in &commit.parents {
         out.push(b' ');
-        if context.abbrev == 0 {
-            out.extend_from_slice(parent.to_string().as_bytes());
-        } else {
-            out.extend_from_slice(&context.names.abbreviate(parent, Some(context.abbrev))?);
-        }
+        out.extend_from_slice(&crate::pretty::abbreviate_for(
+            context.names,
+            parent,
+            context.abbrev,
+        )?);
     }
     out.push(b'\n');
     Ok(())

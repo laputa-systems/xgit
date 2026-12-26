@@ -10,11 +10,11 @@ use crate::pretty::utf8::{
     display_mode_esc_sequence_len_counted, strbuf_utf8_replace, utf8_strnwidth, wrapped_text,
 };
 use crate::pretty::{logmsg_reencode, PrettyCommit, PrettyContext, ReflogView};
-use crate::{Error, Result};
+use crate::Result;
 
 const FORMATTING_LIMIT: i64 = 16 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flush {
     None,
     Right,
@@ -295,22 +295,23 @@ impl<'a, 'b> FormatContext<'a, 'b> {
         candidate: &[u8],
     ) -> Option<(Option<Vec<u8>>, usize)> {
         let rest = text.strip_prefix(candidate)?;
-        let (value, at) = if let Some(after) = rest.strip_prefix(b"=") {
-            let len = after.iter().position(|&byte| byte == b',' || byte == b')').unwrap_or(after.len());
-            (Some(after[..len].to_vec()), len)
+        let (value, at) = if rest.first() == Some(&b'=') {
+            let after = &rest[1..];
+            let len = after
+                .iter()
+                .position(|&byte| byte == b',' || byte == b')')
+                .unwrap_or(after.len());
+            (Some(after[..len].to_vec()), 1 + len)
         } else {
             if rest.first() != Some(&b',') && rest.first() != Some(&b')') {
                 return None;
             }
             (None, 0)
         };
-        let after = &rest[at..];
-        if after.first() == Some(&b',') {
-            Some((value, rest.len() - after.len() + 1))
-        } else if after.first() == Some(&b')') {
-            Some((value, rest.len() - 1))
-        } else {
-            None
+        match rest.get(at).copied() {
+            Some(b',') => Some((value, candidate.len() + at + 1)),
+            Some(b')') => Some((value, candidate.len() + at)),
+            _ => None,
         }
     }
 
@@ -482,18 +483,76 @@ impl<'a, 'b> FormatContext<'a, 'b> {
         Ok(b"(decorate".len() + at + 1)
     }
 
-    fn expand_trailers(&self, placeholder: &[u8]) -> Result<usize> {
+    fn expand_trailers(&mut self, out: &mut Vec<u8>, placeholder: &[u8]) -> Result<usize> {
         let rest = &placeholder[b"(trailers".len()..];
         let mut at = 0usize;
+        let mut options = crate::pretty::trailers::Options::default();
         if rest.get(at) == Some(&b':') {
             at += 1;
+            loop {
+                if rest.get(at) == Some(&b')') {
+                    break;
+                }
+                let typed = &rest[at..];
+                if let Some((value, consumed)) = Self::match_arg_value(typed, b"key") {
+                    let Some(value) = value else { return Ok(0) };
+                    let value = if value.last() == Some(&b':') {
+                        value[..value.len() - 1].to_vec()
+                    } else {
+                        value
+                    };
+                    options.filter_keys.push(value);
+                    options.only_trailers = true;
+                    at += consumed;
+                    continue;
+                }
+                if let Some((value, consumed)) = Self::match_arg_value(typed, b"separator") {
+                    options.separator = Some(Self::expand_literal_value(&value.unwrap_or_default()));
+                    at += consumed;
+                    continue;
+                }
+                if let Some((value, consumed)) =
+                    Self::match_arg_value(typed, b"key_value_separator")
+                {
+                    options.key_value_separator =
+                        Some(Self::expand_literal_value(&value.unwrap_or_default()));
+                    at += consumed;
+                    continue;
+                }
+                let mut matched = false;
+                for name in [b"only".as_slice(), b"unfold", b"keyonly", b"valueonly"] {
+                    let Some((value, consumed)) = Self::match_arg_value(typed, name) else {
+                        continue;
+                    };
+                    let flag = match &value {
+                        None => true,
+                        Some(text) => match crate::config::parse_bool(text) {
+                            Some(flag) => flag,
+                            None => return Ok(0),
+                        },
+                    };
+                    match name {
+                        b"only" => options.only_trailers = flag,
+                        b"unfold" => options.unfold = flag,
+                        b"keyonly" => options.key_only = flag,
+                        _ => options.value_only = flag,
+                    }
+                    at += consumed;
+                    matched = true;
+                    break;
+                }
+                if !matched {
+                    return Ok(0);
+                }
+            }
         }
         if rest.get(at) != Some(&b')') {
             return Ok(0);
         }
-        Err(Error::Unsupported(
-            b"pretty %(trailers) needs the trailer module".to_vec(),
-        ))
+        self.parse_message();
+        let message = self.raw[self.subject_off..].to_vec();
+        crate::pretty::trailers::format_trailers_from_commit(&options, &message, out);
+        Ok(b"(trailers".len() + at + 1)
     }
 
     fn expand_one(&mut self, out: &mut Vec<u8>, placeholder: &[u8]) -> Result<usize> {
@@ -565,7 +624,7 @@ impl<'a, 'b> FormatContext<'a, 'b> {
                     return self.expand_decorate(out, placeholder);
                 }
                 if placeholder.starts_with(b"(trailers") {
-                    return self.expand_trailers(placeholder);
+                    return self.expand_trailers(out, placeholder);
                 }
                 if placeholder.starts_with(b"(count)") {
                     if let Some((nr, total)) = self.context.rev_nr {
@@ -595,12 +654,11 @@ impl<'a, 'b> FormatContext<'a, 'b> {
                 if first == b'H' {
                     out.extend_from_slice(self.commit.oid.to_string().as_bytes());
                 } else {
-                    let abbrev = if self.context.abbrev == 0 {
-                        Some(self.commit.oid.kind().hex_len())
-                    } else {
-                        Some(self.context.abbrev)
-                    };
-                    out.extend_from_slice(&self.context.names.abbreviate(&self.commit.oid, abbrev)?);
+                    out.extend_from_slice(&crate::pretty::abbreviate_for(
+                        self.context.names,
+                        &self.commit.oid,
+                        self.context.abbrev,
+                    )?);
                 }
                 if self.auto_color {
                     out.extend_from_slice(&log_tree::diff_color(self.context.config, true, b"reset"));
@@ -611,12 +669,11 @@ impl<'a, 'b> FormatContext<'a, 'b> {
                 if first == b'T' {
                     out.extend_from_slice(self.commit.tree.to_string().as_bytes());
                 } else {
-                    let abbrev = if self.context.abbrev == 0 {
-                        Some(self.commit.oid.kind().hex_len())
-                    } else {
-                        Some(self.context.abbrev)
-                    };
-                    out.extend_from_slice(&self.context.names.abbreviate(&self.commit.tree, abbrev)?);
+                    out.extend_from_slice(&crate::pretty::abbreviate_for(
+                        self.context.names,
+                        &self.commit.tree,
+                        self.context.abbrev,
+                    )?);
                 }
                 return Ok(1);
             }
@@ -628,12 +685,11 @@ impl<'a, 'b> FormatContext<'a, 'b> {
                     if first == b'P' {
                         out.extend_from_slice(parent.to_string().as_bytes());
                     } else {
-                        let abbrev = if self.context.abbrev == 0 {
-                            Some(parent.kind().hex_len())
-                        } else {
-                            Some(self.context.abbrev)
-                        };
-                        out.extend_from_slice(&self.context.names.abbreviate(parent, abbrev)?);
+                        out.extend_from_slice(&crate::pretty::abbreviate_for(
+                            self.context.names,
+                            parent,
+                            self.context.abbrev,
+                        )?);
                     }
                 }
                 return Ok(1);
@@ -795,7 +851,6 @@ impl<'a, 'b> FormatContext<'a, 'b> {
         let len = utf8_strnwidth(&local, true) as i32;
         if self.flush == Flush::LeftAndSteal {
             let mut ch = out.len();
-            let mut padding = padding;
             while len > padding && ch > 0 {
                 let byte = out[ch - 1];
                 if byte == b' ' {
@@ -937,10 +992,19 @@ pub fn format_commit_message(
         }
     }
     state.rewrap(out, 0, 0, 0);
-    let output_enc = context.output_encoding.as_slice();
+    let mut output_enc = context.output_encoding.clone();
+    if output_enc.is_empty() {
+        match state.encoding.as_deref() {
+            Some(commit_encoding) if !same_encoding(commit_encoding, b"UTF-8") => {
+                output_enc = commit_encoding.to_vec();
+            }
+            _ => output_enc.clear(),
+        }
+    }
     if !output_enc.is_empty()
-        && !same_encoding(b"UTF-8", output_enc)
-        && let Some(converted) = crate::pretty::encode::reencode_string(out, output_enc, b"UTF-8")
+        && !same_encoding(b"UTF-8", &output_enc)
+        && let Some(converted) =
+            crate::pretty::encode::reencode_string(out, &output_enc, b"UTF-8")
     {
         *out = converted;
     }
