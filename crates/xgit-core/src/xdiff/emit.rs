@@ -9,7 +9,8 @@ fn get_hunk(
     pos: &mut usize,
     ctxlen: isize,
     interhunkctxlen: isize,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, usize)> {
+    let before = *pos;
     let max_common = ctxlen.saturating_add(ctxlen).saturating_add(interhunkctxlen);
     let max_ignorable = ctxlen;
     let mut xchp = *pos;
@@ -56,7 +57,7 @@ fn get_hunk(
         xchp = xch;
         xch += 1;
     }
-    Some((*pos, lxch))
+    Some((before, *pos, lxch))
 }
 
 fn split_lines(data: &[u8]) -> Vec<&[u8]> {
@@ -122,6 +123,14 @@ fn get_func_line(
     None
 }
 
+fn is_empty_rec(line: &[u8]) -> bool {
+    line.iter().all(|&byte| is_xdl_space(byte))
+}
+
+fn is_func_rec(line: &[u8], emit: &EmitOptions<'_>) -> bool {
+    match_func_rec(line, emit).is_some()
+}
+
 fn line_of(line: &[u8], kind: LineKind) -> HunkLine {
     HunkLine { kind, text: line.to_vec() }
 }
@@ -137,6 +146,8 @@ pub(crate) fn hunks(
     let new_lines = split_lines(new);
     let ctxlen = emit.ctxlen as isize;
     let interhunkctxlen = emit.interhunkctxlen as isize;
+    let nrec1 = old_lines.len() as isize;
+    let nrec2 = new_lines.len() as isize;
     let mut hunks = Vec::new();
     let mut xch_idx = 0usize;
     let mut funclineprev: isize = -1;
@@ -144,22 +155,93 @@ pub(crate) fn hunks(
 
     while xch_idx < changes.len() {
         let mut pos = xch_idx;
-        let Some((first, last)) = get_hunk(&changes, &mut pos, ctxlen, interhunkctxlen) else {
+        let Some((before, first, last)) = get_hunk(&changes, &mut pos, ctxlen, interhunkctxlen)
+        else {
             break;
         };
-        let xch = first;
-        let xche = last;
-        let s1 = (changes[xch].i1 as isize - ctxlen).max(0);
-        let s2 = (changes[xch].i2 as isize - ctxlen).max(0);
-        let lctx = {
-            let nrec1 = old_lines.len() as isize;
-            let nrec2 = new_lines.len() as isize;
-            ctxlen
-                .min(nrec1 - (changes[xche].i1 as isize + changes[xche].chg1 as isize))
-                .min(nrec2 - (changes[xche].i2 as isize + changes[xche].chg2 as isize))
+        let mut xch = first;
+        let mut xche = last;
+        let mut xchp = before;
+        let mut s1;
+        let mut s2;
+        'pre: loop {
+            s1 = (changes[xch].i1 as isize - ctxlen).max(0);
+            s2 = (changes[xch].i2 as isize - ctxlen).max(0);
+            if emit.funccontext {
+                let mut i1 = changes[xch].i1 as isize;
+                let mut whole_added = false;
+                if i1 >= nrec1 {
+                    let mut i2 = changes[xch].i2 as isize;
+                    while i2 < nrec2 {
+                        if is_func_rec(new_lines[i2 as usize], emit) {
+                            whole_added = true;
+                            break;
+                        }
+                        i2 += 1;
+                    }
+                    if !whole_added {
+                        i1 = nrec1 - 1;
+                    }
+                }
+                if !whole_added {
+                    let mut fs1 = get_func_line(&old_lines, emit, None, i1, -1).unwrap_or(-1);
+                    while fs1 > 0
+                        && !is_empty_rec(old_lines[(fs1 - 1) as usize])
+                        && !is_func_rec(old_lines[(fs1 - 1) as usize], emit)
+                    {
+                        fs1 -= 1;
+                    }
+                    if fs1 < 0 {
+                        fs1 = 0;
+                    }
+                    if fs1 < s1 {
+                        s2 = (s2 - (s1 - fs1)).max(0);
+                        s1 = fs1;
+                        while xchp != xch
+                            && changes[xchp].i1 as isize + changes[xchp].chg1 as isize <= s1
+                            && changes[xchp].i2 as isize + changes[xchp].chg2 as isize <= s2
+                        {
+                            xchp += 1;
+                        }
+                        if xchp != xch {
+                            xch = xchp;
+                            continue 'pre;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let (e1, e2) = loop {
+            let mut lctx = ctxlen;
+            lctx = lctx.min(nrec1 - (changes[xche].i1 as isize + changes[xche].chg1 as isize));
+            lctx = lctx.min(nrec2 - (changes[xche].i2 as isize + changes[xche].chg2 as isize));
+            let mut e1 = changes[xche].i1 as isize + changes[xche].chg1 as isize + lctx;
+            let mut e2 = changes[xche].i2 as isize + changes[xche].chg2 as isize + lctx;
+            if emit.funccontext {
+                let mut fe1 =
+                    get_func_line(&old_lines, emit, None, changes[xche].i1 as isize + changes[xche].chg1 as isize, nrec1)
+                        .unwrap_or(-1);
+                while fe1 > 0 && is_empty_rec(old_lines[(fe1 - 1) as usize]) {
+                    fe1 -= 1;
+                }
+                if fe1 < 0 {
+                    fe1 = nrec1;
+                }
+                if fe1 > e1 {
+                    e2 = (e2 + (fe1 - e1)).min(nrec2);
+                    e1 = fe1;
+                }
+                if xche + 1 < changes.len() {
+                    let l = changes[xche + 1].i1.min((nrec1 - 1).max(0) as usize) as isize;
+                    if l - ctxlen <= e1 || get_func_line(&old_lines, emit, None, l, e1).is_none() {
+                        xche += 1;
+                        continue;
+                    }
+                }
+            }
+            break (e1, e2);
         };
-        let e1 = changes[xche].i1 as isize + changes[xche].chg1 as isize + lctx;
-        let e2 = changes[xche].i2 as isize + changes[xche].chg2 as isize + lctx;
 
         if emit.funcnames {
             let start = s1 - 1;
@@ -205,7 +287,7 @@ pub(crate) fn hunks(
             func: func_line.clone(),
             lines: full,
         });
-        xch_idx = last + 1;
+        xch_idx = xche + 1;
     }
     hunks
 }

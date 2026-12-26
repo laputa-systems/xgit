@@ -741,18 +741,18 @@ fn show_local_changes(session: &mut Session<'_, '_>, _options: &Options, new: &B
     diff_options.recursive = true;
     diff_options.rotate_to_strict = true;
     if let Some(value) = config.string("diff.ignoresubmodules")? {
-        diff_options.ignore_submodule_set = true;
-        diff_options.ignore_submodules = match value.to_ascii_lowercase().as_slice() {
-            b"none" => crate::diff::Ignores::None,
-            b"untracked" => crate::diff::Ignores::Untracked,
-            b"dirty" => crate::diff::Ignores::Dirty,
-            b"all" => crate::diff::Ignores::All,
+        let lowered = value.to_ascii_lowercase();
+        let argument: &[u8] = match lowered.as_slice() {
+            b"none" => b"none",
+            b"untracked" => b"untracked",
+            b"dirty" => b"dirty",
+            b"all" => b"all",
             other => match crate::config::parse_bool(other) {
-                Some(true) => crate::diff::Ignores::All,
-                Some(false) => crate::diff::Ignores::None,
-                None => crate::diff::Ignores::None,
+                Some(true) => b"all",
+                Some(false) | None => b"none",
             },
         };
+        crate::diff::options::handle_ignore_submodules_arg(&mut diff_options, argument)?;
     }
     diff_options.finalize(session.odb.hash(), config)?;
     let mut attributes = crate::attributes::Attributes::load(
