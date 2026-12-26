@@ -441,22 +441,38 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
         let mut input = io::stdin().lock();
         let mut err = io::stderr().lock();
-        let result = xgit_core::interactive::run_add_i(
-            &context.environment,
-            &repository,
-            &odb,
-            &directory,
-            &prefix_bytes,
-            &pathspec,
-            xgit_core::interactive::Options {
-                context: parsed.context,
-                interhunkcontext: parsed.interhunk_context,
-                auto_advance: parsed.auto_advance,
-            },
-            &mut input,
-            context.out,
-            &mut err,
-        );
+        let options = xgit_core::interactive::Options {
+            context: parsed.context,
+            interhunkcontext: parsed.interhunk_context,
+            auto_advance: parsed.auto_advance,
+        };
+        let result = if parsed.patch_interactive {
+            xgit_core::interactive::run_add_p(
+                &context.environment,
+                &repository,
+                &odb,
+                &directory,
+                &prefix_bytes,
+                &pathspec,
+                options,
+                &mut input,
+                context.out,
+                &mut err,
+            )
+        } else {
+            xgit_core::interactive::run_add_i(
+                &context.environment,
+                &repository,
+                &odb,
+                &directory,
+                &prefix_bytes,
+                &pathspec,
+                options,
+                &mut input,
+                context.out,
+                &mut err,
+            )
+        };
         let _ = odb.notices().write_to(&mut err);
         let _ = context.out.flush();
         return result;
