@@ -57,6 +57,7 @@ mod name_rev;
 mod pack_refs;
 mod patch_id;
 mod prune;
+mod refs;
 mod prune_packed;
 mod rev_parse;
 mod rev_list;
@@ -150,6 +151,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("read-tree", read_tree::run),
     ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
+    ("refs", refs::run),
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
