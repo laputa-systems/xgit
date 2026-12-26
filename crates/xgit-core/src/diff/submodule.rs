@@ -69,14 +69,54 @@ fn submodule_env(environment: &Environment) -> Environment {
     env
 }
 
-fn modules_name(root: &Path, path: &[u8]) -> Option<Vec<u8>> {
-    let text = fs::read(root.join(".gitmodules")).ok()?;
-    let (entries, _) = config::parse_text(&text);
+fn modules_name_in(text: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    let (entries, _) = config::parse_text(text);
     for entry in entries {
         let Some(key) = entry.key.strip_prefix(b"submodule.") else { continue };
         let Some(dot) = key.iter().rposition(|&byte| byte == b'.') else { continue };
         if &key[dot + 1..] == b"path" && entry.value.as_deref() == Some(path) {
             return Some(key[..dot].to_vec());
+        }
+    }
+    None
+}
+
+fn modules_name(repository: &Repository, odb: &Odb, environment: &Environment, directory: &Path, path: &[u8]) -> Option<Vec<u8>> {
+    let root = repository.work_tree.as_deref().unwrap_or(directory);
+    if let Ok(text) = fs::read(root.join(".gitmodules"))
+        && let Some(name) = modules_name_in(&text, path)
+    {
+        return Some(name);
+    }
+    let index_path = Index::path(repository, environment, directory);
+    if let Ok(index) = Index::read(&index_path, repository.format.hash, odb.notices())
+        && let Ok(stages) = index.stages(b".gitmodules")
+        && let Some(entry) = stages.iter().find(|entry| entry.stage == crate::index::Stage::Merged)
+        && let Ok(Some(object)) = odb.read(&entry.oid)
+        && object.kind == ObjectKind::Blob
+        && let Some(name) = modules_name_in(&object.data, path)
+    {
+        return Some(name);
+    }
+    let mut head = None;
+    if let crate::refs::Resolution::Found { oid, .. } = Refs::open(repository).ok()?.resolve(b"HEAD").ok()?
+        && let Ok(Some(headers)) = odb.commit(&oid)
+    {
+        head = Some(headers.tree);
+    }
+    let tree_oid = head?;
+    let (root_oid, root_object) = odb.read_peeled(&tree_oid, ObjectKind::Tree).ok()??;
+    let _ = root_oid;
+    let tree = crate::tree::entries(&root_object.data, repository.format.hash);
+    for entry in tree {
+        let Ok(entry) = entry else { continue };
+        if entry.name == b".gitmodules"
+            && entry.mode == crate::tree::Mode::FILE
+            && let Ok(Some(object)) = odb.read(&entry.oid)
+            && object.kind == ObjectKind::Blob
+            && let Some(name) = modules_name_in(&object.data, path)
+        {
+            return Some(name);
         }
     }
     None
@@ -130,7 +170,20 @@ fn open_submodule(
     if root.as_os_str().is_empty() {
         return Ok(None);
     }
-    let Some(name) = modules_name(&root, path) else { return Ok(None) };
+    let lookup_directory = if root.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        root.clone()
+    };
+    let Some(name) = modules_name(
+        superproject,
+        env.odb,
+        &runtime.environment,
+        &lookup_directory,
+        path,
+    ) else {
+        return Ok(None);
+    };
     let gitdir = superproject
         .common_dir
         .join("modules")
