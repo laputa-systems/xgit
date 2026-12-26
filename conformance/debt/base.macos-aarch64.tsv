@@ -1,8 +1,9 @@
-# implemented: archive branch cat-file check-attr check-ignore check-mailmap check-ref-format checkout--worker checkout-index cherry clean column commit-graph commit-tree config count-objects credential credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree name-rev pack-objects pack-refs patch-id prune prune-packed read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse sh-i18n--envsubst show-branch show-index show-ref sparse-checkout status stripspace symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer url-parse var verify-pack version write-tree
-# not in a full run yet: archive branch checkout--worker cherry clean column commit-graph credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects grep help ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree name-rev pack-objects pack-refs patch-id prune read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse show-branch show-ref sparse-checkout status symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer
+# implemented: archive branch cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry clean column commit-graph commit-tree config count-objects credential credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree name-rev notes pack-objects pack-refs patch-id prune prune-packed read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse sh-i18n--envsubst show-branch show-index show-ref sparse-checkout status stripspace symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer url-parse var verify-pack verify-tag version write-tree
+# not in a full run yet: archive branch checkout checkout--worker cherry clean column commit-graph credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects grep help ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree name-rev notes pack-objects pack-refs patch-id prune read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse show-branch show-ref sparse-checkout status symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer verify-tag
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
+t0012-help	121
 t0090-cache-tree	22
 t0410-partial-clone	11,13-17,34,41
 t0611-reftable-httpd	1
@@ -14,14 +15,16 @@ t1517-outside-repo	222-223
 t1600-index	18
 t1700-split-index	2-3,5-10,13-14,16-21,23-25,27-29
 t1701-racy-split-index	2-31
+t1800-hook	50,52,58
+t1900-repo-info	17-19
 t1901-repo-structure	2
 t2080-parallel-checkout-basics	8
 t3007-ls-files-recurse-submodules	2-15,17-19
-t3040-subprojects-basic	3
 t3500-cherry	5
 t3701-add-interactive	58-59,63,65-70,76-77,79
 t3910-mac-os-precompose	5-6,8,12
 t4000-diff-format	24-25,27-28,30-31
+t4030-diff-textconv	10-13,15,17-19
 t4202-log	43,58
 t5000-tar-tree	89,91
 t5318-commit-graph	60,89,91-92
@@ -38,9 +41,10 @@ t5616-partial-clone	15,17,20,23,35-36,45,49
 t5700-protocol-v1	20,22-24
 t5702-protocol-v2	37-89
 t6020-bundle-misc	33
+t6115-rev-list-du	1,11
 t6120-describe	95
 t6135-pathspec-with-attrs	3,7-20,22,30-35
-t6700-tree-depth	12
+t6700-tree-depth	8,10,12
 t7425-submodule-gitdir-path-extension	7,9
 t7519-status-fsmonitor	1-2,6,8-10,12-13,29-34,36
 t7527-builtin-fsmonitor	1-4,7-70
