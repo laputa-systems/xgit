@@ -4,11 +4,13 @@
 //! computes the same limited list, history simplification, topological ordering and boundary
 //! output.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
+use crate::commit_graph;
 use crate::config::{Config, Origin};
 use crate::environment::Environment;
 use crate::error::message;
@@ -24,7 +26,7 @@ use crate::wildmatch;
 use crate::{Error, Result};
 
 use super::prio_queue::PrioQueue;
-use super::Walk;
+use super::{CommitData, Walk};
 
 pub type Flags = u32;
 
@@ -226,6 +228,7 @@ pub struct Revision<'a> {
     pub(super) refs: &'a Refs,
     pub(super) names: ObjectNames<'a>,
     pub(super) walk: Walk<'a>,
+    commit_graph: OnceCell<Option<commit_graph::CommitGraph>>,
     pub(super) config: &'a Config,
     pub options: RevOptions,
     pub(super) nodes: Vec<Node>,
@@ -277,6 +280,7 @@ impl<'a> Revision<'a> {
             refs,
             names: ObjectNames::new(repository, environment, directory, refs, odb),
             walk: Walk::new(odb, repository, environment, directory),
+            commit_graph: OnceCell::new(),
             config,
             options: RevOptions::default(),
             nodes: Vec::new(),
@@ -426,13 +430,88 @@ impl<'a> Revision<'a> {
         self.names.resolve(name, &NameOptions { hint, ..NameOptions::default() })
     }
 
+    fn graph(&self) -> Option<&commit_graph::CommitGraph> {
+        self.commit_graph
+            .get_or_init(|| {
+                let (primary, _) = self.odb.directory();
+                let mut object_dirs = vec![primary.to_owned()];
+                object_dirs.extend(self.odb.alternates());
+                commit_graph::prepare_commit_graph(
+                    self.repository,
+                    self.environment,
+                    self.refs,
+                    self.odb.notices(),
+                    &object_dirs,
+                )
+                .ok()
+                .flatten()
+            })
+            .as_ref()
+    }
+
     fn object_kind(&self, oid: &Oid) -> Result<Option<ObjectKind>> {
         match self.odb.info(oid) {
-            Ok(Some(info)) => Ok(Some(info.kind)),
-            Ok(None) => Ok(None),
-            Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
-            Err(ReadError::Failed(error)) => Err(error),
+            Ok(Some(info)) => return Ok(Some(info.kind)),
+            Ok(None) => {}
+            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => return Err(error),
         }
+        let Some(graph) = self.graph() else { return Ok(None) };
+        let Some(pos) = graph.find_position(oid) else { return Ok(None) };
+        if self.environment.flag(commit_graph::GIT_COMMIT_GRAPH_PARANOIA, false)? {
+            let exists = match self.odb.exists(oid) {
+                Ok(exists) => exists,
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            if !exists {
+                return Ok(None);
+            }
+        }
+        match graph.fill_commit(*oid, pos) {
+            Ok(_) => Ok(Some(ObjectKind::Commit)),
+            Err(commit_graph::FillFailure::ExtraEdgesOutOfBounds) => {
+                self.odb.notices().error("commit-graph extra-edges pointer out of bounds");
+                Ok(None)
+            }
+            Err(failure) => Err(failure.into_error()),
+        }
+    }
+
+    /// The commit as the commit-graph records it, when the graph lists `oid`. `None` also when
+    /// the graph holds the commit but cannot read it, which falls back to the object database.
+    fn graph_commit_info(&self, oid: Oid) -> Result<Option<CommitData>> {
+        let Some(graph) = self.graph() else { return Ok(None) };
+        if graph.find_position(&oid).is_none() {
+            return Ok(None);
+        }
+        let Some(commit) =
+            commit_graph::parse_commit_in_graph(graph, self.odb, &oid, self.environment, self.odb.notices())?
+        else {
+            return Ok(None);
+        };
+        let author_date = match self.odb.read(&oid) {
+            Ok(Some(object)) => super::author_date(&object.data),
+            _ => commit.date,
+        };
+        Ok(Some(CommitData {
+            oid,
+            tree: commit.tree,
+            date: commit.date,
+            author_date,
+            parents: commit.parents,
+        }))
+    }
+
+    fn commit_info_with_graph(&mut self, oid: Oid) -> Result<Option<CommitData>> {
+        let listed = self.graph().and_then(|graph| graph.find_position(&oid)).is_some();
+        if let Some(data) = self.graph_commit_info(oid)? {
+            return Ok(Some(data));
+        }
+        if listed && self.environment.flag(commit_graph::GIT_COMMIT_GRAPH_PARANOIA, false)? {
+            return Ok(None);
+        }
+        self.walk.commit_info(oid)
     }
 
     fn get_reference(&mut self, name: &[u8], oid: Oid, flags: u32) -> Result<Option<ObjectKind>> {
@@ -648,7 +727,7 @@ impl<'a> Revision<'a> {
         actual_flags &= !0;
         let Some(oid) = self.resolve_committish(name)? else { return Ok(false) };
         let Some(commit) = self.peel_to_commit(oid)? else { return Ok(false) };
-        let Some(data) = self.walk.commit_info(commit)? else { return Ok(false) };
+        let Some(data) = self.commit_info_with_graph(commit)? else { return Ok(false) };
         if exclude_parent != 0 && exclude_parent > data.parents.len() as i64 {
             return Ok(false);
         }
@@ -1097,7 +1176,7 @@ impl<'a> Revision<'a> {
         if self.index.contains_key(&oid) {
             return Ok(self.nodes[self.index[&oid]].present);
         }
-        let data = match self.walk.commit_info(oid) {
+        let data = match self.commit_info_with_graph(oid) {
             Ok(data) => data,
             Err(Error::Failed { .. }) if quiet => None,
             Err(error) => return Err(error),

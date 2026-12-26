@@ -462,6 +462,13 @@ crates/xgit-core/src/rerere/conflict.rs	git	rerere.c merge-ll.c	GPL-2.0-only
 crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
+crates/xgit-cli/src/commands/commit_graph.rs	git	builtin/commit-graph.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph.rs	git	commit-graph.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph/file.rs	git	commit-graph.c chunk-format.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph/verify.rs	git	commit-graph.c	GPL-2.0-only
+crates/xgit-core/src/commit_graph/write.rs	git	commit-graph.c	GPL-2.0-only
+crates/xgit-core/src/bloom.rs	git	bloom.c	GPL-2.0-only
+crates/xgit-core/src/bloom/filter.rs	git	bloom.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fsck.rs	git	builtin/fsck.c	GPL-2.0-only
 crates/xgit-core/src/fsck.rs	git	builtin/fsck.c fsck.c	GPL-2.0-only
 crates/xgit-core/src/fsck/graph.rs	git	builtin/fsck.c fsck.c commit.c tree-walk.c	GPL-2.0-only

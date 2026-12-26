@@ -27,6 +27,7 @@ mod diff_pairs;
 mod diff_files;
 mod diff_index;
 mod diff_tree;
+mod commit_graph;
 mod commit_tree;
 mod describe;
 mod fast_import;
@@ -117,6 +118,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
     ("diff-tree", diff_tree::run),
+    ("commit-graph", commit_graph::run),
     ("commit-tree", commit_tree::run),
     ("describe", describe::run),
     ("fast-import", fast_import::run),
