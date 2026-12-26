@@ -231,3 +231,17 @@ pub fn checked_out_path(workspace: &Workspace<'_>, full: &[u8]) -> Result<Option
     let entries = worktree::checked_out(&worktrees);
     Ok(worktree::find_checked_out(&entries, full).map(|entry| entry.path.clone()))
 }
+
+/// Upstream `die_if_checked_out(branch, 1)`: the path of another worktree that has `full`
+/// checked out, ignoring this one.
+pub fn checked_out_path_ignoring_current(workspace: &Workspace<'_>, full: &[u8]) -> Result<Option<Vec<u8>>> {
+    let worktrees = worktree::read_worktrees(workspace.repository, workspace.refs())?;
+    let canonical = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let current = canonical(&workspace.repository.git_dir);
+    let others: Vec<_> = worktrees
+        .into_iter()
+        .filter(|wt| canonical(&wt.git_dir) != current)
+        .collect();
+    let entries = worktree::checked_out(&others);
+    Ok(worktree::find_checked_out(&entries, full).map(|entry| entry.path.clone()))
+}

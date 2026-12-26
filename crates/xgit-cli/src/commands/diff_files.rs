@@ -219,18 +219,6 @@ fn parse_args(cli: &mut Cli, arguments: &[OsString]) -> Result<(Words, Words)> {
                 b"--ita-visible-in-index" if value.is_none() => {
                     cli.ita_invisible_in_index = false;
                 }
-                b"--submodule" => {
-                    let requested = value.unwrap_or(b"log");
-                    if requested == b"log" || requested == b"diff" {
-                        let mut what = b"--submodule=".to_vec();
-                        what.extend_from_slice(requested);
-                        return Err(Error::unsupported(what));
-                    }
-                    match diff::options::parse_long(&mut cli.diff, &name[2..], value, next)? {
-                        Some(consumed) => consumed_next = consumed,
-                        None => return Err(usage()),
-                    }
-                }
                 b"--max-count" => {
                     let arg = match value {
                         Some(value) => value,

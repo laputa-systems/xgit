@@ -24,6 +24,7 @@ fn is_regular(mode: u16) -> bool {
 }
 
 fn should_break(
+    options: &Options,
     odb: &Odb,
     one: &FileSpec,
     two: &FileSpec,
@@ -35,8 +36,8 @@ fn should_break(
     if one.oid_valid && two.oid_valid && one.oid == two.oid {
         return (false, 0);
     }
-    let Ok(data1) = side_bytes(odb, one) else { return (false, 0) };
-    let Ok(data2) = side_bytes(odb, two) else { return (false, 0) };
+    let Ok(data1) = side_bytes(options, odb, one) else { return (false, 0) };
+    let Ok(data2) = side_bytes(options, odb, two) else { return (false, 0) };
     let max_size = data1.len().max(data2.len()) as u64;
     if max_size < MINIMUM_BREAK_SIZE as u64 {
         return (false, 0);
@@ -96,7 +97,7 @@ pub fn diffcore_break(
             && object_type_is_blob(pair.two.mode)
             && pair.one.path == pair.two.path;
         if breakable {
-            let (should, score) = should_break(odb, &pair.one, &pair.two, break_score);
+            let (should, score) = should_break(options, odb, &pair.one, &pair.two, break_score);
             if should {
                 let score = if score < merge_score { 0 } else { score };
                 let mut delete = FilePair::new(

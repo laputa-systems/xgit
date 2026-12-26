@@ -4,8 +4,10 @@
 mod advertise;
 mod config;
 mod execute;
+mod namespace;
 mod report;
 mod run_hooks;
+mod update_worktree;
 mod updates;
 mod wire;
 
@@ -30,6 +32,7 @@ use crate::shallow::Grafts;
 use crate::{Error, Result, trace2};
 
 use config::Settings;
+use namespace::Namespace;
 use wire::Diagnostics;
 
 #[derive(Clone, Debug, Default)]
@@ -283,9 +286,7 @@ pub fn run(
     err: &mut dyn Write,
     options: &Options,
 ) -> Result<()> {
-    if environment.get("GIT_NAMESPACE").is_some_and(|namespace| !namespace.is_empty()) {
-        return Err(Error::unsupported("namespaced refs in receive-pack"));
-    }
+    let namespace = Namespace::from_environment(environment)?;
     let settings = Settings::read(&repository.config, environment)?;
     for warning in &settings.warnings {
         let line = wire::concat(&[b"warning: ", warning, b"\n"]);
@@ -314,6 +315,7 @@ pub fn run(
             directory,
             repository.format.hash,
             &settings,
+            &namespace,
             session_id.as_deref(),
             out,
             err,
@@ -377,6 +379,7 @@ pub fn run(
         directory,
         &repository.config,
         &settings,
+        &namespace,
         &refs,
         &odb,
         &mut commands,
@@ -406,7 +409,6 @@ pub fn run(
         &repository.config,
         &commands,
         &push_options,
-        &mut diag,
     )?;
     if client.use_sideband {
         wire::flush(&mut *diag.out)?;

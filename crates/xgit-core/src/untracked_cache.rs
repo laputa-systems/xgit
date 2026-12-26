@@ -318,6 +318,32 @@ impl DirNode {
         Self { name, ..Self::default() }
     }
 
+    /// Upstream `invalidate_one_directory`: forget what the directory has cached.
+    fn invalidate_one(count: &mut u64, node: &mut DirNode) {
+        *count += 1;
+        node.valid = false;
+        node.untracked.clear();
+    }
+
+    /// Upstream `invalidate_one_component`: invalidates the directory `path` lies in. Returns
+    /// whether the cache can show a directory as untracked, so its caller invalidates the parent.
+    fn invalidate_one_component(count: &mut u64, dir_flags: u32, node: &mut DirNode, path: &[u8]) -> bool {
+        match path.iter().position(|&byte| byte == b'/') {
+            Some(slash) => {
+                let child = lookup_component(node, &path[..slash]);
+                let ret = DirNode::invalidate_one_component(count, dir_flags, child, &path[slash + 1..]);
+                if ret {
+                    DirNode::invalidate_one(count, node);
+                }
+                ret
+            }
+            None => {
+                DirNode::invalidate_one(count, node);
+                dir_flags & SHOW_OTHER_DIRECTORIES != 0
+            }
+        }
+    }
+
     fn invalidate_gitignore(count: &mut u64, node: &mut DirNode) {
         *count += 1;
         DirNode::do_invalidate_gitignore(node);
@@ -329,6 +355,31 @@ impl DirNode {
         for child in &mut node.dirs {
             DirNode::do_invalidate_gitignore(child);
         }
+    }
+}
+
+fn lookup_component<'n>(parent: &'n mut DirNode, name: &[u8]) -> &'n mut DirNode {
+    let stripped = name.strip_suffix(b"/").unwrap_or(name);
+    let position = parent.dirs.binary_search_by(|child| child.name.as_slice().cmp(stripped));
+    match position {
+        Ok(at) => &mut parent.dirs[at],
+        Err(at) => {
+            parent.dirs.insert(at, DirNode::new(stripped.to_vec()));
+            &mut parent.dirs[at]
+        }
+    }
+}
+
+impl UntrackedCache {
+    /// Upstream `untracked_cache_invalidate_path` for a verified path: forgets the cached state
+    /// of the directory `path` lies in after the index gained or lost it.
+    pub fn invalidate_path(&mut self, path: &[u8]) {
+        let dir_flags = self.dir_flags;
+        let mut count = self.dir_invalidated;
+        if let Some(root) = self.root.as_mut() {
+            DirNode::invalidate_one_component(&mut count, dir_flags, root, path);
+        }
+        self.dir_invalidated = count;
     }
 }
 

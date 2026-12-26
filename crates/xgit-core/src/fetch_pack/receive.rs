@@ -97,7 +97,8 @@ impl<R: Read> Read for Sideband<'_, R> {
                         }
                         2 => self.progress.extend_from_slice(payload),
                         3 => {
-                            let text = payload.to_vec();
+                            let mut text = b"remote error: ".to_vec();
+                            text.extend_from_slice(payload);
                             return Err(self.fail(Error::fatal(text)));
                         }
                         other => {
@@ -191,9 +192,45 @@ fn read_header(stream: &mut dyn Read) -> Result<Vec<u8>> {
     Ok(header.to_vec())
 }
 
+/// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*`, warning about and ignoring an
+/// unknown message id instead of refusing the configuration.
 fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind) -> Result<fsck_object::Options> {
     let mut options = fsck_object::Options::new(hash, true);
-    options.apply_config(config, environment, "fetch.fsck")?;
+    let mut list: Vec<u8> = Vec::new();
+    let mut separate = false;
+    for entry in config.entries() {
+        let lower = entry.key.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix(b"fetch.fsck.") else { continue };
+        if rest == b"skiplist" {
+            if let Some(path) = entry.path(environment)? {
+                if separate {
+                    list.push(b',');
+                }
+                separate = true;
+                list.extend_from_slice(b"skiplist=");
+                list.extend_from_slice(path.as_os_str().as_bytes());
+            }
+            continue;
+        }
+        let value = entry.string()?;
+        if fsck_object::MsgId::from_config_name(rest).is_none() {
+            let mut line = b"warning: Skipping unknown msg id '".to_vec();
+            line.extend_from_slice(rest);
+            line.extend_from_slice(b"'\n");
+            let _ = io::stderr().lock().write_all(&line);
+            continue;
+        }
+        if separate {
+            list.push(b',');
+        }
+        separate = true;
+        list.extend_from_slice(rest);
+        list.push(b'=');
+        list.extend_from_slice(value);
+    }
+    if !list.is_empty() {
+        options.set_msg_types(&list)?;
+    }
     Ok(options)
 }
 
@@ -220,6 +257,38 @@ fn parse_lockfile(output: &[u8], objects_display: &[u8]) -> Result<Option<Vec<u8
     path.extend_from_slice(name);
     path.extend_from_slice(b".keep");
     Ok(Some(path))
+}
+
+/// Upstream `demultiplex_sideband` display of band 2: every line carries the
+/// `remote: ` prefix, and non-tty output pads each nonempty line.
+fn remote_progress(raw: &[u8]) -> Vec<u8> {
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let dumb_term = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+    let (prefix, suffix): (&[u8], &[u8]) = if tty && !dumb_term {
+        (b"\x1b[Kremote: ", b"")
+    } else {
+        (b"remote: ", b"        ")
+    };
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    let mut pending = Vec::new();
+    for &byte in raw {
+        if byte == b'\n' || byte == b'\r' {
+            out.extend_from_slice(prefix);
+            if !pending.is_empty() {
+                out.extend_from_slice(&pending);
+                out.extend_from_slice(suffix);
+            }
+            out.push(byte);
+            pending.clear();
+        } else {
+            pending.push(byte);
+        }
+    }
+    if !pending.is_empty() {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&pending);
+    }
+    out
 }
 
 pub fn receive_pack<R: Read + Write>(
@@ -251,7 +320,8 @@ pub fn receive_pack<R: Read + Write>(
         );
         let output = std::mem::take(&mut stream.progress);
         if !output.is_empty() {
-            let _ = intake.err.write_all(&output);
+            let text = remote_progress(&output);
+            let _ = intake.err.write_all(&text);
         }
         if let Some(error) = failure.borrow_mut().take() {
             return Err(error);

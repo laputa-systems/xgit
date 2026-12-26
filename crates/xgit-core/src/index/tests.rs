@@ -13,6 +13,7 @@ use crate::object::ObjectKind;
 use crate::odb::tests::Fixture;
 use crate::odb::{Notice, Notices, Odb};
 use crate::Result;
+use crate::untracked_cache::{DirNode, UntrackedCache};
 
 /// Serializes entries given as path, stage, mode and extended flags, in the given order.
 pub(crate) struct Builder {
@@ -486,7 +487,8 @@ fn extensions_are_dropped_kept_or_refused_before_a_change() {
         (Some(&b"x"[..]), false)
     );
     let added = untracked.add(entry("a", Stage::Merged, hash), ADD, &settings());
-    assert!(matches!((added, untracked.remove(b"a")), (Err(Error::Unsupported(_)), Err(Error::Unsupported(_)))));
+    assert_eq!(added, Ok(true));
+    assert_eq!(untracked.remove(b"a"), Ok(()));
     let link = [&b"link\0\0\0\x14"[..], &[0; 20]].concat();
     assert!(matches!(keeping.prepare(&mut with(&link)), Err(Error::Unsupported(_))));
     assert_eq!(keeping.prepare(&mut with(b"sdir\0\0\0\0")), Ok(()));
@@ -497,6 +499,73 @@ fn extensions_are_dropped_kept_or_refused_before_a_change() {
         assert_eq!(dropping.prepare(&mut index), Ok(()));
         assert_eq!((index.extension(signature), index.is_changed()), (None, true));
     }
+}
+
+#[test]
+fn adding_or_removing_a_path_invalidates_its_untracked_cache_directory() {
+    let hash = HashKind::Sha1;
+    let hash_len = hash.raw_len();
+    let mut cache = UntrackedCache::new_shell(b"id".to_vec(), 0, b".gitignore".to_vec(), hash_len);
+    cache.root = Some(DirNode {
+        valid: true,
+        recurse: true,
+        dirs: vec![DirNode {
+            name: b"done".to_vec(),
+            valid: true,
+            recurse: true,
+            untracked: vec![b"five".to_vec()],
+            ..DirNode::default()
+        }],
+        ..DirNode::default()
+    });
+    let encoded = cache.encode(hash_len);
+    let mut extension = b"UNTR".to_vec();
+    extension.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+    extension.extend_from_slice(&encoded);
+    let builder = Builder { extensions: extension, ..Builder::new(2, hash) };
+    let mut index = parse(&builder.build(), hash).unwrap();
+    assert_eq!(index.add(entry("done/new", Stage::Merged, hash), ADD, &settings()), Ok(true));
+    index.flush_untracked_invalidations();
+    let stored = index.extension(UNTRACKED_CACHE).unwrap().to_vec();
+    let after = UntrackedCache::read(&stored, hash_len).unwrap();
+    let root = after.root.unwrap();
+    assert!(root.valid);
+    assert!(!root.dirs[0].valid);
+    assert!(root.dirs[0].untracked.is_empty());
+    assert_eq!(index.remove(b"done/new"), Ok(()));
+    index.flush_untracked_invalidations();
+    assert_eq!(index.extension(UNTRACKED_CACHE), Some(stored.as_slice()));
+}
+
+#[test]
+fn an_fsmonitor_extension_marks_entries_valid_and_is_rewritten_on_change() {
+    let hash = HashKind::Sha1;
+    let mut fixture = Fixture::new("index-fsmn-entries", hash);
+    fixture.configure("[core]\nfsmonitor=/a/hook");
+    let builder = Builder {
+        entries: vec![
+            (b"clean".to_vec(), 0, Mode::FILE, 0, id(hash)),
+            (b"dirty".to_vec(), 0, Mode::FILE, 0, id(hash)),
+        ],
+        extensions: {
+            let payload = encode_fsmonitor_extension(b"tok", &[1]);
+            let mut extension = b"FSMN".to_vec();
+            extension.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            extension.extend_from_slice(&payload);
+            extension
+        },
+        ..Builder::new(2, hash)
+    };
+    let mut index = parse(&builder.build(), hash).unwrap();
+    let flags: Vec<bool> = index.entries().iter().map(|entry| entry.fsmonitor_valid).collect();
+    assert_eq!(flags, vec![true, false]);
+    let mut fresh = entry("new", Stage::Merged, hash);
+    fresh.fsmonitor_valid = true;
+    assert_eq!(index.add(fresh, ADD, &settings()), Ok(true));
+    let stored = index.extension(FSMONITOR).unwrap();
+    let (token, dirty) = parse_fsmonitor_extension(stored).unwrap();
+    assert_eq!(token, b"tok");
+    assert_eq!(dirty, vec![1]);
 }
 
 #[test]

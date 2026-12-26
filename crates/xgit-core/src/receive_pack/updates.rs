@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt as _;
 
 use crate::config::Config;
 use crate::environment::Environment;
@@ -19,7 +20,9 @@ use crate::revwalk::Walk;
 use crate::{Error, Result};
 
 use super::config::{DenyAction, Settings};
+use super::namespace::Namespace;
 use super::run_hooks;
+use super::update_worktree;
 use super::wire::{self, Diagnostics};
 use super::Command;
 
@@ -48,14 +51,18 @@ pub struct State<'a> {
     pub directory: &'a Path,
     pub config: &'a Config,
     pub settings: &'a Settings,
+    pub namespace: &'a Namespace,
     pub refs: &'a Refs,
     pub odb: &'a Odb,
-    pub worktrees: &'a [WorktreeHead],
+    pub worktrees: &'a [Worktree],
     pub head_name: Option<&'a [u8]>,
 }
 
-pub struct WorktreeHead {
+pub struct Worktree {
+    pub path: PathBuf,
+    pub git_dir: PathBuf,
     pub head_ref: Option<Vec<u8>>,
+    pub is_bare: bool,
 }
 
 pub(super) fn error_text(error: &Error) -> Vec<u8> {
@@ -76,27 +83,55 @@ fn head_symref(path: &Path) -> Option<Vec<u8>> {
     Some(target.to_vec())
 }
 
-pub(super) fn worktrees(repository: &Repository, config: &Config) -> Result<Vec<WorktreeHead>> {
+fn strip_dot_git(path: PathBuf) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.strip_suffix(b"/.git") {
+        Some(base) => PathBuf::from(std::ffi::OsString::from_vec(base.to_vec())),
+        None => path,
+    }
+}
+
+fn real_or_given(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(super) fn worktrees(repository: &Repository, config: &Config) -> Result<Vec<Worktree>> {
+    let main_git_dir = real_or_given(&repository.common_dir);
+    let main_path = strip_dot_git(main_git_dir.clone());
+    let named_dot_git = repository.common_dir.file_name() == Some(std::ffi::OsStr::new(".git"));
     let main_bare = match config.flag("core.bare")? {
         Some(bare) => bare,
-        None => repository.common_dir.file_name() != Some(std::ffi::OsStr::new(".git")),
+        None => !named_dot_git && repository.is_bare(),
     };
-    let mut found = Vec::new();
-    if !main_bare
-        && let Some(target) = head_symref(&repository.common_dir.join("HEAD"))
-    {
-        found.push(WorktreeHead { head_ref: Some(target) });
-    }
+    let mut found = vec![Worktree {
+        path: main_path,
+        git_dir: main_git_dir,
+        head_ref: head_symref(&repository.common_dir.join("HEAD")),
+        is_bare: main_bare,
+    }];
     let linked = repository.common_dir.join("worktrees");
     if let Ok(entries) = std::fs::read_dir(&linked) {
         for entry in entries.flatten() {
             let directory = entry.path();
-            if !directory.join("HEAD").is_file() {
-                continue;
+            let gitdir_file = directory.join("gitdir");
+            let Ok(text) = std::fs::read(&gitdir_file) else { continue };
+            let mut line = text.as_slice();
+            while line.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
+                line = &line[..line.len() - 1];
             }
-            if let Some(target) = head_symref(&directory.join("HEAD")) {
-                found.push(WorktreeHead { head_ref: Some(target) });
-            }
+            let raw = PathBuf::from(std::ffi::OsString::from_vec(line.to_vec()));
+            let path = if raw.is_absolute() {
+                raw
+            } else {
+                real_or_given(&directory.join(raw))
+            };
+            let path = strip_dot_git(path);
+            found.push(Worktree {
+                path,
+                git_dir: directory.clone(),
+                head_ref: head_symref(&directory.join("HEAD")),
+                is_bare: false,
+            });
         }
     }
     Ok(found)
@@ -117,6 +152,7 @@ pub(super) fn head_name(refs: &Refs) -> Result<Option<Vec<u8>>> {
 pub(super) fn check_aliased_updates(
     refs: &Refs,
     odb: &Odb,
+    namespace: &Namespace,
     commands: &mut [Command],
     diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
@@ -125,7 +161,8 @@ pub(super) fn check_aliased_updates(
             continue;
         }
         let name = commands[index].ref_name.clone();
-        let Some(Target::Symbolic(mut target)) = refs.read(&name)? else { continue };
+        let stored = namespace.store(&name);
+        let Some(Target::Symbolic(mut target)) = refs.read(&stored)? else { continue };
         let mut broken = false;
         for _ in 0..=5 {
             match refs.read(&target)? {
@@ -144,39 +181,58 @@ pub(super) fn check_aliased_updates(
             continue;
         }
         let Some(dst) = commands.iter().position(|command| command.ref_name == target) else {
+            let Some(logical) = namespace.strip(&target) else { continue };
+            let Some(dst) = commands.iter().position(|command| command.ref_name == logical) else {
+                continue;
+            };
+            finish_aliased_check(commands, index, dst, &name, logical, odb, diag)?;
             continue;
         };
-        commands[index].skip_update = true;
-        let same = commands[index].old_oid == commands[dst].old_oid
-            && commands[index].new_oid == commands[dst].new_oid;
-        if same {
-            continue;
-        }
-        commands[dst].skip_update = true;
-        let abbrev = |oid: &Oid| -> Result<Vec<u8>> {
-            let digits = odb.unique_digits(oid, 7).map_err(Error::from)?;
-            let text = oid.to_string();
-            Ok(text.as_bytes()[..digits].to_vec())
-        };
-        let message = wire::concat(&[
-            b"refusing inconsistent update between symref '",
-            &name,
-            b"' (",
-            &abbrev(&commands[index].old_oid)?,
-            b"..",
-            &abbrev(&commands[index].new_oid)?,
-            b") and its target '",
-            &target,
-            b"' (",
-            &abbrev(&commands[dst].old_oid)?,
-            b"..",
-            &abbrev(&commands[dst].new_oid)?,
-            b")",
-        ]);
-        diag.rp_error(&message)?;
-        commands[index].error_string = Some(b"inconsistent aliased update".to_vec());
-        commands[dst].error_string = Some(b"inconsistent aliased update".to_vec());
+        let logical = target.clone();
+        finish_aliased_check(commands, index, dst, &name, &logical, odb, diag)?;
     }
+    Ok(())
+}
+
+fn finish_aliased_check(
+    commands: &mut [Command],
+    index: usize,
+    dst: usize,
+    name: &[u8],
+    target: &[u8],
+    odb: &Odb,
+    diag: &mut Diagnostics<'_>,
+) -> Result<()> {
+    commands[index].skip_update = true;
+    let same = commands[index].old_oid == commands[dst].old_oid
+        && commands[index].new_oid == commands[dst].new_oid;
+    if same {
+        return Ok(());
+    }
+    commands[dst].skip_update = true;
+    let abbrev = |oid: &Oid| -> Result<Vec<u8>> {
+        let digits = odb.unique_digits(oid, 7).map_err(Error::from)?;
+        let text = oid.to_string();
+        Ok(text.as_bytes()[..digits].to_vec())
+    };
+    let message = wire::concat(&[
+        b"refusing inconsistent update between symref '",
+        name,
+        b"' (",
+        &abbrev(&commands[index].old_oid)?,
+        b"..",
+        &abbrev(&commands[index].new_oid)?,
+        b") and its target '",
+        target,
+        b"' (",
+        &abbrev(&commands[dst].old_oid)?,
+        b"..",
+        &abbrev(&commands[dst].new_oid)?,
+        b")",
+    ]);
+    diag.rp_error(&message)?;
+    commands[index].error_string = Some(b"inconsistent aliased update".to_vec());
+    commands[dst].error_string = Some(b"inconsistent aliased update".to_vec());
     Ok(())
 }
 
@@ -234,7 +290,12 @@ fn update(
         ]))?;
         return Ok(Some(b"funny refname".to_vec()));
     }
-    let worktree = state.worktrees.iter().find(|worktree| worktree.head_ref.as_deref() == Some(name.as_slice()));
+    let namespaced_name = state.namespace.store(&name);
+    let worktree = state
+        .worktrees
+        .iter()
+        .find(|worktree| !worktree.is_bare && worktree.head_ref.as_deref() == Some(name.as_slice()));
+    let mut do_update_worktree = false;
     if worktree.is_some() {
         match state.settings.deny_current_branch {
             DenyAction::Ignore => {}
@@ -247,7 +308,7 @@ fn update(
                 return Ok(Some(b"branch is currently checked out".to_vec()));
             }
             DenyAction::UpdateInstead => {
-                return Err(Error::unsupported("receive.denyCurrentBranch=updateInstead"));
+                do_update_worktree = true;
             }
         }
     }
@@ -260,7 +321,7 @@ fn update(
             diag.rp_error(&wire::concat(&[b"denying ref deletion for ", &name]))?;
             return Ok(Some(b"deletion prohibited".to_vec()));
         }
-        if worktree.is_some() || state.head_name == Some(name.as_slice()) {
+        if worktree.is_some() || state.head_name == Some(namespaced_name.as_slice()) {
             match state.settings.deny_delete_current {
                 DenyAction::Ignore => {}
                 DenyAction::Warn => diag.rp_warning(b"deleting the current branch")?,
@@ -300,7 +361,7 @@ fn update(
         OsString::from_vec(old_oid.to_string().into_bytes()),
         OsString::from_vec(new_oid.to_string().into_bytes()),
     ];
-    let hook_status = run_hooks::run_hook(
+    let hook = run_hooks::run_hook(
         state.repository,
         state.config,
         state.directory,
@@ -308,18 +369,31 @@ fn update(
         &arguments,
         None,
         state.environment,
-        diag.err,
     )?;
-    if hook_status != 0 {
+    if hook.status != 0 {
         diag.rp_error(&wire::concat(&[b"hook declined to update ", &name]))?;
         return Ok(Some(b"hook declined".to_vec()));
+    }
+    if do_update_worktree
+        && let Some(worktree) = worktree
+        && let Some(reason) = update_worktree::update_worktree(
+            state.repository,
+            state.environment,
+            state.directory,
+            state.config,
+            worktree,
+            &new_oid,
+            diag,
+        )?
+    {
+        return Ok(Some(reason));
     }
     if deleting {
         let old_parses = state.odb.info(&old_oid).map_err(Error::from)?.is_some();
         let old_for_transaction = if old_parses {
             Some(old_oid)
         } else {
-            if state.refs.read(&name)?.is_some() {
+            if state.refs.read(&namespaced_name)?.is_some() {
                 diag.rp_warning(b"allowing deletion of corrupt ref")?;
             } else {
                 diag.rp_warning(b"deleting a non-existent ref")?;
@@ -328,7 +402,7 @@ fn update(
             None
         };
         let change = RefUpdate {
-            name,
+            name: namespaced_name,
             new: Some(NewValue::Deleted),
             old: old_for_transaction.map(OldValue::Oid),
             symbolic: SymbolicPolicy::Follow,
@@ -338,7 +412,7 @@ fn update(
         add_failure(transaction, change, true, diag)
     } else {
         let change = RefUpdate {
-            name,
+            name: namespaced_name,
             new: Some(NewValue::Oid(new_oid)),
             old: Some(OldValue::Oid(old_oid)),
             symbolic: SymbolicPolicy::Follow,

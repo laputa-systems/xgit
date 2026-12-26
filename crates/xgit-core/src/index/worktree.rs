@@ -32,6 +32,7 @@ pub struct Worktree<'a> {
     odb: &'a Odb,
     writer: loose::Writer<'a>,
     empty_blob: Oid,
+    fsmonitor: bool,
 }
 
 /// Which marks do not count when an entry is compared. Upstream `CE_MATCH_IGNORE_VALID`.
@@ -55,6 +56,7 @@ impl<'a> Worktree<'a> {
             odb,
             writer: loose::Writer::open(odb, config, environment)?,
             empty_blob: object::hash_object(odb.hash(), ObjectKind::Blob, b"")?,
+            fsmonitor: super::fsmonitor_enabled(repository, environment),
         })
     }
 
@@ -129,6 +131,7 @@ impl<'a> Worktree<'a> {
             stat: Stat::from_metadata(meta),
             assume_valid: self.settings.assume_unchanged,
             uptodate: meta.is_file(),
+            fsmonitor_valid: self.fsmonitor && meta.is_file() && mode != Mode::GITLINK,
             ..Entry::new(path.to_vec(), Stage::Merged, mode, oid)
         }
     }

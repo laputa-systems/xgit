@@ -1,6 +1,15 @@
 //! Finding, adding and removing entries.
 
 use super::{CACHE_TREE, Entry, Index, Settings, Stage, UNTRACKED_CACHE, verify};
+
+fn same_tracked_state(old: &Entry, new: &Entry) -> bool {
+    old.stage == new.stage
+        && old.mode == new.mode
+        && old.oid == new.oid
+        && old.skip_worktree == new.skip_worktree
+        && old.intent_to_add == new.intent_to_add
+        && old.assume_valid == new.assume_valid
+}
 use crate::error::message;
 use crate::tree::Mode;
 use crate::{Error, Result};
@@ -49,12 +58,52 @@ impl Index {
         self.entries.binary_search_by(|entry| (entry.path.as_slice(), entry.stage).cmp(&(path, stage)))
     }
 
-    /// Fails when the set of paths may not change because the untracked cache would have to
-    /// learn of it. Call it before writing an object for a new path.
+    /// Paths may always change: [`Index::add`] and [`Index::remove`] invalidate the untracked
+    /// cache for them. Callers that asked before hashing a new path keep their call.
     pub fn check_paths_may_change(&self) -> Result<()> {
-        match self.extension(UNTRACKED_CACHE) {
-            Some(_) => Err(Error::unsupported("changing the paths of an index with an untracked cache")),
-            None => Ok(()),
+        Ok(())
+    }
+
+    /// Upstream `untracked_cache_add_to_index` and `untracked_cache_remove_from_index`: forget
+    /// what the untracked cache knows about the directory `path` lies in.
+    fn invalidate_untracked_cache(&mut self, path: &[u8]) {
+        let hash_len = self.hash.raw_len();
+        let Some(mut cache) = self
+            .extension(UNTRACKED_CACHE)
+            .and_then(|data| crate::untracked_cache::UntrackedCache::read(data, hash_len))
+        else {
+            return;
+        };
+        cache.invalidate_path(path);
+        let encoded = cache.encode(hash_len);
+        if let Some(extension) = self.extensions.iter_mut().find(|extension| extension.signature == UNTRACKED_CACHE)
+            && extension.data != encoded
+        {
+            extension.data = encoded;
+        }
+    }
+
+    /// Invalidates the untracked cache for every path whose trackedness changed since the index
+    /// was read. A path removed and put back unchanged is left alone, as checkout rewrites the
+    /// entries it does not change.
+    pub(crate) fn flush_untracked_invalidations(&mut self) {
+        let added = std::mem::take(&mut self.untracked_added);
+        let removed = std::mem::take(&mut self.untracked_removed);
+        if (added.is_empty() && removed.is_empty()) || self.extension(UNTRACKED_CACHE).is_none() {
+            return;
+        }
+        let mut paths: std::collections::BTreeSet<Vec<u8>> = added.clone();
+        paths.extend(removed.keys().cloned());
+        for path in paths {
+            let unchanged = added.contains(&path)
+                && removed.get(&path).and_then(Option::as_ref).is_some_and(|old| {
+                    self.entries
+                        .iter()
+                        .any(|entry| entry.path == path && same_tracked_state(old, entry))
+                });
+            if !unchanged {
+                self.invalidate_untracked_cache(&path);
+            }
         }
     }
 
@@ -72,11 +121,14 @@ impl Index {
                 self.invalidate_trees(&entry.path);
                 self.entries[at] = entry;
                 self.changed = true;
+                self.refresh_fsmonitor_extension();
                 return Ok(true);
             }
             Err(at) => at,
         };
-        self.check_paths_may_change()?;
+        if self.extension(UNTRACKED_CACHE).is_some() {
+            self.untracked_added.insert(entry.path.clone());
+        }
         self.invalidate_trees(&entry.path);
         let mut may_add = options.add;
         if entry.stage == Stage::Merged {
@@ -99,6 +151,7 @@ impl Index {
         }
         self.entries.insert(position, entry);
         self.changed = true;
+        self.refresh_fsmonitor_extension();
         Ok(true)
     }
 
@@ -143,13 +196,17 @@ impl Index {
 
     /// Removes every stage of a path. Upstream `remove_file_from_index`.
     pub fn remove(&mut self, path: &[u8]) -> Result<()> {
-        self.check_paths_may_change()?;
+        if self.extension(UNTRACKED_CACHE).is_some() {
+            let old = self.entries.iter().find(|entry| entry.path == path).cloned();
+            self.untracked_removed.entry(path.to_vec()).or_insert(old);
+        }
         let start = self.entries.partition_point(|entry| entry.path.as_slice() < path);
         let count = self.entries[start..].iter().take_while(|entry| entry.path == path).count();
         if count == 0 {
             self.invalidate_trees(path);
         } else {
             self.remove_range(start..start + count, |_| true);
+            self.refresh_fsmonitor_extension();
         }
         Ok(())
     }
@@ -187,8 +244,13 @@ impl Index {
             return false;
         }
         self.entries[at].mode = if executable { Mode::EXECUTABLE } else { Mode::FILE };
+        self.entries[at].fsmonitor_valid = false;
+        if self.fsmonitor_token.is_some() {
+            self.invalidate_untracked_cache(path);
+        }
         self.invalidate_trees(path);
         self.changed = true;
+        self.refresh_fsmonitor_extension();
         true
     }
 

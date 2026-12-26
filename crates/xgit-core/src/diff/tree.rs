@@ -105,7 +105,53 @@ fn skip_uninteresting(items: &[Item], index: &mut usize, base: &[u8], opts: &Opt
     }
 }
 
+fn tree_gitlink_ignored(opts: &Options, pair: &FilePair) -> bool {
+    let is_gitlink = |spec: &FileSpec| spec.is_valid() && spec.mode & 0o170_000 == 0o160_000;
+    if !is_gitlink(&pair.one) && !is_gitlink(&pair.two) {
+        return false;
+    }
+    if opts.ignore_submodules {
+        return true;
+    }
+    if opts.override_submodule_config {
+        return false;
+    }
+    let Some(runtime) = opts.runtime() else { return false };
+    let Some(repository) = &runtime.repository else { return false };
+    let Some(root) = repository.work_tree.as_deref() else { return false };
+    let path = if pair.two.is_valid() { &pair.two.path } else { &pair.one.path };
+    let Ok(text) = std::fs::read(root.join(".gitmodules")) else { return false };
+    let entries = crate::config::parse_text(&text).0;
+    let Some(name) = entries.iter().find_map(|entry| {
+        let key = entry.key.strip_prefix(b"submodule.")?;
+        let dot = key.iter().rposition(|&byte| byte == b'.')?;
+        (&key[dot + 1..] == b"path" && entry.value.as_deref() == Some(path.as_slice()))
+            .then(|| &key[..dot])
+    }) else {
+        return false;
+    };
+    let key = [b"submodule.".as_slice(), name, b".ignore".as_slice()].concat();
+    let ignore = repository
+        .config
+        .entries()
+        .iter()
+        .rev()
+        .find(|entry| entry.key == key)
+        .and_then(|entry| entry.string().ok().map(Vec::from))
+        .or_else(|| {
+            entries
+                .iter()
+                .rev()
+                .find(|entry| entry.key == key)
+                .and_then(|entry| entry.value.clone())
+        });
+    matches!(ignore.as_deref(), Some(b"all"))
+}
+
 fn push_pair(pairs: &mut Vec<FilePair>, pair: FilePair, opts: &mut Options) {
+    if tree_gitlink_ignored(opts, &pair) {
+        return;
+    }
     if opts.reverse {
         let mut pair = pair;
         std::mem::swap(&mut pair.one, &mut pair.two);

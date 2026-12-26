@@ -780,6 +780,39 @@ fn show_combined_header(
 }
 
 /// Upstream `show_patch_diff` for a tree-to-tree combined diff.
+fn textconv_side(
+    options: &Options,
+    env: &DiffEnv<'_>,
+    userdiff: &crate::userdiff::UserDiff,
+    path: &[u8],
+    oid: &Oid,
+    mode: u16,
+    data: Vec<u8>,
+) -> Result<Vec<u8>> {
+    if !options.allow_textconv || oid.is_null() || mode & 0o170_000 != 0o100_000 {
+        return Ok(data);
+    }
+    let (Some(attributes), Some(environment)) = (env.attributes, options.environment()) else {
+        return Ok(data);
+    };
+    if !userdiff.has_textconv(attributes, env.sources, path)? {
+        return Ok(data);
+    }
+    let notices = env.odb.notices();
+    let converter =
+        crate::convert::Converter::load(environment, env.config, env.sources.repository, notices)?;
+    let context = crate::userdiff::Textconv {
+        attributes,
+        sources: env.sources,
+        environment,
+        converter: &converter,
+        notices,
+    };
+    Ok(userdiff
+        .textconv_oid_valid(&context, path, *oid, true, &data)?
+        .unwrap_or(data))
+}
+
 fn show_patch_diff(
     elem: &CombinedPath,
     options: &Options,
@@ -790,7 +823,30 @@ fn show_patch_diff(
 ) -> Result<()> {
     let num_parent = elem.parent.len();
     let context = options.context;
-    let result = grab_blob(env.odb, &elem.oid, elem.mode)?;
+    let loaded;
+    let userdiff = match options.runtime() {
+        Some(runtime) => &runtime.userdiff,
+        None => {
+            loaded = crate::userdiff::UserDiff::load(env.config)?;
+            &loaded
+        }
+    };
+    let driver_binary: Option<bool> = match env.attributes {
+        Some(attributes) => userdiff
+            .find_by_path(attributes, env.sources, &elem.path)?
+            .and_then(|driver| driver.binary),
+        None => None,
+    };
+    let has_textconv = match (options.allow_textconv, env.attributes) {
+        (true, Some(attributes)) => userdiff.has_textconv(attributes, env.sources, &elem.path)?,
+        _ => false,
+    };
+    let raw_result = grab_blob(env.odb, &elem.oid, elem.mode)?;
+    let result = if has_textconv {
+        textconv_side(options, env, userdiff, &elem.path, &elem.oid, elem.mode, raw_result)?
+    } else {
+        raw_result
+    };
     let mut mode_differs = false;
     for parent in &elem.parent {
         if parent.mode != elem.mode {
@@ -798,16 +854,25 @@ fn show_patch_diff(
             break;
         }
     }
-    let mut is_binary = xdiff::is_binary(&result);
-    if !is_binary {
-        for parent in &elem.parent {
-            let data = grab_blob(env.odb, &parent.oid, parent.mode)?;
-            if xdiff::is_binary(&data) {
-                is_binary = true;
-                break;
-            }
-        }
+    let mut parent_data: Vec<Vec<u8>> = Vec::with_capacity(num_parent);
+    for parent in &elem.parent {
+        let raw = grab_blob(env.odb, &parent.oid, parent.mode)?;
+        let data = if has_textconv {
+            textconv_side(options, env, userdiff, &elem.path, &parent.oid, parent.mode, raw)?
+        } else {
+            raw
+        };
+        parent_data.push(data);
     }
+    let is_binary = if has_textconv {
+        false
+    } else if let Some(binary) = driver_binary {
+        binary
+    } else if xdiff::is_binary(&result) {
+        true
+    } else {
+        parent_data.iter().any(|data| xdiff::is_binary(data))
+    };
     if is_binary {
         show_combined_header(
             elem,
@@ -853,8 +918,7 @@ fn show_patch_diff(
             }
         }
         if !reused {
-            let parent_data = grab_blob(env.odb, &elem.parent[i].oid, elem.parent[i].mode)?;
-            combine_diff(&parent_data, &result, &mut lines, cnt, i, options.xdl_flags);
+            combine_diff(&parent_data[i], &result, &mut lines, cnt, i, options.xdl_flags);
         }
     }
 

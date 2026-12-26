@@ -5,7 +5,9 @@ use crate::Result;
 use crate::xdiff;
 
 use super::format::pprint_rename;
-use super::patch::side_bytes;
+use super::patch::{driver_algorithm_flags, side_bytes_for};
+use super::DiffEnv;
+use crate::odb::Odb;
 use super::{
     FilePair, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
     STATUS_RENAMED, STATUS_UNKNOWN,
@@ -72,8 +74,17 @@ fn count_lines(data: &[u8]) -> u64 {
 pub fn compute_diffstat(
     options: &Options,
     pairs: &[FilePair],
-    odb: &crate::odb::Odb,
+    env: &DiffEnv<'_>,
 ) -> Result<Vec<DiffstatFile>> {
+    let odb = env.odb;
+    let loaded;
+    let userdiff = match options.runtime() {
+        Some(runtime) => &runtime.userdiff,
+        None => {
+            loaded = crate::userdiff::UserDiff::load(env.config)?;
+            &loaded
+        }
+    };
     let mut files = Vec::new();
     for pair in pairs {
         if pair.status == STATUS_UNKNOWN {
@@ -109,8 +120,8 @@ pub fn compute_diffstat(
             continue;
         }
         let may_differ = !(one.oid_valid && two.oid_valid && one.oid == two.oid);
-        let data1 = side_bytes(odb, one)?;
-        let data2 = side_bytes(odb, two)?;
+        let data1 = side_bytes_for(options, odb, one, pair.one_dirty_submodule)?;
+        let data2 = side_bytes_for(options, odb, two, pair.two_dirty_submodule)?;
         let binary = !options.text && (xdiff::is_binary(&data1) || xdiff::is_binary(&data2));
         if binary {
             file.is_binary = true;
@@ -129,7 +140,8 @@ pub fn compute_diffstat(
                 funccontext: false,
                 find_func: None,
             };
-            let hunks = xdiff::diff(&data1, &data2, options.xdl_flags, &emit);
+            let xdl_flags = driver_algorithm_flags(options, env, userdiff, &one.path)?;
+            let hunks = xdiff::diff_ignoring(&data1, &data2, xdl_flags, &emit, &options.ignore_regex, &options.anchors);
             let mut added = 0u64;
             let mut deleted = 0u64;
             for hunk in hunks {
@@ -154,6 +166,77 @@ pub fn compute_diffstat(
         files.push(file);
     }
     Ok(files)
+}
+
+fn utf8_width(bytes: &[u8]) -> Option<(usize, i64)> {
+    let first = *bytes.first()?;
+    let (len, mut ch) = if first < 0x80 {
+        (1usize, u32::from(first))
+    } else if first & 0xe0 == 0xc0 {
+        (2, u32::from(first & 0x1f))
+    } else if first & 0xf0 == 0xe0 {
+        (3, u32::from(first & 0x0f))
+    } else if first & 0xf8 == 0xf0 {
+        (4, u32::from(first & 0x07))
+    } else {
+        return None;
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    for &byte in &bytes[1..len] {
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        ch = (ch << 6) | u32::from(byte & 0x3f);
+    }
+    let width = if ch == 0 {
+        0
+    } else if ch < 0x20 || (0x7f..0xa0).contains(&ch) {
+        -1
+    } else if (0x300..=0x36f).contains(&ch)
+        || (0x200b..=0x200f).contains(&ch)
+        || (0xfe00..=0xfe0f).contains(&ch)
+    {
+        0
+    } else if (0x1100..=0x115f).contains(&ch)
+        || (0x2e80..=0xa4cf).contains(&ch)
+        || (0xac00..=0xd7a3).contains(&ch)
+        || (0xf900..=0xfaff).contains(&ch)
+        || (0xfe10..=0xfe19).contains(&ch)
+        || (0xfe30..=0xfe6f).contains(&ch)
+        || (0xff00..=0xff60).contains(&ch)
+        || (0xffe0..=0xffe6).contains(&ch)
+        || (0x1f300..=0x1f64f).contains(&ch)
+        || (0x20000..=0x3fffd).contains(&ch)
+    {
+        2
+    } else {
+        1
+    };
+    Some((len, width))
+}
+
+fn strwidth(bytes: &[u8]) -> usize {
+    let mut width = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let Some((len, w)) = utf8_width(&bytes[at..]) else {
+            return bytes.len();
+        };
+        at += len;
+        if w > 0 {
+            width += w as usize;
+        }
+    }
+    width
+}
+
+fn ish_width(bytes: &[u8]) -> (usize, i64) {
+    match utf8_width(bytes) {
+        Some((len, w)) => (len, if w < 0 { 0 } else { w }),
+        None => (1, 1),
+    }
 }
 
 fn fill_print_name(file: &mut DiffstatFile, quote_path: bool) {
@@ -246,7 +329,7 @@ pub fn show_stats(
             continue;
         }
         fill_print_name(file, quote_path);
-        let len = file.print_name.as_ref().map_or(0, Vec::len);
+        let len = file.print_name.as_deref().map_or(0, strwidth);
         max_len = max_len.max(len);
         if file.is_unmerged {
             bin_width = bin_width.max(8);
@@ -317,7 +400,7 @@ pub fn show_stats(
         let mut prefix = &b""[..];
         let mut name = print_name.as_slice();
         let mut len = name_width;
-        let mut name_len = name.len() as i64;
+        let mut name_len = strwidth(name) as i64;
         if name_width < name_len {
             prefix = b"...";
             len -= 3;
@@ -325,14 +408,15 @@ pub fn show_stats(
                 len = 0;
             }
             while name_len > len && !name.is_empty() {
-                name = &name[1..];
-                name_len -= 1;
+                let (bytes_used, width) = ish_width(name);
+                name = &name[bytes_used..];
+                name_len -= width;
             }
             if let Some(slash) = name.iter().position(|&byte| byte == b'/') {
                 name = &name[slash..];
             }
         }
-        let mut padding = len - name.len() as i64;
+        let mut padding = len - strwidth(name) as i64;
         if padding < 0 {
             padding = 0;
         }
@@ -562,4 +646,139 @@ pub fn show_summary(options: &Options, pairs: &[FilePair], quote_path: bool, out
             }
         }
     }
+}
+
+struct DirstatFile {
+    name: Vec<u8>,
+    changed: u64,
+}
+
+struct Dirstat<'a> {
+    options: &'a Options,
+    out: &'a mut Vec<u8>,
+}
+
+impl Dirstat<'_> {
+    /// Upstream `gather_dirstat`.
+    fn gather(
+        &mut self,
+        files: &[DirstatFile],
+        pos: &mut usize,
+        changed: u64,
+        base: &[u8],
+    ) -> u64 {
+        let mut sum_changes = 0u64;
+        let mut sources = 0u32;
+        while *pos < files.len() {
+            let file = &files[*pos];
+            if file.name.len() < base.len() || &file.name[..base.len()] != base {
+                break;
+            }
+            let rest = &file.name[base.len()..];
+            let changes = match rest.iter().position(|&byte| byte == b'/') {
+                Some(slash) => {
+                    let newbase = &file.name[..base.len() + slash + 1];
+                    let inner = self.gather(files, pos, changed, newbase);
+                    sources += 1;
+                    inner
+                }
+                None => {
+                    let value = file.changed;
+                    *pos += 1;
+                    sources += 2;
+                    value
+                }
+            };
+            sum_changes += changes;
+        }
+        if !base.is_empty() && sources != 1 && sum_changes != 0 {
+            let permille = sum_changes * 1000 / changed;
+            if permille >= self.options.dirstat_permille as u64 {
+                self.out.extend_from_slice(&self.options.line_prefix);
+                self.out.extend_from_slice(
+                    format!("{:4}.{}% ", permille / 10, permille % 10).as_bytes(),
+                );
+                self.out.extend_from_slice(base);
+                self.out.push(b'\n');
+                if !self.options.dirstat_cumulative {
+                    return 0;
+                }
+            }
+        }
+        sum_changes
+    }
+
+    fn conclude(&mut self, mut files: Vec<DirstatFile>, changed: u64) {
+        if changed == 0 {
+            return;
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut pos = 0usize;
+        self.gather(&files, &mut pos, changed, b"");
+    }
+}
+
+/// Upstream `show_dirstat`.
+pub fn show_dirstat(
+    options: &Options,
+    pairs: &[FilePair],
+    odb: &Odb,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut files = Vec::new();
+    let mut changed = 0u64;
+    for pair in pairs {
+        let name = if !pair.two.path.is_empty() {
+            pair.two.path.clone()
+        } else {
+            pair.one.path.clone()
+        };
+        let damage;
+        if pair.one.oid_valid && pair.two.oid_valid && pair.one.oid == pair.two.oid {
+            damage = 0;
+        } else if options.dirstat_by_file {
+            damage = 1;
+        } else if pair.one.is_valid() && pair.two.is_valid() {
+            let data1 = side_bytes_for(options, odb, &pair.one, pair.one_dirty_submodule)?;
+            let data2 = side_bytes_for(options, odb, &pair.two, pair.two_dirty_submodule)?;
+            let (copied, added) = crate::diffcore::count_changes(&data1, &data2);
+            let mut value = (data1.len() as u64).saturating_sub(copied) + added;
+            if value == 0 {
+                value = 1;
+            }
+            damage = value;
+        } else if pair.one.is_valid() {
+            let data = side_bytes_for(options, odb, &pair.one, pair.one_dirty_submodule)?;
+            damage = data.len() as u64;
+        } else if pair.two.is_valid() {
+            let data = side_bytes_for(options, odb, &pair.two, pair.two_dirty_submodule)?;
+            damage = data.len() as u64;
+        } else {
+            continue;
+        }
+        changed += damage;
+        files.push(DirstatFile { name, changed: damage });
+    }
+    let mut dirstat = Dirstat { options, out };
+    dirstat.conclude(files, changed);
+    Ok(())
+}
+
+/// Upstream `show_dirstat_by_line`.
+pub fn show_dirstat_by_line(files: &[DiffstatFile], options: &Options, out: &mut Vec<u8>) {
+    if files.is_empty() {
+        return;
+    }
+    let mut entries = Vec::new();
+    let mut changed = 0u64;
+    for file in files {
+        let mut damage = file.added + file.deleted;
+        if file.is_binary {
+            damage = damage.div_ceil(64);
+        }
+        changed += damage;
+        entries.push(DirstatFile { name: file.name.clone(), changed: damage });
+    }
+    let mut dirstat = Dirstat { options, out };
+    dirstat.conclude(entries, changed);
 }

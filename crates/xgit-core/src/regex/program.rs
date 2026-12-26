@@ -27,8 +27,11 @@ pub(super) enum Step {
 pub(super) struct Program {
     pub(super) steps: Vec<Step>,
     pub(super) sets: Vec<CharSet>,
-    /// How many slots `steps` use. None unless there are back-references.
+    /// How many slots `steps` use: two for every group, then one for every
+    /// loop that can take nothing when the pattern has back-references.
     pub(super) slots: usize,
+    /// Whether the pattern has back-references, which need the backtracking matcher.
+    pub(super) back_references: bool,
 }
 
 struct Compiler<'t> {
@@ -37,11 +40,10 @@ struct Compiler<'t> {
 }
 
 pub(super) fn compile(tree: &Tree) -> Result<Program, CompileError> {
-    let mut slots = 0;
-    if tree.has_back_references {
-        slots = tree.nodes.iter().filter(|node| matches!(node, Node::Group(..))).count() * 2;
-    }
-    let mut compiler = Compiler { tree, program: Program { steps: Vec::new(), sets: Vec::new(), slots } };
+    let slots = tree.nodes.iter().filter(|node| matches!(node, Node::Group(..))).count() * 2;
+    let back_references = tree.has_back_references;
+    let mut compiler =
+        Compiler { tree, program: Program { steps: Vec::new(), sets: Vec::new(), slots, back_references } };
     compiler.node(tree.root)?;
     compiler.push(Step::Match)?;
     Ok(compiler.program)
@@ -78,13 +80,9 @@ impl Compiler<'_> {
                 self.push(Step::Again(group * 2 - 2))?;
             }
             &Node::Group(number, inner) => {
-                if tree.has_back_references {
-                    self.push(Step::Save(number * 2 - 2))?;
-                    self.node(inner)?;
-                    self.push(Step::Save(number * 2 - 1))?;
-                } else {
-                    self.node(inner)?;
-                }
+                self.push(Step::Save(number * 2 - 2))?;
+                self.node(inner)?;
+                self.push(Step::Save(number * 2 - 1))?;
             }
             Node::Concat(items) => {
                 for &item in items {

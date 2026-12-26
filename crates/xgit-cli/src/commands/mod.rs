@@ -7,7 +7,10 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod add;
+mod apply;
 mod archive;
+mod blame;
 mod branch;
 mod check_ignore;
 mod check_attr;
@@ -20,10 +23,12 @@ mod cat_file;
 mod cherry;
 mod clean;
 mod column;
+mod commit;
 mod config;
 mod credential;
 mod credential_store;
 mod count_objects;
+mod diff;
 mod diff_pairs;
 mod diff_files;
 mod diff_index;
@@ -33,6 +38,7 @@ mod commit_tree;
 mod describe;
 mod fast_import;
 mod for_each_ref;
+mod fetch;
 mod fetch_pack;
 mod for_each_repo;
 mod fsck;
@@ -49,6 +55,7 @@ mod multi_pack_index;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
+mod log;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
@@ -73,16 +80,23 @@ mod rev_list;
 mod reflog;
 mod read_tree;
 mod receive_pack;
+mod remote_http;
 mod replace;
 mod repo;
+mod restore;
 mod rerere;
+mod reset;
+mod send_pack;
 mod sh_i18n_envsubst;
+mod shell;
+mod show;
 mod show_branch;
 mod show_index;
 mod sparse_checkout;
 mod show_ref;
 mod status;
 mod stripspace;
+mod switch;
 mod symbolic_ref;
 mod tag;
 mod update_index;
@@ -91,6 +105,7 @@ mod update_server_info;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
+mod upload_pack;
 mod upload_archive_writer;
 mod var;
 mod url_parse;
@@ -98,6 +113,7 @@ mod verify_pack;
 mod verify_tag;
 mod version;
 mod write_tree;
+mod worktree;
 
 /// Runs a command on the words after its name and returns the exit status.
 pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
@@ -105,7 +121,11 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("add", add::run),
+    ("apply", apply::run),
     ("archive", archive::run),
+    ("annotate", blame::annotate),
+    ("blame", blame::run),
     ("branch", branch::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
@@ -118,10 +138,12 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("cherry", cherry::run),
     ("clean", clean::run),
     ("column", column::run),
+    ("commit", commit::run),
     ("config", config::run),
     ("credential", credential::run),
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
+    ("diff", diff::run),
     ("diff-pairs", diff_pairs::run),
     ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
@@ -131,6 +153,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
+    ("fetch", fetch::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
     ("fsck", fsck::run),
@@ -149,6 +172,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
+    ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
@@ -173,16 +197,23 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
     ("refs", refs::run),
+    ("remote-http", remote_http::run),
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
+    ("reset", reset::run),
+    ("send-pack", send_pack::run),
+    ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
+    ("shell", shell::run),
+    ("show", show::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
     ("status", status::run),
     ("stripspace", stripspace::run),
+    ("switch", switch::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
     ("update-index", update_index::run),
@@ -191,12 +222,14 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),
+    ("upload-pack", upload_pack::run),
     ("upload-archive--writer", upload_archive_writer::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("verify-pack", verify_pack::run),
     ("verify-tag", verify_tag::run),
     ("version", version::run),
+    ("worktree", worktree::run),
     ("write-tree", write_tree::run),
 ];
 

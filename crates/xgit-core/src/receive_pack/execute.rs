@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::environment::Environment;
 use crate::list_objects::{self, TraversalSink};
 use crate::object::ObjectKind;
-use crate::odb::Odb;
+use crate::odb::{Odb, ReadError};
 use crate::oid::Oid;
 use crate::quarantine::Quarantine;
 use crate::refs::Refs;
@@ -20,20 +20,30 @@ use crate::{Error, Result};
 
 use super::advertise::ref_is_hidden;
 use super::config::Settings;
+use super::namespace::Namespace;
 use super::run_hooks;
 use super::updates::{self, State};
 use super::wire::{self, Diagnostics, Sink};
 use super::{Client, Command};
 
-struct NullSink;
+struct NullSink<'a> {
+    odb: &'a Odb,
+}
 
-impl TraversalSink for NullSink {
+impl TraversalSink for NullSink<'_> {
     fn show_commit(&mut self, _commit: &RevCommit) -> Result<()> {
         Ok(())
     }
 
-    fn show_object(&mut self, _oid: Oid, _kind: ObjectKind, _path: &[u8]) -> Result<()> {
-        Ok(())
+    fn show_object(&mut self, oid: Oid, kind: ObjectKind, _path: &[u8]) -> Result<()> {
+        match self.odb.info(&oid) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(Error::Fatal(
+                format!("missing {} object '{oid}'", kind.name()).into_bytes(),
+            )),
+            Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => Err(error),
+        }
     }
 
     fn show_edge(&mut self, _oid: Oid) -> Result<()> {
@@ -102,7 +112,8 @@ fn connectivity(
             let _ = revision.add_revision_arg(&text, 0)?;
         }
         revision.prepare()?;
-        let _ = list_objects::traverse_commit_list_filtered(&mut revision, &mut NullSink, false)?;
+        let mut sink = NullSink { odb };
+        let _ = list_objects::traverse_commit_list_filtered(&mut revision, &mut sink, false)?;
         Ok(())
     })();
     match attempt {
@@ -133,6 +144,7 @@ pub(super) fn execute_commands(
     directory: &Path,
     config: &Config,
     settings: &Settings,
+    namespace: &Namespace,
     refs: &Refs,
     odb: &Odb,
     commands: &mut [Command],
@@ -195,7 +207,8 @@ pub(super) fn execute_commands(
             continue;
         }
         let name = command.ref_name.as_slice();
-        if ref_is_hidden(name, name, &settings.hidden_refs) {
+        let full = namespace.store(name);
+        if ref_is_hidden(Some(name), &full, &settings.hidden_refs) {
             command.error_string = Some(if command.new_oid.is_null() {
                 b"deny deleting a hidden ref".to_vec()
             } else {
@@ -210,7 +223,7 @@ pub(super) fn execute_commands(
     let pre_environment = run_hooks::with_push_options(&hook_base, push_options);
     let all: Vec<&Command> = commands.iter().collect();
     let pre_stdin = hook_stdin(&all);
-    let status = run_hooks::run_hook(
+    let hook = run_hooks::run_hook(
         repository,
         config,
         directory,
@@ -218,9 +231,8 @@ pub(super) fn execute_commands(
         &[],
         Some(&pre_stdin),
         &pre_environment,
-        diag.err,
     )?;
-    if status != 0 {
+    if hook.status != 0 {
         for command in commands.iter_mut() {
             if command.error_string.is_none() {
                 command.error_string = Some(b"pre-receive hook declined".to_vec());
@@ -250,7 +262,7 @@ pub(super) fn execute_commands(
             }
         }
     }
-    updates::check_aliased_updates(refs, odb, commands, diag)?;
+    updates::check_aliased_updates(refs, odb, namespace, commands, diag)?;
     let head_name = updates::head_name(refs)?;
     let worktrees = updates::worktrees(repository, config)?;
     let state = State {
@@ -259,6 +271,7 @@ pub(super) fn execute_commands(
         directory,
         config,
         settings,
+        namespace,
         refs,
         odb,
         worktrees: &worktrees,
@@ -279,7 +292,6 @@ pub(super) fn post_hooks(
     config: &Config,
     commands: &[Command],
     push_options: &[Vec<u8>],
-    diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
     let valid: Vec<&Command> = commands
         .iter()
@@ -298,7 +310,6 @@ pub(super) fn post_hooks(
         &[],
         Some(&stdin),
         &post_environment,
-        diag.err,
     )?;
     let arguments: Vec<OsString> = valid
         .iter()
@@ -312,7 +323,6 @@ pub(super) fn post_hooks(
         &arguments,
         None,
         environment,
-        diag.err,
     )?;
     Ok(())
 }

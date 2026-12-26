@@ -120,6 +120,29 @@ impl Regex {
     pub fn find(&self, text: &[u8], line_start: LineStart) -> Result<Option<Range<usize>>> {
         matcher::search(&self.program, self.flags, text, line_start, matcher::Want::Longest)
     }
+
+    /// The leftmost-longest match and what each group matched. The first entry is the whole
+    /// match; groups that took no part are `None`. Only a pattern with back-references can fail.
+    pub fn find_captures(
+        &self,
+        text: &[u8],
+        line_start: LineStart,
+    ) -> Result<Option<Vec<Option<Range<usize>>>>> {
+        let Some(found) = matcher::search_captures(&self.program, self.flags, text, line_start)?
+        else {
+            return Ok(None);
+        };
+        let mut groups = vec![Some(found.range)];
+        let mut slot = 0usize;
+        while slot + 1 < found.slots.len() {
+            groups.push(match (found.slots[slot], found.slots[slot + 1]) {
+                (Some(begin), Some(end)) => Some(begin..end),
+                _ => None,
+            });
+            slot += 2;
+        }
+        Ok(Some(groups))
+    }
 }
 
 #[cfg(test)]

@@ -130,8 +130,8 @@ static SYNTAX: Syntax<Id> = Syntax {
 };
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
-    let repository = context.repository()?;
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
+    let repository = context.repository()?;
     let config = &repository.config;
     let mut options = Options::from_config(config, &context.environment)?;
     options.progress = if io::stderr().is_terminal() { Progress::Normal } else { Progress::None };

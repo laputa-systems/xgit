@@ -43,6 +43,7 @@ impl Index {
         let repository = policy.repository();
         let environment = policy.environment();
         let odb = worktree.odb();
+        self.flush_untracked_invalidations();
         let was_expanded = self.sparsity == super::sparse::Sparsity::Expanded;
         if was_expanded {
             super::sparse::convert_to_sparse(self, repository, environment, odb, policy.sparse_write())?;

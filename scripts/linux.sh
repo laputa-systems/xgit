@@ -3,6 +3,8 @@
 # Usage: linux.sh CONFORM-ARGUMENT...
 #   LINUX_CPUS  processors the container may use (default 6). Its script slots are its own,
 #               not the pool that macOS runs share, so leave room for those.
+#   LINUX_ARCH  the platform to run, amd64 or the docker server's own (default). Emulated
+#               platforms need binfmt and run much slower.
 # All state is in the volume xgit-linux-ARCH: the pinned sources, both oracle builds, Cargo's
 # home and one worktree per checkout. Score files for Linux are written back to conformance/.
 set -eu
@@ -10,9 +12,10 @@ set -eu
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 name=$(basename "$root")
-arch=$(docker version --format '{{.Server.Arch}}')
+arch=${LINUX_ARCH:-$(docker version --format '{{.Server.Arch}}')}
+platform=linux/$arch
 image=xgit-linux-$arch
-docker build -q -t "$image" --build-arg "USER_ID=$(id -u)" tools/linux >/dev/null
+docker build -q --platform "$platform" -t "$image" --build-arg "USER_ID=$(id -u)" tools/linux >/dev/null
 
 scratch=$root/.work/tmp/linux-$$
 trap 'rm -rf "$scratch"' EXIT
@@ -22,7 +25,7 @@ git ls-files -coz --exclude-standard >"$scratch/files"
 xargs -0 sh -c "for path do [ ! -e \"\$path\" ] || printf '%s\\0' \"\$path\"; done" sh <"$scratch/files" >"$scratch/present"
 COPYFILE_DISABLE=1 tar --no-xattrs --null -T "$scratch/present" -cf "$scratch/tree.tar"
 
-docker run --rm -i --init --name "xgit-linux-$name" --hostname xgit.localdomain --cpus "${LINUX_CPUS:-6}" \
+docker run --rm -i --init --platform "$platform" --name "xgit-linux-$name" --hostname xgit.localdomain --cpus "${LINUX_CPUS:-6}" \
 	--security-opt seccomp=unconfined \
 	-v "$image:/work" -v "$root/conformance:/conformance" "$image" sh -c '
 		set -eu

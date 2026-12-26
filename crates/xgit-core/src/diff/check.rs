@@ -38,8 +38,8 @@ pub fn check_pair(
     {
         return Ok(false);
     }
-    let data1 = if pair.one.is_valid() { side_bytes(env.odb, &pair.one)? } else { Vec::new() };
-    let data2 = if pair.two.is_valid() { side_bytes(env.odb, &pair.two)? } else { Vec::new() };
+    let data1 = if pair.one.is_valid() { side_bytes(options, env.odb, &pair.one)? } else { Vec::new() };
+    let data2 = if pair.two.is_valid() { side_bytes(options, env.odb, &pair.two)? } else { Vec::new() };
     if xdiff::is_binary(&data2) {
         return Ok(false);
     }

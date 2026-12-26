@@ -1003,7 +1003,10 @@ fn print_verbose(status: &mut Status<'_>, out: &mut Vec<u8>) -> Result<()> {
     let mut options = crate::diff::Options::new();
     options.output_format = crate::diff::DIFF_FORMAT_PATCH;
     options.allow_textconv = true;
-    options.read_config(&status.repository.config, status.environment)?;
+    let read = options.read_config(&status.repository.config, status.environment);
+    options.report_pending(status.odb.notices());
+    read?;
+    options.set_runtime(status.environment, status.repository, status.odb.notices())?;
     options.detect_rename = match status.detect_rename {
         value if value >= 0 => u8::try_from(value).unwrap_or(1),
         _ => 1,
@@ -1094,7 +1097,11 @@ fn print_verbose(status: &mut Status<'_>, out: &mut Vec<u8>) -> Result<()> {
             status.status_printf_ln(out, &header, b"Changes not staged for commit:");
             let mut worktree_options = crate::diff::Options::new();
             worktree_options.output_format = crate::diff::DIFF_FORMAT_PATCH;
-            worktree_options.read_config(&status.repository.config, status.environment)?;
+            let read = worktree_options.read_config(&status.repository.config, status.environment);
+            worktree_options.report_pending(status.odb.notices());
+            read?;
+            worktree_options
+                .set_runtime(status.environment, status.repository, status.odb.notices())?;
             worktree_options.src_prefix = b"i/".to_vec();
             worktree_options.dst_prefix = b"w/".to_vec();
             worktree_options.pathspec = status.pathspec.clone();

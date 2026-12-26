@@ -159,6 +159,7 @@ impl PackWrite<'_> {
             return Ok(None);
         }
         if !self.want_object(&oid, exclude, 0)? {
+            self.skip_bitmap("disabling bitmap writing, as some objects are not being packed");
             return Ok(None);
         }
         let mut entry = Entry::new(oid, kind);

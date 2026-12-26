@@ -1,0 +1,737 @@
+//! The push wire protocol: the receive-pack advertisement, the ref commands, the pack and
+//! the status report. Ported from upstream `connect.c` (`discover_version`,
+//! `get_remote_heads`) and `send-pack.c`.
+
+use std::io::{Cursor, Write};
+use std::path::Path;
+
+use crate::connect::{ProtocolVersion, Tunnel};
+use crate::environment::Environment;
+use crate::odb::Odb;
+use crate::oid::{HashKind, Oid};
+use crate::pktline;
+use crate::repository::Repository;
+use crate::error::message;
+use crate::{Error, Result};
+
+use super::pack;
+use super::{put, warning_line, Args, PushReport, Ref, RefStatus};
+
+pub struct Advertised {
+    pub refs: Vec<Ref>,
+    pub extra_have: Vec<Oid>,
+    pub capabilities: Vec<u8>,
+}
+
+fn initial_contact(unexpected: bool) -> Error {
+    if unexpected {
+        return Error::fatal("the remote end hung up upon initial contact");
+    }
+    Error::fatal(
+        "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.",
+    )
+}
+
+fn feature_tokens(caps: &[u8]) -> impl Iterator<Item = &[u8]> {
+    caps.split(|&byte| byte == b' ' || byte == b'\t' || byte == b'\n')
+        .filter(|token| !token.is_empty())
+}
+
+pub fn server_supports(caps: &[u8], feature: &[u8]) -> bool {
+    feature_tokens(caps).any(|token| {
+        token == feature
+            || (token.len() > feature.len()
+                && token.starts_with(feature)
+                && token[feature.len()] == b'=')
+    })
+}
+
+fn feature_value<'a>(caps: &'a [u8], feature: &[u8]) -> Option<&'a [u8]> {
+    feature_tokens(caps).find_map(|token| {
+        token.strip_prefix(feature).and_then(|rest| rest.strip_prefix(b"="))
+    })
+}
+
+fn update_hash_from_caps(caps: &[u8], hash: &mut HashKind) {
+    match feature_value(caps, b"object-format") {
+        Some(value) => {
+            if let Some(kind) = HashKind::from_name(value) {
+                *hash = kind;
+            }
+        }
+        None => *hash = HashKind::Sha1,
+    }
+}
+
+fn split_capabilities(line: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match line.iter().position(|&byte| byte == 0) {
+        Some(nul) => (&line[..nul], Some(&line[nul + 1..])),
+        None => (line, None),
+    }
+}
+
+fn parse_oid_ref(line: &[u8], hash: HashKind) -> Option<(Oid, &[u8])> {
+    let hex_len = hash.hex_len();
+    if line.len() <= hex_len || line[hex_len] != b' ' {
+        return None;
+    }
+    let oid = Oid::from_hex(hash, &line[..hex_len])?;
+    Some((oid, &line[hex_len + 1..]))
+}
+
+fn is_dummy_ref(line: &[u8], hash: HashKind) -> bool {
+    let Some((oid, name)) = parse_oid_ref(line, hash) else { return false };
+    oid.is_null() && name == b"capabilities^{}"
+}
+
+fn process_shallow(line: &[u8], hash: HashKind, shallow: &mut Vec<Oid>) -> Result<bool> {
+    let Some(rest) = line.strip_prefix(b"shallow ") else { return Ok(false) };
+    let hex_len = hash.hex_len();
+    let Some(oid) = rest.get(..hex_len).and_then(|hex| Oid::from_hex(hash, hex)) else {
+        return Err(Error::Fatal(message([
+            &"protocol error: expected shallow sha-1, got '" as _,
+            &rest as _,
+            &"'" as _,
+        ])));
+    };
+    if rest.len() > hex_len && rest[hex_len] != 0 {
+        return Err(Error::Fatal(message([
+            &"protocol error: expected shallow sha-1, got '" as _,
+            &rest as _,
+            &"'" as _,
+        ])));
+    }
+    shallow.push(oid);
+    Ok(true)
+}
+
+pub fn advertisement(tunnel: &mut Tunnel, repository_hash: HashKind) -> Result<Advertised> {
+    let mut reader = pktline::Reader::new(&mut *tunnel, HashKind::Sha1);
+    reader.die_on_err = true;
+    let version = match reader.peek()? {
+        pktline::ReadStatus::Eof => return Err(initial_contact(false)),
+        pktline::ReadStatus::Flush
+        | pktline::ReadStatus::Delim
+        | pktline::ReadStatus::ResponseEnd => ProtocolVersion::V0,
+        pktline::ReadStatus::Normal(line) => match line.strip_prefix(b"version ") {
+            Some(b"1") => ProtocolVersion::V1,
+            Some(b"2") => ProtocolVersion::V2,
+            Some(b"0") => return Err(Error::fatal("protocol error: server explicitly said version 0")),
+            Some(_) => return Err(Error::fatal("server is speaking an unknown protocol")),
+            None => ProtocolVersion::V0,
+        },
+    };
+    match version {
+        ProtocolVersion::V2 => return Err(Error::fatal("support for protocol v2 not implemented yet")),
+        ProtocolVersion::V1 => {
+            let _ = reader.read()?;
+        }
+        ProtocolVersion::V0 => {}
+    }
+    let mut hash = repository_hash;
+    let mut reader_hash = HashKind::Sha1;
+    reader.hash = reader_hash;
+    let mut refs = Vec::new();
+    let mut extra_have = Vec::new();
+    let mut shallow = Vec::new();
+    let mut capabilities = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        First,
+        Ref,
+        Shallow,
+    }
+    let mut state = State::First;
+    loop {
+        let line = match reader.read()? {
+            pktline::ReadStatus::Eof => return Err(initial_contact(true)),
+            pktline::ReadStatus::Flush => break,
+            pktline::ReadStatus::Delim | pktline::ReadStatus::ResponseEnd => {
+                return Err(Error::fatal("invalid packet"));
+            }
+            pktline::ReadStatus::Normal(line) => line,
+        };
+        if state == State::First {
+            let (content, caps) = split_capabilities(&line);
+            if let Some(caps) = caps {
+                capabilities = caps.to_vec();
+                update_hash_from_caps(caps, &mut hash);
+                reader_hash = hash;
+                reader.hash = reader_hash;
+            } else {
+                hash = HashKind::Sha1;
+                reader_hash = hash;
+                reader.hash = reader_hash;
+            }
+            let content = &line[..content.len()];
+            if is_dummy_ref(content, hash) {
+                state = State::Shallow;
+                continue;
+            }
+            state = State::Ref;
+            if process_ref(content, &line, hash, &mut refs, &mut extra_have, false)? {
+                continue;
+            }
+            state = State::Shallow;
+            if process_shallow(content, hash, &mut shallow)? {
+                continue;
+            }
+            return Err(Error::Fatal(message([
+                &"protocol error: unexpected '" as _,
+                &line as _,
+                &"'" as _,
+            ])));
+        }
+        let (content, _) = split_capabilities(&line);
+        match state {
+            State::Ref => {
+                if process_ref(content, &line, hash, &mut refs, &mut extra_have, true)? {
+                    continue;
+                }
+                state = State::Shallow;
+                if process_shallow(content, hash, &mut shallow)? {
+                    continue;
+                }
+                return Err(Error::Fatal(message([
+                    &"protocol error: unexpected '" as _,
+                    &line as _,
+                    &"'" as _,
+                ])));
+            }
+            State::Shallow => {
+                if process_shallow(content, hash, &mut shallow)? {
+                    continue;
+                }
+                return Err(Error::Fatal(message([
+                    &"protocol error: unexpected '" as _,
+                    &line as _,
+                    &"'" as _,
+                ])));
+            }
+            State::First => {}
+        }
+    }
+    let _ = shallow;
+    let _ = hash;
+    Ok(Advertised { refs, extra_have, capabilities })
+}
+
+fn process_ref(
+    content: &[u8],
+    full_line: &[u8],
+    hash: HashKind,
+    refs: &mut Vec<Ref>,
+    extra_have: &mut Vec<Oid>,
+    check_caps: bool,
+) -> Result<bool> {
+    let Some((oid, name)) = parse_oid_ref(content, hash) else { return Ok(false) };
+    if name == b".have" {
+        extra_have.push(oid);
+    } else if name == b"capabilities^{}" {
+        return Err(Error::fatal("protocol error: unexpected capabilities^{}"));
+    } else if super::check_ref_normal(name) {
+        refs.push(Ref::with_old(hash, name.to_vec(), oid));
+    }
+    if check_caps && let Some(nul) = full_line.iter().position(|&byte| byte == 0) {
+        let shown = &full_line[nul + 1..];
+        warning_line(&mut std::io::stderr().lock(), &message([
+            &"ignoring capabilities after first line '" as _,
+            &shown as _,
+            &"'" as _,
+        ]))?;
+    }
+    Ok(true)
+}
+
+fn packet(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+    pktline::write(out, data).map_err(|error| Error::fatal(error.message()))
+}
+
+fn flush(out: &mut Vec<u8>) -> Result<()> {
+    pktline::write_flush(out).map_err(|error| Error::fatal(format!("write failure: {error}")))
+}
+
+fn feed_sideband(pending: &mut Vec<u8>, data: &[u8], err: &mut dyn Write) -> Result<()> {
+    pending.extend_from_slice(data);
+    while let Some(position) = pending.iter().position(|&byte| byte == b'\n') {
+        let mut line = pending[..position].to_vec();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        pending.drain(..=position);
+        let mut shown = b"remote: ".to_vec();
+        shown.extend_from_slice(&line);
+        if !line.is_empty() {
+            shown.extend_from_slice(b"        ");
+        }
+        shown.push(b'\n');
+        put(err, &shown)?;
+    }
+    Ok(())
+}
+
+fn finish_sideband(pending: &mut Vec<u8>, err: &mut dyn Write) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let line = std::mem::take(pending);
+    let mut shown = b"remote: ".to_vec();
+    shown.extend_from_slice(&line);
+    shown.extend_from_slice(b"        \n");
+    put(err, &shown)
+}
+
+fn collect_report(
+    tunnel: &mut Tunnel,
+    use_sideband: bool,
+    err: &mut dyn Write,
+) -> Result<Option<std::collections::VecDeque<pktline::Packet>>> {
+    let mut packets = std::collections::VecDeque::new();
+    if !use_sideband {
+        loop {
+            match pktline::read(tunnel) {
+                Ok(packet @ pktline::Packet::Data(_)) => packets.push_back(packet),
+                Ok(pktline::Packet::Flush) => {
+                    packets.push_back(pktline::Packet::Flush);
+                    break;
+                }
+                Ok(pktline::Packet::Delim) | Ok(pktline::Packet::ResponseEnd) => break,
+                Err(pktline::ReadError::Closed) => break,
+                Err(error) => return Err(Error::fatal(error.message())),
+            }
+        }
+        return Ok(Some(packets));
+    }
+    let mut report = Vec::new();
+    let mut pending = Vec::new();
+    loop {
+        match pktline::read(tunnel) {
+            Ok(pktline::Packet::Data(data)) => {
+                let Some((&band, payload)) = data.split_first() else {
+                    return Err(Error::fatal("send-pack: protocol error: missing sideband designator"));
+                };
+                match band {
+                    1 => report.extend_from_slice(payload),
+                    2 | 3 => feed_sideband(&mut pending, payload, err)?,
+                    other => {
+                        let text = format!("send-pack: protocol error: bad band #{other}").into_bytes();
+                        return Err(Error::Fatal(text));
+                    }
+                }
+            }
+            Ok(pktline::Packet::Flush)
+            | Ok(pktline::Packet::Delim)
+            | Ok(pktline::Packet::ResponseEnd) => break,
+            Err(pktline::ReadError::Closed) => {
+                finish_sideband(&mut pending, err)?;
+                return Err(Error::fatal(
+                    "send-pack: unexpected disconnect while reading sideband packet",
+                ));
+            }
+            Err(error) => return Err(Error::fatal(error.message())),
+        }
+    }
+    finish_sideband(&mut pending, err)?;
+    let mut cursor = Cursor::new(report);
+    loop {
+        match pktline::read(&mut cursor) {
+            Ok(packet @ pktline::Packet::Data(_)) => packets.push_back(packet),
+            Ok(pktline::Packet::Flush) => {
+                packets.push_back(pktline::Packet::Flush);
+                break;
+            }
+            Ok(pktline::Packet::Delim) | Ok(pktline::Packet::ResponseEnd) => break,
+            Err(pktline::ReadError::Closed) => break,
+            Err(error) => return Err(Error::fatal(error.message())),
+        }
+    }
+    Ok(Some(packets))
+}
+
+fn next_report_line(
+    packets: &mut std::collections::VecDeque<pktline::Packet>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(packet) = packets.pop_front() else { return Ok(None) };
+    match packet {
+        pktline::Packet::Data(mut data) => {
+            if data.last() == Some(&b'\n') {
+                data.pop();
+            }
+            if data.starts_with(b"ERR ") {
+                return Err(Error::fatal(message([&"remote error: " as _, &&data[4..] as _])));
+            }
+            Ok(Some(data))
+        }
+        pktline::Packet::Flush | pktline::Packet::Delim | pktline::Packet::ResponseEnd => Ok(None),
+    }
+}
+
+fn find_ref_from(refs: &[Ref], start: usize, name: &[u8]) -> Option<usize> {
+    refs.iter().enumerate().skip(start).find(|(_, reference)| reference.name == name).map(|(at, _)| at)
+}
+
+fn receive_status(
+    tunnel: &mut Tunnel,
+    hash: HashKind,
+    refs: &mut [Ref],
+    use_sideband: bool,
+    err: &mut dyn Write,
+) -> Result<i32> {
+    let mut packets = collect_report(tunnel, use_sideband, err)?.unwrap_or_default();
+    let mut ret = 0i32;
+    match next_report_line(&mut packets)? {
+        None => {
+            super::error_line(err, b"unexpected flush packet while reading remote unpack status")?;
+            return Ok(-1);
+        }
+        Some(line) => {
+            if let Some(detail) = line.strip_prefix(b"unpack ") {
+                if detail != b"ok" {
+                    super::error_line(
+                        err,
+                        &message([&"remote unpack failed: " as _, &detail as _]),
+                    )?;
+                    ret = -1;
+                }
+            } else {
+                super::error_line(
+                    err,
+                    &message([&"unable to parse remote unpack status: " as _, &line as _]),
+                )?;
+                ret = -1;
+            }
+        }
+    }
+    let mut hint: Option<usize> = None;
+    let mut report_index: Option<usize> = None;
+    let mut new_report = false;
+    let mut once = false;
+    while let Some(line) = next_report_line(&mut packets)? {
+        let Some(space) = line.iter().position(|&byte| byte == b' ') else {
+            super::error_line(
+                err,
+                &message([&"invalid status line from remote: " as _, &line as _]),
+            )?;
+            ret = -1;
+            break;
+        };
+        let head = &line[..space];
+        let rest = &line[space + 1..];
+        if head == b"option" {
+            let Some(hint_index) = hint else {
+                if !once {
+                    once = true;
+                    super::error_line(err, b"'option' without a matching 'ok/ng' directive")?;
+                }
+                ret = -1;
+                continue;
+            };
+            if report_index.is_none() && !new_report {
+                if !once {
+                    once = true;
+                    super::error_line(err, b"'option' without a matching 'ok/ng' directive")?;
+                }
+                ret = -1;
+                continue;
+            }
+            if new_report {
+                refs[hint_index].report.push(PushReport::default());
+                let at = refs[hint_index].report.len() - 1;
+                report_index = Some(at);
+                new_report = false;
+            }
+            let (key, val) = match rest.iter().position(|&byte| byte == b' ') {
+                Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+                None => (rest, None),
+            };
+            let report = &mut refs[hint_index].report[report_index.unwrap_or(0)];
+            let parse_oid_prefix = |value: &[u8]| -> Option<Oid> {
+                if value.len() < hash.hex_len() {
+                    return None;
+                }
+                Oid::from_hex(hash, &value[..hash.hex_len()])
+            };
+            match key {
+                b"refname" => report.ref_name = val.map(<[u8]>::to_vec),
+                b"old-oid" => {
+                    if let Some(oid) = val.and_then(parse_oid_prefix) {
+                        report.old_oid = Some(oid);
+                    }
+                }
+                b"new-oid" => {
+                    if let Some(oid) = val.and_then(parse_oid_prefix) {
+                        report.new_oid = Some(oid);
+                    }
+                }
+                b"forced-update" => report.forced_update = true,
+                _ => {}
+            }
+            continue;
+        }
+        report_index = None;
+        new_report = false;
+        if head != b"ok" && head != b"ng" {
+            super::error_line(
+                err,
+                &message([&"invalid ref status from remote: " as _, &head as _]),
+            )?;
+            ret = -1;
+            break;
+        }
+        let (refname, reason) = match rest.iter().position(|&byte| byte == b' ') {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+            None => (rest, None),
+        };
+        let found = hint
+            .and_then(|start| find_ref_from(refs, start, refname))
+            .or_else(|| find_ref_from(refs, 0, refname));
+        let Some(index) = found else {
+            super::warning_line(
+                err,
+                &message([&"remote reported status on unknown ref: " as _, &refname as _]),
+            )?;
+            continue;
+        };
+        hint = Some(index);
+        if !matches!(
+            refs[index].status,
+            RefStatus::ExpectingReport | RefStatus::Ok | RefStatus::RemoteReject
+        ) {
+            super::warning_line(
+                err,
+                &message([&"remote reported status on unexpected ref: " as _, &refname as _]),
+            )?;
+            continue;
+        }
+        refs[index].remote_status = None;
+        if head == b"ng" {
+            refs[index].status = RefStatus::RemoteReject;
+            refs[index].remote_status =
+                Some(reason.map(<[u8]>::to_vec).unwrap_or_else(|| b"failed".to_vec()));
+        } else {
+            refs[index].status = RefStatus::Ok;
+            refs[index].remote_status = reason.map(<[u8]>::to_vec);
+            new_report = true;
+        }
+    }
+    Ok(ret)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exchange(
+    tunnel: &mut Tunnel,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+    args: &Args,
+    remote_refs: &mut [Ref],
+    extra_have: &[Oid],
+    shallow_oids: &[Oid],
+    capabilities: &[u8],
+    err: &mut dyn Write,
+) -> Result<i32> {
+    let config = &repository.config;
+    let mut disable_bitmaps = args.disable_bitmaps;
+    if let Some(use_bitmaps) = config.flag("push.usebitmaps")? {
+        disable_bitmaps = !use_bitmaps;
+    }
+    let mut advertise_sid = config.flag("transfer.advertisesid")?.unwrap_or(false);
+    let status_report = if server_supports(capabilities, b"report-status-v2") {
+        2
+    } else if server_supports(capabilities, b"report-status") {
+        1
+    } else {
+        0
+    };
+    let allow_deleting_refs = server_supports(capabilities, b"delete-refs");
+    let use_ofs_delta = server_supports(capabilities, b"ofs-delta");
+    let use_sideband = server_supports(capabilities, b"side-band-64k");
+    let quiet_supported = server_supports(capabilities, b"quiet");
+    let agent_supported = server_supports(capabilities, b"agent");
+    if !server_supports(capabilities, b"session-id") {
+        advertise_sid = false;
+    }
+    let mut use_thin_pack = args.use_thin_pack;
+    if server_supports(capabilities, b"no-thin") {
+        use_thin_pack = false;
+    }
+    let atomic_supported = server_supports(capabilities, b"atomic");
+    let push_options_supported = server_supports(capabilities, b"push-options");
+    let mut object_format_supported = false;
+    let mut server_formats: Vec<&[u8]> = Vec::new();
+    for token in capabilities.split(|&byte| byte == b' ') {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(value) = token.strip_prefix(b"object-format=") {
+            object_format_supported = true;
+            server_formats.push(value);
+        }
+    }
+    if server_formats.is_empty() {
+        server_formats.push(b"sha1");
+    }
+    let desired = repository.format.hash.name().as_bytes();
+    if !server_formats.iter().any(|format| *format == desired) {
+        return Err(Error::fatal("the receiving end does not support this repository's hash algorithm"));
+    }
+    if args.atomic && !atomic_supported {
+        return Err(Error::fatal("the receiving end does not support --atomic push"));
+    }
+    let use_atomic = atomic_supported && args.atomic;
+    if !args.push_options.is_empty() && !push_options_supported {
+        return Err(Error::fatal("the receiving end does not support push options"));
+    }
+    let use_push_options = push_options_supported && !args.push_options.is_empty();
+    let mut cap_buf = Vec::new();
+    if status_report == 1 {
+        cap_buf.extend_from_slice(b" report-status");
+    } else if status_report == 2 {
+        cap_buf.extend_from_slice(b" report-status-v2");
+    }
+    if use_sideband {
+        cap_buf.extend_from_slice(b" side-band-64k");
+    }
+    if quiet_supported && (args.quiet || !args.progress) {
+        cap_buf.extend_from_slice(b" quiet");
+    }
+    if use_atomic {
+        cap_buf.extend_from_slice(b" atomic");
+    }
+    if use_push_options {
+        cap_buf.extend_from_slice(b" push-options");
+    }
+    if object_format_supported {
+        cap_buf.extend_from_slice(format!(" object-format={}", repository.format.hash.name()).as_bytes());
+    }
+    if agent_supported {
+        cap_buf.extend_from_slice(format!(" agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
+    }
+    if advertise_sid {
+        let mut session_env = environment.clone();
+        let session = crate::trace2::session_id(&mut session_env);
+        cap_buf.extend_from_slice(b" session-id=");
+        cap_buf.extend_from_slice(&session);
+    }
+    for reference in remote_refs.iter_mut() {
+        if reference.deletion && !allow_deleting_refs {
+            reference.status = RefStatus::RejectNoDelete;
+        }
+    }
+    let mut need_pack_data = false;
+    let mut cmds_sent = 0usize;
+    let mut atomic_refusal: Option<usize> = None;
+    for index in 0..remote_refs.len() {
+        let action = super::check_to_send_update(&remote_refs[index], args);
+        match action {
+            0 => {}
+            -2 => {
+                if use_atomic {
+                    atomic_refusal = Some(index);
+                    break;
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        if !remote_refs[index].deletion {
+            need_pack_data = true;
+        }
+        remote_refs[index].status = if args.dry_run || status_report == 0 {
+            RefStatus::Ok
+        } else {
+            RefStatus::ExpectingReport
+        };
+    }
+    if let Some(index) = atomic_refusal {
+        super::reject_atomic_push(remote_refs, args.send_mirror);
+        let name = remote_refs[index].name.clone();
+        let status = remote_refs[index].status as u8;
+        super::error_line(
+            err,
+            &message([
+                &"atomic push failed for ref " as _,
+                &name as _,
+                &format!(". status: {status}") as _,
+            ]),
+        )?;
+        let mut out = Vec::new();
+        flush(&mut out)?;
+        tunnel.write_all(&out).map_err(|error| {
+            Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
+        })?;
+        return Ok(1);
+    }
+    let _ = disable_bitmaps;
+    let mut request = Vec::new();
+    if !args.dry_run {
+        for oid in shallow_oids {
+            let mut line = b"shallow ".to_vec();
+            line.extend_from_slice(oid.to_string().as_bytes());
+            line.push(b'\n');
+            packet(&mut request, &line)?;
+        }
+        for reference in remote_refs.iter() {
+            if super::check_to_send_update(reference, args) < 0 {
+                continue;
+            }
+            let mut line = format!("{} {} ", reference.old_oid, reference.new_oid).into_bytes();
+            line.extend_from_slice(&reference.name);
+            if cmds_sent == 0 {
+                line.push(0);
+                line.extend_from_slice(&cap_buf);
+                cmds_sent = 1;
+            }
+            packet(&mut request, &line)?;
+        }
+    }
+    if use_push_options {
+        flush(&mut request)?;
+        for option in &args.push_options {
+            packet(&mut request, option)?;
+        }
+    }
+    flush(&mut request)?;
+    tunnel.write_all(&request).map_err(|error| {
+        Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
+    })?;
+    if need_pack_data && cmds_sent > 0 {
+        let pack_result = pack::send_pack_data(
+            tunnel,
+            repository,
+            environment,
+            directory,
+            odb,
+            remote_refs,
+            extra_have,
+            shallow_oids,
+            use_thin_pack,
+            use_ofs_delta,
+            args,
+            err,
+        );
+        if let Err(error) = pack_result {
+            tunnel.close_write();
+            return Err(error);
+        }
+    }
+    tunnel.close_write();
+    let mut ret = if status_report != 0 && cmds_sent > 0 {
+        receive_status(tunnel, repository.format.hash, remote_refs, use_sideband, err)?
+    } else {
+        0
+    };
+    if ret < 0 {
+        return Ok(ret);
+    }
+    let mut bad = false;
+    for reference in remote_refs.iter() {
+        if !matches!(reference.status, RefStatus::None | RefStatus::UpToDate | RefStatus::Ok) {
+            bad = true;
+            break;
+        }
+    }
+    ret = if bad { 1 } else { 0 };
+    Ok(ret)
+}

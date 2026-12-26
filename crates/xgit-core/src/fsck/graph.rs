@@ -104,7 +104,8 @@ impl Run<'_> {
         }
         if kind == ObjectKind::Commit && !failed {
             let content = data.unwrap_or_default();
-            if let Ok(headers) = Headers::parse(oid, content)
+            if let Ok(mut headers) = Headers::parse(oid, content)
+                && self.apply_shallow_grafts(oid, &mut headers).is_ok()
                 && headers.parents.is_empty()
                 && self.flags.show_root
             {
@@ -131,6 +132,14 @@ impl Run<'_> {
         Ok(failed)
     }
 
+    fn apply_shallow_grafts(&self, oid: &Oid, headers: &mut Headers) -> Result<()> {
+        let grafts = crate::shallow::Grafts::new(self.repository, self.environment, self.directory);
+        match grafts.apply(oid, headers) {
+            Ok(()) | Err(Error::Unsupported(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn parse_commit_for_scan(&mut self, oid: &Oid, data: &[u8]) -> Result<bool> {
         let hash = self.odb.hash();
         let hex_len = hash.hex_len();
@@ -149,6 +158,7 @@ impl Run<'_> {
         }
         let parent_entry_len = hex_len + 7;
         let mut rest = &data[tree_entry_len + 1..];
+        let mut parents = Vec::new();
         while rest.len() > parent_entry_len && rest.starts_with(b"parent ") {
             if rest.len() <= parent_entry_len + 1
                 || Oid::from_hex(hash, &rest[7..7 + hex_len]).is_none()
@@ -161,11 +171,16 @@ impl Run<'_> {
                 self.error(format!("bad parents in commit {oid}"));
                 return Ok(false);
             };
-            if self.lookup(&parent, ObjectKind::Commit).is_none() {
+            parents.push(parent);
+            rest = &rest[parent_entry_len + 1..];
+        }
+        let mut headers = Headers { tree, parents, date: 0 };
+        self.apply_shallow_grafts(oid, &mut headers)?;
+        for parent in &headers.parents {
+            if self.lookup(parent, ObjectKind::Commit).is_none() {
                 self.error(format!("bad parent {parent} in commit {oid}"));
                 return Ok(false);
             }
-            rest = &rest[parent_entry_len + 1..];
         }
         Ok(true)
     }
@@ -365,7 +380,7 @@ impl Run<'_> {
     }
 
     fn walk_commit(&mut self, oid: &Oid, bytes: &[u8], reachable: bool) -> Result<i32> {
-        let headers = match Headers::parse(oid, bytes) {
+        let mut headers = match Headers::parse(oid, bytes) {
             Ok(headers) => headers,
             Err(Error::Fatal(text)) => {
                 self.error(text);
@@ -373,6 +388,7 @@ impl Run<'_> {
             }
             Err(error) => return Err(error),
         };
+        self.apply_shallow_grafts(oid, &mut headers)?;
         let name = self.names.as_ref().and_then(|names| names.get(oid)).cloned();
         if let Some(name) = &name {
             let mut tree_name = name.clone();
