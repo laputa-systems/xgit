@@ -84,6 +84,7 @@ mod replace;
 mod repo;
 mod restore;
 mod rerere;
+mod reset;
 mod send_pack;
 mod sh_i18n_envsubst;
 mod shell;
@@ -198,6 +199,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
+    ("reset", reset::run),
     ("send-pack", send_pack::run),
     ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
