@@ -55,6 +55,7 @@ crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/config.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/storage.rs	original	-	GPL-2.0-only
+scripts/test-interop.sh	original	-	GPL-2.0-only
 crates/xgit-core/src/advice.rs	git	advice.c advice.h	GPL-2.0-only
 crates/xgit-core/src/attributes.rs	git	attr.c dir.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/cache_tree.rs	git	cache-tree.c cache-tree.h	GPL-2.0-only
