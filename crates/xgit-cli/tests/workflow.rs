@@ -4,8 +4,10 @@
 
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 struct Workspace {
     root: PathBuf,
@@ -57,6 +59,63 @@ fn command_at(home: &Path, ceiling: &Path, directory: &Path, arguments: &[&str])
         .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .env("TZ", "UTC");
     command
+}
+
+#[test]
+fn interrupted_index_update_can_be_retried_without_losing_staged_content() {
+    let workspace = Workspace::new("index-interrupt");
+    let repo = workspace.init("repo");
+    repo.write("kept", "kept\n");
+    repo.ok(&["update-index", "--add", "kept"]);
+    let index_before = fs::read(repo.path.join(".git/index")).unwrap();
+    repo.write("pending", "pending\n");
+    let oid = repo.ok(&["hash-object", "pending"]).trim().to_owned();
+    let objects = repo.path.join(".git/objects");
+    let mut child = repo.command_in(&repo.path, &["update-index", "--add", "--stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"pending\n").unwrap();
+    input.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_dir(&objects).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.file_name().unwrap().as_encoded_bytes().starts_with(b"tmp_objdir-")
+            && path.join(&oid[..2]).join(&oid[2..]).is_file()
+    }) {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("update-index did not stage the object: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(repo.path.join(".git/index.lock").exists());
+    assert!(Command::new("/bin/kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("update-index did not stop after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(input);
+    assert_eq!(status.signal(), Some(2));
+    assert!(!repo.path.join(".git/index.lock").exists());
+    assert!(!objects.join(&oid[..2]).join(&oid[2..]).exists());
+    assert!(!fs::read_dir(&objects).unwrap().any(|entry| {
+        entry.unwrap().file_name().as_encoded_bytes().starts_with(b"tmp_objdir-")
+    }));
+    assert_eq!(fs::read(repo.path.join(".git/index")).unwrap(), index_before);
+    repo.ok(&["update-index", "--add", "pending"]);
+    assert_eq!(repo.ok(&["ls-files"]), "kept\npending\n");
+    let tree = repo.ok(&["write-tree"]);
+    assert_eq!(repo.ok(&["cat-file", "-p", &format!("{}:kept", tree.trim())]), "kept\n");
+    assert_eq!(repo.ok(&["cat-file", "-p", &format!("{}:pending", tree.trim())]), "pending\n");
 }
 
 struct Repo {

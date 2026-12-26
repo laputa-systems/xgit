@@ -84,4 +84,43 @@ for format in sha1 sha256; do
 	xgit_status=$(run "$xgit" -C "$repo" status --porcelain)
 	test -z "$xgit_status"
 	run "$git" -C "$repo" fsck --full
+
+	repo="$fixture/merge-$format"
+	run "$git" init --initial-branch=main --object-format="$format" "$repo"
+	printf 'base\n' > "$repo/file"
+	run "$git" -C "$repo" add file
+	run "$git" -C "$repo" commit -m base
+	run "$git" -C "$repo" switch -c topic
+	printf 'topic\n' > "$repo/file"
+	run "$git" -C "$repo" commit -am topic
+	topic=$(run "$git" -C "$repo" rev-parse HEAD)
+	run "$git" -C "$repo" switch main
+	printf 'main\n' > "$repo/file"
+	run "$git" -C "$repo" commit -am main
+	main=$(run "$git" -C "$repo" rev-parse HEAD)
+	if run "$git" -C "$repo" merge topic; then
+		echo 'expected a merge conflict' >&2
+		exit 1
+	else
+		status=$?
+		test "$status" -eq 1
+	fi
+	unmerged=$(run "$git" -C "$repo" ls-files -u)
+	test -n "$unmerged"
+	xgit_unmerged=$(run "$xgit" -C "$repo" ls-files -u)
+	test "$unmerged" = "$xgit_unmerged"
+	printf 'resolved\n' > "$repo/file"
+	run "$xgit" -C "$repo" add file
+	unmerged=$(run "$git" -C "$repo" ls-files -u)
+	test -z "$unmerged"
+	run "$git" -C "$repo" -c core.editor=true merge --continue
+	parent=$(run "$git" -C "$repo" rev-parse HEAD^1)
+	test "$parent" = "$main"
+	parent=$(run "$git" -C "$repo" rev-parse HEAD^2)
+	test "$parent" = "$topic"
+	content=$(run "$xgit" -C "$repo" show HEAD:file)
+	test "$content" = resolved
+	git_status=$(run "$git" -C "$repo" status --porcelain)
+	test -z "$git_status"
+	run "$git" -C "$repo" fsck --full
 done
