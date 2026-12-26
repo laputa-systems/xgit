@@ -1551,7 +1551,6 @@ fn expire_commit_graphs(ctx: &mut Ctx<'_>, state: &SplitState, _layers: &[Before
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn write(
     repository: &Repository,
     environment: &Environment,

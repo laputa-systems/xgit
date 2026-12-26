@@ -305,7 +305,6 @@ impl Expander<'_, '_> {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 fn collect_entries(
     environment: &Environment,
     repository: &Repository,
@@ -362,7 +361,6 @@ fn collect_entries(
     Ok(collapse_entries(entries))
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 fn remove_dirs(
     root: &Path,
     path: &[u8],
@@ -492,7 +490,6 @@ fn remove_dirs(
     Ok(ret)
 }
 
-#[expect(clippy::too_many_arguments, reason = "mirrors upstream arguments")]
 pub fn run(
     environment: &Environment,
     repository: &Repository,

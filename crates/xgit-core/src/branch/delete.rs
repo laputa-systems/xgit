@@ -87,7 +87,6 @@ pub(crate) fn branch_merged(
     Ok(merged)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_branch_commit(
     workspace: &Workspace<'_>,
     walk: &mut Walk<'_>,

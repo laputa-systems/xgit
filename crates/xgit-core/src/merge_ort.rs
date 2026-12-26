@@ -275,7 +275,6 @@ pub(crate) fn load_settings(config: &Config, options: &Options, odb: &Odb) -> Re
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn merge_tree(
     repository: &Repository,
     environment: &Environment,

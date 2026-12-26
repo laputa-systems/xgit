@@ -2,8 +2,6 @@
 //! Each test builds a disposable repository with the commands that have landed and checks
 //! the resulting objects, refs and worktree state.
 
-#![expect(clippy::unwrap_used, reason = "the lint exempts only functions marked as tests")]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

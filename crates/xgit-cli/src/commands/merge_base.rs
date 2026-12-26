@@ -71,7 +71,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute(
     parsed: &Parsed<Id>,
     repository: &Repository,

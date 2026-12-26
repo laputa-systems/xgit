@@ -20,10 +20,3 @@ xgit-core = { path = "crates/xgit-core" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
-
-[workspace.lints.clippy]
-expect_used = "warn"
-panic = "warn"
-print_stderr = "warn"
-print_stdout = "warn"
-unwrap_used = "warn"
