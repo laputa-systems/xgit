@@ -70,7 +70,16 @@ fn mark_sparse_groups(
 }
 
 /// Upstream `mark_edges_uninteresting` with `sparse=1`.
-pub fn mark_edges_sparse(revision: &mut Revision<'_>, odb: &Odb, hash: HashKind) -> Result<()> {
+///
+/// `uninteresting_roots` are commits that were given as uninteresting on the revision input.
+/// `Revision::prepare` drops them from the prepared list, while upstream `revs->commits`
+/// still holds them, so their trees must be marked here too.
+pub fn mark_edges_sparse(
+    revision: &mut Revision<'_>,
+    odb: &Odb,
+    hash: HashKind,
+    uninteresting_roots: &[Oid],
+) -> Result<()> {
     let commits = revision.prepared_commits().to_vec();
     let mut trees: HashSet<Oid> = HashSet::new();
     for commit in &commits {
@@ -87,6 +96,12 @@ pub fn mark_edges_sparse(revision: &mut Revision<'_>, odb: &Odb, hash: HashKind)
             if flags(revision, &parent) & UNINTERESTING != 0 {
                 revision.set_object_flags(tree, UNINTERESTING);
             }
+        }
+    }
+    for oid in uninteresting_roots {
+        if let Some(tree) = revision.tree_of(oid) {
+            revision.set_object_flags(tree, UNINTERESTING);
+            trees.insert(tree);
         }
     }
     mark_sparse_groups(revision, odb, hash, &trees)
