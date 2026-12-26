@@ -64,6 +64,7 @@ mod sparse_checkout;
 mod show_ref;
 mod stripspace;
 mod symbolic_ref;
+mod tag;
 mod update_index;
 mod update_ref;
 mod unpack_file;
@@ -140,6 +141,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-ref", show_ref::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
+    ("tag", tag::run),
     ("update-index", update_index::run),
     ("update-ref", update_ref::run),
     ("unpack-file", unpack_file::run),
