@@ -408,3 +408,9 @@ crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-cli/src/commands/rerere.rs	git	builtin/rerere.c	GPL-2.0-only
+crates/xgit-core/src/rerere.rs	git	rerere.c	GPL-2.0-only
+crates/xgit-core/src/rerere/cache.rs	git	rerere.c	GPL-2.0-only
+crates/xgit-core/src/rerere/conflict.rs	git	rerere.c merge-ll.c	GPL-2.0-only
+crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
+crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
