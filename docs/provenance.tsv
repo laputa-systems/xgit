@@ -366,6 +366,12 @@ crates/xgit-core/src/reffilter/track.rs	git	remote.c branch.c ref-filter.c	GPL-2
 crates/xgit-core/src/reffilter/trailer.rs	git	trailer.c pretty.c commit.c	GPL-2.0-only
 crates/xgit-core/src/reffilter/worktree.rs	git	worktree.c wt-status.c ref-filter.c	GPL-2.0-only
 crates/xgit-core/src/reffilter/values.rs	git	ref-filter.c	GPL-2.0-only
+crates/xgit-cli/src/commands/rev_list.rs	git	builtin/rev-list.c revision.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/revision.rs	git	revision.c commit.c prio-queue.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/simplify.rs	git	revision.c commit-reach.c	GPL-2.0-only
+crates/xgit-core/src/list_objects.rs	git	list-objects.c list-objects-filter.c list-objects-filter-options.c	GPL-2.0-only
+crates/xgit-core/src/bisect.rs	git	bisect.c	GPL-2.0-only
+crates/xgit-core/src/revwalk/cherry.rs	git	patch-ids.c diff.c revision.c	GPL-2.0-only
 crates/xgit-cli/src/commands/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
 crates/xgit-core/src/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
 crates/xgit-cli/src/commands/describe.rs	git	builtin/describe.c	GPL-2.0-only
