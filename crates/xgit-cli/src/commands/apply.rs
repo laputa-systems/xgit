@@ -6,7 +6,8 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::apply::{self, Options, Run};
 use xgit_core::config;
-use xgit_core::odb::Odb;
+use xgit_core::odb::{Notices, Odb};
+use xgit_core::repository::RepositoryForConfig;
 use xgit_core::refs::Refs;
 use xgit_core::{Error, Result};
 
@@ -423,8 +424,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             b"--ours, --theirs, and --union require --3way".to_vec(),
         ));
     }
-    let repository = context.repository_if_any()?;
-    let (prefix, odb, config) = match &repository {
+    let notices = Notices::default();
+    let found = RepositoryForConfig::discover(&context.environment, context.directory()?, &notices)?;
+    let _ = notices.write_to(&mut io::stderr().lock());
+    let view = found.as_ref().map(RepositoryForConfig::view);
+    let repository = match view.as_ref() {
+        Some(view) => Some(view.contents()?),
+        None => None,
+    };
+    let (prefix, odb, config) = match repository {
         Some(repository) => {
             let directory = context.directory()?.to_owned();
             let prefix = context.follow_setup(repository)?;
@@ -451,7 +459,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let sink: &mut dyn io::Write = &mut **out;
         apply::run(Run {
             environment,
-            repository: repository.as_ref(),
+            repository,
             odb: odb.as_ref(),
             config: &config,
             prefix: &prefix,
