@@ -585,7 +585,11 @@ crates/xgit-core/src/notes/rewrite.rs	git	notes-utils.c notes.c	GPL-2.0-only
 crates/xgit-core/src/notes/merge.rs	git	notes-merge.c notes-merge.h	GPL-2.0-only
 crates/xgit-core/src/notes/tests.rs	git	notes.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only
-crates/xgit-core/src/cow.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/cow.rs	git-build	src/git-2.56.0/worktree-cow.c src/git-2.56.0/worktree-cow.h src/git-2.56.0/src/worktree_cow.rs	MIT
+crates/xgit-core/src/cow/clone.rs	git-build	src/git-2.56.0/worktree-cow.c src/git-2.56.0/src/worktree_cow.rs	MIT
+crates/xgit-core/src/cow/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/tests/cow.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/system.rs	git-build	src/git-2.56.0/worktree-cow.c	MIT
 crates/xgit-core/src/worktree.rs	git	worktree.c builtin/worktree.c	GPL-2.0-only
 crates/xgit-core/src/worktree/add.rs	git	worktree.c builtin/worktree.c branch.c checkout.c setup.c	GPL-2.0-only
 crates/xgit-core/src/worktree/display.rs	git	builtin/worktree.c quote.c utf8.c	GPL-2.0-only
