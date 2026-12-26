@@ -325,6 +325,7 @@ struct Files<'a> {
     ps_matched: Option<Vec<Match>>,
     options: Options,
     tags: Tags,
+    fsmonitor_valid: std::collections::HashSet<usize>,
     prefix: Vec<u8>,
     max_prefix: Option<Vec<u8>>,
     max_prefix_len: usize,
@@ -417,8 +418,23 @@ impl Files<'_> {
         record.extend_from_slice(format!("  size: {}\tflags: {flags:x}\n", stat.size).as_bytes());
     }
 
+    fn fsmonitor_valid(&self, entry: &Entry) -> bool {
+        if self.fsmonitor_valid.is_empty() {
+            return false;
+        }
+        let entries = self.index.entries();
+        let Ok(at) = entries
+            .binary_search_by(|candidate| (candidate.path.as_slice(), candidate.stage).cmp(&(entry.path.as_slice(), entry.stage)))
+        else {
+            return false;
+        };
+        self.fsmonitor_valid.contains(&at)
+    }
+
     fn get_tag(&self, entry: &Entry, tag: &'static [u8]) -> Vec<u8> {
-        if !tag.is_empty() && self.options.show_valid_bit && entry.assume_valid {
+        let marked = (self.options.show_valid_bit && entry.assume_valid)
+            || (self.options.show_fsmonitor_bit && self.fsmonitor_valid(entry));
+        if !tag.is_empty() && marked {
             let mut alt = tag.to_vec();
             if alt[0].is_ascii_alphabetic() {
                 alt[0] = alt[0].to_ascii_lowercase();
@@ -1105,9 +1121,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             b"--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol",
         )));
     }
-    if options.show_fsmonitor_bit {
-        return Err(Error::unsupported("ls-files -f"));
-    }
     let tags = if options.show_tag || options.show_valid_bit || options.show_fsmonitor_bit {
         Tags::marked()
     } else {
@@ -1196,6 +1209,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         options.exc_given = true;
     }
 
+    let fsmonitor_valid = if options.show_fsmonitor_bit {
+        xgit_core::wt_status::fsmonitor_valid_positions(
+            &repository,
+            &context.environment,
+            &odb,
+            &index,
+        )?
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut files = Files {
         repository: &repository,
         odb: &odb,
@@ -1207,6 +1230,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         ps_matched,
         options,
         tags,
+        fsmonitor_valid,
         prefix,
         max_prefix,
         max_prefix_len,

@@ -411,6 +411,20 @@ crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-cli/src/commands/status.rs	git	builtin/commit.c wt-status.c	GPL-2.0-only
+crates/xgit-core/src/wt_status.rs	git	wt-status.c wt-status.h builtin/commit.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/collect.rs	git	wt-status.c diff-lib.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/fsmonitor.rs	git	fsmonitor.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/ignored.rs	git	dir.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/output.rs	git	wt-status.c quote.c path.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/print_long.rs	git	wt-status.c sequencer.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/print_short.rs	git	wt-status.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/print_v2.rs	git	wt-status.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/state.rs	git	wt-status.c worktree.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/submodule.rs	git	submodule.c dir.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/summary.rs	git	builtin/submodule--helper.c submodule.c	GPL-2.0-only
+crates/xgit-core/src/wt_status/tracking.rs	git	remote.c refspec.c	GPL-2.0-only
+crates/xgit-core/src/untracked_cache.rs	git	dir.c	GPL-2.0-only
 crates/xgit-cli/src/commands/branch.rs	git	builtin/branch.c	GPL-2.0-only
 crates/xgit-core/src/branch.rs	git	builtin/branch.c branch.c	GPL-2.0-only
 crates/xgit-core/src/branch/config_write.rs	git	builtin/branch.c config.c	GPL-2.0-only
