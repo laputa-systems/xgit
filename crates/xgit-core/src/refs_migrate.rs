@@ -138,64 +138,33 @@ fn read_snapshot(
     let hash = repository.format.hash;
     let refs = Refs::open(repository)?;
     let mut targets: BTreeMap<Vec<u8>, Target> = BTreeMap::new();
-    match repository.format.refs {
-        RefFormat::Reftable => {
-            let stack = Stack::open(&common_dir.join("reftable"), hash).map_err(reftable_error)?;
-            let mut iter = stack.merged().refs_from(b"").map_err(reftable_error)?;
-            while let Some(record) = iter.read_next().map_err(reftable_error)? {
-                let target = match record.value {
-                    RefValue::Deletion => continue,
-                    RefValue::Oid(oid) => Target::Oid(oid),
-                    RefValue::Peeled { value, .. } => Target::Oid(value),
-                    RefValue::Symbolic(target) => Target::Symbolic(target),
-                };
-                targets.insert(record.name, target);
-            }
+    for stored in refs.list_root()? {
+        targets.insert(stored.name, stored.target);
+    }
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for entry in refs.list_all(b"refs/")? {
+        match entry {
+            Ok(reference) => names.push(reference.name),
+            Err(unresolved) => names.push(unresolved.name),
         }
-        RefFormat::Files => {
-            let mut names: Vec<Vec<u8>> = Vec::new();
-            for entry in refs.list_all(b"refs/")? {
-                match entry {
-                    Ok(reference) => names.push(reference.name),
-                    Err(unresolved) => names.push(unresolved.name),
-                }
+    }
+    let mut unreadable: Option<BTreeMap<Vec<u8>, Target>> = None;
+    for name in names {
+        let target = match refs.read(&name)? {
+            Some(target) => Some(target),
+            None if repository.format.refs == RefFormat::Files => {
+                let path = git_dir.join(OsStr::from_bytes(&name));
+                fs::read(&path).ok().and_then(|text| parse_loose(&text, hash))
             }
-            let entries = match fs::read_dir(git_dir) {
-                Ok(entries) => Some(entries),
-                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => None,
-                Err(error) => return Err(Error::io("unable to read", git_dir, &error)),
-            };
-            if let Some(entries) = entries {
-                for entry in entries {
-                    let entry = entry.map_err(|error| Error::io("unable to read", git_dir, &error))?;
-                    let file_name = entry.file_name();
-                    let name = file_name.as_bytes();
-                    if name.first() == Some(&b'.') || name.ends_with(b".lock") {
-                        continue;
-                    }
-                    if !crate::reflog::write::is_root_ref(name) || !entry.path().is_file() {
-                        continue;
-                    }
-                    names.push(name.to_vec());
+            None => {
+                if unreadable.is_none() {
+                    unreadable = Some(reftable_targets(common_dir, hash)?);
                 }
+                unreadable.as_ref().and_then(|all| all.get(&name).cloned())
             }
-            names.sort();
-            names.dedup();
-            for name in names {
-                match refs.read(&name)? {
-                    Some(target) => {
-                        targets.insert(name, target);
-                    }
-                    None => {
-                        let path = git_dir.join(OsStr::from_bytes(&name));
-                        if let Ok(text) = fs::read(&path)
-                            && let Some(target) = parse_loose(&text, hash)
-                        {
-                            targets.insert(name, target);
-                        }
-                    }
-                }
-            }
+        };
+        if let Some(target) = target {
+            targets.insert(name, target);
         }
     }
     let mut reflogs = Vec::new();
@@ -210,6 +179,22 @@ fn read_snapshot(
     }
     drop(refs);
     Ok(Snapshot { refs: targets, reflogs })
+}
+
+fn reftable_targets(common_dir: &Path, hash: HashKind) -> Result<BTreeMap<Vec<u8>, Target>> {
+    let stack = Stack::open(&common_dir.join("reftable"), hash).map_err(reftable_error)?;
+    let mut iter = stack.merged().refs_from(b"").map_err(reftable_error)?;
+    let mut targets = BTreeMap::new();
+    while let Some(record) = iter.read_next().map_err(reftable_error)? {
+        let target = match record.value {
+            RefValue::Deletion => continue,
+            RefValue::Oid(oid) => Target::Oid(oid),
+            RefValue::Peeled { value, .. } => Target::Oid(value),
+            RefValue::Symbolic(target) => Target::Symbolic(target),
+        };
+        targets.insert(record.name, target);
+    }
+    Ok(targets)
 }
 
 fn parse_loose(text: &[u8], hash: HashKind) -> Option<Target> {
