@@ -40,7 +40,7 @@ write-tree	C	required	update-index,mktree	cache-tree	6
 read-tree	C	required	write-tree,ls-tree	unpack-trees	4	
 checkout-index	C	required	update-index	entry,convert	0	
 checkout--worker	C	required	checkout-index	parallel-checkout	0	
-add	C	required	ls-files,diff-files	add,interactive,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-core/src/untracked_cache.rs,crates/xgit-core/src/index/entries.rs,crates/xgit-core/src/index/read.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/worktree.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/index.rs,conformance/commands.tsv	41	
+add	C	required	ls-files,diff-files	add,interactive,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-core/src/untracked_cache.rs,crates/xgit-core/src/index/entries.rs,crates/xgit-core/src/index/read.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/worktree.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/index.rs,crates/xgit-core/src/index/tests.rs,conformance/commands.tsv	41	
 stage	C	required	add	-	2	alias of add
 rm	C	required	add	rm	9	
 mv	C	required	add	mv	5	
