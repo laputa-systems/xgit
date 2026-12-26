@@ -83,6 +83,7 @@ pub mod tempfile;
 pub mod trace;
 pub mod trace2;
 pub mod transport;
+pub mod upload_archive;
 pub mod url;
 pub mod userdiff;
 pub mod wildmatch;
