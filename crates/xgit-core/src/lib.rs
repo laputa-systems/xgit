@@ -110,6 +110,7 @@ pub mod repository;
 pub mod rerere;
 pub mod reset;
 pub mod revwalk;
+pub mod rm;
 pub mod run_command;
 pub mod send_pack;
 pub mod serve;
