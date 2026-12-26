@@ -54,6 +54,7 @@ mod merge_index;
 mod merge_ours;
 mod merge_one_file;
 mod name_rev;
+mod notes;
 mod pack_refs;
 mod patch_id;
 mod prune;
@@ -142,6 +143,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-ours", merge_ours::run),
     ("merge-one-file", merge_one_file::run),
     ("name-rev", name_rev::run),
+    ("notes", notes::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
     ("prune", prune::run),

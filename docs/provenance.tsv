@@ -468,3 +468,10 @@ crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-cli/src/commands/notes.rs	git	builtin/notes.c notes.c notes-utils.c notes-merge.c	GPL-2.0-only
+crates/xgit-core/src/notes.rs	git	notes.c notes-utils.c builtin/notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/tree.rs	git	notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/display.rs	git	notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/rewrite.rs	git	notes-utils.c notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/merge.rs	git	notes-merge.c notes-merge.h	GPL-2.0-only
+crates/xgit-core/src/notes/tests.rs	git	notes.c	GPL-2.0-only
