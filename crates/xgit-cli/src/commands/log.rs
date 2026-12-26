@@ -1456,6 +1456,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         diff.recursive = true;
         diff.allow_textconv = true;
+        diff.set_runtime(environment, &repository, odb.notices())?;
         let mut date_mode = DateMode::default();
         let mut format = FormatSpec::default();
         if let Some(fmt) = &cfg.fmt_pretty {
