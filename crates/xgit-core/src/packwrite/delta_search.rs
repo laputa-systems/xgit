@@ -77,6 +77,7 @@ pub(super) fn prepare(packer: &mut PackWrite<'_>) -> Result<()> {
             (entry.size as i64, entry.kind, entry.preferred_base)
         };
         slots[slot].entry = Some(target);
+        slots[slot].depth = packer.entries.entries[target].depth;
         if preferred {
             slot = (slot + 1) % slots.len();
             continue;
