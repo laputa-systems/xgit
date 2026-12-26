@@ -506,12 +506,13 @@ fn find_author_by_nickname(
 fn config_commit_verbose(config: &Config) -> Result<i64> {
     let Some(entry) = config.get("commit.verbose") else { return Ok(-1) };
     let Some(value) = entry.value.as_deref() else { return Ok(1) };
+    if let Some(number) = xgit_core::config::parse_integer(value) {
+        return Ok(number);
+    }
     if let Some(flag) = xgit_core::config::parse_bool(value) {
         return Ok(if flag { 1 } else { 0 });
     }
-    xgit_core::config::parse_integer(value).ok_or_else(|| {
-        Error::Fatal([b"bad numeric config value '".as_slice(), value, b"' for 'commit.verbose'"].concat())
-    })
+    Err(Error::Fatal([b"bad numeric config value '".as_slice(), value, b"' for 'commit.verbose'".as_slice()].concat()))
 }
 
 struct Validated {
@@ -1240,6 +1241,7 @@ struct PrepareContext<'a> {
     worktree: &'a Worktree<'a>,
     prefix: &'a [u8],
     index_path: &'a Path,
+    directory: &'a Path,
     advice: &'a Advice,
 }
 
@@ -1266,6 +1268,7 @@ fn prepare_index(
     is_status: bool,
     fixup_message: Option<&[u8]>,
     fixup_prefix: &str,
+    out: &mut dyn io::Write,
 ) -> Result<(PreparedIndex, Pathspec)> {
     let repository = context.repository;
     let environment = context.environment;
@@ -1317,7 +1320,92 @@ fn prepare_index(
     }
     let index0 = read_index_for_commit(repository, environment, odb, context.index_path)?;
     if cli.interactive {
-        return Err(Error::unsupported("interactive add"));
+        let mut index = index0;
+        refresh_cache_or_die(&mut index, context.worktree, is_status, context.advice)?;
+        let temp = repository.git_dir.join(format!("index-commit-{}", std::process::id()));
+        write_index_at(
+            repository,
+            environment,
+            odb,
+            context.prefix,
+            context.worktree,
+            &mut index,
+            &temp,
+            "unable to create temporary index",
+        )?;
+        let mut interactive_env = environment.clone();
+        interactive_env.set("GIT_INDEX_FILE", temp.as_os_str());
+        let mut input = io::stdin().lock();
+        let mut err = io::stderr().lock();
+        let options = xgit_core::interactive::Options {
+            context: cli.unified,
+            interhunkcontext: cli.interhunk_context,
+            auto_advance: true,
+        };
+        let outcome = if cli.patch {
+            xgit_core::interactive::run_add_p(
+                &interactive_env,
+                repository,
+                odb,
+                context.directory,
+                context.prefix,
+                &pathspec,
+                options,
+                &mut input,
+                out,
+                &mut err,
+            )
+        } else {
+            xgit_core::interactive::run_add_i(
+                &interactive_env,
+                repository,
+                odb,
+                context.directory,
+                context.prefix,
+                &pathspec,
+                options,
+                &mut input,
+                out,
+                &mut err,
+            )
+        };
+        let _ = out.flush();
+        let status = match outcome {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                return Err(error);
+            }
+        };
+        if status != 0 {
+            let _ = fs::remove_file(&temp);
+            return Err(Error::fatal("interactive add failed"));
+        }
+        let mut staged = read_index_for_commit(repository, &interactive_env, odb, &temp)?;
+        if !update_cache_tree(&mut staged, odb, context.writer, true)? {
+            write_stderr(b"warning: Failed to update main cache tree\n");
+        }
+        write_index_at(
+            repository,
+            environment,
+            odb,
+            context.prefix,
+            context.worktree,
+            &mut staged,
+            &temp,
+            "unable to update temporary index",
+        )?;
+        let real = staged.clone();
+        return Ok((
+            PreparedIndex {
+                style: CommitStyle::Normal,
+                index_file: temp.clone(),
+                index: staged,
+                real_to_write: Some((context.index_path.to_path_buf(), real)),
+                temp_path: Some(temp),
+            },
+            pathspec,
+        ));
     }
     if cli.unified != -1 {
         return Err(Error::fatal("the option '--unified' requires '--interactive/--patch'"));
@@ -2348,6 +2436,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         worktree: &worktree,
         prefix: &prefix,
         index_path: &index_path,
+        directory: &directory,
         advice: &advice,
     };
     let is_status = cli.dry_run;
@@ -2360,6 +2449,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         is_status,
         validated.fixup_message.as_deref(),
         validated.fixup_prefix,
+        &mut *context.out,
     )?;
 
     let result = (|| -> Result<u8> {
