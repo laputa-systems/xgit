@@ -12,6 +12,12 @@ breaking-changes = []
 [dependencies]
 libc.workspace = true
 rustix.workspace = true
+rustls.workspace = true
+rustls-graviola.workspace = true
+rustls-pki-types.workspace = true
+rustls-pemfile.workspace = true
+webpki-roots.workspace = true
+rustls-native-certs.workspace = true
 sha1-checked.workspace = true
 sha2.workspace = true
 zlib-rs.workspace = true

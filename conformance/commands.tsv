@@ -62,7 +62,7 @@ switch	C	required	checkout	-	14
 checkout	C	required	read-tree,diff-index,branch,merge-file	checkout	56	
 clean	C	required	ls-files	clean	14	
 worktree	C	required	checkout,update-ref	worktree,cow,crates/xgit-core/src/branch/worktree.rs,crates/xgit-core/src/branch.rs,crates/xgit-core/src/checkout/switch.rs	35	
-log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs	36	
+log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs,crates/xgit-core/src/diff/patch.rs	36	
 show	D	required	log	-	43	
 whatchanged	D	required	log	-	0	removed in Git 3.0; keep the profile difference
 shortlog	D	required	log	shortlog	1	
