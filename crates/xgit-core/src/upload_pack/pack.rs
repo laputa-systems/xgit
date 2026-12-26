@@ -3,16 +3,18 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
+use std::thread;
 
 use crate::environment::Environment;
-use crate::list_objects::{self, TraversalSink};
+use crate::list_objects::{self, FilterOptions, TraversalSink};
 use crate::object::ObjectKind;
-use crate::odb::ReadError;
+use crate::odb::{Notices, ReadError};
 use crate::oid::Oid;
 use crate::revwalk::{RevCommit, Revision, UNINTERESTING};
+use crate::run_command::{ChildProcess, Stream};
 use crate::tempfile;
 use crate::{Error, Result};
 
@@ -274,7 +276,182 @@ fn report_pack_failure(
     Err(Error::fatal("git upload-pack: aborting due to possible repository corruption on the remote side."))
 }
 
+fn expanded_filter_spec(filter: &FilterOptions) -> Vec<u8> {
+    match filter {
+        FilterOptions::BlobNone => b"blob:none".to_vec(),
+        FilterOptions::BlobLimit(limit) => format!("blob:limit={limit}").into_bytes(),
+        FilterOptions::TreeDepth(depth) => format!("tree:{depth}").into_bytes(),
+        FilterOptions::SparseOid(oid) => [b"sparse:oid=".as_slice(), oid.as_slice()].concat(),
+        FilterOptions::ObjectType(kind) => [b"object:type=".as_slice(), kind.name().as_bytes()].concat(),
+        FilterOptions::Combine(parts) => {
+            let mut spec = b"combine:".to_vec();
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    spec.push(b'+');
+                }
+                spec.extend_from_slice(&crate::list_filter::url_encode(&expanded_filter_spec(part)));
+            }
+            spec
+        }
+    }
+}
+
+fn hook_arguments(hook: &[u8], data: &UploadData) -> Vec<OsString> {
+    let mut arguments = vec![OsString::from_vec(hook.to_vec()), OsString::from("git")];
+    if data.shallow_nr > 0 && !data.registered_shallows.is_empty() {
+        arguments.push(OsString::from("--shallow-file"));
+        arguments.push(OsString::new());
+    }
+    for argument in ["pack-objects", "--revs", "--stdout"] {
+        arguments.push(OsString::from(argument));
+    }
+    if data.use_thin_pack {
+        arguments.push(OsString::from("--thin"));
+    }
+    if data.shallow_nr > 0 {
+        arguments.push(OsString::from("--shallow"));
+    }
+    if data.use_ofs_delta {
+        arguments.push(OsString::from("--delta-base-offset"));
+    }
+    if data.use_include_tag {
+        arguments.push(OsString::from("--include-tag"));
+    }
+    arguments.push(OsString::from(if data.no_progress { "--quiet" } else { "--progress" }));
+    if let Some(filter) = &data.filter {
+        let mut argument = b"--filter=".to_vec();
+        argument.extend_from_slice(&expanded_filter_spec(filter));
+        arguments.push(OsString::from_vec(argument));
+    }
+    arguments
+}
+
+fn hook_revision_input(data: &UploadData) -> Vec<u8> {
+    let mut input = Vec::new();
+    if data.shallow_nr > 0 {
+        for oid in &data.registered_shallows {
+            input.extend_from_slice(format!("--shallow {oid}\n").as_bytes());
+        }
+    }
+    for oid in &data.want_obj {
+        input.extend_from_slice(format!("{oid}\n").as_bytes());
+    }
+    input.extend_from_slice(b"--not\n");
+    for oid in &data.have_obj {
+        input.extend_from_slice(format!("{oid}\n").as_bytes());
+    }
+    for oid in &data.extra_edge {
+        input.extend_from_slice(format!("{oid}\n").as_bytes());
+    }
+    input.push(b'\n');
+    input
+}
+
+fn send_hook_progress(out: &mut dyn std::io::Write, use_sideband: usize, progress: &[u8]) -> Result<()> {
+    if progress.is_empty() {
+        return Ok(());
+    }
+    if use_sideband != 0 {
+        super::sideband(out, 2, progress, use_sideband)
+    } else {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(progress);
+        Ok(())
+    }
+}
+
+fn create_hook_pack(service: &Service, data: &UploadData, out: &mut dyn std::io::Write) -> Result<()> {
+    let use_sideband = data.use_sideband;
+    let Some(hook) = service.policy.pack_objects_hook.as_deref() else {
+        return Err(Error::fatal("uploadpack.packObjectsHook is not configured"));
+    };
+    let arguments = hook_arguments(hook, data);
+    let mut process = ChildProcess::new(&service.environment, arguments);
+    process.shell = true;
+    process.directory = Some(&service.repository.git_dir);
+    process.stdin = Stream::Pipe;
+    process.stdout = Stream::Pipe;
+    process.stderr = Stream::Pipe;
+    process.clean_on_exit = true;
+    process.class = Some("pack-objects");
+    let notices = Notices::default();
+    let mut running = process.start(&notices).map_err(|_| {
+        let _ = notices.write_to(&mut io::stderr().lock());
+        Error::fatal("git upload-pack: unable to generate pack")
+    })?;
+    let input = hook_revision_input(data);
+    let mut stdin = running.stdin.take();
+    let mut stdout = running.stdout.take();
+    let mut stderr = running.stderr.take();
+    let feed = move || -> io::Result<()> {
+        let Some(stdin) = stdin.as_mut() else { return Ok(()) };
+        match stdin.write_all(&input) {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
+    };
+    let read_progress = move || -> io::Result<Vec<u8>> {
+        let mut progress = Vec::new();
+        if let Some(stderr) = stderr.as_mut() {
+            stderr.read_to_end(&mut progress)?;
+        }
+        Ok(progress)
+    };
+    let (feed, progress, pack) = thread::scope(|scope| {
+        let writer = thread::Builder::new().spawn_scoped(scope, feed);
+        let progress = thread::Builder::new().spawn_scoped(scope, read_progress);
+        let mut pack = Vec::new();
+        let read = match stdout.as_mut() {
+            Some(stdout) => stdout.read_to_end(&mut pack).map(|_| ()),
+            None => Ok(()),
+        };
+        let feed = match writer {
+            Ok(handle) => handle.join().unwrap_or_else(|_| Err(io::Error::other("the child writer thread failed"))),
+            Err(_) => Err(io::Error::other("the child writer thread failed")),
+        };
+        let progress = match progress {
+            Ok(handle) => handle.join().unwrap_or_else(|_| Err(io::Error::other("the child reader thread failed"))),
+            Err(_) => Err(io::Error::other("the child reader thread failed")),
+        };
+        (feed, progress, read.map(|()| pack))
+    });
+    let status = running.finish();
+    let progress = progress.map_err(|error| Error::fatal(format!("read error: {}", crate::error::errno_text(&error))))?;
+    if status != 0 || pack.is_err() || feed.is_err() {
+        send_hook_progress(out, use_sideband, &progress)?;
+        let _ = notices.write_to(&mut io::stderr().lock());
+        let _ = io::stderr().lock().write_all(b"error: git upload-pack: git-pack-objects died with error.\n");
+        let abort = b"aborting due to possible repository corruption on the remote side.";
+        if use_sideband != 0 {
+            super::sideband(out, 3, abort, use_sideband)?;
+            super::flush_output(out)?;
+        } else {
+            let _ = io::stderr().lock().write_all(abort);
+        }
+        return Err(Error::fatal("git upload-pack: aborting due to possible repository corruption on the remote side."));
+    }
+    let pack = pack.map_err(|error| Error::fatal(format!("read error: {}", crate::error::errno_text(&error))))?;
+    feed.map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))?;
+    send_hook_progress(out, use_sideband, &progress)?;
+    if use_sideband != 0 {
+        super::sideband(out, 1, &pack, use_sideband)?;
+        super::flush(out)?;
+    } else {
+        out.write_all(&pack).map_err(|error| {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                Error::ClosedOutput
+            } else {
+                Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
+            }
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn create_pack_file(service: &Service, data: &UploadData, out: &mut dyn std::io::Write) -> Result<()> {
+    if service.policy.pack_objects_hook.is_some() {
+        return create_hook_pack(service, data, out);
+    }
     let use_sideband = data.use_sideband;
     let pack = match build_pack(service, data) {
         Ok(pack) => pack,

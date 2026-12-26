@@ -330,8 +330,10 @@ crates/xgit-core/src/diff/check.rs	git	diff.c ws.c	GPL-2.0-only
 crates/xgit-core/src/diff/format.rs	git	diff.c quote.c	GPL-2.0-only
 crates/xgit-core/src/diff/options.rs	git	diff.c parse-options.c	GPL-2.0-only
 crates/xgit-core/src/diff/pairs.rs	git	builtin/diff-pairs.c diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/moved.rs	git	diff.c xdiff-interface.c	GPL-2.0-only
 crates/xgit-core/src/diff/patch.rs	git	diff.c base85.c	GPL-2.0-only
 crates/xgit-core/src/diff/stat.rs	git	diff.c	GPL-2.0-only
+crates/xgit-core/src/diff/submodule.rs	git	submodule.c diff.c	GPL-2.0-only
 crates/xgit-core/src/diff/tree.rs	git	tree-diff.c	GPL-2.0-only
 crates/xgit-core/src/diff/whitespace.rs	git	ws.c diff.c merge-ll.c	GPL-2.0-only
 crates/xgit-core/src/diff_lib.rs	git	diff-lib.c read-cache.c submodule.c	GPL-2.0-only
@@ -417,6 +419,16 @@ crates/xgit-core/src/xmerge/render.rs	git	xdiff/xmerge.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
+crates/xgit-cli/src/commands/log.rs	git	builtin/log.c revision.c grep.c diff.c	GPL-2.0-only
+crates/xgit-core/src/graph.rs	git	graph.c	GPL-2.0-only
+crates/xgit-core/src/log_tree.rs	git	log-tree.c	GPL-2.0-only
+crates/xgit-core/src/log_tree/show.rs	git	log-tree.c diff.c	GPL-2.0-only
+crates/xgit-core/src/pretty.rs	git	pretty.c utf8.c	GPL-2.0-only
+crates/xgit-core/src/pretty/encode.rs	git	pretty.c utf8.c	GPL-2.0-only
+crates/xgit-core/src/pretty/format.rs	git	pretty.c strbuf.c	GPL-2.0-only
+crates/xgit-core/src/pretty/message.rs	git	pretty.c	GPL-2.0-only
+crates/xgit-core/src/pretty/trailers.rs	git	trailer.c	GPL-2.0-only
+crates/xgit-core/src/pretty/utf8.rs	git	utf8.c	GPL-2.0-only
 crates/xgit-cli/src/commands/pack_objects.rs	git	builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite.rs	git	builtin/pack-objects.c pack-objects.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/delta_search.rs	git	builtin/pack-objects.c	GPL-2.0-only
@@ -567,3 +579,7 @@ crates/xgit-core/src/upload_pack/pack.rs	git	upload-pack.c builtin/pack-objects.
 crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/update_worktree.rs	git	builtin/receive-pack.c	GPL-2.0-only
 crates/xgit-cli/src/commands/restore.rs	git	builtin/checkout.c	GPL-2.0-only
+crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/shell.rs	git	shell.c	GPL-2.0-only
+crates/xgit-core/src/shell.rs	git	shell.c alias.c	GPL-2.0-only
+crates/xgit-core/src/shell/split.rs	git	alias.c	GPL-2.0-only

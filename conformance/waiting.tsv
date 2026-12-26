@@ -3,7 +3,7 @@
 # when the reason is gone.
 # script	cases	waits for: a command, coordinator or owner	reason
 t0001-init	44-47	worktree	moving a repository that has linked worktrees
-t0410-partial-clone	11,13-17,34,40-41	fetch	fetching missing objects from the promisor remote
+t0410-partial-clone	11,13-17,34,40-41	coordinator	lazy fetch of a promised object from the promisor remote (odb)
 t1017-cat-file-remote-object-info	2-14,16-21,23-35	fetch-pack	remote-object-info asks a server
 t1092-sparse-checkout-compatibility	33-38,50,52,54,65-66,72,92-93,109-110	sparse-checkout	the sparse index
 t1600-index	18	status	the untracked cache
@@ -16,20 +16,38 @@ t5000-tar-tree	91	coordinator	streaming odb reads for blobs above bigFileThresho
 t5003-archive-zip	83	upload-archive	the oracle's upload-archive deflates with system zlib, xgit with zlib-rs; matches once upload-archive serves it
 t5318-commit-graph	109	commit-graph	rev-parse and walkers do not read the commit graph, so GIT_COMMIT_GRAPH_PARANOIA has none to check
 t5319-multi-pack-index	87,96	multi-pack-index	objects that only a multi-pack-index covers
-t5500-fetch-pack	378	fetch	378 needs HTTP transport
+t5500-fetch-pack	45	multi-pack-index	the test runs oracle gc/repack which calls pack-objects --write-bitmap-index
+t5500-fetch-pack	378	remote-http	378 needs HTTP transport
+t5509-fetch-push-namespaces	2-7	coordinator	ext:: transport is not implemented
+t5510-fetch	41	coordinator	reference-transaction hook is refused when it would run
+t5510-fetch	57	bundle	bundle transport is not implemented
+t5510-fetch	202	coordinator	packwriting ignores GIT_TEST_NAME_HASH_VERSION
+t5510-fetch	207	maintenance	fetch runs auto maintenance through gc
+t5510-fetch	234,236,237	coordinator	reftable branch rename keeps HEAD; refs case conflict wording
+t5510-fetch	248	remote-http	HTTP transport is not wired into fetch
+t5514-fetch-multiple	7	maintenance	fetch runs auto maintenance through gc
+t5516-fetch-push	125	coordinator	receive-pack ignores core.worktree on denyCurrentBranch update
+t5516-fetch-push	133	coordinator	push does not emit the pack-objects path-walk trace2 region
+t5526-fetch-submodules	2-5,8,11-17,20,22-23,25-31,33-45,47,51-55	submodule	submodules are not implemented
+t5532-fetch-proxy	4	coordinator	core.gitproxy is not implemented
+t5537-fetch-shallow	3-6,8	coordinator	shallow clone from a shallow repository
+t5537-fetch-shallow	18	remote-http	HTTP transport is not wired into fetch
+t5539-fetch-http-shallow	2	coordinator	shallow clone from a shallow repository
+t5539-fetch-http-shallow	3,5,7-8	remote-http	HTTP transport is not wired into fetch
+t5549-fetch-push-http	1-3	coordinator	send-pack has no stateless-RPC transport
 t5400-send-pack	13	maintenance	receive-pack runs auto maintenance after receiving packs
 t1900-repo-info	17-19	repack	the test runs git repack -adb before repo info
 t6115-rev-list-du	1,11	repack	the test runs git repack -adb before rev-list --disk-usage
 t3500-cherry	5	coordinator	upstream cherry prefetches through a spawned `git fetch` child and the test asserts its trace2 child_start event; xgit prefetches in-process
-t5616-partial-clone	15,17,20,23,35-36,45,49	fetch	fetching missing objects from the promisor remote
-t5702-protocol-v2	37-89	fetch	fetching missing objects from the promisor remote
+t5616-partial-clone	15,17,20,23,35-36,45,49	coordinator	lazy fetch of a promised object from the promisor remote (odb)
+t5702-protocol-v2	37-89	coordinator	lazy fetch of a promised object from the promisor remote (odb)
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58	status	the untracked cache
 t6135-pathspec-with-attrs	3,7-20,30-35	coordinator	pathspec :(attr:...) magic is not implemented
 t4216-log-bloom	131	coordinator	pathspec :(attr:...) magic is not implemented
 t7425-submodule-gitdir-path-extension	7,9	submodule--helper	extensions.submodulePathConfig
 t7519-status-fsmonitor	1-2,6-10,12-13,29-34,36	fsmonitor--daemon	the file system monitor extension of the index
 t7527-builtin-fsmonitor	1-4,7-70	fsmonitor--daemon	the file system monitor
-t7810-grep	265	fetch	lazy fetch of a promised blob from the promisor remote
-t7814-grep-recurse-submodules	33	fetch	lazy fetch of a promised blob from the promisor remote
+t7810-grep	265	coordinator	lazy fetch of a promised object from the promisor remote (odb)
+t7814-grep-recurse-submodules	33	coordinator	lazy fetch of a promised object from the promisor remote (odb)
 t7528-signed-commit-ssh	1,4	verify-tag	signing, in module gpg
 t9210-scalar	7	fsmonitor--daemon	the file system monitor
