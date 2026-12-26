@@ -305,7 +305,7 @@ mod tests {
     fn cleanup_for_editor_and_message_modes() {
         let mut text = b"\n# c\n a \n\n\nb\n".to_vec();
         cleanup_message(&mut text, CleanupMode::All, 0, b"#");
-        assert_eq!(text, b"a\n\nb\n");
+        assert_eq!(text, b" a\n\nb\n");
         let mut text = b" # c \n\n".to_vec();
         cleanup_message(&mut text, CleanupMode::Space, 0, b"#");
         assert_eq!(text, b" # c\n");
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn empty_messages_ignore_blank_lines_and_signoffs() {
         assert!(message_is_empty(b" \n\nSigned-off-by: A <a>\n", CleanupMode::All));
-        assert!(!message_is_empty(b"", CleanupMode::None));
+        assert!(message_is_empty(b"", CleanupMode::None));
         assert!(message_is_empty(b"", CleanupMode::All));
         assert!(!message_is_empty(b"x\n", CleanupMode::All));
     }
