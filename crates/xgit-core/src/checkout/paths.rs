@@ -34,7 +34,6 @@ struct Selected {
     position: usize,
     path: Vec<u8>,
     stage: Stage,
-    mode: Mode,
     remove: bool,
 }
 
@@ -133,7 +132,6 @@ fn collect_marks(
                 position,
                 path: entry.path.clone(),
                 stage: entry.stage,
-                mode: entry.mode,
                 remove,
             });
         }
@@ -338,7 +336,7 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
             session.write_err(&text);
         }
     } else {
-        remove_marks(session, &mut index, &marks)?;
+        remove_marks(&mut index, &marks)?;
     }
     let checkout_index = if options.checkout_worktree != 0 && options.checkout_index == 0 && options.source_tree.is_none() {
         true
@@ -361,19 +359,11 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
     Ok(if hook != 0 { 1 } else { 0 })
 }
 
-fn remove_marks(session: &mut Session<'_, '_>, index: &mut Index, marks: &Marks) -> Result<()> {
-    let mut removed = Vec::new();
+fn remove_marks(index: &mut Index, marks: &Marks) -> Result<()> {
     for selected in &marks.selected {
         if selected.remove {
-            unlink_entry(session.repository, &selected.path, selected.mode)?;
-            removed.push(selected.path.clone());
+            index.remove(&selected.path)?;
         }
-    }
-    if !removed.is_empty() {
-        for path in &removed {
-            index.remove(path)?;
-        }
-        remove_scheduled_dirs(session.repository, &removed);
     }
     Ok(())
 }
@@ -494,7 +484,66 @@ pub(super) fn read_blob_mm(session: &Session<'_, '_>, oid: &Oid) -> Result<Vec<u
     }
 }
 
-fn conflict_style(options: &Options, config: &crate::config::Config) -> ConflictStyle {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Driver {
+    Text,
+    Binary,
+    Union,
+}
+
+/// Upstream `ll_merge` driver selection: the `merge` attribute, and `conflict-marker-size`.
+fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Driver, usize)> {
+    use crate::attributes::{Attributes, Sources, Value as AttrValue};
+    let attributes = Attributes::load(
+        session.environment,
+        &session.repository.config,
+        session.repository.work_tree.as_deref(),
+        Some(session.repository.common_dir.as_path()),
+    )?;
+    let sources = Sources {
+        repository: Some(session.repository),
+        odb: Some(session.odb),
+        index: None,
+    };
+    let (values, warnings) = attributes.get_with_warnings(sources, path)?;
+    for warning in warnings {
+        session.odb.notices().warning(warning);
+    }
+    let driver = match values.get(b"merge".as_slice()) {
+        None | Some(AttrValue::True) | Some(AttrValue::Unset) => Driver::Text,
+        Some(AttrValue::False) => Driver::Binary,
+        Some(AttrValue::Value(name)) => match name.as_slice() {
+            b"text" => Driver::Text,
+            b"binary" => Driver::Binary,
+            b"union" => Driver::Union,
+            other => {
+                let name = String::from_utf8_lossy(other);
+                let key = format!("merge.{name}.driver");
+                if session.repository.config.get(&key).is_some() {
+                    return Err(Error::unsupported(format!("merge driver '{name}'")));
+                }
+                Driver::Text
+            }
+        },
+    };
+    let mut marker_size = crate::xmerge::DEFAULT_CONFLICT_MARKER_SIZE;
+    if let Some(AttrValue::Value(value)) = values.get(b"conflict-marker-size".as_slice()) {
+        let parsed = std::str::from_utf8(value).ok().and_then(|text| text.parse::<i64>().ok());
+        match parsed {
+            Some(size) if size > 0 => marker_size = size as usize,
+            Some(_) => {}
+            None => {
+                let mut text = b"invalid marker-size '".to_vec();
+                text.extend_from_slice(value);
+                text.extend_from_slice(b"', expecting an integer");
+                session.odb.notices().warning(text);
+            }
+        }
+    }
+    Ok((driver, marker_size))
+}
+
+pub(super) fn conflict_style(options: &Options, config: &crate::config::Config) -> ConflictStyle {
     if let Some(style) = options.conflict_style_name {
         return style;
     }
@@ -541,13 +590,36 @@ fn checkout_merged(
     let ours = read_blob_mm(session, &ours_entry.oid)?;
     let theirs = read_blob_mm(session, &theirs_entry.oid)?;
     let style = conflict_style(options, &session.repository.config);
-    let params = MergeParams { style, ..MergeParams::new(b"base", b"ours", b"theirs") };
-    let result = crate::xmerge::merge(&ancestor, &ours, &theirs, &params);
-    if result.conflicts > 0 && ours == theirs {
-        // identical sides never conflict
+    let labels = super::merge_labels(session.repository);
+    let (driver, marker_size) = merge_driver(session, &path)?;
+    let (data, binary_conflict) = match driver {
+        Driver::Binary => {
+            if ours == theirs {
+                (ours.clone(), false)
+            } else {
+                (ours.clone(), true)
+            }
+        }
+        Driver::Union | Driver::Text => {
+            let favor = if driver == Driver::Union { crate::xmerge::Favor::Union } else { crate::xmerge::Favor::None };
+            let params = MergeParams {
+                style,
+                favor,
+                marker_size,
+                ..MergeParams::new(&labels[0], &labels[1], &labels[2])
+            };
+            let result = crate::xmerge::merge(&ancestor, &ours, &theirs, &params);
+            (result.data, false)
+        }
+    };
+    if binary_conflict {
+        let mut text = b"Cannot merge binary files: ".to_vec();
+        text.extend_from_slice(&path);
+        text.extend_from_slice(b" (ours vs. theirs)");
+        session.warning_line(&text);
     }
     let writer = loose::Writer::open(session.odb, &session.repository.config, session.environment)?;
-    let oid = writer.write(ObjectKind::Blob, &result.data, || {
+    let oid = writer.write(ObjectKind::Blob, &data, || {
         Error::Fatal(message([&"Unable to add merge result for '" as _, &path as _, &"'" as _]))
     })?;
     let mut transient = Entry::new(path.clone(), Stage::Merged, ours_entry.mode, oid);
