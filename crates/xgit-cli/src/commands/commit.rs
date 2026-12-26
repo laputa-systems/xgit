@@ -2613,7 +2613,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 &context.environment,
                 &refs,
                 &odb,
-                &writer,
+                &directory,
                 &head.oid,
                 &new_oid,
             )?;

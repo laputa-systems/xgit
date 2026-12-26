@@ -525,7 +525,7 @@ crates/xgit-core/src/trailer/parse.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/process.rs	git	trailer.c sequencer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/lists.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/tests.rs	git	trailer.c	GPL-2.0-only
-crates/xgit-core/src/commit/notes.rs	git	notes-utils.c notes.c sequencer.c	GPL-2.0-only
+crates/xgit-core/src/commit/notes.rs	git	sequencer.c	GPL-2.0-only
 crates/xgit-core/src/checkout.rs	git	builtin/checkout.c checkout.c	GPL-2.0-only
 crates/xgit-core/src/checkout/switch.rs	git	builtin/checkout.c checkout.c	GPL-2.0-only
 crates/xgit-core/src/checkout/paths.rs	git	builtin/checkout.c	GPL-2.0-only
