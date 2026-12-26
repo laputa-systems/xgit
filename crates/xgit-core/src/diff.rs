@@ -4,10 +4,12 @@
 mod check;
 pub mod combine;
 mod format;
+mod moved;
 pub mod options;
 pub mod pairs;
 pub(crate) mod patch;
 mod stat;
+mod submodule;
 mod tree;
 mod whitespace;
 
@@ -24,6 +26,7 @@ use crate::tree::Mode;
 use crate::{Error, Result};
 
 pub use format::{Formatting, Output};
+pub use moved::ColorMoved;
 pub use tree::diff_trees;
 
 /// Stat formats that combined diffs always compute against the first parent.
@@ -153,6 +156,17 @@ pub const SLOT_NEW: usize = 4;
 pub const SLOT_COMMIT: usize = 5;
 pub const SLOT_WHITESPACE: usize = 6;
 pub const SLOT_FUNCINFO: usize = 7;
+pub const SLOT_OLD_MOVED: usize = 8;
+pub const SLOT_OLD_MOVED_ALT: usize = 9;
+pub const SLOT_OLD_MOVED_DIM: usize = 10;
+pub const SLOT_OLD_MOVED_ALT_DIM: usize = 11;
+pub const SLOT_NEW_MOVED: usize = 12;
+pub const SLOT_NEW_MOVED_ALT: usize = 13;
+pub const SLOT_NEW_MOVED_DIM: usize = 14;
+pub const SLOT_NEW_MOVED_ALT_DIM: usize = 15;
+
+/// One color setting per slot, matching upstream `diff_colors`.
+pub const COLOR_SLOTS: usize = 16;
 
 /// Which kinds of hunk lines get whitespace errors highlighted. Upstream `WSEH_*`.
 pub const WSEH_NEW: u32 = 1 << 16;
@@ -162,7 +176,7 @@ pub const WSEH_ALL: u32 = WSEH_NEW | WSEH_CONTEXT | WSEH_OLD;
 
 pub const GIT_COLOR_RESET: &[u8] = b"\x1b[m";
 
-fn default_colors() -> [Vec<u8>; 8] {
+fn default_colors() -> [Vec<u8>; COLOR_SLOTS] {
     [
         Vec::new(),
         b"\x1b[1m".to_vec(),
@@ -172,12 +186,37 @@ fn default_colors() -> [Vec<u8>; 8] {
         b"\x1b[33m".to_vec(),
         b"\x1b[41m".to_vec(),
         Vec::new(),
+        b"\x1b[1;35m".to_vec(),
+        b"\x1b[1;34m".to_vec(),
+        b"\x1b[2m".to_vec(),
+        b"\x1b[2;3m".to_vec(),
+        b"\x1b[1;36m".to_vec(),
+        b"\x1b[1;33m".to_vec(),
+        b"\x1b[2m".to_vec(),
+        b"\x1b[2;3m".to_vec(),
     ]
 }
 
 /// The config name of a diff color slot. Upstream `color_diff_slots`.
 fn color_slot(name: &[u8]) -> Option<usize> {
-    let names: [&[u8]; 8] = [b"context", b"meta", b"frag", b"old", b"new", b"commit", b"whitespace", b"func"];
+    let names: [&[u8]; 16] = [
+        b"context",
+        b"meta",
+        b"frag",
+        b"old",
+        b"new",
+        b"commit",
+        b"whitespace",
+        b"func",
+        b"oldMoved",
+        b"oldMovedAlternative",
+        b"oldMovedDimmed",
+        b"oldMovedAlternativeDimmed",
+        b"newMoved",
+        b"newMovedAlternative",
+        b"newMovedDimmed",
+        b"newMovedAlternativeDimmed",
+    ];
     if name.eq_ignore_ascii_case(b"plain") {
         return Some(SLOT_CONTEXT);
     }
@@ -262,9 +301,15 @@ pub struct Options {
     /// `-I`: changes whose every line matches one of these regexes are ignored.
     pub ignore_regex: Vec<crate::regex::Regex>,
     /// The colors of each slot when `color` is set. Upstream `diff_colors`.
-    pub colors: [Vec<u8>; 8],
+    pub colors: [Vec<u8>; COLOR_SLOTS],
     /// `--output-indicator-new`, `-old` and `-context`.
     pub output_indicators: [u8; 3],
+    /// `--color-moved`: which moved-line highlighting, if any.
+    pub color_moved: ColorMoved,
+    /// `--color-moved-ws`: whitespace comparison flags and indentation handling.
+    pub color_moved_ws: u32,
+    /// Records hunk lines during a patch flush so `--color-moved` can color them.
+    pub moved_state: Option<MovedCollector>,
     /// `--word-diff`: which word-diff style, if any.
     pub word_diff: WordDiff,
     /// `--word-diff-regex` or `--color-words=<regex>`.
@@ -300,7 +345,13 @@ pub struct Options {
     pub runtime: Option<std::rc::Rc<Runtime>>,
     /// Warnings the configuration produced, for the caller to print once.
     pub pending_warnings: Vec<Vec<u8>>,
+    /// Errors the configuration produced, for the caller to print before the fatal line.
+    pub pending_errors: Vec<Vec<u8>>,
 }
+
+/// The collector `--color-moved` uses while one patch flush emits its lines.
+#[derive(Clone, Debug, Default)]
+pub struct MovedCollector(pub(crate) std::rc::Rc<std::cell::RefCell<moved::MovedState>>);
 
 /// What `--word-diff` shows. Upstream `enum diff_words_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,6 +457,9 @@ impl Default for Options {
             ignore_regex: Vec::new(),
             colors: default_colors(),
             output_indicators: [b'+', b'-', b' '],
+            color_moved: ColorMoved::No,
+            color_moved_ws: 0,
+            moved_state: None,
             word_diff: WordDiff::None,
             word_regex: None,
             word_regex_config: None,
@@ -428,6 +482,7 @@ impl Default for Options {
             content_oids: std::collections::HashMap::new(),
             runtime: None,
             pending_warnings: Vec::new(),
+            pending_errors: Vec::new(),
         }
     }
 }
@@ -506,6 +561,50 @@ impl Options {
     pub fn read_config(&mut self, config: &Config, environment: &Environment) -> Result<()> {
         let _ = (config, environment);
         self.detect_rename = 1;
+        if let Some(entry) = config.get("diff.colormoved") {
+            let value = entry.string()?.to_vec();
+            match moved::parse_color_moved(&value) {
+                Some(value) => self.color_moved = value,
+                None => {
+                    self.pending_errors.push(moved::COLOR_MOVED_ERROR.to_vec());
+                    return Err(Error::Fatal(entry.refusal()));
+                }
+            }
+        }
+        if let Some(entry) = config.get("diff.colormovedws") {
+            let value = entry.string()?.to_vec();
+            match moved::parse_color_moved_ws(&value) {
+                Some(value) => self.color_moved_ws = value,
+                None => {
+                    self.pending_errors.push(moved::color_moved_ws_error(&value));
+                    return Err(Error::Fatal(entry.refusal()));
+                }
+            }
+        }
+        if let Some(entry) = config.get("diff.submodule") {
+            let value = entry.string()?.to_vec();
+            match value.as_slice() {
+                b"log" => {
+                    self.submodule_log = true;
+                    self.submodule_diff = false;
+                }
+                b"short" => {
+                    self.submodule_log = false;
+                    self.submodule_diff = false;
+                }
+                b"diff" => {
+                    self.submodule_log = false;
+                    self.submodule_diff = true;
+                }
+                other => {
+                    let mut warning =
+                        b"Unknown value for 'diff.submodule' config variable: '".to_vec();
+                    warning.extend_from_slice(other);
+                    warning.push(b'\'');
+                    self.pending_warnings.push(warning);
+                }
+            }
+        }
         if let Some(entry) = config.get("diff.ignoresubmodules") {
             let value = entry.string()?.to_vec();
             crate::diff::options::handle_ignore_submodules_arg(self, &value)?;
@@ -631,6 +730,16 @@ impl Options {
             }
         }
         Ok(())
+    }
+
+    /// Prints what reading the configuration recorded, in order.
+    pub fn report_pending(&mut self, notices: &crate::odb::Notices) {
+        for warning in self.pending_warnings.drain(..) {
+            notices.warning(warning);
+        }
+        for error in self.pending_errors.drain(..) {
+            notices.error(error);
+        }
     }
 
     /// Upstream `diff_set_mnemonic_prefix`: the caller's prefixes apply only when nothing chose
@@ -843,15 +952,34 @@ pub fn flush(
                 out.push(options.line_termination);
             }
             options.diff_path_total = pairs.len();
+            let tracked = options.color_moved != ColorMoved::No && options.want_color();
+            if tracked {
+                options.moved_state = Some(MovedCollector(std::rc::Rc::new(
+                    std::cell::RefCell::new(moved::MovedState::default()),
+                )));
+            }
             let mut any = false;
+            let mut outcome: Result<()> = Ok(());
             for pair in pairs {
                 if pair.status == STATUS_UNKNOWN {
                     continue;
                 }
-                if patch::process_pair(options, pair, env, out)? {
-                    any = true;
+                if tracked {
+                    patch::record_other(options);
+                }
+                match patch::process_pair(options, pair, env, out) {
+                    Ok(changed) => any = any || changed,
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
                 }
             }
+            if let Some(state) = options.moved_state.take() {
+                let borrowed = state.0.borrow();
+                moved::apply(options, &borrowed, out);
+            }
+            outcome?;
             if any {
                 options.found_changes = true;
             }

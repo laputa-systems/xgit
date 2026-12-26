@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::commit_object::Commit;
 use crate::diff::{self, FilePair, DIFF_FORMAT_NO_OUTPUT, STATUS_ADDED, STATUS_DELETED, STATUS_MODIFIED};
@@ -200,6 +200,18 @@ fn worktree_path(notes: &Notes<'_>) -> PathBuf {
     notes.repository.git_dir.join(NOTES_MERGE_WORKTREE)
 }
 
+fn display_git_path(git_dir: &Path, name: &str) -> PathBuf {
+    if git_dir == Path::new(".") {
+        PathBuf::from(name)
+    } else {
+        git_dir.join(name)
+    }
+}
+
+pub fn merge_worktree_display(notes: &Notes<'_>) -> PathBuf {
+    display_git_path(&notes.repository.setup.git_dir, NOTES_MERGE_WORKTREE)
+}
+
 fn is_empty_dir(path: &std::path::Path) -> bool {
     match fs::read_dir(path) {
         Ok(mut entries) => entries.next().is_none(),
@@ -211,7 +223,7 @@ fn check_merge_worktree(notes: &Notes<'_>, options: &mut MergeOptions) -> Result
     let path = worktree_path(notes);
     if !options.has_worktree {
         if path.exists() && !is_empty_dir(&path) {
-            let marker = notes.repository.git_dir.join("NOTES_MERGE_*");
+            let marker = display_git_path(&notes.repository.setup.git_dir, "NOTES_MERGE_*");
             let mut text = b"You have not concluded your previous notes merge (".to_vec();
             text.extend_from_slice(marker.as_os_str().as_bytes());
             text.extend_from_slice(
@@ -222,10 +234,11 @@ fn check_merge_worktree(notes: &Notes<'_>, options: &mut MergeOptions) -> Result
         fs::create_dir_all(&path).map_err(|error| Error::io("unable to create directory", &path, &error))?;
         options.has_worktree = true;
     } else if !path.exists() {
-        return Err(Error::fatal(format!(
-            "missing '{}'. This should not happen",
-            String::from_utf8_lossy(path.as_os_str().as_bytes())
-        )));
+        let display = display_git_path(&notes.repository.setup.git_dir, NOTES_MERGE_WORKTREE);
+        let mut text = b"missing '".to_vec();
+        text.extend_from_slice(display.as_os_str().as_bytes());
+        text.extend_from_slice(b"'. This should not happen");
+        return Err(Error::fatal(text));
     }
     Ok(path)
 }
@@ -626,12 +639,8 @@ fn short_oid(oid: &Oid) -> String {
     text[..text.len().min(7)].to_owned()
 }
 
-fn remove_dir_contents(path: &std::path::Path) -> Result<()> {
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(Error::io("could not open", path, &error)),
-    };
+fn remove_dir_contents(path: &Path) -> Result<()> {
+    let entries = fs::read_dir(path).map_err(|error| Error::io("could not open", path, &error))?;
     for entry in entries {
         let entry = entry.map_err(|error| Error::io("could not read", path, &error))?;
         let child = entry.path();
@@ -645,7 +654,7 @@ fn remove_dir_contents(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-pub fn merge_abort(notes: &Notes<'_>) -> Result<()> {
+pub fn merge_abort(notes: &Notes<'_>, verbosity: i32, out: &mut Vec<u8>) -> Result<()> {
     use crate::refs::{LogPolicy, NewValue, RefUpdate, SymbolicPolicy, UpdateContext};
     let context = UpdateContext { repository: notes.repository, environment: notes.environment, odb: notes.odb };
     for (name, symbolic) in [
@@ -667,9 +676,14 @@ pub fn merge_abort(notes: &Notes<'_>) -> Result<()> {
             ))
         })?;
     }
+    if verbosity >= 3 {
+        let display = merge_worktree_display(notes);
+        out.extend_from_slice(b"Removing notes merge worktree at ");
+        out.extend_from_slice(display.as_os_str().as_bytes());
+        out.extend_from_slice(b"/*\n");
+    }
     let path = worktree_path(notes);
-    remove_dir_contents(&path)?;
-    Ok(())
+    remove_dir_contents(&path).map_err(|_| Error::failed(b"failed to remove 'git notes merge' worktree"))
 }
 
 fn subject_of(message: &[u8]) -> Vec<u8> {
@@ -708,9 +722,10 @@ pub fn merge_commit(notes: &Notes<'_>, verbosity: i32, out: &mut Vec<u8>) -> Res
         0,
     )?;
     let path = worktree_path(notes);
+    let display = display_git_path(&notes.repository.setup.git_dir, NOTES_MERGE_WORKTREE);
     if verbosity >= 3 {
         out.extend_from_slice(b"Committing notes in notes merge worktree at ");
-        out.extend_from_slice(path.as_os_str().as_bytes());
+        out.extend_from_slice(display.as_os_str().as_bytes());
         out.push(b'\n');
     }
     if partial.message.is_empty() {
@@ -718,7 +733,7 @@ pub fn merge_commit(notes: &Notes<'_>, verbosity: i32, out: &mut Vec<u8>) -> Res
     }
     let entries = fs::read_dir(&path).map_err(|error| {
         let mut text = b"could not open ".to_vec();
-        text.extend_from_slice(path.as_os_str().as_bytes());
+        text.extend_from_slice(display.as_os_str().as_bytes());
         text.extend_from_slice(b": ");
         text.extend_from_slice(crate::error::errno_text(&error).as_bytes());
         Error::Fatal(text)
@@ -731,24 +746,33 @@ pub fn merge_commit(notes: &Notes<'_>, verbosity: i32, out: &mut Vec<u8>) -> Res
         let Some(obj_oid) = Oid::from_hex(hash, name_bytes) else {
             if verbosity >= 3 {
                 out.extend_from_slice(b"Skipping non-SHA1 entry '");
-                out.extend_from_slice(path.as_os_str().as_bytes());
+                out.extend_from_slice(display.as_os_str().as_bytes());
                 out.push(b'/');
                 out.extend_from_slice(name_bytes);
                 out.extend_from_slice(b"'\n");
             }
             continue;
         };
+        let mut shown = display.as_os_str().as_bytes().to_vec();
+        shown.push(b'/');
+        shown.extend_from_slice(name_bytes);
         let file_path = entry.path();
-        let data = fs::read(&file_path).map_err(|error| Error::io("Failed to stat", &file_path, &error))?;
+        let data = fs::read(&file_path).map_err(|error| {
+            let mut text = b"Failed to stat '".to_vec();
+            text.extend_from_slice(&shown);
+            text.extend_from_slice(b"': ");
+            text.extend_from_slice(crate::error::errno_text(&error).as_bytes());
+            Error::Fatal(text)
+        })?;
         let blob_oid = notes.writer.write(ObjectKind::Blob, &data, || {
             let mut text = b"Failed to write blob object from '".to_vec();
-            text.extend_from_slice(file_path.as_os_str().as_bytes());
+            text.extend_from_slice(&shown);
             text.push(b'\'');
             Error::fatal(text)
         })?;
         tree.add_note(notes, &obj_oid, &blob_oid, None).map_err(|error| {
             let mut text = b"Failed to add resolved note '".to_vec();
-            text.extend_from_slice(file_path.as_os_str().as_bytes());
+            text.extend_from_slice(&shown);
             text.extend_from_slice(b"' to notes tree: ");
             text.extend_from_slice(&error_text(&error));
             Error::fatal(text)
@@ -780,7 +804,7 @@ pub fn merge_commit(notes: &Notes<'_>, verbosity: i32, out: &mut Vec<u8>) -> Res
         message: reflog,
     };
     notes.refs.update(vec![update], &context)?;
-    merge_abort(notes)?;
+    merge_abort(notes, verbosity, out)?;
     Ok(())
 }
 
