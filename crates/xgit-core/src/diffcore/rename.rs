@@ -211,6 +211,42 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
     if state.dsts.is_empty() || state.srcs.is_empty() {
         return Ok(());
     }
+    let mut hashes: Vec<(usize, bool, Oid)> = Vec::new();
+    for src in &state.srcs {
+        let spec = &pairs[src.pair].one;
+        if !spec.oid_valid {
+            if let Ok(data) = side_bytes(options, odb, spec)
+                && let Ok(oid) = crate::object::hash_object(
+                    odb.hash(),
+                    crate::object::ObjectKind::Blob,
+                    &data,
+                )
+            {
+                hashes.push((src.pair, true, oid));
+            }
+        }
+    }
+    for dst in &state.dsts {
+        let spec = &pairs[dst.pair].two;
+        if !spec.oid_valid {
+            if let Ok(data) = side_bytes(options, odb, spec)
+                && let Ok(oid) = crate::object::hash_object(
+                    odb.hash(),
+                    crate::object::ObjectKind::Blob,
+                    &data,
+                )
+            {
+                hashes.push((dst.pair, false, oid));
+            }
+        }
+    }
+    for (index, source, oid) in hashes {
+        if source {
+            pairs[index].one.oid = oid;
+        } else {
+            pairs[index].two.oid = oid;
+        }
+    }
     let has_break = pairs.iter().any(|pair| pair.broken_pair);
 
     let mut by_oid: HashMap<Oid, Vec<usize>> = HashMap::new();
