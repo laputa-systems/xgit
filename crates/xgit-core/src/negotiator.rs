@@ -300,7 +300,7 @@ impl Skipping<'_> {
     }
 
     fn push_parent(&mut self, entry: Oid, to_push: Oid) -> bool {
-        let (entry_ttl, entry_orig) = self.ttl.get(&entry).copied().unwrap_or((0, 0));
+        let (original_ttl, ttl) = self.ttl.get(&entry).copied().unwrap_or((0, 0));
         let entry_common_or_adv = self.flag(&entry) & (COMMON | ADVERTISED) != 0;
         if self.flag(&to_push) & SEEN != 0 {
             if self.flag(&to_push) & POPPED != 0 {
@@ -312,11 +312,11 @@ impl Skipping<'_> {
         if entry_common_or_adv {
             self.mark_common(to_push);
         } else {
-            let parent_ttl = self.ttl.get(&to_push).copied().unwrap_or((0, 0));
-            let new_original = if entry_ttl != 0 { entry_orig } else { entry_orig * 3 / 2 + 1 };
-            let new_ttl = if entry_ttl != 0 { entry_ttl - 1 } else { new_original };
-            if parent_ttl.0 < new_original {
-                self.ttl.insert(to_push, (new_original, new_ttl));
+            let (parent_original_ttl, _) = self.ttl.get(&to_push).copied().unwrap_or((0, 0));
+            let new_original_ttl = if ttl != 0 { original_ttl } else { original_ttl * 3 / 2 + 1 };
+            let new_ttl = if ttl != 0 { ttl - 1 } else { new_original_ttl };
+            if parent_original_ttl < new_original_ttl {
+                self.ttl.insert(to_push, (new_original_ttl, new_ttl));
             }
         }
         true
