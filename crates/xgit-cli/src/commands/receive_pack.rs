@@ -89,10 +89,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(SYNTAX.misuse(Some(b"you must specify a directory")));
     }
     trace::packet_trace_identity("receive-pack");
-    let environment = context.environment.clone();
+    let mut open_environment = context.environment.clone();
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE"] {
+        open_environment.remove(name);
+    }
     let path = parsed.arguments[0].as_bytes().to_vec();
-    let repository = open_repository(&environment, &path)?;
+    let repository = open_repository(&open_environment, &path)?;
     let directory = repository.git_dir.clone();
+    let mut environment = context.environment.clone();
+    environment.set("GIT_DIR", ".");
+    context.change_directory(&directory)?;
     let input = pinned_input()?;
     let mut stderr = io::stderr().lock();
     let out = &mut *context.out;
