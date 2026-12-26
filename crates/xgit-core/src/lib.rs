@@ -46,6 +46,7 @@ pub mod lockfile;
 pub mod loose;
 pub mod mailinfo;
 pub mod mailmap;
+pub mod merge_strategies;
 pub mod name_rev;
 pub mod negotiator;
 pub mod number;
