@@ -50,10 +50,9 @@ pub fn audit(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, 
 pub fn problems(layout: &Layout, tables: &Tables, units: &[String]) -> Result<Vec<String>, String> {
     let root = &layout.worktree;
     let mut problems = Vec::new();
-    let lock = std::fs::read_to_string(root.join("Cargo.lock")).map_err(|e| format!("Cargo.lock: {e}"))?;
-    for name in lock.lines().filter_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"')) {
+    for name in active_dependencies(root)? {
         let family = |family: &&str| name.strip_prefix(*family).is_some_and(|r| r.is_empty() || r.starts_with('-'));
-        if FORBIDDEN_CRATES.contains(&name) || FORBIDDEN_FAMILIES.iter().any(family) {
+        if FORBIDDEN_CRATES.contains(&name.as_str()) || FORBIDDEN_FAMILIES.iter().any(family) {
             problems.push(format!("Cargo.lock: {name} is not an allowed dependency"));
         }
     }
@@ -215,6 +214,32 @@ fn conventional(subject: &str) -> bool {
         && subject.chars().count() <= SUBJECT_LIMIT
         && !text.ends_with('.')
         && text.starts_with(|c: char| !c.is_uppercase() && !c.is_whitespace())
+}
+
+/// Every package the workspace's normal, build and dev dependency graphs actually enable. The lock
+/// also lists optional dependencies no feature turns on (rustls names ring and aws-lc-rs), so the
+/// lock's names alone cannot tell an unused option from a linked crate.
+fn active_dependencies(root: &Path) -> Result<BTreeSet<String>, String> {
+    let cargo = option_env!("CARGO").unwrap_or("cargo");
+    let run = |program: &str| {
+        Command::new(program)
+            .current_dir(root)
+            .args(["tree", "--offline", "--workspace", "--all-features", "-e", "normal,build,dev", "--prefix", "none", "--format", "{p}"])
+            .output()
+    };
+    let output = match run("cargo") {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => run(cargo),
+        other => other,
+    }
+    .map_err(|e| format!("cargo tree: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("cargo tree: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Output lines; an exit status of 1 with no output is an empty answer, as from `grep`.
