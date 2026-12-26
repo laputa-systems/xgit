@@ -35,6 +35,7 @@ pub struct AddOptions {
     pub checkout: bool,
     pub orphan: bool,
     pub relative_paths: bool,
+    pub cow: bool,
     pub keep_locked: Option<Vec<u8>>,
 }
 
@@ -826,6 +827,7 @@ fn checkout_reset_hard(
     path: &[u8],
     out: &mut dyn std::io::Write,
     quiet: bool,
+    cow: bool,
 ) -> Result<()> {
     let path_obj = Path::new(OsStr::from_bytes(path));
     let path_abs = super::fs::real_path_die(path_obj, false)?;
@@ -871,6 +873,7 @@ fn checkout_reset_hard(
     let saved_dir = std::env::current_dir()
         .map_err(|error| Error::io("cannot determine current directory", &path_abs, &error))?;
     std::env::set_current_dir(&path_abs).map_err(|error| Error::io("cannot change to", &path_abs, &error))?;
+    let worktree_cow_commit = if cow && commit.is_some() && index.entries().is_empty() { commit } else { None };
     let outcome = (|| -> Result<()> {
         let settings = crate::index::Settings::from_config(&wt_repo.config)?;
         let unpack_options = crate::unpack_trees::UnpackOptions {
@@ -883,6 +886,7 @@ fn checkout_reset_hard(
             kind: crate::unpack_trees::Merge::OneWay,
             head_idx: 1,
             recurse_submodules: false,
+            worktree_cow_commit,
             ..crate::unpack_trees::UnpackOptions::default()
         };
         crate::unpack_trees::unpack_trees(&wt_repo, &shadow_env, odb, &mut index, &[tree], &unpack_options, &settings)?;
@@ -1071,6 +1075,17 @@ fn add_worktree(
     };
     super::ops::write_locked_file(repository, &locked_path, &locked_content)?;
 
+    if options.cow {
+        let path_obj = Path::new(OsStr::from_bytes(path));
+        if let Err(error) = create_leading(path_obj, repository) {
+            return Err(Error::io("could not create new CoW worktree destination", path_obj, &error));
+        }
+        if let Err(error) = fs::create_dir(path_obj) {
+            return Err(Error::io("could not create new CoW worktree destination", path_obj, &error));
+        }
+        junk.work_tree = Some(path_obj.to_path_buf());
+    }
+
     let mut dotgit_bytes = path.to_vec();
     dotgit_bytes.extend_from_slice(b"/.git");
     let dotgit_path = path_from(&dotgit_bytes);
@@ -1116,7 +1131,23 @@ fn add_worktree(
     copy_filtered_worktree_config(workspace, &wt_git_dir, err)?;
 
     if options.checkout {
-        checkout_reset_hard(workspace, path, out, options.quiet)?;
+        let mut cow = options.cow && !options.orphan;
+        if cow
+            && ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"]
+                .iter()
+                .any(|name| workspace.environment.get(name).is_some())
+        {
+            if crate::trace2::enabled() {
+                crate::trace2::data_integer(
+                    "worktree-cow",
+                    Some(crate::trace2::RepositoryId::of(repository)),
+                    "compatibility_fallback",
+                    1,
+                );
+            }
+            cow = false;
+        }
+        checkout_reset_hard(workspace, path, out, options.quiet, cow)?;
     }
     junk.active = false;
     if options.keep_locked.is_none() {

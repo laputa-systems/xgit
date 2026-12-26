@@ -481,6 +481,7 @@ impl Inner<'_> {
             kind: Merge::TwoWay,
             super_prefix: None,
             recurse_submodules: false,
+            worktree_cow_commit: None,
         };
         unpack_trees::unpack_trees(
             repository,

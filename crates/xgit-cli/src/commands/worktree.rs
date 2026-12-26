@@ -333,6 +333,7 @@ fn add(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         checkout: true,
         orphan: false,
         relative_paths: repository.config.flag("worktree.userelativepaths")?.unwrap_or(false),
+        cow: repository.config.flag("worktree.cow")?.unwrap_or(false),
         keep_locked: None,
     };
     let mut new_branch: Option<Vec<u8>> = None;
@@ -380,10 +381,7 @@ fn add(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
             AddId::GuessRemote => guess_remote = on,
             AddId::RelativePaths => options.relative_paths = on,
-            AddId::Cow if on => {
-                let _ = xgit_core::cow::clone_worktree(std::path::Path::new(""), std::path::Path::new(""))?;
-            }
-            AddId::Cow => {}
+            AddId::Cow => options.cow = on,
         }
     }
     let path = parsed_add.arguments[0].as_bytes().to_vec();

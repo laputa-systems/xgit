@@ -1,10 +1,11 @@
 //! What only the C library can answer on every platform: the account database, name
-//! resolution, the local time zone, character encodings, page writeback and process ancestry.
+//! resolution, the local time zone, character encodings, page writeback, process ancestry and
+//! the APFS and XFS filesystem calls that have no safe wrapper.
 //! The one module with `unsafe` code; each block is a single call whose inputs and outputs are
 //! owned here.
 #![expect(
     unsafe_code,
-    reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime, mktime, iconv, sync_file_range, getppid and proc_pidinfo have no safe equivalent"
+    reason = "getpwuid_r, getpwnam_r, getaddrinfo, localtime_r, strftime, mktime, iconv, sync_file_range, getppid, proc_pidinfo, umask, clonefile, renameatx_np, lchflags, lstat, open and the ACL calls have no safe equivalent"
 )]
 
 use std::ffi::{CStr, CString};
@@ -416,6 +417,114 @@ impl Drop for Iconv {
         // SAFETY: the descriptor came from `iconv_open` and is closed once.
         unsafe { iconv_close(self.0) };
     }
+}
+
+/// The process umask, read without changing it for any caller that runs afterwards.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn umask() -> u32 {
+    // SAFETY: umask has no preconditions; the mask is restored immediately.
+    let mask = unsafe { libc::umask(0) } as u32;
+    // SAFETY: as above.
+    unsafe { libc::umask(mask as libc::mode_t) };
+    mask
+}
+
+#[cfg(target_os = "macos")]
+fn cow_path(path: &std::path::Path) -> io::Result<CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+/// The APFS `clonefile` flags of macOS `sys/clonefile.h`.
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW: u32 = 0x0001;
+#[cfg(target_os = "macos")]
+const CLONE_NOOWNERCOPY: u32 = 0x0002;
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW_ANY: u32 = 0x0008;
+
+/// Clones one file or directory with APFS extent sharing.
+#[cfg(target_os = "macos")]
+pub(crate) fn clonefile_apfs(source: &std::path::Path, destination: &std::path::Path) -> io::Result<()> {
+    let source = cow_path(source)?;
+    let destination = cow_path(destination)?;
+    // SAFETY: both paths are NUL-terminated and valid for the call.
+    let result = unsafe {
+        libc::clonefile(source.as_ptr(), destination.as_ptr(), CLONE_NOFOLLOW | CLONE_NOFOLLOW_ANY | CLONE_NOOWNERCOPY)
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Moves `source` to `destination` and fails if `destination` exists.
+#[cfg(target_os = "macos")]
+pub(crate) fn renameatx_excl(source: &std::path::Path, destination: &std::path::Path) -> io::Result<()> {
+    let source = cow_path(source)?;
+    let destination = cow_path(destination)?;
+    // SAFETY: both paths are NUL-terminated and valid for the call.
+    let result = unsafe {
+        libc::renameatx_np(libc::AT_FDCWD, source.as_ptr(), libc::AT_FDCWD, destination.as_ptr(), libc::RENAME_EXCL)
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// The BSD flags of a path, without following a symlink.
+#[cfg(target_os = "macos")]
+pub(crate) fn lstat_flags(path: &std::path::Path) -> io::Result<u32> {
+    let path = cow_path(path)?;
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the path is NUL-terminated and `stat` is valid for writes.
+    let result = unsafe { libc::lstat(path.as_ptr(), stat.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: lstat succeeded and filled the whole struct.
+    Ok(unsafe { stat.assume_init() }.st_flags)
+}
+
+/// Clears the BSD flags that a clone must not inherit, as `worktree_cow_clear_flags` does.
+#[cfg(target_os = "macos")]
+pub(crate) fn clear_clone_flags(path: &std::path::Path, flags: u32) -> io::Result<()> {
+    let donor = libc::UF_NODUMP | libc::UF_IMMUTABLE | libc::UF_APPEND | libc::UF_OPAQUE | libc::UF_HIDDEN;
+    if flags & donor == 0 {
+        return Ok(());
+    }
+    let path = cow_path(path)?;
+    // SAFETY: the path is NUL-terminated and valid for the call.
+    let result = unsafe { libc::lchflags(path.as_ptr(), flags & !donor) };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Whether the directory has no extended ACL, so its clone can be installed as one tree.
+#[cfg(target_os = "macos")]
+pub(crate) fn acl_can_snapshot(path: &std::path::Path) -> bool {
+    const ACL_TYPE_EXTENDED: u32 = 0x0000_0100;
+    unsafe extern "C" {
+        fn acl_get_file(path: *const libc::c_char, acl_type: u32) -> *mut libc::c_void;
+        fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    }
+    let Ok(path) = cow_path(path) else { return false };
+    // SAFETY: the path is NUL-terminated and valid for the call.
+    let acl = unsafe { acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+    }
+    // SAFETY: `acl` came from `acl_get_file` and is freed once.
+    unsafe { acl_free(acl) };
+    false
+}
+
+/// Opens a path read-only without following any symlink in it, as `O_NOFOLLOW_ANY` does.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_nofollow_any(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd as _;
+    let path = cow_path(path)?;
+    // SAFETY: the path is NUL-terminated and valid for the call.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is an open descriptor owned by this function.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 #[cfg(test)]

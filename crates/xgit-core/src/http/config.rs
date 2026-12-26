@@ -23,6 +23,12 @@ pub enum ProactiveAuth {
     Basic,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinnedPubKey {
+    Hashes(Vec<u8>),
+    Path(PathBuf),
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub post_buffer: usize,
@@ -44,7 +50,7 @@ pub struct Settings {
     pub ssl_version: Option<Vec<u8>>,
     pub ssl_cipher_list: Option<Vec<u8>>,
     pub ssl_try: bool,
-    pub pinned_pubkey: Option<PathBuf>,
+    pub pinned_pubkey: Option<PinnedPubKey>,
     pub proactive_auth: ProactiveAuth,
     pub empty_auth: Option<bool>,
     pub retry_after: i64,
@@ -110,6 +116,18 @@ fn bool_value(entry: &Entry) -> Result<bool> {
 
 fn path_value(entry: &Entry, environment: &Environment) -> Result<Option<PathBuf>> {
     entry.path(environment)
+}
+
+fn pinned_pubkey_value(entry: &Entry, environment: &Environment) -> Result<Option<PinnedPubKey>> {
+    let value = entry.string()?;
+    let without_optional = value.strip_prefix(b":(optional)").unwrap_or(value);
+    if without_optional.starts_with(b"sha256//") {
+        if without_optional.len() != value.len() {
+            return Err(Error::fatal("malformed http.pinnedPubKey value"));
+        }
+        return Ok(Some(PinnedPubKey::Hashes(value.to_vec())));
+    }
+    Ok(path_value(entry, environment)?.map(PinnedPubKey::Path))
 }
 
 impl Settings {
@@ -204,7 +222,7 @@ impl Settings {
             b"sslversion" => self.ssl_version = Some(entry.string()?.to_vec()),
             b"sslcipherlist" => self.ssl_cipher_list = Some(entry.string()?.to_vec()),
             b"ssltry" => self.ssl_try = bool_value(entry)?,
-            b"pinnedpubkey" => self.pinned_pubkey = path_value(entry, environment)?,
+            b"pinnedpubkey" => self.pinned_pubkey = pinned_pubkey_value(entry, environment)?,
             b"proactiveauth" => {
                 let value = entry.string()?;
                 self.proactive_auth = match value {
@@ -323,4 +341,61 @@ fn warning(text: &str) {
     line.extend_from_slice(text.as_bytes());
     line.push(b'\n');
     let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment() -> Environment {
+        let mut environment = Environment::default();
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
+        environment.set("XDG_CONFIG_HOME", "/dev/null");
+        environment.set("HOME", "/home/tester");
+        environment
+    }
+
+    fn load(environment: &mut Environment) -> Result<Settings> {
+        let config = Config::load(environment, None)?;
+        Settings::load(environment, &config, b"https://example.com/repo.git")
+    }
+
+    #[test]
+    fn pinned_pubkey_accepts_hashes_and_paths() {
+        let hash = b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=";
+        let mut hashes = environment();
+        hashes.push_config(b"http.pinnedPubKey", Some(hash));
+        assert_eq!(load(&mut hashes).unwrap().pinned_pubkey, Some(PinnedPubKey::Hashes(hash.to_vec())));
+
+        let multiple = b"sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8=;sha256//ovcGeqPjtWfvLWTNF+zAT5bj1Qhr4Gtl44Xs8+sQAP0=";
+        let mut hashes = environment();
+        hashes.push_config(b"http.pinnedPubKey", Some(multiple));
+        assert_eq!(load(&mut hashes).unwrap().pinned_pubkey, Some(PinnedPubKey::Hashes(multiple.to_vec())));
+
+        let mut path = environment();
+        path.push_config(b"http.pinnedPubKey", Some(b"~/keys/pin.pem"));
+        assert_eq!(
+            load(&mut path).unwrap().pinned_pubkey,
+            Some(PinnedPubKey::Path(PathBuf::from("/home/tester/keys/pin.pem")))
+        );
+
+        let mut optional_hash = environment();
+        optional_hash.push_config(b"http.pinnedPubKey", Some(b":(optional)sha256//SExYpFMrZ5FZcOgr+mOBTxpe26FFDkDj5nJmHQz0BS8="));
+        assert!(load(&mut optional_hash).is_err());
+    }
+
+    #[test]
+    fn tls_settings_keep_paths_and_versions() {
+        let mut env = environment();
+        env.push_config(b"http.sslCAInfo", Some(b"~/ca.pem"));
+        env.push_config(b"http.sslCAPath", Some(b"/etc/ca"));
+        env.push_config(b"http.sslVersion", Some(b"tlsv1.2"));
+        env.push_config(b"http.sslVerify", Some(b"false"));
+        let settings = load(&mut env).unwrap();
+        assert_eq!(settings.ssl_ca_info, Some(PathBuf::from("/home/tester/ca.pem")));
+        assert_eq!(settings.ssl_ca_path, Some(PathBuf::from("/etc/ca")));
+        assert_eq!(settings.ssl_version.as_deref(), Some(b"tlsv1.2".as_slice()));
+        assert!(!settings.ssl_verify);
+    }
 }
