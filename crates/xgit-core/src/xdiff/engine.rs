@@ -35,8 +35,8 @@ pub(crate) struct XdfFile {
     changed: Vec<bool>,
     reference_index: Vec<usize>,
     nreff: usize,
-    dstart: isize,
-    dend: isize,
+    pub(super) dstart: isize,
+    pub(super) dend: isize,
 }
 
 impl XdfFile {
@@ -51,7 +51,7 @@ impl XdfFile {
         }
     }
 
-    fn is_changed(&self, index: isize) -> bool {
+    pub(super) fn is_changed(&self, index: isize) -> bool {
         if index < 0 || index >= self.recs.len() as isize {
             false
         } else {
@@ -59,7 +59,7 @@ impl XdfFile {
         }
     }
 
-    fn set_changed(&mut self, index: isize, value: bool) {
+    pub(super) fn set_changed(&mut self, index: isize, value: bool) {
         if index >= 0 && index < self.recs.len() as isize {
             self.changed[index as usize] = value;
         }
@@ -71,6 +71,18 @@ impl XdfFile {
 
     fn rec_match(&self, a: isize, b: isize) -> bool {
         self.recs[a as usize].class == self.recs[b as usize].class
+    }
+
+    pub(super) fn class_at(&self, index: usize) -> usize {
+        self.recs[index].class
+    }
+
+    pub(super) fn line(&self, index: usize) -> &[u8] {
+        &self.recs[index].line
+    }
+
+    pub(super) fn line_count(&self) -> usize {
+        self.recs.len()
     }
 }
 
@@ -189,6 +201,12 @@ pub(crate) fn recmatch(l1: &[u8], l2: &[u8], flags: u32) -> bool {
     let (mut i1, mut i2) = (0usize, 0usize);
     let (s1, s2) = (l1.len(), l2.len());
     if flags & XDF_IGNORE_WHITESPACE != 0 {
+        while i1 < s1 && is_xdl_space(l1[i1]) {
+            i1 += 1;
+        }
+        while i2 < s2 && is_xdl_space(l2[i2]) {
+            i2 += 1;
+        }
         while i1 < s1 && i2 < s2 {
             if l1[i1] != l2[i2] {
                 return false;
@@ -746,8 +764,79 @@ fn recs_cmp(
     }
 }
 
-fn do_diff(old: &[u8], new: &[u8], flags: u32) -> (XdfFile, XdfFile) {
+/// Upstream `xdl_fall_back_diff`: runs the classic Myers algorithm on one range of two
+/// prepared files and records its changes in them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classic_diff(
+    file1: &mut XdfFile,
+    off1: isize,
+    lim1: isize,
+    file2: &mut XdfFile,
+    off2: isize,
+    lim2: isize,
+    flags: u32,
+) {
+    let n1 = (lim1 - off1).max(0) as usize;
+    let n2 = (lim2 - off2).max(0) as usize;
+    if n1 == 0 {
+        for at in 0..n2 as isize {
+            file2.set_changed(off2 + at, true);
+        }
+        return;
+    }
+    if n2 == 0 {
+        for at in 0..n1 as isize {
+            file1.set_changed(off1 + at, true);
+        }
+        return;
+    }
+    let mut sub1 = XdfFile::new();
+    sub1.recs = file1.recs[off1 as usize..lim1 as usize].to_vec();
+    sub1.changed = vec![false; n1];
+    sub1.reference_index = (0..n1).collect();
+    sub1.nreff = n1;
+    let mut sub2 = XdfFile::new();
+    sub2.recs = file2.recs[off2 as usize..lim2 as usize].to_vec();
+    sub2.changed = vec![false; n2];
+    sub2.reference_index = (0..n2).collect();
+    sub2.nreff = n2;
+    let ndiags = (n1 + n2 + 3) as u64;
+    let mxcost = (bogosqrt(ndiags) as isize).max(XDL_MAX_COST_MIN);
+    let env = AlgoEnv { mxcost, snake_cnt: XDL_SNAKE_CNT, heur_min: XDL_HEUR_MIN_COST };
+    let mut kv = Kv::new(n1, n2);
+    recs_cmp(
+        &mut sub1,
+        0,
+        n1 as isize,
+        &mut sub2,
+        0,
+        n2 as isize,
+        &mut kv,
+        flags & XDF_NEED_MINIMAL != 0,
+        &env,
+    );
+    for at in 0..n1 as isize {
+        if sub1.is_changed(at) {
+            file1.set_changed(off1 + at, true);
+        }
+    }
+    for at in 0..n2 as isize {
+        if sub2.is_changed(at) {
+            file2.set_changed(off2 + at, true);
+        }
+    }
+}
+
+fn do_diff(old: &[u8], new: &[u8], flags: u32, anchors: &[Vec<u8>]) -> (XdfFile, XdfFile) {
     let (mut file1, mut file2) = prepare_env(old, new, flags);
+    if flags & XDF_PATIENCE_DIFF != 0 {
+        super::patience::do_patience_diff(&mut file1, &mut file2, flags, anchors);
+        return (file1, file2);
+    }
+    if flags & XDF_HISTOGRAM_DIFF != 0 {
+        super::histogram::do_histogram_diff(&mut file1, &mut file2, flags);
+        return (file1, file2);
+    }
     let n1 = file1.nreff;
     let n2 = file2.nreff;
     let ndiags = (n1 + n2 + 3) as u64;
@@ -975,6 +1064,7 @@ fn change_compact(xdf: &mut XdfFile, xdfo: &mut XdfFile, flags: u32) {
     let mut go = group_init(xdfo);
     loop {
         if g.end != g.start {
+            let g_orig = g;
             let mut groupsize_initial;
             let mut earliest_end;
             let mut end_matching_other: isize;
@@ -1049,6 +1139,20 @@ fn change_compact(xdf: &mut XdfFile, xdfo: &mut XdfFile, flags: u32) {
                     }
                 }
             }
+            if go.end != go.start
+                && flags & XDF_HISTOGRAM_DIFF != 0
+                && (g.start != g_orig.start || g.end != g_orig.end)
+            {
+                rediff_classic(
+                    xdf,
+                    xdfo,
+                    flags & !super::XDF_DIFF_ALGORITHM_MASK,
+                    g.start,
+                    g.end,
+                    go.start,
+                    go.end,
+                );
+            }
         }
         if !group_next(xdf, &mut g) {
             break;
@@ -1059,7 +1163,66 @@ fn change_compact(xdf: &mut XdfFile, xdfo: &mut XdfFile, flags: u32) {
     }
 }
 
-fn build_script(file1: &XdfFile, file2: &XdfFile, flags: u32) -> Vec<Change> {
+fn rediff_classic(
+    file1: &mut XdfFile,
+    file2: &mut XdfFile,
+    flags: u32,
+    off1: isize,
+    lim1: isize,
+    off2: isize,
+    lim2: isize,
+) {
+    let n1 = (lim1 - off1).max(0) as usize;
+    let n2 = (lim2 - off2).max(0) as usize;
+    let mut sub1 = XdfFile::new();
+    sub1.recs = file1.recs[off1 as usize..lim1 as usize].to_vec();
+    sub1.changed = vec![false; n1];
+    sub1.reference_index = (0..n1).collect();
+    sub1.nreff = n1;
+    let mut sub2 = XdfFile::new();
+    sub2.recs = file2.recs[off2 as usize..lim2 as usize].to_vec();
+    sub2.changed = vec![false; n2];
+    sub2.reference_index = (0..n2).collect();
+    sub2.nreff = n2;
+    if n1 == 0 {
+        for at in 0..n2 {
+            sub2.changed[at] = true;
+        }
+    } else if n2 == 0 {
+        for at in 0..n1 {
+            sub1.changed[at] = true;
+        }
+    } else {
+        let ndiags = (n1 + n2 + 3) as u64;
+        let mxcost = (bogosqrt(ndiags) as isize).max(XDL_MAX_COST_MIN);
+        let env = AlgoEnv { mxcost, snake_cnt: XDL_SNAKE_CNT, heur_min: XDL_HEUR_MIN_COST };
+        let mut kv = Kv::new(n1, n2);
+        recs_cmp(
+            &mut sub1,
+            0,
+            n1 as isize,
+            &mut sub2,
+            0,
+            n2 as isize,
+            &mut kv,
+            flags & XDF_NEED_MINIMAL != 0,
+            &env,
+        );
+    }
+    for at in 0..n1 {
+        file1.changed[off1 as usize + at] = sub1.changed[at];
+    }
+    for at in 0..n2 {
+        file2.changed[off2 as usize + at] = sub2.changed[at];
+    }
+}
+
+fn build_script(
+    file1: &XdfFile,
+    file2: &XdfFile,
+    flags: u32,
+    ignore_regex: &[crate::regex::Regex],
+) -> Vec<Change> {
     let mut changes = Vec::new();
     let mut i1 = file1.recs.len() as isize;
     let mut i2 = file2.recs.len() as isize;
@@ -1083,8 +1246,20 @@ fn build_script(file1: &XdfFile, file2: &XdfFile, flags: u32) -> Vec<Change> {
             let blank = |file: &XdfFile, start: usize, count: usize| {
                 (start..start + count).all(|i| super::blank_line(&file.recs[i].line, flags))
             };
-            change.ignore = blank(file1, change.i1, change.chg1)
+            change.ignore = flags & super::XDF_IGNORE_BLANK_LINES != 0
+                && blank(file1, change.i1, change.chg1)
                 && blank(file2, change.i2, change.chg2);
+            if !change.ignore && !ignore_regex.is_empty() {
+                let matches = |file: &XdfFile, start: usize, count: usize| {
+                    (start..start + count).all(|i| {
+                        ignore_regex
+                            .iter()
+                            .any(|regex| regex.is_match(&file.recs[i].line).unwrap_or(false))
+                    })
+                };
+                change.ignore = matches(file1, change.i1, change.chg1)
+                    && matches(file2, change.i2, change.chg2);
+            }
             changes.push(change);
         }
         i1 -= 1;
@@ -1094,9 +1269,15 @@ fn build_script(file1: &XdfFile, file2: &XdfFile, flags: u32) -> Vec<Change> {
     changes
 }
 
-pub(crate) fn edit_script(old: &[u8], new: &[u8], flags: u32) -> Vec<Change> {
-    let (mut file1, mut file2) = do_diff(old, new, flags);
+pub(crate) fn edit_script_ignoring(
+    old: &[u8],
+    new: &[u8],
+    flags: u32,
+    ignore_regex: &[crate::regex::Regex],
+    anchors: &[Vec<u8>],
+) -> Vec<Change> {
+    let (mut file1, mut file2) = do_diff(old, new, flags, anchors);
     change_compact(&mut file1, &mut file2, flags);
     change_compact(&mut file2, &mut file1, flags);
-    build_script(&file1, &file2, flags)
+    build_script(&file1, &file2, flags, ignore_regex)
 }

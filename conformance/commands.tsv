@@ -40,14 +40,14 @@ write-tree	C	required	update-index,mktree	cache-tree	6
 read-tree	C	required	write-tree,ls-tree	unpack-trees	4	
 checkout-index	C	required	update-index	entry,convert	0	
 checkout--worker	C	required	checkout-index	parallel-checkout	0	
-add	C	required	ls-files,diff-files	add,interactive,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-core/src/untracked_cache.rs,crates/xgit-core/src/index/entries.rs,crates/xgit-core/src/index/read.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/worktree.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/index.rs,conformance/commands.tsv	41	
+add	C	required	ls-files,diff-files	add,interactive,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-core/src/untracked_cache.rs,crates/xgit-core/src/index/entries.rs,crates/xgit-core/src/index/read.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/worktree.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/index.rs,crates/xgit-core/src/index/tests.rs,conformance/commands.tsv	41	
 stage	C	required	add	-	2	alias of add
 rm	C	required	add	rm	9	
 mv	C	required	add	mv	5	
 diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore	2	
 diff-index	E	required	diff-tree,read-tree	diff-lib	1	
 diff-files	E	required	diff-index	diff-lib	0	
-diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/,crates/xgit-core/src/regex.rs,crates/xgit-core/src/diff_lib.rs,crates/xgit-core/src/wt_status/print_long.rs	49	
+diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/,crates/xgit-core/src/regex.rs,crates/xgit-core/src/diff_lib.rs,crates/xgit-core/src/wt_status/print_long.rs,crates/xgit-core/src/regex/,crates/xgit-core/src/checkout/patch.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/receive_pack/update_worktree.rs	49	16
 diff-pairs	E	required	diff-tree	diff	0	
 patch-id	E	required	diff-tree	patch-id	0	
 apply	E	required	diff	apply	23	
