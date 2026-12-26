@@ -6,17 +6,13 @@ use std::path::Path;
 
 use crate::advice::Topic;
 use crate::branch::{self, Settings as BranchSettings, Track};
-use crate::cache_tree::{self, Answer as TreeAnswer, WriteFlags};
 use crate::error::message;
-use crate::index::{AddOptions, Entry, Index, RefreshOptions, Stage, Storage, Worktree, WritePolicy};
-use crate::loose;
-use crate::merge_ort::{self, Options as MergeOptions};
+use crate::index::{Index, RefreshOptions, Stage, Worktree, WritePolicy};
 use crate::object::ObjectKind;
 use crate::object_name;
 use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, RefUpdate, Resolution, SymbolicPolicy, Target, UpdateContext};
 use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
-use crate::xmerge::{ConflictStyle, MergeParams};
 use crate::{Error, Result};
 
 use super::{post_checkout_hook, tracking, Options, Session};
@@ -39,8 +35,12 @@ fn short_branch(full: &[u8]) -> &[u8] {
 pub fn validate_branchname(session: &mut Session<'_, '_>, name: &[u8]) -> Result<bool> {
     let checked = object_name::branch_ref(Some(session.refs), name)?;
     if !checked.is_valid {
+        let mut text = b"fatal: '".to_vec();
+        text.extend_from_slice(name);
+        text.extend_from_slice(b"' is not a valid branch name\n");
+        session.write_err(&text);
         session.advice(Topic::RefSyntax, b"See 'git help check-ref-format'");
-        return Err(Error::Fatal(message([&"'" as _, &name as _, &"' is not a valid branch name" as _])));
+        return Err(Error::Status(128));
     }
     Ok(matches!(session.refs.resolve(&checked.name)?, Resolution::Found { .. }))
 }
@@ -105,6 +105,7 @@ fn parse_remote_branch(
     session: &mut Session<'_, '_>,
     arg: &[u8],
     could_be_checkout_paths: bool,
+    command: &str,
 ) -> Result<RemoteBranch> {
     let result = tracking::unique_tracking_name(session, arg, true)?;
     if result.dst_ref.is_some() && could_be_checkout_paths {
@@ -115,7 +116,7 @@ fn parse_remote_branch(
         ])));
     }
     if result.dst_ref.is_none() && result.matches > 1 {
-        session.advice(Topic::CheckoutAmbiguousRemoteBranchName, &ambiguous_remotes_advice(arg, &result.remote_names));
+        session.advice(Topic::CheckoutAmbiguousRemoteBranchName, &ambiguous_remotes_advice(arg, &result.remote_names, command));
         return Err(Error::Fatal(super::cat(&[
             b"'",
             arg,
@@ -127,7 +128,7 @@ fn parse_remote_branch(
     Ok(RemoteBranch { remote: result.dst_ref, oid: result.oid })
 }
 
-fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>]) -> Vec<u8> {
+fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>], command: &str) -> Vec<u8> {
     let mut text = b"Branch name '".to_vec();
     text.extend_from_slice(branch);
     text.extend_from_slice(b"' appears in multiple remotes:\n");
@@ -137,8 +138,10 @@ fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>]) -> Vec<u8> {
         text.push(b'\n');
     }
     text.extend_from_slice(
-        b"If you meant to check out a remote tracking branch on <remote>,\nyou can do so by fully qualifying the name with the --track option:\n\n    git checkout --track <remote>/",
+        b"If you meant to check out a remote tracking branch on <remote>,\nyou can do so by fully qualifying the name with the --track option:\n\n    git ",
     );
+    text.extend_from_slice(command.as_bytes());
+    text.extend_from_slice(b" --track <remote>/");
     text.extend_from_slice(branch);
     text.extend_from_slice(
         b"\n\nIf you'd like to always have checkouts of an ambiguous name prefer\none remote, e.g. the 'origin' remote, consider setting\ncheckout.defaultRemote=origin in your config.",
@@ -270,7 +273,8 @@ pub fn parse_branchname_arg(
         }
         let mut remote = None;
         if recover_with_dwim {
-            let found = parse_remote_branch(session, &arg, could_be_checkout_paths)?;
+            let command = if options.accept_pathspec { "checkout" } else { "switch" };
+            let found = parse_remote_branch(session, &arg, could_be_checkout_paths, command)?;
             if let Some(dst) = found.remote {
                 options.new_branch = Some(arg.clone());
                 arg = dst;
@@ -486,7 +490,14 @@ fn merge_working_tree(
         }
         super::submodule::update_after_switch(session, options, &old_entries, index.entries(), true)?;
     } else {
-        index.refresh(&worktree, RefreshOptions { ignore_missing: true, ..RefreshOptions::default() })?;
+        let stale = index.refresh(&worktree, RefreshOptions { ignore_missing: true, ..RefreshOptions::default() })?;
+        for item in &stale {
+            if item.reason == crate::index::Reason::Unmerged {
+                let mut line = item.path.clone();
+                line.extend_from_slice(b": needs merge\n");
+                session.write_out(&line);
+            }
+        }
         if index.entries().iter().any(|entry| entry.stage != Stage::Merged) {
             drop(lock);
             session.error_line(b"you need to resolve your current index first");
@@ -533,26 +544,7 @@ fn merge_working_tree(
             &settings,
         ) {
             Ok(()) => {}
-            Err(Error::Status(128)) => {
-                if options.merge_enabled()
-                    && !options.discard_changes
-                    && let (Some(old_commit), Some(new_commit)) = (old.commit, new.commit)
-                {
-                    return merge_local_changes(
-                        session,
-                        options,
-                        index,
-                        lock,
-                        &policy,
-                        &settings,
-                        old_tree,
-                        new_tree,
-                        old_commit,
-                        new_commit,
-                    );
-                }
-                return Ok(None);
-            }
+            Err(Error::Status(128)) => return Ok(None),
             Err(error) => return Err(error),
         }
         super::submodule::update_after_switch(session, options, &old_entries, index.entries(), false)?;
@@ -564,165 +556,6 @@ fn merge_working_tree(
     if !options.discard_changes && !options.quiet && new.commit.is_some() {
         show_local_changes(session, options, new)?;
     }
-    Ok(Some(0))
-}
-
-fn merge_local_changes(
-    session: &mut Session<'_, '_>,
-    options: &Options,
-    index: Index,
-    lock: crate::lockfile::Lock,
-    policy: &WritePolicy<'_>,
-    settings: &crate::index::Settings,
-    old_tree: Oid,
-    new_tree: Oid,
-    old_commit: Oid,
-    new_commit: Oid,
-) -> Result<Option<u8>> {
-    let mut index = index;
-    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
-    let mut local = index.clone();
-    let entries: Vec<Entry> = local.entries().to_vec();
-    for entry in entries {
-        if entry.stage != Stage::Merged || entry.mode.is_directory() || entry.skip_worktree {
-            continue;
-        }
-        match worktree.lstat(&entry.path) {
-            Ok(meta) => {
-                let oid = worktree.hash_file(&local, &entry.path, &meta, Storage::Write)?;
-                let mode = worktree.mode(Some(&entry), &meta);
-                let updated = Entry {
-                    oid,
-                    mode,
-                    stat: crate::index::Stat::from_metadata(&meta),
-                    uptodate: meta.is_file(),
-                    ..entry
-                };
-                local.add(updated, AddOptions { add: true, replace: true }, settings)?;
-            }
-            Err(error) if crate::index::is_missing(&error) => {
-                local.remove(&entry.path)?;
-            }
-            Err(error) => return Err(Error::io("unable to stat", Path::new(OsStr::from_bytes(&entry.path)), &error)),
-        }
-    }
-    let writer = loose::Writer::open(session.odb, &session.repository.config, session.environment)?;
-    let flags = WriteFlags {
-        missing_ok: true,
-        ignore_cache_tree: true,
-        silent: true,
-        ..WriteFlags::default()
-    };
-    let local_tree = match cache_tree::write_tree(&mut local, session.odb, &writer, flags, None)? {
-        TreeAnswer::Tree(oid) => oid,
-        _ => {
-            drop(lock);
-            return Ok(None);
-        }
-    };
-    let mut merge_options = MergeOptions::default();
-    let style = if let Some(style) = options.conflict_style_name {
-        style
-    } else if let Ok(Some(value)) = session.repository.config.string("merge.conflictstyle")
-        && let Some(style) = ConflictStyle::parse(value)
-    {
-        style
-    } else {
-        ConflictStyle::Merge
-    };
-    merge_options.conflict_style = Some(style);
-    let names = session.names();
-    let old_hex = old_commit.to_string().into_bytes();
-    let new_hex = new_commit.to_string().into_bytes();
-    let local_hex = local_tree.to_string().into_bytes();
-    let output = merge_ort::merge_tree(
-        session.repository,
-        session.environment,
-        session.workspace.directory,
-        session.odb,
-        &names,
-        &mut merge_options,
-        Some(&old_hex),
-        &new_hex,
-        &local_hex,
-        true,
-    )?;
-    let reset_options = UnpackOptions {
-        merge: true,
-        update: true,
-        preserve_ignored: false,
-        reset: Reset::OverwriteUntracked,
-        kind: Merge::OneWay,
-        head_idx: 1,
-        quiet: options.quiet,
-        skip_unmerged: false,
-        ..UnpackOptions::default()
-    };
-    let target = if output.clean {
-        output.tree.unwrap_or(new_tree)
-    } else {
-        new_tree
-    };
-    let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
-    let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
-    let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
-    unpack_trees(
-        unpack_repository,
-        session.environment,
-        session.odb,
-        &mut index,
-        &[target],
-        &reset_options,
-        settings,
-    )?;
-    if !output.clean {
-        let mut groups: Vec<(Vec<u8>, Vec<merge_ort::ConflictFile>)> = Vec::new();
-        for conflict in &output.conflicted_files {
-            if let Some((_, group)) = groups.iter_mut().find(|(path, _)| *path == conflict.path) {
-                group.push(conflict.clone());
-            } else {
-                groups.push((conflict.path.clone(), vec![conflict.clone()]));
-            }
-        }
-        for (path, group) in groups {
-            index.remove(&path)?;
-            let mut base_blob = None;
-            let mut ours = None;
-            let mut theirs = None;
-            for conflict in &group {
-                let stage = match conflict.stage {
-                    1 => Stage::Base,
-                    2 => Stage::Ours,
-                    3 => Stage::Theirs,
-                    _ => Stage::Merged,
-                };
-                let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
-                index.add(entry, AddOptions { add: true, replace: false }, settings)?;
-                match stage {
-                    Stage::Base => base_blob = Some(conflict.oid),
-                    Stage::Ours => ours = Some((conflict.oid, conflict.mode)),
-                    Stage::Theirs => theirs = Some(conflict.oid),
-                    Stage::Merged => {}
-                }
-            }
-            if let (Some((ours_oid, ours_mode)), Some(theirs_oid)) = (ours, theirs) {
-                let base = match base_blob {
-                    Some(oid) => super::paths::read_blob_mm(session, &oid)?,
-                    None => Vec::new(),
-                };
-                let ours_bytes = super::paths::read_blob_mm(session, &ours_oid)?;
-                let theirs_bytes = super::paths::read_blob_mm(session, &theirs_oid)?;
-                let params = MergeParams { style, ..MergeParams::new(b"base", b"ours", b"theirs") };
-                let result = crate::xmerge::merge(&base, &ours_bytes, &theirs_bytes, &params);
-                super::paths::write_worktree(session, &path, &result.data, ours_mode)?;
-            }
-        }
-    }
-    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
-    index.write(lock, policy, &worktree, session.odb.notices(), || {
-        Error::fatal("unable to write new index file")
-    })?;
-    let _ = old_tree;
     Ok(Some(0))
 }
 
@@ -826,7 +659,7 @@ fn describe_detached_head(session: &mut Session<'_, '_>, label: &str, commit: Oi
     Ok(())
 }
 
-fn subject_line(message: &[u8]) -> Vec<u8> {
+pub(super) fn subject_line(message: &[u8]) -> Vec<u8> {
     let lines: Vec<&[u8]> = message
         .split(|&byte| byte == b'\n')
         .map(crate::ctype::trim_end)
@@ -967,12 +800,84 @@ fn autocreates_reflog(session: &Session<'_, '_>, refname: &[u8]) -> Result<bool>
     })
 }
 
+fn delete_pseudoref(session: &mut Session<'_, '_>, name: &[u8]) -> Result<bool> {
+    if session.refs.read(name)?.is_none() {
+        return Ok(false);
+    }
+    let context = UpdateContext {
+        repository: session.repository,
+        environment: session.environment,
+        odb: session.odb,
+    };
+    let update = RefUpdate {
+        name: name.to_vec(),
+        new: Some(NewValue::Deleted),
+        old: None,
+        symbolic: SymbolicPolicy::Replace,
+        log: LogPolicy::Never,
+        message: Vec::new(),
+    };
+    session.refs.update(vec![update], &context)?;
+    Ok(true)
+}
+
+fn have_finished_the_last_pick(git_dir: &Path) -> bool {
+    let Ok(data) = std::fs::read(git_dir.join("sequencer").join("todo")) else { return false };
+    match data.iter().position(|&byte| byte == b'\n') {
+        None => true,
+        Some(position) => position + 1 == data.len(),
+    }
+}
+
+/// Upstream `sequencer_post_commit_cleanup`.
+fn sequencer_post_commit_cleanup(session: &mut Session<'_, '_>, verbose: bool) -> Result<()> {
+    let mut need_cleanup = false;
+    if delete_pseudoref(session, b"CHERRY_PICK_HEAD")? {
+        if verbose {
+            session.warning_line(b"cancelling a cherry picking in progress");
+        }
+        need_cleanup = true;
+    }
+    if delete_pseudoref(session, b"REVERT_HEAD")? {
+        if verbose {
+            session.warning_line(b"cancelling a revert in progress");
+        }
+        need_cleanup = true;
+    }
+    delete_pseudoref(session, b"AUTO_MERGE")?;
+    if need_cleanup && have_finished_the_last_pick(&session.repository.git_dir) {
+        let _ = std::fs::remove_dir_all(session.repository.git_dir.join("sequencer"));
+    }
+    Ok(())
+}
+
+/// Upstream `remove_branch_state`.
+fn remove_branch_state(
+    session: &mut Session<'_, '_>,
+    options: &Options,
+    merge_conflicts: bool,
+) -> Result<()> {
+    sequencer_post_commit_cleanup(session, !options.quiet)?;
+    let git_dir = session.repository.git_dir.clone();
+    let _ = std::fs::remove_file(git_dir.join("SQUASH_MSG"));
+    let _ = std::fs::remove_file(git_dir.join("MERGE_HEAD"));
+    if !merge_conflicts {
+        let _ = std::fs::remove_file(git_dir.join("MERGE_LABELS"));
+    }
+    let _ = std::fs::remove_file(git_dir.join("MERGE_RR"));
+    let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
+    let _ = std::fs::remove_file(git_dir.join("MERGE_MODE"));
+    super::autostash::save_ref(session, "MERGE_AUTOSTASH")?;
+    Ok(())
+}
+
 fn update_refs_for_switch(
     session: &mut Session<'_, '_>,
     options: &Options,
     old: &OldHead,
     new: &mut BranchInfo,
     settings: &BranchSettings,
+    merge_conflicts: bool,
 ) -> Result<()> {
     let workspace = session.workspace;
     let context = UpdateContext {
@@ -1146,6 +1051,7 @@ fn update_refs_for_switch(
             }
         }
     }
+    remove_branch_state(session, options, merge_conflicts)?;
     if !options.quiet && !options.force_detach && (new.path.is_some() || new_name == b"HEAD") {
         tracking::report_tracking(session, &new_name)?;
     }
@@ -1202,8 +1108,38 @@ fn switch_branches(
             do_merge = false;
         }
     }
+    let mut created_autostash = false;
+    let mut autostash_result = super::autostash::ApplyResult::Clean;
     if do_merge {
-        match merge_working_tree(session, options, &old, &new, options.merge_enabled())? {
+        let mut outcome = merge_working_tree(session, options, &old, &new, options.merge_enabled())?;
+        if outcome.is_none() && options.merge_enabled() {
+            let mut autostash_msg = b"autostash while switching to '".to_vec();
+            autostash_msg.extend_from_slice(new.name.as_deref().unwrap_or_default());
+            autostash_msg.push(b'\'');
+            super::autostash::create_ref(session, "CHECKOUT_AUTOSTASH_HEAD", &autostash_msg, true)?;
+            created_autostash = true;
+            outcome = merge_working_tree(session, options, &old, &new, false)?;
+            let old_label = if let Some(name) = old.name.clone() {
+                Some(name)
+            } else if let Some(commit) = old.commit {
+                Some(session.names().abbreviate(&commit, None)?)
+            } else {
+                None
+            };
+            let labels = super::autostash::Labels {
+                base: old_label.as_deref(),
+                ours: new.name.as_deref(),
+                theirs: Some(b"local"),
+            };
+            autostash_result = super::autostash::apply_ref(
+                session,
+                options,
+                "CHECKOUT_AUTOSTASH_HEAD",
+                &labels,
+                &autostash_msg,
+            )?;
+        }
+        match outcome {
             None => return Ok(1),
             Some(0) => {}
             Some(code) => return Ok(code),
@@ -1216,7 +1152,21 @@ fn switch_branches(
     {
         orphaned_commit_warning(session, old_commit, new.commit)?;
     }
-    update_refs_for_switch(session, options, &old, &mut new, settings)?;
+    if autostash_result == super::autostash::ApplyResult::Conflict && !options.quiet {
+        session.write_err(b"\n");
+    }
+    update_refs_for_switch(
+        session,
+        options,
+        &old,
+        &mut new,
+        settings,
+        autostash_result == super::autostash::ApplyResult::Conflict,
+    )?;
+    if created_autostash && !options.quiet && new.commit.is_some() {
+        session.write_out(b"The following paths have local changes:\n");
+        show_local_changes(session, options, &new)?;
+    }
     let _ = post_checkout_hook(session, old.commit, new.commit, true)?;
     Ok(0)
 }

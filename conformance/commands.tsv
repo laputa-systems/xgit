@@ -47,7 +47,7 @@ mv	C	required	add	mv	5
 diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore	2	
 diff-index	E	required	diff-tree,read-tree	diff-lib	1	
 diff-files	E	required	diff-index	diff-lib	0	
-diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/,crates/xgit-core/src/regex.rs,crates/xgit-core/src/diff_lib.rs,crates/xgit-core/src/wt_status/print_long.rs,crates/xgit-core/src/regex/,crates/xgit-core/src/checkout/patch.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/receive_pack/update_worktree.rs	49	16
+diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/,crates/xgit-core/src/regex.rs,crates/xgit-core/src/diff_lib.rs,crates/xgit-core/src/wt_status/print_long.rs,crates/xgit-core/src/regex/,crates/xgit-core/src/checkout/patch.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/receive_pack/update_worktree.rs	49	
 diff-pairs	E	required	diff-tree	diff	0	
 patch-id	E	required	diff-tree	patch-id	0	
 apply	E	required	diff	apply	23	
@@ -61,8 +61,8 @@ restore	C	required	checkout	-	6
 switch	C	required	checkout	-	14	
 checkout	C	required	read-tree,diff-index,branch,merge-file	checkout	56	
 clean	C	required	ls-files	clean	14	
-worktree	C	required	checkout,update-ref	worktree,cow	35	
-log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs	36	
+worktree	C	required	checkout,update-ref	worktree,cow,crates/xgit-core/src/branch/worktree.rs,crates/xgit-core/src/branch.rs,crates/xgit-core/src/checkout/switch.rs	35	
+log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs,crates/xgit-core/src/diff/patch.rs	36	
 show	D	required	log	-	43	
 whatchanged	D	required	log	-	0	removed in Git 3.0; keep the profile difference
 shortlog	D	required	log	shortlog	1	

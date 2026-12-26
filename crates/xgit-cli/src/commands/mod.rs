@@ -7,7 +7,10 @@ use xgit_core::Result;
 
 use crate::context::Context;
 
+mod add;
+mod apply;
 mod archive;
+mod blame;
 mod branch;
 mod check_ignore;
 mod check_attr;
@@ -35,6 +38,7 @@ mod commit_tree;
 mod describe;
 mod fast_import;
 mod for_each_ref;
+mod fetch;
 mod fetch_pack;
 mod for_each_repo;
 mod fsck;
@@ -50,6 +54,7 @@ mod mktree;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
+mod log;
 mod mailinfo;
 mod mailsplit;
 mod merge_base;
@@ -74,12 +79,14 @@ mod rev_list;
 mod reflog;
 mod read_tree;
 mod receive_pack;
+mod remote_http;
 mod replace;
 mod repo;
 mod restore;
 mod rerere;
 mod send_pack;
 mod sh_i18n_envsubst;
+mod shell;
 mod show_branch;
 mod show_index;
 mod sparse_checkout;
@@ -110,7 +117,11 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
+    ("add", add::run),
+    ("apply", apply::run),
     ("archive", archive::run),
+    ("annotate", blame::annotate),
+    ("blame", blame::run),
     ("branch", branch::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
@@ -138,6 +149,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
+    ("fetch", fetch::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
     ("fsck", fsck::run),
@@ -155,6 +167,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
+    ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
@@ -179,12 +192,14 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
     ("refs", refs::run),
+    ("remote-http", remote_http::run),
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
     ("send-pack", send_pack::run),
     ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
+    ("shell", shell::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
