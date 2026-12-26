@@ -407,7 +407,15 @@ pub fn run(
         warnings: Vec::new(),
     };
     packer.select()?;
+    let empty = options.non_empty && packer.entries.nr_result == 0;
     let outcome = write::write_pack(&mut packer, out)?;
+    if options.progress != Progress::None && !empty {
+        let _ = writeln!(
+            stderr,
+            "Total {} (delta {}), reused 0 (delta 0), pack-reused 0 (from 0)",
+            outcome.written, outcome.deltas
+        );
+    }
     for line in &packer.warnings {
         let _ = stderr.write_all(line);
         let _ = stderr.write_all(b"\n");

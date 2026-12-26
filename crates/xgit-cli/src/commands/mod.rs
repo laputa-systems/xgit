@@ -74,6 +74,7 @@ mod read_tree;
 mod receive_pack;
 mod replace;
 mod repo;
+mod restore;
 mod rerere;
 mod sh_i18n_envsubst;
 mod show_branch;
@@ -82,6 +83,7 @@ mod sparse_checkout;
 mod show_ref;
 mod status;
 mod stripspace;
+mod switch;
 mod symbolic_ref;
 mod tag;
 mod update_index;
@@ -175,6 +177,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
+    ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
@@ -182,6 +185,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-ref", show_ref::run),
     ("status", status::run),
     ("stripspace", stripspace::run),
+    ("switch", switch::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
     ("update-index", update_index::run),
