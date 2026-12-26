@@ -303,6 +303,32 @@ fn is_own_directory(name: &[u8]) -> bool {
 }
 
 impl Backend for Files {
+    fn list_root(&self) -> Result<Vec<Stored>> {
+        let mut found = Vec::new();
+        let path = self.path("", b"");
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if is_missing(&error) => return Ok(found),
+            Err(error) => return Err(Error::io("unable to read ref directory", &path, &error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| Error::io("unable to read ref directory", &path, &error))?;
+            let name = entry.file_name();
+            let name = name.as_bytes().to_vec();
+            if name.first() == Some(&b'.') || name.ends_with(b".lock") || !crate::reflog::write::is_root_ref(&name) {
+                continue;
+            }
+            if !fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            if let Some(target) = self.read_loose(&name).map_err(|error| self.unreadable(&name, &error))? {
+                found.push(Stored { name, target, peeled: Peeled::Unknown });
+            }
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(found)
+    }
+
     fn read(&self, name: &[u8]) -> Result<Option<Target>> {
         let raw = self.read_raw(name)?.map_err(|e| self.unreadable(name, &e))?;
         Ok(raw.target)

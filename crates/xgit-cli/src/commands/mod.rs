@@ -8,6 +8,7 @@ use xgit_core::Result;
 use crate::context::Context;
 
 mod archive;
+mod branch;
 mod check_ignore;
 mod check_attr;
 mod check_mailmap;
@@ -15,6 +16,7 @@ mod check_ref_format;
 mod checkout_index;
 mod checkout_worker;
 mod cat_file;
+mod cherry;
 mod clean;
 mod column;
 mod config;
@@ -22,14 +24,17 @@ mod credential;
 mod credential_store;
 mod count_objects;
 mod diff_pairs;
+mod diff_files;
 mod diff_index;
 mod diff_tree;
+mod commit_graph;
 mod commit_tree;
 mod describe;
 mod fast_import;
 mod for_each_ref;
 mod fetch_pack;
 mod for_each_repo;
+mod fsck;
 mod get_tar_commit_id;
 mod grep;
 mod hash_object;
@@ -46,16 +51,27 @@ mod mailinfo;
 mod mailsplit;
 mod merge_base;
 mod merge_file;
+mod merge_tree;
 mod merge_index;
+mod merge_ours;
+mod merge_recursive;
+mod merge_one_file;
+mod merge_octopus;
+mod merge_resolve;
 mod name_rev;
+mod pack_objects;
 mod pack_refs;
 mod patch_id;
+mod prune;
+mod refs;
 mod prune_packed;
 mod rev_parse;
 mod rev_list;
 mod reflog;
 mod read_tree;
+mod receive_pack;
 mod replace;
+mod repo;
 mod rerere;
 mod reset;
 mod sh_i18n_envsubst;
@@ -63,10 +79,13 @@ mod show_branch;
 mod show_index;
 mod sparse_checkout;
 mod show_ref;
+mod status;
 mod stripspace;
 mod symbolic_ref;
+mod tag;
 mod update_index;
 mod update_ref;
+mod update_server_info;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
@@ -84,6 +103,7 @@ pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 /// test harness grades every command in it.
 pub const COMMANDS: &[(&str, Run)] = &[
     ("archive", archive::run),
+    ("branch", branch::run),
     ("check-ignore", check_ignore::run),
     ("check-attr", check_attr::run),
     ("check-mailmap", check_mailmap::run),
@@ -91,6 +111,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("checkout--worker", checkout_worker::run),
     ("checkout-index", checkout_index::run),
     ("cat-file", cat_file::run),
+    ("cherry", cherry::run),
     ("clean", clean::run),
     ("column", column::run),
     ("config", config::run),
@@ -98,14 +119,18 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("diff-pairs", diff_pairs::run),
+    ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
     ("diff-tree", diff_tree::run),
+    ("commit-graph", commit_graph::run),
     ("commit-tree", commit_tree::run),
     ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
+    ("fsck", fsck::run),
+    ("fsck-objects", fsck::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("grep", grep::run),
     ("hash-object", hash_object::run),
@@ -123,16 +148,27 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
     ("merge-file", merge_file::run),
+    ("merge-tree", merge_tree::run),
     ("merge-index", merge_index::run),
+    ("merge-ours", merge_ours::run),
+    ("merge-recursive", merge_recursive::run),
+    ("merge-one-file", merge_one_file::run),
+    ("merge-octopus", merge_octopus::run),
+    ("merge-resolve", merge_resolve::run),
     ("name-rev", name_rev::run),
+    ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
+    ("prune", prune::run),
     ("prune-packed", prune_packed::run),
     ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
+    ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
+    ("refs", refs::run),
     ("replace", replace::run),
+    ("repo", repo::run),
     ("rerere", rerere::run),
     ("reset", reset::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
@@ -140,10 +176,13 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
+    ("status", status::run),
     ("stripspace", stripspace::run),
     ("symbolic-ref", symbolic_ref::run),
+    ("tag", tag::run),
     ("update-index", update_index::run),
     ("update-ref", update_ref::run),
+    ("update-server-info", update_server_info::run),
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),

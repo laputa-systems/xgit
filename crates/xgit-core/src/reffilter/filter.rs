@@ -246,32 +246,18 @@ struct Candidate {
 }
 
 fn root_ref_candidates(workspace: &Workspace) -> Result<Vec<Candidate>> {
-    use std::os::unix::ffi::OsStrExt as _;
     let mut found = Vec::new();
-    let git_dir = &workspace.repository.git_dir;
-    let Ok(entries) = std::fs::read_dir(git_dir) else { return Ok(found) };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_bytes = name.as_os_str().as_bytes();
-        if name_bytes.first() == Some(&b'.') || name_bytes.ends_with(b".lock") {
-            continue;
-        }
-        if !is_root_ref(name_bytes) {
-            continue;
-        }
-        let Ok(metadata) = std::fs::metadata(entry.path()) else { continue };
-        if !metadata.is_file() {
-            continue;
-        }
-        let raw_target = match workspace.refs().read(name_bytes)? {
+    for stored in workspace.refs().list_root()? {
+        let name = stored.name;
+        let raw_target = match workspace.refs().read(&name)? {
             Some(crate::refs::Target::Symbolic(target)) => Some(target),
             _ => None,
         };
-        if let Resolution::Found { oid, .. } = workspace.refs().resolve(name_bytes)?
+        if let Resolution::Found { oid, .. } = workspace.refs().resolve(&name)?
             && !oid.is_null()
         {
             found.push(Candidate {
-                name: name_bytes.to_vec(),
+                name,
                 oid,
                 peeled: None,
                 is_symbolic: raw_target.is_some(),

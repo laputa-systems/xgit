@@ -381,7 +381,6 @@ pub fn append_header_pattern(options: &mut GrepOptions, field: HeaderField, text
 }
 
 /// Upstream `grep_source_name`: formats one source's name for output.
-#[allow(clippy::too_many_arguments)]
 pub fn source_name(
     relative: bool,
     null_following_name: bool,

@@ -2,9 +2,12 @@
 //! stat-matching parts of `read-cache.c`.
 
 use std::ffi::OsStr;
+use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use crate::diff::combine::{self, CombinedParent, CombinedPath};
 use crate::diff::{
     self, DiffEnv, FilePair, FileSpec, Ignores, Options as DiffOptions,
 };
@@ -27,6 +30,17 @@ pub struct DiffIndexOptions {
     pub combine_merges: bool,
 }
 
+/// Options of `git diff-files` beyond the common diff options.
+#[derive(Clone, Debug)]
+pub struct DiffFilesOptions {
+    /// The stage compared with the worktree after an unmerged path, `rev.max_count` defaulting to 2.
+    pub unmerged_stage: i64,
+    pub ita_invisible_in_index: bool,
+    pub combine_merges: bool,
+    pub dense_combined: bool,
+    pub combined_all_paths: bool,
+}
+
 #[derive(Clone, Debug)]
 struct TreeLeaf {
     path: Vec<u8>,
@@ -35,7 +49,6 @@ struct TreeLeaf {
 }
 
 
-#[allow(clippy::too_many_arguments)]
 fn collect_at(
     odb: &Odb,
     oid: &Oid,
@@ -154,7 +167,6 @@ impl<'a> Queue<'a> {
         self.push(pair);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn change(
         &mut self,
         old_mode: Mode,
@@ -201,7 +213,16 @@ impl<'a> Queue<'a> {
         };
         let mut pair = FilePair::new(one, two);
         pair.is_unmerged = true;
-        self.push(pair);
+        self.pairs.push(pair);
+    }
+
+    fn conflict(&mut self, path: &[u8], wt_mode: u16) {
+        let one = FileSpec::absent(path.to_vec(), self.hash);
+        let mut two = FileSpec::absent(path.to_vec(), self.hash);
+        two.mode = wt_mode;
+        let mut pair = FilePair::new(one, two);
+        pair.is_unmerged = true;
+        self.pairs.push(pair);
     }
 }
 
@@ -313,7 +334,6 @@ fn strip_output_prefix(options: &DiffOptions, pairs: &mut [FilePair]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn do_oneway_diff(
     queue: &mut Queue<'_>,
     index: &Index,
@@ -377,7 +397,6 @@ fn do_oneway_diff(
 
 /// Upstream `run_diff_index`: compare `tree_oid` with the index, or with the worktree when not
 /// cached, then run diffcore and write the diff in the configured formats.
-#[allow(clippy::too_many_arguments)]
 pub fn run_diff_index(
     repository: &Repository,
     environment: &Environment,
@@ -569,6 +588,351 @@ pub fn run_diff_index(
     result
 }
 
+/// Upstream `run_diff_files`: compare every index entry with its worktree file, compare an
+/// unmerged path's stages, run diffcore and write the diff in the configured formats.
+pub fn run_diff_files(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &Index,
+    flags: &DiffFilesOptions,
+    options: &mut DiffOptions,
+    diff_env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if options.max_depth_valid {
+        return Err(Error::fatal("max-depth is not supported for worktree diffs"));
+    }
+    let worktree = Worktree::open(repository, environment, odb)?;
+    let mut materializer = Materializer { worktree: &worktree, index, started: false };
+    let hash = odb.hash();
+    let entries = index.entries();
+    let mut queue = Queue::new(options, hash);
+    let mut i = 0usize;
+    while i < entries.len() {
+        let first = &entries[i];
+        let selected = prefix_matches(queue.options, &first.path)
+            && queue.options.pathspec.match_pathspec(&first.path, 0, None, false).is_matched();
+        if !selected {
+            i += 1;
+            continue;
+        }
+        let mut chosen = first;
+        if first.stage != Stage::Merged {
+            let mut wt_mode = 0u16;
+            match check_removed(&worktree, first)? {
+                Removed::Present(meta) => wt_mode = worktree.mode(Some(first), &meta).bits(),
+                Removed::Gone => {}
+                Removed::Failed => {
+                    i += 1;
+                    continue;
+                }
+            }
+            let null = Oid::null(hash);
+            let mut dpath = CombinedPath {
+                path: first.path.clone(),
+                mode: wt_mode,
+                oid: null,
+                parent: vec![
+                    CombinedParent { oid: null, mode: 0, status: 0, path: None },
+                    CombinedParent { oid: null, mode: 0, status: 0, path: None },
+                ],
+            };
+            let mut num_compare_stages = 0usize;
+            let mut j = i;
+            while j < entries.len() && entries[j].path == first.path {
+                let nce = &entries[j];
+                let stage = nce.stage as i64;
+                if stage >= 2 {
+                    num_compare_stages += 1;
+                    let slot = (stage - 2) as usize;
+                    dpath.parent[slot].oid = nce.oid;
+                    dpath.parent[slot].mode = nce.mode.bits();
+                    dpath.parent[slot].status = diff::STATUS_MODIFIED;
+                }
+                if stage == flags.unmerged_stage {
+                    chosen = nce;
+                }
+                j += 1;
+            }
+            i = j;
+            if flags.combine_merges && num_compare_stages == 2 {
+                show_combined_difference(
+                    &dpath,
+                    queue.options,
+                    diff_env,
+                    flags,
+                    &mut materializer,
+                    out,
+                )?;
+                continue;
+            }
+            queue.conflict(&first.path, wt_mode);
+            if chosen.stage as i64 != flags.unmerged_stage {
+                continue;
+            }
+        } else {
+            i += 1;
+        }
+        let entry = chosen;
+        if entry.uptodate || entry.skip_worktree {
+            if queue.options.find_copies_harder {
+                let path = entry.path.clone();
+                queue.same(&path, entry.mode, entry.oid);
+            }
+            continue;
+        }
+        let (changed, newmode) = if entry.assume_valid {
+            (false, entry.mode)
+        } else {
+            match check_removed(&worktree, entry)? {
+                Removed::Gone => {
+                    let path = entry.path.clone();
+                    queue.addremove(b'-', &path, entry.mode, entry.oid, !entry.oid.is_null());
+                    continue;
+                }
+                Removed::Failed => continue,
+                Removed::Present(meta) => {
+                    if flags.ita_invisible_in_index && entry.intent_to_add {
+                        let newmode = worktree.mode(Some(entry), &meta);
+                        let path = entry.path.clone();
+                        queue.addremove(b'+', &path, newmode, Oid::null(hash), false);
+                        continue;
+                    }
+                    let changed =
+                        match_stat_with_submodule(&worktree, index, entry, &meta, queue.options)?;
+                    let newmode = worktree.mode(Some(entry), &meta);
+                    (changed, newmode)
+                }
+            }
+        };
+        if !changed {
+            if queue.options.find_copies_harder {
+                let path = entry.path.clone();
+                queue.same(&path, newmode, entry.oid);
+            }
+            continue;
+        }
+        let path = entry.path.clone();
+        let old_oid = entry.oid;
+        queue.change(
+            entry.mode,
+            newmode,
+            old_oid,
+            Oid::null(hash),
+            !old_oid.is_null(),
+            false,
+            &path,
+        );
+    }
+    let mut pairs = queue.pairs;
+    let core_content = options.break_opt != -1
+        || options.detect_rename != 0
+        || options.pickaxe.is_some()
+        || options.find_object.is_some();
+    if core_content {
+        for pair in &mut pairs {
+            materializer.materialize(&mut pair.one)?;
+            materializer.materialize(&mut pair.two)?;
+        }
+    }
+    crate::diffcore::standard(options, &mut pairs, odb)?;
+    if core_content {
+        let null = Oid::null(hash);
+        for pair in &mut pairs {
+            if !pair.one.oid_valid && pair.one.mode != 0 {
+                pair.one.oid = null;
+            }
+            if !pair.two.oid_valid && pair.two.mode != 0 {
+                pair.two.oid = null;
+            }
+        }
+    }
+    let content_needed = output_needs_content(options);
+    let mut content_pairs = None;
+    if content_needed
+        && pairs
+            .iter()
+            .any(|pair| has_materializable(&pair.one) || has_materializable(&pair.two))
+    {
+        let mut cloned = pairs.clone();
+        for pair in &mut cloned {
+            materializer.materialize(&mut pair.one)?;
+            materializer.materialize(&mut pair.two)?;
+        }
+        content_pairs = Some(cloned);
+    }
+    strip_output_prefix(options, &mut pairs);
+    if let Some(content) = &mut content_pairs {
+        strip_output_prefix(options, content);
+    }
+    let result = match content_pairs {
+        Some(content) => flush_layered(options, &pairs, &content, diff_env, out),
+        None => {
+            let has_unmerged_patch = options.output_format & diff::DIFF_FORMAT_PATCH != 0
+                && pairs.iter().any(|pair| pair.is_unmerged);
+            if has_unmerged_patch {
+                flush_layered(options, &pairs, &pairs, diff_env, out)
+            } else {
+                diff::flush(options, &pairs, diff_env, out)
+            }
+        }
+    };
+    drop(materializer);
+    result
+}
+
+fn show_combined_difference(
+    dpath: &CombinedPath,
+    options: &DiffOptions,
+    diff_env: &DiffEnv<'_>,
+    flags: &DiffFilesOptions,
+    materializer: &mut Materializer<'_, '_>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let fmt = options.output_format;
+    if fmt & (diff::DIFF_FORMAT_RAW | diff::DIFF_FORMAT_NAME | diff::DIFF_FORMAT_NAME_STATUS)
+        != 0
+    {
+        return combine::show_raw(
+            std::slice::from_ref(dpath),
+            options,
+            diff_env,
+            flags.combined_all_paths,
+            out,
+        );
+    }
+    if fmt & diff::DIFF_FORMAT_PATCH == 0 {
+        return Ok(());
+    }
+    let mut shown = dpath.clone();
+    let mut deleted = false;
+    match materializer.worktree.lstat(&shown.path) {
+        Ok(meta) if meta.is_dir() => {
+            if let Some(oid) = materializer.worktree.checked_out_commit(&shown.path)? {
+                shown.oid = oid;
+            }
+        }
+        Ok(meta) => {
+            shown.mode = Mode::from_bits(meta.permissions().mode() as u16).bits();
+            match materializer.hash_path(&shown.path, &meta) {
+                Ok(oid) => shown.oid = oid,
+                Err(_) => {
+                    shown.mode = 0;
+                    deleted = true;
+                }
+            }
+        }
+        Err(_) => {
+            shown.mode = 0;
+            deleted = true;
+        }
+    }
+    let mut rendered = Vec::new();
+    combine::show_patch(
+        std::slice::from_ref(&shown),
+        options,
+        diff_env,
+        flags.dense_combined,
+        flags.combined_all_paths,
+        &mut rendered,
+    )?;
+    if shown.oid != dpath.oid {
+        let zeros = if options.full_index {
+            shown.oid.kind().hex_len()
+        } else {
+            diff::DEFAULT_ABBREV
+        };
+        let mut at = 0usize;
+        while at < rendered.len() {
+            let end = rendered[at..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(rendered.len(), |offset| at + offset);
+            if let Some(name) = rendered[at..end].windows(6).position(|w| w == b"index ") {
+                let line = &rendered[at..end];
+                if let Some(dots) = line[name..].windows(2).position(|w| w == b"..") {
+                    let oid_start = at + name + dots + 2;
+                    rendered.splice(oid_start..end, std::iter::repeat_n(b'0', zeros));
+                    break;
+                }
+            }
+            at = end + 1;
+        }
+    }
+    if deleted {
+        let prefix = options.line_prefix.as_slice();
+        let mut at = 0usize;
+        while at < rendered.len() {
+            let end = rendered[at..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(rendered.len(), |offset| at + offset);
+            let line = &rendered[at..end];
+            let body = line.strip_prefix(prefix).unwrap_or(line);
+            if body.starts_with(b"@@@ ") {
+                rendered.truncate(at);
+                break;
+            }
+            at = end + 1;
+        }
+    }
+    if rendered.is_empty() {
+        render_combined_header(&shown, options, diff_env, flags, &mut rendered)?;
+    }
+    out.extend_from_slice(&rendered);
+    Ok(())
+}
+
+fn render_combined_header(
+    shown: &CombinedPath,
+    options: &DiffOptions,
+    diff_env: &DiffEnv<'_>,
+    flags: &DiffFilesOptions,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let prefix = options.line_prefix.as_slice();
+    let path_quoted = diff::patch::quote_two(b"", &shown.path, diff_env.quote_path);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(if flags.dense_combined {
+        &b"diff --cc "[..]
+    } else {
+        &b"diff --combined "[..]
+    });
+    out.extend_from_slice(&path_quoted);
+    out.push(b'\n');
+    let hex_len = shown.oid.kind().hex_len();
+    let abbrev = if options.full_index { hex_len } else { diff::DEFAULT_ABBREV };
+    let formatting = diff::Formatting::new(options, diff_env.odb, diff_env.quote_path, false);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(b"index ");
+    for (index, parent) in shown.parent.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&formatting.abbrev_oid(&parent.oid, abbrev)?);
+    }
+    out.extend_from_slice(b"..");
+    out.extend(std::iter::repeat_n(b'0', abbrev));
+    out.push(b'\n');
+    let mut path_lines = |head: &[u8], path_prefix: &[u8], path: &[u8]| {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(head);
+        out.extend_from_slice(&diff::patch::quote_two(path_prefix, path, diff_env.quote_path));
+        out.push(b'\n');
+    };
+    if flags.combined_all_paths {
+        for parent in &shown.parent {
+            let path = parent.path.as_deref().unwrap_or(&shown.path);
+            path_lines(b"--- ", &options.src_prefix, path);
+        }
+    } else {
+        path_lines(b"--- ", &options.src_prefix, &shown.path);
+    }
+    path_lines(b"+++ ", &options.dst_prefix, &shown.path);
+    Ok(())
+}
+
 struct Materializer<'w, 'repo> {
     worktree: &'w Worktree<'repo>,
     index: &'w Index,
@@ -584,22 +948,29 @@ impl Drop for Materializer<'_, '_> {
 }
 
 impl Materializer<'_, '_> {
-    fn materialize(&mut self, spec: &mut FileSpec) -> Result<()> {
-        if spec.mode == 0 || spec.oid_valid || !spec.oid.is_null() {
-            return Ok(());
-        }
+    fn start(&mut self) -> Result<()> {
         if !self.started {
             self.worktree.begin_transaction()?;
             self.started = true;
+        }
+        Ok(())
+    }
+
+    fn hash_path(&mut self, path: &[u8], meta: &Metadata) -> Result<Oid> {
+        self.start()?;
+        self.worktree.hash_file(self.index, path, meta, Storage::Write)
+    }
+
+    fn materialize(&mut self, spec: &mut FileSpec) -> Result<()> {
+        if spec.mode == 0 || spec.oid_valid || !spec.oid.is_null() {
+            return Ok(());
         }
         let path = Path::new(OsStr::from_bytes(&spec.path));
         let meta = self
             .worktree
             .lstat(&spec.path)
             .map_err(|error| Error::io("stat", path, &error))?;
-        let oid = self
-            .worktree
-            .hash_file(self.index, &spec.path, &meta, Storage::Write)?;
+        let oid = self.hash_path(&spec.path, &meta)?;
         spec.oid = oid;
         Ok(())
     }

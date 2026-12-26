@@ -1,0 +1,1839 @@
+//! Core of the ort merge: collect, rename detection and entry processing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::attributes::{Attributes, Sources, Value as AttrValue};
+use crate::diff::{self, FilePair, Options as DiffOptions, DEFAULT_MAX_TREE_DEPTH, DEFAULT_RENAME_SCORE};
+use crate::diffcore;
+use crate::environment::Environment;
+use crate::error::message;
+use crate::loose;
+use crate::merge_dir_rename::{
+    self, CollisionMap, DirRenameMap, DirRenames, NOT_RELEVANT,
+    RELEVANT_FOR_ANCESTOR, RELEVANT_FOR_SELF,
+};
+use crate::object::ObjectKind;
+use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
+use crate::odb::Odb;
+use crate::oid::{HashKind, Oid};
+use crate::repository::Repository;
+use crate::tree::{self, Mode};
+use crate::xdiff;
+use crate::xmerge::{self, Favor as XFavor, Level, MergeParams};
+use crate::{Error, Result};
+
+use super::{
+    DirectoryRenames, Favor, Message, MergeOutput, Settings, ConflictFile, empty_tree,
+};
+
+const S_IFMT: u16 = 0o170_000;
+const S_IFREG: u16 = 0o100_000;
+const S_IFDIR: u16 = 0o040_000;
+const S_IFLNK: u16 = 0o120_000;
+const S_IFGITLINK: u16 = 0o160_000;
+
+fn is_dir(mode: u16) -> bool {
+    mode & S_IFMT == S_IFDIR
+}
+fn is_reg(mode: u16) -> bool {
+    mode & S_IFMT == S_IFREG
+}
+fn is_lnk(mode: u16) -> bool {
+    mode & S_IFMT == S_IFLNK
+}
+fn is_gitlink(mode: u16) -> bool {
+    mode & S_IFMT == S_IFGITLINK
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Version {
+    pub mode: u16,
+    pub oid: Oid,
+}
+
+impl Version {
+    fn absent(hash: HashKind) -> Self {
+        Self { mode: 0, oid: Oid::null(hash) }
+    }
+    fn new(mode: u16, oid: Oid) -> Self {
+        Self { mode, oid }
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.mode == other.mode && self.oid == other.oid
+    }
+}
+
+#[derive(Clone)]
+struct Merged {
+    result: Version,
+    is_null: bool,
+    clean: bool,
+    directory_name: Vec<u8>,
+    basename_offset: usize,
+}
+
+#[derive(Clone)]
+struct PathInfo {
+    merged: Merged,
+    stages: [Version; 3],
+    pathnames: [Vec<u8>; 3],
+    filemask: u8,
+    dirmask: u8,
+    df_conflict: bool,
+    path_conflict: bool,
+    match_mask: u8,
+}
+
+#[derive(Clone, Copy)]
+struct FlatEntry {
+    mode: u16,
+    oid: Oid,
+}
+
+fn parent_dir(path: &[u8]) -> Vec<u8> {
+    match path.iter().rposition(|&byte| byte == b'/') {
+        Some(at) => path[..at].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+fn basename_offset_for(dir: &[u8]) -> usize {
+    if dir.is_empty() { 0 } else { dir.len() + 1 }
+}
+
+struct MergeState<'a> {
+    odb: &'a Odb,
+    writer: &'a loose::Writer<'a>,
+    attributes: &'a Attributes,
+    repository: &'a Repository,
+    settings: &'a Settings,
+    hash: HashKind,
+    call_depth: usize,
+    branch1: Vec<u8>,
+    branch2: Vec<u8>,
+    ancestor: Vec<u8>,
+    paths: BTreeMap<Vec<u8>, PathInfo>,
+    conflicted: BTreeMap<Vec<u8>, PathInfo>,
+    conflicts: BTreeMap<Vec<u8>, Vec<Message>>,
+    base_tree: BTreeMap<Vec<u8>, FlatEntry>,
+    side_trees: [BTreeMap<Vec<u8>, FlatEntry>; 2],
+    dirs_removed: [BTreeMap<Vec<u8>, u8>; 2],
+    dir_rename_count: [DirRenameMap; 2],
+    dir_renames: [DirRenames; 2],
+    pairs: [Vec<FilePair>; 2],
+    base_tree_oid: Oid,
+    side_tree_oids: [Oid; 2],
+}
+
+pub(crate) struct CoreOutcome {
+    pub clean: bool,
+    pub tree: Option<Oid>,
+    pub conflicted_files: Vec<ConflictFile>,
+    pub messages: Vec<Message>,
+}
+
+pub(crate) struct Runner<'a> {
+    odb: &'a Odb,
+    writer: &'a loose::Writer<'a>,
+    attributes: &'a Attributes,
+    settings: Settings,
+    repository: &'a Repository,
+}
+
+impl<'a> Runner<'a> {
+    pub fn new(
+        odb: &'a Odb,
+        writer: &'a loose::Writer<'a>,
+        attributes: &'a Attributes,
+        settings: Settings,
+        repository: &'a Repository,
+    ) -> Self {
+        Self { odb, writer, attributes, settings, repository }
+    }
+}
+
+fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>) -> Result<()> {
+    let mut stack = vec![(Vec::new(), tree_oid)];
+    while let Some((prefix, oid)) = stack.pop() {
+        let Some(object) = odb.read(&oid)? else {
+            odb.notices().error(format!("Could not read {oid}"));
+            return Err(Error::fatal("failure to merge"));
+        };
+        if object.kind != ObjectKind::Tree {
+            odb.notices().error(format!("Could not read {oid}"));
+            return Err(Error::fatal("failure to merge"));
+        }
+        let mut children = Vec::new();
+        for entry in tree::entries(&object.data, oid.kind()) {
+            let entry = entry?;
+            let mut path = prefix.clone();
+            path.extend_from_slice(entry.name);
+            out.insert(path.clone(), FlatEntry { mode: entry.mode.bits(), oid: entry.oid });
+            if entry.mode.is_directory() {
+                let mut child_prefix = path;
+                child_prefix.push(b'/');
+                children.push((child_prefix, entry.oid));
+            }
+        }
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    Ok(())
+}
+
+impl<'a> MergeState<'a> {
+    fn new(
+        runner: &'a Runner<'a>,
+        base_tree_oid: Oid,
+        side_tree_oids: [Oid; 2],
+        branch1: Vec<u8>,
+        branch2: Vec<u8>,
+        ancestor: Vec<u8>,
+        call_depth: usize,
+    ) -> Self {
+        let abs = Version::absent(runner.odb.hash());
+        let _ = abs;
+        Self {
+            odb: runner.odb,
+            writer: runner.writer,
+            attributes: runner.attributes,
+            repository: runner.repository,
+            settings: &runner.settings,
+            hash: runner.odb.hash(),
+            call_depth,
+            branch1,
+            branch2,
+            ancestor,
+            paths: BTreeMap::new(),
+            conflicted: BTreeMap::new(),
+            conflicts: BTreeMap::new(),
+            base_tree: BTreeMap::new(),
+            side_trees: [BTreeMap::new(), BTreeMap::new()],
+            dirs_removed: [BTreeMap::new(), BTreeMap::new()],
+            dir_rename_count: [BTreeMap::new(), BTreeMap::new()],
+            dir_renames: [BTreeMap::new(), BTreeMap::new()],
+            pairs: [Vec::new(), Vec::new()],
+            base_tree_oid,
+            side_tree_oids,
+        }
+    }
+
+    fn path_msg(&mut self, kind: &'static str, paths: &[&[u8]], text: Vec<u8>) {
+        if self.call_depth > 0 && self.settings.verbosity < 5 {
+            return;
+        }
+        let Some(primary) = paths.first() else { return };
+        let mut all_paths: Vec<Vec<u8>> = Vec::with_capacity(paths.len());
+        for path in paths {
+            all_paths.push(path.to_vec());
+        }
+        let message = Message { paths: all_paths, kind, text };
+        self.conflicts.entry(primary.to_vec()).or_default().push(message);
+    }
+
+    fn collect_merge_info(&mut self, base_tree: Oid, side1_tree: Oid, side2_tree: Oid) -> Result<()> {
+        flatten_tree(self.odb, base_tree, &mut self.base_tree)?;
+        flatten_tree(self.odb, side1_tree, &mut self.side_trees[0])?;
+        flatten_tree(self.odb, side2_tree, &mut self.side_trees[1])?;
+        let mut all: BTreeSet<Vec<u8>> = BTreeSet::new();
+        all.extend(self.base_tree.keys().cloned());
+        all.extend(self.side_trees[0].keys().cloned());
+        all.extend(self.side_trees[1].keys().cloned());
+        for path in all {
+            self.collect_path(&path)?;
+        }
+        self.compute_dirs_removed();
+        Ok(())
+    }
+
+    fn collect_path(&mut self, path: &[u8]) -> Result<()> {
+        let hash = self.hash;
+        let mut stages = [Version::absent(hash); 3];
+        let mut mask = 0u8;
+        let mut dirmask = 0u8;
+        if let Some(entry) = self.base_tree.get(path) {
+            mask |= 1;
+            if is_dir(entry.mode) {
+                dirmask |= 1;
+            }
+            stages[0] = Version::new(entry.mode, entry.oid);
+        }
+        for side in 0..2 {
+            if let Some(entry) = self.side_trees[side].get(path) {
+                let bit = 1 << (side + 1);
+                mask |= bit;
+                if is_dir(entry.mode) {
+                    dirmask |= bit;
+                }
+                stages[side + 1] = Version::new(entry.mode, entry.oid);
+            }
+        }
+        let filemask = mask & !dirmask;
+        let mbase_null = mask & 1 == 0;
+        let side1_null = mask & 2 == 0;
+        let side2_null = mask & 4 == 0;
+        let side1_matches_mbase =
+            !side1_null && !mbase_null && stages[1].matches(&stages[0]);
+        let side2_matches_mbase =
+            !side2_null && !mbase_null && stages[2].matches(&stages[0]);
+        let sides_match = !side1_null && !side2_null && stages[1].matches(&stages[2]);
+        let dir = parent_dir(path);
+        let offset = basename_offset_for(&dir);
+        let resolved = |version: Version| PathInfo {
+            merged: Merged {
+                result: version,
+                is_null: false,
+                clean: true,
+                directory_name: dir.clone(),
+                basename_offset: offset,
+            },
+            stages: [Version::absent(hash); 3],
+            pathnames: [Vec::new(), Vec::new(), Vec::new()],
+            filemask: 0,
+            dirmask: 0,
+            df_conflict: false,
+            path_conflict: false,
+            match_mask: 0,
+        };
+        let info = if side1_matches_mbase && side2_matches_mbase {
+            resolved(stages[0])
+        } else if sides_match && filemask == 7 {
+            resolved(stages[1])
+        } else if side1_matches_mbase && filemask == 7 {
+            resolved(stages[2])
+        } else if side2_matches_mbase && filemask == 7 {
+            resolved(stages[1])
+        } else {
+            let mut match_mask = 0u8;
+            if side1_matches_mbase {
+                match_mask = if side2_matches_mbase { 7 } else { 3 };
+            } else if side2_matches_mbase {
+                match_mask = 5;
+            } else if sides_match {
+                match_mask = 6;
+            }
+            let df_conflict = filemask != 0 && dirmask != 0;
+            PathInfo {
+                merged: Merged {
+                    result: Version::absent(hash),
+                    is_null: dirmask != 0,
+                    clean: false,
+                    directory_name: dir,
+                    basename_offset: offset,
+                },
+                stages,
+                pathnames: [path.to_vec(), path.to_vec(), path.to_vec()],
+                filemask,
+                dirmask,
+                df_conflict,
+                path_conflict: false,
+                match_mask,
+            }
+        };
+        if self.paths.insert(path.to_vec(), info).is_some() {
+            return Err(Error::fatal(format!(
+                "tree has duplicate entries for '{}'",
+                String::from_utf8_lossy(path)
+            )));
+        }
+        Ok(())
+    }
+
+    fn compute_dirs_removed(&mut self) {
+        for side in 0..2 {
+            let mut removed: BTreeMap<Vec<u8>, u8> = BTreeMap::new();
+            for (path, entry) in &self.base_tree {
+                if is_dir(entry.mode) {
+                    let present = self.side_trees[side]
+                        .get(path)
+                        .is_some_and(|other| is_dir(other.mode));
+                    if !present {
+                        removed.insert(path.clone(), NOT_RELEVANT);
+                    }
+                }
+            }
+            for (path, entry) in &self.side_trees[1 - side] {
+                if is_dir(entry.mode) {
+                    continue;
+                }
+                let base_has_file =
+                    self.base_tree.get(path).is_some_and(|base| !is_dir(base.mode));
+                if base_has_file {
+                    continue;
+                }
+                let dir = parent_dir(path);
+                if let Some(slot) = removed.get_mut(&dir) {
+                    *slot = RELEVANT_FOR_SELF;
+                }
+            }
+            let self_dirs: Vec<Vec<u8>> = removed
+                .iter()
+                .filter(|(_, value)| **value == RELEVANT_FOR_SELF)
+                .map(|(key, _)| key.clone())
+                .collect();
+            if !self_dirs.is_empty() {
+                for (dir, value) in removed.iter_mut() {
+                    if *value != NOT_RELEVANT {
+                        continue;
+                    }
+                    let mut current = dir.clone();
+                    let mut found = false;
+                    while let Some(at) = current.iter().rposition(|&byte| byte == b'/') {
+                        current.truncate(at);
+                        if self_dirs.iter().any(|candidate| candidate == &current) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        *value = RELEVANT_FOR_ANCESTOR;
+                    }
+                }
+            }
+            self.dirs_removed[side] = removed;
+        }
+    }
+}
+
+impl<'a> MergeState<'a> {
+    fn detect_regular_renames(&mut self, side: usize) -> Result<()> {
+        let mut options = DiffOptions {
+            recursive: true,
+            detect_rename: 1,
+            rename_limit: if self.settings.rename_limit <= 0 {
+                7000
+            } else {
+                self.settings.rename_limit
+            },
+            rename_score: if self.settings.rename_score == 0 {
+                DEFAULT_RENAME_SCORE
+            } else {
+                self.settings.rename_score
+            },
+            rename_empty: false,
+            output_format: diff::DIFF_FORMAT_NO_OUTPUT,
+            ..DiffOptions::default()
+        };
+        let mut pairs = Vec::new();
+        diff::diff_trees(
+            self.odb,
+            &mut pairs,
+            Some(self.base_tree_oid),
+            Some(self.side_tree_oids[side]),
+            b"",
+            &mut options,
+            DEFAULT_MAX_TREE_DEPTH,
+        )?;
+        diffcore::standard(&mut options, &mut pairs, self.odb)?;
+        self.pairs[side] = pairs
+            .into_iter()
+            .filter(|pair| {
+                pair.status == diff::STATUS_ADDED || pair.status == diff::STATUS_RENAMED
+            })
+            .collect();
+        let dirs_removed = &self.dirs_removed[side];
+        let mut counts: DirRenameMap = BTreeMap::new();
+        for pair in &self.pairs[side] {
+            if pair.status == diff::STATUS_RENAMED && pair.one.path != pair.two.path {
+                merge_dir_rename::update_dir_rename_counts(
+                    dirs_removed,
+                    &pair.one.path,
+                    &pair.two.path,
+                    &mut counts,
+                );
+            }
+        }
+        counts.retain(|dir, _| dirs_removed.get(dir).copied().unwrap_or(NOT_RELEVANT) != NOT_RELEVANT);
+        self.dir_rename_count[side] = counts;
+        Ok(())
+    }
+
+    fn provisional_directory_renames(&mut self, side: usize) -> bool {
+        let (renames, splits) = merge_dir_rename::provisional_renames(&self.dir_rename_count[side]);
+        let mut clean = true;
+        for source_dir in splits {
+            let text = message([
+                &"CONFLICT (directory rename split): Unclear where to rename " as _,
+                &source_dir as _,
+                &" to; it was renamed to multiple other directories, with no destination getting a majority of the files." as _,
+            ]);
+            self.path_msg("CONFLICT (directory rename split)", &[&source_dir], text);
+            clean = false;
+        }
+        self.dir_renames[side] = renames;
+        clean
+    }
+
+    fn handle_directory_level_conflicts(&mut self) {
+        merge_dir_rename::handle_directory_level_conflicts(&mut self.dir_renames);
+    }
+}
+
+fn join_files(files: &BTreeSet<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(file);
+    }
+    out
+}
+
+impl<'a> MergeState<'a> {
+    fn path_in_way(&self, path: &[u8], side_bit: u8, pair_one_path: &[u8]) -> bool {
+        let Some(info) = self.paths.get(path) else { return false };
+        if info.merged.clean {
+            return true;
+        }
+        if side_bit & (info.filemask | info.dirmask) != 0 {
+            return true;
+        }
+        info.filemask & 1 != 0 && pair_one_path != path
+    }
+
+    fn handle_path_level_conflicts(
+        &mut self,
+        path: &[u8],
+        side: usize,
+        pair: &FilePair,
+        rename_info: &(Vec<u8>, Vec<u8>),
+        collisions: &mut CollisionMap,
+    ) -> Option<Vec<u8>> {
+        let new_path = merge_dir_rename::apply_dir_rename(rename_info, path);
+        let mut clean = true;
+        let side_bit = 1 << (side + 1);
+        let (reported, in_way, multiple, sources) = match collisions.get_mut(&new_path) {
+            Some(info) => {
+                let reported = info.reported_already;
+                let in_way = !reported && self.path_in_way(&new_path, side_bit, &pair.one.path);
+                let multiple = !reported && !in_way && info.source_files.len() > 1;
+                if in_way || multiple {
+                    info.reported_already = true;
+                }
+                (reported, in_way, multiple, info.source_files.clone())
+            }
+            None => {
+                return Some(new_path);
+            }
+        };
+        if reported {
+            clean = false;
+        } else if in_way {
+            let collision_paths = join_files(&sources);
+            let text = message([
+                &"CONFLICT (implicit dir rename): Existing file/dir at " as _,
+                &new_path as _,
+                &" in the way of implicit directory rename(s) putting the following path(s) there: " as _,
+                &collision_paths as _,
+                &"." as _,
+            ]);
+            let mut paths: Vec<&[u8]> = vec![new_path.as_slice()];
+            for file in &sources {
+                paths.push(file.as_slice());
+            }
+            self.path_msg("CONFLICT (file in way of directory rename)", &paths, text);
+            clean = false;
+        } else if multiple {
+            let collision_paths = join_files(&sources);
+            let text = message([
+                &"CONFLICT (implicit dir rename): Cannot map more than one path to " as _,
+                &new_path as _,
+                &"; implicit directory renames tried to put these paths there: " as _,
+                &collision_paths as _,
+            ]);
+            let mut paths: Vec<&[u8]> = vec![new_path.as_slice()];
+            for file in &sources {
+                paths.push(file.as_slice());
+            }
+            self.path_msg("CONFLICT(directory rename collision)", &paths, text);
+            clean = false;
+        }
+        if clean { Some(new_path) } else { None }
+    }
+
+    fn check_for_directory_rename(
+        &mut self,
+        path: &[u8],
+        side: usize,
+        pair: &FilePair,
+        dir_renames: &DirRenames,
+        exclusions: &DirRenames,
+        collisions: &mut [CollisionMap; 2],
+        clean: &mut bool,
+    ) -> Option<Vec<u8>> {
+        let other = 1 - side;
+        if dir_renames.is_empty() {
+            return None;
+        }
+        if collisions[other].contains_key(path) {
+            return None;
+        }
+        let rename_info = merge_dir_rename::check_dir_renamed(path, dir_renames)?;
+        let new_dir = rename_info.1.clone();
+        if exclusions.contains_key(&new_dir) {
+            let text = message([
+                &"WARNING: Avoiding applying " as _,
+                &rename_info.0 as _,
+                &" -> " as _,
+                &new_dir as _,
+                &" rename to " as _,
+                &path as _,
+                &", because " as _,
+                &new_dir as _,
+                &" itself was renamed." as _,
+            ]);
+            self.path_msg(
+                "Directory rename skipped since directory was renamed on both sides",
+                &[&rename_info.0, path, &new_dir],
+                text,
+            );
+            return None;
+        }
+        let result = self.handle_path_level_conflicts(
+            path,
+            side,
+            pair,
+            &rename_info,
+            &mut collisions[side],
+        );
+        if result.is_none() {
+            *clean = false;
+        }
+        result
+    }
+}
+
+impl<'a> MergeState<'a> {
+    fn apply_directory_rename_modifications(
+        &mut self,
+        pair: &mut FilePair,
+        new_path: Vec<u8>,
+    ) {
+        let old_path = pair.two.path.clone();
+        let Some(mut ci) = self.paths.remove(&old_path) else { return };
+        let mut parent_name;
+        let mut dirs_to_insert: Vec<Vec<u8>> = Vec::new();
+        let mut cur_path = new_path;
+        loop {
+            let Some(at) = cur_path.iter().rposition(|&byte| byte == b'/') else {
+                parent_name = Vec::new();
+                break;
+            };
+            let candidate = cur_path[..at].to_vec();
+            if self.paths.contains_key(&candidate) {
+                parent_name = candidate;
+                break;
+            }
+            dirs_to_insert.push(candidate.clone());
+            cur_path = candidate;
+        }
+        let hash = self.hash;
+        let filemask_for_dir = ci.filemask;
+        for cur_dir in dirs_to_insert.iter().rev() {
+            let dir_ci = PathInfo {
+                merged: Merged {
+                    result: Version::absent(hash),
+                    is_null: false,
+                    clean: false,
+                    directory_name: parent_name.clone(),
+                    basename_offset: basename_offset_for(&parent_name),
+                },
+                stages: [Version::absent(hash); 3],
+                pathnames: [Vec::new(), Vec::new(), Vec::new()],
+                filemask: 0,
+                dirmask: filemask_for_dir,
+                df_conflict: false,
+                path_conflict: false,
+                match_mask: 0,
+            };
+            self.paths.insert(cur_dir.clone(), dir_ci);
+            parent_name = cur_dir.clone();
+        }
+        if ci.dirmask != 0 {
+            let mut file_ci = ci.clone();
+            file_ci.dirmask = 0;
+            file_ci.stages[1] = Version::absent(hash);
+            ci.filemask = 0;
+            ci.merged.clean = true;
+            for index in 0..3 {
+                if ci.dirmask & (1 << index) == 0 {
+                    ci.stages[index] = Version::absent(hash);
+                }
+            }
+            self.paths.insert(old_path.clone(), ci);
+            ci = file_ci;
+        }
+        let branch1 = self.branch1.clone();
+        let branch2 = self.branch2.clone();
+        let branch_with_new_path = if ci.filemask == 2 { branch1.clone() } else { branch2.clone() };
+        let branch_with_dir_rename = if ci.filemask == 2 { branch2.clone() } else { branch1.clone() };
+        ci.merged.directory_name = parent_name;
+        ci.merged.basename_offset = basename_offset_for(&ci.merged.directory_name);
+        if let Some(existing) = self.paths.remove(&cur_path) {
+            let mut combined = existing;
+            combined.filemask |= ci.filemask;
+            if combined.dirmask != 0 {
+                combined.df_conflict = true;
+            }
+            let index = (ci.filemask >> 1) as usize;
+            if index < 3 {
+                combined.pathnames[index] = ci.pathnames[index].clone();
+                combined.stages[index] = ci.stages[index];
+            }
+            ci = combined;
+        }
+        let mode_true = self.settings.directory_renames == DirectoryRenames::True;
+        if mode_true {
+            let text = if pair.status == diff::STATUS_ADDED {
+                message([
+                    &"Path updated: " as _,
+                    &old_path as _,
+                    &" added in " as _,
+                    &branch_with_new_path as _,
+                    &" inside a directory that was renamed in " as _,
+                    &branch_with_dir_rename as _,
+                    &"; moving it to " as _,
+                    &cur_path as _,
+                    &"." as _,
+                ])
+            } else {
+                message([
+                    &"Path updated: " as _,
+                    &pair.one.path as _,
+                    &" renamed to " as _,
+                    &old_path as _,
+                    &" in " as _,
+                    &branch_with_new_path as _,
+                    &", inside a directory that was renamed in " as _,
+                    &branch_with_dir_rename as _,
+                    &"; moving it to " as _,
+                    &cur_path as _,
+                    &"." as _,
+                ])
+            };
+            self.path_msg(
+                "Path updated due to directory rename",
+                &[&cur_path, &old_path],
+                text,
+            );
+        } else {
+            ci.path_conflict = true;
+            let text = if pair.status == diff::STATUS_ADDED {
+                message([
+                    &"CONFLICT (file location): " as _,
+                    &old_path as _,
+                    &" added in " as _,
+                    &branch_with_new_path as _,
+                    &" inside a directory that was renamed in " as _,
+                    &branch_with_dir_rename as _,
+                    &", suggesting it should perhaps be moved to " as _,
+                    &cur_path as _,
+                    &"." as _,
+                ])
+            } else {
+                message([
+                    &"CONFLICT (file location): " as _,
+                    &pair.one.path as _,
+                    &" renamed to " as _,
+                    &old_path as _,
+                    &" in " as _,
+                    &branch_with_new_path as _,
+                    &", inside a directory that was renamed in " as _,
+                    &branch_with_dir_rename as _,
+                    &", suggesting it should perhaps be moved to " as _,
+                    &cur_path as _,
+                    &"." as _,
+                ])
+            };
+            self.path_msg(
+                "CONFLICT (directory rename suggested)",
+                &[&cur_path, &old_path],
+                text,
+            );
+        }
+        self.paths.insert(cur_path.clone(), ci);
+        pair.two.path = cur_path;
+    }
+
+    fn collect_renames(
+        &mut self,
+        side: usize,
+        collisions: &mut [CollisionMap; 2],
+        out: &mut Vec<FilePair>,
+    ) -> Result<bool> {
+        let mut clean = true;
+        let side_pairs = std::mem::take(&mut self.pairs[side]);
+        let dir_renames_other = self.dir_renames[1 - side].clone();
+        let exclusions = self.dir_renames[side].clone();
+        for mut pair in side_pairs {
+            if pair.status != diff::STATUS_ADDED && pair.status != diff::STATUS_RENAMED {
+                continue;
+            }
+            let mut new_path: Option<Vec<u8>> = None;
+            let skip_check =
+                self.settings.directory_renames == DirectoryRenames::None
+                    && pair.status == diff::STATUS_RENAMED;
+            if !skip_check {
+                new_path = self.check_for_directory_rename(
+                    &pair.two.path,
+                    side,
+                    &pair,
+                    &dir_renames_other,
+                    &exclusions,
+                    collisions,
+                    &mut clean,
+                );
+            }
+            if pair.status != diff::STATUS_RENAMED && new_path.is_none() {
+                continue;
+            }
+            if let Some(new_path) = new_path {
+                self.apply_directory_rename_modifications(&mut pair, new_path);
+            }
+            pair.score = (side + 1) as i32;
+            out.push(pair);
+        }
+        Ok(clean)
+    }
+
+    fn detect_and_process_renames(&mut self) -> Result<bool> {
+        if !self.settings.detect_renames {
+            return Ok(true);
+        }
+        self.detect_regular_renames(0)?;
+        self.detect_regular_renames(1)?;
+        let mut clean = true;
+        let need_dir_renames = self.call_depth == 0
+            && self.settings.directory_renames != DirectoryRenames::None;
+        if need_dir_renames {
+            if !self.provisional_directory_renames(0) {
+                clean = false;
+            }
+            if !self.provisional_directory_renames(1) {
+                clean = false;
+            }
+            self.handle_directory_level_conflicts();
+        }
+        let collision0 = merge_dir_rename::compute_collisions(&self.dir_renames[1], &self.pairs[0]);
+        let collision1 = merge_dir_rename::compute_collisions(&self.dir_renames[0], &self.pairs[1]);
+        let mut collisions = [collision0, collision1];
+        let mut combined = Vec::new();
+        if !self.collect_renames(0, &mut collisions, &mut combined)? {
+            clean = false;
+        }
+        if !self.collect_renames(1, &mut collisions, &mut combined)? {
+            clean = false;
+        }
+        combined.sort_by(|a, b| a.one.path.cmp(&b.one.path));
+        if !self.process_renames(&mut combined)? {
+            clean = false;
+        }
+        Ok(clean)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeDriver {
+    Text,
+    Binary,
+    Union,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeStatus {
+    Ok,
+    Conflict,
+    BinaryConflict,
+}
+
+fn parse_marker_size(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut index = 0usize;
+    let mut negative = false;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        negative = bytes[0] == b'-';
+        index = 1;
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &byte in &bytes[index..] {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(i64::from(byte - b'0'))?;
+    }
+    Some(if negative { -value } else { value })
+}
+
+impl<'a> MergeState<'a> {
+    fn merge_driver_and_marker(&self, path: &[u8]) -> Result<(MergeDriver, usize)> {
+        let sources = Sources {
+            repository: Some(self.repository),
+            odb: Some(self.odb),
+            index: None,
+        };
+        let (values, warnings) = self.attributes.get_with_warnings(sources, path)?;
+        for warning in warnings {
+            self.odb.notices().warning(warning);
+        }
+        let driver = match values.get(b"merge".as_slice()) {
+            None | Some(AttrValue::True) | Some(AttrValue::Unset) => MergeDriver::Text,
+            Some(AttrValue::False) => MergeDriver::Binary,
+            Some(AttrValue::Value(name)) => match name.as_slice() {
+                b"text" => MergeDriver::Text,
+                b"binary" => MergeDriver::Binary,
+                b"union" => MergeDriver::Union,
+                _ => {
+                    let key = format!("merge.{}.driver", String::from_utf8_lossy(name));
+                    if self.repository.config.get(&key).is_some() {
+                        return Err(Error::unsupported(format!(
+                            "merge driver '{}'",
+                            String::from_utf8_lossy(name)
+                        )));
+                    }
+                    MergeDriver::Text
+                }
+            },
+        };
+        let mut marker_size = xmerge::DEFAULT_CONFLICT_MARKER_SIZE;
+        if let Some(AttrValue::Value(value)) = values.get(b"conflict-marker-size".as_slice()) {
+            match parse_marker_size(value) {
+                Some(size) if size > 0 => marker_size = size as usize,
+                Some(_) => {}
+                None => {
+                    let text = message([
+                        &"invalid marker-size '" as _,
+                        value as _,
+                        &"', expecting an integer" as _,
+                    ]);
+                    self.odb.notices().warning(text);
+                }
+            }
+        }
+        Ok((driver, marker_size))
+    }
+
+    fn read_blob_for_merge(&self, oid: Oid) -> Result<Vec<u8>> {
+        if oid.is_null() {
+            return Ok(Vec::new());
+        }
+        let Some(object) = self.odb.read(&oid)? else {
+            return Err(Error::fatal(format!("unable to read blob object {oid}")));
+        };
+        if object.kind != ObjectKind::Blob {
+            return Err(Error::fatal(format!("unable to read blob object {oid}")));
+        }
+        Ok(object.data)
+    }
+
+    fn merge_3way(
+        &mut self,
+        path: &[u8],
+        base_oid: Option<Oid>,
+        our_oid: Oid,
+        their_oid: Oid,
+        pathnames: &[Vec<u8>; 3],
+        extra_marker_size: usize,
+    ) -> Result<(MergeStatus, Vec<u8>)> {
+        let (driver, marker_size) = self.merge_driver_and_marker(path)?;
+        let base = match base_oid {
+            Some(oid) => self.read_blob_for_merge(oid)?,
+            None => Vec::new(),
+        };
+        let ours = self.read_blob_for_merge(our_oid)?;
+        let theirs = self.read_blob_for_merge(their_oid)?;
+        let same_names = pathnames[0] == pathnames[1] && pathnames[1] == pathnames[2];
+        let (base_label, name1, name2) = if same_names {
+            (self.ancestor.clone(), self.branch1.clone(), self.branch2.clone())
+        } else {
+            (
+                join_label(&self.ancestor, &pathnames[0]),
+                join_label(&self.branch1, &pathnames[1]),
+                join_label(&self.branch2, &pathnames[2]),
+            )
+        };
+        let binary = base.len() > xmerge::MAX_XDIFF_SIZE
+            || ours.len() > xmerge::MAX_XDIFF_SIZE
+            || theirs.len() > xmerge::MAX_XDIFF_SIZE
+            || xdiff::is_binary(&base)
+            || xdiff::is_binary(&ours)
+            || xdiff::is_binary(&theirs);
+        let variant = if driver == MergeDriver::Union {
+            XFavor::Union
+        } else if self.call_depth > 0 {
+            XFavor::None
+        } else {
+            match self.settings.favor {
+                Favor::Ours => XFavor::Ours,
+                Favor::Theirs => XFavor::Theirs,
+                Favor::None => XFavor::None,
+            }
+        };
+        if driver == MergeDriver::Binary || binary {
+            let virtual_ancestor = self.call_depth > 0;
+            let (status, data) = if virtual_ancestor {
+                (MergeStatus::Ok, base)
+            } else {
+                match variant {
+                    XFavor::Ours => (MergeStatus::Ok, ours),
+                    XFavor::Theirs => (MergeStatus::Ok, theirs),
+                    _ => (MergeStatus::BinaryConflict, ours),
+                }
+            };
+            if status == MergeStatus::BinaryConflict {
+                let text = message([
+                    &"warning: Cannot merge binary files: " as _,
+                    &path as _,
+                    &" (" as _,
+                    &name1 as _,
+                    &" vs. " as _,
+                    &name2 as _,
+                    &")" as _,
+                ]);
+                self.path_msg("CONFLICT (binary)", &[path], text);
+            }
+            return Ok((status, data));
+        }
+        let params = MergeParams {
+            flags: self.settings.xdl_flags,
+            level: Level::Zealous,
+            style: self.settings.conflict_style,
+            favor: variant,
+            marker_size: marker_size + extra_marker_size,
+            ancestor: &base_label,
+            file1: &name1,
+            file2: &name2,
+        };
+        let merged = xmerge::merge(&base, &ours, &theirs, &params);
+        let status = if merged.conflicts > 0 {
+            MergeStatus::Conflict
+        } else {
+            MergeStatus::Ok
+        };
+        Ok((status, merged.data))
+    }
+
+    fn handle_content_merge(
+        &mut self,
+        path: &[u8],
+        o: &Version,
+        a: &Version,
+        b: &Version,
+        pathnames: &[Vec<u8>; 3],
+        extra_marker_size: usize,
+        record_object: bool,
+        result: &mut Version,
+    ) -> Result<bool> {
+        let mut clean = true;
+        if a.mode == b.mode || a.mode == o.mode {
+            result.mode = b.mode;
+        } else {
+            result.mode = a.mode;
+            clean = b.mode == o.mode;
+        }
+        if a.oid == b.oid || a.oid == o.oid {
+            result.oid = b.oid;
+        } else if b.oid == o.oid {
+            result.oid = a.oid;
+        } else if is_reg(a.mode) {
+            let two_way = (o.mode & S_IFMT) != (a.mode & S_IFMT);
+            let base_oid = if two_way { None } else { Some(o.oid) };
+            let (status, data) =
+                self.merge_3way(path, base_oid, a.oid, b.oid, pathnames, extra_marker_size)?;
+            if record_object {
+                let failure = || Error::fatal("failure to merge");
+                let oid = self.writer.write(ObjectKind::Blob, &data, failure)?;
+                result.oid = oid;
+            }
+            if status != MergeStatus::Ok {
+                clean = false;
+            }
+            let text = message([&"Auto-merging " as _, &path as _]);
+            self.path_msg("Auto-merging", &[path], text);
+        } else if is_gitlink(a.mode) {
+            return Err(Error::unsupported("merging submodule commits"));
+        } else if is_lnk(a.mode) {
+            if self.call_depth > 0 {
+                clean = false;
+                result.mode = o.mode;
+                result.oid = o.oid;
+            } else {
+                match self.settings.favor {
+                    Favor::None => {
+                        clean = false;
+                        result.oid = a.oid;
+                    }
+                    Favor::Ours => result.oid = a.oid,
+                    Favor::Theirs => result.oid = b.oid,
+                }
+            }
+        } else {
+            return Err(Error::unsupported("merging unknown object type"));
+        }
+        Ok(clean)
+    }
+}
+
+fn join_label(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    out.push(b':');
+    out.extend_from_slice(path);
+    out
+}
+
+fn conflict_clone(paths: &BTreeMap<Vec<u8>, PathInfo>, path: &[u8]) -> Result<PathInfo> {
+    paths
+        .get(path)
+        .cloned()
+        .ok_or_else(|| Error::fatal("failure to merge"))
+}
+
+impl<'a> MergeState<'a> {
+    fn process_renames(&mut self, renames: &mut [FilePair]) -> Result<bool> {
+        let mut clean_merge = true;
+        let mut i = 0usize;
+        while i < renames.len() {
+            let pair = renames[i].clone();
+            let oldpath = pair.one.path.clone();
+            let newpath = pair.two.path.clone();
+            if oldpath == newpath {
+                i += 1;
+                continue;
+            }
+            let Some(old_entry) = self.paths.get(&oldpath) else {
+                i += 1;
+                continue;
+            };
+            if old_entry.merged.clean {
+                i += 1;
+                continue;
+            }
+            if i + 1 < renames.len() && renames[i + 1].one.path == oldpath {
+                let pathnames: [Vec<u8>; 3] = [
+                    oldpath.clone(),
+                    newpath.clone(),
+                    renames[i + 1].two.path.clone(),
+                ];
+                let mut base = conflict_clone(&self.paths, &pathnames[0])?;
+                let mut side1 = conflict_clone(&self.paths, &pathnames[1])?;
+                let mut side2 = conflict_clone(&self.paths, &pathnames[2])?;
+                if pathnames[1] == pathnames[2] {
+                    side1.stages[0] = base.stages[0];
+                    side1.filemask |= 1;
+                    base.merged.is_null = true;
+                    base.merged.clean = true;
+                    self.paths.insert(pathnames[0].clone(), base);
+                    self.paths.insert(pathnames[1].clone(), side1);
+                    i += 2;
+                    continue;
+                }
+                let record_object = true;
+                let mut merged = Version::absent(self.hash);
+                let clean = self.handle_content_merge(
+                    &oldpath,
+                    &base.stages[0],
+                    &side1.stages[1],
+                    &side2.stages[2],
+                    &pathnames,
+                    1 + 2 * self.call_depth,
+                    record_object,
+                    &mut merged,
+                )?;
+                clean_merge = clean;
+                let mut was_binary_blob = false;
+                if !clean
+                    && merged.mode == side1.stages[1].mode
+                    && merged.oid == side1.stages[1].oid
+                {
+                    was_binary_blob = true;
+                }
+                side1.stages[1] = merged;
+                if was_binary_blob {
+                    merged.oid = side2.stages[2].oid;
+                    merged.mode = side2.stages[2].mode;
+                }
+                side2.stages[2] = merged;
+                side1.path_conflict = true;
+                side2.path_conflict = true;
+                base.path_conflict = true;
+                let text = message([
+                    &"CONFLICT (rename/rename): " as _,
+                    &pathnames[0] as _,
+                    &" renamed to " as _,
+                    &pathnames[1] as _,
+                    &" in " as _,
+                    &self.branch1 as _,
+                    &" and to " as _,
+                    &pathnames[2] as _,
+                    &" in " as _,
+                    &self.branch2 as _,
+                    &"." as _,
+                ]);
+                self.path_msg(
+                    "CONFLICT (rename/rename)",
+                    &[&pathnames[0], &pathnames[1], &pathnames[2]],
+                    text,
+                );
+                self.paths.insert(pathnames[0].clone(), base);
+                self.paths.insert(pathnames[1].clone(), side1);
+                self.paths.insert(pathnames[2].clone(), side2);
+                i += 2;
+                continue;
+            }
+            let mut oldinfo = conflict_clone(&self.paths, &oldpath)?;
+            let mut newinfo = conflict_clone(&self.paths, &newpath)?;
+            let target_index = pair.score as usize;
+            if target_index != 1 && target_index != 2 {
+                return Err(Error::fatal("failure to merge"));
+            }
+            let other_source_index = 3 - target_index;
+            let old_sidemask = 1u8 << other_source_index;
+            let source_deleted = oldinfo.filemask == 1;
+            let mut collision = newinfo.filemask & old_sidemask != 0;
+            let type_changed = !source_deleted
+                && is_reg(oldinfo.stages[other_source_index].mode)
+                    != is_reg(newinfo.stages[target_index].mode);
+            if type_changed && collision {
+                collision = false;
+            }
+            let mut rename_branch: &[u8] = &[];
+            let mut delete_branch: &[u8] = &[];
+            if source_deleted {
+                if target_index == 1 {
+                    rename_branch = &self.branch1;
+                    delete_branch = &self.branch2;
+                } else {
+                    rename_branch = &self.branch2;
+                    delete_branch = &self.branch1;
+                }
+            }
+            if collision && !source_deleted {
+                let mut pathnames: [Vec<u8>; 3] = [
+                    oldpath.clone(),
+                    oldpath.clone(),
+                    oldpath.clone(),
+                ];
+                pathnames[target_index] = newpath.clone();
+                let base = conflict_clone(&self.paths, &pathnames[0])?;
+                let side1 = conflict_clone(&self.paths, &pathnames[1])?;
+                let side2 = conflict_clone(&self.paths, &pathnames[2])?;
+                let mut merged = Version::absent(self.hash);
+                let clean = self.handle_content_merge(
+                    &pair.one.path,
+                    &base.stages[0],
+                    &side1.stages[1],
+                    &side2.stages[2],
+                    &pathnames,
+                    1 + 2 * self.call_depth,
+                    true,
+                    &mut merged,
+                )?;
+                newinfo.stages[target_index] = merged;
+                if !clean {
+                    let text = message([
+                        &"CONFLICT (rename involved in collision): rename of " as _,
+                        &oldpath as _,
+                        &" -> " as _,
+                        &newpath as _,
+                        &" has content conflicts AND collides with another path; this may result in nested conflict markers." as _,
+                    ]);
+                    self.path_msg(
+                        "CONFLICT (rename involved in collision)",
+                        &[&newpath, &oldpath],
+                        text,
+                    );
+                }
+            } else if collision && source_deleted {
+                newinfo.path_conflict = true;
+                let text = message([
+                    &"CONFLICT (rename/delete): " as _,
+                    &oldpath as _,
+                    &" renamed to " as _,
+                    &newpath as _,
+                    &" in " as _,
+                    &rename_branch as _,
+                    &", but deleted in " as _,
+                    &delete_branch as _,
+                    &"." as _,
+                ]);
+                self.path_msg(
+                    "CONFLICT (rename/delete)",
+                    &[&newpath, &oldpath],
+                    text,
+                );
+            } else {
+                newinfo.stages[0] = oldinfo.stages[0];
+                newinfo.filemask |= 1;
+                newinfo.pathnames[0] = oldpath.clone();
+                if type_changed {
+                    oldinfo.stages[0] = Version::absent(self.hash);
+                    oldinfo.filemask &= 0x06;
+                } else if source_deleted {
+                    newinfo.path_conflict = true;
+                    let text = message([
+                        &"CONFLICT (rename/delete): " as _,
+                        &oldpath as _,
+                        &" renamed to " as _,
+                        &newpath as _,
+                        &" in " as _,
+                        &rename_branch as _,
+                        &", but deleted in " as _,
+                        &delete_branch as _,
+                        &"." as _,
+                    ]);
+                    self.path_msg(
+                        "CONFLICT (rename/delete)",
+                        &[&newpath, &oldpath],
+                        text,
+                    );
+                } else {
+                    newinfo.stages[other_source_index] = oldinfo.stages[other_source_index];
+                    newinfo.filemask |= 1 << other_source_index;
+                    newinfo.pathnames[other_source_index] = oldpath.clone();
+                }
+            }
+            if !type_changed {
+                oldinfo.merged.is_null = true;
+                oldinfo.merged.clean = true;
+            }
+            self.paths.insert(oldpath, oldinfo);
+            self.paths.insert(newpath, newinfo);
+            i += 1;
+        }
+        Ok(clean_merge)
+    }
+}
+
+#[derive(Default)]
+struct DirMetadata {
+    versions: Vec<(Vec<u8>, Version)>,
+    offsets: Vec<(Vec<u8>, usize)>,
+    last_directory: Option<Vec<u8>>,
+}
+
+impl<'a> MergeState<'a> {
+    fn unique_path(&self, path: &[u8], branch: &[u8]) -> Vec<u8> {
+        let mut new_path = path.to_vec();
+        new_path.push(b'~');
+        for &byte in branch {
+            new_path.push(if byte == b'/' { b'_' } else { byte });
+        }
+        let base_len = new_path.len();
+        let mut suffix = 0u32;
+        while self.paths.contains_key(&new_path) {
+            new_path.truncate(base_len);
+            new_path.extend_from_slice(format!("_{suffix}").as_bytes());
+            suffix += 1;
+        }
+        new_path
+    }
+
+    fn record_entry_for_tree(&self, meta: &mut DirMetadata, path: &[u8], merged: &Merged) {
+        if merged.is_null {
+            return;
+        }
+        let offset = merged.basename_offset.min(path.len());
+        let basename = path[offset..].to_vec();
+        meta.versions.push((basename, merged.result));
+    }
+
+    fn write_tree_object(&self, entries: &mut [(Vec<u8>, Version)]) -> Result<Oid> {
+        entries.sort_by(|(a_name, a_ver), (b_name, b_ver)| {
+            tree::compare_names(
+                (a_name, Mode::from_bits(a_ver.mode)),
+                (b_name, Mode::from_bits(b_ver.mode)),
+            )
+        });
+        let mut buf = Vec::new();
+        for (name, version) in entries.iter() {
+            buf.extend_from_slice(format!("{:o} ", version.mode).as_bytes());
+            buf.extend_from_slice(name);
+            buf.push(0);
+            buf.extend_from_slice(version.oid.as_raw());
+        }
+        let failure = || Error::fatal("failure to merge");
+        self.writer.write(ObjectKind::Tree, &buf, failure)
+    }
+
+    fn write_completed_directory(
+        &mut self,
+        new_directory_name: &[u8],
+        meta: &mut DirMetadata,
+        record_tree: bool,
+    ) -> Result<()> {
+        if meta.last_directory.as_deref() == Some(new_directory_name) {
+            return Ok(());
+        }
+        let start_new = match &meta.last_directory {
+            None => true,
+            Some(last) => new_directory_name.starts_with(last.as_slice()),
+        };
+        if start_new {
+            let offset = meta.versions.len();
+            meta.last_directory = Some(new_directory_name.to_vec());
+            meta.offsets.push((new_directory_name.to_vec(), offset));
+            return Ok(());
+        }
+        let last = meta.last_directory.clone().unwrap_or_default();
+        let offset = meta.offsets.last().map(|(_, offset)| *offset).unwrap_or(0);
+        let mut entries = meta.versions.split_off(offset.min(meta.versions.len()));
+        let empty = entries.is_empty();
+        let written_oid = if !empty && record_tree {
+            Some(self.write_tree_object(&mut entries)?)
+        } else {
+            None
+        };
+        if let Some(dir_info) = self.paths.get_mut(&last) {
+            if empty {
+                dir_info.merged.is_null = true;
+            } else {
+                dir_info.merged.is_null = false;
+                dir_info.merged.result.mode = Mode::DIRECTORY.bits();
+                if let Some(oid) = written_oid {
+                    dir_info.merged.result.oid = oid;
+                }
+            }
+        }
+        meta.offsets.pop();
+        let prev_dir = meta.offsets.last().map(|(dir, _)| dir.clone());
+        if prev_dir.as_deref() != Some(new_directory_name) {
+            let offset = meta.versions.len();
+            meta.offsets.push((new_directory_name.to_vec(), offset));
+        }
+        meta.last_directory = Some(new_directory_name.to_vec());
+        Ok(())
+    }
+}
+
+fn cmp_dirs_next_to_children(one: &[u8], two: &[u8]) -> std::cmp::Ordering {
+    let mut i = 0usize;
+    while i < one.len() && i < two.len() && one[i] == two[i] {
+        i += 1;
+    }
+    let c1 = if i < one.len() { one[i] } else { b'/' };
+    let c2 = if i < two.len() { two[i] } else { b'/' };
+    if c1 == c2 {
+        if i < one.len() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }
+    } else {
+        c1.cmp(&c2)
+    }
+}
+
+impl<'a> MergeState<'a> {
+    fn process_entry(
+        &mut self,
+        mut path: Vec<u8>,
+        mut ci: PathInfo,
+        meta: &mut DirMetadata,
+    ) -> Result<(Vec<u8>, bool)> {
+        let mut df_file_index = 0usize;
+        let hash = self.hash;
+        if ci.dirmask != 0 {
+            self.record_entry_for_tree(meta, &path, &ci.merged);
+            if ci.filemask == 0 {
+                self.paths.insert(path.clone(), ci);
+                return Ok((path, true));
+            }
+        }
+        if ci.df_conflict && ci.merged.result.mode == 0 {
+            ci.df_conflict = false;
+            ci.merged.clean = false;
+            ci.merged.is_null = false;
+            ci.match_mask &= !ci.dirmask;
+            ci.dirmask = 0;
+            for index in 0..3 {
+                if ci.filemask & (1 << index) == 0 {
+                    ci.stages[index] = Version::absent(hash);
+                }
+            }
+        } else if ci.df_conflict && ci.merged.result.mode != 0 {
+            if ci.filemask == 1 {
+                ci.filemask = 0;
+                self.paths.insert(path.clone(), ci);
+                return Ok((path, true));
+            }
+            let old_path = path.clone();
+            let mut new_ci = ci.clone();
+            new_ci.match_mask &= !new_ci.dirmask;
+            new_ci.dirmask = 0;
+            for index in 0..3 {
+                if new_ci.filemask & (1 << index) == 0 {
+                    new_ci.stages[index] = Version::absent(hash);
+                }
+            }
+            df_file_index = if ci.dirmask & 2 != 0 { 2 } else { 1 };
+            let branch = if df_file_index == 1 { self.branch1.clone() } else { self.branch2.clone() };
+            let new_path = self.unique_path(&old_path, &branch);
+            let text = message([
+                &"CONFLICT (file/directory): directory in the way of " as _,
+                &old_path as _,
+                &" from " as _,
+                &branch as _,
+                &"; moving it to " as _,
+                &new_path as _,
+                &" instead." as _,
+            ]);
+            self.path_msg(
+                "CONFLICT (file/directory)",
+                &[&new_path, &old_path],
+                text,
+            );
+            let mut dir_ci = ci.clone();
+            dir_ci.filemask = 0;
+            self.paths.insert(old_path, dir_ci);
+            self.paths.insert(new_path.clone(), new_ci.clone());
+            path = new_path;
+            ci = new_ci;
+        }
+        if ci.match_mask != 0 {
+            ci.merged.clean = !ci.df_conflict && !ci.path_conflict;
+            if ci.match_mask == 6 {
+                ci.merged.result = ci.stages[1];
+            } else {
+                let othermask = 7 & !ci.match_mask;
+                let side = if othermask == 4 { 2 } else { 1 };
+                ci.merged.result = ci.stages[side];
+                ci.merged.is_null = ci.merged.result.mode == 0;
+                if ci.merged.is_null {
+                    ci.merged.clean = true;
+                }
+            }
+        } else if ci.filemask >= 6
+            && (ci.stages[1].mode & S_IFMT) != (ci.stages[2].mode & S_IFMT)
+        {
+            if self.call_depth > 0 {
+                ci.merged.clean = false;
+                ci.merged.result = ci.stages[0];
+                ci.merged.is_null = ci.merged.result.mode == 0;
+            } else {
+                let o_mode = ci.stages[0].mode;
+                let a_mode = ci.stages[1].mode;
+                let b_mode = ci.stages[2].mode;
+                let mut rename_a = false;
+                let mut rename_b = false;
+                if is_reg(a_mode) {
+                    rename_a = true;
+                } else if is_reg(b_mode) {
+                    rename_b = true;
+                } else {
+                    rename_a = true;
+                    rename_b = true;
+                }
+                let a_path = if rename_a {
+                    Some(self.unique_path(&path, &self.branch1))
+                } else {
+                    None
+                };
+                let b_path = if rename_b {
+                    Some(self.unique_path(&path, &self.branch2))
+                } else {
+                    None
+                };
+                let text = if rename_a && rename_b {
+                    message([
+                        &"CONFLICT (distinct types): " as _,
+                        &path as _,
+                        &" had different types on each side; renamed both of them so each can be recorded somewhere." as _,
+                    ])
+                } else {
+                    let renamed = if rename_a {
+                        a_path.as_deref().unwrap_or(&path)
+                    } else {
+                        b_path.as_deref().unwrap_or(&path)
+                    };
+                    let _ = renamed;
+                    message([
+                        &"CONFLICT (distinct types): " as _,
+                        &path as _,
+                        &" had different types on each side; renamed one of them so each can be recorded somewhere." as _,
+                    ])
+                };
+                let mut msg_paths: Vec<&[u8]> = vec![path.as_slice()];
+                if let Some(a) = &a_path {
+                    msg_paths.push(a.as_slice());
+                }
+                if let Some(b) = &b_path {
+                    msg_paths.push(b.as_slice());
+                }
+                self.path_msg("CONFLICT (distinct modes)", &msg_paths, text);
+                ci.merged.clean = false;
+                let mut new_ci = ci.clone();
+                new_ci.merged.result.mode = ci.stages[2].mode;
+                new_ci.merged.result.oid = ci.stages[2].oid;
+                new_ci.stages[1] = Version::absent(hash);
+                new_ci.filemask = 5;
+                if (b_mode & S_IFMT) != (o_mode & S_IFMT) {
+                    new_ci.stages[0] = Version::absent(hash);
+                    new_ci.filemask = 4;
+                }
+                ci.merged.result.mode = ci.stages[1].mode;
+                ci.merged.result.oid = ci.stages[1].oid;
+                ci.stages[2] = Version::absent(hash);
+                ci.filemask = 3;
+                if (a_mode & S_IFMT) != (o_mode & S_IFMT) {
+                    ci.stages[0] = Version::absent(hash);
+                    ci.filemask = 2;
+                }
+                let b_key = if rename_b {
+                    b_path.clone().unwrap_or_else(|| path.clone())
+                } else {
+                    path.clone()
+                };
+                self.paths.insert(b_key.clone(), new_ci.clone());
+                if rename_a && rename_b {
+                    self.paths.remove(&path);
+                }
+                self.conflicted.insert(b_key.clone(), new_ci.clone());
+                self.record_entry_for_tree(meta, &b_key, &new_ci.merged);
+                if let Some(a) = a_path {
+                    path = a;
+                }
+            }
+        } else if ci.filemask >= 6 {
+            let record_object = !self.settings.mergeability_only || self.call_depth > 0;
+            let mut merged_file = Version::absent(hash);
+            let clean_merge = self.handle_content_merge(
+                &path,
+                &ci.stages[0],
+                &ci.stages[1],
+                &ci.stages[2],
+                &ci.pathnames,
+                self.call_depth * 2,
+                record_object,
+                &mut merged_file,
+            )?;
+            ci.merged.clean = clean_merge && !ci.df_conflict && !ci.path_conflict;
+            ci.merged.result = merged_file;
+            ci.merged.is_null = merged_file.mode == 0;
+            if clean_merge && ci.df_conflict {
+                ci.filemask = 1u8 << df_file_index;
+                ci.stages[df_file_index] = merged_file;
+            }
+            if !clean_merge {
+                let reason: &[u8] = if ci.filemask == 6 {
+                    b"add/add"
+                } else if is_gitlink(merged_file.mode) {
+                    b"submodule"
+                } else {
+                    b"content"
+                };
+                let text = message([
+                    &"CONFLICT (" as _,
+                    &reason as _,
+                    &"): Merge conflict in " as _,
+                    &path as _,
+                ]);
+                self.path_msg("CONFLICT (contents)", &[&path], text);
+            }
+        } else if ci.filemask == 3 || ci.filemask == 5 {
+            let side = if ci.filemask == 5 { 2 } else { 1 };
+            let index = if self.call_depth > 0 { 0 } else { side };
+            ci.merged.result = ci.stages[index];
+            ci.merged.clean = false;
+            let modify_branch = if side == 1 { self.branch1.clone() } else { self.branch2.clone() };
+            let delete_branch = if side == 1 { self.branch2.clone() } else { self.branch1.clone() };
+            if !(ci.path_conflict && ci.stages[0].oid == ci.stages[side].oid) {
+                let text = message([
+                    &"CONFLICT (modify/delete): " as _,
+                    &path as _,
+                    &" deleted in " as _,
+                    &delete_branch as _,
+                    &" and modified in " as _,
+                    &modify_branch as _,
+                    &".  Version " as _,
+                    &modify_branch as _,
+                    &" of " as _,
+                    &path as _,
+                    &" left in tree." as _,
+                ]);
+                self.path_msg("CONFLICT (modify/delete)", &[&path], text);
+            }
+        } else if ci.filemask == 2 || ci.filemask == 4 {
+            let side = if ci.filemask == 4 { 2 } else { 1 };
+            ci.merged.result = ci.stages[side];
+            ci.merged.clean = !ci.df_conflict && !ci.path_conflict;
+        } else if ci.filemask == 1 {
+            ci.merged.is_null = true;
+            ci.merged.result = Version::absent(hash);
+            ci.merged.clean = !ci.path_conflict;
+        }
+        if !ci.merged.clean {
+            self.conflicted.insert(path.clone(), ci.clone());
+        }
+        self.record_entry_for_tree(meta, &path, &ci.merged);
+        let clean = ci.merged.clean;
+        self.paths.insert(path.clone(), ci);
+        Ok((path, clean))
+    }
+}
+
+impl<'a> MergeState<'a> {
+    fn process_entries(&mut self) -> Result<Option<Oid>> {
+        if self.paths.is_empty() {
+            return Ok(Some(empty_tree(self.odb)?));
+        }
+        let mut keys: Vec<Vec<u8>> = self.paths.keys().cloned().collect();
+        keys.sort_by(|a, b| cmp_dirs_next_to_children(a, b));
+        let record_tree = !self.settings.mergeability_only || self.call_depth > 0;
+        let mut meta = DirMetadata::default();
+        for path in keys.into_iter().rev() {
+            let Some(info) = self.paths.get(&path) else { continue };
+            let dir_name = info.merged.directory_name.clone();
+            self.write_completed_directory(&dir_name, &mut meta, record_tree)?;
+            let Some(entry) = self.paths.remove(&path) else { continue };
+            if entry.merged.clean {
+                self.record_entry_for_tree(&mut meta, &path, &entry.merged);
+                self.paths.insert(path, entry);
+            } else {
+                let (_final_path, clean) = self.process_entry(path, entry, &mut meta)?;
+                if !clean && self.settings.mergeability_only && self.call_depth == 0 {
+                    return Ok(None);
+                }
+            }
+        }
+        if record_tree {
+            let oid = self.write_tree_object(&mut meta.versions)?;
+            Ok(Some(oid))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<'a> Runner<'a> {
+    fn get_merge_parent(&self, names: &ObjectNames<'_>, name: &[u8]) -> Result<Oid> {
+        let oid = match names.resolve(
+            name,
+            &NameOptions { hint: Hint::Any, quiet: true, ..NameOptions::default() },
+        )? {
+            Answer::Found(named) => named.oid,
+            _ => return Err(super::unknown_ref(self.odb, name, "merge-tree")),
+        };
+        match self.odb.read_peeled(&oid, ObjectKind::Commit)? {
+            Some((commit, _)) => Ok(commit),
+            None => Err(super::unknown_ref(self.odb, name, "merge-tree")),
+        }
+    }
+
+    fn nonrecursive(
+        &self,
+        base_tree: Oid,
+        side1_tree: Oid,
+        side2_tree: Oid,
+        branch1: Vec<u8>,
+        branch2: Vec<u8>,
+        ancestor: Vec<u8>,
+        call_depth: usize,
+    ) -> Result<CoreOutcome> {
+        let mut state = MergeState::new(
+            self,
+            base_tree,
+            [side1_tree, side2_tree],
+            branch1,
+            branch2,
+            ancestor,
+            call_depth,
+        );
+        state.collect_merge_info(base_tree, side1_tree, side2_tree)?;
+        let mut clean = state.detect_and_process_renames()?;
+        let tree = state.process_entries()?;
+        if !state.conflicted.is_empty() {
+            clean = false;
+        }
+        let mut messages = Vec::new();
+        for (_, list) in std::mem::take(&mut state.conflicts) {
+            messages.extend(list);
+        }
+        let mut conflicted_files = Vec::new();
+        for (path, info) in &state.conflicted {
+            for stage_index in 0..3 {
+                if info.filemask & (1 << stage_index) == 0 {
+                    continue;
+                }
+                let version = info.stages[stage_index];
+                conflicted_files.push(ConflictFile {
+                    path: path.clone(),
+                    mode: Mode::from_bits(version.mode),
+                    oid: version.oid,
+                    stage: (stage_index + 1) as u8,
+                });
+            }
+        }
+        Ok(CoreOutcome { clean, tree, conflicted_files, messages })
+    }
+
+    pub fn run(
+        &mut self,
+        repository: &Repository,
+        environment: &Environment,
+        directory: &Path,
+        names: &ObjectNames<'_>,
+        merge_base: Option<&[u8]>,
+        branch1: &[u8],
+        branch2: &[u8],
+        allow_unrelated: bool,
+    ) -> Result<MergeOutput> {
+        if let Some(spec) = merge_base {
+            let base_tree = super::resolve_treeish(names, self.odb, spec, "tree")?;
+            let side1_tree = super::resolve_treeish(names, self.odb, branch1, "tree")?;
+            let side2_tree = super::resolve_treeish(names, self.odb, branch2, "tree")?;
+            let outcome = self.nonrecursive(
+                base_tree,
+                side1_tree,
+                side2_tree,
+                branch1.to_vec(),
+                branch2.to_vec(),
+                spec.to_vec(),
+                0,
+            )?;
+            return Ok(MergeOutput {
+                clean: outcome.clean,
+                tree: outcome.tree,
+                conflicted_files: outcome.conflicted_files,
+                messages: outcome.messages,
+            });
+        }
+        let parent1 = self.get_merge_parent(names, branch1)?;
+        let parent2 = self.get_merge_parent(names, branch2)?;
+        let mut bases =
+            super::merge_bases(repository, environment, directory, self.odb, parent1, parent2)?;
+        if bases.is_empty() && !allow_unrelated {
+            return Err(Error::fatal("refusing to merge unrelated histories"));
+        }
+        bases.reverse();
+        let side1_tree = super::tree_of_commit(self.odb, &parent1)?;
+        let side2_tree = super::tree_of_commit(self.odb, &parent2)?;
+        let (base_tree, ancestor) = if bases.is_empty() {
+            (empty_tree(self.odb)?, b"empty tree".to_vec())
+        } else if bases.len() == 1 {
+            let oid = bases[0];
+            let hex = oid.to_string();
+            let short = hex.as_bytes().iter().take(7).copied().collect::<Vec<u8>>();
+            (super::tree_of_commit(self.odb, &oid)?, short)
+        } else {
+            return Err(Error::unsupported("recursive merge with multiple merge bases"));
+        };
+        let outcome = self.nonrecursive(
+            base_tree,
+            side1_tree,
+            side2_tree,
+            branch1.to_vec(),
+            branch2.to_vec(),
+            ancestor,
+            0,
+        )?;
+        Ok(MergeOutput {
+            clean: outcome.clean,
+            tree: outcome.tree,
+            conflicted_files: outcome.conflicted_files,
+            messages: outcome.messages,
+        })
+    }
+}
