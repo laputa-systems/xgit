@@ -22,11 +22,14 @@ pub(super) struct PackPaths {
     pub actual: PathBuf,
     pub display: PathBuf,
     pub index_actual: PathBuf,
+    pub reverse_actual: PathBuf,
+    pub reverse_display: PathBuf,
+    pub local: bool,
 }
 
 pub(super) fn pack_files(run: &Run) -> Vec<PackPaths> {
     let mut found = Vec::new();
-    for (actual_dir, display_dir) in object_directories(run) {
+    for (directory_index, (actual_dir, display_dir)) in object_directories(run).into_iter().enumerate() {
         let pack_dir = actual_dir.join("pack");
         let display_pack_dir = display_dir.join("pack");
         let Ok(entries) = fs::read_dir(&pack_dir) else { continue };
@@ -40,10 +43,15 @@ pub(super) fn pack_files(run: &Run) -> Vec<PackPaths> {
             if !index_actual.is_file() {
                 continue;
             }
+            let reverse_actual = pack_dir.join(OsString::from_vec([stem, b".rev"].concat()));
+            let reverse_display = display_pack_dir.join(OsString::from_vec([stem, b".rev"].concat()));
             found.push(PackPaths {
                 actual: pack_dir.join(&name),
                 display: display_pack_dir.join(&name),
                 index_actual,
+                reverse_actual,
+                reverse_display,
+                local: directory_index == 0,
             });
         }
     }
@@ -64,12 +72,107 @@ pub(super) fn enumerate_pack_objects(run: &Run, visit: &mut dyn FnMut(Oid)) {
 }
 
 pub(super) fn scan_packs(run: &mut Run, full: bool) -> crate::Result<bool> {
-    if !full {
-        return Ok(false);
-    }
     let mut errors = false;
     for paths in pack_files(run) {
-        errors |= verify_pack(run, &paths)?;
+        if !paths.local && !full {
+            continue;
+        }
+        if full {
+            errors |= verify_pack(run, &paths)?;
+        }
+        errors |= verify_reverse_index(run, &paths)?;
+    }
+    Ok(errors)
+}
+
+fn verify_reverse_index(run: &mut Run, paths: &PackPaths) -> crate::Result<bool> {
+    if !paths.reverse_actual.is_file() {
+        return Ok(false);
+    }
+    let hash = run.odb.hash();
+    let display = paths.reverse_display.as_os_str().as_bytes().to_vec();
+    let bytes = match fs::read(&paths.reverse_actual) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let line = message([
+                &"failed to read " as _,
+                &display as _,
+                &format!(": {}", crate::error::errno_text(&error)) as _,
+            ]);
+            run.error(line);
+            return Ok(true);
+        }
+    };
+    let raw = hash.raw_len();
+    let minimum = 12 + 2 * raw;
+    if bytes.len() < minimum {
+        let line = message([&"reverse-index file " as _, &display as _, &" is too small" as _]);
+        run.error(line);
+        return Ok(true);
+    }
+    let index_bytes = match fs::read(&paths.index_actual) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(true),
+    };
+    let index = match PackIndex::parse(&paths.index_actual, index_bytes, hash) {
+        Ok(index) => index,
+        Err(_) => return Ok(true),
+    };
+    let count = index.len() as usize;
+    if bytes.len() - minimum != 4 * count {
+        let line = message([&"reverse-index file " as _, &display as _, &" is corrupt" as _]);
+        run.error(line);
+        return Ok(true);
+    }
+    if &bytes[..4] != b"RIDX" {
+        let line = message([&"reverse-index file " as _, &display as _, &" has unknown signature" as _]);
+        run.error(line);
+        return Ok(true);
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 1 {
+        let line = message([
+            &"reverse-index file " as _,
+            &display as _,
+            &format!(" has unsupported version {version}") as _,
+        ]);
+        run.error(line);
+        return Ok(true);
+    }
+    let hash_id = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if !matches!(hash_id, 1 | 2) {
+        let line = message([
+            &"reverse-index file " as _,
+            &display as _,
+            &format!(" has unsupported hash id {hash_id}") as _,
+        ]);
+        run.error(line);
+        return Ok(true);
+    }
+    let mut errors = false;
+    let split = bytes.len() - raw;
+    let mut hasher = hash.hasher();
+    hasher.update(&bytes[..split]);
+    if hasher.finish().ok() != Oid::from_raw(hash, &bytes[split..]) {
+        run.error("invalid checksum");
+        errors = true;
+    }
+    let entries = match index.by_offset() {
+        Ok(entries) => entries,
+        Err(_) => return Ok(true),
+    };
+    for (at, entry) in entries.iter().enumerate() {
+        let stored = u32::from_be_bytes([
+            bytes[12 + at * 4],
+            bytes[13 + at * 4],
+            bytes[14 + at * 4],
+            bytes[15 + at * 4],
+        ]);
+        let expected = entry.1;
+        if stored != expected {
+            run.error(format!("invalid rev-index position at {at}: {expected} != {stored}"));
+            errors = true;
+        }
     }
     Ok(errors)
 }
