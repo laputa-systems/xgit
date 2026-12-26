@@ -231,7 +231,7 @@ pub(crate) fn create_notes_commit(
         None => {
             let mut found = Vec::new();
             if let Some(reference) = tree.ref_name()
-                && let Some(oid) = notes.resolve_oid(reference)?
+                && let crate::refs::Resolution::Found { oid, .. } = notes.refs.resolve(reference)?
             {
                 match notes.odb.commit(&oid) {
                     Ok(Some(_)) => found.push(oid),
