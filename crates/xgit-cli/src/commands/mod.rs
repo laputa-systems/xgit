@@ -31,6 +31,7 @@ mod for_each_ref;
 mod fetch_pack;
 mod for_each_repo;
 mod get_tar_commit_id;
+mod grep;
 mod hash_object;
 mod help;
 mod hook;
@@ -102,6 +103,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
+    ("grep", grep::run),
     ("hash-object", hash_object::run),
     ("help", help::run),
     ("hook", hook::run),
