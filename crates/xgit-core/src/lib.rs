@@ -108,6 +108,7 @@ pub mod repo;
 pub mod repo_info;
 pub mod repository;
 pub mod rerere;
+pub mod reset;
 pub mod revwalk;
 pub mod run_command;
 pub mod send_pack;
