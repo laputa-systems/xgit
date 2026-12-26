@@ -5,6 +5,7 @@ mod check;
 pub mod combine;
 mod format;
 pub mod options;
+pub mod pairs;
 pub(crate) mod patch;
 mod stat;
 mod tree;

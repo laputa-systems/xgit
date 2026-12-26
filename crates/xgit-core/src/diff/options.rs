@@ -186,9 +186,14 @@ pub fn parse_long(
 ) -> Result<Option<bool>> {
     let name_str = std::str::from_utf8(name).unwrap_or("");
     let name = name_str;
-    let no = name.strip_prefix("no-");
-    let negated = no.is_some();
-    let key = no.unwrap_or(name);
+    let (negated, key) = if matches!(name, "no-patch" | "no-prefix" | "no-renames") {
+        (false, name)
+    } else {
+        match name.strip_prefix("no-") {
+            Some(rest) => (true, rest),
+            None => (false, name),
+        }
+    };
     match key {
         "patch" => {
             if negated {
