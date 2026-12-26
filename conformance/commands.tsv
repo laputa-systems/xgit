@@ -47,7 +47,7 @@ mv	C	required	add	mv	5
 diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore	2	
 diff-index	E	required	diff-tree,read-tree	diff-lib	1	
 diff-files	E	required	diff-index	diff-lib	0	
-diff	E	required	diff-files	diff-noindex,combined-diff,userdiff	49	
+diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/	49	
 diff-pairs	E	required	diff-tree	diff	0	
 patch-id	E	required	diff-tree	patch-id	0	
 apply	E	required	diff	apply	23	
