@@ -19,6 +19,7 @@ mod cat_file;
 mod cherry;
 mod clean;
 mod column;
+mod commit;
 mod config;
 mod credential;
 mod credential_store;
@@ -108,6 +109,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("cherry", cherry::run),
     ("clean", clean::run),
     ("column", column::run),
+    ("commit", commit::run),
     ("config", config::run),
     ("credential", credential::run),
     ("credential-store", credential_store::run),
