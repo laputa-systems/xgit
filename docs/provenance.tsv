@@ -423,3 +423,4 @@ crates/xgit-core/src/delta.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/delta/format.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/delta/encode.rs	grit	pack_roll_delta.rs	MIT
 crates/xgit-core/src/delta/roll_tables.rs	grit	roll_hash_tables.rs	MIT
+crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
