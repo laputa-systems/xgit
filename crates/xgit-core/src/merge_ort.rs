@@ -311,6 +311,50 @@ pub fn merge_tree(
     )
 }
 
+/// Upstream `merge_incore_nonrecursive`: merges explicit tree ids with caller-supplied
+/// labels for conflict markers and messages.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_nonrecursive(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    options: &mut Options,
+    base_tree: Oid,
+    head_tree: Oid,
+    next_tree: Oid,
+    ancestor: &[u8],
+    branch1: &[u8],
+    branch2: &[u8],
+) -> Result<MergeOutput> {
+    let settings = load_settings(&repository.config, options, odb)?;
+    if settings.renormalize {
+        return Err(Error::unsupported("merge.renormalize"));
+    }
+    let writer = loose::Writer::open(odb, &repository.config, environment)?;
+    let attributes = Attributes::load(
+        environment,
+        &repository.config,
+        repository.work_tree.as_deref(),
+        Some(repository.common_dir.as_path()),
+    )?;
+    let runner = merge::Runner::new(odb, &writer, &attributes, settings, repository);
+    let outcome = runner.nonrecursive(
+        base_tree,
+        head_tree,
+        next_tree,
+        branch1.to_vec(),
+        branch2.to_vec(),
+        ancestor.to_vec(),
+        0,
+    )?;
+    Ok(MergeOutput {
+        clean: outcome.clean,
+        tree: outcome.tree,
+        conflicted_files: outcome.conflicted_files,
+        messages: outcome.messages,
+    })
+}
+
 /// Upstream `merge_display_update_messages` into `out`.
 pub fn display_messages(output: &MergeOutput, detailed: bool, out: &mut Vec<u8>) {
     for item in &output.messages {
@@ -421,5 +465,59 @@ mod tests {
         assert!(parse_rename_score("101%").is_none());
         assert!(parse_rename_score("-1").is_none());
         assert!(parse_rename_score("abc").is_none());
+    }
+
+    #[test]
+    fn explicit_labels_reach_conflict_markers() {
+        use crate::odb::tests::Fixture;
+        use crate::object::ObjectKind;
+        use crate::xmerge::ConflictStyle;
+
+        let fixture = Fixture::new("merge-labels", crate::oid::HashKind::Sha1);
+        let odb = fixture.odb();
+        let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+        let blob = |text: &[u8]| writer.write(ObjectKind::Blob, text, || Error::failed("blob")).unwrap();
+        let tree = |entries: &[(&[u8], Oid)]| {
+            let mut data = Vec::new();
+            for (name, oid) in entries {
+                data.extend_from_slice(b"100644 ");
+                data.extend_from_slice(name);
+                data.push(0);
+                data.extend_from_slice(oid.as_raw());
+            }
+            writer.write(ObjectKind::Tree, &data, || Error::failed("tree")).unwrap()
+        };
+        let base = blob(b"one\n");
+        let ours = blob(b"two\n");
+        let theirs = blob(b"three\n");
+        let base_tree = tree(&[(b"foo", base)]);
+        let head_tree = tree(&[(b"foo", ours)]);
+        let next_tree = tree(&[(b"foo", theirs)]);
+        let mut options = Options { conflict_style: Some(ConflictStyle::Diff3), ..Options::default() };
+        let output = merge_nonrecursive(
+            &fixture.repository,
+            &fixture.environment,
+            &odb,
+            &mut options,
+            base_tree,
+            head_tree,
+            next_tree,
+            b"parent of deadbeef (base)",
+            b"HEAD",
+            b"deadbeef (topic)",
+        )
+        .unwrap();
+        assert!(!output.clean);
+        let result = output.tree.expect("merge tree");
+        let object = odb.read(&result).unwrap().expect("result tree");
+        let entry = crate::tree::entries(&object.data, odb.hash())
+            .next()
+            .unwrap()
+            .unwrap();
+        let merged = odb.read(&entry.oid).unwrap().expect("merged blob");
+        let text = String::from_utf8(merged.data).unwrap();
+        assert!(text.contains("<<<<<<< HEAD"), "{text}");
+        assert!(text.contains("||||||| parent of deadbeef (base)"), "{text}");
+        assert!(text.contains(">>>>>>> deadbeef (topic)"), "{text}");
     }
 }
