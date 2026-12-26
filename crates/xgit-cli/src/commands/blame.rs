@@ -587,6 +587,10 @@ fn split_revision_tokens(
             } else if word == b"--children" {
             } else if word == b"--first-parent" {
                 settings.first_parent = true;
+            } else if word == b"--indent-heuristic" {
+                settings.xdl_opts |= xdiff::XDF_INDENT_HEURISTIC;
+            } else if word == b"--no-indent-heuristic" {
+                settings.xdl_opts &= !xdiff::XDF_INDENT_HEURISTIC;
             } else if word == b"--textconv" {
                 settings.allow_textconv = true;
             } else if word == b"--no-textconv" {
@@ -769,6 +773,7 @@ fn run_impl(context: &mut Context<'_>, arguments: &[OsString], annotate: bool) -
         }
     }
     let syntax = if annotate { &ANNOTATE_SYNTAX } else { &SYNTAX };
+    let parsed = syntax.parse(&context.environment, arguments)?;
     let repository = context.repository()?;
     let original_directory = context.directory()?.to_owned();
     let prefix = context.follow_setup(&repository)?;
@@ -797,7 +802,6 @@ fn run_impl(context: &mut Context<'_>, arguments: &[OsString], annotate: bool) -
         line.push(b'\n');
         let _ = std::io::stderr().lock().write_all(&line);
     }
-    let parsed = syntax.parse(environment, arguments)?;
     apply_events(&parsed.events, &mut settings, syntax)?;
     let bare = repository.work_tree.is_none();
     let (path_word, rev_words) = split_revision_tokens(
