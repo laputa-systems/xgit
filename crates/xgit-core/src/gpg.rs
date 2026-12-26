@@ -325,5 +325,59 @@ pub fn signature_output(sigc: &SignatureCheck, flags: u32) -> Option<&[u8]> {
     }
 }
 
+/// What checking a tag object's signature produced and what upstream prints for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagSignature {
+    /// The object has no appended signature.
+    pub missing: bool,
+    /// The signature is good and meets `gpg.minTrustLevel`.
+    pub verified: bool,
+    /// Bytes for standard output: the signed payload under [`GPG_VERIFY_VERBOSE`], or the
+    /// whole object when it has no signature.
+    pub stdout: Vec<u8>,
+    /// Bytes for standard error: the verifier's output unless [`GPG_VERIFY_OMIT_STATUS`].
+    pub stderr: Vec<u8>,
+}
+
+/// Checks the appended signature of tag object bytes. Upstream `run_gpg_verify`.
+///
+/// The signing settings are read from `config` only when the object has a signature, as
+/// upstream reads them lazily on first use. Problems that upstream reports with `error()` go
+/// to `notices`; callers print them before [`TagSignature::stderr`].
+pub fn run_gpg_verify(
+    data: &[u8],
+    flags: u32,
+    config: &Config,
+    environment: &Environment,
+    notices: &Notices,
+) -> Result<TagSignature> {
+    let mut outcome = TagSignature::default();
+    let Some((payload, signature)) = parse_signature(data) else {
+        outcome.missing = true;
+        if flags & GPG_VERIFY_VERBOSE != 0 {
+            outcome.stdout = data.to_vec();
+        }
+        return Ok(outcome);
+    };
+    let settings = Settings::from_config(config, environment)?;
+    let mut check = SignatureCheck {
+        payload: Some(payload),
+        payload_type: PayloadType::Tag,
+        ..SignatureCheck::default()
+    };
+    outcome.verified = check_signature(&mut check, &signature, &settings, environment, notices)?;
+    if flags & GPG_VERIFY_OMIT_STATUS == 0 {
+        if flags & GPG_VERIFY_VERBOSE != 0
+            && let Some(payload) = check.payload()
+        {
+            outcome.stdout = payload.to_vec();
+        }
+        if let Some(output) = signature_output(&check, flags) {
+            outcome.stderr = output.to_vec();
+        }
+    }
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests;

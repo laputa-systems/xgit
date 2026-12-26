@@ -7,13 +7,10 @@ use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::error::message;
-use xgit_core::gpg::{
-    self, GPG_VERIFY_OMIT_STATUS, GPG_VERIFY_RAW, GPG_VERIFY_VERBOSE, PayloadType, Settings,
-    SignatureCheck,
-};
+use xgit_core::gpg::{self, GPG_VERIFY_OMIT_STATUS, GPG_VERIFY_RAW, GPG_VERIFY_VERBOSE};
 use xgit_core::object::ObjectKind;
 use xgit_core::odb::{Notices, ReadError};
-use xgit_core::reffilter::{Format, FormatVerifyError, Workspace};
+use xgit_core::reffilter::{self, Format, FormatVerifyError, Workspace};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -110,7 +107,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
 
     let notices = Notices::default();
-    let mut settings: Option<Settings> = None;
     let mut had_error = false;
     for word in &parsed.arguments {
         let name = word.as_bytes();
@@ -150,44 +146,29 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Err(ReadError::Failed(error)) => return Err(error),
             Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
         };
-        let Some((payload, signature)) = gpg::parse_signature(&data) else {
-            if options.verbose {
-                context.write(&data)?;
-            }
-            write_stderr(&[b"error: no signature found"]);
-            had_error = true;
-            continue;
-        };
-        if settings.is_none() {
-            settings = Some(Settings::from_config(&workspace.repository.config, workspace.environment)?);
-        }
-        let current = match &settings {
-            Some(settings) => settings,
-            None => return Err(Error::fatal("unable to read the signing configuration")),
-        };
-        let mut check = SignatureCheck {
-            payload: Some(payload),
-            payload_type: PayloadType::Tag,
-            ..SignatureCheck::default()
-        };
-        let good = gpg::check_signature(&mut check, &signature, current, workspace.environment, &notices)?;
+        let outcome = gpg::run_gpg_verify(
+            &data,
+            flags,
+            &workspace.repository.config,
+            workspace.environment,
+            &notices,
+        )?;
         let _ = notices.write_to(&mut std::io::stderr().lock());
-        if flags & GPG_VERIFY_OMIT_STATUS == 0 {
-            if options.verbose
-                && let Some(payload) = check.payload()
-            {
-                context.write(payload)?;
-            }
-            if let Some(output) = gpg::signature_output(&check, flags) {
-                let _ = std::io::stderr().lock().write_all(output);
-            }
+        context.write(&outcome.stdout)?;
+        if !outcome.stderr.is_empty() {
+            let _ = std::io::stderr().lock().write_all(&outcome.stderr);
         }
-        if !good {
+        if outcome.missing {
+            write_stderr(&[b"error: no signature found"]);
+        }
+        if !outcome.verified {
             had_error = true;
             continue;
         }
-        if ref_format.is_some() {
-            return Err(Error::unsupported("formatting a verified tag with --format"));
+        if let Some(format) = &ref_format {
+            let mut line = Vec::new();
+            reffilter::pretty_print_ref(&workspace, name, oid, None, format, &mut line)?;
+            context.write(&line)?;
         }
     }
     Ok(if had_error { 1 } else { 0 })
