@@ -76,6 +76,7 @@ mod replace;
 mod repo;
 mod restore;
 mod rerere;
+mod send_pack;
 mod sh_i18n_envsubst;
 mod show_branch;
 mod show_index;
@@ -176,6 +177,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
+    ("send-pack", send_pack::run),
     ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
