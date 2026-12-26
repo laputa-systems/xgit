@@ -353,6 +353,19 @@ crates/xgit-core/src/replace/graft.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/graft/mergetag.rs	git	builtin/replace.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/replace/list.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/for_each_ref.rs	git	builtin/for-each-ref.c ref-filter.c parse-options.c	GPL-2.0-only
+crates/xgit-core/src/reffilter.rs	git	ref-filter.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/atom.rs	git	ref-filter.c pretty.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/describe.rs	git	builtin/describe.c ref-filter.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/filter.rs	git	ref-filter.c refs.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/format.rs	git	ref-filter.c quote.c utf8.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/graph.rs	git	commit-reach.c ref-filter.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/signature.rs	git	gpg-interface.c commit.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/sort.rs	git	ref-filter.c versioncmp.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/track.rs	git	remote.c branch.c ref-filter.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/trailer.rs	git	trailer.c pretty.c commit.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/worktree.rs	git	worktree.c wt-status.c ref-filter.c	GPL-2.0-only
+crates/xgit-core/src/reffilter/values.rs	git	ref-filter.c	GPL-2.0-only
 crates/xgit-cli/src/commands/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
 crates/xgit-core/src/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
 crates/xgit-cli/src/commands/describe.rs	git	builtin/describe.c	GPL-2.0-only

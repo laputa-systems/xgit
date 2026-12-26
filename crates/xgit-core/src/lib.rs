@@ -62,6 +62,7 @@ pub mod permissions;
 pub mod pktline;
 pub mod progress;
 pub mod quote;
+pub mod reffilter;
 pub mod reflog;
 pub mod refs;
 pub mod refname;

@@ -27,6 +27,7 @@ mod diff_tree;
 mod commit_tree;
 mod describe;
 mod fast_import;
+mod for_each_ref;
 mod fetch_pack;
 mod for_each_repo;
 mod get_tar_commit_id;
@@ -96,6 +97,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("commit-tree", commit_tree::run),
     ("describe", describe::run),
     ("fast-import", fast_import::run),
+    ("for-each-ref", for_each_ref::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
