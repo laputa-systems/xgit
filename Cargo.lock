@@ -346,6 +346,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "rawzip"
+version = "0.7.0"
+source = "git+https://github.com/laputa-systems/rawzip?rev=a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d#a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d"
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -752,6 +757,7 @@ dependencies = [
  "laputa-rustix",
  "laputa-rustls-graviola",
  "libc",
+ "rawzip",
  "rustls",
  "sha1-checked",
  "sha2",

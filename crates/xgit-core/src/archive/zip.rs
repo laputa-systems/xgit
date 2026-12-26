@@ -1,7 +1,14 @@
-//! Zip output, ported from upstream `archive-zip.c`.
+//! Zip output: upstream `archive-zip.c` policy over rawzip's ZIP/ZIP64 serializer.
 
-use std::io::Write as _;
+use std::fmt;
+use std::io::{self, Write as _};
 
+use rawzip::extra_fields::ExtraFieldId;
+use rawzip::path::EntryPath;
+use rawzip::time::DosDateTime;
+use rawzip::{
+    CompressionMethod, DataDescriptorOutput, Header, KnownEntry, ZipArchiveWriter,
+};
 use zlib_rs::{Deflate, DeflateConfig, DeflateFlush, Status};
 
 use crate::date::date_overflows;
@@ -12,48 +19,27 @@ use crate::{Error, Result};
 
 use super::Output;
 
-const ZIP_UTF8: u16 = 1 << 11;
-const ZIP_METHOD_STORE: u16 = 0;
-const ZIP_METHOD_DEFLATE: u16 = 8;
-const ZIP_LOCAL_HEADER_SIZE: usize = 30;
-const ZIP_DIR_TRAILER_SIZE: usize = 22;
-const ZIP64_EXTRA_SIZE: usize = 20;
-const ZIP64_EXTRA_PAYLOAD_SIZE: usize = 16;
-const ZIP64_DIR_TRAILER_SIZE: usize = 56;
-const ZIP64_DIR_TRAILER_RECORD_SIZE: usize = 44;
-const ZIP64_DIR_TRAILER_LOCATOR_SIZE: usize = 20;
-
 pub struct ZipArchive<'a> {
-    out: Box<dyn Output + 'a>,
-    date: u16,
-    time: u16,
-    dir: Vec<u8>,
-    extra_mtime: Vec<u8>,
-    offset: u64,
-    entries: u64,
-    max_creator_version: u16,
+    writer: ZipArchiveWriter<OutputSink<'a>>,
+    dos: DosDateTime,
+    extra_mtime: Option<[u8; 5]>,
     compression_level: i32,
 }
 
 impl<'a> ZipArchive<'a> {
     pub fn new(out: Box<dyn Output + 'a>, time: i64, compression_level: i32) -> Result<Self> {
-        let (date, time_of_day) = dos_time(time)?;
-        let mut extra_mtime = Vec::new();
+        let dos = dos_datetime(time)?;
+        let mut extra_mtime = None;
         if time <= 0x7fff_ffff {
-            add_le(&mut extra_mtime, 2, 0x5455);
-            add_le(&mut extra_mtime, 2, 5);
-            add_le(&mut extra_mtime, 1, 1);
-            add_le(&mut extra_mtime, 4, time as u64);
+            let mut payload = [0u8; 5];
+            payload[0] = 1;
+            payload[1..].copy_from_slice(&(time as u32).to_le_bytes());
+            extra_mtime = Some(payload);
         }
         Ok(Self {
-            out,
-            date,
-            time: time_of_day,
-            dir: Vec::new(),
+            writer: ZipArchiveWriter::new(OutputSink { output: out }),
+            dos,
             extra_mtime,
-            offset: 0,
-            entries: 0,
-            max_creator_version: 0,
             compression_level,
         })
     }
@@ -67,17 +53,17 @@ impl<'a> ZipArchive<'a> {
         size: u64,
         binary: Option<bool>,
     ) -> Result<()> {
-        let mut flags: u16 = 0;
-        if !path.iter().all(|&byte| byte < 0x80) {
-            if std::str::from_utf8(path).is_ok() {
-                flags |= ZIP_UTF8;
-            } else {
-                let mut line = b"warning: path is not valid UTF-8: ".to_vec();
-                line.extend_from_slice(path);
-                line.push(b'\n');
-                let _ = std::io::stderr().lock().write_all(&line);
-            }
-        }
+        let utf8 = if path.iter().all(|&byte| byte < 0x80) {
+            false
+        } else if std::str::from_utf8(path).is_ok() {
+            true
+        } else {
+            let mut line = b"warning: path is not valid UTF-8: ".to_vec();
+            line.extend_from_slice(path);
+            line.push(b'\n');
+            let _ = std::io::stderr().lock().write_all(&line);
+            false
+        };
         if path.len() > 0xffff {
             let text = if path.len() == 1 {
                 format!("path too long (1 char, SHA1: {oid}): ")
@@ -88,301 +74,175 @@ impl<'a> ZipArchive<'a> {
             message.extend_from_slice(path);
             return Err(Error::failed(message));
         }
-        let offset = self.offset;
-        let mut header_extra_size = self.extra_mtime.len();
-        let mut need_zip64_extra = false;
-        let mut creator_version: u16 = 0;
-        let mut version_needed: u16 = 10;
         let bits = u32::from(mode.bits());
         let kind = bits & 0o170000;
-        let mut method = ZIP_METHOD_STORE;
-        let attr2: u32;
-        let mut crc: u32 = 0;
-        let mut compressed_size: u64;
-        let data: Option<&[u8]>;
-        let is_binary = binary;
         if kind == 0o040000 || kind == 0o160000 {
-            attr2 = 16;
-            data = None;
-            compressed_size = 0;
-        } else if kind == 0o100000 || kind == 0o120000 {
-            attr2 = if kind == 0o120000 {
-                (bits | 0o777) << 16
-            } else if bits & 0o111 != 0 {
-                bits << 16
-            } else {
-                0
-            };
-            if kind == 0o120000 || bits & 0o111 != 0 {
-                creator_version = 0x0317;
-            }
-            if kind == 0o100000 && self.compression_level != 0 && size > 0 {
-                method = ZIP_METHOD_DEFLATE;
-            }
-            let Some(content) = buffer else {
-                return Err(Error::unsupported("streaming zip entries"));
-            };
-            crc = zlib_rs::crc32::crc32(crc, content);
-            data = Some(content);
-            compressed_size = if method == ZIP_METHOD_STORE { size } else { 0 };
-        } else {
+            return self.write_dir_like(path, utf8);
+        }
+        if kind != 0o100000 && kind != 0o120000 {
             let text = format!("unsupported file mode: 0{o:o} (SHA1: ", o = bits);
             return Err(Error::failed(
                 [text.as_bytes(), oid.to_string().as_bytes(), b")"].concat(),
             ));
         }
-        if creator_version > self.max_creator_version {
-            self.max_creator_version = creator_version;
+        let attr2 = if kind == 0o120000 {
+            (bits | 0o777) << 16
+        } else if bits & 0o111 != 0 {
+            bits << 16
+        } else {
+            0
+        };
+        let creator_version = if kind == 0o120000 || bits & 0o111 != 0 { 0x0317 } else { 0 };
+        let internal = match binary {
+            None => 0u16,
+            Some(false) => 1,
+            Some(true) => 0,
+        };
+        let Some(content) = buffer else {
+            return Err(Error::unsupported("streaming zip entries"));
+        };
+        let crc = zlib_rs::crc32::crc32(0, content);
+        let mut method = CompressionMethod::STORE;
+        if kind == 0o100000 && self.compression_level != 0 && size > 0 {
+            method = CompressionMethod::DEFLATE;
         }
-        let mut deflated: Option<Vec<u8>> = None;
-        if let Some(content) = data
-            && method == ZIP_METHOD_DEFLATE
-        {
+        let mut deflated = None;
+        let mut compressed_size = if method == CompressionMethod::DEFLATE { 0 } else { size };
+        if method == CompressionMethod::DEFLATE {
             match deflate_raw(content, self.compression_level) {
                 Some(compressed) if (compressed.len() as u64) < size => {
                     compressed_size = compressed.len() as u64;
                     deflated = Some(compressed);
                 }
                 _ => {
-                    method = ZIP_METHOD_STORE;
+                    method = CompressionMethod::STORE;
                     compressed_size = size;
                 }
             }
         }
-        let output: Option<&[u8]> = match (&deflated, data) {
-            (Some(compressed), _) => Some(compressed.as_slice()),
-            (None, content) => content,
+        let payload: &[u8] = match &deflated {
+            Some(compressed) => compressed,
+            None => content,
         };
-        if size > 0xffff_ffff || compressed_size > 0xffff_ffff {
-            need_zip64_extra = true;
-        }
-        if need_zip64_extra {
-            version_needed = 45;
-        }
-        let mut local = Vec::with_capacity(ZIP_LOCAL_HEADER_SIZE);
-        add_le(&mut local, 4, 0x0403_4b50);
-        add_le(&mut local, 2, u64::from(version_needed));
-        add_le(&mut local, 2, u64::from(flags));
-        add_le(&mut local, 2, u64::from(method));
-        add_le(&mut local, 2, u64::from(self.time));
-        add_le(&mut local, 2, u64::from(self.date));
-        if need_zip64_extra {
-            add_le(&mut local, 4, u64::from(crc));
-            add_le(&mut local, 4, 0xffff_ffff);
-            add_le(&mut local, 4, 0xffff_ffff);
-            header_extra_size += ZIP64_EXTRA_SIZE;
-        } else {
-            add_le(&mut local, 4, u64::from(crc));
-            add_le(&mut local, 4, compressed_size);
-            add_le(&mut local, 4, size);
-        }
-        add_le(&mut local, 2, path.len() as u64);
-        add_le(&mut local, 2, header_extra_size as u64);
-        self.out.write_all(&local)?;
-        self.out.write_all(path)?;
-        self.out.write_all(&self.extra_mtime)?;
-        let mut written = local.len() as u64 + path.len() as u64 + self.extra_mtime.len() as u64;
-        if need_zip64_extra {
-            let mut extra = Vec::with_capacity(ZIP64_EXTRA_SIZE);
-            add_le(&mut extra, 2, 1);
-            add_le(&mut extra, 2, ZIP64_EXTRA_PAYLOAD_SIZE as u64);
-            add_le(&mut extra, 8, size);
-            add_le(&mut extra, 8, compressed_size);
-            self.out.write_all(&extra)?;
-            written += extra.len() as u64;
-        }
-        self.offset += written;
+        let need_zip64 = size > 0xffff_ffff || compressed_size > 0xffff_ffff;
+        let version_needed = if need_zip64 { 45 } else { 10 };
+        let builder = self
+            .writer
+            .new_file(EntryPath::verbatim(path))
+            .utf8_flag(utf8)
+            .compression_method(method)
+            .known_entry(KnownEntry::new(crc, compressed_size, size))
+            .dos_datetime(self.dos)
+            .auto_extended_timestamp(false)
+            .version_made_by(creator_version)
+            .version_needed(version_needed)
+            .internal_attributes(internal)
+            .external_attributes(attr2);
+        let builder = match &self.extra_mtime {
+            Some(payload) => builder
+                .extra_field(
+                    ExtraFieldId::EXTENDED_TIMESTAMP,
+                    payload,
+                    Header::LOCAL | Header::CENTRAL,
+                )
+                .map_err(zip_error)?,
+            None => builder,
+        };
+        let (mut entry, _config) = builder.start().map_err(zip_error)?;
         if compressed_size > 0 {
-            let content = output.unwrap_or_default();
-            let used = usize::try_from(compressed_size).unwrap_or(content.len()).min(content.len());
-            self.out.write_all(&content[..used])?;
-            self.offset += compressed_size;
+            entry.write_all(payload).map_err(output_io_error)?;
         }
-        if compressed_size > 0xffff_ffff || size > 0xffff_ffff || offset > 0xffff_ffff {
-            let mut payload = 0usize;
-            if compressed_size >= 0xffff_ffff {
-                payload += 8;
-            }
-            if size >= 0xffff_ffff {
-                payload += 8;
-            }
-            if offset >= 0xffff_ffff {
-                payload += 8;
-            }
-            let dir_extra_size = self.extra_mtime.len() + 4 + payload;
-            self.push_dir_entry(
-                creator_version,
-                version_needed,
-                flags,
-                method,
-                crc,
-                compressed_size,
-                size,
-                path,
-                dir_extra_size,
-                payload,
-                is_binary,
-                attr2,
-                offset,
-            );
-        } else {
-            let dir_extra_size = self.extra_mtime.len();
-            self.push_dir_entry(
-                creator_version,
-                version_needed,
-                flags,
-                method,
-                crc,
-                compressed_size,
-                size,
-                path,
-                dir_extra_size,
-                0,
-                is_binary,
-                attr2,
-                offset,
-            );
-        }
+        entry
+            .finish(DataDescriptorOutput::new(crc, size))
+            .map_err(zip_error)?;
         Ok(())
     }
 
-    fn push_dir_entry(
-        &mut self,
-        creator_version: u16,
-        version_needed: u16,
-        flags: u16,
-        method: u16,
-        crc: u32,
-        compressed_size: u64,
-        size: u64,
-        path: &[u8],
-        dir_extra_size: usize,
-        zip64_payload: usize,
-        is_binary: Option<bool>,
-        attr2: u32,
-        offset: u64,
-    ) {
-        let internal = match is_binary {
-            None => 0u64,
-            Some(false) => 1,
-            Some(true) => 0,
+    fn write_dir_like(&mut self, path: &[u8], utf8: bool) -> Result<()> {
+        let builder = self
+            .writer
+            .new_dir(EntryPath::verbatim(path))
+            .utf8_flag(utf8)
+            .dos_datetime(self.dos)
+            .auto_extended_timestamp(false)
+            .version_made_by(0)
+            .version_needed(10)
+            .internal_attributes(0)
+            .external_attributes(16);
+        let builder = match &self.extra_mtime {
+            Some(payload) => builder
+                .extra_field(
+                    ExtraFieldId::EXTENDED_TIMESTAMP,
+                    payload,
+                    Header::LOCAL | Header::CENTRAL,
+                )
+                .map_err(zip_error)?,
+            None => builder,
         };
-        add_le(&mut self.dir, 4, 0x0201_4b50);
-        add_le(&mut self.dir, 2, u64::from(creator_version));
-        add_le(&mut self.dir, 2, u64::from(version_needed));
-        add_le(&mut self.dir, 2, u64::from(flags));
-        add_le(&mut self.dir, 2, u64::from(method));
-        add_le(&mut self.dir, 2, u64::from(self.time));
-        add_le(&mut self.dir, 2, u64::from(self.date));
-        add_le(&mut self.dir, 4, u64::from(crc));
-        add_le(&mut self.dir, 4, clamp32(compressed_size));
-        add_le(&mut self.dir, 4, clamp32(size));
-        add_le(&mut self.dir, 2, path.len() as u64);
-        add_le(&mut self.dir, 2, dir_extra_size as u64);
-        add_le(&mut self.dir, 2, 0);
-        add_le(&mut self.dir, 2, 0);
-        add_le(&mut self.dir, 2, internal);
-        add_le(&mut self.dir, 4, u64::from(attr2));
-        add_le(&mut self.dir, 4, clamp32(offset));
-        self.dir.extend_from_slice(path);
-        self.dir.extend_from_slice(&self.extra_mtime);
-        if zip64_payload > 0 {
-            add_le(&mut self.dir, 2, 1);
-            add_le(&mut self.dir, 2, zip64_payload as u64);
-            if size >= 0xffff_ffff {
-                add_le(&mut self.dir, 8, size);
-            }
-            if compressed_size >= 0xffff_ffff {
-                add_le(&mut self.dir, 8, compressed_size);
-            }
-            if offset >= 0xffff_ffff {
-                add_le(&mut self.dir, 8, offset);
-            }
-        }
-        self.entries += 1;
-    }
-
-    fn write_zip64_trailer(&mut self, dir_len: u64) -> Result<()> {
-        let mut trailer = Vec::with_capacity(ZIP64_DIR_TRAILER_SIZE);
-        add_le(&mut trailer, 4, 0x0606_4b50);
-        add_le(&mut trailer, 8, ZIP64_DIR_TRAILER_RECORD_SIZE as u64);
-        add_le(&mut trailer, 2, u64::from(self.max_creator_version));
-        add_le(&mut trailer, 2, 45);
-        add_le(&mut trailer, 4, 0);
-        add_le(&mut trailer, 4, 0);
-        add_le(&mut trailer, 8, self.entries);
-        add_le(&mut trailer, 8, self.entries);
-        add_le(&mut trailer, 8, dir_len);
-        add_le(&mut trailer, 8, self.offset);
-        let mut locator = Vec::with_capacity(ZIP64_DIR_TRAILER_LOCATOR_SIZE);
-        add_le(&mut locator, 4, 0x0706_4b50);
-        add_le(&mut locator, 4, 0);
-        add_le(&mut locator, 8, self.offset + dir_len);
-        add_le(&mut locator, 4, 1);
-        self.out.write_all(&trailer)?;
-        self.out.write_all(&locator)
+        builder.create().map_err(zip_error)?;
+        Ok(())
     }
 
     pub fn finish(mut self, commit_oid: Option<Oid>) -> Result<()> {
-        let mut clamped = false;
-        let entries = clamp16(self.entries, &mut clamped);
-        let offset = clamp32_clamped(self.offset, &mut clamped);
-        let mut trailer = Vec::with_capacity(ZIP_DIR_TRAILER_SIZE);
-        add_le(&mut trailer, 4, 0x0605_4b50);
-        add_le(&mut trailer, 2, 0);
-        add_le(&mut trailer, 2, 0);
-        add_le(&mut trailer, 2, u64::from(entries));
-        add_le(&mut trailer, 2, u64::from(entries));
-        add_le(&mut trailer, 4, self.dir.len() as u64);
-        add_le(&mut trailer, 4, u64::from(offset));
-        add_le(
-            &mut trailer,
-            2,
-            u64::from(commit_oid.map_or(0, |oid| oid.kind().hex_len() as u16)),
-        );
-        let dir = std::mem::take(&mut self.dir);
-        let dir_len = dir.len() as u64;
-        self.out.write_all(&dir)?;
-        if clamped {
-            self.write_zip64_trailer(dir_len)?;
-        }
-        self.out.write_all(&trailer)?;
         if let Some(oid) = commit_oid {
-            self.out.write_all(oid.to_string().as_bytes())?;
+            self.writer.set_comment(oid.to_string().into_bytes());
         }
-        self.out.finish()
+        let mut sink = self.writer.finish().map_err(zip_error)?;
+        sink.output.finish()
     }
 }
 
-fn add_le(out: &mut Vec<u8>, size: usize, value: u64) {
-    for index in 0..size {
-        out.push(((value >> (8 * index)) & 0xff) as u8);
+struct OutputSink<'a> {
+    output: Box<dyn Output + 'a>,
+}
+
+impl io::Write for OutputSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.output.write_all(bytes) {
+            Ok(()) => Ok(bytes.len()),
+            Err(error) => Err(io::Error::other(OutputFailure(error))),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-fn clamp32(value: u64) -> u64 {
-    value.min(0xffff_ffff)
-}
+struct OutputFailure(Error);
 
-fn clamp32_clamped(value: u64, clamped: &mut bool) -> u32 {
-    if value <= 0xffff_ffff {
-        value as u32
-    } else {
-        *clamped = true;
-        0xffff_ffff
+impl fmt::Debug for OutputFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("archive output failed")
     }
 }
 
-fn clamp16(value: u64, clamped: &mut bool) -> u16 {
-    if value <= 0xffff {
-        value as u16
-    } else {
-        *clamped = true;
-        0xffff
+impl fmt::Display for OutputFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("archive output failed")
     }
 }
 
-fn dos_time(timestamp: i64) -> Result<(u16, u16)> {
+impl std::error::Error for OutputFailure {}
+
+fn output_failure(error: &io::Error) -> Option<Error> {
+    error.get_ref()?.downcast_ref::<OutputFailure>().map(|failure| failure.0.clone())
+}
+
+fn output_io_error(error: io::Error) -> Error {
+    output_failure(&error).unwrap_or_else(|| Error::fatal(format!("zip archive: {error}")))
+}
+
+fn zip_error(error: rawzip::Error) -> Error {
+    if let rawzip::ErrorKind::IO(io_error) = error.kind()
+        && let Some(error) = output_failure(io_error)
+    {
+        return error;
+    }
+    Error::fatal(format!("zip archive: {error}"))
+}
+
+fn dos_datetime(timestamp: i64) -> Result<DosDateTime> {
     if date_overflows(timestamp) {
         return Err(Error::fatal(format!("timestamp too large for this system: {timestamp}")));
     }
@@ -391,7 +251,7 @@ fn dos_time(timestamp: i64) -> Result<(u16, u16)> {
     };
     let date = local.day + local.month * 32 + (local.year - 1980) * 512;
     let time = local.second / 2 + local.minute * 32 + local.hour * 2048;
-    Ok((date as u16, time as u16))
+    Ok(DosDateTime::from_raw(time as u16, date as u16))
 }
 
 fn deflate_raw(data: &[u8], level: i32) -> Option<Vec<u8>> {
@@ -414,20 +274,166 @@ fn deflate_raw(data: &[u8], level: i32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::oid::HashKind;
+
+    struct Capture(Rc<RefCell<Vec<u8>>>);
+
+    impl Output for Capture {
+        fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn open(time: i64, level: i32) -> (ZipArchive<'static>, Rc<RefCell<Vec<u8>>>) {
+        let bytes = Rc::new(RefCell::new(Vec::new()));
+        let archive = ZipArchive::new(Box::new(Capture(bytes.clone())), time, level).unwrap();
+        (archive, bytes)
+    }
+
+    fn oid() -> Oid {
+        Oid::from_raw(HashKind::Sha1, &[0u8; 20]).unwrap()
+    }
+
+    fn le16(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+    }
+
+    fn le32(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    const LATE: i64 = 0x8000_0000;
 
     #[test]
-    fn little_endian_fields_and_clamps_follow_the_zip_layout() {
-        let mut bytes = Vec::new();
-        add_le(&mut bytes, 2, 0x1234);
-        add_le(&mut bytes, 4, 0x89abcdef);
-        add_le(&mut bytes, 8, 0x0123456789abcdef);
-        assert_eq!(bytes[..2], [0x34, 0x12]);
-        assert_eq!(bytes[2..6], [0xef, 0xcd, 0xab, 0x89]);
-        assert_eq!(bytes[6..14], [0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]);
-        assert_eq!(clamp32(0x1_0000_0000), 0xffff_ffff);
-        assert_eq!(clamp32(12), 12);
-        let mut clamped = false;
-        assert_eq!(clamp16(0x2_0000, &mut clamped), 0xffff);
-        assert!(clamped);
+    fn pre_1980_timestamp_writes_gits_raw_dos_date() {
+        let (mut zip, bytes) = open(0, 6);
+        zip.write_entry(&oid(), b"f", Mode::FILE, Some(b"hi\n"), 3, Some(true)).unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        assert_eq!(le16(&bytes, 4), 10);
+        assert_eq!(le16(&bytes, 6), 0);
+        assert_eq!(le16(&bytes, 8), 0);
+        assert_eq!(le32(&bytes, 18), 3);
+        let local = to_local_time(0).unwrap();
+        assert!(local.year < 1980);
+        let date = (local.day + local.month * 32 + (local.year - 1980) * 512) as u16;
+        let time = (local.second / 2 + local.minute * 32 + local.hour * 2048) as u16;
+        assert_eq!(le16(&bytes, 10), time);
+        assert_eq!(le16(&bytes, 12), date);
+        assert_ne!(date, 0x0021);
+        assert_eq!(le16(&bytes, 26), 1);
+        assert_eq!(le16(&bytes, 28), 9);
+        assert_eq!(&bytes[31..40], &[0x55, 0x54, 5, 0, 1, 0, 0, 0, 0]);
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(le32(&bytes, central), 0x0201_4b50);
+        assert_eq!(le16(&bytes, central + 12), time);
+        assert_eq!(le16(&bytes, central + 14), date);
+        assert_eq!(le16(&bytes, central + 30), 9);
+    }
+
+    #[test]
+    fn utf8_flag_keeps_exact_non_ascii_path_bytes() {
+        let path = b"caf\\\xc3\xa9.txt";
+        let (mut zip, bytes) = open(LATE, 6);
+        zip.write_entry(&oid(), path, Mode::FILE, Some(b"text\n"), 5, Some(false)).unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(le16(&bytes, 6), 0x0800);
+        let name_len = le16(&bytes, 26) as usize;
+        assert_eq!(name_len, path.len());
+        assert_eq!(&bytes[30..30 + name_len], path);
+        let eocd = bytes.len() - 22;
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(le16(&bytes, central + 8), 0x0800);
+        let central_name_len = le16(&bytes, central + 28) as usize;
+        assert_eq!(&bytes[central + 46..central + 46 + central_name_len], path);
+    }
+
+    #[test]
+    fn zip64_size_threshold_follows_git_strict_greater_than() {
+        let content = b"hello world hello world hello world hello world\n";
+        let (mut zip, bytes) = open(LATE, 6);
+        zip.write_entry(&oid(), b"boundary", Mode::FILE, Some(content), 0xffff_ffff, Some(true))
+            .unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(le16(&bytes, 4), 10);
+        assert_eq!(le16(&bytes, 28), 0);
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        assert_ne!(le32(&bytes, eocd - 20), 0x0706_4b50);
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(central, bytes.len() - 22 - le32(&bytes, eocd + 12) as usize);
+        assert_eq!(le16(&bytes, central + 6), 10);
+        assert_eq!(le32(&bytes, central + 24), 0xffff_ffff);
+        assert_eq!(le16(&bytes, central + 30), 0);
+
+        let (mut zip, bytes) = open(LATE, 6);
+        zip.write_entry(&oid(), b"over", Mode::FILE, Some(content), 0x1_0000_0000, Some(true))
+            .unwrap();
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        assert_eq!(le16(&bytes, 4), 45);
+        let name_len = le16(&bytes, 26) as usize;
+        assert_eq!(le16(&bytes, 28), 20);
+        let local_extra = 30 + name_len;
+        assert_eq!(le16(&bytes, local_extra), 1);
+        assert_eq!(le16(&bytes, local_extra + 2), 16);
+        assert_eq!(
+            u64::from_le_bytes(bytes[local_extra + 4..local_extra + 12].try_into().unwrap()),
+            0x1_0000_0000
+        );
+        let eocd = bytes.len() - 22;
+        assert_ne!(le32(&bytes, eocd - 20), 0x0706_4b50);
+        let central = le32(&bytes, eocd + 16) as usize;
+        assert_eq!(le16(&bytes, central + 6), 45);
+        assert_eq!(le32(&bytes, central + 24), 0xffff_ffff);
+        assert_eq!(le16(&bytes, central + 30), 12);
+        let central_name_len = le16(&bytes, central + 28) as usize;
+        let central_extra = central + 46 + central_name_len;
+        assert_eq!(le16(&bytes, central_extra), 1);
+        assert_eq!(le16(&bytes, central_extra + 2), 8);
+        assert_eq!(
+            u64::from_le_bytes(bytes[central_extra + 4..central_extra + 12].try_into().unwrap()),
+            0x1_0000_0000
+        );
+    }
+
+    #[test]
+    fn zip64_directory_trailer_starts_above_65535_entries() {
+        let (mut zip, bytes) = open(LATE, 6);
+        for _ in 0..65535 {
+            zip.write_entry(&oid(), b"d/", Mode::DIRECTORY, None, 0, None).unwrap();
+        }
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        assert_eq!(le16(&bytes, eocd + 8), 0xffff);
+        assert_eq!(le16(&bytes, eocd + 10), 0xffff);
+        assert_ne!(le32(&bytes, eocd - 20), 0x0706_4b50);
+
+        let (mut zip, bytes) = open(LATE, 6);
+        for _ in 0..65536 {
+            zip.write_entry(&oid(), b"d/", Mode::DIRECTORY, None, 0, None).unwrap();
+        }
+        zip.finish(None).unwrap();
+        let bytes = bytes.borrow();
+        let eocd = bytes.len() - 22;
+        assert_eq!(le32(&bytes, eocd), 0x0605_4b50);
+        assert_eq!(le16(&bytes, eocd + 8), 0xffff);
+        assert_eq!(le16(&bytes, eocd + 10), 0xffff);
+        let locator = eocd - 20;
+        assert_eq!(le32(&bytes, locator), 0x0706_4b50);
+        let record = locator - 56;
+        assert_eq!(le32(&bytes, record), 0x0606_4b50);
+        assert_eq!(u64::from_le_bytes(bytes[record + 32..record + 40].try_into().unwrap()), 65536);
     }
 }
