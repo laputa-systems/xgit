@@ -187,6 +187,10 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
     }
     if let Some((_, run)) = COMMANDS.iter().find(|(command, _)| name == *command) {
         trace_command(context, name, arguments);
+        let mut argv: Vec<&[u8]> = Vec::with_capacity(arguments.len() + 1);
+        argv.push(name.as_bytes());
+        argv.extend(arguments.iter().map(|word| word.as_bytes()));
+        xgit_core::trace::builtin_argv(&argv);
         return run(context, arguments);
     }
     if UPSTREAM.lines().any(|command| name == command) {
