@@ -12,6 +12,7 @@ pub mod blame;
 pub mod bloom;
 pub mod archive;
 pub mod branch;
+pub mod bundle;
 pub mod attributes;
 pub mod cache_tree;
 pub mod checkout;

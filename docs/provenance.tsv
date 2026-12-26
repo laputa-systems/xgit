@@ -633,3 +633,6 @@ crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/commands/shell.rs	git	shell.c	GPL-2.0-only
 crates/xgit-core/src/shell.rs	git	shell.c alias.c	GPL-2.0-only
 crates/xgit-core/src/shell/split.rs	git	alias.c	GPL-2.0-only
+crates/xgit-cli/src/commands/bundle.rs	git	builtin/bundle.c	GPL-2.0-only
+crates/xgit-core/src/bundle.rs	git	bundle.c	GPL-2.0-only
+crates/xgit-core/src/bundle/create.rs	git	bundle.c	GPL-2.0-only
