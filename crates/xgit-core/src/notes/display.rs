@@ -45,6 +45,7 @@ impl DisplayOptions {
     }
 }
 
+#[derive(Debug)]
 pub struct DisplayNotes {
     trees: Vec<NotesTree>,
 }

@@ -13,6 +13,7 @@ use super::{
 };
 
 /// Loaded notes trees that a rewriting command copies notes across.
+#[derive(Debug)]
 pub struct RewriteTrees {
     combine: Option<CombineNotes>,
     trees: Vec<NotesTree>,

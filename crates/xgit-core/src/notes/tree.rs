@@ -52,12 +52,12 @@ struct LeafNode {
     val: Oid,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct IntNode {
     a: [Pointer; 16],
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Pointer {
     #[default]
     Null,
@@ -70,6 +70,7 @@ type EachNote<'a> = dyn FnMut(&Oid, &Oid, &[u8]) -> Result<()> + 'a;
 type PendingEntry = (Vec<u8>, u32, Oid);
 type PendingGroup = (Vec<u8>, Vec<PendingEntry>);
 
+#[derive(Debug)]
 struct NonNote {
     path: Vec<u8>,
     mode: u32,
@@ -77,6 +78,7 @@ struct NonNote {
 }
 
 /// One notes ref's tree.
+#[derive(Debug)]
 pub struct NotesTree {
     root: Box<IntNode>,
     non_notes: Vec<NonNote>,

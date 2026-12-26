@@ -56,6 +56,12 @@ pub struct Notes<'a> {
     pub(crate) writer: loose::Writer<'a>,
 }
 
+impl std::fmt::Debug for Notes<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Notes").field("directory", &self.directory).finish_non_exhaustive()
+    }
+}
+
 impl<'a> Notes<'a> {
     pub fn new(
         repository: &'a Repository,

@@ -45,6 +45,7 @@ impl NotesMergeStrategy {
     }
 }
 
+#[derive(Debug)]
 pub struct MergeOptions {
     pub local_ref: Vec<u8>,
     pub remote_ref: Vec<u8>,
@@ -54,6 +55,7 @@ pub struct MergeOptions {
     pub has_worktree: bool,
 }
 
+#[derive(Debug)]
 pub struct MergeOutcome {
     pub result_oid: Oid,
     pub conflicted: bool,
