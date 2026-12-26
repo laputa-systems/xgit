@@ -1776,12 +1776,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Some(choice) => choice.wants_color(environment, std::io::stdout().is_terminal())?,
             None => {
                 let mut ui = ColorBool::Auto;
+                let mut diff = None;
                 for entry in config.entries() {
                     if entry.key == b"color.ui" {
                         ui = ColorBool::from_entry(entry)?;
                     }
+                    if entry.key == b"color.diff" || entry.key == b"diff.color" {
+                        diff = Some(ColorBool::from_entry(entry)?);
+                    }
                 }
-                ui.wants_color(environment, std::io::stdout().is_terminal())?
+                diff.unwrap_or(ui).wants_color(environment, std::io::stdout().is_terminal())?
             }
         };
         let mailmap = if cli.use_mailmap {
@@ -2090,6 +2094,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
             let mut index = 0usize;
             while index < commits.len() {
+                if max_count >= 0 && cli.max_count_type != 1 && (displayed as i64) >= max_count {
+                    break;
+                }
                 let rev = &commits[index];
                 index += 1;
                 if let Some(graph) = tree.graph.as_mut() {
