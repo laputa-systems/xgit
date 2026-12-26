@@ -183,12 +183,24 @@ fn set_flag(bits: &mut u8, flag: u8, on: bool) {
     }
 }
 
+fn redact_user_agent(text: &[u8]) -> Vec<u8> {
+    crate::ctype::trim(text)
+        .iter()
+        .map(|&byte| if (0x21..=0x7e).contains(&byte) { byte } else { b'.' })
+        .collect()
+}
+
 fn default_user_agent(environment: &Environment) -> Vec<u8> {
-    let raw = match environment.get("GIT_USER_AGENT") {
+    let agent = match environment.get("GIT_USER_AGENT") {
         Some(value) => value.as_bytes().to_vec(),
-        None => format!("git/{}", crate::COMPATIBLE_WITH).into_bytes(),
+        None => {
+            let mut base = format!("git/{}", crate::COMPATIBLE_WITH).into_bytes();
+            base.push(b'-');
+            base.extend_from_slice(&redact_user_agent(rustix::system::uname().sysname().to_bytes()));
+            base
+        }
     };
-    raw.into_iter().map(|byte| if (0x20..0x7f).contains(&byte) { byte } else { b'.' }).collect()
+    redact_user_agent(&agent)
 }
 
 fn path_matches_git_dir(path: &[u8], git_dir: &Path) -> bool {
@@ -1029,7 +1041,9 @@ fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
     if data.no_done {
         caps.extend_from_slice(b" no-done");
     }
-    if let Ok(Some(target)) = service.head_target() {
+    if matches!(service.head_oid(), Ok(Some(_)))
+        && let Ok(Some(target)) = service.head_target()
+    {
         let check = RefNameOptions { allow_onelevel: true, refspec_pattern: false };
         if crate::refname::check_refname_format(b"HEAD", check)
             && crate::refname::check_refname_format(&target, check)
@@ -1509,8 +1523,9 @@ fn serve_v0(service: &Service, input: &mut dyn Read, out: &mut dyn Write, option
     reader.die_on_err = true;
     receive_needs(service, &mut data, &mut reader, out)?;
     flush_output(out)?;
-    let peek = peek_status(&mut reader, data.stateless_rpc)?;
-    if !data.want_obj.is_empty() && peek != pktline::ReadStatus::Eof {
+    if !data.want_obj.is_empty()
+        && peek_status(&mut reader, data.stateless_rpc)? != pktline::ReadStatus::Eof
+    {
         match get_common_commits(service, &mut data, &mut reader, out)? {
             NegotiationEnd::SendPack => {
                 pack::create_pack_file(service, &data, out)?;
@@ -1560,4 +1575,108 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture {
+        root: PathBuf,
+        environment: Environment,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("xgit-upload-pack-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("objects")).unwrap();
+            fs::create_dir_all(root.join("refs")).unwrap();
+            fs::write(root.join("config"), "[core]\n\trepositoryformatversion = 0\n\tbare = true\n").unwrap();
+            fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            let root = fs::canonicalize(&root).unwrap();
+            let mut environment = Environment::default();
+            environment.set("GIT_CONFIG_NOSYSTEM", "1");
+            environment.set("GIT_CONFIG_GLOBAL", root.join("gitconfig"));
+            environment.set("HOME", root.as_os_str());
+            environment.set("XDG_CONFIG_HOME", root.join("xdg"));
+            Self { root, environment }
+        }
+
+        fn write_ref(&self, name: &str, oid: &str) {
+            let path = self.root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{oid}\n")).unwrap();
+        }
+
+        fn serve(&self, protocol: Option<&str>, input: &[u8], options: &Options) -> (Result<()>, Vec<u8>) {
+            let mut environment = self.environment.clone();
+            if let Some(protocol) = protocol {
+                environment.set("GIT_PROTOCOL", protocol);
+            }
+            let repository =
+                crate::connect::open_local_repository(&environment, self.root.as_os_str().as_bytes()).unwrap();
+            let mut reader = input;
+            let mut out = Vec::new();
+            let result = run(repository, &environment, &self.root, &mut reader, &mut out, options);
+            (result, out)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_flush_only_request_is_not_an_error() {
+        let fixture = Fixture::new("flush");
+        let (result, out) = fixture.serve(None, b"0000", &Options::default());
+        assert_eq!(result, Ok(()));
+        assert!(out.ends_with(b"0000"));
+        let (result, _) = fixture.serve(None, b"", &Options::default());
+        assert_eq!(result, Err(Error::fatal("the remote end hung up unexpectedly")));
+    }
+
+    #[test]
+    fn v2_ls_refs_without_a_delimiter_reads_an_empty_argument_list() {
+        let fixture = Fixture::new("ls-refs");
+        let options = Options { stateless_rpc: true, ..Options::default() };
+        let (result, out) = fixture.serve(Some("version=2"), b"0014command=ls-refs\n0000", &options);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, b"0000");
+        let (result, _) = fixture.serve(Some("version=2"), b"0012command=bogus\n0000", &options);
+        assert_eq!(result, Err(Error::fatal("invalid command 'bogus'")));
+    }
+
+    #[test]
+    fn v0_advertises_symref_only_for_a_resolved_head() {
+        let fixture = Fixture::new("symref");
+        fixture.write_ref("refs/heads/main", "0123456789abcdef0123456789abcdef01234567");
+        let (result, out) = fixture.serve(None, b"0000", &Options::default());
+        assert_eq!(result, Ok(()));
+        let symref = b" symref=HEAD:refs/heads/main";
+        assert!(out.windows(symref.len()).any(|window| window == symref));
+
+        let unborn = Fixture::new("symref-unborn");
+        let (result, out) = unborn.serve(None, b"0000", &Options::default());
+        assert_eq!(result, Ok(()));
+        assert!(!out.windows(symref.len()).any(|window| window == symref));
+    }
+
+    #[test]
+    fn user_agent_has_the_platform_suffix_unless_overridden() {
+        let info = rustix::system::uname();
+        let sysname = std::str::from_utf8(info.sysname().to_bytes()).unwrap();
+        let expected = format!("git/{}-{sysname}", crate::COMPATIBLE_WITH);
+        assert_eq!(default_user_agent(&Environment::default()), expected.as_bytes());
+
+        let mut environment = Environment::default();
+        environment.set("GIT_USER_AGENT", "  foo bar\t");
+        assert_eq!(default_user_agent(&environment), b"foo.bar");
+        environment.set("GIT_USER_AGENT", "");
+        assert_eq!(default_user_agent(&environment), b"");
+    }
 }
