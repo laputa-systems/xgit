@@ -197,7 +197,14 @@ pub fn run(
         None => Durability::from_config(&Config::default(), environment, &console.notices)?,
     };
     let grafts = repository.map(|repository| Grafts::new(repository, environment, directory)).unwrap_or_default();
-    let job = Job { options, settings, odb: odb.as_ref(), environment, durability };
+    let job = Job {
+        options,
+        settings,
+        odb: odb.as_ref(),
+        environment,
+        durability,
+        repository,
+    };
     let result = job.run(grafts, out, &mut console);
     // There is no other place to report a failure of standard error.
     let _ = console.flush();
@@ -210,6 +217,7 @@ struct Job<'a> {
     odb: Option<&'a Odb>,
     environment: &'a Environment,
     durability: Durability,
+    repository: Option<&'a Repository>,
 }
 
 /// The names of a pack's files.
@@ -278,7 +286,12 @@ impl<'a> Job<'a> {
             self.finish_checks(&mut examiner, pack_path, index)?;
         } else {
             let (index, reverse) = self.write_indexes(&places, &contents, &format)?;
+            let index_path = index.path.clone();
             self.finish_checks(&mut examiner, pack_path, index.path.clone())?;
+            let received = match &examiner.outgoing {
+                Some(_) => Some(PackIndex::open(&index_path, self.options.hash)?),
+                None => None,
+            };
             let mut keep = write_note(&places.pack, &checksum, Part::Keep, options.keep.as_deref())?;
             let mut promisor = write_note(&places.pack, &checksum, Part::Promisor, options.promisor.as_deref())?;
             let streamed = temporary.is_some();
@@ -300,6 +313,15 @@ impl<'a> Job<'a> {
                 out(input.rest())?;
             } else {
                 out(format!("{checksum}\n").as_bytes())?;
+            }
+            if let Some(outgoing) = &examiner.outgoing
+                && let Some(received) = &received
+                && let Some(odb) = examiner.odb
+                && let Some(repository) = self.repository
+            {
+                let mut links: Vec<Oid> = outgoing.iter().copied().collect();
+                links.sort_unstable();
+                links::repack_local_links(repository, self.environment, odb, &links, received)?;
             }
         }
         for oid in &examiner.missing_modules {
@@ -559,11 +581,6 @@ impl<'a> Job<'a> {
                 },
                 None => Ok(None),
             })?;
-        }
-        if let (Some(outgoing), Some(odb)) = (&examiner.outgoing, examiner.odb) {
-            let mut outgoing: Vec<Oid> = outgoing.iter().copied().collect();
-            outgoing.sort_unstable();
-            links::refuse_local_links(odb, &outgoing, &open()?)?;
         }
         Ok(())
     }

@@ -352,6 +352,12 @@ crates/xgit-core/src/xdiff/emit.rs	git	xdiff/xemit.c xdiff/xutils.c	GPL-2.0-only
 crates/xgit-core/src/xdiff/engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
 crates/xgit-core/src/diff/combine.rs	git	combine-diff.c diffcore.h	GPL-2.0-only
 crates/xgit-cli/src/commands/fetch_pack.rs	git	builtin/fetch-pack.c fetch-pack.c	GPL-2.0-only
+crates/xgit-core/src/fetch.rs	git	builtin/fetch.c transport.c submodule.c	GPL-2.0-only
+crates/xgit-core/src/fetch/display.rs	git	builtin/fetch.c transport.c	GPL-2.0-only
+crates/xgit-core/src/fetch/fetch_head.rs	git	builtin/fetch.c	GPL-2.0-only
+crates/xgit-core/src/fetch/connectivity.rs	git	connected.c fetch-pack.c	GPL-2.0-only
+crates/xgit-core/src/remote.rs	git	remote.c refspec.c refs.c branch.c	GPL-2.0-only
+crates/xgit-cli/src/commands/fetch.rs	git	builtin/fetch.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack.rs	git	fetch-pack.c connected.c upload-pack.c connect.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/client.rs	git	fetch-pack.c connect.c remote.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/server.rs	git	upload-pack.c serve.c ls-refs.c connect.c shallow.c	GPL-2.0-only

@@ -35,6 +35,7 @@ mod commit_tree;
 mod describe;
 mod fast_import;
 mod for_each_ref;
+mod fetch;
 mod fetch_pack;
 mod for_each_repo;
 mod fsck;
@@ -140,6 +141,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("describe", describe::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
+    ("fetch", fetch::run),
     ("fetch-pack", fetch_pack::run),
     ("for-each-repo", for_each_repo::run),
     ("fsck", fsck::run),

@@ -1,12 +1,18 @@
 //! Which objects the received ones refer to.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
+use crate::environment::Environment;
+use crate::error::errno_text;
+use crate::fsck_object::RawEntries;
 use crate::object::{self, ObjectKind};
 use crate::odb::{Commit, Notices, Odb, Tag};
 use crate::oid::Oid;
 use crate::packidx::PackIndex;
-use crate::fsck_object::RawEntries;
+use crate::repository::Repository;
+use crate::run_command::{ChildProcess, Stream};
 use crate::{Error, Result};
 
 use crate::shallow::Grafts;
@@ -178,9 +184,15 @@ impl Graph {
     }
 }
 
-/// Upstream packs local objects that a promisor pack refers to into a promisor pack of their
-/// own, with `pack-objects`. Refuses when that would be necessary.
-pub(super) fn refuse_local_links(odb: &Odb, links: &[Oid], received: &PackIndex) -> Result<()> {
+/// Upstream `repack_local_links`: packs the local objects that a promisor pack refers to
+/// into a promisor pack of their own, with `pack-objects`.
+pub(super) fn repack_local_links(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    links: &[Oid],
+    received: &PackIndex,
+) -> Result<()> {
     let mut promised = Vec::new();
     for file in odb.packs(false)?.0 {
         if file.path.with_extension("promisor").exists() {
@@ -188,12 +200,76 @@ pub(super) fn refuse_local_links(odb: &Odb, links: &[Oid], received: &PackIndex)
         }
     }
     let empty_tree = object::hash_object(odb.hash(), ObjectKind::Tree, b"")?;
+    let mut promote = Vec::new();
     for oid in links {
         let known = *oid == empty_tree || received.find(oid).is_some();
         if !known && odb.exists(oid)? && promised.iter().all(|index| index.find(oid).is_none()) {
-            let text = format!("moving the local object {oid} to a promisor pack, which needs pack-objects");
-            return Err(Error::unsupported(text));
+            promote.push(*oid);
         }
+    }
+    if promote.is_empty() {
+        return Ok(());
+    }
+    let program = std::env::current_exe()
+        .map_err(|error| Error::fatal(format!("cannot locate git: {}", errno_text(&error))))?;
+    let (objects, _) = odb.directory();
+    let base = [objects.join("pack").as_os_str().as_bytes(), b"/pack"].concat();
+    let mut child_environment = environment.clone();
+    child_environment.set("GIT_DIR", repository.git_dir.as_os_str());
+    match &repository.work_tree {
+        Some(work_tree) => child_environment.set("GIT_WORK_TREE", work_tree.as_os_str()),
+        None => child_environment.remove("GIT_WORK_TREE"),
+    }
+    let arguments: Vec<OsString> = vec![
+        program.into_os_string(),
+        OsString::from("pack-objects"),
+        OsString::from("--exclude-promisor-objects-best-effort"),
+        OsString::from_vec(base),
+    ];
+    let mut child = ChildProcess::new(&child_environment, arguments);
+    child.stdin = Stream::Pipe;
+    child.stdout = Stream::Pipe;
+    child.stderr = Stream::Inherit;
+    let notices = Notices::default();
+    let started = child.start(&notices);
+    let mut running = match started {
+        Ok(running) => running,
+        Err(_) => {
+            let _ = notices.write_to(&mut std::io::stderr().lock());
+            return Err(Error::fatal("could not start pack-objects to repack local links"));
+        }
+    };
+    let mut feed = Vec::with_capacity(promote.len() * (odb.hash().hex_len() + 1));
+    for oid in &promote {
+        feed.extend_from_slice(oid.to_string().as_bytes());
+        feed.push(b'\n');
+    }
+    let exchange = running.exchange(&feed);
+    let status = running.finish();
+    if exchange.write.is_err() {
+        return Err(Error::fatal("failed to feed local object to pack-objects"));
+    }
+    if status != 0 || exchange.read.is_err() {
+        return Err(Error::fatal("could not finish pack-objects to repack local links"));
+    }
+    for line in exchange.output.split(|&byte| byte == b'\n') {
+        let hex = crate::ctype::trim(line);
+        if hex.is_empty() {
+            continue;
+        }
+        let Some(oid) = Oid::from_hex(odb.hash(), hex) else {
+            return Err(Error::fatal(
+                "index-pack: Expecting full hex object ID lines only from pack-objects.",
+            ));
+        };
+        let pack = objects.join("pack").join(format!("pack-{oid}.pack"));
+        let promisor = super::publish::derive(&pack, super::publish::Part::Pack, super::publish::Part::Promisor)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&promisor)
+            .map_err(|error| Error::io("cannot write promisor file", &promisor, &error))?;
     }
     Ok(())
 }
