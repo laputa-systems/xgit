@@ -513,3 +513,5 @@ crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/update_worktree.rs	git	builtin/receive-pack.c	GPL-2.0-only
