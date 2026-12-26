@@ -86,6 +86,7 @@ mod upload_archive_writer;
 mod var;
 mod url_parse;
 mod verify_pack;
+mod verify_tag;
 mod version;
 mod write_tree;
 
@@ -175,6 +176,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("verify-pack", verify_pack::run),
+    ("verify-tag", verify_tag::run),
     ("version", version::run),
     ("write-tree", write_tree::run),
 ];

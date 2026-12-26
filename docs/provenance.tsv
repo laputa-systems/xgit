@@ -482,3 +482,11 @@ crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-cli/src/commands/verify_tag.rs	git	builtin/verify-tag.c tag.c	GPL-2.0-only
+crates/xgit-core/src/gpg.rs	git	gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/gpg/parse.rs	git	gpg-interface.c commit.c tag.c	GPL-2.0-only
+crates/xgit-core/src/gpg/process.rs	git	gpg-interface.c tempfile.c run-command.c	GPL-2.0-only
+crates/xgit-core/src/gpg/openpgp.rs	git	gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/gpg/ssh.rs	git	gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/gpg/signing.rs	git	gpg-interface.c alias.c	GPL-2.0-only
+crates/xgit-core/src/gpg/tests.rs	git	gpg-interface.c	GPL-2.0-only
