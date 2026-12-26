@@ -5,7 +5,8 @@ use crate::Result;
 use crate::xdiff;
 
 use super::format::pprint_rename;
-use super::patch::side_bytes;
+use super::patch::{driver_algorithm_flags, side_bytes};
+use super::DiffEnv;
 use crate::odb::Odb;
 use super::{
     FilePair, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
@@ -73,8 +74,17 @@ fn count_lines(data: &[u8]) -> u64 {
 pub fn compute_diffstat(
     options: &Options,
     pairs: &[FilePair],
-    odb: &crate::odb::Odb,
+    env: &DiffEnv<'_>,
 ) -> Result<Vec<DiffstatFile>> {
+    let odb = env.odb;
+    let loaded;
+    let userdiff = match options.runtime() {
+        Some(runtime) => &runtime.userdiff,
+        None => {
+            loaded = crate::userdiff::UserDiff::load(env.config)?;
+            &loaded
+        }
+    };
     let mut files = Vec::new();
     for pair in pairs {
         if pair.status == STATUS_UNKNOWN {
@@ -130,7 +140,8 @@ pub fn compute_diffstat(
                 funccontext: false,
                 find_func: None,
             };
-            let hunks = xdiff::diff_ignoring(&data1, &data2, options.xdl_flags, &emit, &options.ignore_regex, &options.anchors);
+            let xdl_flags = driver_algorithm_flags(options, env, userdiff, &one.path)?;
+            let hunks = xdiff::diff_ignoring(&data1, &data2, xdl_flags, &emit, &options.ignore_regex, &options.anchors);
             let mut added = 0u64;
             let mut deleted = 0u64;
             for hunk in hunks {

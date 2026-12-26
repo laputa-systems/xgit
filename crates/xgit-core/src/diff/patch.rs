@@ -864,6 +864,7 @@ fn blank_at_eof_thresholds(data1: &[u8], data2: &[u8]) -> Option<(i64, i64)> {
 #[allow(clippy::too_many_arguments)]
 fn emit_text_diff(
     options: &Options,
+    xdl_flags: u32,
     ws_rule: u32,
     funcname: Option<&Funcname>,
     word_regex: Option<&Regex>,
@@ -884,7 +885,7 @@ fn emit_text_diff(
     let hunks = xdiff::diff_ignoring(
         data1,
         data2,
-        options.xdl_flags,
+        xdl_flags,
         &emit_options,
         &options.ignore_regex,
         &options.anchors,
@@ -968,6 +969,54 @@ fn emit_text_diff(
         state.show(out);
     }
     Ok(true)
+}
+
+/// The diff algorithm a pair uses: the attribute's driver algorithm unless an explicit
+/// `--diff-algorithm` won. Upstream `run_diff_cmd`'s `set_diff_algorithm`.
+fn pair_xdl_flags(
+    options: &Options,
+    env: &DiffEnv<'_>,
+    userdiff: &UserDiff,
+    one: &FileSpec,
+) -> Result<u32> {
+    driver_algorithm_flags(options, env, userdiff, &one.path)
+}
+
+pub(crate) fn driver_algorithm_flags(
+    options: &Options,
+    env: &DiffEnv<'_>,
+    userdiff: &UserDiff,
+    path: &[u8],
+) -> Result<u32> {
+    let mut flags = options.xdl_flags;
+    if options.ignore_driver_algorithm {
+        return Ok(flags);
+    }
+    let driver = match env.attributes {
+        Some(attributes) => userdiff.find_by_path(attributes, env.sources, path)?,
+        None => None,
+    };
+    let Some(algorithm) = driver.and_then(|driver| driver.algorithm) else {
+        return Ok(flags);
+    };
+    let value = if algorithm.eq_ignore_ascii_case(b"myers")
+        || algorithm.eq_ignore_ascii_case(b"default")
+    {
+        Some(0)
+    } else if algorithm.eq_ignore_ascii_case(b"minimal") {
+        Some(crate::xdiff::XDF_NEED_MINIMAL)
+    } else if algorithm.eq_ignore_ascii_case(b"patience") {
+        Some(crate::xdiff::XDF_PATIENCE_DIFF)
+    } else if algorithm.eq_ignore_ascii_case(b"histogram") {
+        Some(crate::xdiff::XDF_HISTOGRAM_DIFF)
+    } else {
+        None
+    };
+    if let Some(value) = value {
+        flags &= !crate::xdiff::XDF_DIFF_ALGORITHM_MASK;
+        flags |= value;
+    }
+    Ok(flags)
 }
 
 /// Upstream `diff_filespec_load_driver` for one side of a pair.
@@ -1359,6 +1408,7 @@ pub fn process_pair(
     let binary2 = !converted2 && filespec_is_binary(env, userdiff, two, &data2)?;
     let binary = !options.text && (binary1 || binary2);
     let funcname = funcname_for(env, userdiff, one, two)?;
+    let xdl_flags = pair_xdl_flags(options, env, userdiff, one)?;
     let word_regex = if options.word_diff != WordDiff::None {
         word_regex_for(options, env, userdiff, one, two)?
     } else {
@@ -1424,6 +1474,7 @@ pub fn process_pair(
         let mut body = Vec::new();
         let result = emit_text_diff(
             options,
+            xdl_flags,
             ws_rule,
             funcname.as_ref(),
             word_regex.as_ref(),

@@ -496,6 +496,7 @@ impl Options {
 
     pub fn read_config(&mut self, config: &Config, environment: &Environment) -> Result<()> {
         let _ = (config, environment);
+        self.detect_rename = 1;
         if let Some(entry) = config.get("diff.context") {
             let value = entry.integer()?;
             if value < 0 {
@@ -645,7 +646,7 @@ impl Options {
 
     /// Upstream `set_diff_algorithm`: a name it knows, after clearing the old choice.
     pub fn set_algorithm(&mut self, name: &[u8]) -> bool {
-        let value = if name.eq_ignore_ascii_case(b"myers") {
+        let value = if name.eq_ignore_ascii_case(b"myers") || name.eq_ignore_ascii_case(b"default") {
             0
         } else if name.eq_ignore_ascii_case(b"minimal") {
             crate::xdiff::XDF_NEED_MINIMAL
@@ -794,7 +795,7 @@ pub fn flush(
         if fmt & (DIFF_FORMAT_DIFFSTAT | DIFF_FORMAT_SHORTSTAT | DIFF_FORMAT_NUMSTAT) != 0
             || dirstat_by_line
         {
-            let mut files = stat::compute_diffstat(options, pairs, env.odb)?;
+            let mut files = stat::compute_diffstat(options, pairs, env)?;
             options.found_changes = !files.is_empty();
             if fmt & DIFF_FORMAT_NUMSTAT != 0 {
                 stat::show_numstat(&mut files, options, env.quote_path, out);
