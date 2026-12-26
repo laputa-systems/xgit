@@ -61,7 +61,13 @@ target/debug/conform unit $units --accept $flags
 git add conformance/debt
 score=$(target/debug/conform status | sed -n '1p')
 if ! git diff --cached --quiet; then
-	git commit -q -m "$(message "test(conformance): record the score of$units
+	subject="test(conformance): record the score of$units"
+	count=0
+	for unit in $units; do count=$((count + 1)); done
+	if [ "${#subject}" -gt 72 ]; then
+		subject="test(conformance): record the score of $count landed units"
+	fi
+	git commit -q -m "$(message "$subject
 
 $score")"
 fi
