@@ -34,7 +34,6 @@ struct Selected {
     position: usize,
     path: Vec<u8>,
     stage: Stage,
-    mode: Mode,
     remove: bool,
 }
 
@@ -133,7 +132,6 @@ fn collect_marks(
                 position,
                 path: entry.path.clone(),
                 stage: entry.stage,
-                mode: entry.mode,
                 remove,
             });
         }
@@ -338,7 +336,7 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
             session.write_err(&text);
         }
     } else {
-        remove_marks(session, &mut index, &marks)?;
+        remove_marks(&mut index, &marks)?;
     }
     let checkout_index = if options.checkout_worktree != 0 && options.checkout_index == 0 && options.source_tree.is_none() {
         true
@@ -361,19 +359,11 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
     Ok(if hook != 0 { 1 } else { 0 })
 }
 
-fn remove_marks(session: &mut Session<'_, '_>, index: &mut Index, marks: &Marks) -> Result<()> {
-    let mut removed = Vec::new();
+fn remove_marks(index: &mut Index, marks: &Marks) -> Result<()> {
     for selected in &marks.selected {
         if selected.remove {
-            unlink_entry(session.repository, &selected.path, selected.mode)?;
-            removed.push(selected.path.clone());
+            index.remove(&selected.path)?;
         }
-    }
-    if !removed.is_empty() {
-        for path in &removed {
-            index.remove(path)?;
-        }
-        remove_scheduled_dirs(session.repository, &removed);
     }
     Ok(())
 }
