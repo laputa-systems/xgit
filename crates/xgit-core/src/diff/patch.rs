@@ -1003,9 +1003,15 @@ fn emit_text_diff(
                 }
             }
             let (set, sign, highlight) = match line.kind {
-                xdiff::LineKind::Context => (options.slot(SLOT_CONTEXT), b' ', WSEH_CONTEXT),
-                xdiff::LineKind::Delete => (options.slot(SLOT_OLD), b'-', WSEH_OLD),
-                xdiff::LineKind::Insert => (options.slot(SLOT_NEW), b'+', WSEH_NEW),
+                xdiff::LineKind::Context => {
+                    (options.slot(SLOT_CONTEXT), options.output_indicators[2], WSEH_CONTEXT)
+                }
+                xdiff::LineKind::Delete => {
+                    (options.slot(SLOT_OLD), options.output_indicators[1], WSEH_OLD)
+                }
+                xdiff::LineKind::Insert => {
+                    (options.slot(SLOT_NEW), options.output_indicators[0], WSEH_NEW)
+                }
             };
             let mut blank_at_eof = false;
             match line.kind {
@@ -1634,5 +1640,32 @@ mod tests {
             assert!(line.starts_with(b"XL "), "missing prefix on {line:?}");
         }
         assert!(out.ends_with(b"XL \n"));
+    }
+
+    #[test]
+    fn output_indicators_replace_the_default_markers() {
+        let mut options = Options::new();
+        options.output_indicators = [b'>', b'<', b'#'];
+        let mut out = Vec::new();
+        let emitted = emit_text_diff(
+            &options,
+            0,
+            0,
+            None,
+            None,
+            b"one\ntwo\nthree\n",
+            b"one\nTWO\nthree\nfour\n",
+            b"a/f",
+            b"b/f",
+            &mut out,
+        )
+        .unwrap();
+        assert!(emitted);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\n#one\n"), "{text}");
+        assert!(text.contains("\n<two\n"), "{text}");
+        assert!(text.contains("\n>TWO\n"), "{text}");
+        assert!(text.contains("\n#three\n"), "{text}");
+        assert!(text.contains("\n>four\n"), "{text}");
     }
 }
