@@ -32,6 +32,11 @@ pub fn module_paths(module: &str) -> [String; 2] {
     [format!("crates/xgit-core/src/{module}.rs"), format!("crates/xgit-core/src/{module}/")]
 }
 
+/// A module name, as opposed to a repository path a row names directly.
+fn is_module(name: &str) -> bool {
+    !name.contains('/') && !name.contains('.')
+}
+
 /// What nobody else may write while `unit` is claimed.
 fn exclusive<'a>(tables: &'a Tables, unit: &str) -> &'a [String] {
     match (tables.commands.get(unit), tables.suites.get(unit)) {
@@ -93,10 +98,10 @@ pub fn owned_paths(layout: &Layout, tables: &Tables, unit: &str) -> Result<BTree
         owned.extend(INDEX_FILES.map(str::to_owned));
     }
     for name in writable(tables, &debt, &claims()?, unit) {
-        if name.contains('/') {
-            owned.insert(name.clone());
-        } else {
+        if is_module(name) {
             owned.extend(module_paths(name));
+        } else {
+            owned.insert(name.clone());
         }
     }
     Ok(owned)
@@ -461,12 +466,8 @@ pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
 
 fn module_problems(layout: &Layout, tables: &Tables) -> Vec<String> {
     let mut problems = Vec::new();
-    let by_scripts = tables.suites.values().flat_map(|suite| &suite.owns).filter(|name| !name.contains('/'));
-    let by_commands = tables
-        .commands
-        .values()
-        .flat_map(|command| &command.modules)
-        .filter(|name| !name.contains('/'));
+    let by_scripts = tables.suites.values().flat_map(|suite| &suite.owns).filter(|name| is_module(name));
+    let by_commands = tables.commands.values().flat_map(|command| &command.modules).filter(|name| is_module(name));
     let owned: BTreeSet<&String> = by_commands.chain(by_scripts).collect();
     problems.extend(
         owned.iter().filter(|name| !tables.modules.contains_key(**name)).map(|name| format!("module {name} is not in modules.tsv")),
