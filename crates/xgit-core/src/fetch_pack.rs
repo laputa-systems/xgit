@@ -149,6 +149,8 @@ pub struct Args {
     pub cloning: bool,
     pub update_shallow: bool,
     pub from_promisor: bool,
+    /// Ref prefixes `fetch` asked the server for; `None` lists every ref as `fetch-pack` does.
+    pub ref_prefixes: Option<Vec<Vec<u8>>>,
     pub refetch: bool,
     pub reject_shallow_remote: bool,
     pub negotiation_restrict_tips: Vec<Oid>,
@@ -180,6 +182,7 @@ impl Default for Args {
             cloning: false,
             update_shallow: false,
             from_promisor: false,
+            ref_prefixes: None,
             refetch: false,
             reject_shallow_remote: false,
             negotiation_restrict_tips: Vec::new(),
@@ -354,7 +357,19 @@ pub fn run_sought(
         (|| -> Result<client::FetchResult> {
             let (version, mut caps) = client::discover_version(&mut reader)?;
             let (remote_refs, server_shallow) = match version {
-                ProtocolVersion::V2 => (client::get_remote_refs_v2(&mut reader, &caps, &mut *err)?, Vec::new()),
+                ProtocolVersion::V2 => {
+                    let refs = match &args.ref_prefixes {
+                        Some(prefixes) if prefixes.is_empty() => {
+                            client::prepare_v2_hash(&mut reader, &caps)?;
+                            Vec::new()
+                        }
+                        Some(prefixes) => {
+                            client::get_remote_refs_v2(&mut reader, &caps, Some(prefixes), &mut *err)?
+                        }
+                        None => client::get_remote_refs_v2(&mut reader, &caps, None, &mut *err)?,
+                    };
+                    (refs, Vec::new())
+                }
                 _ => {
                     let mut refs = Vec::new();
                     let mut shallow = Vec::new();

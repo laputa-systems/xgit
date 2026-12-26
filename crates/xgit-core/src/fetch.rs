@@ -796,6 +796,7 @@ fn prepare_transport(
 #[derive(Clone)]
 struct TransferOptions {
     uploadpack: Vec<u8>,
+    ref_prefixes: Vec<Vec<u8>>,
     include_tag: bool,
     from_promisor: bool,
     depth: i64,
@@ -1526,7 +1527,7 @@ fn do_fetch(
             "remote_refs",
             Some(RepositoryId::of(fx.repository)),
         ));
-        let options = LsRefsOptions { ref_prefixes };
+        let options = LsRefsOptions { ref_prefixes: ref_prefixes.clone() };
         let advertisement = transport.get_remote_refs(&options);
         trace2::region_leave(&Region::new(
             "fetch",
@@ -1614,6 +1615,7 @@ fn do_fetch(
         .unwrap_or_else(|| b"git-upload-pack".to_vec());
     let transfer = TransferOptions {
         uploadpack,
+        ref_prefixes: ref_prefixes.clone(),
         include_tag: tags == TagSetting::Default && autotags,
         from_promisor: *filter != Filter::None,
         depth: fx.depth,
@@ -2171,6 +2173,7 @@ fn transfer_refs(
     args.negotiation_restrict_tips = options.negotiation_restrict_tips.clone();
     args.negotiation_include_tips = options.negotiation_include_tips.clone();
     args.from_promisor = options.from_promisor;
+    args.ref_prefixes = Some(options.ref_prefixes.clone());
     let environment = fx.environment;
     let repository = fx.repository;
     let directory = fx.directory;

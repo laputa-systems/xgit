@@ -256,9 +256,27 @@ fn split_sections(line: &[u8]) -> Vec<&[u8]> {
     line.split(|&byte| byte == b' ').collect()
 }
 
+/// Sets the hash kind from the capabilities negotiated for protocol v2, as `ls-refs` does.
+pub fn prepare_v2_hash<R: Read + Write>(reader: &mut pktline::Reader<R>, caps: &Caps) -> Result<()> {
+    if let Some(name) = caps.v2_value(b"object-format") {
+        let Some(kind) = HashKind::from_name(name) else {
+            return Err(Error::fatal(message([
+                &"unknown object format '" as _,
+                &name as _,
+                &"' specified by server" as _,
+            ])));
+        };
+        reader.hash = kind;
+    } else {
+        reader.hash = HashKind::Sha1;
+    }
+    Ok(())
+}
+
 pub fn get_remote_refs_v2<R: Read + Write>(
     reader: &mut pktline::Reader<R>,
     caps: &Caps,
+    prefixes: Option<&[Vec<u8>]>,
     err: &mut dyn Write,
 ) -> Result<Vec<Ref>> {
     if !caps.v2_supports(b"ls-refs") {
@@ -269,24 +287,20 @@ pub fn get_remote_refs_v2<R: Read + Write>(
     if caps.v2_supports(b"agent") {
         push_line(&mut request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
     }
-    if let Some(name) = caps.v2_value(b"object-format") {
-        let Some(kind) = HashKind::from_name(name) else {
-            return Err(Error::fatal(message([
-                &"unknown object format '" as _,
-                &name as _,
-                &"' specified by server" as _,
-            ])));
-        };
-        reader.hash = kind;
+    prepare_v2_hash(reader, caps)?;
+    if let Some(kind) = caps.v2_value(b"object-format").and_then(HashKind::from_name) {
         push_line(&mut request, format!("object-format={}", kind.name()).as_bytes());
-    } else {
-        reader.hash = HashKind::Sha1;
     }
     push_delim(&mut request);
     push_line(&mut request, b"peel");
     push_line(&mut request, b"symrefs");
     if caps.supports_feature(b"ls-refs", b"unborn") {
         push_line(&mut request, b"unborn");
+    }
+    for prefix in prefixes.into_iter().flatten() {
+        let mut line = b"ref-prefix ".to_vec();
+        line.extend_from_slice(prefix);
+        push_line(&mut request, &line);
     }
     push_flush(&mut request);
     send_request(reader.input_mut(), &request)?;
