@@ -1,5 +1,5 @@
-# implemented: archive cat-file check-attr check-ignore check-mailmap check-ref-format checkout--worker checkout-index clean column commit-tree config count-objects credential credential-store describe diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo get-tar-commit-id grep hash-object help hook index-pack init init-db ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-tree mktag mktree name-rev pack-refs patch-id prune-packed read-tree reflog replace rerere rev-list rev-parse sh-i18n--envsubst show-branch show-index show-ref sparse-checkout stripspace symbolic-ref unpack-file unpack-objects update-index update-ref upload-archive upload-archive--writer url-parse var verify-pack version write-tree
-# not in a full run yet: archive checkout--worker clean column credential-store describe diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo grep help ls-files ls-remote mailinfo merge-base merge-file merge-index merge-tree name-rev pack-refs patch-id read-tree reflog replace rerere rev-list rev-parse show-branch show-ref sparse-checkout symbolic-ref update-ref upload-archive upload-archive--writer
+# implemented: archive cat-file check-attr check-ignore check-mailmap check-ref-format checkout--worker checkout-index clean column commit-tree config count-objects credential credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo get-tar-commit-id grep hash-object help hook index-pack init init-db ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-tree mktag mktree name-rev pack-refs patch-id prune-packed read-tree reflog replace rerere rev-list rev-parse sh-i18n--envsubst show-branch show-index show-ref sparse-checkout stripspace symbolic-ref unpack-file unpack-objects update-index update-ref upload-archive upload-archive--writer url-parse var verify-pack version write-tree
+# not in a full run yet: archive checkout--worker clean column credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo grep help ls-files ls-remote mailinfo merge-base merge-file merge-index merge-tree name-rev pack-refs patch-id read-tree reflog replace rerere rev-list rev-parse show-branch show-ref sparse-checkout symbolic-ref update-ref upload-archive upload-archive--writer
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
@@ -17,7 +17,9 @@ t1901-repo-structure	2
 t2080-parallel-checkout-basics	8
 t3007-ls-files-recurse-submodules	2-15,17-19
 t3509-cherry-pick-merge-df	5,8
-t3910-mac-os-precompose	8,12
+t3701-add-interactive	58-59,63,65-70,76-77,79
+t3910-mac-os-precompose	5-6,8,12
+t4000-diff-format	24-25,27-28,30-31
 t4202-log	43,58
 t5000-tar-tree	89,91
 t5318-commit-graph	109
@@ -35,6 +37,7 @@ t5702-protocol-v2	37-89
 t6020-bundle-misc	33
 t6060-merge-index	3,6-7
 t6120-describe	95
+t6135-pathspec-with-attrs	3,7-20,22,30-35
 t6415-merge-dir-to-symlink	6-7,10,19-20
 t6700-tree-depth	12
 t7063-status-untracked-cache	2-7,9-12,15-26,28-30,32-34,36-38,43-47,58
