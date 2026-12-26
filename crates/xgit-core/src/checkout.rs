@@ -908,6 +908,7 @@ pub(super) mod autostash {
             let _ = error;
             return Err(Error::fatal("could not reset --hard"));
         }
+        policy.mark_worktree_updated();
         let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
         index.write(lock, &policy, &worktree, session.odb.notices(), || {
             Error::fatal("could not write index")
@@ -1141,6 +1142,7 @@ pub(super) mod autostash {
             drop(lock);
             return Ok(ApplyResult::Error);
         }
+        policy.mark_worktree_updated();
         let style = super::paths::conflict_style(options, &session.repository.config);
         let result = if output.clean {
             for (path, mode, oid) in tree_entries(session.odb, c_tree)? {

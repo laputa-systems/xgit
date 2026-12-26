@@ -35,6 +35,7 @@ crates/xgit-cli/src/commands/rev_parse.rs	git	builtin/rev-parse.c path.c setup.c
 crates/xgit-cli/src/commands/prune_packed.rs	git	builtin/prune-packed.c prune-packed.c	GPL-2.0-only
 crates/xgit-cli/src/commands/prune.rs	git	builtin/prune.c	GPL-2.0-only
 crates/xgit-cli/src/commands/sh_i18n_envsubst.rs	git	sh-i18n--envsubst.c	GPL-2.0-only
+crates/xgit-cli/src/commands/show.rs	git	builtin/log.c diff-merges.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_index.rs	git	builtin/show-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/show_ref.rs	git	builtin/show-ref.c	GPL-2.0-only
 crates/xgit-cli/src/commands/stripspace.rs	git	builtin/stripspace.c	GPL-2.0-only
@@ -494,6 +495,12 @@ crates/xgit-core/src/rerere/conflict.rs	git	rerere.c merge-ll.c	GPL-2.0-only
 crates/xgit-core/src/rerere/low_level.rs	git	merge-ll.c rerere.c	GPL-2.0-only
 crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
+crates/xgit-cli/src/commands/reset.rs	git	builtin/reset.c reset.c	GPL-2.0-only
+crates/xgit-core/src/reset.rs	git	reset.c builtin/reset.c	GPL-2.0-only
+crates/xgit-core/src/reset/paths.rs	git	builtin/reset.c diff-lib.c	GPL-2.0-only
+crates/xgit-core/src/reset/refs.rs	git	builtin/reset.c reset.c	GPL-2.0-only
+crates/xgit-core/src/reset/state.rs	git	branch.c sequencer.c	GPL-2.0-only
+crates/xgit-core/src/reset/worktree.rs	git	reset.c builtin/reset.c	GPL-2.0-only
 crates/xgit-cli/src/commands/commit_graph.rs	git	builtin/commit-graph.c	GPL-2.0-only
 crates/xgit-core/src/commit_graph.rs	git	commit-graph.c chunk-format.c	GPL-2.0-only
 crates/xgit-core/src/commit_graph/file.rs	git	commit-graph.c chunk-format.c	GPL-2.0-only
