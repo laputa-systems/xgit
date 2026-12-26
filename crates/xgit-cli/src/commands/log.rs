@@ -1607,11 +1607,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             git_dir: Some(repository.git_dir.as_path()),
         };
         let path_refs: Vec<&[u8]> = cli.path_arguments.iter().map(Vec::as_slice).collect();
-        let pathspec = if path_refs.is_empty() {
+        let mut pathspec = if path_refs.is_empty() {
             Pathspec::default()
         } else {
             Pathspec::parse(&parse_options, Magic::NONE, &path_refs)?
         };
+        pathspec.recursive = true;
         let has_paths = !pathspec.items.is_empty();
         // Follow defaults and validation.
         cli.follow = if cli.follow_disabled {
