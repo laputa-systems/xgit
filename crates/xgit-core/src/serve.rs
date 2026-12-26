@@ -134,7 +134,7 @@ fn process_request(service: &Service, input: &mut dyn Read, out: &mut dyn Write)
     let mut seen_any = false;
     enum Phase {
         Keys,
-        Args,
+        Args { ended: bool },
     }
     let mut phase = Phase::Keys;
     loop {
@@ -194,10 +194,10 @@ fn process_request(service: &Service, input: &mut dyn Read, out: &mut dyn Write)
                         if !seen_any {
                             return Ok(true);
                         }
-                        phase = Phase::Args;
+                        phase = Phase::Args { ended: true };
                     }
                     ReadStatus::Delim => {
-                        phase = Phase::Args;
+                        phase = Phase::Args { ended: false };
                     }
                     ReadStatus::ResponseEnd => {
                         return Err(Error::fatal("unexpected response end packet"));
@@ -205,32 +205,7 @@ fn process_request(service: &Service, input: &mut dyn Read, out: &mut dyn Write)
                     ReadStatus::Eof => return Err(Error::fatal("the remote end hung up unexpectedly")),
                 }
             }
-            Phase::Args => {
-                let mut args = Vec::new();
-                let mut ended = false;
-                while !ended {
-                    let status = reader.read()?;
-                    match status {
-                        ReadStatus::Normal(line) => args.push(line),
-                        ReadStatus::Flush => ended = true,
-                        ReadStatus::Delim | ReadStatus::ResponseEnd => {
-                            let name = command.map_or(&b""[..], Command::name);
-                            return Err(Error::fatal(message([
-                                &"expected flush after " as _,
-                                &name as _,
-                                &" arguments" as _,
-                            ])));
-                        }
-                        ReadStatus::Eof => {
-                            let name = command.map_or(&b""[..], Command::name);
-                            return Err(Error::fatal(message([
-                                &"expected flush after " as _,
-                                &name as _,
-                                &" arguments" as _,
-                            ])));
-                        }
-                    }
-                }
+            Phase::Args { ended: initial_ended } => {
                 let Some(command) = command.take() else {
                     return Err(Error::fatal("no command requested"));
                 };
@@ -240,6 +215,23 @@ fn process_request(service: &Service, input: &mut dyn Read, out: &mut dyn Write)
                         service.hash.name(),
                         client_hash.name()
                     )));
+                }
+                let mut args = Vec::new();
+                let mut ended = initial_ended;
+                while !ended {
+                    let status = reader.read()?;
+                    match status {
+                        ReadStatus::Normal(line) => args.push(line),
+                        ReadStatus::Flush => ended = true,
+                        ReadStatus::Delim | ReadStatus::ResponseEnd | ReadStatus::Eof => {
+                            let name = command.name();
+                            return Err(Error::fatal(message([
+                                &"expected flush after " as _,
+                                &name as _,
+                                &" arguments" as _,
+                            ])));
+                        }
+                    }
                 }
                 match command {
                     Command::LsRefs => ls_refs(service, &args, out)?,
