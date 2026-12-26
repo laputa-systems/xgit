@@ -9,7 +9,7 @@ use xgit_core::attributes::{Attributes, Sources};
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::diff_lib::{self, DiffFilesOptions};
 use xgit_core::environment::Environment;
-use xgit_core::index::Index;
+use xgit_core::index::{FullIndex, Index};
 use xgit_core::object_name::{self, Answer, Hint, ObjectNames};
 use xgit_core::odb::Odb;
 use xgit_core::pathspec::{self, Magic, ParseFlags, ParseOptions};
@@ -192,6 +192,13 @@ fn parse_args(cli: &mut Cli, arguments: &[OsString]) -> Result<(Words, Words)> {
                         },
                     };
                     parse_diff_merges(cli, arg)?;
+                }
+                b"--cc" if value.is_none() => {
+                    cli.suppress_merges();
+                    cli.combine_merges = true;
+                    cli.dense_combined = true;
+                    cli.merges_need_diff = true;
+                    cli.merges_imply_patch = true;
                 }
                 b"--remerge-diff" if value.is_none() => {
                     cli.suppress_merges();
@@ -445,7 +452,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         context.enter_work_tree(&repository)?;
         let directory = context.directory()?.to_owned();
         let index_path = Index::path(&repository, &context.environment, &directory);
-        let index = Index::read(&index_path, repository.format.hash, odb.notices())?;
+        let index = Index::read_with_sparsity(
+            &repository,
+            &context.environment,
+            &odb,
+            &index_path,
+            FullIndex::NotRequired,
+        )?;
         let quote_path = repository.config.flag("core.quotepath")?.unwrap_or(true);
         let ellipsis = context
             .environment
