@@ -114,6 +114,16 @@ pub fn diff_ignoring(
 }
 
 /// Whether a buffer is binary for diff purposes: a NUL in its first 8000 bytes.
+/// Upstream `xdiff_compare_lines`: whether two raw lines match under `flags`.
+pub fn compare_lines(a: &[u8], b: &[u8], flags: u32) -> bool {
+    engine::recmatch(a, b, flags)
+}
+
+/// Upstream `xdiff_hash_string`: a hash of a raw line under `flags`.
+pub fn hash_string(line: &[u8], flags: u32) -> u64 {
+    engine::hash_record_with_whitespace(line, flags)
+}
+
 pub fn is_binary(data: &[u8]) -> bool {
     let window = &data[..data.len().min(8000)];
     window.contains(&0)

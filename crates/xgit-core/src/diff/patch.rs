@@ -221,7 +221,7 @@ fn metainfo(
     Ok((msg, must_show_header))
 }
 
-fn prefixes(options: &Options) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn prefixes(options: &Options) -> (Vec<u8>, Vec<u8>) {
     if options.reverse {
         (options.dst_prefix.clone(), options.src_prefix.clone())
     } else {
@@ -258,11 +258,12 @@ fn deflate(data: &[u8]) -> std::io::Result<Vec<u8>> {
     writer.finish()
 }
 
-fn emit_binary_body(one: &[u8], two: &[u8], out: &mut Vec<u8>) {
+fn emit_binary_body(options: &Options, one: &[u8], two: &[u8], out: &mut Vec<u8>) {
     let compressed = match deflate(two) {
         Ok(bytes) => bytes,
         Err(_) => return,
     };
+    out.extend_from_slice(&options.line_prefix);
     out.extend_from_slice(format!("literal {}\n", two.len()).as_bytes());
     let mut at = 0usize;
     while at < compressed.len() {
@@ -272,11 +273,13 @@ fn emit_binary_body(one: &[u8], two: &[u8], out: &mut Vec<u8>) {
         } else {
             b'a' + (bytes as u8) - 26 - 1
         };
+        out.extend_from_slice(&options.line_prefix);
         out.push(header);
         encode_85(out, &compressed[at..at + bytes]);
         out.push(b'\n');
         at += bytes;
     }
+    out.extend_from_slice(&options.line_prefix);
     out.push(b'\n');
     let _ = one;
 }
@@ -369,8 +372,27 @@ fn emit_line_0(
 }
 
 /// Upstream `emit_line`.
-fn emit_line(options: &Options, out: &mut Vec<u8>, set: &[u8], reset: &[u8], line: &[u8]) {
+pub(super) fn emit_line(options: &Options, out: &mut Vec<u8>, set: &[u8], reset: &[u8], line: &[u8]) {
     emit_line_0(options, out, Some(set), None, false, reset, None, line);
+}
+
+/// Records a symbol that breaks a moved-line block.
+pub(super) fn record_other(options: &Options) {
+    if let Some(state) = &options.moved_state {
+        state.0.borrow_mut().other();
+    }
+}
+
+fn record_symbol(
+    options: &Options,
+    plus: bool,
+    content: &[u8],
+    range: (usize, usize),
+    ws_rule: u32,
+) {
+    let Some(state) = &options.moved_state else { return };
+    let slot = if plus { SLOT_NEW } else { SLOT_OLD };
+    state.0.borrow_mut().line(plus, content, range, slot, ws_rule);
 }
 
 /// Upstream `emit_line_ws_markup`: a hunk line with its marker, coloring whitespace errors when
@@ -909,6 +931,7 @@ fn emit_text_diff(
     data2: &[u8],
     lbl0: &[u8],
     lbl1: &[u8],
+    base: usize,
     out: &mut Vec<u8>,
 ) -> Result<bool> {
     let find = |line: &[u8]| funcname.and_then(|funcname| funcname.find(line));
@@ -930,6 +953,7 @@ fn emit_text_diff(
     if hunks.is_empty() {
         return Ok(false);
     }
+    record_other(options);
     emit_filepair_lines(options, out, lbl0, lbl1);
     let mut words = (options.word_diff != WordDiff::None)
         .then(|| WordDiffState::new(options, word_regex));
@@ -942,6 +966,7 @@ fn emit_text_diff(
         if let Some(state) = &mut words {
             state.show(out);
         }
+        record_other(options);
         hunk_header_text(options, hunk, out);
         let mut lno_pre = hunk.old_start as i64;
         let mut lno_post = hunk.new_start as i64;
@@ -972,6 +997,7 @@ fn emit_text_diff(
                         } else {
                             emit_line(options, out, set, reset, text);
                         }
+                        record_other(options);
                         continue;
                     }
                 }
@@ -1007,9 +1033,21 @@ fn emit_text_diff(
             } else {
                 Some(sign)
             };
+            let line_start = out.len() + base;
             emit_markup(options, ws_rule, out, set, first, text, highlight, blank_at_eof);
+            let line_end = out.len() + base;
+            match line.kind {
+                xdiff::LineKind::Insert => {
+                    record_symbol(options, true, text, (line_start, line_end), ws_rule);
+                }
+                xdiff::LineKind::Delete => {
+                    record_symbol(options, false, text, (line_start, line_end), ws_rule);
+                }
+                xdiff::LineKind::Context => record_other(options),
+            }
             if missing_newline {
                 incomplete_marker(options, ws_rule, highlight, out);
+                record_other(options);
             }
         }
     }
@@ -1112,10 +1150,6 @@ fn apply_textconv(
     let (Some(attributes), Some(environment)) = (env.attributes, options.environment()) else {
         return Ok(false);
     };
-    let Some(command) = userdiff.textconv_driver(attributes, env.sources, &spec.path, spec.mode)?
-    else {
-        return Ok(false);
-    };
     let notices = env.odb.notices();
     let converter = Converter::load(environment, env.config, env.sources.repository, notices)?;
     let context = Textconv {
@@ -1125,7 +1159,12 @@ fn apply_textconv(
         converter: &converter,
         notices,
     };
-    *data = userdiff.run_command(&context, &command, &spec.path, spec.oid, data)?;
+    let Some(converted) =
+        userdiff.textconv_oid_valid(&context, &spec.path, spec.oid, spec.oid_valid, data)?
+    else {
+        return Ok(false);
+    };
+    *data = converted;
     Ok(true)
 }
 
@@ -1411,6 +1450,16 @@ pub fn process_pair(
         let second = process_pair(options, &add, env, out)?;
         return Ok(first || second);
     }
+    if (options.submodule_log || options.submodule_diff)
+        && super::submodule::is_submodule_pair(options, pair)
+    {
+        if options.submodule_log {
+            super::submodule::log(options, env, pair, out)?;
+        } else {
+            super::submodule::inline_diff(options, env, pair, out)?;
+        }
+        return Ok(true);
+    }
     let (msg, mut must_show_header) = metainfo(options, pair, env)?;
     let (a_prefix, b_prefix) = prefixes(options);
     let name_a = if one.is_valid() { &one.path } else { &two.path };
@@ -1503,8 +1552,8 @@ pub fn process_pair(
         if options.binary {
             out.extend_from_slice(&options.line_prefix);
             out.extend_from_slice(b"GIT binary patch\n");
-            emit_binary_body(&data1, &data2, out);
-            emit_binary_body(&data2, &data1, out);
+            emit_binary_body(options, &data1, &data2, out);
+            emit_binary_body(options, &data2, &data1, out);
             return Ok(true);
         }
         out.extend_from_slice(&options.line_prefix);
@@ -1546,6 +1595,7 @@ pub fn process_pair(
             &data2,
             &lbl0,
             &lbl1,
+            out.len() + header.len(),
             &mut body,
         )?;
         if result {
@@ -1566,4 +1616,23 @@ pub fn process_pair(
         out.extend_from_slice(&header);
     }
     Ok(found_changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_body_lines_carry_the_line_prefix() {
+        let mut options = Options::new();
+        options.line_prefix = b"XL ".to_vec();
+        let mut out = Vec::new();
+        emit_binary_body(&options, b"", b"binary data", &mut out);
+        let lines: Vec<&[u8]> = out.split_inclusive(|&byte| byte == b'\n').collect();
+        assert!(lines.len() >= 3);
+        for line in lines {
+            assert!(line.starts_with(b"XL "), "missing prefix on {line:?}");
+        }
+        assert!(out.ends_with(b"XL \n"));
+    }
 }
