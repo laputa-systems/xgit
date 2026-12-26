@@ -2167,41 +2167,40 @@ fn commit_ref_transaction(
         let mut case_shown = false;
         for rejected in rejections {
             fx.rejected_refs.insert(rejected.name.clone());
-            match rejected.reason {
-                crate::refs::Refusal::NameConflict => {
-                    if !conflict_shown {
-                        conflict_shown = true;
-                        let text = message([
-                            &"some local refs could not be updated; try running\n 'git remote prune " as _,
-                            &remote_name as _,
-                            &"' to remove any old, conflicting branches" as _,
-                        ]);
-                        let _ = fx.err.write_all(&message([&"error: " as _, &text as _, &"\n" as _]));
-                    }
+            let explained = match rejected.reason {
+                crate::refs::Refusal::NameConflict if !conflict_shown => {
+                    conflict_shown = true;
+                    let text = message([
+                        &"some local refs could not be updated; try running\n 'git remote prune " as _,
+                        &remote_name as _,
+                        &"' to remove any old, conflicting branches" as _,
+                    ]);
+                    let _ = fx.err.write_all(&message([&"error: " as _, &text as _, &"\n" as _]));
+                    true
                 }
-                crate::refs::Refusal::CaseConflict => {
-                    if !case_shown {
-                        case_shown = true;
-                        let text: &[u8] = b"You're on a case-insensitive filesystem, and the remote you are\ntrying to fetch from has references that only differ in casing. It\nis impossible to store such references with the 'files' backend. You\ncan either accept this as-is, in which case you won't be able to\nstore all remote references on disk. Or you can alternatively\nmigrate your repository to use the 'reftable' backend with the\nfollowing command:\n\n    git refs migrate --ref-storage-format=reftable\n\nPlease keep in mind that not all implementations of Git support this\nnew format yet. So if you use tools other than Git to access this\nrepository it may not be an option to migrate to reftables.\n";
-                        let _ = fx.err.write_all(&message([&"error: " as _, &text as _, &"\n" as _]));
-                    }
+                crate::refs::Refusal::CaseConflict if !case_shown => {
+                    case_shown = true;
+                    let text: &[u8] = b"You're on a case-insensitive filesystem, and the remote you are\ntrying to fetch from has references that only differ in casing. It\nis impossible to store such references with the 'files' backend. You\ncan either accept this as-is, in which case you won't be able to\nstore all remote references on disk. Or you can alternatively\nmigrate your repository to use the 'reftable' backend with the\nfollowing command:\n\n    git refs migrate --ref-storage-format=reftable\n\nPlease keep in mind that not all implementations of Git support this\nnew format yet. So if you use tools other than Git to access this\nrepository it may not be an option to migrate to reftables.\n";
+                    let _ = fx.err.write_all(&message([&"error: " as _, &text as _, &"\n" as _]));
+                    true
                 }
-                _ => {
-                    if !rejected.details.is_empty() {
-                        let _ = fx.err.write_all(&message([
-                            &"error: " as _,
-                            &rejected.details as _,
-                            &"\n" as _,
-                        ]));
-                    } else {
-                        let text = message([
-                            &"fetching ref " as _,
-                            &rejected.name as _,
-                            &" failed: " as _,
-                            &rejected.reason.message() as _,
-                        ]);
-                        let _ = fx.err.write_all(&message([&"error: " as _, &text as _, &"\n" as _]));
-                    }
+                _ => false,
+            };
+            if !explained {
+                if !rejected.details.is_empty() {
+                    let _ = fx.err.write_all(&message([
+                        &"error: " as _,
+                        &rejected.details as _,
+                        &"\n" as _,
+                    ]));
+                } else {
+                    let text = message([
+                        &"fetching ref " as _,
+                        &rejected.name as _,
+                        &" failed: " as _,
+                        &rejected.reason.message() as _,
+                    ]);
+                    let _ = fx.err.write_all(&message([&"error: " as _, &text as _, &"\n" as _]));
                 }
             }
             failed = true;
