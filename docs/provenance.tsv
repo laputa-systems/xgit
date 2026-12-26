@@ -412,7 +412,7 @@ crates/xgit-cli/src/commands/pack_objects.rs	git	builtin/pack-objects.c	GPL-2.0-
 crates/xgit-core/src/packwrite.rs	git	builtin/pack-objects.c pack-objects.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/delta_search.rs	git	builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/entry.rs	git	builtin/pack-objects.c pack-objects.h	GPL-2.0-only
-crates/xgit-core/src/packwrite/input.rs	git	builtin/pack-objects.c revision.c	list-objects.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/input.rs	git	builtin/pack-objects.c revision.c list-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/modes.rs	git	builtin/pack-objects.c reachable.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/packs.rs	git	packfile.c pack-mtimes.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/select.rs	git	builtin/pack-objects.c	GPL-2.0-only
