@@ -1,11 +1,14 @@
 //! Collecting staged, unstaged and untracked changes into a [`Status`].
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
 use crate::diff::{self, FilePair, FileSpec, Options as DiffOptions};
 use crate::dir::{self, Dir, Flags};
 
-use crate::index::{Entry, Index, Stage, Trust, Worktree, is_missing};
+use crate::index::{Entry, Index, Stage, Storage, Trust, Worktree, is_missing};
 use crate::object::ObjectKind;
 use crate::oid::Oid;
 
@@ -432,6 +435,7 @@ fn collect_changes_worktree(
         Some(value) => Some(submodule::parse_ignore(value)?),
         None => None,
     };
+    let mut pairs: Vec<FilePair> = Vec::new();
     let mut i = 0usize;
     while i < entries.len() {
         let entry = &entries[i];
@@ -479,27 +483,42 @@ fn collect_changes_worktree(
                 if entry.mode == Mode::GITLINK && ignore == submodule::Ignore::All {
                     continue;
                 }
-                status.workdir_dirty = true;
-                let path = entry.path.clone();
-                let data = status.change.entry(path).or_default();
-                if data.worktree_status == 0 {
-                    data.worktree_status = diff::STATUS_DELETED;
+                if entry.mode == Mode::GITLINK {
+                    status.workdir_dirty = true;
+                    let path = entry.path.clone();
+                    let data = status.change.entry(path).or_default();
+                    if data.worktree_status == 0 {
+                        data.worktree_status = diff::STATUS_DELETED;
+                    }
+                    data.mode_index = entry.mode.bits();
+                    data.oid_index = Some(entry.oid);
+                } else {
+                    pairs.push(pair_addremove(
+                        status,
+                        false,
+                        &entry.path,
+                        entry.mode,
+                        Some(entry.oid),
+                    ));
                 }
-                data.mode_index = entry.mode.bits();
-                data.oid_index = Some(entry.oid);
                 continue;
             }
             Removed::Failed => continue,
         };
         if entry.intent_to_add {
-            status.workdir_dirty = true;
-            let mode = worktree.mode(Some(entry), &meta);
-            let path = entry.path.clone();
-            let data = status.change.entry(path).or_default();
-            if data.worktree_status == 0 {
-                data.worktree_status = diff::STATUS_ADDED;
+            if entry.mode == Mode::GITLINK {
+                status.workdir_dirty = true;
+                let mode = worktree.mode(Some(entry), &meta);
+                let path = entry.path.clone();
+                let data = status.change.entry(path).or_default();
+                if data.worktree_status == 0 {
+                    data.worktree_status = diff::STATUS_ADDED;
+                }
+                data.mode_worktree = mode.bits();
+            } else {
+                let mode = worktree.mode(Some(entry), &meta);
+                pairs.push(pair_addremove(status, true, &entry.path, mode, None));
             }
-            data.mode_worktree = mode.bits();
             continue;
         }
         if entry.mode == Mode::GITLINK {
@@ -536,23 +555,101 @@ fn collect_changes_worktree(
             }
             continue;
         }
-        status.workdir_dirty = true;
         let mode = worktree.mode(Some(entry), &meta);
-        let status_letter = if mode.bits() & 0o170000 != entry.mode.bits() & 0o170000 {
-            diff::STATUS_TYPE_CHANGED
-        } else {
-            diff::STATUS_MODIFIED
-        };
-        let path = entry.path.clone();
-        let data = status.change.entry(path).or_default();
-        if data.worktree_status == 0 {
-            data.worktree_status = status_letter;
-        }
-        data.mode_index = entry.mode.bits();
-        data.mode_worktree = mode.bits();
-        data.oid_index = Some(entry.oid);
+        pairs.push(pair_change(status, entry.mode, mode, entry.oid, None, &entry.path));
     }
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    status.workdir_dirty = true;
+    let mut options = status_options(status)?;
+    let mut pending = PendingObjects { worktree, started: false };
+    if options.detect_rename != 0 {
+        let has_source = options.detect_rename == 2
+            || pairs.iter().any(|pair| pair.one.is_valid() && !pair.two.is_valid());
+        let has_destination = pairs
+            .iter()
+            .any(|pair| !pair.one.is_valid() && pair.two.is_valid() && !pair.two.oid_valid);
+        if has_source && has_destination {
+            for pair in pairs.iter_mut() {
+                if !pair.one.is_valid() && pair.two.is_valid() && !pair.two.oid_valid {
+                    pending.hash_worktree(index, &mut pair.two)?;
+                }
+            }
+        }
+    }
+    diffcore::standard(&mut options, &mut pairs, status.odb)?;
+    drop(pending);
+    apply_worktree_pairs(status, &pairs);
     Ok(())
+}
+
+struct PendingObjects<'w, 'r> {
+    worktree: &'w Worktree<'r>,
+    started: bool,
+}
+
+impl Drop for PendingObjects<'_, '_> {
+    fn drop(&mut self) {
+        if self.started {
+            self.worktree.abort_transaction();
+        }
+    }
+}
+
+impl PendingObjects<'_, '_> {
+    fn hash_worktree(&mut self, index: &Index, spec: &mut FileSpec) -> Result<()> {
+        let meta = match self.worktree.lstat(&spec.path) {
+            Ok(meta) => meta,
+            Err(error) if is_missing(&error) => return Ok(()),
+            Err(error) => {
+                let path = Path::new(OsStr::from_bytes(&spec.path));
+                return Err(Error::io("stat", path, &error));
+            }
+        };
+        if !self.started {
+            self.worktree.begin_transaction()?;
+            self.started = true;
+        }
+        match self.worktree.hash_file(index, &spec.path, &meta, Storage::Write) {
+            Ok(oid) => spec.oid = oid,
+            Err(Error::Failed { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+fn apply_worktree_pairs(status: &mut Status<'_>, pairs: &[FilePair]) {
+    for pair in pairs {
+        let data = status.change.entry(pair.two.path.clone()).or_default();
+        if data.worktree_status == 0 {
+            data.worktree_status = pair.status;
+        }
+        match pair.status {
+            diff::STATUS_ADDED => {
+                data.mode_worktree = pair.two.mode;
+            }
+            diff::STATUS_DELETED => {
+                data.mode_index = pair.one.mode;
+                data.oid_index = Some(pair.one.oid);
+            }
+            diff::STATUS_COPIED | diff::STATUS_RENAMED => {
+                data.rename_source = Some(pair.one.path.clone());
+                data.rename_score = pair.score * 100 / diff::MAX_SCORE;
+                data.rename_status = pair.status;
+                data.mode_index = pair.one.mode;
+                data.mode_worktree = pair.two.mode;
+                data.oid_index = Some(pair.one.oid);
+            }
+            diff::STATUS_MODIFIED | diff::STATUS_TYPE_CHANGED => {
+                data.mode_index = pair.one.mode;
+                data.mode_worktree = pair.two.mode;
+                data.oid_index = Some(pair.one.oid);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn short_submodule_status(data: &ChangeData) -> u8 {
