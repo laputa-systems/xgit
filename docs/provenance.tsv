@@ -515,6 +515,8 @@ crates/xgit-core/src/tag/sort.rs	git	versioncmp.c	GPL-2.0-only
 crates/xgit-core/src/tag/trailer.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-cli/src/commands/cherry.rs	git	builtin/log.c diff.c patch-ids.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_one_file.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_octopus.rs	git	git-merge-octopus.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-core/src/merge_strategies.rs	git	git-merge-octopus.sh git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_resolve.rs	git	git-merge-resolve.sh git-sh-setup.sh	GPL-2.0-only
 crates/xgit-core/src/merge_strategies.rs	git	git-merge-one-file.sh git-merge-resolve.sh git-sh-setup.sh	GPL-2.0-only
 crates/xgit-cli/src/commands/update_server_info.rs	git	builtin/update-server-info.c	GPL-2.0-only
@@ -522,4 +524,11 @@ crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
 crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
 crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-cli/src/commands/notes.rs	git	builtin/notes.c notes.c notes-utils.c notes-merge.c	GPL-2.0-only
+crates/xgit-core/src/notes.rs	git	notes.c notes-utils.c builtin/notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/tree.rs	git	notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/display.rs	git	notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/rewrite.rs	git	notes-utils.c notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/merge.rs	git	notes-merge.c notes-merge.h	GPL-2.0-only
+crates/xgit-core/src/notes/tests.rs	git	notes.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only

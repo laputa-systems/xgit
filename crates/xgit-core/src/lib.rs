@@ -59,6 +59,7 @@ pub mod mailmap;
 pub mod merge_strategies;
 pub mod name_rev;
 pub mod negotiator;
+pub mod notes;
 pub mod number;
 pub mod object;
 pub mod object_name;
