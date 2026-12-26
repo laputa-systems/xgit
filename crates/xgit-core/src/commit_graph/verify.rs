@@ -92,7 +92,6 @@ fn report(notices: &Notices, text: Vec<u8>, error: &mut u32) {
     notices.push(crate::odb::Notice::Plain(text));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_one(
     layer: &CommitGraph,
     root: &CommitGraph,

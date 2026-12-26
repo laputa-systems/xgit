@@ -179,7 +179,6 @@ impl<'a> Describe<'a> {
 }
 
 /// Prints the `--contains` answer for the arguments.
-#[allow(clippy::too_many_arguments)]
 pub fn describe_contains(
     repository: &Repository,
     environment: &Environment,

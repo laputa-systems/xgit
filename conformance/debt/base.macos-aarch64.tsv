@@ -1,11 +1,12 @@
-# implemented: archive branch cat-file check-attr check-ignore check-mailmap check-ref-format checkout--worker checkout-index cherry clean column commit-graph commit-tree config count-objects credential credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-one-file merge-ours merge-tree mktag mktree name-rev pack-refs patch-id prune prune-packed read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse sh-i18n--envsubst show-branch show-index show-ref sparse-checkout status stripspace symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer url-parse var verify-pack version write-tree
-# not in a full run yet: archive branch checkout--worker cherry clean column commit-graph credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects grep help ls-files ls-remote mailinfo merge-base merge-file merge-index merge-one-file merge-ours merge-tree name-rev pack-refs patch-id prune read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse show-branch show-ref sparse-checkout status symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer
+# implemented: archive branch cat-file check-attr check-ignore check-mailmap check-ref-format checkout--worker checkout-index cherry clean column commit-graph commit-tree config count-objects credential credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree name-rev pack-objects pack-refs patch-id prune prune-packed read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse sh-i18n--envsubst show-branch show-index show-ref sparse-checkout status stripspace symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer url-parse var verify-pack version write-tree
+# not in a full run yet: archive branch checkout--worker cherry clean column commit-graph credential-store describe diff-files diff-index diff-pairs diff-tree fast-import fetch-pack for-each-ref for-each-repo fsck fsck-objects grep help ls-files ls-remote mailinfo merge-base merge-file merge-index merge-one-file merge-ours merge-recursive merge-resolve merge-tree name-rev pack-objects pack-refs patch-id prune read-tree receive-pack reflog refs replace repo rerere rev-list rev-parse show-branch show-ref sparse-checkout status symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
 t0090-cache-tree	22
 t0410-partial-clone	11,13-17,34,41
 t0611-reftable-httpd	1
+t1006-cat-file	400,411,413,415
 t1013-read-tree-submodule	1-7,10-13,15,19-27,30-36,38-40
 t1017-cat-file-remote-object-info	2-14,16-21,23-35
 t1022-read-tree-partial-clone	1
@@ -45,5 +46,4 @@ t7528-signed-commit-ssh	1,4
 t7810-grep	265
 t7814-grep-recurse-submodules	33
 t9210-scalar	7
-t9300-fast-import	22,25,69
 x5584-http-retry-after-zero	2

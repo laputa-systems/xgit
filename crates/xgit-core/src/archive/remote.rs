@@ -150,7 +150,6 @@ fn argument_body(inferred: &Option<Vec<u8>>, arguments: &[Vec<u8>]) -> Vec<u8> {
     body
 }
 
-#[allow(clippy::too_many_arguments, reason = "the archive client and its server request")]
 pub fn write_remote(
     environment: &Environment,
     config: &Config,

@@ -557,7 +557,6 @@ fn read_one_dir(rd: &mut Parse<'_>) -> Option<DirNode> {
     Some(node)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_bits(
     node: &mut DirNode,
     index: &mut usize,

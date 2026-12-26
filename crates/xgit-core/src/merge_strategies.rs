@@ -335,6 +335,105 @@ fn shell_words(text: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
+/// The output of `git merge-resolve -h`: `git-sh-setup` expands an unset `USAGE` after a space.
+pub fn resolve_usage() -> &'static [u8] {
+    b"usage: git merge-resolve "
+}
+
+/// `git merge-resolve`, as upstream's `git-merge-resolve.sh` adds to what `git-sh-setup.sh`
+/// does before it: resolve two heads using up to all of their merge bases.
+pub fn resolve(arguments: &[&[u8]], shell: &mut impl Shell) -> Result<u8> {
+    if shell.git("diff-index", &[b"--quiet", b"--cached", b"HEAD", b"--"])? != 0 {
+        shell.echo(b"Error: Your local changes to the following files would be overwritten by merge")?;
+        if let Ok(output) = shell.capture("diff-index", &[b"--cached", b"--name-only", b"HEAD", b"--"]) {
+            for line in complete_lines(&output) {
+                shell.echo(&join(&[b"    ", line]))?;
+            }
+        }
+        return Ok(2);
+    }
+
+    let (bases, head, remotes) = strategy_arguments(arguments);
+    if two_or_more_remotes(&remotes) {
+        return Ok(2);
+    }
+    if bases.is_empty() {
+        return Ok(2);
+    }
+
+    let _ = shell.git("update-index", &[b"-q", b"--refresh"])?;
+    let mut read_tree = vec![b"-u".to_vec(), b"-m".to_vec(), b"--aggressive".to_vec()];
+    read_tree.extend(field_split(&join(&[
+        bases.as_slice(),
+        b" ",
+        head.as_slice(),
+        b" ",
+        remotes.as_slice(),
+    ])));
+    let words: Vec<&[u8]> = read_tree.iter().map(Vec::as_slice).collect();
+    if shell.git("read-tree", &words)? != 0 {
+        return Ok(2);
+    }
+
+    shell.echo(b"Trying simple merge.")?;
+    if shell.capture("write-tree", &[]).is_ok() {
+        return Ok(0);
+    }
+    shell.echo(b"Simple merge failed, trying Automatic merge.")?;
+    let status = shell.git("merge-index", &[b"-o", b"git-merge-one-file", b"-a"])?;
+    Ok(if status == 0 { 0 } else { 1 })
+}
+
+fn complete_lines(output: &[u8]) -> Vec<&[u8]> {
+    if output.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&[u8]> = output.split(|&byte| byte == b'\n').collect();
+    if output.last() == Some(&b'\n') {
+        lines.pop();
+    }
+    lines
+}
+
+fn strategy_arguments(arguments: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (mut bases, mut head, mut remotes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen_separator: &[u8] = b"";
+    for &argument in arguments {
+        let subject = join(&[
+            b",",
+            seen_separator,
+            b",",
+            head.as_slice(),
+            b",",
+            argument,
+            b",",
+        ]);
+        if subject.ends_with(b",--,") {
+            seen_separator = b"yes";
+        } else if seen_separator == b"yes" && head.is_empty() {
+            head.extend_from_slice(argument);
+        } else if seen_separator == b"yes" {
+            remotes.extend_from_slice(argument);
+            remotes.push(b' ');
+        } else {
+            bases.extend_from_slice(argument);
+            bases.push(b' ');
+        }
+    }
+    (bases, head, remotes)
+}
+
+fn two_or_more_remotes(remotes: &[u8]) -> bool {
+    remotes.len() >= 3 && remotes[1..remotes.len() - 1].contains(&b' ')
+}
+
+fn field_split(text: &[u8]) -> Vec<Vec<u8>> {
+    text.split(|&byte| matches!(byte, b' ' | b'\t' | b'\n'))
+        .filter(|field| !field.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Delete,
@@ -401,6 +500,7 @@ fn remove_empty_directories(mut directory: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
     struct Recorder {
         commands: Vec<(String, Vec<Vec<u8>>)>,
@@ -710,5 +810,167 @@ mod tests {
         let args: [&[u8]; 4] = [b"--", b"HEAD", b"a1", b"a2"];
         assert_eq!(octopus(&args, &mut shell).unwrap(), 1);
         assert_eq!(shell.err, vec![b"Unable to find common commit with topic".to_vec()]);
+    }
+    struct ResolveRecorder {
+        statuses: std::collections::VecDeque<u8>,
+        captures: std::collections::VecDeque<Result<Vec<u8>>>,
+        calls: Vec<(String, Vec<Vec<u8>>)>,
+        out: Vec<Vec<u8>>,
+        err: Vec<Vec<u8>>,
+    }
+
+    impl ResolveRecorder {
+        fn new(statuses: &[u8], captures: Vec<Result<Vec<u8>>>) -> Self {
+            Self {
+                statuses: statuses.iter().copied().collect(),
+                captures: captures.into(),
+                calls: Vec::new(),
+                out: Vec::new(),
+                err: Vec::new(),
+            }
+        }
+    }
+
+    impl Shell for ResolveRecorder {
+        fn git(&mut self, command: &str, arguments: &[&[u8]]) -> Result<u8> {
+            self.calls.push((command.to_owned(), arguments.iter().map(|a| a.to_vec()).collect()));
+            Ok(self.statuses.pop_front().unwrap_or(0))
+        }
+
+        fn capture(&mut self, command: &str, arguments: &[&[u8]]) -> Result<Vec<u8>> {
+            self.calls.push((command.to_owned(), arguments.iter().map(|a| a.to_vec()).collect()));
+            self.captures.pop_front().unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn echo(&mut self, line: &[u8]) -> Result<()> {
+            self.out.push(line.to_vec());
+            Ok(())
+        }
+
+        fn error(&mut self, line: &[u8]) -> Result<()> {
+            self.err.push(line.to_vec());
+            Ok(())
+        }
+    }
+
+    fn call(command: &str, arguments: &[&[u8]]) -> (String, Vec<Vec<u8>>) {
+        (command.to_owned(), arguments.iter().map(|a| a.to_vec()).collect())
+    }
+
+    #[test]
+    fn resolve_reports_local_changes_before_parsing() {
+        let mut shell = ResolveRecorder::new(&[1], vec![Ok(b"b\nc".to_vec())]);
+        let arguments: [&[u8]; 5] = [b"base", b"--", b"head", b"r1", b"r2"];
+        assert_eq!(resolve(&arguments, &mut shell).unwrap(), 2);
+        assert_eq!(
+            shell.calls,
+            vec![
+                call("diff-index", &[b"--quiet", b"--cached", b"HEAD", b"--"]),
+                call("diff-index", &[b"--cached", b"--name-only", b"HEAD", b"--"]),
+            ]
+        );
+        assert_eq!(
+            shell.out,
+            vec![
+                b"Error: Your local changes to the following files would be overwritten by merge"
+                    .to_vec(),
+                b"    b".to_vec(),
+                b"    c".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_refuses_more_than_one_remote_or_no_base() {
+        let mut shell = ResolveRecorder::new(&[0], vec![]);
+        let arguments: [&[u8]; 5] = [b"base", b"--", b"head", b"one", b"two"];
+        assert_eq!(resolve(&arguments, &mut shell).unwrap(), 2);
+        assert_eq!(
+            shell.calls,
+            vec![call("diff-index", &[b"--quiet", b"--cached", b"HEAD", b"--"])]
+        );
+
+        let mut shell = ResolveRecorder::new(&[0], vec![]);
+        let arguments: [&[u8]; 3] = [b"--", b"head", b"remote"];
+        assert_eq!(resolve(&arguments, &mut shell).unwrap(), 2);
+        assert_eq!(
+            shell.calls,
+            vec![call("diff-index", &[b"--quiet", b"--cached", b"HEAD", b"--"])]
+        );
+    }
+
+    #[test]
+    fn resolve_word_splits_bases_and_remotes_for_read_tree() {
+        let mut shell = ResolveRecorder::new(&[0, 1, 0], vec![Ok(b"tree\n".to_vec())]);
+        let arguments: [&[u8]; 5] = [b"base1", b"base2", b"--", b"head", b"remote"];
+        assert_eq!(resolve(&arguments, &mut shell).unwrap(), 0);
+        assert_eq!(
+            shell.calls,
+            vec![
+                call("diff-index", &[b"--quiet", b"--cached", b"HEAD", b"--"]),
+                call("update-index", &[b"-q", b"--refresh"]),
+                call(
+                    "read-tree",
+                    &[
+                        b"-u",
+                        b"-m",
+                        b"--aggressive",
+                        b"base1",
+                        b"base2",
+                        b"head",
+                        b"remote"
+                    ]
+                ),
+                call("write-tree", &[]),
+            ]
+        );
+        assert_eq!(shell.out, vec![b"Trying simple merge.".to_vec()]);
+    }
+
+    #[test]
+    fn resolve_stops_with_two_when_read_tree_fails() {
+        let mut shell = ResolveRecorder::new(&[0, 0, 128], vec![]);
+        let arguments: [&[u8]; 4] = [b"base", b"--", b"head", b"remote"];
+        assert_eq!(resolve(&arguments, &mut shell).unwrap(), 2);
+        assert!(shell.out.is_empty());
+        assert_eq!(shell.calls.len(), 3);
+    }
+
+    #[test]
+    fn resolve_runs_merge_index_after_write_tree_fails() {
+        let mut shell = ResolveRecorder::new(&[0, 0, 0, 1], vec![Err(Error::Status(128))]);
+        let arguments: [&[u8]; 4] = [b"base", b"--", b"head", b"remote"];
+        assert_eq!(resolve(&arguments, &mut shell).unwrap(), 1);
+        assert_eq!(shell.calls.len(), 5);
+        assert_eq!(shell.calls[4], call("merge-index", &[b"-o", b"git-merge-one-file", b"-a"]));
+        assert_eq!(
+            shell.out,
+            vec![
+                b"Trying simple merge.".to_vec(),
+                b"Simple merge failed, trying Automatic merge.".to_vec(),
+            ]
+        );
+
+        let mut shell = ResolveRecorder::new(&[0, 0, 0, 0], vec![Err(Error::Status(128))]);
+        assert_eq!(resolve(&arguments, &mut shell).unwrap(), 0);
+    }
+
+    #[test]
+    fn strategy_arguments_match_the_shell_case_statement() {
+        let (bases, head, remotes) =
+            strategy_arguments(&[b"b1", b"b2", b"--", b"h", b"r1", b"r2"]);
+        assert_eq!(bases, b"b1 b2 ".to_vec());
+        assert_eq!(head, b"h".to_vec());
+        assert_eq!(remotes, b"r1 r2 ".to_vec());
+
+        let (bases, head, remotes) = strategy_arguments(&[b"b", b"--", b"", b"h", b""]);
+        assert_eq!(bases, b"b ".to_vec());
+        assert_eq!(head, b"h".to_vec());
+        assert_eq!(remotes, b" ".to_vec());
+
+        assert!(two_or_more_remotes(b"r1 r2 "));
+        assert!(!two_or_more_remotes(b"r1 "));
+        assert!(!two_or_more_remotes(b" "));
+        assert!(!two_or_more_remotes(b""));
     }
 }

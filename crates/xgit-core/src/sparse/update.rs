@@ -440,7 +440,6 @@ pub fn update_working_directory(
     Ok(UpdateOutcome::Updated)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_index(
     index: &mut Index,
     repository: &Repository,

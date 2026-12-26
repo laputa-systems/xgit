@@ -281,7 +281,6 @@ fn classify<'a>(old: &[&'a [u8]], new: &[&'a [u8]], flags: u32) -> (Vec<u32>, Ve
     (old_cls, new_cls)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classic_fallback(
     old_lines: &[&[u8]],
     new_lines: &[&[u8]],
@@ -301,7 +300,6 @@ fn classic_fallback(
     changed2[start2..start2 + count2].copy_from_slice(&second);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn histogram_diff(
     old_lines: &[&[u8]],
     new_lines: &[&[u8]],

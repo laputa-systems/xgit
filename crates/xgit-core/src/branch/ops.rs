@@ -204,7 +204,6 @@ pub(crate) fn validate_new_branchname(
 
 /// Upstream `create_branch`. Returns the command status: 0 normally, 1 when tracking
 /// configuration could not be written.
-#[allow(clippy::too_many_arguments)]
 pub fn create_branch(
     workspace: &Workspace<'_>,
     name: &[u8],
@@ -274,7 +273,6 @@ pub fn create_branch(
 }
 
 /// Upstream `dwim_and_setup_tracking`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dwim_and_setup_tracking(
     workspace: &Workspace<'_>,
     model: &Model,

@@ -54,9 +54,12 @@ mod merge_file;
 mod merge_tree;
 mod merge_index;
 mod merge_ours;
+mod merge_recursive;
 mod merge_one_file;
 mod merge_octopus;
+mod merge_resolve;
 mod name_rev;
+mod pack_objects;
 mod pack_refs;
 mod patch_id;
 mod prune;
@@ -147,9 +150,12 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-tree", merge_tree::run),
     ("merge-index", merge_index::run),
     ("merge-ours", merge_ours::run),
+    ("merge-recursive", merge_recursive::run),
     ("merge-one-file", merge_one_file::run),
     ("merge-octopus", merge_octopus::run),
+    ("merge-resolve", merge_resolve::run),
     ("name-rev", name_rev::run),
+    ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
     ("prune", prune::run),
