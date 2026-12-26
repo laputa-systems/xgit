@@ -124,8 +124,8 @@ struct Options {
     recurse_submodules: Option<bool>,
     patch: bool,
     auto_advance: bool,
-    context: i64,
-    interhunkcontext: i64,
+    context: i32,
+    interhunkcontext: i32,
     intent_to_add: bool,
     pathspec_from_file: Option<Vec<u8>>,
     pathspec_file_nul: bool,
@@ -180,11 +180,11 @@ impl Options {
             Id::Patch => self.patch = on,
             Id::AutoAdvance => self.auto_advance = on,
             Id::Unified => {
-                self.context = options::small_integer("option `unified'", event.value.as_deref())?.into();
+                self.context = options::small_integer("option `unified'", event.value.as_deref())?;
             }
             Id::InterHunkContext => {
                 self.interhunkcontext =
-                    options::small_integer("option `inter-hunk-context'", event.value.as_deref())?.into();
+                    options::small_integer("option `inter-hunk-context'", event.value.as_deref())?;
             }
             Id::IntentToAdd => self.intent_to_add = on,
             Id::PathspecFromFile => {
@@ -290,7 +290,29 @@ fn execute(
             ));
         }
         xgit_core::trace2::command_mode(b"patch-interactive");
-        return Err(Error::unsupported("interactive patch selection (git reset -p)"));
+        let mut input = io::stdin().lock();
+        let mut err = io::stderr().lock();
+        let result = xgit_core::interactive::run_reset_p(
+            &context.environment,
+            repository,
+            odb,
+            &working_directory,
+            &prefix,
+            &rev,
+            &oid,
+            &pathspec,
+            xgit_core::interactive::Options {
+                context: options.context,
+                interhunkcontext: options.interhunkcontext,
+                auto_advance: options.auto_advance,
+            },
+            &mut input,
+            context.out,
+            &mut err,
+        );
+        let _ = odb.notices().write_to(&mut err);
+        let _ = context.out.flush();
+        return result;
     }
     if options.context != -1 {
         return Err(Error::fatal("the option '--unified' requires '--patch'"));
