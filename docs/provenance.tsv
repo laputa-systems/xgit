@@ -373,7 +373,7 @@ crates/xgit-core/src/reffilter/track.rs	git	remote.c branch.c ref-filter.c	GPL-2
 crates/xgit-core/src/reffilter/trailer.rs	git	trailer.c pretty.c commit.c	GPL-2.0-only
 crates/xgit-core/src/reffilter/worktree.rs	git	worktree.c wt-status.c ref-filter.c	GPL-2.0-only
 crates/xgit-core/src/reffilter/values.rs	git	ref-filter.c	GPL-2.0-only
-crates/xgit-cli/src/commands/rev_list.rs	git	builtin/rev-list.c revision.c	GPL-2.0-only
+crates/xgit-cli/src/commands/rev_list.rs	git	builtin/rev-list.c revision.c pretty.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/revision.rs	git	revision.c commit.c prio-queue.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/simplify.rs	git	revision.c commit-reach.c	GPL-2.0-only
 crates/xgit-core/src/list_objects.rs	git	list-objects.c list-objects-filter.c list-objects-filter-options.c	GPL-2.0-only
@@ -526,4 +526,26 @@ crates/xgit-core/src/trailer/process.rs	git	trailer.c sequencer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/lists.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/tests.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/commit/notes.rs	git	notes-utils.c notes.c sequencer.c	GPL-2.0-only
+crates/xgit-core/src/checkout.rs	git	builtin/checkout.c checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/switch.rs	git	builtin/checkout.c checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/paths.rs	git	builtin/checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/patch.rs	git	add-patch.c builtin/checkout.c	GPL-2.0-only
+crates/xgit-core/src/checkout/tracking.rs	git	checkout.c remote.c	GPL-2.0-only
+crates/xgit-core/src/checkout/submodule.rs	git	submodule.c entry.c unpack-trees.c	GPL-2.0-only
+crates/xgit-cli/src/commands/checkout.rs	git	builtin/checkout.c	GPL-2.0-only
+crates/xgit-cli/src/commands/verify_tag.rs	git	builtin/verify-tag.c tag.c	GPL-2.0-only
+crates/xgit-core/src/gpg.rs	git	gpg-interface.c commit.c	GPL-2.0-only
+crates/xgit-core/src/gpg/parse.rs	git	gpg-interface.c commit.c tag.c	GPL-2.0-only
+crates/xgit-core/src/gpg/process.rs	git	gpg-interface.c tempfile.c run-command.c	GPL-2.0-only
+crates/xgit-core/src/gpg/openpgp.rs	git	gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/gpg/ssh.rs	git	gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/gpg/signing.rs	git	gpg-interface.c alias.c	GPL-2.0-only
+crates/xgit-core/src/gpg/tests.rs	git	gpg-interface.c	GPL-2.0-only
+crates/xgit-cli/src/commands/notes.rs	git	builtin/notes.c notes.c notes-utils.c notes-merge.c	GPL-2.0-only
+crates/xgit-core/src/notes.rs	git	notes.c notes-utils.c builtin/notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/tree.rs	git	notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/display.rs	git	notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/rewrite.rs	git	notes-utils.c notes.c	GPL-2.0-only
+crates/xgit-core/src/notes/merge.rs	git	notes-merge.c notes-merge.h	GPL-2.0-only
+crates/xgit-core/src/notes/tests.rs	git	notes.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only
