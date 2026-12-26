@@ -1067,7 +1067,7 @@ fn die_if_switching_to_a_branch_in_use(session: &mut Session<'_, '_>, options: &
     if current.as_deref().is_some_and(|current| current == full_ref) {
         return Ok(());
     }
-    if let Some(path) = branch::checked_out_path(session.workspace, full_ref)? {
+    if let Some(path) = branch::checked_out_path_ignoring_current(session.workspace, full_ref)? {
         let mut text = b"'".to_vec();
         text.extend_from_slice(short_branch(full_ref));
         text.extend_from_slice(b"' is already used by worktree at '");
