@@ -7,7 +7,7 @@ mod options;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM};
@@ -145,9 +145,11 @@ fn run(context: &mut Context<'_>, words: &[OsString]) -> Result<u8> {
     let (program, words) = words.split_first().map_or((OsStr::new(""), words), |(first, rest)| (first.as_os_str(), rest));
     let name = Path::new(program).file_name().unwrap_or_default();
     if let Some(command) = name.as_bytes().strip_prefix(b"git-") {
+        setup_path(context)?;
         return dispatch(context, OsStr::from_bytes(command), words);
     }
     let Some(rest) = global_options(context, words)? else { return Ok(0) };
+    setup_path(context)?;
     let Some((command, arguments)) = rest.split_first() else {
         return Err(Error::unsupported("the command overview printed by a bare `git`"));
     };
@@ -336,6 +338,24 @@ fn push_config_env(environment: &mut Environment, spec: &OsStr) -> Result<()> {
         ]))
     })?;
     environment.push_config(name, Some(&value));
+    Ok(())
+}
+
+/// Upstream `setup_path`: children find `git-*` helpers at the exec path before PATH.
+fn setup_path(context: &mut Context<'_>) -> Result<()> {
+    let exec_path = exec_path(&context.environment)?;
+    let exec_path = if Path::new(&exec_path).is_absolute() {
+        exec_path
+    } else {
+        std::path::absolute(&exec_path).unwrap_or_else(|_| PathBuf::from(&exec_path)).into_os_string()
+    };
+    let mut path = exec_path.as_bytes().to_vec();
+    path.push(b':');
+    match context.environment.get("PATH") {
+        Some(old) => path.extend_from_slice(old.as_bytes()),
+        None => path.extend_from_slice(b"/usr/local/bin:/usr/bin:/bin"),
+    }
+    context.environment.set("PATH", OsStr::from_bytes(&path).to_os_string());
     Ok(())
 }
 
