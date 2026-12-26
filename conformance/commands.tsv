@@ -104,7 +104,7 @@ http-backend	F	required	upload-pack,receive-pack	http-backend	2
 update-server-info	F	required	for-each-ref	server-info	1	
 upload-archive	F	required	archive	upload-archive	0	
 upload-archive--writer	F	required	upload-archive	-	0	
-archive	F	required	ls-tree,rev-parse	archive,conformance/commands.tsv,LICENSES/rawzip.txt,crates/xgit-cli/tests/workflow.rs,crates/xgit-core/Cargo.toml	42	zip via rawzip
+archive	F	required	ls-tree,rev-parse	archive,Cargo.lock,Cargo.toml,LICENSES/rawzip.txt,conformance/commands.tsv,crates/xgit-cli/tests/workflow.rs,crates/xgit-core/Cargo.toml,sources.lock.json	42	zip via rawzip
 bundle	F	required	index-pack,pack-objects	bundle	6	
 shell	F	required	upload-pack,receive-pack	shell	0	
 index-pack	A	required	cat-file	pack,index-pack	0	
