@@ -86,6 +86,7 @@ pub mod shallow;
 pub mod sparse;
 pub mod show_branch;
 pub mod stripspace;
+pub mod tag;
 pub mod template;
 pub mod tree;
 pub mod unpack_trees;
