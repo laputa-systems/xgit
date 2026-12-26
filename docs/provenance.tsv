@@ -449,6 +449,8 @@ crates/xgit-core/src/receive_pack/report.rs	git	builtin/receive-pack.c	GPL-2.0-o
 crates/xgit-core/src/receive_pack/run_hooks.rs	git	builtin/receive-pack.c hook.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/updates.rs	git	builtin/receive-pack.c refs.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/wire.rs	git	builtin/receive-pack.c pkt-line.c sideband.c	GPL-2.0-only
+crates/xgit-cli/src/commands/repo.rs	git	builtin/repo.c	GPL-2.0-only
+crates/xgit-core/src/repo_info.rs	git	builtin/repo.c strbuf.c path.c abspath.c submodule.c	GPL-2.0-only
 crates/xgit-cli/src/commands/tag.rs	git	builtin/tag.c tag.c	GPL-2.0-only
 crates/xgit-core/src/tag.rs	git	builtin/tag.c tag.c	GPL-2.0-only
 crates/xgit-core/src/tag/create.rs	git	builtin/tag.c tag.c	GPL-2.0-only

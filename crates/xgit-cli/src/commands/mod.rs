@@ -64,6 +64,7 @@ mod reflog;
 mod read_tree;
 mod receive_pack;
 mod replace;
+mod repo;
 mod rerere;
 mod sh_i18n_envsubst;
 mod show_branch;
@@ -150,6 +151,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
     ("replace", replace::run),
+    ("repo", repo::run),
     ("rerere", rerere::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
