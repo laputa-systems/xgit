@@ -59,6 +59,10 @@ fn feature_value<'a>(list: &'a [u8], feature: &[u8]) -> Option<&'a [u8]> {
 }
 
 impl Caps {
+    pub fn from_v2_lines(lines: Vec<Vec<u8>>) -> Self {
+        Self { v1: Vec::new(), v2: lines }
+    }
+
     pub fn supports(&self, feature: &[u8]) -> bool {
         feature_value(&self.v1, feature).is_some()
     }

@@ -1083,6 +1083,13 @@ impl RemoteCurl {
         out: &mut dyn Write,
     ) -> Result<bool> {
         let discovery = self.discover_refs(service_name, service_name == b"git-receive-pack")?;
+        if !discovery.proto_git {
+            return Err(Error::unsupported(if service_name == b"git-receive-pack" {
+                "dumb HTTP push"
+            } else {
+                "dumb HTTP fetch"
+            }));
+        }
         let mut service_url = self.base.clone();
         service_url.extend_from_slice(service_name);
         let parsed_service = url::parse(&service_url)?;

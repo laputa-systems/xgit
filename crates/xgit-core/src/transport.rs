@@ -231,6 +231,38 @@ impl std::io::Write for RemoteHelper {
     }
 }
 
+pub(crate) struct HttpStreaming {
+    pub(crate) caps_lines: Vec<Vec<u8>>,
+    pub(crate) advertisement: RefsAdvertisement,
+}
+
+pub(crate) struct HttpSession {
+    pub(crate) url: Vec<u8>,
+    pub(crate) helper: RemoteHelper,
+    pub(crate) streaming: Option<HttpStreaming>,
+}
+
+thread_local! {
+    static HTTP_SESSION: std::cell::RefCell<Option<HttpSession>> = const { std::cell::RefCell::new(None) };
+}
+
+fn replace_http_session(session: Option<HttpSession>) {
+    HTTP_SESSION.with(|slot| {
+        *slot.borrow_mut() = session;
+    });
+}
+
+pub(crate) fn take_http_session(url: &[u8]) -> Option<HttpSession> {
+    HTTP_SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|session| session.url == url) {
+            slot.take()
+        } else {
+            None
+        }
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 struct Rewrite {
     base: Vec<u8>,
@@ -925,9 +957,6 @@ pub struct Transport {
     version: ProtocolVersion,
     connection: Option<Connection>,
     is_http: bool,
-    helper: Option<RemoteHelper>,
-    helper_capabilities: Option<Vec<Vec<u8>>>,
-    helper_streaming: bool,
     hash: HashKind,
     advertisement: Option<RefsAdvertisement>,
 }
@@ -1010,9 +1039,6 @@ impl Transport {
             version: ProtocolVersion::V0,
             connection: None,
             is_http: is_http.is_some(),
-            helper: None,
-            helper_capabilities: None,
-            helper_streaming: false,
             hash: HashKind::Sha1,
             advertisement: None,
         })
@@ -1066,48 +1092,46 @@ impl Transport {
         Ok(advertisement)
     }
 
-    fn helper_mut(&mut self) -> Result<&mut RemoteHelper> {
-        self.helper.as_mut().ok_or_else(|| Error::fatal("transport is not connected"))
-    }
-
     fn http_refs(&mut self, options: &LsRefsOptions) -> Result<RefsAdvertisement> {
-        if self.helper.is_none() {
-            self.helper = Some(RemoteHelper::spawn(&self.environment, None, &self.url)?);
-        }
-        if self.helper_capabilities.is_none() {
-            let helper = self.helper_mut()?;
-            let capabilities = helper.capabilities()?;
-            if capabilities.iter().any(|capability| capability == b"object-format" || capability.starts_with(b"object-format=")) {
-                helper.set_option("object-format", b"true")?;
-            }
-            self.helper_capabilities = Some(capabilities);
+        replace_http_session(None);
+        let mut helper = RemoteHelper::spawn(&self.environment, None, &self.url)?;
+        let capabilities = helper.capabilities()?;
+        if capabilities.iter().any(|capability| capability == b"object-format" || capability.starts_with(b"object-format=")) {
+            helper.set_option("object-format", b"true")?;
         }
         let version = self.version;
-        let has_stateless_connect = self
-            .helper_capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == b"stateless-connect"));
+        let has_stateless_connect = capabilities.iter().any(|capability| capability == b"stateless-connect");
         if version == ProtocolVersion::V2 && has_stateless_connect {
-            let helper = self.helper_mut()?;
             helper.write_line(b"stateless-connect git-upload-pack")?;
             let Some(response) = helper.read_line()? else {
                 return Err(Error::fatal("remote helper 'http' aborted session"));
             };
             if response.is_empty() {
-                self.helper_streaming = true;
                 let server_options = match self.cli_server_options.as_deref().filter(|options| !options.is_empty()) {
                     Some(options) => Some(options.to_vec()),
                     None if !self.remote_server_options.is_empty() => Some(self.remote_server_options.clone()),
                     None => None,
                 };
-                let mut reader = pktline::Reader::new(self.helper_mut()?, HashKind::Sha1);
-                reader.die_on_err = true;
-                let (server_version, capabilities) = discover_version(&mut reader)?;
-                if server_version != ProtocolVersion::V2 {
-                    return Err(Error::fatal("stateless-connect did not select protocol v2"));
-                }
-                let caps = capabilities.unwrap_or(V2Caps { lines: Vec::new() });
-                return handshake_v2(&caps, &mut reader, options, server_options.as_deref(), true);
+                let (advertisement, caps_lines) = {
+                    let mut reader = pktline::Reader::new(&mut helper, HashKind::Sha1);
+                    reader.die_on_err = true;
+                    let (server_version, capabilities) = discover_version(&mut reader)?;
+                    if server_version != ProtocolVersion::V2 {
+                        return Err(Error::fatal("stateless-connect did not select protocol v2"));
+                    }
+                    let caps = capabilities.unwrap_or(V2Caps { lines: Vec::new() });
+                    let advertisement = handshake_v2(&caps, &mut reader, options, server_options.as_deref(), true)?;
+                    (advertisement, caps.lines.clone())
+                };
+                replace_http_session(Some(HttpSession {
+                    url: self.url.clone(),
+                    helper,
+                    streaming: Some(HttpStreaming {
+                        caps_lines,
+                        advertisement: advertisement.clone(),
+                    }),
+                }));
+                return Ok(advertisement);
             }
             if response != b"fallback" {
                 return Err(Error::fatal(message([
@@ -1116,7 +1140,6 @@ impl Transport {
                 ])));
             }
         }
-        let helper = self.helper_mut()?;
         helper.write_line(b"list")?;
         let mut hash = HashKind::Sha1;
         let mut refs: Vec<RemoteRef> = Vec::new();
@@ -1173,19 +1196,20 @@ impl Transport {
                 refs[index].oid = found.oid;
             }
         }
-        Ok(RefsAdvertisement { hash, refs })
+        let advertisement = RefsAdvertisement { hash, refs };
+        replace_http_session(Some(HttpSession {
+            url: self.url.clone(),
+            helper,
+            streaming: None,
+        }));
+        Ok(advertisement)
     }
 
     /// Upstream `transport_disconnect`: sends the final flush, waits for the child and
     /// reports whether disconnecting failed.
     pub fn disconnect(&mut self) -> bool {
-        if let Some(mut helper) = self.helper.take() {
-            if self.helper_streaming {
-                helper.close_write();
-                return helper.finish() != 0;
-            }
-            let _ = helper.write_line(b"");
-            return helper.finish() != 0;
+        if self.is_http {
+            return false;
         }
         match self.connection.take() {
             Some(Connection::Tunnel(mut tunnel)) => {

@@ -10,7 +10,7 @@ use crate::connect::{self, Connection, ProtocolVersion, Tunnel};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::repository::Repository;
-use crate::transport::{RemoteHelper, StdioStream};
+use crate::transport::{HttpSession, RefsAdvertisement, RemoteHelper, StdioStream};
 use crate::{Error, Result};
 
 use super::server::LocalServer;
@@ -106,9 +106,29 @@ pub enum Link {
     Stdio(StdioStream),
 }
 
+pub struct HttpResume {
+    pub caps_lines: Vec<Vec<u8>>,
+    pub advertisement: RefsAdvertisement,
+}
+
 impl Link {
     pub fn stdio() -> Self {
         Self::Stdio(StdioStream)
+    }
+
+    pub fn resume_http(session: HttpSession) -> Result<(Self, Option<HttpResume>)> {
+        let mut helper = session.helper;
+        if let Some(streaming) = session.streaming {
+            return Ok((
+                Self::Http(Box::new(helper)),
+                Some(HttpResume {
+                    caps_lines: streaming.caps_lines,
+                    advertisement: streaming.advertisement,
+                }),
+            ));
+        }
+        helper.write_line(b"stateless-rpc git-upload-pack")?;
+        Ok((Self::Http(Box::new(helper)), None))
     }
 
     pub fn connect(
