@@ -137,8 +137,7 @@ fn push_to_deploy(
 
     let mut unstaged_options = DiffOptions::new();
     unstaged_options.output_format = diff::DIFF_FORMAT_RAW;
-    unstaged_options.ignore_submodule_set = true;
-    unstaged_options.ignore_submodules = diff::Ignores::All;
+    crate::diff::options::handle_ignore_submodules_arg(&mut unstaged_options, b"all")?;
     unstaged_options.finalize(hash, &repository.config)?;
     let flags = DiffFilesOptions {
         unmerged_stage: 2,
@@ -173,8 +172,7 @@ fn push_to_deploy(
     };
     let mut staged_options = DiffOptions::new();
     staged_options.output_format = diff::DIFF_FORMAT_RAW;
-    staged_options.ignore_submodule_set = true;
-    staged_options.ignore_submodules = diff::Ignores::All;
+    crate::diff::options::handle_ignore_submodules_arg(&mut staged_options, b"all")?;
     staged_options.finalize(hash, &repository.config)?;
     let index_flags = DiffIndexOptions {
         cached: true,

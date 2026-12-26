@@ -2336,7 +2336,8 @@ fn handle_pseudo(
         return Ok(Some(true));
     }
     if arg == b"--reflog" {
-        return Err(Error::unsupported("--reflog"));
+        revision.add_reflogs_to_pending(*flags)?;
+        return Ok(Some(true));
     }
     if arg == b"--indexed-objects" {
         revision.add_indexed_objects(*flags)?;

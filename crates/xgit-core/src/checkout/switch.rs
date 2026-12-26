@@ -105,6 +105,7 @@ fn parse_remote_branch(
     session: &mut Session<'_, '_>,
     arg: &[u8],
     could_be_checkout_paths: bool,
+    command: &str,
 ) -> Result<RemoteBranch> {
     let result = tracking::unique_tracking_name(session, arg, true)?;
     if result.dst_ref.is_some() && could_be_checkout_paths {
@@ -115,7 +116,7 @@ fn parse_remote_branch(
         ])));
     }
     if result.dst_ref.is_none() && result.matches > 1 {
-        session.advice(Topic::CheckoutAmbiguousRemoteBranchName, &ambiguous_remotes_advice(arg, &result.remote_names));
+        session.advice(Topic::CheckoutAmbiguousRemoteBranchName, &ambiguous_remotes_advice(arg, &result.remote_names, command));
         return Err(Error::Fatal(super::cat(&[
             b"'",
             arg,
@@ -127,7 +128,7 @@ fn parse_remote_branch(
     Ok(RemoteBranch { remote: result.dst_ref, oid: result.oid })
 }
 
-fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>]) -> Vec<u8> {
+fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>], command: &str) -> Vec<u8> {
     let mut text = b"Branch name '".to_vec();
     text.extend_from_slice(branch);
     text.extend_from_slice(b"' appears in multiple remotes:\n");
@@ -137,8 +138,10 @@ fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>]) -> Vec<u8> {
         text.push(b'\n');
     }
     text.extend_from_slice(
-        b"If you meant to check out a remote tracking branch on <remote>,\nyou can do so by fully qualifying the name with the --track option:\n\n    git checkout --track <remote>/",
+        b"If you meant to check out a remote tracking branch on <remote>,\nyou can do so by fully qualifying the name with the --track option:\n\n    git ",
     );
+    text.extend_from_slice(command.as_bytes());
+    text.extend_from_slice(b" --track <remote>/");
     text.extend_from_slice(branch);
     text.extend_from_slice(
         b"\n\nIf you'd like to always have checkouts of an ambiguous name prefer\none remote, e.g. the 'origin' remote, consider setting\ncheckout.defaultRemote=origin in your config.",
@@ -270,7 +273,8 @@ pub fn parse_branchname_arg(
         }
         let mut remote = None;
         if recover_with_dwim {
-            let found = parse_remote_branch(session, &arg, could_be_checkout_paths)?;
+            let command = if options.accept_pathspec { "checkout" } else { "switch" };
+            let found = parse_remote_branch(session, &arg, could_be_checkout_paths, command)?;
             if let Some(dst) = found.remote {
                 options.new_branch = Some(arg.clone());
                 arg = dst;
@@ -737,18 +741,18 @@ fn show_local_changes(session: &mut Session<'_, '_>, _options: &Options, new: &B
     diff_options.recursive = true;
     diff_options.rotate_to_strict = true;
     if let Some(value) = config.string("diff.ignoresubmodules")? {
-        diff_options.ignore_submodule_set = true;
-        diff_options.ignore_submodules = match value.to_ascii_lowercase().as_slice() {
-            b"none" => crate::diff::Ignores::None,
-            b"untracked" => crate::diff::Ignores::Untracked,
-            b"dirty" => crate::diff::Ignores::Dirty,
-            b"all" => crate::diff::Ignores::All,
+        let lowered = value.to_ascii_lowercase();
+        let argument: &[u8] = match lowered.as_slice() {
+            b"none" => b"none",
+            b"untracked" => b"untracked",
+            b"dirty" => b"dirty",
+            b"all" => b"all",
             other => match crate::config::parse_bool(other) {
-                Some(true) => crate::diff::Ignores::All,
-                Some(false) => crate::diff::Ignores::None,
-                None => crate::diff::Ignores::None,
+                Some(true) => b"all",
+                Some(false) | None => b"none",
             },
         };
+        crate::diff::options::handle_ignore_submodules_arg(&mut diff_options, argument)?;
     }
     diff_options.finalize(session.odb.hash(), config)?;
     let mut attributes = crate::attributes::Attributes::load(

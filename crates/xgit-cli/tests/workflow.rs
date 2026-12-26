@@ -636,3 +636,66 @@ fn packing_and_pack_transfer_run_natively() {
     let mirror_fsck = mirror.run(&["fsck", "--no-dangling"]);
     assert!(mirror_fsck.status.success(), "{}", String::from_utf8_lossy(&mirror_fsck.stderr));
 }
+
+/// switch creates and moves between branches and restore rewrites the index and worktree from a
+/// source tree, all natively on one repository.
+#[test]
+fn switch_and_restore_run_natively() {
+    let workspace = Workspace::new("switch");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.write("keep.txt", "keep\n");
+    repo.ok(&["update-index", "--add", "a.txt", "keep.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let created = repo.run(&["switch", "-c", "topic"]);
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert!(String::from_utf8_lossy(&created.stderr).contains("Switched to a new branch 'topic'"));
+    assert_eq!(repo.ok(&["symbolic-ref", "HEAD"]).trim(), "refs/heads/topic");
+
+    repo.write("a.txt", "alpha\nbeta\n");
+    repo.write("added.txt", "new\n");
+    repo.ok(&["update-index", "--add", "a.txt", "added.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/topic", &second]);
+
+    let switched = repo.run(&["switch", "main"]);
+    assert!(switched.status.success(), "{}", String::from_utf8_lossy(&switched.stderr));
+    assert_eq!(repo.head(), first);
+    assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "alpha\n");
+    assert!(!repo.exists("added.txt"));
+
+    repo.ok(&["restore", "--source=topic", "--", "a.txt", "added.txt"]);
+    assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "alpha\nbeta\n");
+    assert_eq!(fs::read_to_string(repo.path.join("added.txt")).unwrap(), "new\n");
+    let status = repo.ok(&["status", "--porcelain"]);
+    assert!(status.contains(" M a.txt"), "{status}");
+    assert!(status.contains("?? added.txt"), "{status}");
+
+    repo.ok(&["restore", "--staged", "--source=topic", "--", "a.txt"]);
+    let staged = repo.ok(&["diff-index", "--cached", "--name-only", "HEAD"]);
+    assert_eq!(staged.lines().collect::<Vec<_>>(), vec!["a.txt"]);
+    let status = repo.ok(&["status", "--porcelain"]);
+    assert!(status.contains("M  a.txt"), "{status}");
+    assert!(status.contains("?? added.txt"), "{status}");
+
+    repo.ok(&["restore", "--staged", "--source=HEAD", "--", "a.txt"]);
+    assert_eq!(repo.ok(&["diff-index", "--cached", "--name-only", "HEAD"]), "");
+    repo.ok(&["restore", "--", "a.txt"]);
+    assert_eq!(fs::read_to_string(repo.path.join("a.txt")).unwrap(), "alpha\n");
+
+    repo.write("keep.txt", "changed\n");
+    repo.ok(&["restore", "keep.txt"]);
+    assert_eq!(fs::read_to_string(repo.path.join("keep.txt")).unwrap(), "keep\n");
+
+    let branches = repo.ok(&["branch", "--list"]);
+    assert!(branches.contains("* main"), "{branches}");
+    assert!(branches.contains("topic"), "{branches}");
+}
