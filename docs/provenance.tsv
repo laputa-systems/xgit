@@ -59,6 +59,7 @@ crates/xgit-core/src/cache_tree.rs	git	cache-tree.c cache-tree.h	GPL-2.0-only
 crates/xgit-core/src/config.rs	git	config.c path.c	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c	GPL-2.0-only
 crates/xgit-cli/tests/trace2.rs	original	-	GPL-2.0-only
+crates/xgit-cli/tests/workflow.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/color.rs	git	color.c	GPL-2.0-only
 crates/xgit-core/src/ctype.rs	git	ctype.c strbuf.c usage.c	GPL-2.0-only
 crates/xgit-core/src/commit_object.rs	git	commit.c object-file.c	GPL-2.0-only
