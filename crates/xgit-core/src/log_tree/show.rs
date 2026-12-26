@@ -8,7 +8,7 @@ use crate::date::DateMode;
 use crate::diff::{self, Options as DiffOptions};
 use crate::diffcore;
 use crate::environment::Environment;
-use crate::grep::GrepOptions;
+use crate::grep::{self, GrepOptions};
 use crate::index::Index;
 use crate::log_tree::{
     diff_color, format_decorations, DecorationOptions, Decorations,
@@ -68,6 +68,8 @@ pub struct LogTreeOptions {
     pub follow_renames: bool,
     pub follow_merges: bool,
     pub subject_prefix: Vec<u8>,
+    pub show_notes: bool,
+    pub merges_need_diff: bool,
 }
 
 impl Default for LogTreeOptions {
@@ -112,6 +114,8 @@ impl Default for LogTreeOptions {
             follow_renames: false,
             follow_merges: false,
             subject_prefix: b"PATCH".to_vec(),
+            show_notes: false,
+            merges_need_diff: false,
         }
     }
 }
@@ -144,6 +148,8 @@ pub struct LogTree<'a> {
     pub decorations: Option<&'a Decorations>,
     pub sources: Option<HashMap<Oid, Vec<u8>>>,
     pub grep: Option<&'a GrepOptions>,
+    pub notes: Option<&'a crate::notes::Notes<'a>>,
+    pub display_notes: Option<crate::notes::DisplayNotes>,
     pub attributes: &'a Attributes,
     pub index: Option<&'a Index>,
     pub now: i64,
@@ -175,6 +181,8 @@ impl<'a> LogTree<'a> {
         decorations: Option<&'a Decorations>,
         sources: Option<HashMap<Oid, Vec<u8>>>,
         grep: Option<&'a GrepOptions>,
+        notes: Option<&'a crate::notes::Notes<'a>>,
+        display_notes: Option<crate::notes::DisplayNotes>,
         attributes: &'a Attributes,
         index: Option<&'a Index>,
         now: i64,
@@ -194,6 +202,8 @@ impl<'a> LogTree<'a> {
             decorations,
             sources,
             grep,
+            notes,
+            display_notes,
             attributes,
             index,
             now,
@@ -222,6 +232,47 @@ impl<'a> LogTree<'a> {
         let digits = self.abbrev_len(oid)?;
         let full = oid.to_string();
         Ok(full.as_bytes()[..digits.min(full.len())].to_vec())
+    }
+
+    /// Upstream `commit_match`: searches a commit's message with the reflog message,
+    /// mailmapped headers and notes that upstream adds before matching.
+    pub fn commit_matches(
+        &mut self,
+        oid: &Oid,
+        reflog_message: Option<&[u8]>,
+        output_encoding: &[u8],
+    ) -> Result<bool> {
+        let Some(grep) = self.grep else { return Ok(true) };
+        if grep.patterns.is_empty() && grep.header_patterns.is_empty() {
+            return Ok(true);
+        }
+        let Some(object) = self.odb.read(oid)? else { return Ok(false) };
+        let (message, _) = pretty::logmsg_reencode(&object.data, Some(output_encoding));
+        let mut buffer: Option<Vec<u8>> = None;
+        if let Some(reflog_message) = reflog_message {
+            let mut text = b"reflog ".to_vec();
+            text.extend_from_slice(reflog_message);
+            text.push(b'\n');
+            text.extend_from_slice(&message);
+            buffer = Some(text);
+        }
+        if !grep.header_patterns.is_empty()
+            && let Some(mailmap) = self.mailmap
+        {
+            let base = buffer.as_deref().unwrap_or(&message);
+            buffer = Some(mailmap.rewrite_headers(base, &[b"author ", b"committer "]));
+        }
+        if self.options.show_notes {
+            let mut text = buffer.take().unwrap_or_else(|| message.clone());
+            if let (Some(display), Some(notes)) = (self.display_notes.as_mut(), self.notes) {
+                display.format(notes, oid, &mut text, Some(output_encoding), true)?;
+            }
+            buffer = Some(text);
+        }
+        let data = buffer.as_deref().unwrap_or(&message);
+        let mut options = rebuild_grep(grep, self.environment)?;
+        let mut out = Vec::new();
+        grep::grep_buffer(&mut options, data, &mut out)
     }
 
     fn pretty_context(&self) -> PrettyContext<'_> {
@@ -287,6 +338,19 @@ impl<'a> LogTree<'a> {
         self.shown_one = true;
         self.graph_show_commit(out);
         let format = self.options.format;
+        let mut notes_message = Vec::new();
+        if self.options.show_notes {
+            let notes = self.notes;
+            if let (Some(display), Some(notes)) = (self.display_notes.as_mut(), notes) {
+                display.format(
+                    notes,
+                    &commit.oid,
+                    &mut notes_message,
+                    Some(&self.options.output_encoding),
+                    format == CommitFormat::UserFormat,
+                )?;
+            }
+        }
         if format.is_mail() {
             let mut line = b"From ".to_vec();
             line.extend_from_slice(commit.oid.to_string().as_bytes());
@@ -324,6 +388,11 @@ impl<'a> LogTree<'a> {
                     out.extend_from_slice(&self.format_oid(*child, abbrev_commit)?);
                 }
             }
+            if let Some(parent) = commit.parent_label {
+                out.extend_from_slice(b" (from ");
+                out.extend_from_slice(&self.format_oid(parent, abbrev_commit)?);
+                out.push(b')');
+            }
             out.extend_from_slice(&diff_color(self.config, self.options.use_color, b"reset"));
             self.write_decorations(commit.oid, out);
             if format == CommitFormat::Oneline {
@@ -348,8 +417,26 @@ impl<'a> LogTree<'a> {
         }
         let mut msgbuf = Vec::new();
         {
+            let mut with_notes;
+            let rendered = if format == CommitFormat::UserFormat {
+                with_notes = commit.clone();
+                if self.options.show_notes {
+                    with_notes.notes_message = Some(notes_message.clone());
+                }
+                &with_notes
+            } else {
+                commit
+            };
             let context = self.pretty_context();
-            pretty::render_commit(&context, commit, &mut msgbuf)?;
+            pretty::render_commit(&context, rendered, &mut msgbuf)?;
+        }
+        if format != CommitFormat::UserFormat && !notes_message.is_empty() {
+            if format.is_mail() {
+                let block: &[u8] = if self.shown_dashes { b"\n" } else { b"---\n" };
+                msgbuf.extend_from_slice(block);
+                self.shown_dashes = true;
+            }
+            msgbuf.extend_from_slice(&notes_message);
         }
         self.missing_newline = msgbuf.last() != Some(&b'\n');
         if self.options.show_log_size {
@@ -406,6 +493,12 @@ impl<'a> LogTree<'a> {
         if !self.options.diff.line_prefix.is_empty() {
             out.extend_from_slice(&self.options.diff.line_prefix);
         }
+    }
+
+    fn sha1_ellipsis(&self) -> bool {
+        self.environment
+            .get("GIT_PRINT_SHA1_ELLIPSIS")
+            .is_some_and(|value| value.as_encoded_bytes().eq_ignore_ascii_case(b"yes"))
     }
 
     fn graph_show_commit(&mut self, out: &mut Vec<u8>) {
@@ -662,7 +755,7 @@ impl<'a> LogTree<'a> {
             attributes: Some(self.attributes),
             sources,
             quote_path,
-            ellipsis: false,
+            ellipsis: self.sha1_ellipsis(),
         };
         let saved_stat_width = self.options.diff.stat_width;
         if self.options.graph {
@@ -790,7 +883,7 @@ impl<'a> LogTree<'a> {
         if paths.is_empty() {
             return Ok(any);
         }
-        let mut needsep = false;
+        let mut needsep = output_format & diff::STAT_FORMAT_MASK != 0;
         if output_format
             & (diff::DIFF_FORMAT_RAW | diff::DIFF_FORMAT_NAME | diff::DIFF_FORMAT_NAME_STATUS)
             != 0
@@ -807,7 +900,7 @@ impl<'a> LogTree<'a> {
                 attributes: Some(self.attributes),
                 sources,
                 quote_path,
-                ellipsis: false,
+                ellipsis: self.sha1_ellipsis(),
             };
             let options: &diff::Options = &self.options.diff;
             diff::combine::show_raw(
@@ -836,7 +929,7 @@ impl<'a> LogTree<'a> {
                 attributes: Some(self.attributes),
                 sources,
                 quote_path,
-                ellipsis: false,
+                ellipsis: self.sha1_ellipsis(),
             };
             let options: &diff::Options = &self.options.diff;
             diff::combine::show_patch(
@@ -856,7 +949,7 @@ impl<'a> LogTree<'a> {
         commit: &PrettyCommit,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        let merges_need_diff = self.options.combine_merges || self.options.separate_merges;
+        let merges_need_diff = self.options.merges_need_diff;
         let all_need_diff = self.options.diff_enabled || self.options.diff.exit_with_status;
         if !all_need_diff && !merges_need_diff {
             return Ok(false);
@@ -888,6 +981,7 @@ impl<'a> LogTree<'a> {
         }
         let mut shown = false;
         let limit = if self.options.first_parent_merges { 1 } else { parents.len() };
+        let label_first = is_merge && self.options.separate_merges && !self.options.first_parent_merges;
         for (index, parent) in parents[..limit].iter().copied().enumerate() {
             let Some(parent_tree) = self.parent_tree(parent)? else { continue };
             let pairs = self.diff_pairs(Some(parent_tree), Some(commit.tree))?;
@@ -895,11 +989,7 @@ impl<'a> LogTree<'a> {
                 continue;
             }
             let mut commit_for_parent = commit.clone();
-            if index > 0 {
-                commit_for_parent.parent_label = Some(parent);
-            } else {
-                commit_for_parent.parent_label = None;
-            }
+            commit_for_parent.parent_label = if index > 0 || label_first { Some(parent) } else { None };
             self.show_log(&commit_for_parent, out)?;
             self.log_tree_diff_flush(&pairs, out)?;
             shown = true;
@@ -944,6 +1034,24 @@ impl<'a> LogTree<'a> {
         }
         Ok(shown)
     }
+}
+
+fn rebuild_grep(source: &GrepOptions, environment: &Environment) -> Result<GrepOptions> {
+    let mut fresh = GrepOptions::new(environment)?;
+    fresh.pattern_type = source.pattern_type;
+    fresh.extended_regexp = source.extended_regexp;
+    fresh.ignore_case = source.ignore_case;
+    fresh.word_regexp = source.word_regexp;
+    fresh.invert = source.invert;
+    fresh.all_match = source.all_match;
+    fresh.no_body_match = source.no_body_match;
+    fresh.utf8 = source.utf8;
+    fresh.colors = source.colors.clone();
+    fresh.patterns = source.patterns.clone();
+    fresh.header_patterns = source.header_patterns.clone();
+    fresh.expression = source.expression.clone();
+    fresh.header_expression = source.header_expression.clone();
+    Ok(fresh)
 }
 
 fn single_path(pathspec: &Pathspec) -> Option<Vec<u8>> {
@@ -999,4 +1107,32 @@ fn try_to_follow_renames(
     }
     pairs.push(choice);
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grep::{self, HeaderField, PatternToken};
+
+    #[test]
+    fn rebuilt_grep_keeps_union_of_greps_with_author_intersection() {
+        let environment = Environment::default();
+        let mut options = GrepOptions::new(&environment).unwrap();
+        grep::append_header_pattern(&mut options, HeaderField::Author, b"A U Thor");
+        grep::append_pattern(&mut options, b"s", None, 0, PatternToken::PatternBody);
+        grep::append_pattern(&mut options, b"l", None, 0, PatternToken::PatternBody);
+        grep::compile_patterns(&mut options).unwrap();
+
+        let matches = |message: &[u8]| {
+            let mut fresh = rebuild_grep(&options, &environment).unwrap();
+            let mut out = Vec::new();
+            grep::grep_buffer(&mut fresh, message, &mut out).unwrap()
+        };
+        let first = b"tree 0000\nauthor A U Thor <author@example.com> 1 +0000\ncommitter A U Thor <author@example.com> 1 +0000\n\ninitial\n";
+        let second = b"tree 0000\nauthor With * Asterisk <xyzzy@frotz.com> 1 +0000\ncommitter A U Thor <author@example.com> 1 +0000\n\nsecond\n";
+        let third = b"tree 0000\nauthor A U Thor <author@example.com> 1 +0000\ncommitter A U Thor <author@example.com> 1 +0000\n\nthird\n";
+        assert!(matches(first));
+        assert!(!matches(second));
+        assert!(!matches(third));
+    }
 }
