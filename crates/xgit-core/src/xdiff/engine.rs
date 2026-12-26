@@ -1246,7 +1246,8 @@ fn build_script(
             let blank = |file: &XdfFile, start: usize, count: usize| {
                 (start..start + count).all(|i| super::blank_line(&file.recs[i].line, flags))
             };
-            change.ignore = blank(file1, change.i1, change.chg1)
+            change.ignore = flags & super::XDF_IGNORE_BLANK_LINES != 0
+                && blank(file1, change.i1, change.chg1)
                 && blank(file2, change.i2, change.chg2);
             if !change.ignore && !ignore_regex.is_empty() {
                 let matches = |file: &XdfFile, start: usize, count: usize| {

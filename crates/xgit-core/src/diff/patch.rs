@@ -403,8 +403,23 @@ fn emit_markup(
     }
 }
 
-fn incomplete_marker(options: &Options, out: &mut Vec<u8>) {
-    let set = options.slot(SLOT_CONTEXT);
+fn with_newline(text: &[u8]) -> Option<Vec<u8>> {
+    if text.last() == Some(&b'\n') {
+        return None;
+    }
+    let mut line = text.to_vec();
+    line.push(b'\n');
+    Some(line)
+}
+
+fn incomplete_marker(options: &Options, ws_rule: u32, highlight: u32, out: &mut Vec<u8>) {
+    let set = if ws_rule & whitespace::WS_INCOMPLETE_LINE != 0
+        && options.ws_error_highlight & highlight != 0
+    {
+        options.slot(SLOT_WHITESPACE)
+    } else {
+        options.slot(SLOT_CONTEXT)
+    };
     let reset = options.reset();
     emit_line(options, out, set, reset, b"\\ No newline at end of file\n");
 }
@@ -423,6 +438,9 @@ fn emit_rewrite_lines(
             .position(|&byte| byte == b'\n')
             .map_or(data.len(), |offset| start + offset + 1);
         let line = &data[start..end];
+        let missing_newline = line.last() != Some(&b'\n');
+        let padded = with_newline(line);
+        let line = padded.as_deref().unwrap_or(line);
         if old {
             emit_markup(
                 options,
@@ -446,8 +464,8 @@ fn emit_rewrite_lines(
                 false,
             );
         }
-        if line.last() != Some(&b'\n') {
-            incomplete_marker(options, out);
+        if missing_newline {
+            incomplete_marker(options, ws_rule, if old { WSEH_OLD } else { WSEH_NEW }, out);
         }
         start = end;
     }
@@ -927,14 +945,17 @@ fn emit_text_diff(
         let mut lno_pre = hunk.old_start as i64;
         let mut lno_post = hunk.new_start as i64;
         for line in &hunk.lines {
+            let missing_newline = line.text.last() != Some(&b'\n');
+            let padded = with_newline(&line.text);
+            let text = padded.as_deref().unwrap_or(&line.text);
             if let Some(state) = &mut words {
                 match line.kind {
                     xdiff::LineKind::Delete => {
-                        state.minus.extend_from_slice(&line.text);
+                        state.minus.extend_from_slice(text);
                         continue;
                     }
                     xdiff::LineKind::Insert => {
-                        state.plus.extend_from_slice(&line.text);
+                        state.plus.extend_from_slice(text);
                         continue;
                     }
                     xdiff::LineKind::Context => {
@@ -942,13 +963,13 @@ fn emit_text_diff(
                         let set = options.slot(SLOT_CONTEXT);
                         let reset = options.reset();
                         if options.word_diff == WordDiff::Porcelain {
-                            let mut with_sign = Vec::with_capacity(line.text.len() + 1);
+                            let mut with_sign = Vec::with_capacity(text.len() + 1);
                             with_sign.push(b' ');
-                            with_sign.extend_from_slice(&line.text);
+                            with_sign.extend_from_slice(text);
                             emit_line(options, out, set, reset, &with_sign);
                             out.extend_from_slice(b"~\n");
                         } else {
-                            emit_line(options, out, set, reset, &line.text);
+                            emit_line(options, out, set, reset, text);
                         }
                         continue;
                     }
@@ -977,9 +998,9 @@ fn emit_text_diff(
                     }
                 }
             }
-            emit_markup(options, ws_rule, out, set, sign, &line.text, highlight, blank_at_eof);
-            if line.text.last() != Some(&b'\n') {
-                incomplete_marker(options, out);
+            emit_markup(options, ws_rule, out, set, sign, text, highlight, blank_at_eof);
+            if missing_newline {
+                incomplete_marker(options, ws_rule, highlight, out);
             }
         }
     }
@@ -1290,6 +1311,7 @@ pub fn process_pair(
     env: &DiffEnv<'_>,
     out: &mut Vec<u8>,
 ) -> Result<bool> {
+    let original = pair;
     let mut filled;
     let pair = if pair.one.is_valid() && !pair.one.oid_valid
         || pair.two.is_valid() && !pair.two.oid_valid
@@ -1345,7 +1367,7 @@ pub fn process_pair(
             trust,
             &name,
             other.as_deref(),
-            pair,
+            original,
             xfrm.as_deref(),
             out,
         );

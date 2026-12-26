@@ -342,7 +342,12 @@ impl Walk<'_, '_> {
                 let mut full = match_prefix.to_vec();
                 full.extend_from_slice(&name);
                 let is_dir = fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir());
-                if !pathspec.match_leading_pathspec(&full, 0, None, is_dir).is_matched() {
+                let matched = if is_dir {
+                    pathspec.match_leading_pathspec(&full, 0, None, true)
+                } else {
+                    pathspec.match_pathspec(&full, 0, None, false)
+                };
+                if !matched.is_matched() {
                     continue;
                 }
             }
