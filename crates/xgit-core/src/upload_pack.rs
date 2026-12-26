@@ -429,9 +429,6 @@ impl Service {
     pub fn open(repository: Repository, environment: Environment, directory: &Path) -> Result<Self> {
         let protected = Config::load_protected(&environment)?;
         let policy = Policy::read(&repository.config, &protected, &environment, &repository.git_dir)?;
-        if policy.pack_objects_hook.is_some() {
-            return Err(Error::unsupported("uploadpack.packObjectsHook"));
-        }
         if policy.allow_packfile_uris {
             return Err(Error::unsupported("uploadpack.blobPackfileUri"));
         }
@@ -1610,6 +1607,12 @@ mod tests {
             fs::write(path, format!("{oid}\n")).unwrap();
         }
 
+        fn service(&self) -> Service {
+            let repository =
+                crate::connect::open_local_repository(&self.environment, self.root.as_os_str().as_bytes()).unwrap();
+            Service::open(repository, self.environment.clone(), &self.root).unwrap()
+        }
+
         fn serve(&self, protocol: Option<&str>, input: &[u8], options: &Options) -> (Result<()>, Vec<u8>) {
             let mut environment = self.environment.clone();
             if let Some(protocol) = protocol {
@@ -1664,6 +1667,61 @@ mod tests {
         let (result, out) = unborn.serve(None, b"0000", &Options::default());
         assert_eq!(result, Ok(()));
         assert!(!out.windows(symref.len()).any(|window| window == symref));
+    }
+
+    #[test]
+    fn pack_objects_hook_replaces_the_pack_and_forwards_progress() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = Fixture::new("hook");
+        fs::write(fixture.root.join("gitconfig"), "[uploadpack]\n\tpackObjectsHook = ./hook\n").unwrap();
+        let script = "#!/bin/sh\necho hook running >&2\necho \"$*\" >hook.args\ncat >hook.stdin\nprintf PACKDATA\n";
+        let hook = fixture.root.join("hook");
+        fs::write(&hook, script).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let service = fixture.service();
+        assert_eq!(service.policy.pack_objects_hook.as_deref(), Some(b"./hook".as_slice()));
+
+        let oid = |hex: &str| Oid::from_hex(HashKind::Sha1, hex.as_bytes()).unwrap();
+        let want = oid("1111111111111111111111111111111111111111");
+        let have = oid("2222222222222222222222222222222222222222");
+        let edge = oid("3333333333333333333333333333333333333333");
+        let mut data = UploadData::new(&service);
+        data.want_obj.push(want);
+        data.have_obj.push(have);
+        data.extra_edge.push(edge);
+        data.use_sideband = pktline::MAX_PACKET;
+        data.use_thin_pack = true;
+        data.use_ofs_delta = true;
+        data.use_include_tag = true;
+        data.filter = Some(FilterOptions::BlobNone);
+
+        let mut out = Vec::new();
+        pack::create_pack_file(&service, &data, &mut out).unwrap();
+
+        let args = fs::read_to_string(fixture.root.join("hook.args")).unwrap();
+        assert_eq!(
+            args.trim_end(),
+            "git pack-objects --revs --stdout --thin --delta-base-offset --include-tag --progress --filter=blob:none"
+        );
+        let stdin = fs::read_to_string(fixture.root.join("hook.stdin")).unwrap();
+        assert_eq!(stdin, format!("{want}\n--not\n{have}\n{edge}\n\n"));
+        assert_eq!(out, b"0012\x02hook running\n000d\x01PACKDATA0000");
+    }
+
+    #[test]
+    fn pack_objects_hook_is_read_only_from_protected_config() {
+        let fixture = Fixture::new("hook-protected");
+        let mut config = fs::read_to_string(fixture.root.join("config")).unwrap();
+        config.push_str("[uploadpack]\n\tpackObjectsHook = ./local-hook\n");
+        fs::write(fixture.root.join("config"), config).unwrap();
+        assert!(fixture.service().policy.pack_objects_hook.is_none());
+
+        fs::write(fixture.root.join("gitconfig"), "[uploadpack]\n\tpackObjectsHook = ./global-hook\n").unwrap();
+        assert_eq!(
+            fixture.service().policy.pack_objects_hook.as_deref(),
+            Some(b"./global-hook".as_slice())
+        );
     }
 
     #[test]
