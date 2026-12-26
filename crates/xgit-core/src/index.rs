@@ -24,6 +24,22 @@ use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::tree::Mode;
 
+pub(crate) use read::{encode_fsmonitor_extension, parse_fsmonitor_extension};
+
+/// Whether `core.fsmonitor` asks for a file system monitor.
+pub(crate) fn fsmonitor_enabled(repository: &Repository, environment: &Environment) -> bool {
+    let Some(entry) = repository.config.get("core.fsmonitor") else {
+        return environment.get("GIT_TEST_FSMONITOR").is_some_and(|value| !value.is_empty());
+    };
+    match entry.value.as_deref().and_then(crate::config::parse_bool) {
+        Some(flag) => flag,
+        None => entry
+            .value
+            .as_deref()
+            .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case(b"false")),
+    }
+}
+
 #[doc(inline)]
 pub use entries::{AddOptions, Flag};
 #[doc(inline)]
@@ -98,6 +114,9 @@ pub struct Entry {
     pub intent_to_add: bool,
     /// The worktree file was seen to match this entry. Not stored.
     pub uptodate: bool,
+    /// The file system monitor knows the worktree file matches this entry. Kept in the `FSMN`
+    /// extension. Upstream `CE_FSMONITOR_VALID`.
+    pub fsmonitor_valid: bool,
 }
 
 impl Entry {
@@ -113,6 +132,7 @@ impl Entry {
             skip_worktree: false,
             intent_to_add: false,
             uptodate: false,
+            fsmonitor_valid: false,
         }
     }
 }
@@ -141,6 +161,13 @@ pub struct Index {
     updated_skip_worktree: bool,
     /// Upstream `sparse_index`: whether entries stand for directories outside the cone.
     pub(crate) sparsity: sparse::Sparsity,
+    /// The token of the `FSMN` extension, when the index has one. Upstream
+    /// `fsmonitor_last_update`.
+    fsmonitor_token: Option<Vec<u8>>,
+    /// Paths added and removed since the index was read, whose untracked cache entries are
+    /// invalidated when the index is written.
+    untracked_added: std::collections::BTreeSet<Vec<u8>>,
+    untracked_removed: std::collections::BTreeMap<Vec<u8>, Option<Entry>>,
 }
 
 impl Index {
@@ -163,6 +190,9 @@ impl Index {
             changed: false,
             updated_skip_worktree: false,
             sparsity: sparse::Sparsity::Expanded,
+            fsmonitor_token: None,
+            untracked_added: std::collections::BTreeSet::new(),
+            untracked_removed: std::collections::BTreeMap::new(),
         }
     }
 
@@ -252,7 +282,26 @@ impl Index {
         );
         let mut index = Self::read(path, odb.hash(), odb.notices())?;
         sparse::after_read(&mut index, repository, environment, odb, full, fresh)?;
+        index.tweak_fsmonitor(repository, environment);
         Ok(index)
+    }
+
+    /// Upstream `tweak_fsmonitor` without the hook query: when a file system monitor is
+    /// configured and the index has none of its state yet, Entries start invalid and the
+    /// next write creates the extension.
+    fn tweak_fsmonitor(&mut self, repository: &Repository, environment: &Environment) {
+        if !fsmonitor_enabled(repository, environment) || self.fsmonitor_token.is_some() {
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        self.fsmonitor_token = Some(nanos.to_string().into_bytes());
+        for entry in &mut self.entries {
+            entry.fsmonitor_valid = false;
+        }
+        self.changed = true;
     }
 
     pub fn extension(&self, signature: [u8; 4]) -> Option<&[u8]> {
@@ -262,9 +311,38 @@ impl Index {
 
     /// Drops an extension. Its loss alone is a reason to write the index.
     fn remove_extension(&mut self, signature: [u8; 4]) {
+        if signature == FSMONITOR {
+            self.fsmonitor_token = None;
+        }
         let count = self.extensions.len();
         self.extensions.retain(|extension| extension.signature != signature);
         self.changed |= self.extensions.len() != count;
+    }
+
+    /// Re-encodes the `FSMN` extension from the entries, as upstream `fill_fsmonitor_bitmap` does
+    /// before the index is written.
+    pub(crate) fn refresh_fsmonitor_extension(&mut self) {
+        let Some(token) = self.fsmonitor_token.clone() else { return };
+        let dirty: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.fsmonitor_valid)
+            .map(|(at, _)| at)
+            .collect();
+        let encoded = read::encode_fsmonitor_extension(&token, &dirty);
+        match self.extensions.iter_mut().find(|extension| extension.signature == FSMONITOR) {
+            Some(extension) => {
+                if extension.data != encoded {
+                    extension.data = encoded;
+                    self.changed = true;
+                }
+            }
+            None => {
+                self.extensions.push(Extension { signature: FSMONITOR, data: encoded });
+                self.changed = true;
+            }
+        }
     }
 
     /// Replaces the content of the `TREE` extension, which any later change to the entries drops.

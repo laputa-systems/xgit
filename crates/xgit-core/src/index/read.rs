@@ -105,7 +105,16 @@ impl Index {
             let content = rest[4..].get(..size).ok_or_else(corrupt)?;
             data = &rest[4 + size..];
             match *signature {
-                CACHE_TREE | UNTRACKED_CACHE | FSMONITOR => {}
+                CACHE_TREE | UNTRACKED_CACHE => {}
+                FSMONITOR => {
+                    if let Some((token, dirty)) = parse_fsmonitor_extension(content) {
+                        let dirty: std::collections::HashSet<usize> = dirty.into_iter().collect();
+                        for (at, entry) in self.entries.iter_mut().enumerate() {
+                            entry.fsmonitor_valid = entry.mode != Mode::GITLINK && !dirty.contains(&at);
+                        }
+                        self.fsmonitor_token = Some(token);
+                    }
+                }
                 SPARSE_DIRECTORIES => {
                     self.sparsity = super::sparse::Sparsity::Collapsed;
                     continue;
@@ -143,6 +152,141 @@ impl Index {
 
 fn corrupt() -> Error {
     Error::fatal("index file corrupt")
+}
+
+/// The token and dirty entries of the `FSMN` extension. Upstream
+/// `read_fsmonitor_extension`.
+pub(crate) fn parse_fsmonitor_extension(data: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let (token, rest) = match read_u32(data, 0)? {
+        1 => {
+            let raw = data.get(4..12)?;
+            let mut value = 0u64;
+            for byte in raw {
+                value = (value << 8) | u64::from(*byte);
+            }
+            (value.to_string().into_bytes(), data.get(12..)?)
+        }
+        2 => {
+            let rest = data.get(4..)?;
+            let end = rest.iter().position(|&b| b == 0)?;
+            (rest[..end].to_vec(), rest.get(end + 1..)?)
+        }
+        _ => return None,
+    };
+    if rest.len() < 4 {
+        return None;
+    }
+    let size = read_u32(rest, 0)? as usize;
+    let bitmap = rest.get(4..4 + size)?;
+    let bits = parse_ewah(bitmap)?;
+    Some((token, bits))
+}
+
+fn parse_ewah(data: &[u8]) -> Option<Vec<usize>> {
+    let bit_size = read_u32(data, 0)? as usize;
+    let word_count = read_u32(data, 4)? as usize;
+    let words_start = 8usize;
+    let words_bytes = word_count.checked_mul(8)?;
+    let words_end = words_start.checked_add(words_bytes)?;
+    data.get(words_start..words_end)?;
+    let mut words = Vec::with_capacity(word_count);
+    for chunk in data[words_start..words_end].as_chunks::<8>().0 {
+        words.push(u64::from_be_bytes(*chunk));
+    }
+    let mut set = Vec::new();
+    let mut pos = 0usize;
+    let mut pointer = 0usize;
+    while pointer < words.len() && pos < bit_size {
+        let rlw = words[pointer];
+        let run_bit = rlw & 1 != 0;
+        let running_len = ((rlw >> 1) & 0xffff_ffff) as usize;
+        let literal_words = (rlw >> 33) as usize;
+        if run_bit {
+            for _ in 0..running_len * 64 {
+                if pos < bit_size {
+                    set.push(pos);
+                }
+                pos += 1;
+            }
+        } else {
+            pos += running_len * 64;
+        }
+        pointer += 1;
+        for _ in 0..literal_words {
+            let word = *words.get(pointer)?;
+            for bit in 0..64usize {
+                if word & (1u64 << bit) != 0 && pos < bit_size {
+                    set.push(pos);
+                }
+                pos += 1;
+            }
+            pointer += 1;
+        }
+    }
+    Some(set)
+}
+
+fn encode_ewah(bits: &[usize]) -> Vec<u8> {
+    let mut set = bits.to_vec();
+    set.sort_unstable();
+    set.dedup();
+    let bit_size = set.last().map_or(0, |&last| last + 1);
+    let data_words = bit_size.div_ceil(64);
+    let mut words = vec![0u64; data_words];
+    for &bit in &set {
+        words[bit / 64] |= 1u64 << (bit % 64);
+    }
+    let mut buffer: Vec<u64> = vec![0u64];
+    let mut rlw_position = 0usize;
+    let mut at = 0usize;
+    while at < words.len() {
+        let zero = words[at] == 0;
+        let start = at;
+        while at < words.len() && (words[at] == 0) == zero {
+            at += 1;
+        }
+        let mut remaining = at - start;
+        let mut from = start;
+        while remaining > 0 {
+            if zero {
+                let chunk = remaining.min(1usize << 32);
+                buffer.push((chunk as u64) << 1);
+                rlw_position = buffer.len() - 1;
+                remaining -= chunk;
+            } else {
+                let chunk = remaining.min(1usize << 31);
+                buffer.push((chunk as u64) << 33);
+                rlw_position = buffer.len() - 1;
+                buffer.extend_from_slice(&words[from..from + chunk]);
+                from += chunk;
+                remaining -= chunk;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(16 + buffer.len() * 8);
+    out.extend_from_slice(&(bit_size as u32).to_be_bytes());
+    out.extend_from_slice(&(buffer.len() as u32).to_be_bytes());
+    for word in &buffer {
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+    out.extend_from_slice(&(rlw_position as u32).to_be_bytes());
+    out
+}
+
+/// The `FSMN` extension for `token` with a bit for every entry not known valid. Upstream
+/// `write_fsmonitor_extension`.
+pub(crate) fn encode_fsmonitor_extension(token: &[u8], dirty: &[usize]) -> Vec<u8> {
+    let bitmap = encode_ewah(dirty);
+    let mut out = Vec::new();
+    out.extend_from_slice(&2u32.to_be_bytes());
+    out.extend_from_slice(token);
+    out.push(0);
+    out.extend_from_slice(&(bitmap.len() as u32).to_be_bytes());
+    out.extend_from_slice(&bitmap);
+    out
 }
 
 fn read_u32(data: &[u8], at: usize) -> Option<u32> {
