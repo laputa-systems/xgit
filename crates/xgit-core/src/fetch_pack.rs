@@ -30,6 +30,7 @@ pub enum MatchStatus {
     NotMatched,
     Matched,
     UnadvertisedNotAllowed,
+    RejectedShallow,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +150,9 @@ pub struct Args {
     pub update_shallow: bool,
     pub from_promisor: bool,
     pub refetch: bool,
+    pub reject_shallow_remote: bool,
+    pub negotiation_restrict_tips: Vec<Oid>,
+    pub negotiation_include_tips: Vec<Oid>,
     pub filter: Filter,
 }
 
@@ -177,9 +181,83 @@ impl Default for Args {
             update_shallow: false,
             from_promisor: false,
             refetch: false,
+            reject_shallow_remote: false,
+            negotiation_restrict_tips: Vec::new(),
+            negotiation_include_tips: Vec::new(),
             filter: Filter::None,
         }
     }
+}
+
+/// Upstream `git fetch --negotiate-only`: asks the remote which commits it shares with the
+/// given tips and prints one id per acknowledged commit.
+#[allow(clippy::too_many_arguments)]
+pub fn negotiate_only(
+    environment: &Environment,
+    repository: &Repository,
+    directory: &Path,
+    url: &[u8],
+    program: &[u8],
+    restrict_tips: &[Oid],
+    include_tips: &[Oid],
+    out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    err: &mut dyn Write,
+) -> Result<u8> {
+    let config = &repository.config;
+    let refs = Refs::open(repository)?;
+    let odb = Odb::open(repository, environment, directory, &refs)?;
+    let version_requested = connect::client_protocol_version(environment, config)?;
+    let mut link = link::Link::connect(environment, config, url, program, version_requested)?;
+    let mut acked: Vec<Oid> = Vec::new();
+    let outcome = (|| -> Result<u8> {
+        let mut reader = pktline::Reader::new(&mut link, HashKind::Sha1);
+        reader.die_on_err = true;
+        let (version, caps) = client::discover_version(&mut reader)?;
+        if version != ProtocolVersion::V2 {
+            let _ = err.write_all(b"warning: --negotiate-only requires protocol v2\n");
+            return Ok(1);
+        }
+        if !caps.supports_feature(b"fetch", b"wait-for-done") {
+            let _ = err.write_all(b"warning: server does not support wait-for-done\n");
+            return Ok(1);
+        }
+        let hash = reader.hash;
+        let region = crate::trace2::Region::new("fetch-pack", "negotiate_using_fetch", None);
+        crate::trace2::region_enter(&region);
+        let result = client::negotiate_only(
+            environment,
+            config,
+            repository,
+            directory,
+            &refs,
+            &odb,
+            &mut reader,
+            &caps,
+            hash,
+            restrict_tips,
+            include_tips,
+            &mut acked,
+            err,
+        );
+        crate::trace2::region_leave(&region);
+        result?;
+        let mut lines = Vec::new();
+        for oid in &acked {
+            lines.extend_from_slice(format!("{oid}\n").as_bytes());
+        }
+        out(&lines)?;
+        Ok(0)
+    })();
+    let status = match outcome {
+        Ok(status) => status,
+        Err(error) => {
+            return Err(link.take_error().unwrap_or(error));
+        }
+    };
+    if link.finish() != 0 && status == 0 {
+        return Ok(1);
+    }
+    Ok(status)
 }
 
 pub fn add_sought_entry(sought: &mut Vec<Sought>, hash: HashKind, name: &[u8]) {
@@ -213,7 +291,7 @@ fn report_unmatched_refs(sought: &[Sought], err: &mut dyn Write) -> u8 {
     let mut ret = 0u8;
     for entry in sought {
         match entry.status {
-            MatchStatus::Matched => continue,
+            MatchStatus::Matched | MatchStatus::RejectedShallow => continue,
             MatchStatus::NotMatched => {
                 let _ = err.write_all(b"error: no such remote ref ");
                 let _ = err.write_all(&entry.name);
@@ -250,21 +328,22 @@ pub fn run(
     if args.stateless_rpc {
         return Err(Error::unsupported("--stateless-rpc"));
     }
-    if args.deepen_since.is_some() {
-        return Err(Error::unsupported("--shallow-since"));
-    }
-    if !args.deepen_not.is_empty() {
-        return Err(Error::unsupported("--shallow-exclude"));
-    }
-    if args.deepen_relative {
-        return Err(Error::unsupported("--deepen-relative"));
-    }
-    if args.from_promisor {
-        return Err(Error::unsupported("--from-promisor"));
-    }
-    if args.update_shallow {
-        return Err(Error::unsupported("--update-shallow"));
-    }
+    run_sought(args, environment, repository, directory, dest, &mut sought, out, err)
+}
+
+/// As [`run`], leaving the match and shallow-rejection status of every sought entry in
+/// `sought` for the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn run_sought(
+    args: &Args,
+    environment: &Environment,
+    repository: &Repository,
+    directory: &Path,
+    dest: &[u8],
+    sought: &mut Vec<Sought>,
+    out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    err: &mut dyn Write,
+) -> Result<u8> {
     let config: &Config = &repository.config;
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
@@ -297,7 +376,7 @@ pub fn run(
                 caps,
                 hash,
             )?;
-            client.fetch(&mut reader, version, remote_refs, &mut sought, server_shallow)
+            client.fetch(&mut reader, version, remote_refs, sought, server_shallow)
         })()
     };
     let result = match outcome {
@@ -324,7 +403,7 @@ pub fn run(
     if link.finish() != 0 {
         return Ok(1);
     }
-    ret |= report_unmatched_refs(&sought, err);
+    ret |= report_unmatched_refs(sought, err);
     for reference in &result.fetched {
         let mut line = format!("{} ", reference.oid).into_bytes();
         line.extend_from_slice(&reference.name);

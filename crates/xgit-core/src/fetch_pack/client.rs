@@ -25,7 +25,7 @@ use crate::{Error, Result};
 
 use super::link::Transport;
 use super::receive;
-use super::shallow::ClientShallow;
+use super::shallow::{ClientShallow, ShallowInfo, TemporaryShallow, assign_shallow_commits_to_refs};
 use super::{Args, Filter, MatchStatus, Ref, Sought};
 
 const ALLOW_TIP_SHA1: u8 = 0x01;
@@ -379,6 +379,8 @@ pub struct Client<'a> {
     pub hash: HashKind,
     pub client_hash: HashKind,
     pub shallow: ClientShallow,
+    shallow_info: Option<ShallowInfo>,
+    temporary_shallow: Option<TemporaryShallow>,
     pub complete: HashSet<Oid>,
     multi_ack: u8,
     no_done: bool,
@@ -431,6 +433,8 @@ impl<'a> Client<'a> {
             hash,
             client_hash,
             shallow,
+            shallow_info: None,
+            temporary_shallow: None,
             complete: HashSet::new(),
             multi_ack: 0,
             no_done: false,
@@ -550,6 +554,9 @@ impl<'a> Client<'a> {
             let local: Vec<Oid> = self.refs.list(b"refs/")?.into_iter().map(|reference| reference.oid).collect();
             let mut queue = BinaryHeap::new();
             for oid in local {
+                self.mark_complete(&oid, true, &mut queue)?;
+            }
+            for oid in self.alternate_ref_oids()? {
                 self.mark_complete(&oid, true, &mut queue)?;
             }
             if cutoff != 0 {
@@ -769,9 +776,7 @@ impl Client<'_> {
             self.shallow.rollback();
             return Err(Error::failed("remote did not send all necessary objects"));
         }
-        if self.deepen {
-            self.shallow.update()?;
-        }
+        self.update_shallow(sought)?;
         Ok(FetchResult { fetched, lockfiles, self_contained })
     }
 
@@ -878,9 +883,11 @@ impl Client<'_> {
         lockfiles: &mut Vec<Vec<u8>>,
     ) -> Result<(Vec<Ref>, bool)> {
         self.v0_capabilities()?;
-        if !server_shallow.is_empty() && !self.deepen {
-            return Err(Error::unsupported("fetching from a shallow repository"));
-        }
+        self.shallow_info = Some(ShallowInfo::prepare(
+            server_shallow.to_vec(),
+            self.shallow.roots(),
+            self.odb,
+        )?);
         let mut negotiator = if self.args.refetch {
             Negotiator::noop()
         } else {
@@ -901,9 +908,7 @@ impl Client<'_> {
             if outcome < 0 && !self.args.keep_pack {
                 self.warning(b"no common commits");
             }
-            if self.deepen {
-                self.shallow.setup_alternate()?;
-            }
+            self.setup_shallow_before_pack()?;
             self_contained = self.get_pack(reader, lockfiles)?;
         }
         Ok((remote_refs, self_contained))
@@ -932,13 +937,55 @@ impl Client<'_> {
     }
 
     fn mark_tips(&mut self, negotiator: &mut Negotiator<'_>) -> Result<()> {
-        let local: Vec<Oid> = self.refs.list(b"refs/")?.into_iter().map(|reference| reference.oid).collect();
+        let local: Vec<Oid> = if self.args.negotiation_restrict_tips.is_empty() {
+            self.refs.list(b"refs/")?.into_iter().map(|reference| reference.oid).collect()
+        } else {
+            self.args.negotiation_restrict_tips.clone()
+        };
         for oid in local {
             if let Some(commit) = self.deref_commit(&oid, false)? {
                 negotiator.add_tip(commit);
             }
         }
+        for oid in self.alternate_ref_oids()? {
+            if let Some(commit) = self.deref_commit(&oid, false)? {
+                negotiator.add_tip(commit);
+            }
+        }
         Ok(())
+    }
+
+    /// The object ids of every ref in each alternate repository, as `odb_for_each_alternate_ref`.
+    fn alternate_ref_oids(&mut self) -> Result<Vec<Oid>> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut oids = Vec::new();
+        let primary = crate::config::real_path(&self.repository.common_dir).ok();
+        for alternate in self.odb.alternates() {
+            let bytes = alternate.as_os_str().as_bytes();
+            let Some(base) = bytes.strip_suffix(b"/objects") else { continue };
+            let repo_dir = Path::new(std::ffi::OsStr::from_bytes(base)).to_path_buf();
+            if !repo_dir.join("refs").is_dir() {
+                continue;
+            }
+            if repo_dir.join("shallow").exists() || repo_dir.join("info/grafts").exists() {
+                continue;
+            }
+            if let Some(primary) = &primary
+                && crate::config::real_path(&repo_dir).ok().as_ref() == Some(primary)
+            {
+                continue;
+            }
+            let mut scoped = crate::environment::Environment::default();
+            scoped.set("GIT_DIR", repo_dir.as_os_str());
+            scoped.set("GIT_CONFIG_NOSYSTEM", "1");
+            let repository = match Repository::discover(&scoped, &repo_dir)? {
+                crate::repository::Discovery::Found(repository) => repository,
+                crate::repository::Discovery::NotFound(_) => continue,
+            };
+            let refs = Refs::open(&repository)?;
+            oids.extend(refs.list(b"refs/")?.into_iter().map(|reference| reference.oid));
+        }
+        Ok(oids)
     }
 
     fn find_common<R: Transport>(
@@ -1088,6 +1135,15 @@ impl Client<'_> {
         }
         request.clear();
         let mut count: i64 = 0;
+        for oid in self.args.negotiation_include_tips.clone() {
+            if !self.odb.exists(&oid).map_err(Error::from)? {
+                return Err(Error::fatal(format!("the object {oid} does not exist")));
+            }
+            push_line(&mut request, format!("have {oid}").as_bytes());
+            self.verbose(format!("have {oid}").as_bytes());
+            negotiator.have_sent(oid);
+            count += 1;
+        }
         let mut flushes: i64 = 0;
         let mut flush_at: i64 = INITIAL_FLUSH;
         let mut retval: i32 = -1;
@@ -1187,12 +1243,113 @@ impl Client<'_> {
         Ok(if count != 0 { retval } else { 0 })
     }
 
+    /// Upstream the shallow-file setup between negotiation and receiving the pack.
+    fn setup_shallow_before_pack(&mut self) -> Result<()> {
+        if self.deepen {
+            self.shallow.setup_alternate()?;
+            return Ok(());
+        }
+        let Some(info) = &self.shallow_info else { return Ok(()) };
+        if info.is_empty() {
+            return Ok(());
+        }
+        if self.args.reject_shallow_remote {
+            self.shallow.rollback();
+            return Err(Error::fatal("source repository is shallow, reject to clone."));
+        }
+        let extra = info.shallow.clone();
+        self.temporary_shallow = TemporaryShallow::write(self.repository, &self.shallow, &extra)?;
+        Ok(())
+    }
+
+    /// Upstream `update_shallow`: commits the new boundaries of a deepening fetch, or
+    /// decides which refs of a fetch from a shallow remote are accepted.
+    fn update_shallow(&mut self, sought: &mut [Sought]) -> Result<()> {
+        if self.deepen {
+            self.temporary_shallow = None;
+            return self.shallow.update();
+        }
+        let Some(mut info) = self.shallow_info.take() else { return Ok(()) };
+        self.temporary_shallow = None;
+        if info.shallow.is_empty() {
+            return Ok(());
+        }
+        if self.args.cloning {
+            let mut extra: Vec<Oid> = Vec::new();
+            for oid in &info.shallow {
+                if self.odb.exists(oid).map_err(Error::from)? && !self.shallow.contains(oid) {
+                    extra.push(*oid);
+                }
+            }
+            if !extra.is_empty() {
+                for oid in extra {
+                    self.shallow.register(oid);
+                }
+                self.shallow.setup_alternate()?;
+                self.shallow.update()?;
+            }
+            return Ok(());
+        }
+        info.remove_nonexistent_theirs(self.odb)?;
+        if info.is_empty() {
+            return Ok(());
+        }
+        let ref_oids: Vec<Oid> = sought.iter().map(|entry| entry.oid).collect();
+        if self.args.update_shallow {
+            assign_shallow_commits_to_refs(
+                &mut info,
+                &ref_oids,
+                self.odb,
+                self.repository,
+                self.refs,
+                self.environment,
+                self.directory,
+                None,
+            )?;
+            if info.is_empty() {
+                return Ok(());
+            }
+            for &index in info.ours.iter().chain(info.theirs.iter()) {
+                let oid = info.shallow[index];
+                if !self.shallow.contains(&oid) {
+                    self.shallow.register(oid);
+                }
+            }
+            self.shallow.setup_alternate()?;
+            self.shallow.update()?;
+            return Ok(());
+        }
+        let mut statuses: Vec<u32> = Vec::new();
+        assign_shallow_commits_to_refs(
+            &mut info,
+            &ref_oids,
+            self.odb,
+            self.repository,
+            self.refs,
+            self.environment,
+            self.directory,
+            Some(&mut statuses),
+        )?;
+        if !info.is_empty() {
+            for (index, count) in statuses.iter().enumerate() {
+                if *count > 0 && index < sought.len() {
+                    sought[index].status = MatchStatus::RejectedShallow;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn get_pack<R: Read + Write>(
         &mut self,
         reader: &mut pktline::Reader<R>,
         lockfiles: &mut Vec<Vec<u8>>,
     ) -> Result<bool> {
-        let shallow_path = self.shallow.alternate_path().map(|path| path.to_path_buf());
+        let shallow_path = self
+            .temporary_shallow
+            .as_ref()
+            .map(|temporary| temporary.path().to_path_buf())
+            .or_else(|| self.shallow.alternate_path().map(|path| path.to_path_buf()));
         let args = self.args;
         let environment = self.environment;
         let config = self.config;
@@ -1249,6 +1406,11 @@ impl Client<'_> {
         loop {
             match state {
                 0 => {
+                    for oid in &self.args.negotiation_include_tips {
+                        if !self.odb.exists(oid).map_err(Error::from)? {
+                            return Err(Error::fatal(format!("the object {} does not exist", oid)));
+                        }
+                    }
                     self.mark_complete_and_common_ref(&mut negotiator, &remote_refs)?;
                     self.filter_refs(&mut remote_refs, sought)?;
                     if !self.args.refetch && self.everything_local(&remote_refs)? {
@@ -1370,6 +1532,10 @@ impl Client<'_> {
     }
 
     fn add_haves(&mut self, negotiator: &mut Negotiator<'_>, request: &mut Vec<u8>, haves_to_send: &mut i64) -> i64 {
+        for oid in self.args.negotiation_include_tips.clone() {
+            push_line(request, format!("have {oid}").as_bytes());
+            negotiator.have_sent(oid);
+        }
         let mut added = 0;
         while let Some(oid) = negotiator.next() {
             push_line(request, format!("have {oid}").as_bytes());
@@ -1498,7 +1664,9 @@ impl Client<'_> {
             self.shallow.setup_alternate()?;
             self.deepen = true;
         } else if !collected.is_empty() {
-            return Err(Error::unsupported("fetching from a shallow repository"));
+            self.shallow_info =
+                Some(ShallowInfo::prepare(collected, self.shallow.roots(), self.odb)?);
+            self.setup_shallow_before_pack()?;
         }
         Ok(())
     }
@@ -1538,6 +1706,158 @@ impl Client<'_> {
         }
         Ok(true)
     }
+}
+
+/// Upstream `negotiate_using_fetch`: asks a v2 server which commits it has in common
+/// without requesting a pack, appending each acknowledged commit to `acked`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn negotiate_only<R: Transport>(
+    environment: &Environment,
+    config: &Config,
+    repository: &Repository,
+    directory: &Path,
+    refs: &Refs,
+    odb: &Odb,
+    reader: &mut pktline::Reader<R>,
+    caps: &Caps,
+    hash: HashKind,
+    restrict_tips: &[Oid],
+    include_tips: &[Oid],
+    acked: &mut Vec<Oid>,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let mut negotiator = Negotiator::new(odb, negotiator::algorithm(config)?);
+    for oid in restrict_tips {
+        if let Some(commit) = deref_for_negotiation(odb, oid)? {
+            negotiator.add_tip(commit);
+        }
+    }
+    let mut include: Vec<Oid> = Vec::new();
+    for oid in include_tips {
+        if !odb.exists(oid).map_err(Error::from)? {
+            return Err(Error::fatal(format!("the object {oid} does not exist")));
+        }
+        if !include.contains(oid) {
+            include.push(*oid);
+        }
+    }
+    let mut haves_to_send: i64 = INITIAL_FLUSH;
+    let mut in_vain: i64 = 0;
+    let mut seen_ack = false;
+    let mut last_iteration = false;
+    let mut negotiation_round: i64 = 0;
+    let mut restrict_commits: Vec<Oid> = Vec::new();
+    for oid in restrict_tips {
+        if let Some(commit) = deref_for_negotiation(odb, oid)? {
+            restrict_commits.push(commit);
+        }
+    }
+    let _ = environment;
+    let _ = repository;
+    let _ = directory;
+    let _ = refs;
+    let _ = err;
+    while !last_iteration {
+        negotiation_round += 1;
+        let mut request = Vec::new();
+        push_line(&mut request, b"command=fetch");
+        if caps.v2_supports(b"agent") {
+            push_line(&mut request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
+        }
+        if let Some(name) = caps.v2_value(b"object-format") {
+            push_line(&mut request, format!("object-format={}", String::from_utf8_lossy(name)).as_bytes());
+        }
+        push_delim(&mut request);
+        push_line(&mut request, b"wait-for-done");
+        for oid in &include {
+            push_line(&mut request, format!("have {oid}").as_bytes());
+            negotiator.have_sent(*oid);
+        }
+        let mut haves_added = 0;
+        while let Some(oid) = negotiator.next() {
+            push_line(&mut request, format!("have {oid}").as_bytes());
+            haves_added += 1;
+            if haves_added >= haves_to_send {
+                break;
+            }
+        }
+        haves_to_send = next_flush(true, haves_to_send);
+        in_vain += haves_added;
+        if haves_added == 0 || (seen_ack && in_vain >= MAX_IN_VAIN) {
+            last_iteration = true;
+        }
+        push_flush(&mut request);
+        send_request(reader.input_mut(), &request)?;
+        process_section_header(reader, b"acknowledgments", false)?;
+        let mut received_ready = false;
+        let mut round_acks: Vec<Oid> = Vec::new();
+        while let Some(oid) = process_ack(reader, &mut negotiator, hash, &mut received_ready)? {
+            in_vain = 0;
+            seen_ack = true;
+            if !acked.contains(&oid) {
+                acked.push(oid);
+            }
+            round_acks.push(oid);
+        }
+        if received_ready {
+            return Err(Error::fatal("unexpected 'ready' from remote"));
+        }
+        if !restrict_commits.is_empty() && all_from_reachable(odb, &restrict_commits, acked)? {
+            last_iteration = true;
+        }
+    }
+    if crate::trace2::enabled() {
+        let id = crate::trace2::RepositoryId::of(repository);
+        crate::trace2::data_integer("negotiate_using_fetch", Some(id), "total_rounds", negotiation_round);
+    }
+    Ok(())
+}
+
+fn deref_for_negotiation(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {
+    let mut current = *oid;
+    for _ in 0..100 {
+        let Some(object) = odb.read(&current).map_err(Error::from)? else { return Ok(None) };
+        match object.kind {
+            ObjectKind::Tag => {
+                let Some(tag) = Tag::parse(&current, &object.data)? else { return Ok(None) };
+                current = tag.target;
+            }
+            ObjectKind::Commit => {
+                if odb.commit(&current).map_err(Error::from)?.is_none() {
+                    return Ok(None);
+                }
+                return Ok(Some(current));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether every tip can reach an acknowledged commit. Upstream
+/// `can_all_from_reach_with_flag` with the acknowledged commits flagged.
+fn all_from_reachable(odb: &Odb, tips: &[Oid], acked: &[Oid]) -> Result<bool> {
+    let with_flag: HashSet<Oid> = acked.iter().copied().collect();
+    for tip in tips {
+        let mut stack = vec![*tip];
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut found = false;
+        while let Some(oid) = stack.pop() {
+            if with_flag.contains(&oid) {
+                found = true;
+                break;
+            }
+            if !seen.insert(oid) {
+                continue;
+            }
+            let Some(headers) = odb.commit(&oid).map_err(Error::from)? else { continue };
+            stack.extend(headers.parents);
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn process_section_header<R: Read>(reader: &mut pktline::Reader<R>, section: &[u8], peek: bool) -> Result<bool> {

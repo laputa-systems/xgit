@@ -449,6 +449,9 @@ impl LocalServer {
 
     /// Processes buffered client packets. Returns whether anything changed.
     pub fn pump(&mut self) -> Result<bool> {
+        if self.finished {
+            return Ok(false);
+        }
         let mut progressed = false;
         loop {
             let packet = self.input.next_packet()?;
@@ -1743,6 +1746,14 @@ impl V2 {
                 self.registered_shallows.extend(client_shallows.iter().copied());
                 if !server_shallow.is_empty() {
                     let result = shallow_depth(&self.service, wants, INFINITE_DEPTH, &server_shallow)?;
+                    let client_set: HashSet<Oid> = client_shallows.iter().copied().collect();
+                    for oid in &result.borders {
+                        if client_set.contains(oid) || result.interior.contains(oid) {
+                            continue;
+                        }
+                        sent_shallows.insert(*oid);
+                        packet_line(out, format!("shallow {oid}").as_bytes());
+                    }
                     for oid in client_shallows {
                         if !result.interior.contains(oid) {
                             continue;

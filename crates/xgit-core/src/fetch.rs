@@ -301,6 +301,66 @@ pub fn reflog_action(arguments: &[OsString]) -> Vec<u8> {
     action
 }
 
+fn has_glob_special(text: &[u8]) -> bool {
+    text.iter().any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'\\'))
+}
+
+fn pattern_matches(pattern: &[u8], name: &[u8]) -> bool {
+    crate::wildmatch::matches(pattern, name, crate::wildmatch::Flags::default())
+}
+
+/// Upstream `add_negotiation_tips`.
+#[allow(clippy::too_many_arguments)]
+fn add_negotiation_tips(
+    environment: &Environment,
+    repository: &Repository,
+    refs: &Refs,
+    odb: &Odb,
+    directory: &Path,
+    list: &[Vec<u8>],
+    argname: &str,
+    err: &mut dyn Write,
+) -> Result<Vec<Oid>> {
+    let mut oids: Vec<Oid> = Vec::new();
+    for spec in list {
+        if !has_glob_special(spec) {
+            let names = crate::object_name::ObjectNames::new(repository, environment, directory, refs, odb);
+            let options = crate::object_name::Options::default();
+            let answer = names.resolve(spec, &options)?;
+            let oid = match answer {
+                crate::object_name::Answer::Found(named) => named.oid,
+                crate::object_name::Answer::Missing | crate::object_name::Answer::Ambiguous => continue,
+                _ => continue,
+            };
+            if !odb.exists(&oid).map_err(Error::from)? {
+                return Err(Error::fatal(message([
+                    &"the object " as _,
+                    &spec.as_slice() as _,
+                    &" does not exist" as _,
+                ])));
+            }
+            oids.push(oid);
+            continue;
+        }
+        let before = oids.len();
+        for reference in refs.list(b"refs/")? {
+            if pattern_matches(spec, &reference.name) {
+                oids.push(reference.oid);
+            }
+        }
+        if oids.len() == before {
+            let _ = err.write_all(&message([
+                &"warning: ignoring " as _,
+                &argname as _,
+                &"=" as _,
+                &spec.as_slice() as _,
+                &" because it does not match any refs\n" as _,
+            ]));
+        }
+    }
+    Ok(oids)
+}
+
 fn is_shallow_repository(environment: &Environment, repository: &Repository) -> bool {
     let path = match environment.get("GIT_SHALLOW_FILE") {
         Some(path) if path.is_empty() => return false,
@@ -408,6 +468,10 @@ pub fn run(
     let rla = reflog_action(argv);
     let mut args = args.clone();
     let hash = repository.format.hash;
+    let mut refmap = RefList::new(hash);
+    for spec in &args.refmap {
+        refmap.append(spec)?;
+    }
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
 
@@ -569,10 +633,80 @@ pub fn run(
     list.dedup();
 
     if args.negotiate_only {
-        if remote.is_none() {
+        let Some(selected) = remote.as_ref() else {
             return Err(Error::fatal("must supply remote when using --negotiate-only"));
+        };
+        let (restrict_raw, restrict_name) = if !args.negotiation_restrict.is_empty() {
+            (args.negotiation_restrict.clone(), "--negotiation-restrict".to_string())
+        } else {
+            (
+                selected.negotiation_restrict.clone(),
+                format!(
+                    "remote.{}.negotiationRestrict",
+                    String::from_utf8_lossy(&selected.name)
+                ),
+            )
+        };
+        if restrict_raw.is_empty() {
+            return Err(Error::fatal(
+                "--negotiate-only needs one or more --negotiation-restrict=*",
+            ));
         }
-        return Err(Error::unsupported("--negotiate-only"));
+        let restrict_tips = add_negotiation_tips(
+            environment,
+            repository,
+            &refs,
+            &odb,
+            directory,
+            &restrict_raw,
+            &restrict_name,
+            err,
+        )?;
+        let include_raw = if !args.negotiation_include.is_empty() {
+            args.negotiation_include.clone()
+        } else {
+            selected.negotiation_include.clone()
+        };
+        let include_name = if !args.negotiation_include.is_empty() {
+            "--negotiation-include".to_string()
+        } else {
+            format!(
+                "remote.{}.negotiationInclude",
+                String::from_utf8_lossy(&selected.name)
+            )
+        };
+        let include_tips = add_negotiation_tips(
+            environment,
+            repository,
+            &refs,
+            &odb,
+            directory,
+            &include_raw,
+            &include_name,
+            err,
+        )?;
+        let url = selected.url.first().cloned().unwrap_or_default();
+        let program = args
+            .upload_pack
+            .clone()
+            .or_else(|| selected.uploadpack.clone())
+            .unwrap_or_else(|| b"git-upload-pack".to_vec());
+        let output = &mut *out;
+        let mut emit = |bytes: &[u8]| -> Result<()> {
+            output.write_all(bytes).map_err(display::write_error)
+        };
+        let status = fetch_pack::negotiate_only(
+            environment,
+            repository,
+            directory,
+            &url,
+            &program,
+            &restrict_tips,
+            &include_tips,
+            &mut emit,
+            &mut *err,
+        )?;
+        return Ok(status);
     }
 
     let result: i32;
@@ -606,6 +740,7 @@ pub fn run(
             filter: &filter,
             rla: &rla,
             updated_tips: &mut updated_tips,
+            refmap: &refmap,
             out: &mut *out,
             err: &mut *err,
         });
@@ -654,6 +789,7 @@ pub fn run(
             &filter,
             &rla,
             &mut updated_tips,
+            &refmap,
             &mut *out,
             &mut *err,
         );
@@ -709,6 +845,8 @@ struct TransferOptions {
     quiet: bool,
     verbose: bool,
     no_progress: bool,
+    negotiation_restrict_tips: Vec<Oid>,
+    negotiation_include_tips: Vec<Oid>,
 }
 
 struct Fetching<'a> {
@@ -733,6 +871,7 @@ struct Fetching<'a> {
     depth: i64,
     prefetch: bool,
     rla_from_env: Option<Vec<u8>>,
+    refmap: &'a RefList,
     follow_raw: Option<Vec<u8>>,
     follow_seen: bool,
     progress: bool,
@@ -760,6 +899,7 @@ struct FetchOneArgs<'a> {
     filter: &'a Filter,
     rla: &'a [u8],
     updated_tips: &'a mut HashSet<Oid>,
+    refmap: &'a RefList,
     out: &'a mut dyn Write,
     err: &'a mut dyn Write,
 }
@@ -857,6 +997,7 @@ fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
         depth: one.depth,
         prefetch: one.args.prefetch,
         rla_from_env,
+        refmap: one.refmap,
         follow_raw: one.settings.follow_remote_head_raw.clone(),
         follow_seen: one.settings.follow_remote_head_seen,
         progress,
@@ -886,6 +1027,7 @@ fn fetch_multiple(
     filter: &Filter,
     rla: &[u8],
     updated_tips: &mut HashSet<Oid>,
+    refmap: &RefList,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8> {
@@ -942,8 +1084,9 @@ fn fetch_multiple(
                     filter,
                     rla,
                     updated_tips,
-                    out,
-                    err,
+                    refmap,
+                    out: &mut *out,
+                    err: &mut *err,
                 })
             }
         };
@@ -1287,7 +1430,7 @@ fn do_fetch(
             .collect()
     };
 
-    let refmap = RefList::new(fx.hash);
+    let refmap = fx.refmap;
     let mut ref_map = get_ref_map(
         fx,
         remote,
@@ -1295,7 +1438,7 @@ fn do_fetch(
         rs,
         tags,
         &mut autotags,
-        &refmap,
+        refmap,
         branch.as_ref(),
     )?;
     if !fx.args.update_head_ok {
@@ -1317,6 +1460,42 @@ fn do_fetch(
         None
     };
 
+    let (restrict_raw, restrict_name) = if !fx.args.negotiation_restrict.is_empty() {
+        (fx.args.negotiation_restrict.clone(), "--negotiation-restrict".to_string())
+    } else {
+        (
+            remote.negotiation_restrict.clone(),
+            format!("remote.{}.negotiationRestrict", String::from_utf8_lossy(&remote.name)),
+        )
+    };
+    let restrict_tips = add_negotiation_tips(
+        fx.environment,
+        fx.repository,
+        fx.refs,
+        fx.odb,
+        fx.directory,
+        &restrict_raw,
+        &restrict_name,
+        fx.err,
+    )?;
+    let (include_raw, include_name) = if !fx.args.negotiation_include.is_empty() {
+        (fx.args.negotiation_include.clone(), "--negotiation-include".to_string())
+    } else {
+        (
+            remote.negotiation_include.clone(),
+            format!("remote.{}.negotiationInclude", String::from_utf8_lossy(&remote.name)),
+        )
+    };
+    let include_tips = add_negotiation_tips(
+        fx.environment,
+        fx.repository,
+        fx.refs,
+        fx.odb,
+        fx.directory,
+        &include_raw,
+        &include_name,
+        fx.err,
+    )?;
     let uploadpack = fx
         .args
         .upload_pack
@@ -1337,6 +1516,8 @@ fn do_fetch(
         quiet: fx.verbosity < 0,
         verbose: fx.verbosity > 1,
         no_progress: !fx.progress,
+        negotiation_restrict_tips: restrict_tips,
+        negotiation_include_tips: include_tips,
     };
 
     let mut retcode: u8 = 0;
@@ -1376,6 +1557,13 @@ fn do_fetch(
             backfill.deepen_since = None;
             backfill.deepen_not = Vec::new();
             backfill.deepen_relative = false;
+            for reference in &ref_map {
+                if !reference.old_oid.is_null()
+                    && !backfill.negotiation_include_tips.contains(&reference.old_oid)
+                {
+                    backfill.negotiation_include_tips.push(reference.old_oid);
+                }
+            }
             if fetch_and_consume_refs(
                 fx,
                 &mut display,
@@ -1752,7 +1940,7 @@ fn commit_ref_transaction(
 fn transfer_refs(
     fx: &mut Fetching<'_>,
     url: &[u8],
-    ref_map: &[FetchRef],
+    ref_map: &mut [FetchRef],
     options: &TransferOptions,
 ) -> Result<u8> {
     let mut indices: Vec<usize> = ref_map
@@ -1769,6 +1957,7 @@ fn transfer_refs(
         indices = (0..ref_map.len()).collect();
     }
     let mut sought: Vec<fetch_pack::Sought> = Vec::new();
+    let mut sought_index: Vec<usize> = Vec::new();
     for index in indices {
         let reference = &ref_map[index];
         sought.push(fetch_pack::Sought {
@@ -1776,6 +1965,7 @@ fn transfer_refs(
             oid: reference.old_oid,
             status: fetch_pack::MatchStatus::NotMatched,
         });
+        sought_index.push(index);
     }
     let mut args = fetch_pack::Args::default();
     args.uploadpack = options.uploadpack.clone();
@@ -1793,6 +1983,8 @@ fn transfer_refs(
     args.update_shallow = options.update_shallow;
     args.refetch = options.refetch;
     args.filter = options.filter.clone();
+    args.negotiation_restrict_tips = options.negotiation_restrict_tips.clone();
+    args.negotiation_include_tips = options.negotiation_include_tips.clone();
     let environment = fx.environment;
     let repository = fx.repository;
     let directory = fx.directory;
@@ -1802,7 +1994,15 @@ fn transfer_refs(
         captured.push(bytes.to_vec());
         Ok(())
     };
-    let status = fetch_pack::run(&args, environment, repository, directory, url, sought, &mut out, err)?;
+    let status =
+        fetch_pack::run_sought(&args, environment, repository, directory, url, &mut sought, &mut out, err)?;
+    for (position, entry) in sought.iter().enumerate() {
+        if entry.status == fetch_pack::MatchStatus::RejectedShallow {
+            if let Some(&index) = sought_index.get(position) {
+                ref_map[index].status = RefStatus::RejectShallow;
+            }
+        }
+    }
     Ok(status)
 }
 
