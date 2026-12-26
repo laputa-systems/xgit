@@ -1475,6 +1475,11 @@ impl TraversalSink for Sink<'_, '_> {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    if matches!(arguments, [word] if word == "-h" || word == "--help-all") {
+        let text = format!("usage: {REV_LIST_USAGE}\n");
+        context.out.write_all(text.as_bytes()).map_err(|error| write_error(&error))?;
+        return Ok(0);
+    }
     let repository = context.repository()?;
     let directory = context.directory()?.to_owned();
     let Context { environment, out, .. } = context;
