@@ -318,6 +318,10 @@ pub fn receive_pack<R: Read + Write>(
             lockfiles,
             hash,
         );
+        if result.is_ok() {
+            let mut drain = [0u8; 4096];
+            while matches!(stream.read(&mut drain), Ok(count) if count > 0) {}
+        }
         let output = std::mem::take(&mut stream.progress);
         if !output.is_empty() {
             let text = remote_progress(&output);

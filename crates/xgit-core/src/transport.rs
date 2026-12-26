@@ -3,14 +3,16 @@
 //! Ported from upstream `transport.c`, `remote.c` (the parts `ls-remote` uses) and the
 //! client side of protocol v0 and v2.
 
-use std::io::Write as _;
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead as _, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
+use std::process::{ChildStdin, ChildStdout};
 
 use crate::config::{Config, split_key};
-use crate::connect::{self, Connection, LocalService, ProtocolVersion, Tunnel};
+use crate::connect::{self, Connection, LocalService, ProtocolVersion};
 use crate::environment::Environment;
 use crate::error::message;
-use crate::odb::Odb;
+use crate::odb::{Notices, Odb};
 use crate::oid::{HashKind, Oid};
 use crate::pktline;
 use crate::refs::{Peeled, Reference, Refs, Target};
@@ -18,8 +20,248 @@ use crate::trace;
 use crate::refname::{RefNameOptions, check_refname_format};
 use crate::refspec::Refspec;
 use crate::repository::Repository;
+use crate::run_command::{ChildProcess, Running, Stream};
 use crate::url;
 use crate::{BREAKING_CHANGES, Error, Result};
+
+pub(crate) struct RemoteHelper {
+    output: Option<ChildStdin>,
+    input: BufReader<ChildStdout>,
+    running: Running,
+}
+
+impl std::fmt::Debug for RemoteHelper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteHelper").finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn git_program(environment: &mut Environment) -> OsString {
+    let exe = std::env::current_exe().ok();
+    let sibling = exe.as_ref().and_then(|exe| exe.parent()).filter(|directory| directory.join("git").is_file());
+    let Some(directory) = sibling else {
+        return exe.map_or_else(|| OsString::from("git"), |exe| exe.into_os_string());
+    };
+    let mut path = directory.as_os_str().as_bytes().to_vec();
+    if let Some(existing) = environment.get("PATH") {
+        path.push(b':');
+        path.extend_from_slice(existing.as_bytes());
+    }
+    environment.set("PATH", std::ffi::OsStr::from_bytes(&path));
+    OsString::from("git")
+}
+
+impl RemoteHelper {
+    pub(crate) fn spawn(
+        environment: &Environment,
+        repository: Option<&Repository>,
+        url: &[u8],
+    ) -> Result<Self> {
+        let mut child_environment = environment.clone();
+        if let Some(repository) = repository {
+            child_environment.set("GIT_DIR", repository.git_dir.as_os_str());
+        }
+        let program = git_program(&mut child_environment);
+        let url = OsStr::from_bytes(url).to_os_string();
+        let arguments = vec![program, OsString::from("remote-http"), url.clone(), url];
+        let mut process = ChildProcess::new(&child_environment, arguments);
+        process.stdin = Stream::Pipe;
+        process.stdout = Stream::Pipe;
+        process.stderr = Stream::Inherit;
+        process.class = Some("remote-http");
+        let notices = Notices::default();
+        let mut running = process.start(&notices).map_err(|error| {
+            let _ = notices.write_to(&mut std::io::stderr().lock());
+            Error::fatal(format!("unable to run remote-http: {}", crate::error::errno_text(&error)))
+        })?;
+        let output = running
+            .stdin
+            .take()
+            .ok_or_else(|| Error::fatal("remote-http: no standard input"))?;
+        let input = running
+            .stdout
+            .take()
+            .ok_or_else(|| Error::fatal("remote-http: no standard output"))?;
+        Ok(Self { output: Some(output), input: BufReader::new(input), running })
+    }
+
+    pub(crate) fn write_line(&mut self, line: &[u8]) -> Result<()> {
+        let Some(output) = self.output.as_mut() else {
+            return Err(Error::fatal("remote-http: write to closed helper"));
+        };
+        let mut bytes = line.to_vec();
+        bytes.push(b'\n');
+        output
+            .write_all(&bytes)
+            .and_then(|()| output.flush())
+            .map_err(|error| {
+                Error::fatal(format!("write failure on remote helper: {}", crate::error::errno_text(&error)))
+            })
+    }
+
+    pub(crate) fn read_line(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut buffer = Vec::new();
+        let count = self.input.read_until(b'\n', &mut buffer).map_err(|error| {
+            Error::fatal(format!("read error: {}", crate::error::errno_text(&error)))
+        })?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if buffer.last() == Some(&b'\n') {
+            buffer.pop();
+        }
+        if buffer.last() == Some(&b'\r') {
+            buffer.pop();
+        }
+        Ok(Some(buffer))
+    }
+
+    pub(crate) fn capabilities(&mut self) -> Result<Vec<Vec<u8>>> {
+        self.write_line(b"capabilities")?;
+        let mut capabilities = Vec::new();
+        loop {
+            let Some(line) = self.read_line()? else {
+                return Err(Error::fatal("remote helper 'http' aborted session"));
+            };
+            if line.is_empty() {
+                break;
+            }
+            capabilities.push(line);
+        }
+        Ok(capabilities)
+    }
+
+    pub(crate) fn set_option(&mut self, name: &str, value: &[u8]) -> Result<()> {
+        let mut line = b"option ".to_vec();
+        line.extend_from_slice(name.as_bytes());
+        line.push(b' ');
+        line.extend_from_slice(value);
+        self.write_line(&line)?;
+        let Some(response) = self.read_line()? else {
+            return Err(Error::fatal("remote helper 'http' aborted session"));
+        };
+        match response.as_slice() {
+            b"ok" => Ok(()),
+            b"unsupported" => Ok(()),
+            response if response.starts_with(b"error") => Err(Error::fatal(message([
+                &"remote helper 'http' rejected option '" as _,
+                &name.as_bytes() as _,
+                &"': " as _,
+                &response as _,
+            ]))),
+            response => {
+                warning(&message([
+                    &"http unexpectedly said: '" as _,
+                    &response as _,
+                    &"'" as _,
+                ]));
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn close_write(&mut self) {
+        self.output.take();
+    }
+
+    pub(crate) fn finish(mut self) -> i32 {
+        self.output.take();
+        let Self { input, running, .. } = self;
+        drop(input);
+        running.finish()
+    }
+}
+
+pub(crate) fn http_scheme(url: &[u8]) -> Option<&'static str> {
+    if url.starts_with(b"http://") {
+        Some("http")
+    } else if url.starts_with(b"https://") {
+        Some("https")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_http_url(url: &[u8]) -> bool {
+    http_scheme(url).is_some()
+}
+
+#[derive(Debug)]
+pub(crate) struct StdioStream;
+
+impl std::io::Read for StdioStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let mut input = std::io::stdin().lock();
+        input.read(buffer)
+    }
+}
+
+impl std::io::Write for StdioStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut output = std::io::stdout().lock();
+        output.write_all(bytes)?;
+        output.flush()?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().lock().flush()
+    }
+}
+
+impl std::io::Read for RemoteHelper {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.input.read(buffer)
+    }
+}
+
+impl std::io::Write for RemoteHelper {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.output.as_mut() {
+            Some(output) => output.write(bytes),
+            None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "remote helper closed")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.output.as_mut() {
+            Some(output) => output.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+pub(crate) struct HttpStreaming {
+    pub(crate) caps_lines: Vec<Vec<u8>>,
+    pub(crate) advertisement: RefsAdvertisement,
+}
+
+pub(crate) struct HttpSession {
+    pub(crate) url: Vec<u8>,
+    pub(crate) helper: RemoteHelper,
+    pub(crate) streaming: Option<HttpStreaming>,
+}
+
+thread_local! {
+    static HTTP_SESSION: std::cell::RefCell<Option<HttpSession>> = const { std::cell::RefCell::new(None) };
+}
+
+fn replace_http_session(session: Option<HttpSession>) {
+    HTTP_SESSION.with(|slot| {
+        *slot.borrow_mut() = session;
+    });
+}
+
+pub(crate) fn take_http_session(url: &[u8]) -> Option<HttpSession> {
+    HTTP_SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|session| session.url == url) {
+            slot.take()
+        } else {
+            None
+        }
+    })
+}
 
 #[derive(Clone, Debug, Default)]
 struct Rewrite {
@@ -714,6 +956,7 @@ pub struct Transport {
     remote_server_options: Vec<Vec<u8>>,
     version: ProtocolVersion,
     connection: Option<Connection>,
+    is_http: bool,
     hash: HashKind,
     advertisement: Option<RefsAdvertisement>,
 }
@@ -743,6 +986,10 @@ impl Transport {
         server_options: Option<Vec<Vec<u8>>>,
     ) -> Result<Self> {
         let url = remote.url[0].clone();
+        let is_http = http_scheme(&url);
+        if let Some(scheme) = is_http {
+            connect::check_transport_allowed(environment, config, scheme)?;
+        }
         let mut p = 0;
         while p < url.len() && is_urlschemechar(p == 0, url[p]) {
             p += 1;
@@ -760,7 +1007,8 @@ impl Transport {
         if url::url_is_local_not_ssh(&url) && is_bundle_file(&url) {
             return Err(Error::unsupported("the bundle transport"));
         }
-        let builtin = !url::is_url(&url)
+        let builtin = is_http.is_some()
+            || !url::is_url(&url)
             || url.starts_with(b"file://")
             || url.starts_with(b"git://")
             || url.starts_with(b"ssh://")
@@ -790,6 +1038,7 @@ impl Transport {
             remote_server_options: remote.server_options.clone(),
             version: ProtocolVersion::V0,
             connection: None,
+            is_http: is_http.is_some(),
             hash: HashKind::Sha1,
             advertisement: None,
         })
@@ -807,41 +1056,161 @@ impl Transport {
         }
         let version = connect::client_protocol_version(&self.environment, &self.config)?;
         self.version = version;
-        if self.connection.is_none() {
-            let connection =
-                connect::connect(&self.environment, &self.config, &self.url, &self.program, version)?;
-            self.connection = Some(connection);
-        }
-        let advertisement = match self.connection.as_mut() {
-            Some(Connection::Local(service)) => {
-                if version != ProtocolVersion::V2 {
-                    die_if_server_options(self.cli_server_options.as_deref())?;
-                }
-                if service.environment.get("GIT_NAMESPACE").is_some_and(|namespace| !namespace.as_bytes().is_empty()) {
-                    return Err(Error::unsupported("namespaced refs in the local transport"));
-                }
-                let server_options = match self.cli_server_options.as_deref().filter(|options| !options.is_empty()) {
-                    Some(options) => Some(options),
-                    None if !self.remote_server_options.is_empty() => Some(self.remote_server_options.as_slice()),
-                    None => None,
-                };
-                local_refs(service, version, options, server_options)?
+        let advertisement = if self.is_http {
+            self.http_refs(options)?
+        } else {
+            if self.connection.is_none() {
+                let connection =
+                    connect::connect(&self.environment, &self.config, &self.url, &self.program, version)?;
+                self.connection = Some(connection);
             }
-            Some(Connection::Tunnel(tunnel)) => {
-                let cli = self.cli_server_options.as_deref();
-                let remote = &self.remote_server_options;
-                handshake(tunnel, version, options, cli, remote)?
+            match self.connection.as_mut() {
+                Some(Connection::Local(service)) => {
+                    if version != ProtocolVersion::V2 {
+                        die_if_server_options(self.cli_server_options.as_deref())?;
+                    }
+                    if service.environment.get("GIT_NAMESPACE").is_some_and(|namespace| !namespace.as_bytes().is_empty()) {
+                        return Err(Error::unsupported("namespaced refs in the local transport"));
+                    }
+                    let server_options = match self.cli_server_options.as_deref().filter(|options| !options.is_empty()) {
+                        Some(options) => Some(options),
+                        None if !self.remote_server_options.is_empty() => Some(self.remote_server_options.as_slice()),
+                        None => None,
+                    };
+                    local_refs(service, version, options, server_options)?
+                }
+                Some(Connection::Tunnel(tunnel)) => {
+                    let cli = self.cli_server_options.as_deref();
+                    let remote = &self.remote_server_options;
+                    handshake(tunnel, version, options, cli, remote)?
+                }
+                None => return Err(Error::fatal("transport is not connected")),
             }
-            None => return Err(Error::fatal("transport is not connected")),
         };
         self.hash = advertisement.hash;
         self.advertisement = Some(advertisement.clone());
         Ok(advertisement)
     }
 
+    fn http_refs(&mut self, options: &LsRefsOptions) -> Result<RefsAdvertisement> {
+        replace_http_session(None);
+        let mut helper = RemoteHelper::spawn(&self.environment, None, &self.url)?;
+        let capabilities = helper.capabilities()?;
+        if capabilities.iter().any(|capability| capability == b"object-format" || capability.starts_with(b"object-format=")) {
+            helper.set_option("object-format", b"true")?;
+        }
+        let version = self.version;
+        let has_stateless_connect = capabilities.iter().any(|capability| capability == b"stateless-connect");
+        if version == ProtocolVersion::V2 && has_stateless_connect {
+            helper.write_line(b"stateless-connect git-upload-pack")?;
+            let Some(response) = helper.read_line()? else {
+                return Err(Error::fatal("remote helper 'http' aborted session"));
+            };
+            if response.is_empty() {
+                let server_options = match self.cli_server_options.as_deref().filter(|options| !options.is_empty()) {
+                    Some(options) => Some(options.to_vec()),
+                    None if !self.remote_server_options.is_empty() => Some(self.remote_server_options.clone()),
+                    None => None,
+                };
+                let (advertisement, caps_lines) = {
+                    let mut reader = pktline::Reader::new(&mut helper, HashKind::Sha1);
+                    reader.die_on_err = true;
+                    let (server_version, capabilities) = discover_version(&mut reader)?;
+                    if server_version != ProtocolVersion::V2 {
+                        return Err(Error::fatal("stateless-connect did not select protocol v2"));
+                    }
+                    let caps = capabilities.unwrap_or(V2Caps { lines: Vec::new() });
+                    let advertisement = handshake_v2(&caps, &mut reader, options, server_options.as_deref(), true)?;
+                    (advertisement, caps.lines.clone())
+                };
+                replace_http_session(Some(HttpSession {
+                    url: self.url.clone(),
+                    helper,
+                    streaming: Some(HttpStreaming {
+                        caps_lines,
+                        advertisement: advertisement.clone(),
+                    }),
+                }));
+                return Ok(advertisement);
+            }
+            if response != b"fallback" {
+                return Err(Error::fatal(message([
+                    &"unknown response to connect: " as _,
+                    &response as _,
+                ])));
+            }
+        }
+        helper.write_line(b"list")?;
+        let mut hash = HashKind::Sha1;
+        let mut refs: Vec<RemoteRef> = Vec::new();
+        loop {
+            let Some(line) = helper.read_line()? else {
+                return Err(Error::fatal("remote helper 'http' aborted session"));
+            };
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix(b":object-format ") {
+                let Some(kind) = HashKind::from_name(value) else {
+                    return Err(Error::fatal(message([
+                        &"unsupported object format '" as _,
+                        &value as _,
+                        &"'" as _,
+                    ])));
+                };
+                hash = kind;
+                continue;
+            }
+            let Some(space) = line.iter().position(|&byte| byte == b' ') else {
+                return Err(Error::fatal(message([
+                    &"malformed response in ref list: " as _,
+                    &line as _,
+                ])));
+            };
+            let first = &line[..space];
+            let rest = &line[space + 1..];
+            let name = match rest.iter().position(|&byte| byte == b' ') {
+                Some(at) => &rest[..at],
+                None => rest,
+            };
+            if let Some(target) = first.strip_prefix(b"@") {
+                refs.push(RemoteRef {
+                    name: name.to_vec(),
+                    oid: Oid::null(hash),
+                    symref: Some(target.to_vec()),
+                });
+            } else {
+                let Some(oid) = Oid::from_hex(hash, first) else {
+                    return Err(Error::fatal(message([
+                        &"malformed response in ref list: " as _,
+                        &line as _,
+                    ])));
+                };
+                refs.push(RemoteRef { name: name.to_vec(), oid, symref: None });
+            }
+        }
+        for index in 0..refs.len() {
+            if let Some(target) = refs[index].symref.clone()
+                && let Some(found) = refs.iter().find(|reference| reference.name == target)
+            {
+                refs[index].oid = found.oid;
+            }
+        }
+        let advertisement = RefsAdvertisement { hash, refs };
+        replace_http_session(Some(HttpSession {
+            url: self.url.clone(),
+            helper,
+            streaming: None,
+        }));
+        Ok(advertisement)
+    }
+
     /// Upstream `transport_disconnect`: sends the final flush, waits for the child and
     /// reports whether disconnecting failed.
     pub fn disconnect(&mut self) -> bool {
+        if self.is_http {
+            return false;
+        }
         match self.connection.take() {
             Some(Connection::Tunnel(mut tunnel)) => {
                 let _ = pktline::write_flush(&mut tunnel);
@@ -1035,8 +1404,8 @@ fn annotate_symrefs(caps: &[u8], refs: &mut [RemoteRef]) {
     }
 }
 
-fn get_remote_heads(
-    reader: &mut pktline::Reader<&mut Tunnel>,
+fn get_remote_heads<R: Read>(
+    reader: &mut pktline::Reader<R>,
     hash: &mut HashKind,
     caps: &mut Option<Vec<u8>>,
 ) -> Result<Vec<RemoteRef>> {
@@ -1127,8 +1496,8 @@ fn determine_client_version(line: &[u8]) -> Result<ProtocolVersion> {
     }
 }
 
-fn discover_version(
-    reader: &mut pktline::Reader<&mut Tunnel>,
+fn discover_version<R: Read>(
+    reader: &mut pktline::Reader<R>,
 ) -> Result<(ProtocolVersion, Option<V2Caps>)> {
     let version = match reader.peek()? {
         pktline::ReadStatus::Eof => return Err(initial_contact(false)),
@@ -1212,23 +1581,24 @@ fn process_ref_v2(line: &[u8], hash: HashKind, refs: &mut Vec<RemoteRef>) -> Res
     Ok(true)
 }
 
-fn write_to(reader: &mut pktline::Reader<&mut Tunnel>, data: &[u8]) -> Result<()> {
+fn write_to<R: Read + Write>(reader: &mut pktline::Reader<R>, data: &[u8]) -> Result<()> {
     pktline::write(reader.input_mut(), data).map_err(|error| Error::fatal(error.message()))
 }
 
-fn flush_to(reader: &mut pktline::Reader<&mut Tunnel>) -> Result<()> {
+fn flush_to<R: Read + Write>(reader: &mut pktline::Reader<R>) -> Result<()> {
     pktline::write_flush(reader.input_mut()).map_err(|error| Error::fatal(format!("packet write failed: {error}")))
 }
 
-fn delim_to(reader: &mut pktline::Reader<&mut Tunnel>) -> Result<()> {
+fn delim_to<R: Read + Write>(reader: &mut pktline::Reader<R>) -> Result<()> {
     pktline::write_delim(reader.input_mut()).map_err(|error| Error::fatal(format!("packet write failed: {error}")))
 }
 
-fn handshake_v2(
+fn handshake_v2<R: Read + Write>(
     caps: &V2Caps,
-    reader: &mut pktline::Reader<&mut Tunnel>,
+    reader: &mut pktline::Reader<R>,
     options: &LsRefsOptions,
     server_options: Option<&[Vec<u8>]>,
+    stateless: bool,
 ) -> Result<RefsAdvertisement> {
     if !caps.supports(b"ls-refs") {
         return Err(Error::fatal("server doesn't support 'ls-refs'"));
@@ -1284,11 +1654,17 @@ fn handshake_v2(
             _ => return Err(Error::fatal("expected flush after ref listing")),
         }
     }
+    if stateless {
+        match reader.read()? {
+            pktline::ReadStatus::ResponseEnd => {}
+            _ => return Err(Error::fatal("expected response end packet after ref listing")),
+        }
+    }
     Ok(RefsAdvertisement { hash: reader.hash, refs })
 }
 
-fn handshake(
-    tunnel: &mut Tunnel,
+fn handshake<R: Read + Write>(
+    tunnel: &mut R,
     requested_version: ProtocolVersion,
     options: &LsRefsOptions,
     cli_server_options: Option<&[Vec<u8>]>,
@@ -1306,7 +1682,7 @@ fn handshake(
                 None => None,
             };
             let caps = caps.unwrap_or(V2Caps { lines: Vec::new() });
-            handshake_v2(&caps, &mut reader, options, server_options)
+            handshake_v2(&caps, &mut reader, options, server_options, false)
         }
         ProtocolVersion::V0 | ProtocolVersion::V1 => {
             die_if_server_options(cli_server_options)?;

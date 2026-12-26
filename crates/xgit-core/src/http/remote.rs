@@ -1,6 +1,8 @@
 //! The remote-helper command loop of `git remote-http`. Ported from upstream `remote-curl.c`.
 
-use std::io::{BufRead, IsTerminal as _, Write};
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, IsTerminal as _, Read as _, Write};
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
 
 use crate::config::Config;
@@ -14,6 +16,7 @@ use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
 use crate::pktline;
 use crate::repository::Repository;
+use crate::run_command::{ChildProcess, Running, Stream};
 use crate::trace2;
 use crate::{Error, Result};
 
@@ -192,7 +195,10 @@ impl RemoteCurl {
                 if !self.has_repository {
                     return Err(Error::fatal("remote-curl: fetch attempted without a local repo"));
                 }
-                self.parse_fetch(&line, input)?;
+                let status = self.parse_fetch(&line, input, out)?;
+                if status != 0 {
+                    return Ok(status);
+                }
                 write_out(out, b"\n")?;
                 continue;
             }
@@ -203,8 +209,11 @@ impl RemoteCurl {
                 continue;
             }
             if line.starts_with(b"push ") {
-                self.parse_push(&line, input)?;
+                let status = self.parse_push(&line, input, out)?;
                 write_out(out, b"\n")?;
+                if status != 0 {
+                    return Ok(status);
+                }
                 continue;
             }
             if let Some(arg) = line.strip_prefix(b"option ") {
@@ -232,6 +241,12 @@ impl RemoteCurl {
             }
             if let Some(arg) = line.strip_prefix(b"stateless-connect ") {
                 if self.stateless_connect(arg, input, out)? {
+                    return Ok(0);
+                }
+                continue;
+            }
+            if let Some(arg) = line.strip_prefix(b"stateless-rpc ") {
+                if self.stateless_rpc(arg, input, out)? {
                     return Ok(0);
                 }
                 continue;
@@ -611,6 +626,9 @@ impl RemoteCurl {
         } else {
             self.parse_info_refs(&mut discovery)?;
         }
+        if discovery.hash_set {
+            self.repository_hash = discovery.hash;
+        }
         self.last_discovery = Some(discovery.clone());
         Ok(discovery)
     }
@@ -926,6 +944,102 @@ impl RemoteCurl {
         Ok(())
     }
 
+    fn rpc_headers(&self, service_name: &[u8], version: ProtocolVersion) -> Vec<Vec<u8>> {
+        let mut headers = self.client.settings.extra_headers.clone();
+        let mut content_type = b"Content-Type: application/x-".to_vec();
+        content_type.extend_from_slice(service_name);
+        content_type.extend_from_slice(b"-request");
+        headers.push(content_type);
+        let mut accept = b"Accept: application/x-".to_vec();
+        accept.extend_from_slice(service_name);
+        accept.extend_from_slice(b"-result");
+        headers.push(accept);
+        if let Some(language) = self.client.accept_language.clone() {
+            headers.push(language);
+        }
+        if version.number() > 0 {
+            let mut header = b"Git-Protocol: version=".to_vec();
+            header.extend_from_slice(version.number().to_string().as_bytes());
+            headers.push(header);
+        }
+        headers
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_rpc(
+        &mut self,
+        parsed_service: &HttpUrl,
+        headers: &[Vec<u8>],
+        service_name: &[u8],
+        body: &[u8],
+        check_pktline: bool,
+        response_end: bool,
+        out: &mut dyn Write,
+    ) -> Result<bool> {
+        let verbosity = self.options.verbosity;
+        let post = Request {
+            method: Method::Post,
+            url: parsed_service.clone(),
+            headers: headers.to_vec(),
+            body,
+            initial: false,
+            update_base: false,
+            all_capabilities: false,
+            probe: false,
+            service: Some(service_name.to_vec()),
+            verbosity,
+        };
+        let mut check = PktCheck::default();
+        let mut any_written = false;
+        let mut failed = false;
+        let result = {
+            let mut sink = |chunk: &[u8]| -> Result<()> {
+                if !chunk.is_empty() {
+                    any_written = true;
+                }
+                if check_pktline {
+                    check.check(chunk)?;
+                }
+                out.write_all(chunk).map_err(|error| {
+                    Error::fatal(format!("write failure on standard output: {}", crate::error::errno_text(&error)))
+                })
+            };
+            self.client.execute(&post, &mut sink)
+        };
+        let mut stop = false;
+        match result {
+            Ok(response) if response.status == 200 => {
+                if !any_written {
+                    failed = true;
+                }
+            }
+            Ok(response) => {
+                let line = format!("error: RPC failed; HTTP {}\n", response.status);
+                let _ = std::io::stderr().write_all(line.as_bytes());
+                failed = true;
+                stop = true;
+            }
+            Err(error) => return Err(error),
+        }
+        if check.len_filled > 0 {
+            let line = format!("error: {} bytes of length header were received\n", check.len_filled);
+            let _ = std::io::stderr().write_all(line.as_bytes());
+            failed = true;
+        }
+        if check.remaining > 0 {
+            let line = format!("error: {} bytes of body are still expected\n", check.remaining);
+            let _ = std::io::stderr().write_all(line.as_bytes());
+            failed = true;
+        }
+        out.flush().map_err(|error| {
+            Error::fatal(format!("write failure on standard output: {}", crate::error::errno_text(&error)))
+        })?;
+        if response_end {
+            write_out(out, b"0002")?;
+        }
+        Ok(failed || stop)
+    }
+
     fn stateless_connect(
         &mut self,
         service_name: &[u8],
@@ -946,23 +1060,7 @@ impl RemoteCurl {
         let mut service_url = self.base.clone();
         service_url.extend_from_slice(service_name);
         let parsed_service = url::parse(&service_url)?;
-        let mut headers = self.client.settings.extra_headers.clone();
-        let mut content_type = b"Content-Type: application/x-".to_vec();
-        content_type.extend_from_slice(service_name);
-        content_type.extend_from_slice(b"-request");
-        headers.push(content_type);
-        let mut accept = b"Accept: application/x-".to_vec();
-        accept.extend_from_slice(service_name);
-        accept.extend_from_slice(b"-result");
-        headers.push(accept);
-        if let Some(language) = self.client.accept_language.clone() {
-            headers.push(language);
-        }
-        if discovery.version.number() > 0 {
-            let mut header = b"Git-Protocol: version=".to_vec();
-            header.extend_from_slice(discovery.version.number().to_string().as_bytes());
-            headers.push(header);
-        }
+        let headers = self.rpc_headers(service_name, discovery.version);
         out.write_all(&discovery.body)
             .and_then(|()| out.flush())
             .map_err(|error| Error::fatal(format!("write failure on standard output: {}", crate::error::errno_text(&error))))?;
@@ -972,64 +1070,108 @@ impl RemoteCurl {
                 RequestRead::Eof => return Ok(true),
                 RequestRead::Flushed => {}
             }
-            let verbosity = self.options.verbosity;
-            let post = Request {
-                method: Method::Post,
-                url: parsed_service.clone(),
-                headers: headers.clone(),
-                body: &request,
-                initial: false,
-                update_base: false,
-                all_capabilities: false,
-                probe: false,
-                service: Some(service_name.to_vec()),
-                verbosity,
-            };
-            let mut check = PktCheck::default();
-            let mut any_written = false;
-            let mut failed = false;
-            let result = {
-                let mut sink = |chunk: &[u8]| -> Result<()> {
-                    if !chunk.is_empty() {
-                        any_written = true;
-                    }
-                    check.check(chunk)?;
-                    out.write_all(chunk).map_err(|error| {
-                        Error::fatal(format!("write failure on standard output: {}", crate::error::errno_text(&error)))
-                    })
-                };
-                self.client.execute(&post, &mut sink)
-            };
-            let mut stop = false;
-            match result {
-                Ok(response) if response.status == 200 => {
-                    if !any_written {
-                        failed = true;
-                    }
-                }
-                Ok(response) => {
-                    let line = format!("error: RPC failed; HTTP {}\n", response.status);
-                    let _ = std::io::stderr().write_all(line.as_bytes());
-                    failed = true;
-                    stop = true;
-                }
-                Err(error) => return Err(error),
-            }
-            if check.len_filled > 0 {
-                let line = format!("error: {} bytes of length header were received\n", check.len_filled);
-                let _ = std::io::stderr().write_all(line.as_bytes());
-                failed = true;
-            }
-            if check.remaining > 0 {
-                let line = format!("error: {} bytes of body are still expected\n", check.remaining);
-                let _ = std::io::stderr().write_all(line.as_bytes());
-                failed = true;
-            }
-            write_out(out, b"0002")?;
-            if failed || stop {
+            if self.post_rpc(&parsed_service, &headers, service_name, &request, true, true, out)? {
                 return Ok(true);
             }
         }
+    }
+
+    fn stateless_rpc(
+        &mut self,
+        service_name: &[u8],
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+    ) -> Result<bool> {
+        let discovery = self.discover_refs(service_name, service_name == b"git-receive-pack")?;
+        if !discovery.proto_git {
+            return Err(Error::unsupported(if service_name == b"git-receive-pack" {
+                "dumb HTTP push"
+            } else {
+                "dumb HTTP fetch"
+            }));
+        }
+        let mut service_url = self.base.clone();
+        service_url.extend_from_slice(service_name);
+        let parsed_service = url::parse(&service_url)?;
+        let headers = self.rpc_headers(service_name, discovery.version);
+        write_out(out, &discovery.body)?;
+        loop {
+            let Some(body) = read_outer_request(input)? else { return Ok(true) };
+            if self.post_rpc(&parsed_service, &headers, service_name, &body, false, false, out)? {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn start_git(&self, arguments: Vec<Vec<u8>>) -> Result<Running> {
+        let mut child_environment = self.environment.clone();
+        let program = crate::transport::git_program(&mut child_environment);
+        let mut words = vec![program];
+        for argument in arguments {
+            words.push(OsString::from_vec(argument));
+        }
+        let mut process = ChildProcess::new(&child_environment, words);
+        process.stdin = Stream::Pipe;
+        process.stdout = Stream::Pipe;
+        process.stderr = Stream::Inherit;
+        let notices = Notices::default();
+        process.start(&notices).map_err(|error| {
+            let _ = notices.write_to(&mut std::io::stderr().lock());
+            Error::fatal(format!("unable to run remote command: {}", crate::error::errno_text(&error)))
+        })
+    }
+
+    fn rpc_service(
+        &mut self,
+        service_name: &[u8],
+        discovery: &Discovery,
+        arguments: &[Vec<u8>],
+        preamble: &[u8],
+    ) -> Result<(bool, Vec<u8>)> {
+        let mut running = self.start_git(arguments.to_vec())?;
+        let Some(mut child_in) = running.stdin.take() else {
+            return Err(Error::fatal("unable to run remote command"));
+        };
+        let Some(child_out) = running.stdout.take() else {
+            return Err(Error::fatal("unable to run remote command"));
+        };
+        let mut initial = preamble.to_vec();
+        initial.extend_from_slice(&discovery.body);
+        if let Err(error) = child_in.write_all(&initial).and_then(|()| child_in.flush()) {
+            let _ = std::io::stderr().write_all(
+                format!("write failure on standard output: {}\n", crate::error::errno_text(&error)).as_bytes(),
+            );
+        }
+        let mut service_url = self.base.clone();
+        service_url.extend_from_slice(service_name);
+        let parsed_service = url::parse(&service_url)?;
+        let headers = self.rpc_headers(service_name, discovery.version);
+        let mut child_out = BufReader::new(child_out);
+        let mut err = false;
+        loop {
+            match read_outer_request(&mut child_out)? {
+                None => break,
+                Some(body) => {
+                    if self.post_rpc(&parsed_service, &headers, service_name, &body, false, false, &mut child_in)? {
+                        err = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = child_in.flush();
+        drop(child_in);
+        let mut result = Vec::new();
+        let read = child_out.read_to_end(&mut result);
+        drop(child_out);
+        if read.is_err() {
+            err = true;
+        }
+        let status = running.finish();
+        if status != 0 {
+            err = true;
+        }
+        Ok((err, result))
     }
 
     fn parse_get(&mut self, arg: &[u8], out: &mut dyn Write) -> Result<()> {
@@ -1104,8 +1246,11 @@ impl RemoteCurl {
         Ok(true)
     }
 
-    fn parse_fetch(&mut self, first: &[u8], input: &mut dyn BufRead) -> Result<()> {
+    fn parse_fetch(&mut self, first: &[u8], input: &mut dyn BufRead, out: &mut dyn Write) -> Result<u8> {
         let mut line = first.to_vec();
+        let hash = self.repository_hash;
+        let hex_len = hash.hex_len();
+        let mut refs: Vec<(Oid, Vec<u8>)> = Vec::new();
         loop {
             if !line.starts_with(b"fetch ") {
                 return Err(Error::fatal(message([
@@ -1114,53 +1259,236 @@ impl RemoteCurl {
                 ])));
             }
             let rest = &line[6..];
-            let hash = self.repository_hash;
-            let hex_len = hash.hex_len();
-            let valid = rest.get(..hex_len).and_then(|hex| Oid::from_hex(hash, hex)).is_some()
-                && (rest.len() == hex_len || rest[hex_len] == b' ');
-            if !valid {
+            let parsed = rest
+                .get(..hex_len)
+                .and_then(|hex| Oid::from_hex(hash, hex))
+                .filter(|_| rest.len() == hex_len || rest[hex_len] == b' ');
+            let Some(oid) = parsed else {
                 return Err(Error::fatal(message([
                     &"protocol error: expected sha/ref, got '" as _,
                     &rest as _,
                     &"'" as _,
                 ])));
-            }
-            let Some(next) = read_command_line(input)? else { return Ok(()) };
+            };
+            let name = if rest.len() > hex_len { rest[hex_len + 1..].to_vec() } else { Vec::new() };
+            refs.push((oid, name));
+            let Some(next) = read_command_line(input)? else { return Ok(0) };
             if next.is_empty() {
                 break;
             }
             line = next;
         }
         let discovery = self.discover_refs(b"git-upload-pack", false)?;
-        if discovery.proto_git {
-            Err(Error::unsupported("smart HTTP fetch: fetch-pack has no stateless RPC transport"))
-        } else {
-            Err(Error::unsupported("dumb HTTP fetch"))
+        if !discovery.proto_git {
+            return Err(Error::unsupported("dumb HTTP fetch"));
         }
+        let mut preamble = Vec::new();
+        for (oid, name) in &refs {
+            if name.is_empty() {
+                return Err(Error::fatal("cannot fetch by sha1 over smart http"));
+            }
+            let mut text = format!("{oid} ").into_bytes();
+            text.extend_from_slice(name);
+            text.push(b'\n');
+            pktline::write(&mut preamble, &text).map_err(|error| Error::fatal(error.message()))?;
+        }
+        pktline::write_flush(&mut preamble)
+            .map_err(|error| Error::fatal(format!("packet write failed: {error}")))?;
+        let mut arguments: Vec<Vec<u8>> = vec![
+            b"fetch-pack".to_vec(),
+            b"--stateless-rpc".to_vec(),
+            b"--stdin".to_vec(),
+            b"--lock-pack".to_vec(),
+        ];
+        let options = &self.options;
+        if options.followtags {
+            arguments.push(b"--include-tag".to_vec());
+        }
+        if options.thin {
+            arguments.push(b"--thin".to_vec());
+        }
+        if options.verbosity >= 3 {
+            arguments.push(b"-v".to_vec());
+            arguments.push(b"-v".to_vec());
+        }
+        if options.check_self_contained_and_connected {
+            arguments.push(b"--check-self-contained-and-connected".to_vec());
+        }
+        if options.cloning {
+            arguments.push(b"--cloning".to_vec());
+        }
+        if options.update_shallow {
+            arguments.push(b"--update-shallow".to_vec());
+        }
+        if !options.progress {
+            arguments.push(b"--no-progress".to_vec());
+        }
+        if options.depth > 0 {
+            arguments.push(format!("--depth={}", options.depth).into_bytes());
+        }
+        if let Some(since) = &options.deepen_since {
+            let mut argument = b"--shallow-since=".to_vec();
+            argument.extend_from_slice(since);
+            arguments.push(argument);
+        }
+        for name in &options.deepen_not {
+            let mut argument = b"--shallow-exclude=".to_vec();
+            argument.extend_from_slice(name);
+            arguments.push(argument);
+        }
+        if options.deepen_relative && options.depth > 0 {
+            arguments.push(b"--deepen-relative".to_vec());
+        }
+        if options.from_promisor {
+            arguments.push(b"--from-promisor".to_vec());
+        }
+        if options.refetch {
+            arguments.push(b"--refetch".to_vec());
+        }
+        if let Some(filter) = &options.filter {
+            let mut argument = b"--filter=".to_vec();
+            argument.extend_from_slice(filter);
+            arguments.push(argument);
+        }
+        arguments.push(self.base.clone());
+        let (failed, result) = self.rpc_service(b"git-upload-pack", &discovery, &arguments, &preamble)?;
+        if !result.is_empty() {
+            write_out(out, &result)?;
+        }
+        Ok(if failed { 128 } else { 0 })
     }
 
-    fn parse_push(&mut self, first: &[u8], input: &mut dyn BufRead) -> Result<()> {
+    fn parse_push(&mut self, first: &[u8], input: &mut dyn BufRead, out: &mut dyn Write) -> Result<u8> {
         let mut line = first.to_vec();
+        let mut specs: Vec<Vec<u8>> = Vec::new();
         loop {
-            if !line.starts_with(b"push ") {
+            let Some(arg) = line.strip_prefix(b"push ") else {
                 return Err(Error::fatal(message([
                     &"http transport does not support " as _,
                     &line as _,
                 ])));
-            }
-            let Some(next) = read_command_line(input)? else { return Ok(()) };
+            };
+            specs.push(arg.to_vec());
+            let Some(next) = read_command_line(input)? else { return Ok(0) };
             if next.is_empty() {
                 break;
             }
             line = next;
         }
-        Err(Error::unsupported("smart HTTP push: send-pack has no stateless RPC transport"))
+        let discovery = self.discover_refs(b"git-receive-pack", true)?;
+        if !discovery.proto_git {
+            return Err(Error::unsupported("dumb HTTP push"));
+        }
+        let mut preamble = Vec::new();
+        for spec in &specs {
+            let mut text = spec.clone();
+            text.push(b'\n');
+            pktline::write(&mut preamble, &text).map_err(|error| Error::fatal(error.message()))?;
+        }
+        pktline::write_flush(&mut preamble)
+            .map_err(|error| Error::fatal(format!("packet write failed: {error}")))?;
+        let options = &self.options;
+        let mut arguments: Vec<Vec<u8>> = vec![
+            b"send-pack".to_vec(),
+            b"--stateless-rpc".to_vec(),
+            b"--helper-status".to_vec(),
+        ];
+        if options.thin {
+            arguments.push(b"--thin".to_vec());
+        }
+        if options.dry_run {
+            arguments.push(b"--dry-run".to_vec());
+        }
+        match options.push_cert {
+            2 => arguments.push(b"--signed=yes".to_vec()),
+            1 => arguments.push(b"--signed=if-asked".to_vec()),
+            _ => {}
+        }
+        if options.atomic {
+            arguments.push(b"--atomic".to_vec());
+        }
+        if options.verbosity == 0 {
+            arguments.push(b"--quiet".to_vec());
+        } else if options.verbosity > 1 {
+            arguments.push(b"--verbose".to_vec());
+        }
+        for option in &options.push_options {
+            let mut argument = b"--push-option=".to_vec();
+            argument.extend_from_slice(option);
+            arguments.push(argument);
+        }
+        arguments.push(if options.progress { b"--progress".to_vec() } else { b"--no-progress".to_vec() });
+        for cas in &self.cas_options {
+            arguments.push(cas.clone());
+        }
+        arguments.push(self.base.clone());
+        if options.force_if_includes {
+            arguments.push(b"--force-if-includes".to_vec());
+        }
+        arguments.push(b"--stdin".to_vec());
+        let (failed, result) = self.rpc_service(b"git-receive-pack", &discovery, &arguments, &preamble)?;
+        if !result.is_empty() {
+            write_out(out, &result)?;
+        }
+        Ok(if failed { 128 } else { 0 })
     }
 }
 
 enum RequestRead {
     Eof,
     Flushed,
+}
+
+fn read_outer_request(input: &mut dyn BufRead) -> Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    let mut first = true;
+    loop {
+        let mut header = [0u8; 4];
+        let count = read_exact_or_eof(input, &mut header)?;
+        if count == 0 {
+            if first {
+                return Ok(None);
+            }
+            return Err(Error::fatal("the remote end hung up unexpectedly"));
+        }
+        if count != 4 {
+            return Err(Error::fatal("the remote end hung up unexpectedly"));
+        }
+        let length = std::str::from_utf8(&header)
+            .ok()
+            .and_then(|text| u32::from_str_radix(text, 16).ok())
+            .ok_or_else(|| {
+                Error::fatal(message([
+                    &"protocol error: bad line length character: " as _,
+                    &&header[..] as _,
+                ]))
+            })?;
+        match length {
+            0 => {
+                if first {
+                    return Ok(None);
+                }
+                return Ok(Some(body));
+            }
+            1 => {
+                if first {
+                    return Ok(None);
+                }
+                continue;
+            }
+            2 => return Err(Error::fatal("remote server sent unexpected response end packet")),
+            3 => return Err(Error::fatal("protocol error: bad line length 3")),
+            length => {
+                let mut payload = vec![0u8; length as usize - 4];
+                let got = read_exact_or_eof(input, &mut payload)?;
+                if got != payload.len() {
+                    return Err(Error::fatal("the remote end hung up unexpectedly"));
+                }
+                body.extend_from_slice(&payload);
+                first = false;
+            }
+        }
+    }
 }
 
 fn read_exact_or_eof(input: &mut dyn BufRead, buffer: &mut [u8]) -> Result<usize> {

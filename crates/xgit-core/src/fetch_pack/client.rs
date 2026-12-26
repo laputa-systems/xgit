@@ -59,6 +59,10 @@ fn feature_value<'a>(list: &'a [u8], feature: &[u8]) -> Option<&'a [u8]> {
 }
 
 impl Caps {
+    pub fn from_v2_lines(lines: Vec<Vec<u8>>) -> Self {
+        Self { v1: Vec::new(), v2: lines }
+    }
+
     pub fn supports(&self, feature: &[u8]) -> bool {
         feature_value(&self.v1, feature).is_some()
     }
@@ -252,6 +256,15 @@ fn send_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
     out.write_all(buffer).map_err(|error| Error::fatal(format!("unable to write to remote: {}", crate::error::errno_text(&error))))
 }
 
+fn send_outer_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
+    for chunk in buffer.chunks(pktline::MAX_DATA - 1) {
+        pktline::write(out, chunk).map_err(|error| Error::fatal(error.message()))?;
+    }
+    pktline::write_flush(out)
+        .map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))?;
+    out.flush().map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))
+}
+
 fn split_sections(line: &[u8]) -> Vec<&[u8]> {
     line.split(|&byte| byte == b' ').collect()
 }
@@ -277,6 +290,7 @@ pub fn get_remote_refs_v2<R: Read + Write>(
     reader: &mut pktline::Reader<R>,
     caps: &Caps,
     prefixes: Option<&[Vec<u8>]>,
+    stateless: bool,
     err: &mut dyn Write,
 ) -> Result<Vec<Ref>> {
     if !caps.v2_supports(b"ls-refs") {
@@ -375,6 +389,12 @@ pub fn get_remote_refs_v2<R: Read + Write>(
             }
             ReadStatus::Flush => break,
             _ => return Err(Error::fatal("expected flush after ref listing")),
+        }
+    }
+    if stateless {
+        match reader.read()? {
+            ReadStatus::ResponseEnd => {}
+            _ => return Err(Error::fatal("expected response end packet after ref listing")),
         }
     }
     Ok(refs)
@@ -760,6 +780,42 @@ fn next_flush(stateless_rpc: bool, count: i64) -> i64 {
 }
 
 impl Client<'_> {
+    fn send_negotiation_request<W: Write>(&self, out: &mut W, buffer: &[u8]) -> Result<()> {
+        if self.args.stateless_rpc {
+            send_outer_request(out, buffer)
+        } else {
+            send_request(out, buffer)
+        }
+    }
+
+    fn consume_shallow_list<R: Read>(&self, reader: &mut pktline::Reader<R>) -> Result<()> {
+        if !self.args.stateless_rpc || !self.deepen {
+            return Ok(());
+        }
+        loop {
+            match reader.read()? {
+                ReadStatus::Normal(line) => {
+                    if line.starts_with(b"shallow ") || line.starts_with(b"unshallow ") {
+                        continue;
+                    }
+                    return Err(Error::fatal("git fetch-pack: expected shallow list"));
+                }
+                ReadStatus::Flush => return Ok(()),
+                _ => return Err(Error::fatal("git fetch-pack: expected a flush packet after shallow list")),
+            }
+        }
+    }
+
+    fn check_stateless_delimiter<R: Read>(&self, reader: &mut pktline::Reader<R>) -> Result<()> {
+        if !self.args.stateless_rpc {
+            return Ok(());
+        }
+        match reader.read()? {
+            ReadStatus::ResponseEnd => Ok(()),
+            _ => Err(Error::fatal("git fetch-pack: expected response end packet")),
+        }
+    }
+
     pub fn fetch<R: Transport>(
         &mut self,
         reader: &mut pktline::Reader<R>,
@@ -920,6 +976,9 @@ impl Client<'_> {
             let outcome = self.find_common(&mut negotiator, reader, &remote_refs)?;
             if outcome < 0 && !self.args.keep_pack {
                 self.warning(b"no common commits");
+            }
+            if self.args.stateless_rpc {
+                write_flush_to(reader.input_mut())?;
             }
             self.setup_shallow_before_pack()?;
             self_contained = self.get_pack(reader, lockfiles)?;
@@ -1094,8 +1153,9 @@ impl Client<'_> {
         let supports_v0 = self.server_supports_filtering;
         self.send_filter(&mut request, supports_v0)?;
         push_flush(&mut request);
+        let mut state_len = if self.args.stateless_rpc { request.len() } else { 0 };
         if self.deepen {
-            send_request(reader.input_mut(), &request)?;
+            self.send_negotiation_request(reader.input_mut(), &request)?;
             while let ReadStatus::Normal(line) = reader.read()? {
                 {
                     {
@@ -1143,10 +1203,12 @@ impl Client<'_> {
                     }
                 }
             }
-        } else {
+        } else if !self.args.stateless_rpc {
             send_request(reader.input_mut(), &request)?;
         }
-        request.clear();
+        if !self.args.stateless_rpc {
+            request.clear();
+        }
         let trace_repo = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
         let fetch_pack_region = crate::trace2::Region::new("fetch-pack", "negotiation_v0_v1", trace_repo);
         crate::trace2::region_enter(&fetch_pack_region);
@@ -1185,16 +1247,17 @@ impl Client<'_> {
                 if trace_repo.is_some() {
                     crate::trace2::data_integer("negotiation_v0_v1", trace_repo, "haves_added", haves);
                     crate::trace2::data_integer("negotiation_v0_v1", trace_repo, "in_vain", in_vain);
-                    haves = 0;
                 }
+                haves = 0;
                 push_flush(&mut request);
-                send_request(reader.input_mut(), &request)?;
-                request.clear();
+                self.send_negotiation_request(reader.input_mut(), &request)?;
+                request.truncate(state_len);
                 flushes += 1;
-                flush_at = next_flush(false, count);
-                if count == INITIAL_FLUSH {
+                flush_at = next_flush(self.args.stateless_rpc, count);
+                if !self.args.stateless_rpc && count == INITIAL_FLUSH {
                     continue;
                 }
+                self.consume_shallow_list(reader)?;
                 loop {
                     let (ack, ack_oid) = get_ack(reader, self.hash)?;
                     if ack != Ack::Nak {
@@ -1220,8 +1283,15 @@ impl Client<'_> {
                             if self.odb.commit(&ack_oid).map_err(Error::from)?.is_none() {
                                 return Err(Error::fatal(format!("invalid commit {ack_oid}")));
                             }
-                            let _ = negotiator.ack(ack_oid)?;
-                            in_vain = 0;
+                            let was_common = negotiator.ack(ack_oid)?;
+                            if self.args.stateless_rpc && ack == Ack::Common && !was_common {
+                                push_line(&mut request, format!("have {ack_oid}").as_bytes());
+                                state_len = request.len();
+                                haves += 1;
+                                in_vain = 0;
+                            } else if !self.args.stateless_rpc || ack != Ack::Common {
+                                in_vain = 0;
+                            }
                             retval = 0;
                             got_continue = true;
                             if ack == Ack::Ready {
@@ -1247,7 +1317,7 @@ impl Client<'_> {
         }
         if !got_ready || !self.no_done {
             push_line(&mut request, b"done");
-            send_request(reader.input_mut(), &request)?;
+            self.send_negotiation_request(reader.input_mut(), &request)?;
         }
         self.verbose(b"done");
         if retval != 0 {
@@ -1255,6 +1325,9 @@ impl Client<'_> {
             flushes += 1;
         }
         request.clear();
+        if !got_ready || !self.no_done {
+            self.consume_shallow_list(reader)?;
+        }
         while flushes != 0 || self.multi_ack != 0 {
             let (ack, ack_oid) = get_ack(reader, self.hash)?;
             if ack != Ack::Nak {
@@ -1503,7 +1576,12 @@ impl Client<'_> {
                         ..crate::trace2::Region::new("negotiation_v2", "round", trace_repo)
                     };
                     crate::trace2::region_leave(&round);
-                    state = if received_ready { 3 } else { 1 };
+                    if received_ready {
+                        state = 3;
+                    } else {
+                        self.check_stateless_delimiter(reader)?;
+                        state = 1;
+                    }
                 }
                 3 => {
                     if negotiation_started {
@@ -1529,6 +1607,7 @@ impl Client<'_> {
                     process_section_header(reader, b"packfile", false)?;
                     reader.input_mut().half_close();
                     self_contained = self.get_pack(reader, lockfiles)?;
+                    self.check_stateless_delimiter(reader)?;
                     state = 4;
                 }
                 _ => break,
@@ -1884,6 +1963,12 @@ pub(super) fn negotiate_only<R: Transport>(
         }
         if received_ready {
             return Err(Error::fatal("unexpected 'ready' from remote"));
+        }
+        if reader.input_mut().stateless() {
+            match reader.read()? {
+                ReadStatus::ResponseEnd => {}
+                _ => return Err(Error::fatal("git fetch-pack: expected response end packet")),
+            }
         }
         if !restrict_commits.is_empty() && all_from_reachable(odb, &restrict_commits, acked)? {
             last_iteration = true;
