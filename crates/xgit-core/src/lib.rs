@@ -43,6 +43,7 @@ pub mod fetch_pack;
 pub mod fsck;
 pub mod fsck_object;
 pub mod gpg;
+pub mod http;
 pub mod grep;
 pub mod graph;
 pub mod help;

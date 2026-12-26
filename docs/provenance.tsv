@@ -573,3 +573,4 @@ crates/xgit-core/src/blame.rs	grit	blame.rs blame_ignore_revs.rs	MIT
 crates/xgit-core/src/blame/ignore.rs	git	builtin/blame.c oidset.c	GPL-2.0-only
 crates/xgit-core/src/blame/range.rs	git	line-range.c	GPL-2.0-only
 crates/xgit-core/src/blame/fuzzy.rs	git	blame.c	GPL-2.0-only
+crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
