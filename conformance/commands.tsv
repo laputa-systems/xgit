@@ -53,7 +53,7 @@ patch-id	E	required	diff-tree	patch-id	0
 apply	E	required	diff	apply	23	
 blame	E	required	diff,rev-list	blame	2	
 annotate	E	required	blame	-	0	alias of blame
-status	C	required	diff-index,ls-files	wt-status,untracked-cache,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/index/tests.rs,crates/xgit-cli/src/commands/update_index.rs	67	
+status	C	required	diff-index,ls-files	wt-status,untracked-cache,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/index/tests.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/ls_files.rs	67	
 commit	C	required	status,commit-tree,write-tree,hook	commit,trailer,editor	42	
 hook	B	required	config	hooks,run-command	3	
 reset	C	required	read-tree,diff-index	reset	18	
@@ -116,7 +116,7 @@ prune-packed	G	required	cat-file	-	1
 prune	G	required	rev-list,prune-packed	reachable	1	
 gc	G	required	repack,prune,reflog,commit-graph,pack-refs	gc	6	
 maintenance	G	required	gc	maintenance	0	
-commit-graph	G	required	rev-list	commit-graph,bloom	0	
+commit-graph	G	required	rev-list	commit-graph,bloom,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-cli/src/commands/rev_parse.rs	0	
 multi-pack-index	G	required	pack-objects	midx,bitmap	0	
 backfill	G	required	fetch	promisor	0	partial clone, used by the fleet
 fsck	A	required	rev-list,index-pack	fsck	4	
