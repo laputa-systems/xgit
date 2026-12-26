@@ -539,9 +539,6 @@ pub fn run(
     let write_commit_graph = args.write_commit_graph.unwrap_or(false)
         || (args.write_commit_graph.is_none()
             && config.get("fetch.writecommitgraph").map(crate::config::Entry::flag).transpose()?.unwrap_or(false));
-    if write_commit_graph {
-        return Err(Error::unsupported("fetch.writeCommitGraph"));
-    }
 
     let mut filter = match &args.filter {
         Some(spec) => Filter::parse(spec)?,
@@ -680,6 +677,7 @@ pub fn run(
 
     let result: i32;
     let mut updated_tips: HashSet<Oid> = HashSet::new();
+    let mut graph_write_mode = GraphWriteMode::Reachable;
     let recurse_after = settings.recurse_submodules != RecurseSubmodules::Off;
     if let Some(mut selected) = remote {
         let filter = fetch_one_setup_partial(environment, repository, &selected, &filter, args.no_filter)?;
@@ -717,6 +715,17 @@ pub fn run(
             Some(RepositoryId::of(repository)),
         ));
         result = outcome? as i32;
+        let mut object_dirs = vec![odb.directory().0.to_owned()];
+        object_dirs.extend(odb.alternates());
+        if crate::commit_graph::prepare_commit_graph(repository, environment, &refs, refs.notices(), &object_dirs)?
+            .is_some()
+        {
+            graph_write_mode = if updated_tips.is_empty() {
+                GraphWriteMode::Skip
+            } else {
+                GraphWriteMode::Tips
+            };
+        }
         let _ = recurse_after;
     } else {
         if filter != Filter::None {
@@ -763,7 +772,83 @@ pub fn run(
         ));
         result = outcome? as i32;
     }
+    if write_commit_graph && graph_write_mode != GraphWriteMode::Skip {
+        write_commit_graph_after_fetch(
+            environment,
+            repository,
+            directory,
+            &refs,
+            &odb,
+            graph_write_mode,
+            &updated_tips,
+            err,
+        )?;
+    }
     Ok(result as u8)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphWriteMode {
+    Reachable,
+    Tips,
+    Skip,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_commit_graph_after_fetch(
+    environment: &Environment,
+    repository: &Repository,
+    directory: &Path,
+    refs: &Refs,
+    odb: &Odb,
+    mode: GraphWriteMode,
+    updated_tips: &HashSet<Oid>,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let mut object_dirs = vec![odb.directory().0.to_owned()];
+    object_dirs.extend(odb.alternates());
+    let Some(dir) = crate::commit_graph::find_object_dir(&object_dirs, None, directory) else {
+        return Ok(());
+    };
+    let mut options = crate::commit_graph::WriteOptions {
+        split: true,
+        ..crate::commit_graph::WriteOptions::default()
+    };
+    let mut input: Vec<u8> = Vec::new();
+    match mode {
+        GraphWriteMode::Tips => {
+            options.stdin_commits = true;
+            for oid in updated_tips {
+                input.extend_from_slice(oid.to_string().as_bytes());
+                input.push(b'\n');
+            }
+        }
+        _ => options.reachable = true,
+    }
+    trace2::region_enter(&Region::new(
+        "fetch",
+        "write-commit-graph",
+        Some(RepositoryId::of(repository)),
+    ));
+    let result = crate::commit_graph::write(
+        repository,
+        environment,
+        refs,
+        odb,
+        refs.notices(),
+        &object_dirs,
+        &dir,
+        &options,
+        &input,
+        err,
+    );
+    trace2::region_leave(&Region::new(
+        "fetch",
+        "write-commit-graph",
+        Some(RepositoryId::of(repository)),
+    ));
+    let _ = result?;
+    Ok(())
 }
 
 fn transport_remote(remote: &remote::Remote) -> Result<TransportRemote> {
