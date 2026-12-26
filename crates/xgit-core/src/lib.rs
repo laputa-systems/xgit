@@ -21,6 +21,7 @@ pub mod credential;
 pub mod date;
 pub mod describe;
 pub mod diff;
+pub mod diff_lib;
 pub mod diffcore;
 pub mod dir;
 pub mod durability;
