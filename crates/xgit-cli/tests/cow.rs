@@ -314,15 +314,14 @@ fn incompressible(length: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn index_version(worktree: &Path) -> u32 {
+fn gitdir(worktree: &Path) -> PathBuf {
     let text = fs::read_to_string(worktree.join(".git")).unwrap();
     let gitdir = text.trim().strip_prefix("gitdir: ").unwrap();
-    let gitdir = if Path::new(gitdir).is_absolute() {
-        PathBuf::from(gitdir)
-    } else {
-        worktree.join(gitdir)
-    };
-    let header = fs::read(gitdir.join("index")).unwrap();
+    if Path::new(gitdir).is_absolute() { PathBuf::from(gitdir) } else { worktree.join(gitdir) }
+}
+
+fn index_version(worktree: &Path) -> u32 {
+    let header = fs::read(gitdir(worktree).join("index")).unwrap();
     assert_eq!(&header[..4], b"DIRC");
     u32::from_be_bytes([header[4], header[5], header[6], header[7]])
 }
@@ -419,7 +418,13 @@ fn cow_worktree_lifecycle_is_native_and_verified() {
     if supported {
         assert_eq!(index_version(&wt1), 4);
     }
+    let index_before_status = fs::read(gitdir(&wt1).join("index")).unwrap();
     assert_eq!(repo.ok_in(&wt1, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read(gitdir(&wt1).join("index")).unwrap(),
+        index_before_status,
+        "clean status rewrote the CoW stat cache"
+    );
 
     for name in ["clean/plain", "mixed/shared", "large", "crlf"] {
         let source = fs::symlink_metadata(repo.file(name)).unwrap();
