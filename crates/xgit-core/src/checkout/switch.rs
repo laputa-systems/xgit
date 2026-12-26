@@ -105,6 +105,7 @@ fn parse_remote_branch(
     session: &mut Session<'_, '_>,
     arg: &[u8],
     could_be_checkout_paths: bool,
+    command: &str,
 ) -> Result<RemoteBranch> {
     let result = tracking::unique_tracking_name(session, arg, true)?;
     if result.dst_ref.is_some() && could_be_checkout_paths {
@@ -115,7 +116,7 @@ fn parse_remote_branch(
         ])));
     }
     if result.dst_ref.is_none() && result.matches > 1 {
-        session.advice(Topic::CheckoutAmbiguousRemoteBranchName, &ambiguous_remotes_advice(arg, &result.remote_names));
+        session.advice(Topic::CheckoutAmbiguousRemoteBranchName, &ambiguous_remotes_advice(arg, &result.remote_names, command));
         return Err(Error::Fatal(super::cat(&[
             b"'",
             arg,
@@ -127,7 +128,7 @@ fn parse_remote_branch(
     Ok(RemoteBranch { remote: result.dst_ref, oid: result.oid })
 }
 
-fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>]) -> Vec<u8> {
+fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>], command: &str) -> Vec<u8> {
     let mut text = b"Branch name '".to_vec();
     text.extend_from_slice(branch);
     text.extend_from_slice(b"' appears in multiple remotes:\n");
@@ -137,8 +138,10 @@ fn ambiguous_remotes_advice(branch: &[u8], remotes: &[Vec<u8>]) -> Vec<u8> {
         text.push(b'\n');
     }
     text.extend_from_slice(
-        b"If you meant to check out a remote tracking branch on <remote>,\nyou can do so by fully qualifying the name with the --track option:\n\n    git checkout --track <remote>/",
+        b"If you meant to check out a remote tracking branch on <remote>,\nyou can do so by fully qualifying the name with the --track option:\n\n    git ",
     );
+    text.extend_from_slice(command.as_bytes());
+    text.extend_from_slice(b" --track <remote>/");
     text.extend_from_slice(branch);
     text.extend_from_slice(
         b"\n\nIf you'd like to always have checkouts of an ambiguous name prefer\none remote, e.g. the 'origin' remote, consider setting\ncheckout.defaultRemote=origin in your config.",
@@ -270,7 +273,8 @@ pub fn parse_branchname_arg(
         }
         let mut remote = None;
         if recover_with_dwim {
-            let found = parse_remote_branch(session, &arg, could_be_checkout_paths)?;
+            let command = if options.accept_pathspec { "checkout" } else { "switch" };
+            let found = parse_remote_branch(session, &arg, could_be_checkout_paths, command)?;
             if let Some(dst) = found.remote {
                 options.new_branch = Some(arg.clone());
                 arg = dst;
