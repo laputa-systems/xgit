@@ -4,7 +4,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, Write as _};
+use std::io::BufRead;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::attributes::{Attributes, Sources};
@@ -35,7 +35,6 @@ struct FilePatch {
     path: Vec<u8>,
     header: Vec<u8>,
     hunks: Vec<Hunk>,
-    deleted: bool,
     added: bool,
 }
 
@@ -70,10 +69,10 @@ fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize, usize, usize)> {
 
 fn quoted_path(text: &[u8]) -> Vec<u8> {
     let line = text.strip_suffix(b"\n").unwrap_or(text);
-    if line.first() == Some(&b'"') {
-        if let Some((unquoted, _)) = crate::quote::unquote_c_style(line) {
-            return unquoted;
-        }
+    if line.first() == Some(&b'"')
+        && let Some((unquoted, _)) = crate::quote::unquote_c_style(line)
+    {
+        return unquoted;
     }
     line.to_vec()
 }
@@ -95,7 +94,6 @@ fn parse_patch(data: &[u8]) -> Vec<FilePatch> {
         let block = &lines[start..at];
         let mut path: Option<Vec<u8>> = None;
         let mut old_path: Option<Vec<u8>> = None;
-        let mut deleted = false;
         let mut added = false;
         let mut header_end = block.len();
         let mut hunks: Vec<Hunk> = Vec::new();
@@ -146,7 +144,6 @@ fn parse_patch(data: &[u8]) -> Vec<FilePatch> {
             }
             if let Some(rest) = line.strip_prefix(b"+++ ") {
                 if rest.starts_with(b"/dev/null") {
-                    deleted = true;
                 } else if let Some(rest) = rest.strip_prefix(b"b/") {
                     path = Some(quoted_path(rest));
                 } else {
@@ -160,8 +157,6 @@ fn parse_patch(data: &[u8]) -> Vec<FilePatch> {
                 } else {
                     old_path = Some(quoted_path(rest));
                 }
-            } else if line.starts_with(b"deleted file mode") {
-                deleted = true;
             } else if line.starts_with(b"new file mode") {
                 added = true;
             }
@@ -170,7 +165,7 @@ fn parse_patch(data: &[u8]) -> Vec<FilePatch> {
         let header: Vec<u8> = block[..header_end].concat();
         let path = path.or(old_path).unwrap_or_default();
         if !path.is_empty() {
-            files.push(FilePatch { path, header, hunks, deleted, added });
+            files.push(FilePatch { path, header, hunks, added });
         }
     }
     files
@@ -239,8 +234,7 @@ fn read_answer(input: &mut dyn BufRead) -> Option<u8> {
     if read == 0 {
         return None;
     }
-    let trimmed = line.iter().copied().find(|&byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
-    trimmed
+    line.iter().copied().find(|&byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 fn write_blob(session: &Session<'_, '_>, oid: &Oid) -> Result<Option<Vec<u8>>> {
@@ -445,9 +439,9 @@ pub fn checkout_patch(session: &mut Session<'_, '_>, options: &mut Options, _inf
                         break;
                     }
                     b'a' | b'A' => {
-                        for slot in index_in_file..file.hunks.len() {
-                            if !selected[slot] {
-                                selected[slot] = true;
+                        for flag in &mut selected[index_in_file..] {
+                            if !*flag {
+                                *flag = true;
                                 selected_count += 1;
                                 remaining -= 1;
                             }
@@ -523,12 +517,13 @@ pub fn checkout_patch(session: &mut Session<'_, '_>, options: &mut Options, _inf
                 } else {
                     super::paths::write_worktree(session, &file.path, &new_content, mode)?;
                 }
-                if apply_index && source_tree.is_some() && index_changed {
-                    if let Ok(meta) = worktree.lstat(&file.path)
-                        && let Some(entry) = index.find(&file.path, Stage::Merged)?.cloned()
-                    {
-                        index.record_written(&entry, &meta, &settings);
-                    }
+                if apply_index
+                    && source_tree.is_some()
+                    && index_changed
+                    && let Ok(meta) = worktree.lstat(&file.path)
+                    && let Some(entry) = index.find(&file.path, Stage::Merged)?.cloned()
+                {
+                    index.record_written(&entry, &meta, &settings);
                 }
             } else {
                 let _ = session.err.write_all(b"error: patch does not apply\n");

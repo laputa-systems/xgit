@@ -397,7 +397,10 @@ fn reset_tree(
         recurse_submodules: false,
         ..UnpackOptions::default()
     };
-    match unpack_trees(session.repository, session.environment, session.odb, index, &[tree], &unpack_options, settings) {
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+    let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let repository = shadow.as_ref().unwrap_or(session.repository);
+    match unpack_trees(repository, session.environment, session.odb, index, &[tree], &unpack_options, settings) {
         Ok(()) => Ok(true),
         Err(Error::Status(128)) => Ok(false),
         Err(error) => Err(error),
@@ -476,6 +479,7 @@ fn merge_working_tree(
     let _ = recurse_submodules(session, options)?;
     let old_entries = index.entries().to_vec();
     if options.discard_changes {
+        super::submodule::remove_before_switch(session, options, &old_entries, new_tree)?;
         let ok = reset_tree(session, options, &mut index, new_tree, true, &settings)?;
         if !ok {
             drop(lock);
@@ -504,6 +508,7 @@ fn merge_working_tree(
             empty_tree(session)?
         };
         let initial_checkout = index.entries().is_empty() && index.version() == 0;
+        super::submodule::remove_before_switch(session, options, &old_entries, new_tree)?;
         let unpack_options = UnpackOptions {
             merge: true,
             update: true,
@@ -516,8 +521,11 @@ fn merge_working_tree(
             recurse_submodules: false,
             ..UnpackOptions::default()
         };
+        let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+        let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+        let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
         match unpack_trees(
-            session.repository,
+            unpack_repository,
             session.environment,
             session.odb,
             &mut index,
@@ -527,21 +535,22 @@ fn merge_working_tree(
         ) {
             Ok(()) => {}
             Err(Error::Status(128)) => {
-                if options.merge_enabled() && !options.discard_changes {
-                    if let (Some(old_commit), Some(new_commit)) = (old.commit, new.commit) {
-                        return merge_local_changes(
-                            session,
-                            options,
-                            index,
-                            lock,
-                            &policy,
-                            &settings,
-                            old_tree,
-                            new_tree,
-                            old_commit,
-                            new_commit,
-                        );
-                    }
+                if options.merge_enabled()
+                    && !options.discard_changes
+                    && let (Some(old_commit), Some(new_commit)) = (old.commit, new.commit)
+                {
+                    return merge_local_changes(
+                        session,
+                        options,
+                        index,
+                        lock,
+                        &policy,
+                        &settings,
+                        old_tree,
+                        new_tree,
+                        old_commit,
+                        new_commit,
+                    );
                 }
                 return Ok(None);
             }
@@ -656,8 +665,11 @@ fn merge_local_changes(
     } else {
         new_tree
     };
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+    let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
     unpack_trees(
-        session.repository,
+        unpack_repository,
         session.environment,
         session.odb,
         &mut index,
@@ -853,11 +865,9 @@ fn orphan_commits(session: &Session<'_, '_>, old: Oid, new: Option<Oid>) -> Resu
         }
         Ok(())
     };
-    for reference in session.refs.list_all(b"refs/")? {
-        if let Ok(reference) = reference {
-            if let Ok(Some(oid)) = session.names().peel_to_commit(&reference.oid) {
-                reach(oid, &mut allowed)?;
-            }
+    for reference in session.refs.list_all(b"refs/")?.into_iter().flatten() {
+        if let Ok(Some(oid)) = session.names().peel_to_commit(&reference.oid) {
+            reach(oid, &mut allowed)?;
         }
     }
     if let Some(new) = new {
@@ -976,20 +986,21 @@ fn update_refs_for_switch(
     if let Some(new_branch) = options.new_branch.clone() {
         if let Some(orphan) = options.new_orphan_branch.clone() {
             let refname = [b"refs/heads/".as_slice(), &orphan].concat();
-            if new_log && !autocreates_reflog(session, &refname)? {
-                if let Err(error) = session.refs.create_reflog(&refname, &context) {
-                    let text = match error {
-                        Error::Fatal(text) | Error::Failed { message: text, .. } | Error::Unsupported(text) => text,
-                        other => format!("status {}", other.status()).into_bytes(),
-                    };
-                    let mut line = b"Can not do reflog for '".to_vec();
-                    line.extend_from_slice(&orphan);
-                    line.extend_from_slice(b"': ");
-                    line.extend_from_slice(&text);
-                    line.push(b'\n');
-                    session.write_err(&line);
-                    return Ok(());
-                }
+            if new_log
+                && !autocreates_reflog(session, &refname)?
+                && let Err(error) = session.refs.create_reflog(&refname, &context)
+            {
+                let text = match error {
+                    Error::Fatal(text) | Error::Failed { message: text, .. } | Error::Unsupported(text) => text,
+                    other => format!("status {}", other.status()).into_bytes(),
+                };
+                let mut line = b"Can not do reflog for '".to_vec();
+                line.extend_from_slice(&orphan);
+                line.extend_from_slice(b"': ");
+                line.extend_from_slice(&text);
+                line.push(b'\n');
+                session.write_err(&line);
+                return Ok(());
             }
         } else {
             let start_name = new.name.clone().unwrap_or_default();

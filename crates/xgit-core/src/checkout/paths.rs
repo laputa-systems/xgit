@@ -23,6 +23,8 @@ use crate::{Error, Result};
 use super::switch::BranchInfo;
 use super::{Options, Session, post_checkout_hook};
 
+type PathLists = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
 struct Marks {
     /// Index positions, in index order, with the flags each entry has.
     selected: Vec<Selected>,
@@ -118,25 +120,14 @@ fn collect_marks(
             continue;
         }
         let updated = update.contains(&entry.path);
-        let mut matched = false;
-        let mut remove = false;
-        if overlay {
-            if has_source && !updated {
-                continue;
-            }
-            matched = options
-                .pathspec
-                .match_pathspec(&entry.path, 0, Some(&mut seen), entry.mode.is_directory())
-                .is_matched();
-        } else {
-            matched = options
-                .pathspec
-                .match_pathspec(&entry.path, 0, Some(&mut seen), entry.mode.is_directory())
-                .is_matched();
-            if matched && has_source && !updated {
-                remove = true;
-            }
+        if overlay && has_source && !updated {
+            continue;
         }
+        let matched = options
+            .pathspec
+            .match_pathspec(&entry.path, 0, Some(&mut seen), entry.mode.is_directory())
+            .is_matched();
+        let remove = !overlay && matched && has_source && !updated;
         if matched {
             marks.selected.push(Selected {
                 position,
@@ -191,10 +182,8 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
     if options.checkout_worktree == 0 && options.from_treeish.is_none() {
         return Err(Error::fatal("'--worktree' must be used when '--source' is not specified"));
     }
-    if options.merge_enabled() || options.writeout_stage != 0 {
-        if options.source_tree.is_some() {
-            return Err(Error::fatal("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree"));
-        }
+    if (options.merge_enabled() || options.writeout_stage != 0) && options.source_tree.is_some() {
+        return Err(Error::fatal("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree"));
     }
     if options.patch_mode {
         return super::patch::checkout_patch(session, options, info);
@@ -395,8 +384,11 @@ fn checkout_worktree(
     index: &mut Index,
     marks: &Marks,
     info: &BranchInfo,
-) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
-    let mut state = Checkout::new(session.repository, session.environment, session.odb)?;
+) -> Result<PathLists> {
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+    let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let checkout_repository = shadow.as_ref().unwrap_or(session.repository);
+    let mut state = Checkout::new(checkout_repository, session.environment, session.odb)?;
     state.force = true;
     state.refresh_cache = true;
     let worktree = Worktree::open(session.repository, session.environment, session.odb)?;

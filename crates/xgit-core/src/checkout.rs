@@ -11,7 +11,6 @@ mod switch;
 mod tracking;
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -29,7 +28,7 @@ use crate::oid::Oid;
 use crate::pathspec::{Global, Magic, ParseFlags, ParseOptions, Pathspec};
 use crate::refs::Refs;
 use crate::reffilter::Workspace;
-use crate::repository::Repository;
+use crate::repository::{Discovery, Repository};
 use crate::{Error, Result};
 
 pub use paths::checkout_paths;
@@ -278,7 +277,29 @@ impl Session<'_, '_> {
     }
 }
 
+/// A copy of the repository whose configuration reports `submodule.recurse=false`.
+///
+/// The shared checkout entry writer refuses gitlinks while that setting is on, since
+/// commands without submodule support cannot update them. This module does update them,
+/// so it unpacks with this view while the caller's own decision keeps the real value.
+pub(crate) fn without_submodule_recurse(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+) -> Result<Option<Repository>> {
+    if !repository.config.flag("submodule.recurse")?.unwrap_or(false) {
+        return Ok(None);
+    }
+    let mut shadow_environment = environment.clone();
+    shadow_environment.push_config(b"submodule.recurse", Some(b"false"));
+    match Repository::discover(&shadow_environment, directory)? {
+        Discovery::Found(found) => Ok(Some(found)),
+        Discovery::NotFound(_) => Ok(None),
+    }
+}
+
 /// Runs `git checkout`. `arguments` are the words left after option parsing, including `--`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     workspace: &Workspace<'_>,
     index_path: &Path,
@@ -292,10 +313,10 @@ pub fn run(
     let repository = workspace.repository;
     let advice = Advice::load(workspace.environment, &repository.config)?;
     let _ = advice;
-    if !options.guess_given {
-        if let Some(value) = repository.config.flag("checkout.guess")? {
-            options.dwim_new_local_branch = value;
-        }
+    if !options.guess_given
+        && let Some(value) = repository.config.flag("checkout.guess")?
+    {
+        options.dwim_new_local_branch = value;
     }
     let mut session = Session {
         workspace,

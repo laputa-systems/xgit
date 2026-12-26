@@ -32,7 +32,6 @@ struct Ctx<'a> {
     odb: &'a Odb,
     index_path: &'a Path,
     work_tree: &'a Path,
-    prefix: &'a [u8],
 }
 
 fn split_key<'a>(key: &'a [u8], section: &[u8]) -> Option<(Option<&'a [u8]>, &'a [u8])> {
@@ -260,6 +259,25 @@ fn open_submodule(
     Ok(Some((repository, environment, index_path)))
 }
 
+struct Chdir {
+    previous: PathBuf,
+}
+
+impl Chdir {
+    fn enter(path: &Path) -> Result<Self> {
+        let previous = std::env::current_dir()
+            .map_err(|error| Error::io("unable to get current directory", path, &error))?;
+        std::env::set_current_dir(path).map_err(|error| Error::io("cannot change to", path, &error))?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for Chdir {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
 fn empty_tree(odb: &Odb) -> Result<Oid> {
     crate::object::hash_object(odb.hash(), ObjectKind::Tree, b"")
 }
@@ -279,6 +297,182 @@ fn commit_tree(odb: &Odb, oid: &Oid, path: &[u8]) -> Result<Oid> {
     Ok(commit.tree)
 }
 
+fn gitlinks_of(entries: &[crate::index::Entry]) -> BTreeMap<Vec<u8>, Oid> {
+    let mut map: BTreeMap<Vec<u8>, Oid> = BTreeMap::new();
+    for entry in entries {
+        if entry.stage == crate::index::Stage::Merged && entry.mode == Mode::GITLINK {
+            map.insert(entry.path.clone(), entry.oid);
+        }
+    }
+    map
+}
+
+pub(super) struct TreeGitlinks {
+    pub links: BTreeMap<Vec<u8>, Oid>,
+    pub non_dir_paths: std::collections::BTreeSet<Vec<u8>>,
+}
+
+fn tree_gitlinks(odb: &Odb, tree_oid: Oid) -> Result<TreeGitlinks> {
+    let mut info = TreeGitlinks {
+        links: BTreeMap::new(),
+        non_dir_paths: std::collections::BTreeSet::new(),
+    };
+    let pathspec = Pathspec::default();
+    let mut visit = |entry: &crate::tree::Entry<'_>, _base: &[u8], path: &[u8]| -> Result<crate::tree::Visit> {
+        if entry.mode == Mode::DIRECTORY {
+            return Ok(crate::tree::Visit::Recurse);
+        }
+        info.non_dir_paths.insert(path.to_vec());
+        if entry.mode == Mode::GITLINK {
+            info.links.insert(path.to_vec(), entry.oid);
+        }
+        Ok(crate::tree::Visit::Skip)
+    };
+    crate::tree::read_tree(odb, &tree_oid, &pathspec, i64::MAX, &mut visit)?;
+    Ok(info)
+}
+
+fn remove_gitlinks(ctx: &Ctx<'_>, old_entries: &[crate::index::Entry], new_tree: Oid) -> Result<()> {
+    let info = tree_gitlinks(ctx.odb, new_tree)?;
+    let old_map = gitlinks_of(old_entries);
+    for path in old_map.keys() {
+        if info.links.contains_key(path) || info.non_dir_paths.contains(path) {
+            continue;
+        }
+        let full = ctx.work_tree.join(OsStr::from_bytes(path));
+        if !has_git(&full) {
+            continue;
+        }
+        let name = submodule_name(ctx, path);
+        if !is_active(ctx, &name, path)? {
+            continue;
+        }
+        remove_submodule_worktree(ctx, path, &name)?;
+    }
+    Ok(())
+}
+
+fn recurse_enabled(session: &Session<'_, '_>, options: &Options) -> Result<bool> {
+    match &options.recurse_submodules {
+        Some(Some(value)) => match value.as_slice() {
+            b"checkout" | b"true" => Ok(true),
+            b"on-demand" | b"no" | b"false" => Ok(false),
+            other => match crate::config::parse_bool(other) {
+                Some(value) => Ok(value),
+                None => Err(Error::fatal(super::cat(&[
+                    b"bad --recurse-submodules argument: ",
+                    other,
+                ]))),
+            },
+        },
+        Some(None) => Ok(true),
+        None => Ok(session.repository.config.flag("submodule.recurse")?.unwrap_or(false)),
+    }
+}
+
+/// Upstream `submodule_move_head(path, super_prefix, "HEAD", NULL, ...)`: clears the
+/// submodule worktree and index, removes its gitfile/directory and unsets core.worktree.
+fn remove_submodule_worktree(ctx: &Ctx<'_>, path: &[u8], name: &[u8]) -> Result<()> {
+    let work = ctx.work_tree.join(OsStr::from_bytes(path));
+    let gitdir = match ensure_gitdir(ctx, path, name)? {
+        Some(gitdir) => gitdir,
+        None => {
+            let _ = fs::remove_file(work.join(".git"));
+            let _ = fs::remove_dir(&work);
+            return Ok(());
+        }
+    };
+    if work.is_dir()
+        && let Some((repository, environment, index_path)) = open_submodule(ctx, &gitdir, &work)?
+    {
+            let work_tree = repository.work_tree.clone().unwrap_or_else(|| work.clone());
+            let _chdir = Chdir::enter(&work_tree)?;
+            let workspace = Workspace::open(&repository, &environment, &work_tree)?;
+            let sub_index_path = index_path;
+            let sub_ctx = Ctx {
+                repository: &repository,
+                environment: &environment,
+                refs: workspace.refs(),
+                odb: workspace.odb(),
+                index_path: &sub_index_path,
+                work_tree: &work_tree,
+            };
+            let policy = WritePolicy::load(
+                sub_ctx.repository,
+                sub_ctx.environment,
+                OsStr::new(""),
+                sub_ctx.odb.notices(),
+            )?;
+            let lock = Lock::acquire(sub_ctx.index_path, policy.lock_options())?;
+            let mut index = Index::read_with_sparsity(
+                sub_ctx.repository,
+                sub_ctx.environment,
+                sub_ctx.odb,
+                sub_ctx.index_path,
+                crate::index::FullIndex::NotRequired,
+            )?;
+            policy.prepare(&mut index)?;
+            let old_sub_entries = index.entries().to_vec();
+            let settings = Settings::from_config(&sub_ctx.repository.config)?;
+            let tree = empty_tree(sub_ctx.odb)?;
+            remove_gitlinks(&sub_ctx, &old_sub_entries, tree)?;
+            let unpack_options = UnpackOptions {
+                merge: true,
+                update: true,
+                preserve_ignored: false,
+                reset: Reset::OverwriteUntracked,
+                kind: Merge::OneWay,
+                head_idx: 1,
+                quiet: true,
+                skip_unmerged: false,
+                ..UnpackOptions::default()
+            };
+            let shadow = super::without_submodule_recurse(sub_ctx.repository, sub_ctx.environment, &work_tree)?;
+            let unpack_repository = shadow.as_ref().unwrap_or(sub_ctx.repository);
+            unpack_trees(
+                unpack_repository,
+                sub_ctx.environment,
+                sub_ctx.odb,
+                &mut index,
+                &[tree],
+                &unpack_options,
+                &settings,
+            )?;
+            update_submodules(&sub_ctx, &old_sub_entries, index.entries(), true, true)?;
+            let worktree = Worktree::open(sub_ctx.repository, sub_ctx.environment, sub_ctx.odb)?;
+            index.write(lock, &policy, &worktree, sub_ctx.odb.notices(), || {
+                Error::failed(super::cat(&[b"could not reset submodule index of '", path, b"'"]))
+            })?;
+    }
+    let _ = fs::remove_file(work.join(".git"));
+    let _ = fs::remove_dir(&work);
+    set_core_worktree(ctx, &gitdir, None);
+    Ok(())
+}
+
+/// Called before the superproject index and worktree are updated, for gitlinks that
+/// disappear in the target tree without a non-directory entry taking their place.
+pub(super) fn remove_before_switch(
+    session: &mut Session<'_, '_>,
+    options: &Options,
+    old_entries: &[crate::index::Entry],
+    new_tree: Oid,
+) -> Result<()> {
+    if !recurse_enabled(session, options)? {
+        return Ok(());
+    }
+    let Some(work_tree) = session.repository.work_tree.clone() else { return Ok(()) };
+    let ctx = Ctx {
+        repository: session.repository,
+        environment: session.environment,
+        refs: session.refs,
+        odb: session.odb,
+        index_path: session.index_path,
+        work_tree: &work_tree,
+    };
+    remove_gitlinks(&ctx, old_entries, new_tree)
+}
+
 fn update_submodules(
     ctx: &Ctx<'_>,
     old_entries: &[crate::index::Entry],
@@ -289,192 +483,102 @@ fn update_submodules(
     if !recurse {
         return Ok(());
     }
-    let gitlinks = |entries: &[crate::index::Entry]| {
-        let mut map: BTreeMap<Vec<u8>, Oid> = BTreeMap::new();
-        for entry in entries {
-            if entry.stage == crate::index::Stage::Merged && entry.mode == Mode::GITLINK {
-                map.insert(entry.path.clone(), entry.oid);
-            }
-        }
-        map
-    };
-    let old_map = gitlinks(old_entries);
-    let new_map = gitlinks(new_entries);
-    let mut paths: Vec<Vec<u8>> = old_map.keys().chain(new_map.keys()).cloned().collect();
-    paths.sort();
-    paths.dedup();
-    for path in paths {
-        let old_oid = old_map.get(&path).copied();
-        let new_oid = new_map.get(&path).copied();
-        if old_oid == new_oid && !(force && new_oid.is_some()) {
+    let old_map = gitlinks_of(old_entries);
+    let new_map = gitlinks_of(new_entries);
+    for (path, oid) in &new_map {
+        let old_oid = old_map.get(path).copied();
+        if old_oid == Some(*oid) && !force {
             continue;
         }
-        let name = submodule_name(ctx, &path);
-        if !is_active(ctx, &name, &path)? {
+        let oid = *oid;
+        let name = submodule_name(ctx, path);
+        if !is_active(ctx, &name, path)? {
             continue;
         }
-        let work = ctx.work_tree.join(OsStr::from_bytes(&path));
-        match new_oid {
-            Some(oid) => {
-                let was_populated = has_git(&work);
-                let gitdir = match ensure_gitdir(ctx, &path, &name)? {
-                    Some(gitdir) => gitdir,
-                    None => continue,
-                };
-                let Some((repository, environment, index_path)) = open_submodule(ctx, &gitdir, &work)? else {
-                    continue;
-                };
-                let work_tree = repository.work_tree.clone().unwrap_or_else(|| work.clone());
-                let workspace = Workspace::open(&repository, &environment, &work_tree)?;
-                let sub_gitdir = repository.git_dir.clone();
-                let sub_index_path = index_path;
-                let sub_ctx = Ctx {
-                    repository: &repository,
-                    environment: &environment,
-                    refs: workspace.refs(),
-                    odb: workspace.odb(),
-                    index_path: &sub_index_path,
-                    work_tree: &work_tree,
-                    prefix: b"",
-                };
-                let policy = WritePolicy::load(
-                    sub_ctx.repository,
-                    sub_ctx.environment,
-                    OsStr::new(""),
-                    sub_ctx.odb.notices(),
-                )?;
-                let lock = Lock::acquire(sub_ctx.index_path, policy.lock_options())?;
-                let mut index = if was_populated {
-                    Index::read_with_sparsity(
-                        sub_ctx.repository,
-                        sub_ctx.environment,
-                        sub_ctx.odb,
-                        sub_ctx.index_path,
-                        crate::index::FullIndex::NotRequired,
-                    )?
-                } else {
-                    Index::empty(sub_ctx.odb.hash())
-                };
-                policy.prepare(&mut index)?;
-                let old_sub_entries = index.entries().to_vec();
-                let settings = Settings::from_config(&sub_ctx.repository.config)?;
-                let tree = commit_tree(sub_ctx.odb, &oid, &path)?;
-                let unpack_options = UnpackOptions {
-                    merge: true,
-                    update: true,
-                    preserve_ignored: false,
-                    reset: Reset::OverwriteUntracked,
-                    kind: Merge::OneWay,
-                    head_idx: 1,
-                    quiet: true,
-                    skip_unmerged: false,
-                    ..UnpackOptions::default()
-                };
-                unpack_trees(
-                    sub_ctx.repository,
-                    sub_ctx.environment,
-                    sub_ctx.odb,
-                    &mut index,
-                    &[tree],
-                    &unpack_options,
-                    &settings,
-                )?;
-                update_submodules(&sub_ctx, &old_sub_entries, index.entries(), true, true)?;
-                let worktree = Worktree::open(sub_ctx.repository, sub_ctx.environment, sub_ctx.odb)?;
-                index.write(lock, &policy, &worktree, sub_ctx.odb.notices(), || {
-                    Error::failed(super::cat(&[b"could not reset submodule index of '", &path, b"'"]))
-                })?;
-                let context = UpdateContext {
-                    repository: sub_ctx.repository,
-                    environment: sub_ctx.environment,
-                    odb: sub_ctx.odb,
-                };
-                let update = RefUpdate {
-                    name: b"HEAD".to_vec(),
-                    new: Some(NewValue::Oid(oid)),
-                    old: None,
-                    symbolic: SymbolicPolicy::Replace,
-                    log: LogPolicy::Configured,
-                    message: b"".to_vec(),
-                };
-                sub_ctx.refs.update(vec![update], &context)?;
-                let _ = sub_gitdir;
-            }
-            None => {
-                if old_oid.is_none() {
-                    continue;
-                }
-                let populated = has_git(&work);
-                let gitdir = ensure_gitdir(ctx, &path, &name).ok().flatten();
-                if populated && work.is_dir() {
-                    if let Some(gitdir) = gitdir.as_deref() {
-                        let Some((repository, environment, index_path)) = open_submodule(ctx, gitdir, &work)? else {
-                            continue;
-                        };
-                        let work_tree = repository.work_tree.clone().unwrap_or_else(|| work.clone());
-                        let workspace = Workspace::open(&repository, &environment, &work_tree)?;
-                        let sub_index_path = index_path;
-                        let sub_ctx = Ctx {
-                            repository: &repository,
-                            environment: &environment,
-                            refs: workspace.refs(),
-                            odb: workspace.odb(),
-                            index_path: &sub_index_path,
-                            work_tree: &work_tree,
-                            prefix: b"",
-                        };
-                        let policy = WritePolicy::load(
-                            sub_ctx.repository,
-                            sub_ctx.environment,
-                            OsStr::new(""),
-                            sub_ctx.odb.notices(),
-                        )?;
-                        let lock = Lock::acquire(sub_ctx.index_path, policy.lock_options())?;
-                        let mut index = Index::read_with_sparsity(
-                            sub_ctx.repository,
-                            sub_ctx.environment,
-                            sub_ctx.odb,
-                            sub_ctx.index_path,
-                            crate::index::FullIndex::NotRequired,
-                        )?;
-                        policy.prepare(&mut index)?;
-                        let old_sub_entries = index.entries().to_vec();
-                        let settings = Settings::from_config(&sub_ctx.repository.config)?;
-                        let tree = empty_tree(sub_ctx.odb)?;
-                        let unpack_options = UnpackOptions {
-                            merge: true,
-                            update: true,
-                            preserve_ignored: false,
-                            reset: Reset::OverwriteUntracked,
-                            kind: Merge::OneWay,
-                            head_idx: 1,
-                            quiet: true,
-                            skip_unmerged: false,
-                            ..UnpackOptions::default()
-                        };
-                        unpack_trees(
-                            sub_ctx.repository,
-                            sub_ctx.environment,
-                            sub_ctx.odb,
-                            &mut index,
-                            &[tree],
-                            &unpack_options,
-                            &settings,
-                        )?;
-                        update_submodules(&sub_ctx, &old_sub_entries, index.entries(), true, true)?;
-                        let worktree = Worktree::open(sub_ctx.repository, sub_ctx.environment, sub_ctx.odb)?;
-                        index.write(lock, &policy, &worktree, sub_ctx.odb.notices(), || {
-                            Error::failed(super::cat(&[b"could not reset submodule index of '", &path, b"'"]))
-                        })?;
-                    }
-                }
-                let _ = fs::remove_file(work.join(".git"));
-                let _ = fs::remove_dir(&work);
-                if let Some(gitdir) = gitdir.as_deref() {
-                    set_core_worktree(ctx, gitdir, None);
-                }
-            }
-        }
+        let work = ctx.work_tree.join(OsStr::from_bytes(path));
+        let was_populated = has_git(&work);
+        let gitdir = match ensure_gitdir(ctx, path, &name)? {
+            Some(gitdir) => gitdir,
+            None => continue,
+        };
+        let Some((repository, environment, index_path)) = open_submodule(ctx, &gitdir, &work)? else {
+            continue;
+        };
+        let work_tree = repository.work_tree.clone().unwrap_or_else(|| work.clone());
+        let _chdir = Chdir::enter(&work_tree)?;
+        let workspace = Workspace::open(&repository, &environment, &work_tree)?;
+        let sub_index_path = index_path;
+        let sub_ctx = Ctx {
+            repository: &repository,
+            environment: &environment,
+            refs: workspace.refs(),
+            odb: workspace.odb(),
+            index_path: &sub_index_path,
+            work_tree: &work_tree,
+        };
+        let policy = WritePolicy::load(
+            sub_ctx.repository,
+            sub_ctx.environment,
+            OsStr::new(""),
+            sub_ctx.odb.notices(),
+        )?;
+        let lock = Lock::acquire(sub_ctx.index_path, policy.lock_options())?;
+        let mut index = if was_populated {
+            Index::read_with_sparsity(
+                sub_ctx.repository,
+                sub_ctx.environment,
+                sub_ctx.odb,
+                sub_ctx.index_path,
+                crate::index::FullIndex::NotRequired,
+            )?
+        } else {
+            Index::empty(sub_ctx.odb.hash())
+        };
+        policy.prepare(&mut index)?;
+        let old_sub_entries = index.entries().to_vec();
+        let settings = Settings::from_config(&sub_ctx.repository.config)?;
+        let tree = commit_tree(sub_ctx.odb, &oid, path)?;
+        let unpack_options = UnpackOptions {
+            merge: true,
+            update: true,
+            preserve_ignored: false,
+            reset: Reset::OverwriteUntracked,
+            kind: Merge::OneWay,
+            head_idx: 1,
+            quiet: true,
+            skip_unmerged: false,
+            ..UnpackOptions::default()
+        };
+        let shadow = super::without_submodule_recurse(sub_ctx.repository, sub_ctx.environment, &work_tree)?;
+        let unpack_repository = shadow.as_ref().unwrap_or(sub_ctx.repository);
+        unpack_trees(
+            unpack_repository,
+            sub_ctx.environment,
+            sub_ctx.odb,
+            &mut index,
+            &[tree],
+            &unpack_options,
+            &settings,
+        )?;
+        update_submodules(&sub_ctx, &old_sub_entries, index.entries(), true, true)?;
+        let worktree = Worktree::open(sub_ctx.repository, sub_ctx.environment, sub_ctx.odb)?;
+        index.write(lock, &policy, &worktree, sub_ctx.odb.notices(), || {
+            Error::failed(super::cat(&[b"could not update submodule index of '", path, b"'"]))
+        })?;
+        let context = UpdateContext {
+            repository: sub_ctx.repository,
+            environment: sub_ctx.environment,
+            odb: sub_ctx.odb,
+        };
+        let update = RefUpdate {
+            name: b"HEAD".to_vec(),
+            new: Some(NewValue::Oid(oid)),
+            old: None,
+            symbolic: SymbolicPolicy::Replace,
+            log: LogPolicy::Configured,
+            message: b"".to_vec(),
+        };
+        sub_ctx.refs.update(vec![update], &context)?;
     }
     Ok(())
 }
@@ -486,24 +590,7 @@ pub(super) fn update_after_switch(
     new_entries: &[crate::index::Entry],
     force: bool,
 ) -> Result<()> {
-    let recurse = match &options.recurse_submodules {
-        Some(Some(value)) => match value.as_slice() {
-            b"checkout" | b"true" => true,
-            b"on-demand" | b"no" | b"false" => false,
-            other => match crate::config::parse_bool(other) {
-                Some(value) => value,
-                None => {
-                    return Err(Error::fatal(super::cat(&[
-                        b"bad --recurse-submodules argument: ",
-                        other,
-                    ])));
-                }
-            },
-        },
-        Some(None) => true,
-        None => session.repository.config.flag("submodule.recurse")?.unwrap_or(false),
-    };
-    if !recurse {
+    if !recurse_enabled(session, options)? {
         return Ok(());
     }
     let Some(work_tree) = session.repository.work_tree.as_deref() else { return Ok(()) };
@@ -514,7 +601,6 @@ pub(super) fn update_after_switch(
         odb: session.odb,
         index_path: session.index_path,
         work_tree,
-        prefix: &session.prefix,
     };
     update_submodules(&ctx, old_entries, new_entries, force, true)
 }
