@@ -95,6 +95,7 @@ struct Node {
     topo_level: u32,
     generation: u64,
     commit_pos: Option<usize>,
+    unparseable: bool,
 }
 
 struct Ctx<'a> {
@@ -495,26 +496,45 @@ fn copy_oids_to_commits(
         if ctx.options.split && ctx.options.split_flags != SplitFlags::Replace && in_graph.is_some() {
             continue;
         }
-        let Some(headers) = read_headers_write(ctx.odb, oid)? else {
-            progress_stop(progress, ctx.stderr);
-            return Err(Error::fatal(format!("unable to parse commit {oid}")));
+        let parsed = match read_headers_write(ctx.odb, oid)? {
+            Some(headers) => Some((headers.tree, headers.parents, headers.date)),
+            None if ctx.options.split && ctx.options.split_flags == SplitFlags::Replace => ctx
+                .old_graph
+                .as_ref()
+                .and_then(|graph| graph.find_position(oid))
+                .and_then(|pos| graph_fill(ctx.old_graph.as_ref(), oid, pos))
+                .map(|commit| (commit.tree, commit.parents, commit.date)),
+            None => None,
         };
-        if headers.parents.len() > 2 {
-            num_extra_edges += headers.parents.len() - 1;
+        let (tree, parents, date, unparseable) = match parsed {
+            Some((tree, parents, date)) => (tree, parents, date, false),
+            None => (Oid::null(ctx.repository.format.hash), Vec::new(), 0, true),
+        };
+        if parents.len() > 2 {
+            num_extra_edges += parents.len() - 1;
         }
         commits.push(Node {
             oid: *oid,
-            tree: headers.tree,
-            parents: headers.parents,
-            date: headers.date,
+            tree,
+            parents,
+            date,
             topo_level: 0,
             generation: 0,
             commit_pos: commit_pos.get(oid).copied(),
+            unparseable,
         });
     }
     progress_stop(progress, ctx.stderr);
     let _ = num_extra_edges;
     Ok(commits)
+}
+
+fn graph_fill(
+    graph: Option<&CommitGraph>,
+    oid: &Oid,
+    pos: u32,
+) -> Option<GraphCommit> {
+    graph?.fill_commit(*oid, pos).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -658,6 +678,7 @@ fn merge_commit_graphs(
                     topo_level: 0,
                     generation: 0,
                     commit_pos: commit_pos.get(oid).copied(),
+                    unparseable: false,
                 })
             } else {
                 ctx.old_graph.as_ref().and_then(|root| root.find_position(oid)).and_then(|pos| {
@@ -672,6 +693,7 @@ fn merge_commit_graphs(
                             topo_level: 0,
                             generation: 0,
                             commit_pos: commit_pos.get(oid).copied(),
+                            unparseable: false,
                         })
                 })
             };
@@ -1161,6 +1183,9 @@ fn build_graph_content(
     let mut commit_data = Vec::with_capacity(width * count);
     let mut edges: Vec<u32> = Vec::new();
     for (index, node) in commits.iter().enumerate() {
+        if node.unparseable {
+            return Err(Error::fatal(format!("unable to parse commit {}", node.oid)));
+        }
         commit_data.extend_from_slice(node.tree.as_raw());
         let parent1 = match node.parents.first() {
             Some(parent) => resolve(parent)?,
@@ -1316,7 +1341,7 @@ fn write_graph_file(
     ctx: &mut Ctx<'_>,
     state: &mut SplitState,
     layers: &[BeforeLayer],
-    built: BuiltGraph,
+    commits: &[Node],
 ) -> Result<bool> {
     let sharing = Sharing::from_config(&ctx.repository.config)?;
     let durability = Durability::from_config(&ctx.repository.config, ctx.environment, ctx.notices)?;
@@ -1367,6 +1392,17 @@ fn write_graph_file(
             cleanup_temporary(&temp_path);
             return Ok(false);
         }
+        let built = match build_graph_content(ctx, commits, state) {
+            Ok(Some(built)) => built,
+            Ok(None) => {
+                cleanup_temporary(&temp_path);
+                return Ok(false);
+            }
+            Err(error) => {
+                cleanup_temporary(&temp_path);
+                return Err(error);
+            }
+        };
         if let Err(error) = file.write_all(&built.content) {
             cleanup_temporary(&temp_path);
             return Err(Error::io("unable to write", &temp_path, &error));
@@ -1439,6 +1475,11 @@ fn write_graph_file(
             return Ok(false);
         }
         let mut lock = Lock::acquire(&target, LockOptions { mode: 0o444, sharing, ..LockOptions::default() })?;
+        let built = match build_graph_content(ctx, commits, state) {
+            Ok(Some(built)) => built,
+            Ok(None) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         if let Err(error) = lock.write_all(&built.content) {
             return Err(Error::io("unable to write", &target, &error));
         }
@@ -1662,8 +1703,5 @@ pub fn write(
     if ctx.changed_paths {
         compute_bloom_filters(&mut ctx, &commits, order_by_pack)?;
     }
-    let Some(built) = build_graph_content(&mut ctx, &commits, &state)? else {
-        return Ok(false);
-    };
-    write_graph_file(&mut ctx, &mut state, &layers, built)
+    write_graph_file(&mut ctx, &mut state, &layers, &commits)
 }

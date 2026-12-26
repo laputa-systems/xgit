@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use crate::oid::{HashKind, Oid};
 
 pub use file::{
-    Compatibility, CommitGraph, CommitGraphInfo, GraphCommit, ReaderSettings, get_changed_paths_version,
-    load_chain, load_one, open_for_verify, read_chain_from_dir, read_graph_one, read_table_of_contents,
+    Compatibility, CommitGraph, CommitGraphInfo, FillFailure, GraphCommit, ReaderSettings,
+    get_changed_paths_version, load_chain, load_one, open_for_verify, read_chain_from_dir,
+    read_graph_one, read_table_of_contents,
 };
 pub use verify::{VerifyFlags, verify};
 pub use write::{SplitFlags, WriteOptions, write};
@@ -145,6 +146,8 @@ pub fn prepare_commit_graph(
 }
 
 /// Upstream `parse_commit_in_graph` and the paranoia check of `repo_parse_commit_internal`.
+/// `None` means the commit is not in the graph, the graph chunk that holds it is unreadable,
+/// or paranoia found its object missing; in the last case the notice is recorded.
 pub fn parse_commit_in_graph(
     graph: &CommitGraph,
     odb: &crate::odb::Odb,
@@ -158,6 +161,14 @@ pub fn parse_commit_in_graph(
         )));
     }
     let Some(pos) = graph.find_position(oid) else { return Ok(None) };
+    let commit = match graph.fill_commit(*oid, pos) {
+        Ok(commit) => commit,
+        Err(file::FillFailure::ExtraEdgesOutOfBounds) => {
+            notices.error("commit-graph extra-edges pointer out of bounds");
+            return Ok(None);
+        }
+        Err(failure) => return Err(failure.into_error()),
+    };
     if environment.flag(GIT_COMMIT_GRAPH_PARANOIA, false)? {
         let exists = odb.exists(oid).map_err(|error| match error {
             crate::odb::ReadError::Corrupt(text) => crate::Error::Fatal(text),
@@ -168,5 +179,5 @@ pub fn parse_commit_in_graph(
             return Ok(None);
         }
     }
-    graph.fill_commit(*oid, pos).map(Some).map_err(|failure| failure.into_error())
+    Ok(Some(commit))
 }

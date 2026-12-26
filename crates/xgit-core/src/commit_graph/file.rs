@@ -774,7 +774,7 @@ pub fn load_chain(
         for dir in object_dirs {
             let filename = dir.join("info").join("commit-graphs").join(OsStr::from_bytes(&name));
             let Some(graph) = load_one(dir, &filename, hash, settings, notices) else { continue };
-            if let Some(next) = add_graph_to_chain(graph, graph_chain.take(), &oids, index, notices) {
+            if let Some(next) = add_graph_to_chain(graph, &mut graph_chain, &oids, index, notices) {
                 graph_chain = Some(next);
                 valid = true;
             }
@@ -795,7 +795,7 @@ pub fn load_chain(
 
 fn add_graph_to_chain(
     mut g: CommitGraph,
-    chain: Option<CommitGraph>,
+    chain: &mut Option<CommitGraph>,
     oids: &[Oid],
     n: usize,
     notices: &Notices,
@@ -830,16 +830,17 @@ fn add_graph_to_chain(
             current = cur.base_graph.as_deref();
         }
     }
-    if let Some(chain) = chain {
-        let Some(total) = chain.num_commits.checked_add(chain.num_commits_in_base) else {
+    if let Some(previous) = chain.take() {
+        let Some(total) = previous.num_commits.checked_add(previous.num_commits_in_base) else {
             notices.warning(format!(
                 "commit count in base graph too high: {}",
-                chain.num_commits_in_base
+                previous.num_commits_in_base
             ));
+            *chain = Some(previous);
             return None;
         };
         g.num_commits_in_base = total;
-        g.base_graph = Some(Box::new(chain));
+        g.base_graph = Some(Box::new(previous));
     }
     Some(g)
 }
