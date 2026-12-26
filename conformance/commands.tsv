@@ -88,7 +88,7 @@ cherry-pick	E	required	merge-tree,commit,rerere	sequencer	0
 revert	E	required	cherry-pick	sequencer	4	
 rebase	E	required	cherry-pick,stash,merge	sequencer,rebase	8	
 credential	F	required	config	credential	3	
-remote-http	F	required	credential,fetch-pack,send-pack	http	0	the TLS and HTTP/1.1 client
+remote-http	F	required	credential,fetch-pack,send-pack	http,Cargo.toml,crates/xgit-core/Cargo.toml,Cargo.lock,docs/dependencies.md,conformance/commands.tsv	0	the TLS and HTTP/1.1 client
 remote-https	F	required	remote-http	-	0	
 ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28	
 upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
