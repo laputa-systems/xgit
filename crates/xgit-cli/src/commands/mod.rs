@@ -77,6 +77,7 @@ mod replace;
 mod repo;
 mod restore;
 mod rerere;
+mod send_pack;
 mod sh_i18n_envsubst;
 mod show_branch;
 mod show_index;
@@ -93,6 +94,7 @@ mod update_server_info;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
+mod upload_pack;
 mod upload_archive_writer;
 mod var;
 mod url_parse;
@@ -178,6 +180,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
+    ("send-pack", send_pack::run),
     ("restore", restore::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
@@ -195,6 +198,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),
+    ("upload-pack", upload_pack::run),
     ("upload-archive--writer", upload_archive_writer::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
