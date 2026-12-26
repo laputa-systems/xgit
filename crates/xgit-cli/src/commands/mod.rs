@@ -22,6 +22,7 @@ mod credential;
 mod credential_store;
 mod count_objects;
 mod diff_pairs;
+mod diff_files;
 mod diff_index;
 mod diff_tree;
 mod commit_tree;
@@ -46,6 +47,7 @@ mod mailinfo;
 mod mailsplit;
 mod merge_base;
 mod merge_file;
+mod merge_tree;
 mod merge_index;
 mod name_rev;
 mod pack_refs;
@@ -98,6 +100,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
     ("diff-pairs", diff_pairs::run),
+    ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),
     ("diff-tree", diff_tree::run),
     ("commit-tree", commit_tree::run),
@@ -123,6 +126,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("mailsplit", mailsplit::run),
     ("merge-base", merge_base::run),
     ("merge-file", merge_file::run),
+    ("merge-tree", merge_tree::run),
     ("merge-index", merge_index::run),
     ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
