@@ -24,6 +24,7 @@ mod config;
 mod credential;
 mod credential_store;
 mod count_objects;
+mod diff;
 mod diff_pairs;
 mod diff_files;
 mod diff_index;
@@ -125,6 +126,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("credential", credential::run),
     ("credential-store", credential_store::run),
     ("count-objects", count_objects::run),
+    ("diff", diff::run),
     ("diff-pairs", diff_pairs::run),
     ("diff-files", diff_files::run),
     ("diff-index", diff_index::run),

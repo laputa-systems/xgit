@@ -3,18 +3,20 @@
 //! `diffcore-order.c`, `diffcore-rotate.c` and the diffcore parts of `diff.c`.
 
 mod break_pairs;
-mod delta;
+pub mod delta;
 mod pickaxe;
 mod rename;
 
 pub(crate) use rename::diff_unmodified_pair;
+
+use std::os::unix::ffi::OsStrExt as _;
 
 use crate::diff::{
     FilePair, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
     STATUS_RENAMED, STATUS_TYPE_CHANGED, STATUS_UNKNOWN, STATUS_UNMERGED,
 };
 use crate::odb::Odb;
-use crate::Result;
+use crate::{Error, Result};
 
 fn filter_letters() -> [u8; 10] {
     *b"ACDMRTXU*B"
@@ -51,7 +53,12 @@ pub fn resolve_rename_copy(pairs: &mut [FilePair]) {
                     pair.status = STATUS_RENAMED;
                 }
             }
-        } else if pair.one.oid != pair.two.oid || pair.one.mode != pair.two.mode {
+        } else if pair.one.oid != pair.two.oid
+            || pair.one.mode != pair.two.mode
+            || pair.one.oid.is_null()
+            || pair.one_dirty_submodule != 0
+            || pair.two_dirty_submodule != 0
+        {
             pair.status = STATUS_MODIFIED;
         } else {
             pair.status = STATUS_UNKNOWN;
@@ -94,6 +101,57 @@ pub fn apply_filter(options: &Options, pairs: &mut Vec<FilePair>) {
     pairs.retain(|pair| match_filter(bits, pair));
 }
 
+/// Upstream `diffcore-order.c`: sorts the pairs by the patterns of an order file. A pattern
+/// matches a path or any of its leading directories; pairs that match none keep their order at
+/// the end.
+fn order(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
+    let Some(orderfile) = &options.orderfile else { return Ok(()) };
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(orderfile));
+    let data = std::fs::read(path).map_err(|error| Error::io("failed to read orderfile", path, &error))?;
+    let mut patterns: Vec<&[u8]> = Vec::new();
+    for line in data.split(|&byte| byte == b'\n') {
+        if line.first() == Some(&b'#') {
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        patterns.push(line);
+    }
+    let flags = crate::wildmatch::Flags::default();
+    let match_order = |name: &[u8]| -> usize {
+        for (index, pattern) in patterns.iter().enumerate() {
+            let mut candidate = name.to_vec();
+            loop {
+                if crate::wildmatch::matches(pattern, &candidate, flags) {
+                    return index;
+                }
+                match candidate.iter().rposition(|&byte| byte == b'/') {
+                    Some(at) => candidate.truncate(at),
+                    None => break,
+                }
+            }
+        }
+        patterns.len()
+    };
+    let mut ranked: Vec<(usize, usize)> = pairs
+        .iter()
+        .enumerate()
+        .map(|(index, pair)| (match_order(&pair.two.path), index))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let taken = std::mem::take(pairs);
+    let mut slots: Vec<Option<FilePair>> = taken.into_iter().map(Some).collect();
+    *pairs = ranked
+        .into_iter()
+        .filter_map(|(_, index)| slots[index].take())
+        .collect();
+    Ok(())
+}
+
 fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
     let Some(path) = &options.rotate_to else { return Ok(()) };
     if pairs.is_empty() {
@@ -106,7 +164,7 @@ fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
             at = index;
             break;
         }
-        if !options.rotate_to_strict && cmp.is_lt() {
+        if !options.rotate_to_strict && cmp.is_gt() {
             at = index;
             break;
         }
@@ -122,15 +180,39 @@ fn rotate(options: &Options, pairs: &mut Vec<FilePair>) -> Result<()> {
     }
     let mut out = Vec::with_capacity(pairs.len());
     out.extend(pairs.drain(at..));
-    if options.skip_to.is_none() {
+    if !options.skip_instead_of_rotate {
         out.append(pairs);
     }
     *pairs = out;
     Ok(())
 }
 
+pub fn count_changes(src: &[u8], dst: &[u8]) -> (u64, u64) {
+    delta::count_changes(src, dst)
+}
+
+/// Upstream `diffcore_skip_stat_unmatch`: drops the pairs whose sides are the same bytes in
+/// the same mode. Only `--no-index` and stat-only dirtiness set the option.
+fn skip_stat_unmatch(options: &Options, pairs: &mut Vec<FilePair>, odb: &Odb) {
+    use crate::diff::patch::side_bytes;
+    pairs.retain(|pair| {
+        if !pair.one.is_valid() || !pair.two.is_valid() || pair.one.mode != pair.two.mode {
+            return true;
+        }
+        if pair.one.oid_valid && pair.two.oid_valid {
+            return true;
+        }
+        let Ok(one) = side_bytes(options, odb, &pair.one) else { return true };
+        let Ok(two) = side_bytes(options, odb, &pair.two) else { return true };
+        one != two
+    });
+}
+
 /// The diffcore passes that run for every diff, in upstream `diffcore_std` order.
 pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
+    if options.skip_stat_unmatch {
+        skip_stat_unmatch(options, pairs, odb);
+    }
     if options.break_opt != -1 {
         break_pairs::diffcore_break(options, pairs, odb)?;
     }
@@ -143,6 +225,9 @@ pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> 
     }
     if options.pickaxe.is_some() || options.find_object.is_some() {
         pickaxe::diffcore_pickaxe(options, pairs, odb)?;
+    }
+    if options.orderfile.is_some() {
+        order(options, pairs)?;
     }
     if options.rotate_to.is_some() {
         rotate(options, pairs)?;
