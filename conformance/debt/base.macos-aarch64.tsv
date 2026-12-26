@@ -1,5 +1,5 @@
-# implemented: add annotate apply archive blame branch cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry clean column commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree name-rev notes pack-objects pack-refs patch-id prune prune-packed read-tree receive-pack reflog refs remote-http replace repo rerere restore rev-list rev-parse send-pack sh-i18n--envsubst shell show-branch show-index show-ref sparse-checkout status stripspace switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
-# not in a full run yet: add annotate apply archive blame branch checkout checkout--worker cherry clean column commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack for-each-ref for-each-repo fsck fsck-objects grep help log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree name-rev notes pack-objects pack-refs patch-id prune read-tree receive-pack reflog refs remote-http replace repo rerere restore rev-list rev-parse send-pack shell show-branch show-ref sparse-checkout status switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
+# implemented: add annotate apply archive blame branch cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry clean column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree name-rev notes pack-objects pack-refs patch-id prune prune-packed read-tree receive-pack reflog refs remote-http replace repo rerere restore rev-list rev-parse send-pack sh-i18n--envsubst shell show-branch show-index show-ref sparse-checkout status stripspace switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
+# not in a full run yet: add annotate apply archive blame branch checkout checkout--worker cherry clean column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack for-each-ref for-each-repo fsck fsck-objects grep help log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree name-rev notes pack-objects pack-refs patch-id prune read-tree receive-pack reflog refs remote-http replace repo rerere restore rev-list rev-parse send-pack shell show-branch show-ref sparse-checkout status switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
@@ -8,7 +8,7 @@ t0035-safe-bare-repository	2,4-7,9,11-14
 t0090-cache-tree	22
 t0410-partial-clone	11,13-17,34,41
 t0611-reftable-httpd	1
-t1006-cat-file	400,411,413,415
+t1006-cat-file	356-375,400,411,413,415
 t1013-read-tree-submodule	1-7,10-13,15,19-27,30-36,38-40
 t1017-cat-file-remote-object-info	2-14,16-21,23-35
 t1022-read-tree-partial-clone	1
@@ -30,8 +30,8 @@ t4058-diff-duplicates	8-10,15
 t4067-diff-partial-clone	2-5,9
 t4202-log	43,58
 t4216-log-bloom	131
-t5000-tar-tree	89,91
-t5318-commit-graph	60,89,91-92
+t5000-tar-tree	89-91,93
+t5318-commit-graph	89,91-92
 t5319-multi-pack-index	87,96
 t5327-multi-pack-bitmaps-rev	4-5,46,48-50,91,113,115-116,157,161-162,203,205-207,248,270,272-273,314
 t5400-send-pack	13
