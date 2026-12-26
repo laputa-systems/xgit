@@ -53,7 +53,7 @@ patch-id	E	required	diff-tree	patch-id	0
 apply	E	required	diff	apply	23	
 blame	E	required	diff,rev-list	blame	2	
 annotate	E	required	blame	-	0	alias of blame
-status	C	required	diff-index,ls-files	wt-status,untracked-cache	67	
+status	C	required	diff-index,ls-files	wt-status,untracked-cache,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/index/tests.rs	67	
 commit	C	required	status,commit-tree,write-tree,hook	commit,trailer,editor	42	
 hook	B	required	config	hooks,run-command	3	
 reset	C	required	read-tree,diff-index	reset	18	
@@ -93,7 +93,7 @@ remote-https	F	required	remote-http	-	0
 ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28	
 upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
 fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator	0	
-fetch	F	required	fetch-pack,for-each-ref	fetch,remote	40	
+fetch	F	required	fetch-pack,for-each-ref	fetch,remote,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/	40	
 clone	F	required	fetch,checkout,init	clone	53	
 pull	F	required	fetch,merge,rebase	pull	14	
 remote	F	required	config,for-each-ref	remote	26	
