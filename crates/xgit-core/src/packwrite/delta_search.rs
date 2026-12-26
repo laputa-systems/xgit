@@ -1,0 +1,193 @@
+//! Delta selection over the entries of a pack. Upstream `prepare_pack` and `find_deltas`.
+
+use std::sync::Arc;
+
+use crate::delta::DeltaIndex;
+use crate::odb::ReadError;
+use crate::{Error, Result};
+
+use super::PackWrite;
+
+struct Slot {
+    entry: Option<usize>,
+    data: Option<Arc<[u8]>>,
+    index: Option<DeltaIndex>,
+    depth: u32,
+    mem: u64,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self { entry: None, data: None, index: None, depth: 0, mem: 0 }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    fn payload(&mut self, packer: &PackWrite<'_>, oid: &crate::oid::Oid) -> Result<Arc<[u8]>> {
+        if let Some(data) = &self.data {
+            return Ok(Arc::clone(data));
+        }
+        let object = match packer.odb.read(oid) {
+            Ok(Some(object)) => object,
+            Ok(None) => return Err(Error::fatal(format!("object {oid} cannot be read"))),
+            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => return Err(error),
+        };
+        let data: Arc<[u8]> = Arc::from(object.data);
+        self.data = Some(Arc::clone(&data));
+        self.mem += data.len() as u64;
+        Ok(data)
+    }
+
+    fn index(&mut self, base: Arc<[u8]>) -> &DeltaIndex {
+        if self.index.is_none() {
+            self.mem += base.len() as u64;
+            self.index = Some(DeltaIndex::from_shared(base));
+        }
+        self.index.as_ref().expect("index was just built")
+    }
+}
+
+pub(super) fn prepare(packer: &mut PackWrite<'_>) -> Result<()> {
+    packer.resolve_entries()?;
+    let window = packer.options.window.max(0) as usize;
+    let depth = packer.options.depth.max(0) as u32;
+    if packer.entries.entries.is_empty() || window == 0 || depth == 0 {
+        return Ok(());
+    }
+    let order: Vec<usize> = packer
+        .entries
+        .sorted_for_delta()
+        .into_iter()
+        .filter(|&at| should_attempt(&packer.entries.entries[at]))
+        .collect();
+    if order.is_empty() {
+        return Ok(());
+    }
+    let hash_len = packer.hash.raw_len() as i64;
+    let window_memory = packer.options.window_memory;
+    let mut slots: Vec<Slot> = (0..window + 1).map(|_| Slot::new()).collect();
+    let mut slot = 0usize;
+    for &target in &order {
+        slots[slot].clear();
+        let (trg_size, kind, preferred) = {
+            let entry = &packer.entries.entries[target];
+            (entry.size as i64, entry.kind, entry.preferred_base)
+        };
+        slots[slot].entry = Some(target);
+        if preferred {
+            slot = (slot + 1) % slots.len();
+            continue;
+        }
+        let mut best_base: Option<usize> = None;
+        let mut target_depth = 0u32;
+        let mut best_delta: Option<Vec<u8>> = None;
+        let mut used_memory = slots.iter().map(|slot| slot.mem).sum::<u64>();
+        let slot_count = slots.len();
+        for back in 1..slot_count {
+            let source = (slot + slot_count - back) % slot_count;
+            let Some(source_entry) = slots[source].entry else { break };
+            let (source_oid, source_size, source_kind) = {
+                let entry = &packer.entries.entries[source_entry];
+                (entry.oid, entry.size as i64, entry.kind)
+            };
+            if source_kind != kind {
+                break;
+            }
+            if slots[source].depth >= depth {
+                continue;
+            }
+            let current = best_delta.as_ref().map_or((None, 0i64), |delta| (Some(delta.len() as i64), target_depth as i64));
+            let (existing_len, existing_depth) = current;
+            let mut max_size = match existing_len {
+                None => trg_size / 2 - hash_len,
+                Some(len) => len,
+            };
+            let ref_depth = if existing_len.is_none() { 1 } else { existing_depth as u32 };
+            let remaining = depth - slots[source].depth;
+            let denominator = depth as i64 - ref_depth as i64 + 1;
+            max_size = max_size * remaining as i64 / denominator.max(1);
+            if max_size <= 0 {
+                continue;
+            }
+            let sizediff = if source_size < trg_size { trg_size - source_size } else { 0 };
+            if sizediff >= max_size {
+                continue;
+            }
+            if trg_size < source_size / 32 {
+                continue;
+            }
+            let target_data = {
+                let oid = packer.entries.entries[target].oid;
+                let data = slots[slot].payload(packer, &oid)?;
+                if data.len() as i64 != trg_size {
+                    return Err(Error::fatal(format!(
+                        "object {oid} inconsistent object length ({} vs {trg_size})",
+                        data.len()
+                    )));
+                }
+                data
+            };
+            let source_data = match slots[source].payload(packer, &source_oid) {
+                Ok(data) => data,
+                Err(_) if packer.entries.entries[source_entry].preferred_base => continue,
+                Err(error) => return Err(error),
+            };
+            if source_data.len() as i64 != source_size {
+                return Err(Error::fatal(format!(
+                    "object {source_oid} inconsistent object length ({} vs {source_size})",
+                    source_data.len()
+                )));
+            }
+            used_memory = slots.iter().map(|slot| slot.mem).sum();
+            let delta = {
+                let index = slots[source].index(Arc::clone(&source_data));
+                index.encode(&target_data, max_size as usize)
+            };
+            let Some(delta) = delta else { continue };
+            if let Some(old) = &best_delta {
+                if delta.len() == old.len() && slots[source].depth + 1 >= target_depth {
+                    continue;
+                }
+            }
+            target_depth = slots[source].depth + 1;
+            best_base = Some(source_entry);
+            best_delta = Some(delta);
+        }
+        if let (Some(base), Some(delta)) = (best_base, best_delta) {
+            let entry = &mut packer.entries.entries[target];
+            entry.delta_base = Some(base);
+            entry.delta_size = Some(delta.len());
+            entry.delta_data = Some(delta);
+            entry.depth = target_depth;
+            packer.entries.entries[target].depth = target_depth;
+            let _ = used_memory;
+            let _ = window_memory;
+            slots[slot].depth = target_depth;
+        } else {
+            packer.entries.entries[target].depth = 0;
+        }
+        if packer.entries.entries[target].delta_base.is_some() && target_depth >= depth {
+            slots[slot].clear();
+        }
+        slot = (slot + 1) % slots.len();
+    }
+    Ok(())
+}
+
+fn should_attempt(entry: &super::entry::Entry) -> bool {
+    if entry.delta_base.is_some() {
+        return false;
+    }
+    let Some(kind) = entry.kind else { return false };
+    let _ = kind;
+    if entry.size < 50 || entry.no_try_delta {
+        return false;
+    }
+    if entry.preferred_base && entry.kind.is_none() {
+        return false;
+    }
+    true
+}

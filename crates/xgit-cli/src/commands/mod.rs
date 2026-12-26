@@ -47,6 +47,7 @@ mod mailsplit;
 mod merge_base;
 mod merge_file;
 mod name_rev;
+mod pack_objects;
 mod pack_refs;
 mod patch_id;
 mod prune_packed;
@@ -120,6 +121,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-base", merge_base::run),
     ("merge-file", merge_file::run),
     ("name-rev", name_rev::run),
+    ("pack-objects", pack_objects::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
     ("prune-packed", prune_packed::run),

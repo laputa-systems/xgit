@@ -1,0 +1,478 @@
+//! Choosing and writing the contents of a pack, as `git pack-objects` does.
+//!
+//! Ported from upstream `builtin/pack-objects.c`, `pack-write.c` and `pack-objects.c`.
+
+mod delta_search;
+mod entry;
+mod input;
+mod packs;
+mod modes;
+mod select;
+mod sparse;
+mod write;
+
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
+
+use crate::config::{Config, parse_bool};
+use crate::environment::Environment;
+use crate::list_filter::FilterOptions;
+use crate::object::ObjectKind;
+use crate::odb::Odb;
+use crate::oid::{HashKind, Oid};
+use crate::packidx::{IndexOptions, Version};
+use crate::refs::Refs;
+use crate::repository::Repository;
+use crate::{Error, Result};
+
+use entry::EntrySet;
+use packs::Packs;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Missing {
+    Error,
+    AllowAny,
+    AllowPromisor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdinPacks {
+    Standard,
+    Follow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    None,
+    Normal,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitmapWrite {
+    No,
+    Yes,
+    Quiet,
+}
+
+/// Every setting that decides what `pack-objects` does, from configuration and the command
+/// line together.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub base_name: Option<Vec<u8>>,
+    pub stdout: bool,
+    pub window: i64,
+    pub depth: i64,
+    pub window_memory: u64,
+    pub pack_size_limit: u64,
+    pub compression: i32,
+    pub reuse_delta: bool,
+    pub reuse_object: bool,
+    pub allow_ofs_delta: bool,
+    pub thin: bool,
+    pub shallow: bool,
+    pub include_tag: bool,
+    pub non_empty: bool,
+    pub local: bool,
+    pub incremental: bool,
+    pub honor_pack_keep: bool,
+    pub keep_packs: Vec<Vec<u8>>,
+    pub revs: bool,
+    pub rev_list_unpacked: bool,
+    pub rev_list_all: bool,
+    pub rev_list_reflog: bool,
+    pub rev_list_index: bool,
+    pub stdin_packs: Option<StdinPacks>,
+    pub cruft: bool,
+    pub cruft_expiration: Option<i64>,
+    pub keep_unreachable: bool,
+    pub unpack_unreachable: bool,
+    pub unpack_unreachable_expiration: i64,
+    pub pack_loose_unreachable: bool,
+    pub sparse: bool,
+    pub path_walk: bool,
+    pub name_hash_version: i32,
+    pub filter: Option<FilterOptions>,
+    pub missing: Missing,
+    pub exclude_promisor_objects: bool,
+    pub exclude_promisor_best_effort: bool,
+    pub delta_islands: bool,
+    pub uri_protocols: Vec<Vec<u8>>,
+    pub index_version: u32,
+    pub index_small_limit: u32,
+    pub index_anomalies: Vec<u32>,
+    pub write_reverse_index: bool,
+    pub write_bitmap_index: BitmapWrite,
+    pub keep_true_parents: bool,
+    pub progress: Progress,
+    pub all_progress_implied: bool,
+    pub use_bitmap_index: Option<bool>,
+    pub threads: usize,
+    /// Whether config set `pack.useSparse`, before `--sparse`/`--no-sparse`.
+    pub sparse_from_config: bool,
+    pub path_walk_from_config: bool,
+}
+
+fn config_integer(config: &Config, key: &str) -> Result<Option<i64>> {
+    match config.get(key) {
+        Some(entry) => Ok(Some(entry.integer()?)),
+        None => Ok(None),
+    }
+}
+
+fn parse_size(text: &[u8]) -> Option<u64> {
+    let mut digits = 0usize;
+    while digits < text.len() && text[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    let value: u64 = std::str::from_utf8(&text[..digits]).ok()?.parse().ok()?;
+    let rest = &text[digits..];
+    if rest.is_empty() {
+        return Some(value);
+    }
+    let factor = match rest[0].to_ascii_lowercase() {
+        b'k' => 1024u64,
+        b'm' => 1024 * 1024,
+        b'g' => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    if rest.len() != 1 {
+        return None;
+    }
+    value.checked_mul(factor)
+}
+
+impl Options {
+    pub fn from_config(config: &Config, environment: &Environment) -> Result<Self> {
+        let compression = match config.get("pack.compression") {
+            Some(entry) => entry.integer()? as i32,
+            None => match config_integer(config, "core.compression")? {
+                Some(level) => level as i32,
+                None => -1,
+            },
+        };
+        let window = config_integer(config, "pack.window")?.unwrap_or(10);
+        let depth = config_integer(config, "pack.depth")?.unwrap_or(50);
+        let window_memory = config
+            .string("pack.windowmemory")?
+            .and_then(parse_size)
+            .unwrap_or(0);
+        let pack_size_limit = config
+            .string("pack.packsizelimit")?
+            .and_then(parse_size)
+            .unwrap_or(0);
+        let index_version = config_integer(config, "pack.indexversion")?.unwrap_or(2);
+        if index_version > 2 {
+            return Err(Error::fatal(format!("bad pack.indexVersion={index_version}")));
+        }
+        let write_reverse_index = config.flag("pack.writereverseindex")?.unwrap_or(true)
+            && !environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)?;
+        let manyfiles = config.flag("feature.manyfiles")?.unwrap_or(false);
+        let experimental = config.flag("feature.experimental")?.unwrap_or(false);
+        let sparse_from_config = config.flag("pack.usesparse")?.unwrap_or(true);
+        let path_walk_from_config =
+            config.flag("pack.usepathwalk")?.unwrap_or(manyfiles || experimental);
+        let sparse = match environment.get("GIT_TEST_PACK_SPARSE") {
+            Some(value) => parse_bool(value.as_bytes()).ok_or_else(|| {
+                let mut text = b"bad boolean environment value '".to_vec();
+                text.extend_from_slice(value.as_bytes());
+                text.extend_from_slice(b"' for 'GIT_TEST_PACK_SPARSE'");
+                Error::fatal(text)
+            })?,
+            None => sparse_from_config,
+        };
+        if let Some(entry) = config.get("pack.threads") {
+            let threads = entry.integer()?;
+            if threads < 0 {
+                return Err(Error::fatal(format!("invalid number of threads specified ({threads})")));
+            }
+        }
+        if let Some(entry) = config.get("pack.allowpackreuse") {
+            let value = entry.string()?;
+            if parse_bool(value).is_none()
+                && !value.eq_ignore_ascii_case(b"single")
+                && !value.eq_ignore_ascii_case(b"multi")
+            {
+                let mut text = b"invalid pack.allowPackReuse value: '".to_vec();
+                text.extend_from_slice(value);
+                text.push(b'\'');
+                return Err(Error::fatal(text));
+            }
+        }
+        Ok(Self {
+            base_name: None,
+            stdout: false,
+            window,
+            depth,
+            window_memory,
+            pack_size_limit,
+            compression,
+            reuse_delta: true,
+            reuse_object: true,
+            allow_ofs_delta: false,
+            thin: false,
+            shallow: false,
+            include_tag: false,
+            non_empty: false,
+            local: false,
+            incremental: false,
+            honor_pack_keep: false,
+            keep_packs: Vec::new(),
+            revs: false,
+            rev_list_unpacked: false,
+            rev_list_all: false,
+            rev_list_reflog: false,
+            rev_list_index: false,
+            stdin_packs: None,
+            cruft: false,
+            cruft_expiration: None,
+            keep_unreachable: false,
+            unpack_unreachable: false,
+            unpack_unreachable_expiration: 0,
+            pack_loose_unreachable: false,
+            sparse,
+            path_walk: false,
+            name_hash_version: -1,
+            filter: None,
+            missing: Missing::Error,
+            exclude_promisor_objects: false,
+            exclude_promisor_best_effort: false,
+            delta_islands: false,
+            uri_protocols: Vec::new(),
+            index_version: index_version as u32,
+            index_small_limit: (1u32 << 31) - 1,
+            index_anomalies: Vec::new(),
+            write_reverse_index,
+            write_bitmap_index: BitmapWrite::No,
+            keep_true_parents: false,
+            progress: Progress::None,
+            all_progress_implied: false,
+            use_bitmap_index: None,
+            threads: 1,
+            sparse_from_config,
+            path_walk_from_config,
+        })
+    }
+
+    pub fn validate(&mut self, stderr: &mut dyn Write) -> Result<()> {
+        if self.depth < 0 {
+            self.depth = 0;
+        }
+        if self.depth >= 1 << 12 {
+            let forced = (1 << 12) - 1;
+            let _ = writeln!(stderr, "warning: delta chain depth {} is too deep, forcing {}", self.depth, forced);
+            self.depth = forced;
+        }
+        if self.window < 0 {
+            self.window = 0;
+        }
+        if self.compression == -1 {
+            self.compression = -1;
+        } else if !(0..=9).contains(&self.compression) {
+            return Err(Error::fatal(format!("bad pack compression level {}", self.compression)));
+        }
+        if self.pack_size_limit != 0 && self.pack_size_limit < 1024 * 1024 {
+            let _ = writeln!(stderr, "warning: minimum pack size limit is 1 MiB");
+            self.pack_size_limit = 1024 * 1024;
+        }
+        if self.stdout && self.pack_size_limit != 0 {
+            return Err(Error::fatal("--max-pack-size cannot be used to build a pack for transfer"));
+        }
+        if !self.stdout && self.thin {
+            return Err(Error::fatal("--thin cannot be used to build an indexable pack"));
+        }
+        if self.keep_unreachable && self.unpack_unreachable {
+            return Err(Error::fatal(
+                "options '--keep-unreachable' and '--unpack-unreachable' cannot be used together",
+            ));
+        }
+        if !self.rev_list_all || !self.rev_list_reflog || !self.rev_list_index {
+            self.unpack_unreachable_expiration = 0;
+        }
+        if self.thin {
+            self.revs = true;
+        }
+        if self.rev_list_all || self.rev_list_reflog || self.rev_list_index {
+            self.revs = true;
+        }
+        if self.rev_list_unpacked && self.stdin_packs.is_none() {
+            self.revs = true;
+        }
+        if self.exclude_promisor_objects && self.stdin_packs.is_none() {
+            self.revs = true;
+        }
+        if self.exclude_promisor_best_effort {
+            self.revs = true;
+        }
+        if self.keep_unreachable || self.unpack_unreachable || self.pack_loose_unreachable {
+            self.revs = true;
+        }
+        if self.stdin_packs.is_some() && self.filter.is_some() {
+            return Err(Error::fatal("options '--stdin-packs' and '--filter' cannot be used together"));
+        }
+        if self.stdin_packs.is_some() && self.revs {
+            return Err(Error::fatal("cannot use internal rev list with --stdin-packs"));
+        }
+        if self.cruft {
+            if self.revs {
+                return Err(Error::fatal("cannot use internal rev list with --cruft"));
+            }
+            if self.stdin_packs.is_some() {
+                return Err(Error::fatal("options '--stdin-packs' and '--cruft' cannot be used together"));
+            }
+        }
+        if self.unpack_unreachable && self.unpack_unreachable_expiration == 0 {
+            self.unpack_unreachable_expiration = i64::MAX;
+        }
+        if self.name_hash_version < 0 {
+            self.name_hash_version = 1;
+        }
+        if !(1..=2).contains(&self.name_hash_version) {
+            return Err(Error::fatal(format!(
+                "invalid --name-hash-version option: {}",
+                self.name_hash_version
+            )));
+        }
+        if self.write_bitmap_index != BitmapWrite::No && self.name_hash_version != 1 {
+            self.name_hash_version = 1;
+        }
+        if !self.stdout {
+            self.use_bitmap_index = Some(false);
+        }
+        let default_bitmap = self.use_bitmap_index.unwrap_or(self.stdout && self.revs);
+        if !self.revs || self.write_bitmap_index != BitmapWrite::No || self.shallow {
+            let _ = default_bitmap;
+            self.use_bitmap_index = Some(false);
+        }
+        if self.path_walk && !self.revs {
+            self.path_walk = false;
+        }
+        if self.path_walk && !crate::list_filter::path_walk_compatible(&self.filter) {
+            let _ = writeln!(stderr, "warning: cannot use --filter with --path-walk");
+            self.path_walk = false;
+        }
+        if !self.revs && !self.path_walk {
+            self.path_walk = false;
+        }
+        if self.progress == Progress::Normal && self.all_progress_implied {
+            self.progress = Progress::All;
+        }
+        Ok(())
+    }
+}
+
+pub type Output<'a> = &'a mut dyn FnMut(&[u8]) -> Result<()>;
+
+pub fn run(
+    options: &Options,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    out: Output<'_>,
+    stderr: &mut dyn Write,
+) -> Result<u8> {
+    if options.write_bitmap_index != BitmapWrite::No {
+        return Err(Error::unsupported("--write-bitmap-index"));
+    }
+    if options.delta_islands {
+        return Err(Error::unsupported("--delta-islands"));
+    }
+    if !options.uri_protocols.is_empty() {
+        return Err(Error::unsupported("--uri-protocol"));
+    }
+    let refs = Refs::open(repository)?;
+    let odb = Odb::open(repository, environment, directory, &refs)?.without_replacements();
+    let packs = Packs::load(&odb)?;
+    let mut packer = PackWrite {
+        options,
+        repository,
+        odb: &odb,
+        environment,
+        directory,
+        refs: &refs,
+        hash: repository.format.hash,
+        packs,
+        entries: EntrySet::default(),
+        attributes: None,
+        pbase_trees: Vec::new(),
+        pbase_paths: std::collections::HashSet::new(),
+        stdin_packs_found: 0,
+        stdin_packs_hints: 0,
+        recent_hook_oids: None,
+        warnings: Vec::new(),
+    };
+    packer.select()?;
+    let outcome = write::write_pack(&mut packer, out)?;
+    for line in &packer.warnings {
+        let _ = stderr.write_all(line);
+        let _ = stderr.write_all(b"\n");
+    }
+    let events = [
+        ("written", outcome.written),
+        ("written/delta", outcome.deltas),
+        ("write_pack_file/wrote", outcome.written),
+        ("write_pack_file/wrote_bytes", outcome.bytes),
+    ];
+    for (key, value) in events {
+        crate::trace2::data_integer(
+            "pack-objects",
+            Some(crate::trace2::RepositoryId::of(repository)),
+            key,
+            value as i64,
+        );
+    }
+    let _ = packer.odb.notices().write_to(stderr);
+    Ok(0)
+}
+
+pub(super) struct PackWrite<'a> {
+    pub options: &'a Options,
+    pub repository: &'a Repository,
+    pub odb: &'a Odb,
+    pub environment: &'a Environment,
+    pub directory: &'a Path,
+    pub refs: &'a Refs,
+    pub hash: HashKind,
+    pub packs: Packs,
+    pub entries: EntrySet,
+    pub attributes: Option<crate::attributes::Attributes>,
+    pub pbase_trees: Vec<Oid>,
+    pub pbase_paths: std::collections::HashSet<u32>,
+    pub stdin_packs_found: i64,
+    pub stdin_packs_hints: i64,
+    pub recent_hook_oids: Option<std::collections::HashSet<Oid>>,
+    pub warnings: Vec<Vec<u8>>,
+}
+
+impl PackWrite<'_> {
+    pub(super) fn warn(&mut self, text: impl Into<Vec<u8>>) {
+        let mut line = b"warning: ".to_vec();
+        line.extend_from_slice(&text.into());
+        self.warnings.push(line);
+    }
+}
+
+pub(super) fn index_options(options: &Options) -> IndexOptions {
+    IndexOptions {
+        version: match options.index_version {
+            1 => Version::One,
+            _ => Version::Two,
+        },
+        small_limit: options.index_small_limit,
+        anomalies: options.index_anomalies.clone(),
+        duplicates: crate::packidx::Duplicates::Allow,
+    }
+}
+
+pub(super) fn object_kind_rank(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Commit => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Blob => 3,
+        ObjectKind::Tag => 4,
+    }
+}

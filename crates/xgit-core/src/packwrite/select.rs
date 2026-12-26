@@ -1,0 +1,359 @@
+//! Choosing which objects go into the pack, and what is known about them.
+
+use crate::attributes::{Sources, Value};
+use crate::object::ObjectKind;
+use crate::odb::ReadError;
+use crate::oid::Oid;
+use crate::tree;
+use crate::Error;
+use crate::Result;
+
+use super::PackWrite;
+use super::entry::{Entry, name_hash};
+
+impl PackWrite<'_> {
+    pub(super) fn select(&mut self) -> Result<()> {
+        self.apply_keep_pack_list();
+        if self.options.cruft {
+            self.read_cruft()?;
+        } else if let Some(mode) = self.options.stdin_packs {
+            self.read_stdin_packs(mode)?;
+        } else if !self.options.revs {
+            self.read_object_list()?;
+        } else {
+            self.read_revisions()?;
+        }
+        if self.options.include_tag && self.entries.nr_result > 0 {
+            self.add_ref_tags()?;
+        }
+        Ok(())
+    }
+
+    fn apply_keep_pack_list(&mut self) {
+        for name in &self.options.keep_packs {
+            if let Some(&at) = self.packs.by_name.get(name)
+                && self.packs.list[at].local
+            {
+                self.packs.list[at].keep_in_core = true;
+            }
+        }
+    }
+
+    pub(super) fn keep_flags(&self) -> (bool, bool, bool) {
+        let disk = self.options.honor_pack_keep
+            && self.packs.list.iter().any(|pack| pack.local && pack.keep);
+        let core = self.packs.list.iter().any(|pack| pack.keep_in_core);
+        let open = self.packs.list.iter().any(|pack| pack.keep_in_core_open);
+        (disk, core, open)
+    }
+
+    fn exists_in_alternate(&self, oid: &Oid) -> bool {
+        for pack in &self.packs.list {
+            if !pack.local && pack.holds(oid).is_some() {
+                return true;
+            }
+        }
+        let hex = oid.to_string();
+        let (shard, rest) = hex.split_at(2);
+        for directory in self.odb.alternates() {
+            if directory.join(shard).join(rest).is_file() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Upstream `want_object_in_pack_mtime` with the keep, local and incremental flags.
+    pub(super) fn want_object(&self, oid: &Oid, exclude: bool, mtime: u32) -> Result<bool> {
+        if exclude {
+            return Ok(true);
+        }
+        if self.options.local && self.exists_in_alternate(oid) {
+            return Ok(false);
+        }
+        let containing = self.packs.find(oid);
+        if self.options.incremental && !containing.is_empty() {
+            return Ok(false);
+        }
+        let (disk, core, open) = self.keep_flags();
+        if disk || core || open {
+            let kept_cruft = self.packs.list.iter().any(|pack| pack.keep_in_core && pack.cruft);
+            if !kept_cruft {
+                for at in containing {
+                    let pack = &self.packs.list[at];
+                    if (disk && pack.keep)
+                        || (core && pack.keep_in_core)
+                        || (open && pack.keep_in_core_open)
+                    {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                for at in containing {
+                    let pack = &self.packs.list[at];
+                    let ignored = (disk && pack.keep)
+                        || (core && pack.keep_in_core)
+                        || (open && pack.keep_in_core_open);
+                    if !ignored {
+                        continue;
+                    }
+                    if !pack.cruft {
+                        return Ok(false);
+                    }
+                    let Some(position) = pack.holds(oid) else { continue };
+                    if mtime <= pack.mtime_at(position) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn no_try_delta(&mut self, path: &[u8]) -> Result<bool> {
+        if path.is_empty() {
+            return Ok(false);
+        }
+        if self.attributes.is_none() {
+            let attributes = crate::attributes::Attributes::load(
+                self.environment,
+                &self.repository.config,
+                self.repository.work_tree.as_deref(),
+                Some(self.repository.common_dir.as_path()),
+            )?;
+            self.attributes = Some(attributes);
+        }
+        let Some(attributes) = &self.attributes else { return Ok(false) };
+        let sources = Sources {
+            repository: Some(self.repository),
+            odb: Some(self.odb),
+            index: None,
+        };
+        let values = attributes.get(sources, path)?;
+        Ok(matches!(values.get(b"delta".as_slice()), Some(Value::False)))
+    }
+
+    /// Upstream `add_object_entry`: duplicate handling, exclusion rules and the entry.
+    pub(super) fn add_object_entry(
+        &mut self,
+        oid: Oid,
+        kind: Option<ObjectKind>,
+        name: &[u8],
+        exclude: bool,
+    ) -> Result<Option<usize>> {
+        if self.entries.have_duplicate(&oid, exclude).is_some() {
+            return Ok(None);
+        }
+        if !self.want_object(&oid, exclude, 0)? {
+            return Ok(None);
+        }
+        let mut entry = Entry::new(oid, kind);
+        entry.name_hash = name_hash(self.options.name_hash_version, name);
+        entry.no_try_delta = !name.is_empty() && self.no_try_delta(name)?;
+        entry.preferred_base = exclude;
+        Ok(Some(self.entries.insert(entry)))
+    }
+
+    /// Adds an object already found in an existing pack, for `--stdin-packs` and cruft packs.
+    pub(super) fn add_object_from_pack(
+        &mut self,
+        oid: Oid,
+        kind: Option<ObjectKind>,
+        name: &[u8],
+        mtime: u32,
+    ) -> Result<Option<usize>> {
+        if self.entries.have_duplicate(&oid, false).is_some() {
+            return Ok(None);
+        }
+        if !self.want_object(&oid, false, mtime)? {
+            return Ok(None);
+        }
+        let mut entry = Entry::new(oid, kind);
+        entry.name_hash = name_hash(self.options.name_hash_version, name);
+        entry.no_try_delta = !name.is_empty() && self.no_try_delta(name)?;
+        entry.cruft_mtime = mtime;
+        Ok(Some(self.entries.insert(entry)))
+    }
+
+    /// Adds an existing entry or updates the name of one that is already packed.
+    pub(super) fn add_cruft_object(
+        &mut self,
+        oid: Oid,
+        kind: Option<ObjectKind>,
+        name: &[u8],
+        mtime: u32,
+    ) -> Result<()> {
+        if let Some(at) = self.entries.find(&oid) {
+            if !name.is_empty() {
+                let hash = name_hash(self.options.name_hash_version, name);
+                let no_try = self.no_try_delta(name)?;
+                let entry = &mut self.entries.entries[at];
+                entry.name_hash = hash;
+                entry.no_try_delta = no_try;
+            }
+            if mtime > self.entries.entries[at].cruft_mtime {
+                self.entries.entries[at].cruft_mtime = mtime;
+            }
+            return Ok(());
+        }
+        if let Some(at) = self.add_object_from_pack(oid, kind, name, mtime)? {
+            self.entries.entries[at].cruft_mtime = mtime;
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_preferred_base(&mut self, oid: &Oid) {
+        if self.options.window <= self.pbase_trees.len() as i64 {
+            return;
+        }
+        let Ok(Some((tree_oid, _))) = self.odb.read_peeled(oid, ObjectKind::Tree) else {
+            return;
+        };
+        if self.pbase_trees.contains(&tree_oid) {
+            return;
+        }
+        self.pbase_trees.push(tree_oid);
+    }
+
+    /// Upstream `add_preferred_base_object`: names an object at `path` in a boundary tree
+    /// as a preferred base, outside the pack.
+    pub(super) fn add_preferred_base_object(&mut self, path: &[u8]) -> Result<()> {
+        if self.pbase_trees.is_empty() {
+            return Ok(());
+        }
+        let hash = crate::packwrite::entry::name_hash(self.options.name_hash_version, path);
+        if !self.pbase_paths.insert(hash) {
+            return Ok(());
+        }
+        let trees = self.pbase_trees.clone();
+        for tree_oid in trees {
+            let Some((entry_oid, entry_kind)) = self.find_in_tree(&tree_oid, path)? else { continue };
+            self.add_object_entry(entry_oid, Some(entry_kind), path, true)?;
+        }
+        Ok(())
+    }
+
+    fn find_in_tree(&self, tree_oid: &Oid, path: &[u8]) -> Result<Option<(Oid, ObjectKind)>> {
+        if path.is_empty() {
+            return Ok(Some((*tree_oid, ObjectKind::Tree)));
+        }
+        let mut current = *tree_oid;
+        let mut rest = path;
+        loop {
+            let Some(object) = self.odb.read(&current).map_err(Error::from)? else { return Ok(None) };
+            if object.kind != ObjectKind::Tree {
+                return Ok(None);
+            }
+            let (component, tail) = match rest.iter().position(|&byte| byte == b'/') {
+                Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+                None => (rest, None),
+            };
+            let mut found = None;
+            for entry in tree::entries(&object.data, self.hash) {
+                let entry = entry?;
+                if entry.name == component {
+                    found = Some(entry);
+                    break;
+                }
+            }
+            let Some(entry) = found else { return Ok(None) };
+            if entry.mode == tree::Mode::GITLINK {
+                return Ok(None);
+            }
+            let kind = entry.mode.object_kind();
+            match tail {
+                None => return Ok(Some((entry.oid, kind))),
+                Some(tail) => {
+                    if kind != ObjectKind::Tree {
+                        return Ok(None);
+                    }
+                    current = entry.oid;
+                    rest = tail;
+                }
+            }
+        }
+    }
+
+    fn add_ref_tags(&mut self) -> Result<()> {
+        let refs = self.refs.list_all(b"refs/tags/")?;
+        for reference in refs {
+            let Ok(reference) = reference else { continue };
+            let Some((peeled, _)) = self.odb.peel_tags(&reference.oid).map_err(Error::from)? else {
+                continue;
+            };
+            if peeled == reference.oid || self.entries.find(&peeled).is_none() {
+                continue;
+            }
+            self.add_tag_chain(&reference.oid)?;
+        }
+        Ok(())
+    }
+
+    fn add_tag_chain(&mut self, oid: &Oid) -> Result<()> {
+        if self.entries.find(oid).is_some() {
+            return Ok(());
+        }
+        let mut current = *oid;
+        loop {
+            let object = match self.odb.read(&current).map_err(Error::from)? {
+                Some(object) if object.kind == ObjectKind::Tag => object,
+                _ => {
+                    return Err(Error::fatal(format!(
+                        "unable to pack objects reachable from tag {oid}"
+                    )));
+                }
+            };
+            let tag = match crate::odb::Tag::parse(&current, &object.data)? {
+                Some(tag) => tag,
+                None => {
+                    return Err(Error::fatal(format!(
+                        "unable to pack objects reachable from tag {oid}"
+                    )));
+                }
+            };
+            self.add_object_entry(current, Some(ObjectKind::Tag), b"", false)?;
+            if self.entries.find(&tag.target).is_some() || tag.kind != ObjectKind::Tag {
+                return Ok(());
+            }
+            current = tag.target;
+        }
+    }
+
+    /// Resolves the type and size of every entry and fails on a missing packed object.
+    pub(super) fn resolve_entries(&mut self) -> Result<()> {
+        let mut missing = Vec::new();
+        for at in 0..self.entries.entries.len() {
+            let oid = self.entries.entries[at].oid;
+            let exists = self.odb.exists(&oid).map_err(Error::from)?;
+            if !exists {
+                if self.entries.entries[at].preferred_base {
+                    missing.push(oid);
+                    self.entries.entries[at].kind = None;
+                } else {
+                    return Err(Error::fatal(format!("unable to get type of object {oid}")));
+                }
+                continue;
+            }
+            let info = match self.odb.info(&oid) {
+                Ok(Some(info)) => info,
+                Ok(None) => {
+                    if self.entries.entries[at].preferred_base {
+                        missing.push(oid);
+                        self.entries.entries[at].kind = None;
+                        continue;
+                    }
+                    return Err(Error::fatal(format!("unable to get type of object {oid}")));
+                }
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            let entry = &mut self.entries.entries[at];
+            entry.kind = Some(info.kind);
+            entry.size = info.size;
+        }
+        if !missing.is_empty() {
+            self.warn(format!("object {} cannot be read", missing[0]));
+        }
+        Ok(())
+    }
+}
