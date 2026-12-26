@@ -47,6 +47,7 @@ mod mailsplit;
 mod merge_base;
 mod merge_file;
 mod merge_tree;
+mod merge_index;
 mod name_rev;
 mod pack_refs;
 mod patch_id;
@@ -56,6 +57,7 @@ mod rev_list;
 mod reflog;
 mod read_tree;
 mod replace;
+mod rerere;
 mod sh_i18n_envsubst;
 mod show_branch;
 mod show_index;
@@ -68,6 +70,7 @@ mod update_ref;
 mod unpack_file;
 mod unpack_objects;
 mod upload_archive;
+mod upload_archive_writer;
 mod var;
 mod url_parse;
 mod verify_pack;
@@ -121,6 +124,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-base", merge_base::run),
     ("merge-file", merge_file::run),
     ("merge-tree", merge_tree::run),
+    ("merge-index", merge_index::run),
     ("name-rev", name_rev::run),
     ("pack-refs", pack_refs::run),
     ("patch-id", patch_id::run),
@@ -130,6 +134,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("read-tree", read_tree::run),
     ("reflog", reflog::run),
     ("replace", replace::run),
+    ("rerere", rerere::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("show-branch", show_branch::run),
     ("show-index", show_index::run),
@@ -142,6 +147,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("unpack-file", unpack_file::run),
     ("unpack-objects", unpack_objects::run),
     ("upload-archive", upload_archive::run),
+    ("upload-archive--writer", upload_archive_writer::run),
     ("var", var::run),
     ("url-parse", url_parse::run),
     ("verify-pack", verify_pack::run),
