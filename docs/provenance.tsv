@@ -320,6 +320,7 @@ crates/xgit-cli/src/commands/archive.rs	git	builtin/archive.c	GPL-2.0-only
 crates/xgit-core/src/archive/remote.rs	git	builtin/archive.c sideband.c connect.c transport.c	GPL-2.0-only
 crates/xgit-core/src/archive/http.rs	git	remote-curl.c http.c credential.c	GPL-2.0-only
 crates/xgit-cli/src/commands/diff_pairs.rs	git	builtin/diff-pairs.c	GPL-2.0-only
+crates/xgit-cli/src/commands/diff_files.rs	git	builtin/diff-files.c	GPL-2.0-only
 crates/xgit-cli/src/commands/diff_index.rs	git	builtin/diff-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/diff_tree.rs	git	builtin/diff-tree.c revision.c diff-lib.c log-tree.c pretty.c	GPL-2.0-only
 crates/xgit-core/src/diff.rs	git	diff.c ws.c tree-diff.c	GPL-2.0-only
@@ -422,3 +423,10 @@ crates/xgit-core/src/rerere/report.rs	git	rerere.c wrapper.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_index.rs	git	builtin/merge-index.c	GPL-2.0-only
 crates/xgit-cli/src/commands/refs.rs	git	builtin/refs.c	GPL-2.0-only
 crates/xgit-core/src/refs_migrate.rs	git	refs.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_one_file.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-core/src/merge_strategies.rs	git	git-merge-one-file.sh git-sh-setup.sh	GPL-2.0-only
+crates/xgit-cli/src/commands/update_server_info.rs	git	builtin/update-server-info.c	GPL-2.0-only
+crates/xgit-core/src/server_info.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-core/src/server_info/file.rs	git	server-info.c tempfile.c wrapper.c	GPL-2.0-only
+crates/xgit-core/src/server_info/packs.rs	git	server-info.c	GPL-2.0-only
+crates/xgit-core/src/server_info/tests.rs	git	server-info.c	GPL-2.0-only

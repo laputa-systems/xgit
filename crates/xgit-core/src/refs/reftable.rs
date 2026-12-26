@@ -519,6 +519,20 @@ fn entry(update: &LogUpdate) -> Option<ReflogEntry> {
     })
 }
 
+fn stored(RefRecord { name, value, .. }: RefRecord) -> Result<Stored> {
+    let (target, peeled) = match value {
+        _ if !name::is_valid(&name) => (Target::Broken, Peeled::Unknown),
+        RefValue::Deletion => (Target::Broken, Peeled::Unknown),
+        RefValue::Oid(oid) => (Target::Oid(oid), Peeled::Unknown),
+        RefValue::Peeled { value, target } => (Target::Oid(value), Peeled::To(target)),
+        RefValue::Symbolic(target) => (Target::Symbolic(target), Peeled::Unknown),
+    };
+    if !name::is_valid(&name) && !name::is_safe(&name) {
+        return Err(fatal(&[b"refname is dangerous: ", &name]));
+    }
+    Ok(Stored { name, target, peeled })
+}
+
 impl Backend for Reftable {
     fn read(&self, name: &[u8]) -> Result<Option<Target>> {
         if name::is_pseudo(name) {
@@ -538,6 +552,24 @@ impl Backend for Reftable {
         }))
     }
 
+    fn list_root(&self) -> Result<Vec<Stored>> {
+        let list = |stack: &Stack| {
+            let mut found = Vec::new();
+            let mut refs = stack.merged().refs_from(b"")?;
+            while let Some(record) = refs.read_next()? {
+                if record.name.starts_with(b"refs/") {
+                    break;
+                }
+                if !record.is_deletion() && crate::reflog::write::is_root_ref(&record.name) {
+                    found.push(record);
+                }
+            }
+            Ok(found)
+        };
+        let found = self.visible(list, |record| &record.name)?;
+        found.into_iter().map(stored).collect()
+    }
+
     fn list(&self, prefix: &[u8]) -> Result<Vec<Stored>> {
         let list = |stack: &Stack| {
             let mut found = Vec::new();
@@ -553,19 +585,7 @@ impl Backend for Reftable {
             Ok(found)
         };
         let found = self.visible(list, |record| &record.name)?;
-        found.into_iter().map(|RefRecord { name, value, .. }| {
-            let (target, peeled) = match value {
-                _ if !name::is_valid(&name) => (Target::Broken, Peeled::Unknown),
-                RefValue::Deletion => (Target::Broken, Peeled::Unknown),
-                RefValue::Oid(oid) => (Target::Oid(oid), Peeled::Unknown),
-                RefValue::Peeled { value, target } => (Target::Oid(value), Peeled::To(target)),
-                RefValue::Symbolic(target) => (Target::Symbolic(target), Peeled::Unknown),
-            };
-            if !name::is_valid(&name) && !name::is_safe(&name) {
-                return Err(fatal(&[b"refname is dangerous: ", &name]));
-            }
-            Ok(Stored { name, target, peeled })
-        }).collect()
+        found.into_iter().map(stored).collect()
     }
 
     fn read_log(&self, name: &[u8]) -> Result<Option<Reflog>> {
