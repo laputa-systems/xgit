@@ -9,12 +9,14 @@ use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
+use xgit_core::commit_graph;
 use xgit_core::date;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::Index;
+use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{Answer, Hint, Named, ObjectNames, Options as NameOptions};
-use xgit_core::odb::Odb;
+use xgit_core::odb::{Odb, ReadError};
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::path::relative_path;
 use xgit_core::quote;
@@ -144,6 +146,161 @@ fn names_for<'a>(world: World<'a>, state: &State) -> ObjectNames<'a> {
         Some(prefix) => names.with_prefix(prefix.clone()),
         None => names,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AncestryStep {
+    Parent(u32),
+    FirstParent(u32),
+}
+
+fn split_ancestry(name: &[u8]) -> Option<(&[u8], Vec<AncestryStep>)> {
+    let mut end = name.len();
+    let mut ops = Vec::new();
+    loop {
+        let mut digits_at = end;
+        while digits_at > 0 && name[digits_at - 1].is_ascii_digit() {
+            digits_at -= 1;
+        }
+        if digits_at == 0 {
+            break;
+        }
+        let mark = name[digits_at - 1];
+        if mark != b'^' && mark != b'~' {
+            break;
+        }
+        let digits = &name[digits_at..end];
+        let count = if digits.is_empty() {
+            1
+        } else {
+            let Ok(text) = std::str::from_utf8(digits) else { return None };
+            let Ok(count) = text.parse::<u32>() else { return None };
+            count
+        };
+        ops.push(if mark == b'^' { AncestryStep::Parent(count) } else { AncestryStep::FirstParent(count) });
+        end = digits_at - 1;
+        if end == 0 {
+            break;
+        }
+    }
+    if ops.is_empty() {
+        return None;
+    }
+    ops.reverse();
+    Some((&name[..end], ops))
+}
+
+fn commit_parents(
+    world: World<'_>,
+    graph: Option<&commit_graph::CommitGraph>,
+    oid: &Oid,
+) -> Result<Option<Vec<Oid>>> {
+    let present = match world.odb.exists(oid) {
+        Ok(present) => present,
+        Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+        Err(ReadError::Failed(error)) => return Err(error),
+    };
+    if present {
+        return Ok(world.odb.commit(oid)?.map(|commit| commit.parents));
+    }
+    let Some(graph) = graph else { return Ok(None) };
+    if graph.find_position(oid).is_none() {
+        return Ok(None);
+    }
+    let commit = commit_graph::parse_commit_in_graph(
+        graph,
+        world.odb,
+        oid,
+        world.environment,
+        world.odb.notices(),
+    )?;
+    Ok(commit.map(|commit| commit.parents))
+}
+
+fn resolve_base_commit(
+    world: World<'_>,
+    graph: Option<&commit_graph::CommitGraph>,
+    oid: Oid,
+) -> Result<Option<Oid>> {
+    let kind = match world.odb.info(&oid) {
+        Ok(info) => info.map(|info| info.kind),
+        Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+        Err(ReadError::Failed(error)) => return Err(error),
+    };
+    match kind {
+        Some(ObjectKind::Commit) => Ok(Some(oid)),
+        Some(ObjectKind::Tag) => match world.odb.peel_tags(&oid) {
+            Ok(Some((target, object))) if object.kind == ObjectKind::Commit => Ok(Some(target)),
+            Ok(_) => Ok(None),
+            Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => Err(error),
+        },
+        Some(_) => Ok(None),
+        None if graph.is_some_and(|graph| graph.find_position(&oid).is_some()) => Ok(Some(oid)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_through_commit_graph(
+    world: World<'_>,
+    state: &State,
+    name: &[u8],
+    options: &NameOptions,
+) -> Result<Option<Answer>> {
+    let Some((base, ops)) = split_ancestry(name) else { return Ok(None) };
+    if base.is_empty() {
+        return Ok(None);
+    }
+    let names = names_for(world, state);
+    let base_options = NameOptions { hint: Hint::Any, ..*options };
+    let Answer::Found(named) = names.resolve(base, &base_options)? else {
+        return Ok(None);
+    };
+    let (primary, _) = world.odb.directory();
+    let mut object_dirs = vec![primary.to_owned()];
+    object_dirs.extend(world.odb.alternates());
+    let graph = commit_graph::prepare_commit_graph(
+        world.repository,
+        world.environment,
+        world.refs,
+        world.odb.notices(),
+        &object_dirs,
+    )?;
+    let Some(mut oid) = resolve_base_commit(world, graph.as_ref(), named.oid)? else {
+        return Ok(None);
+    };
+    for step in ops {
+        match step {
+            AncestryStep::Parent(0) => {}
+            AncestryStep::Parent(count) => {
+                let Some(parents) = commit_parents(world, graph.as_ref(), &oid)? else { return Ok(None) };
+                let Some(&parent) = parents.get(count as usize - 1) else { return Ok(None) };
+                oid = parent;
+            }
+            AncestryStep::FirstParent(count) => {
+                for _ in 0..count {
+                    let Some(parents) = commit_parents(world, graph.as_ref(), &oid)? else { return Ok(None) };
+                    let Some(&parent) = parents.first() else { return Ok(None) };
+                    oid = parent;
+                }
+            }
+        }
+    }
+    Ok(Some(Answer::Found(Named { oid, mode: None, path: None })))
+}
+
+fn resolve_any(
+    world: World<'_>,
+    state: &State,
+    name: &[u8],
+    options: &NameOptions,
+) -> Result<Answer> {
+    let names = names_for(world, state);
+    let answer = names.resolve(name, options)?;
+    if matches!(answer, Answer::Found(_)) {
+        return Ok(answer);
+    }
+    Ok(resolve_through_commit_graph(world, state, name, options)?.unwrap_or(answer))
 }
 
 fn usage(text: &str, requested: bool) -> Error {
@@ -557,10 +714,7 @@ fn run_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> 
             };
             let resolved = match resolve_sparse_index_spec(world, &state, name, &options)? {
                 Some(answer) => answer,
-                None => {
-                    let names = names_for(world, &state);
-                    names.resolve(name, &options)?
-                }
+                None => resolve_any(world, &state, name, &options)?,
             };
             match resolved {
                 Answer::Found(named) => {
@@ -772,8 +926,7 @@ fn show_flag(state: &State, output: &mut Vec<u8>, arg: &[u8]) -> bool {
 
 fn show_default(world: World<'_>, state: &mut State, output: &mut Vec<u8>) -> Result<bool> {
     let Some(text) = state.default.take() else { return Ok(false) };
-    let names = names_for(world, state);
-    match names.resolve(&text, &NameOptions::default())? {
+    match resolve_any(world, state, &text, &NameOptions::default())? {
         Answer::Found(named) => {
             show_rev(world, state, output, NORMAL, &named.oid, Some(&text))?;
             Ok(true)
@@ -1808,9 +1961,8 @@ fn resolve_with_hint(
     name: &[u8],
     hint: Hint,
 ) -> Result<Option<Oid>> {
-    let names = names_for(world, state);
     let options = NameOptions { hint, ..NameOptions::default() };
-    Ok(match names.resolve(name, &options)? {
+    Ok(match resolve_any(world, state, name, &options)? {
         Answer::Found(named) => Some(named.oid),
         _ => None,
     })
