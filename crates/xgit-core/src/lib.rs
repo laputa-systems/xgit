@@ -70,6 +70,7 @@ pub mod quote;
 pub mod reffilter;
 pub mod reflog;
 pub mod refs;
+pub mod refs_migrate;
 pub mod refname;
 pub mod refspec;
 pub mod reftable;

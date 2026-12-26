@@ -51,6 +51,7 @@ mod merge_index;
 mod name_rev;
 mod pack_refs;
 mod patch_id;
+mod refs;
 mod prune_packed;
 mod rev_parse;
 mod rev_list;
@@ -133,6 +134,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
     ("reflog", reflog::run),
+    ("refs", refs::run),
     ("replace", replace::run),
     ("rerere", rerere::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
