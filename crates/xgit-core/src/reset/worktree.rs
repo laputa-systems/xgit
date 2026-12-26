@@ -228,6 +228,7 @@ pub fn reset_working_tree(
         None
     };
     let lock = if let Some(policy) = &policy {
+        policy.mark_worktree_updated();
         Some(Lock::acquire(&index_path, policy.lock_options())?)
     } else {
         None

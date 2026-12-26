@@ -356,6 +356,9 @@ fn execute(
         let policy = WritePolicy::load(repository, &context.environment, &prefix_os, odb.notices())?;
         let lock = Lock::acquire(&index_path, policy.lock_options())?;
         policy.prepare(&mut index)?;
+        if reset_type != Mode::Mixed {
+            policy.mark_worktree_updated();
+        }
         if reset_type == Mode::Mixed {
             reset::update_index_from_tree(
                 repository,

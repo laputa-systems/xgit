@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 
@@ -38,6 +39,9 @@ pub struct WritePolicy<'a> {
     drops_split_index: bool,
     fsmonitor: bool,
     sparse_write: super::sparse::SparseWrite,
+    /// Upstream `istate->updated_workdir`: the command that writes the index changed files in
+    /// the worktree too, which the post-index-change hook is told.
+    updated_workdir: Cell<bool>,
 }
 
 impl<'a> WritePolicy<'a> {
@@ -84,6 +88,7 @@ impl<'a> WritePolicy<'a> {
             drops_split_index: split_index == Some(false),
             fsmonitor,
             sparse_write: super::sparse::SparseWrite::Config,
+            updated_workdir: Cell::new(false),
         })
     }
 
@@ -106,6 +111,12 @@ impl<'a> WritePolicy<'a> {
 
     pub fn lock_options(&self) -> LockOptions {
         self.lock
+    }
+
+    /// Records that the worktree is updated by this write, upstream `unpack_trees` setting
+    /// `updated_workdir` on the destination index.
+    pub fn mark_worktree_updated(&self) {
+        self.updated_workdir.set(true);
     }
 
     /// Applies the settings to an index that was just read and is about to change.
@@ -137,8 +148,12 @@ impl<'a> WritePolicy<'a> {
             directory: &self.repository.setup.directory,
             prefix: self.prefix.clone(),
         };
-        // The first says whether the command changed files too, which none that writes here does.
-        let arguments = ["0", if updated_skip_worktree { "1" } else { "0" }].map(OsString::from);
+        let updated_workdir = self.updated_workdir.replace(false);
+        let arguments = [
+            if updated_workdir { "1" } else { "0" },
+            if updated_skip_worktree { "1" } else { "0" },
+        ]
+        .map(OsString::from);
         let options = RunOptions { arguments: &arguments, ..RunOptions::default() };
         Hooks::load(place, config, &self.environment, hooks::advises(config)?, notices)?
             .run(OsStr::new("post-index-change"), &options)?;
