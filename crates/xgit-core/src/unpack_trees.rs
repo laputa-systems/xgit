@@ -19,7 +19,7 @@ use crate::ignore::IgnoreMatcher;
 use crate::sparse::PatternList;
 use crate::index::{AddOptions, Entry, Index, Settings, Stage, Trust, Worktree, is_missing, verify_index_path};
 use crate::loose;
-use crate::odb::{Notices, Odb};
+use crate::odb::{Notice, Notices, Odb};
 use crate::oid::Oid;
 use crate::repository::Repository;
 use crate::tree::Mode;
@@ -218,6 +218,9 @@ pub(super) struct Unpacker<'a> {
     skip_sparse_checkout: bool,
     patterns: Option<PatternList>,
     merge_size: usize,
+    porcelain: Option<Vec<u8>>,
+    rejects: Vec<(Reject, Vec<u8>)>,
+    advice: Option<crate::advice::Advice>,
 }
 
 /// Upstream `unpack_trees`. The index is replaced by the result of unpacking `trees`.
@@ -229,6 +232,34 @@ pub fn unpack_trees(
     trees: &[Oid],
     options: &UnpackOptions,
     settings: &Settings,
+) -> Result<()> {
+    unpack_trees_impl(repository, environment, odb, index, trees, options, settings, None)
+}
+
+/// Upstream `unpack_trees` after `setup_unpack_trees_porcelain` with `command`.
+pub fn unpack_trees_porcelain(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    trees: &[Oid],
+    options: &UnpackOptions,
+    settings: &Settings,
+    command: &[u8],
+) -> Result<()> {
+    unpack_trees_impl(repository, environment, odb, index, trees, options, settings, Some(command))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_trees_impl(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    trees: &[Oid],
+    options: &UnpackOptions,
+    settings: &Settings,
+    command: Option<&[u8]>,
 ) -> Result<()> {
     if trees.len() > MAX_UNPACK_TREES {
         return Err(Error::fatal(format!("unpack_trees takes at most {MAX_UNPACK_TREES} trees")));
@@ -275,6 +306,12 @@ pub fn unpack_trees(
         None
     };
     let skip_sparse_checkout = patterns.is_none();
+    let porcelain = command.map(<[u8]>::to_vec);
+    let advice = if porcelain.is_some() {
+        Some(crate::advice::Advice::load(environment, &repository.config)?)
+    } else {
+        None
+    };
     let mut unpacker = Unpacker {
         repository,
         environment,
@@ -290,8 +327,16 @@ pub fn unpack_trees(
         skip_sparse_checkout,
         patterns,
         merge_size: trees.len(),
+        porcelain,
+        rejects: Vec::new(),
+        advice,
     };
-    unpacker.run(index, trees)
+    let outcome = unpacker.run(index, trees);
+    if let Err(error) = outcome {
+        unpacker.display_rejects();
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn build_sources(index: &Index, options: &UnpackOptions, hash: crate::oid::HashKind) -> Vec<Source> {
@@ -995,18 +1040,103 @@ impl<'a> Unpacker<'a> {
         -1
     }
 
-    fn reject(&self, kind: Reject, path: &[u8]) -> Result<()> {
+    fn reject(&mut self, kind: Reject, path: &[u8]) -> Result<()> {
         if self.options.quiet {
             return Err(Error::Status(128));
         }
-        let mut shown = Vec::new();
-        if let Some(prefix) = &self.options.super_prefix {
-            shown.extend_from_slice(prefix);
+        let shown = self.display_path(path);
+        if self.porcelain.is_some() {
+            self.rejects.push((kind, shown));
+            return Err(Error::Status(128));
         }
-        shown.extend_from_slice(path);
         let text = reject_text(kind, &shown, &[]);
         self.notices().error(text);
         Err(Error::Status(128))
+    }
+
+    fn display_rejects(&self) {
+        if self.rejects.is_empty() {
+            return;
+        }
+        let order = [
+            Reject::WouldOverwrite,
+            Reject::NotUptodateFile,
+            Reject::NotUptodateDir,
+            Reject::WouldLoseUntrackedOverwritten,
+            Reject::WouldLoseUntrackedRemoved,
+        ];
+        for kind in order {
+            let paths: Vec<&[u8]> = self
+                .rejects
+                .iter()
+                .filter(|(rejected, _)| *rejected == kind)
+                .map(|(_, path)| path.as_slice())
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            self.notices().error(self.porcelain_text(kind, &paths));
+        }
+        self.notices().push(Notice::Plain(b"Aborting".to_vec()));
+    }
+
+    fn porcelain_text(&self, kind: Reject, paths: &[&[u8]]) -> Vec<u8> {
+        let cmd = self.porcelain.as_deref().unwrap_or(b"merge");
+        let checkout = cmd == b"checkout";
+        let mut list = Vec::new();
+        for path in paths {
+            list.push(b'\t');
+            list.extend_from_slice(path);
+            list.push(b'\n');
+        }
+        let advice = self
+            .advice
+            .as_ref()
+            .is_some_and(|advice| advice.is_enabled(crate::advice::Topic::CommitBeforeMerge));
+        let mut out = Vec::new();
+        match kind {
+            Reject::WouldOverwrite | Reject::NotUptodateFile => {
+                out.extend_from_slice(b"Your local changes to the following files would be overwritten by ");
+                out.extend_from_slice(cmd);
+                out.extend_from_slice(b":\n");
+                out.extend_from_slice(&list);
+                if advice {
+                    out.extend_from_slice(b"Please commit your changes or stash them before you ");
+                    out.extend_from_slice(if checkout { b"switch branches".as_slice() } else { cmd });
+                    out.push(b'.');
+                }
+            }
+            Reject::NotUptodateDir => {
+                out.extend_from_slice(
+                    b"Updating the following directories would lose untracked files in them:\n",
+                );
+                out.extend_from_slice(&list);
+            }
+            Reject::WouldLoseUntrackedOverwritten => {
+                out.extend_from_slice(b"The following untracked working tree files would be overwritten by ");
+                out.extend_from_slice(cmd);
+                out.extend_from_slice(b":\n");
+                out.extend_from_slice(&list);
+                if advice {
+                    out.extend_from_slice(b"Please move or remove them before you ");
+                    out.extend_from_slice(if checkout { b"switch branches".as_slice() } else { cmd });
+                    out.push(b'.');
+                }
+            }
+            Reject::WouldLoseUntrackedRemoved => {
+                out.extend_from_slice(b"The following untracked working tree files would be removed by ");
+                out.extend_from_slice(cmd);
+                out.extend_from_slice(b":\n");
+                out.extend_from_slice(&list);
+                if advice {
+                    out.extend_from_slice(b"Please move or remove them before you ");
+                    out.extend_from_slice(if checkout { b"switch branches".as_slice() } else { cmd });
+                    out.push(b'.');
+                }
+            }
+            _ => out.extend_from_slice(&reject_text(kind, paths.first().copied().unwrap_or(b""), &[])),
+        }
+        out
     }
 
     fn display_path(&self, path: &[u8]) -> Vec<u8> {
