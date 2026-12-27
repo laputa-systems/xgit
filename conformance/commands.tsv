@@ -132,7 +132,7 @@ repo	B	required	rev-parse,for-each-ref	repo-info	14
 get-tar-commit-id	F	required	-	-	0	
 fast-export	G	required	log	fast-export	0	caller: a history-rewriting tool that an agent skill runs
 fast-import	G	required	index-pack	fast-import	3	callers: forge scripts and tests, fleet tests, a history-rewriting tool
-format-patch	E	required	log	format-patch	3	caller: a documented agent workflow, piped to am
+format-patch	E	required	log	format-patch,conformance/commands.tsv,crates/xgit-core/src/pretty.rs,crates/xgit-core/src/pretty/message.rs,crates/xgit-core/src/log_tree.rs,crates/xgit-core/src/log_tree/show.rs	3	caller: a documented agent workflow, piped to am
 am	E	required	apply,commit,mailinfo	am	2	caller: a documented agent workflow, fed by format-patch
 mailinfo	E	required	-	mailinfo	0	run by am
 mailsplit	E	required	-	-	0	run by am
