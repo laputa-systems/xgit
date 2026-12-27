@@ -85,9 +85,6 @@ pub fn active_state(path: &Path) -> ActiveState {
 }
 
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     match active_state(path) {
         ActiveState::Listening => Err(io::Error::from_raw_os_error(libc::EADDRINUSE)),
         _ => {
