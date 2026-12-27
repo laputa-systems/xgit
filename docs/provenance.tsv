@@ -685,3 +685,18 @@ crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
 crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
 crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only
 crates/xgit-core/src/rm/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/src/commands/submodule.rs	git	git-submodule.sh	GPL-2.0-only
+crates/xgit-cli/src/commands/submodule_helper.rs	git	builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule.rs	git	submodule.c submodule-config.c builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule/add.rs	git	builtin/submodule--helper.c builtin/clone.c	GPL-2.0-only
+crates/xgit-core/src/submodule/clone.rs	git	builtin/submodule--helper.c builtin/clone.c	GPL-2.0-only
+crates/xgit-core/src/submodule/deinit.rs	git	builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule/foreach.rs	git	builtin/submodule--helper.c git-submodule.sh	GPL-2.0-only
+crates/xgit-core/src/submodule/gitdir.rs	git	submodule.c builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule/gitmodules.rs	git	submodule-config.c	GPL-2.0-only
+crates/xgit-core/src/submodule/init.rs	git	builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule/misc.rs	git	builtin/submodule--helper.c submodule.c	GPL-2.0-only
+crates/xgit-core/src/submodule/status.rs	git	builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule/summary.rs	git	builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule/sync.rs	git	builtin/submodule--helper.c	GPL-2.0-only
+crates/xgit-core/src/submodule/update.rs	git	builtin/submodule--helper.c	GPL-2.0-only

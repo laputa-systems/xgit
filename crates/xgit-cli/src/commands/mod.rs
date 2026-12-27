@@ -102,6 +102,8 @@ mod sparse_checkout;
 mod show_ref;
 mod status;
 mod stripspace;
+mod submodule;
+mod submodule_helper;
 mod switch;
 mod symbolic_ref;
 mod tag;
@@ -225,6 +227,8 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-ref", show_ref::run),
     ("status", status::run),
     ("stripspace", stripspace::run),
+    ("submodule", submodule::run),
+    ("submodule--helper", submodule_helper::run),
     ("switch", switch::run),
     ("symbolic-ref", symbolic_ref::run),
     ("tag", tag::run),
@@ -273,7 +277,7 @@ const REQUIRED: &str = "\
     merge-index merge-ours merge-tree mktag mktree multi-pack-index name-rev notes pack-objects \
     pack-redundant pack-refs pickaxe prune prune-packed push range-diff read-tree reflog refs \
     remote repack replace replay repo rerere reset rev-list rm send-pack show show-branch show-ref \
-    sparse-checkout submodule--helper symbolic-ref tag unpack-file unpack-objects update-index \
+    sparse-checkout submodule submodule--helper symbolic-ref tag unpack-file unpack-objects update-index \
     update-ref update-server-info verify-commit verify-tag whatchanged worktree write-tree";
 
 const WORK_TREE: &str = "\

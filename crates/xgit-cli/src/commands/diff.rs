@@ -995,6 +995,7 @@ fn detached_repository(environment: &Environment, directory: &Path) -> Result<Re
             precious_objects: false,
             partial_clone: None,
             relative_worktrees: false,
+            submodule_path_config: false,
         },
         config: Config::load(environment, None)?,
         setup: SetupPaths {

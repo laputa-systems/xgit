@@ -62,6 +62,7 @@ impl Fixture {
                 precious_objects: false,
                 partial_clone: None,
                 relative_worktrees: false,
+                submodule_path_config: false,
                 compat: None,
             },
             config: Config::default(),

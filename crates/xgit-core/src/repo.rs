@@ -81,9 +81,7 @@ pub struct Created {
 
 /// Refuses settings for new repositories that xgit does not know how to follow.
 pub fn check_defaults(config: &Config) -> Result<()> {
-    if config.flag("init.defaultsubmodulepathconfig")? == Some(true) {
-        return Err(Error::unsupported("init.defaultSubmodulePathConfig"));
-    }
+    let _ = config;
     Ok(())
 }
 
@@ -521,6 +519,10 @@ impl NewRepository<'_> {
             } else if existed {
                 self.unset(key);
             }
+        }
+        if self.repository.config.flag("init.defaultsubmodulepathconfig")?.unwrap_or(false) {
+            version = "1";
+            self.set("extensions.submodulepathconfig", "true")?;
         }
         if existed && needs_version_1(&Config::from_file(self.environment, &self.config_path(), Scope::Local)?)? {
             version = "1";

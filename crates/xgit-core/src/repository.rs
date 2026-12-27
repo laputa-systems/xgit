@@ -58,6 +58,8 @@ pub struct Format {
     pub partial_clone: Option<Vec<u8>>,
     /// `extensions.relativeWorktrees`.
     pub relative_worktrees: bool,
+    /// `extensions.submodulePathConfig`: submodule gitdirs come from configuration.
+    pub submodule_path_config: bool,
 }
 
 /// An opened repository. All paths are absolute.
@@ -504,8 +506,6 @@ pub(crate) enum Verdict {
 
 enum Extension {
     Applied,
-    /// Upstream knows it, xgit does not.
-    Missing,
     Unknown,
 }
 
@@ -521,6 +521,7 @@ impl Format {
         precious_objects: false,
         partial_clone: None,
         relative_worktrees: false,
+        submodule_path_config: false,
     };
 
     /// Reads the format and judges every extension.
@@ -529,12 +530,10 @@ impl Format {
         let mut format = Self::UNVERSIONED;
         let mut unknown: Vec<&[u8]> = Vec::new();
         let mut needs_v1: Vec<&[u8]> = Vec::new();
-        let mut missing = None;
         for entry in config.entries() {
             let Some(name) = entry.key.strip_prefix(b"extensions.") else { continue };
             match format.apply_extension(name, entry)? {
                 Extension::Applied => {}
-                Extension::Missing => missing = missing.or(Some(name)),
                 Extension::Unknown => {
                     unknown.push(name);
                     continue;
@@ -582,8 +581,7 @@ impl Format {
             let name = hash.name();
             Error::unsupported(format!("extensions.compatObjectFormat = {name} in a repository that uses {name}"))
         });
-        let missing = missing.map(|name| Error::Unsupported(message([&"repository extension " as _, &name as _])));
-        Ok(match missing.or(same) {
+        Ok(match same {
             Some(reason) => Verdict::Unsupported { reason, worktree_config: format.worktree_config },
             None => Verdict::Supported(format),
         })
@@ -616,10 +614,7 @@ impl Format {
                 let value = entry.string()?;
                 self.object_location = object_storage(value).ok_or_else(|| invalid(value))?;
             }
-            b"submodulepathconfig" => {
-                entry.flag()?;
-                return Ok(Extension::Missing);
-            }
+            b"submodulepathconfig" => self.submodule_path_config = entry.flag()?,
             _ => return Ok(Extension::Unknown),
         }
         Ok(Extension::Applied)
@@ -1050,10 +1045,9 @@ mod tests {
         let open = |fixture: &Fixture, notices: &Notices| {
             RepositoryForConfig::discover(&environment, &fixture.path("work"), notices)
         };
-        let extension = "submodulepathconfig = true";
+        let extension = "compatobjectformat = sha1";
         let fixture = Fixture::new("missing", &format!("{v1}{extension}\n[a]\nb = 1\n"));
-        let name = extension.split(' ').next().unwrap();
-        let reason = Error::unsupported(format!("repository extension {name}"));
+        let reason = Error::unsupported("extensions.compatObjectFormat = sha1 in a repository that uses sha1");
         assert_eq!(Repository::discover(&environment, &fixture.path("work")).unwrap_err(), reason);
         let repository = open(&fixture, &Notices::default()).unwrap().unwrap();
         assert_eq!(repository.config(&environment).unwrap().integer("a.b"), Ok(Some(1)));
