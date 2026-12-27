@@ -79,6 +79,7 @@ mod pack_refs;
 mod patch_id;
 mod prune;
 mod refs;
+mod repack;
 mod prune_packed;
 mod push;
 mod rev_parse;
@@ -213,6 +214,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
     ("refs", refs::run),
+    ("repack", repack::run),
     ("remote", remote::run),
     ("remote-http", remote_http::run),
     ("remote-https", remote_https::run),
