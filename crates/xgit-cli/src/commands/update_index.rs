@@ -223,7 +223,6 @@ fn refuse_missing_features(mut steps: Steps<'_, Id>, hash: HashKind) -> Result<(
                 continue;
             }
             Id::Unresolve | Id::Again => break,
-            Id::SplitIndex if !event.negated => "--split-index",
             Id::FsmonitorValid | Id::NoFsmonitorValid => "--fsmonitor-valid",
             _ => continue,
         };
@@ -235,6 +234,14 @@ fn refuse_missing_features(mut steps: Steps<'_, Id>, hash: HashKind) -> Result<(
 /// `core.untrackedCache` as a boolean; "keep" and other values are neither true nor false.
 fn untracked_cache_configured(repository: &Repository) -> Option<bool> {
     let entry = repository.config.get("core.untrackedcache")?;
+    match entry.value.as_deref() {
+        None => Some(true),
+        Some(value) => xgit_core::config::parse_bool(value),
+    }
+}
+
+fn split_index_configured(repository: &Repository) -> Option<bool> {
+    let entry = repository.config.get("core.splitindex")?;
     match entry.value.as_deref() {
         None => Some(true),
         Some(value) => xgit_core::config::parse_bool(value),
@@ -258,6 +265,7 @@ struct Last {
     force_write: bool,
     refresh_is_quiet: bool,
     untracked_cache: UntrackedCacheMode,
+    split_index: Option<bool>,
     fsmonitor: Option<bool>,
     /// -1 to show the version, 0 to keep it.
     version: i32,
@@ -312,6 +320,31 @@ impl Command<'_, '_> {
         if last.reads_paths {
             self.enter_work_tree()?;
             self.read_paths(last.nul_terminated)?;
+        }
+        match last.split_index {
+            None => {}
+            Some(true) => {
+                if split_index_configured(self.repository) == Some(false) {
+                    self.odb.notices().warning(
+                        "core.splitIndex is set to false; remove or change it, if you really want to \
+                         enable split index",
+                    );
+                }
+                if self.index.is_split() {
+                    self.index.mark_split_index_ordered();
+                } else {
+                    self.index.add_split_index();
+                }
+            }
+            Some(false) => {
+                if split_index_configured(self.repository) == Some(true) {
+                    self.odb.notices().warning(
+                        "core.splitIndex is set to true; remove or change it, if you really want to \
+                         disable split index",
+                    );
+                }
+                self.index.remove_split_index();
+            }
         }
         match last.untracked_cache {
             UntrackedCacheMode::Unspecified => {}
@@ -454,9 +487,10 @@ impl Command<'_, '_> {
                 };
             }
             Id::Fsmonitor => last.fsmonitor = Some(on),
+            Id::SplitIndex => last.split_index = Some(on),
             // Without the negation, `refuse_missing_features` has ended the command; with it,
-            // there is nothing to do because no split index gets this far.
-            Id::SplitIndex | Id::FsmonitorValid | Id::NoFsmonitorValid => {}
+            // there is nothing to do because no fsmonitor-valid marks get this far.
+            Id::FsmonitorValid | Id::NoFsmonitorValid => {}
         }
         Ok(())
     }
@@ -1047,7 +1081,7 @@ mod tests {
     fn missing_features_are_refused_before_earlier_words_act() {
         let root = repository("refused");
         let entry = format!("100644,{EMPTY_BLOB},a");
-        for option in ["--split-index", "--fsmonitor-valid"] {
+        for option in ["--fsmonitor-valid"] {
             let (result, _) = update(&root, &["--add", "--cacheinfo", &entry, option]);
             assert!(matches!(result, Err(Error::Unsupported(_))), "{option}: {result:?}");
             assert!(!root.join(".git/index").exists());
