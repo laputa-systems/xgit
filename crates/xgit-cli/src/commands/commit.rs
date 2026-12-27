@@ -2752,6 +2752,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             )?;
             context.write(&out)?;
         }
+        {
+            let mut err = io::stderr().lock();
+            xgit_core::autostash::apply_merge_autostash(
+                &repository,
+                &environment,
+                &refs,
+                &odb,
+                &directory,
+                context.out,
+                &mut err,
+            )?;
+        }
         Ok(0)
     })();
     prepared.cleanup();

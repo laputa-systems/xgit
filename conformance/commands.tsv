@@ -81,7 +81,7 @@ merge-recursive-ours	E	required	merge-recursive	-	0
 merge-recursive-theirs	E	required	merge-recursive	-	0	
 merge-subtree	E	required	merge-recursive	-	0	
 fmt-merge-msg	E	required	log	fmt-merge-msg	0	
-merge	E	required	merge-tree,commit,fmt-merge-msg	merge-cmd,autostash	28	
+merge	E	required	merge-tree,commit,fmt-merge-msg	merge-cmd,autostash,conformance/commands.tsv,crates/xgit-cli/src/commands/commit.rs,crates/xgit-cli/src/commands/reset.rs	28	
 rerere	E	required	merge-file	rerere	0	
 stash	E	required	merge-tree,commit,reset	stash	10	
 cherry-pick	E	required	merge-tree,commit,rerere	sequencer,crates/xgit-core/src/merge_ort.rs,crates/xgit-core/src/merge_ort/merge.rs,conformance/commands.tsv	0	
