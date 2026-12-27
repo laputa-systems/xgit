@@ -959,13 +959,14 @@ pub fn run(
         let reject_shallow = *reject_shallow;
         let branch_single = *branch_single;
         let mut lockfiles = Vec::new();
+    let bundle_directory = repository.work_tree.clone().unwrap_or_else(|| repository.git_dir.clone());
     if let Some(uri) = &options.bundle_uri {
         let bytes = uri.as_bytes();
         let mut has_heuristic = false;
         let status = crate::clone::uri::fetch_bundle_uri(
             environment,
             repository,
-            directory,
+            &bundle_directory,
             bytes,
             &mut has_heuristic,
             err,
@@ -982,7 +983,7 @@ pub fn run(
             let status = crate::clone::uri::fetch_bundle_list(
                 environment,
                 repository,
-                directory,
+                &bundle_directory,
                 &mut bundles,
                 err,
             )?;
