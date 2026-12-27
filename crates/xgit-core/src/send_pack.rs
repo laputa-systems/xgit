@@ -88,7 +88,12 @@ impl wire::WireStream for SendStream {
     }
 }
 
-pub use status::{print_helper_status, print_push_status, refs_pushed};
+pub use status::{
+    print_helper_status, print_push_status, push_had_errors, refs_pushed, reject_reasons, transport_anonymize_url,
+    StatusColors,
+    REJECT_ALREADY_EXISTS, REJECT_FETCH_FIRST, REJECT_NEEDS_FORCE, REJECT_NON_FF_HEAD, REJECT_NON_FF_OTHER,
+    REJECT_REF_NEEDS_UPDATE,
+};
 
 /// Upstream `SEND_PACK_PUSH_CERT_*`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,6 +194,31 @@ pub struct Ref {
     pub remote_status: Option<Vec<u8>>,
     pub report: Vec<PushReport>,
     pub peer_ref: Option<Box<Ref>>,
+    /// The remote-tracking ref that `--force-with-lease` read the expected value from.
+    pub tracking_ref: Option<Vec<u8>>,
+}
+
+/// One `--force-with-lease=<refname>[:<expect>]` or bare `--force-with-lease`.
+#[derive(Clone, Debug)]
+pub struct CasEntry {
+    pub refname: Vec<u8>,
+    pub use_tracking: bool,
+    /// `None` is the null object id, as in `<refname>:`.
+    pub expect: Option<Oid>,
+}
+
+/// Upstream `struct push_cas_option`.
+#[derive(Clone, Debug, Default)]
+pub struct CasOption {
+    pub use_tracking_for_rest: bool,
+    pub use_force_if_includes: bool,
+    pub entries: Vec<CasEntry>,
+}
+
+impl CasOption {
+    pub fn is_empty(&self) -> bool {
+        !self.use_tracking_for_rest && self.entries.is_empty()
+    }
 }
 
 impl Ref {
@@ -208,6 +238,7 @@ impl Ref {
             remote_status: None,
             report: Vec::new(),
             peer_ref: None,
+            tracking_ref: None,
         }
     }
 
@@ -275,6 +306,8 @@ pub fn get_local_heads(refs: &Refs) -> Result<Vec<Ref>> {
 pub struct MatchFlags {
     pub all: bool,
     pub mirror: bool,
+    pub prune: bool,
+    pub follow_tags: bool,
 }
 
 fn add_refspec_match(
@@ -360,6 +393,32 @@ fn match_explicit_lhs(
             Ok(None)
         }
     }
+}
+
+/// Upstream `check_push_refs`: rejects explicit refspecs whose source cannot be matched before
+/// any transport is opened.
+#[allow(clippy::too_many_arguments)]
+pub fn check_push_refs(
+    local: &[Ref],
+    rs: &Refspec,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    refs: &Refs,
+    odb: &Odb,
+    err: &mut dyn Write,
+) -> Result<bool> {
+    let mut ok = true;
+    for item in rs.items() {
+        if item.pattern || item.matching || item.negative {
+            continue;
+        }
+        let src = item.src.as_deref().unwrap_or_default();
+        if match_explicit_lhs(local, src, repository, environment, directory, refs, odb, err)?.is_none() {
+            ok = false;
+        }
+    }
+    Ok(ok)
 }
 
 fn guess_ref(dst: &[u8], matched_src: &Ref, refs: &Refs) -> Result<Option<Vec<u8>>> {
@@ -522,6 +581,117 @@ fn get_ref_match(
     Ok(Some((name, pattern.clone())))
 }
 
+/// Upstream `get_ref_match` in the `FROM_DST` direction: the local name a remote ref maps to.
+fn get_ref_match_from_dst(rs: &Refspec, reference: &Ref, send_mirror: bool) -> Result<Option<Vec<u8>>> {
+    let mut matching: Option<&RefspecItem> = None;
+    for item in rs.items() {
+        if item.negative {
+            continue;
+        }
+        if item.matching {
+            if matching.is_none() || item.force {
+                matching = Some(item);
+            }
+            continue;
+        }
+        if item.pattern {
+            let dst_side = item.dst.as_deref().unwrap_or_else(|| item.src.as_deref().unwrap_or_default());
+            if refspec::match_refname_with_pattern(
+                dst_side,
+                &reference.name,
+                Some(item.src.as_deref().unwrap_or_default()),
+            )?
+            .is_some()
+            {
+                matching = Some(item);
+                break;
+            }
+        }
+    }
+    let Some(item) = matching else { return Ok(None) };
+    if item.matching {
+        if !send_mirror && !reference.name.starts_with(b"refs/heads/") {
+            return Ok(None);
+        }
+        return Ok(Some(reference.name.clone()));
+    }
+    let dst_side = item.dst.as_deref().unwrap_or_else(|| item.src.as_deref().unwrap_or_default());
+    Ok(refspec::match_refname_with_pattern(dst_side, &reference.name, Some(item.src.as_deref().unwrap_or_default()))?)
+}
+
+/// Upstream `add_missing_tags`: annotated tags that a pushed tip reaches and the remote lacks.
+fn add_missing_tags(
+    local: &[Ref],
+    remote: &mut Vec<Ref>,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+) -> Result<()> {
+    let mut dst_tags: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut sent_tips: Vec<Oid> = Vec::new();
+    let add_tip = |oid: &Oid, tips: &mut Vec<Oid>| -> Result<()> {
+        if oid.is_null() {
+            return Ok(());
+        }
+        if let Some(commit) = commit_oid(odb, oid)?
+            && !tips.contains(&commit)
+        {
+            tips.push(commit);
+        }
+        Ok(())
+    };
+    for reference in remote.iter() {
+        if let Some(peer) = &reference.peer_ref {
+            if !peer.new_oid.is_null() {
+                add_tip(&peer.new_oid, &mut sent_tips)?;
+            } else {
+                add_tip(&reference.old_oid, &mut sent_tips)?;
+            }
+        } else {
+            add_tip(&reference.old_oid, &mut sent_tips)?;
+        }
+        if reference.name.starts_with(b"refs/tags/") {
+            dst_tags.insert(reference.name.clone());
+        }
+    }
+    let mut missing: Vec<(Ref, Oid)> = Vec::new();
+    for reference in local {
+        if !reference.name.starts_with(b"refs/tags/") || dst_tags.contains(&reference.name) {
+            continue;
+        }
+        let object = odb.read(&reference.new_oid).map_err(Error::from)?;
+        if !object.is_some_and(|object| object.kind == ObjectKind::Tag) {
+            continue;
+        }
+        if let Some(commit) = commit_oid(odb, &reference.new_oid)? {
+            missing.push((reference.clone(), commit));
+        }
+    }
+    if sent_tips.is_empty() {
+        return Ok(());
+    }
+    let mut walk = Walk::new(odb, repository, environment, directory);
+    let mut added = Vec::new();
+    for (tag, commit) in missing {
+        let mut reachable = false;
+        for tip in &sent_tips {
+            if walk.is_ancestor(commit, *tip)? {
+                reachable = true;
+                break;
+            }
+        }
+        if reachable {
+            let mut linked = Ref::fresh(odb.hash(), tag.name.clone());
+            linked.new_oid = tag.new_oid;
+            linked.peer_ref = Some(Box::new(tag));
+            added.push(linked);
+        }
+    }
+    remote.extend(added);
+    Ok(())
+}
+
 /// Upstream `match_push_refs`.
 #[allow(clippy::too_many_arguments)]
 pub fn match_push_refs(
@@ -575,6 +745,27 @@ pub fn match_push_refs(
         };
         remote[dst_index].peer_ref = Some(Box::new(reference.clone()));
         remote[dst_index].force = pattern.force;
+    }
+    if flags.follow_tags {
+        add_missing_tags(local, remote, repository, environment, directory, odb)?;
+    }
+    if flags.prune {
+        let mut deletions = Vec::new();
+        for (index, reference) in remote.iter().enumerate() {
+            if reference.peer_ref.is_some() {
+                continue;
+            }
+            if let Some(src_name) = get_ref_match_from_dst(rs, reference, flags.mirror)?
+                && !local.iter().any(|candidate| candidate.name == src_name)
+            {
+                deletions.push(index);
+            }
+        }
+        for index in deletions {
+            let mut deletion = Ref::fresh(odb.hash(), b"(delete)".to_vec());
+            deletion.new_oid = Oid::null(odb.hash());
+            remote[index].peer_ref = Some(Box::new(deletion));
+        }
     }
     remote.retain(|reference| !refspec::refname_matches_negative_refspec_item(&reference.name, rs));
     Ok(!errs)
@@ -639,6 +830,345 @@ pub fn set_ref_status_for_push(
         }
     }
     Ok(())
+}
+
+fn remote_tracking(
+    remote: Option<&Remote>,
+    refname: &[u8],
+    refs: &Refs,
+) -> Result<Option<(Oid, Vec<u8>)>> {
+    let Some(remote) = remote else { return Ok(None) };
+    let Some(dst) = remote.fetch.apply(refname)? else { return Ok(None) };
+    match refs.resolve(&dst)? {
+        Resolution::Found { oid, .. } => Ok(Some((oid, dst))),
+        _ => Ok(None),
+    }
+}
+
+fn apply_cas_tracking(
+    cas: &CasOption,
+    remote: Option<&Remote>,
+    reference: &mut Ref,
+    refs: &Refs,
+    hash: HashKind,
+) -> Result<()> {
+    reference.expect_old_sha1 = true;
+    match remote_tracking(remote, &reference.name, refs)? {
+        Some((oid, tracking)) => {
+            reference.old_oid_expect = oid;
+            reference.tracking_ref = Some(tracking);
+            reference.check_reachable = cas.use_force_if_includes;
+        }
+        None => {
+            reference.old_oid_expect = Oid::null(hash);
+            reference.tracking_ref = None;
+        }
+    }
+    Ok(())
+}
+
+fn apply_one_cas(
+    remote_refs: &mut [Ref],
+    remote: Option<&Remote>,
+    cas: &CasOption,
+    entry: &CasEntry,
+    refs: &Refs,
+    hash: HashKind,
+) -> Result<()> {
+    for name in crate::refs::candidates(&entry.refname) {
+        let Some(reference) = remote_refs.iter_mut().find(|reference| reference.name == name) else {
+            continue;
+        };
+        if reference.expect_old_sha1 {
+            continue;
+        }
+        if entry.use_tracking {
+            apply_cas_tracking(cas, remote, reference, refs, hash)?;
+        } else {
+            reference.expect_old_sha1 = true;
+            reference.old_oid_expect = entry.expect.unwrap_or_else(|| Oid::null(hash));
+        }
+    }
+    Ok(())
+}
+
+fn local_ref_for(remote_name: &[u8]) -> Option<Vec<u8>> {
+    if remote_name.is_empty() {
+        return None;
+    }
+    if remote_name.starts_with(b"refs/") {
+        return Some(remote_name.to_vec());
+    }
+    if remote_name.starts_with(b"heads/") || remote_name.starts_with(b"tags/") || remote_name.starts_with(b"remotes/") {
+        return Some([b"refs/" as &[u8], remote_name].concat());
+    }
+    Some([b"refs/heads/" as &[u8], remote_name].concat())
+}
+
+fn is_reachable_in_reflog(
+    local: &[u8],
+    remote: &Ref,
+    refs: &Refs,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+) -> Result<bool> {
+    let Some(remote_commit) = commit_oid(odb, &remote.old_oid)? else { return Ok(false) };
+    let remote_date = match &remote.tracking_ref {
+        Some(name) => refs
+            .reflog(name)?
+            .and_then(|log| log.entries.last().map(|entry| entry.time))
+            .unwrap_or(0),
+        None => 0,
+    };
+    let Some(log) = refs.reflog(local)? else { return Ok(false) };
+    let mut local_commits = Vec::new();
+    for entry in log.entries.iter().rev() {
+        if entry.new == remote_commit {
+            return Ok(true);
+        }
+        if let Some(commit) = commit_oid(odb, &entry.new)? {
+            local_commits.push(commit);
+        }
+        if entry.time < remote_date {
+            break;
+        }
+    }
+    if local_commits.is_empty() {
+        return Ok(false);
+    }
+    let mut walk = Walk::new(odb, repository, environment, directory);
+    for commit in local_commits {
+        if walk.is_ancestor(remote_commit, commit)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_if_includes_upstream(
+    reference: &mut Ref,
+    refs: &Refs,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+) -> Result<()> {
+    let Some(local) = local_ref_for(&reference.name) else { return Ok(()) };
+    if !is_reachable_in_reflog(&local, reference, refs, repository, environment, directory, odb)? {
+        reference.unreachable = true;
+    }
+    Ok(())
+}
+
+/// Upstream `apply_push_cas`.
+pub fn apply_push_cas(
+    cas: &CasOption,
+    remote: Option<&Remote>,
+    remote_refs: &mut [Ref],
+    refs: &Refs,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+) -> Result<()> {
+    let hash = odb.hash();
+    for entry in &cas.entries {
+        apply_one_cas(remote_refs, remote, cas, entry, refs, hash)?;
+    }
+    if cas.use_tracking_for_rest {
+        for reference in remote_refs.iter_mut() {
+            if reference.expect_old_sha1 {
+                continue;
+            }
+            apply_cas_tracking(cas, remote, reference, refs, hash)?;
+        }
+    }
+    for reference in remote_refs.iter_mut() {
+        if reference.check_reachable {
+            check_if_includes_upstream(reference, refs, repository, environment, directory, odb)?;
+        }
+    }
+    Ok(())
+}
+
+/// What one exchange over a transport did, before the push command reports it.
+pub struct ExchangeResult {
+    pub refs: Vec<Ref>,
+    /// Upstream `send_pack()` return: 0 all refs fine, 1 a rejected ref, negative a send failure.
+    pub exchange_status: i32,
+    /// The exit status of the transport child that carried the exchange.
+    pub finish_status: i32,
+    pub matched: bool,
+    pub hook_failed: bool,
+    /// The remote advertised no refs and there was nothing to send.
+    pub empty_remote: bool,
+}
+
+/// Connects, advertises, matches refs, applies compare-and-swap and status rules, calls
+/// `before_send`, and sends the pack. Reporting and local updates belong to the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_refs(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    destination: &[u8],
+    refspec: &mut Refspec,
+    args: &Args,
+    remote: Option<&Remote>,
+    match_flags: MatchFlags,
+    cas: Option<&CasOption>,
+    before_send: Option<&mut dyn FnMut(&[Ref]) -> Result<bool>>,
+    err: &mut dyn Write,
+) -> Result<ExchangeResult> {
+    if args.push_cert != PushCertificate::Never {
+        return Err(Error::unsupported("signed pushes"));
+    }
+    if let Some(remote) = remote
+        && !remote_has_url(remote, destination)
+    {
+        return Err(Error::Fatal(message([
+            &"Destination " as _,
+            &destination as _,
+            &" is not a uri for " as _,
+            &remote.name as _,
+        ])));
+    }
+    let config: &Config = &repository.config;
+    let refs = Refs::open(repository)?;
+    let odb = Odb::open(repository, environment, directory, &refs)?;
+    let mut effective_args = args.clone();
+    let mut stream = if args.stateless_rpc {
+        SendStream::Stdio(StdioStream)
+    } else if let Some(scheme) = crate::transport::http_scheme(destination) {
+        connect::check_transport_allowed(environment, config, scheme)?;
+        let mut helper = RemoteHelper::spawn(environment, Some(repository), destination)?;
+        helper.write_line(b"stateless-rpc git-receive-pack")?;
+        effective_args.stateless_rpc = true;
+        SendStream::Helper(helper)
+    } else {
+        let program = receive_program(&args.receivepack, destination)?;
+        let connection =
+            connect::connect(environment, config, destination, &program, ProtocolVersion::V0)?;
+        match connection {
+            Connection::Tunnel(tunnel) => SendStream::Tunnel(tunnel),
+            Connection::Local(_) => {
+                return Err(Error::unsupported("local upload-pack used as receive-pack"));
+            }
+        }
+    };
+    let args = &effective_args;
+    let advertised = match wire::advertisement(&mut stream, repository.format.hash) {
+        Ok(advertised) => advertised,
+        Err(error) => {
+            stream.half_close();
+            let _ = stream.finish();
+            return Err(error);
+        }
+    };
+    let mut remote_refs = advertised.refs.clone();
+    let local_refs = get_local_heads(&refs)?;
+    let mut match_flags = match_flags;
+    match_flags.all |= args.send_all;
+    match_flags.mirror |= args.send_mirror;
+    let matched = match_push_refs(
+        &local_refs,
+        &mut remote_refs,
+        refspec,
+        match_flags,
+        repository,
+        environment,
+        directory,
+        &refs,
+        &odb,
+        err,
+    )?;
+    if !matched {
+        stream.half_close();
+        let finish_status = stream.finish();
+        return Ok(ExchangeResult {
+            refs: remote_refs,
+            exchange_status: -1,
+            finish_status,
+            matched: false,
+            hook_failed: false,
+            empty_remote: false,
+        });
+    }
+    if let Some(cas) = cas
+        && !cas.is_empty()
+    {
+        apply_push_cas(cas, remote, &mut remote_refs, &refs, repository, environment, directory, &odb)?;
+    }
+    set_ref_status_for_push(
+        &mut remote_refs,
+        args.send_mirror,
+        args.force_update,
+        repository,
+        environment,
+        directory,
+        &odb,
+    )?;
+    if let Some(before_send) = before_send
+        && !before_send(&remote_refs)?
+    {
+        stream.half_close();
+        let finish_status = stream.finish();
+        return Ok(ExchangeResult {
+            refs: remote_refs,
+            exchange_status: -1,
+            finish_status,
+            matched: true,
+            hook_failed: true,
+            empty_remote: false,
+        });
+    }
+    let shallow_oids =
+        shallow_entries(repository, environment, directory, repository.format.hash)?;
+    let commons = if config.flag("push.negotiate")?.unwrap_or(false) {
+        get_commons_through_negotiation(environment, repository, destination, &remote_refs, err)?
+    } else {
+        Vec::new()
+    };
+    let mut extra_have = advertised.extra_have.clone();
+    extra_have.extend(commons);
+    let empty_remote = remote_refs.is_empty();
+    let exchanged = if empty_remote {
+        Ok(0)
+    } else {
+        wire::exchange(
+            &mut stream,
+            repository,
+            environment,
+            directory,
+            &odb,
+            args,
+            &mut remote_refs,
+            &extra_have,
+            &shallow_oids,
+            &advertised.capabilities,
+            err,
+        )
+    };
+    let exchange_status = match exchanged {
+        Ok(ret) => ret,
+        Err(error) => {
+            stream.half_close();
+            let _ = stream.finish();
+            return Err(error);
+        }
+    };
+    stream.half_close();
+    let finish_status = stream.finish();
+    Ok(ExchangeResult {
+        refs: remote_refs,
+        exchange_status,
+        finish_status,
+        matched: true,
+        hook_failed: false,
+        empty_remote,
+    })
 }
 
 /// Upstream `check_to_send_update`.
@@ -817,129 +1347,44 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8> {
-    if args.push_cert != PushCertificate::Never {
-        return Err(Error::unsupported("signed pushes"));
-    }
-    if let Some(remote) = remote
-        && !remote_has_url(remote, destination)
-    {
-        return Err(Error::Fatal(message([
-            &"Destination " as _,
-            &destination as _,
-            &" is not a uri for " as _,
-            &remote.name as _,
-        ])));
-    }
-    let config: &Config = &repository.config;
-    let refs = Refs::open(repository)?;
-    let odb = Odb::open(repository, environment, directory, &refs)?;
-    let mut effective_args = args.clone();
-    let mut stream = if args.stateless_rpc {
-        SendStream::Stdio(StdioStream)
-    } else if let Some(scheme) = crate::transport::http_scheme(destination) {
-        connect::check_transport_allowed(environment, config, scheme)?;
-        let mut helper = RemoteHelper::spawn(environment, Some(repository), destination)?;
-        helper.write_line(b"stateless-rpc git-receive-pack")?;
-        effective_args.stateless_rpc = true;
-        SendStream::Helper(helper)
-    } else {
-        let program = receive_program(&args.receivepack, destination)?;
-        let connection =
-            connect::connect(environment, config, destination, &program, ProtocolVersion::V0)?;
-        match connection {
-            Connection::Tunnel(tunnel) => SendStream::Tunnel(tunnel),
-            Connection::Local(_) => {
-                return Err(Error::unsupported("local upload-pack used as receive-pack"));
-            }
-        }
-    };
-    let args = &effective_args;
-    let advertised = match wire::advertisement(&mut stream, repository.format.hash) {
-        Ok(advertised) => advertised,
-        Err(error) => {
-            stream.half_close();
-            let _ = stream.finish();
-            return Err(error);
-        }
-    };
-    let mut remote_refs = advertised.refs.clone();
-    let local_refs = get_local_heads(&refs)?;
-    let flags = MatchFlags { all: args.send_all, mirror: args.send_mirror };
-    let matched = match_push_refs(
-        &local_refs,
-        &mut remote_refs,
-        refspec,
-        flags,
+    let flags = MatchFlags { all: args.send_all, mirror: args.send_mirror, ..MatchFlags::default() };
+    let result = exchange_refs(
         repository,
         environment,
         directory,
-        &refs,
-        &odb,
+        destination,
+        refspec,
+        args,
+        remote,
+        flags,
+        None,
+        None,
         err,
     )?;
-    if !matched {
-        stream.half_close();
-        let _ = stream.finish();
+    if !result.matched {
         return Ok(255);
     }
-    set_ref_status_for_push(
-        &mut remote_refs,
-        args.send_mirror,
-        args.force_update,
-        repository,
-        environment,
-        directory,
-        &odb,
-    )?;
-    let shallow_oids =
-        shallow_entries(repository, environment, directory, repository.format.hash)?;
-    let commons = if config.flag("push.negotiate")?.unwrap_or(false) {
-        get_commons_through_negotiation(environment, repository, destination, &remote_refs, err)?
-    } else {
-        Vec::new()
-    };
-    let mut extra_have = advertised.extra_have.clone();
-    extra_have.extend(commons);
-    let exchanged = if remote_refs.is_empty() {
+    if result.empty_remote {
         put(
             err,
             b"No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.\n",
         )?;
-        Ok(0)
-    } else {
-        wire::exchange(
-            &mut stream,
-            repository,
-            environment,
-            directory,
-            &odb,
-            args,
-            &mut remote_refs,
-            &extra_have,
-            &shallow_oids,
-            &advertised.capabilities,
-            err,
-        )
-    };
-    let ret = match exchanged {
-        Ok(ret) => ret,
-        Err(error) => {
-            stream.half_close();
-            let _ = stream.finish();
-            return Err(error);
-        }
-    };
+    }
     if helper_status {
-        print_helper_status(&remote_refs, out)?;
+        print_helper_status(&result.refs, out)?;
     }
-    stream.half_close();
-    let finish_status = stream.finish();
-    let mut ret = ret | finish_status;
+    let mut ret = result.exchange_status | result.finish_status;
     if !helper_status {
-        print_push_status(destination, &remote_refs, args.verbose, false, err)?;
+        print_push_status(
+            destination,
+            &result.refs,
+            args.verbose,
+            false,
+            &StatusColors::default(),
+            err,
+        )?;
     }
-    let _ = remote;
-    if ret == 0 && !refs_pushed(&remote_refs) {
+    if ret == 0 && !refs_pushed(&result.refs) {
         put(err, b"Everything up-to-date\n")?;
     }
     ret &= 0xff;

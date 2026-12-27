@@ -9,6 +9,48 @@ use super::{put, PushReport, Ref, RefStatus};
 const SUMMARY_WIDTH: usize = 17;
 const ABBREV: usize = 7;
 
+/// ANSI sequences around a rejected status line, from `color.transport`.
+#[derive(Clone, Debug, Default)]
+pub struct StatusColors {
+    pub rejected: Vec<u8>,
+    pub reset: Vec<u8>,
+}
+
+pub const REJECT_NON_FF_HEAD: u8 = 1 << 0;
+pub const REJECT_NON_FF_OTHER: u8 = 1 << 1;
+pub const REJECT_ALREADY_EXISTS: u8 = 1 << 2;
+pub const REJECT_FETCH_FIRST: u8 = 1 << 3;
+pub const REJECT_NEEDS_FORCE: u8 = 1 << 4;
+pub const REJECT_REF_NEEDS_UPDATE: u8 = 1 << 5;
+
+pub fn push_had_errors(refs: &[Ref]) -> bool {
+    refs.iter().any(|reference| {
+        !matches!(reference.status, RefStatus::None | RefStatus::UpToDate | RefStatus::Ok)
+    })
+}
+
+/// Upstream `transport_print_push_status`'s `reject_reasons`, which decide on the advice.
+pub fn reject_reasons(refs: &[Ref], head: Option<&[u8]>) -> u8 {
+    let mut reasons = 0u8;
+    for reference in refs {
+        match reference.status {
+            RefStatus::RejectNonFastforward => {
+                if head == Some(reference.name.as_slice()) {
+                    reasons |= REJECT_NON_FF_HEAD;
+                } else {
+                    reasons |= REJECT_NON_FF_OTHER;
+                }
+            }
+            RefStatus::RejectAlreadyExists => reasons |= REJECT_ALREADY_EXISTS,
+            RefStatus::RejectFetchFirst => reasons |= REJECT_FETCH_FIRST,
+            RefStatus::RejectNeedsForce => reasons |= REJECT_NEEDS_FORCE,
+            RefStatus::RejectRemoteUpdated => reasons |= REJECT_REF_NEEDS_UPDATE,
+            _ => {}
+        }
+    }
+    reasons
+}
+
 fn abbrev(oid: &crate::oid::Oid) -> String {
     let text = oid.to_string();
     text[..ABBREV.min(text.len())].to_owned()
@@ -64,6 +106,7 @@ fn print_ref_status(
     msg: Option<&[u8]>,
     report: Option<&PushReport>,
     porcelain: bool,
+    colors: &StatusColors,
     out: &mut dyn Write,
 ) -> Result<()> {
     let to_name = report.and_then(|report| report.ref_name.as_deref()).unwrap_or(&to.name);
@@ -88,10 +131,19 @@ fn print_ref_status(
         line.push(b'\n');
         return put(out, &line);
     }
-    let mut line = vec![b' ', flag, b' '];
+    let failed = !matches!(to.status, RefStatus::None | RefStatus::UpToDate | RefStatus::Ok);
+    let mut line = vec![b' '];
+    if failed {
+        line.extend_from_slice(&colors.rejected);
+    }
+    line.push(flag);
+    line.push(b' ');
     line.extend_from_slice(summary);
     if summary.len() < SUMMARY_WIDTH {
         line.extend(std::iter::repeat_n(b' ', SUMMARY_WIDTH - summary.len()));
+    }
+    if failed {
+        line.extend_from_slice(&colors.reset);
     }
     line.push(b' ');
     if let Some(from) = from {
@@ -114,6 +166,7 @@ fn print_ok_ref_status(
     reference: &Ref,
     report: Option<&PushReport>,
     porcelain: bool,
+    colors: &StatusColors,
     out: &mut dyn Write,
 ) -> Result<()> {
     let old_oid = report.and_then(|report| report.old_oid).unwrap_or(reference.old_oid);
@@ -121,7 +174,7 @@ fn print_ok_ref_status(
     let ref_name = report.and_then(|report| report.ref_name.as_deref()).unwrap_or(&reference.name);
     let forced = report.map_or(reference.forced_update, |report| report.forced_update);
     if reference.deletion {
-        return print_ref_status(b'-', b"[deleted]", reference, None, None, report, porcelain, out);
+        return print_ref_status(b'-', b"[deleted]", reference, None, None, report, porcelain, colors, out);
     }
     if old_oid.is_null() {
         let summary: &[u8] = if ref_name.starts_with(b"refs/tags/") {
@@ -139,6 +192,7 @@ fn print_ok_ref_status(
             None,
             report,
             porcelain,
+            colors,
             out,
         );
     }
@@ -151,7 +205,7 @@ fn print_ok_ref_status(
         (b' ', None)
     };
     quickref.extend_from_slice(abbrev(&new_oid).as_bytes());
-    print_ref_status(flag, &quickref, reference, reference.peer_ref.as_deref(), msg, report, porcelain, out)
+    print_ref_status(flag, &quickref, reference, reference.peer_ref.as_deref(), msg, report, porcelain, colors, out)
 }
 
 fn print_one_report(
@@ -160,6 +214,7 @@ fn print_one_report(
     count: usize,
     report: Option<&PushReport>,
     porcelain: bool,
+    colors: &StatusColors,
     out: &mut dyn Write,
 ) -> Result<()> {
     if count == 0 {
@@ -170,7 +225,7 @@ fn print_one_report(
     }
     let from: Option<&Ref> = reference.peer_ref.as_deref();
     match reference.status {
-        RefStatus::None => print_ref_status(b'X', b"[no match]", reference, None, None, report, porcelain, out),
+        RefStatus::None => print_ref_status(b'X', b"[no match]", reference, None, None, report, porcelain, colors, out),
         RefStatus::RejectNoDelete => print_ref_status(
             b'!',
             b"[rejected]",
@@ -179,6 +234,7 @@ fn print_one_report(
             Some(b"remote does not support deleting refs"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::UpToDate => print_ref_status(
@@ -189,6 +245,7 @@ fn print_one_report(
             None,
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RejectNonFastforward => print_ref_status(
@@ -199,6 +256,7 @@ fn print_one_report(
             Some(b"non-fast-forward"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RejectAlreadyExists => print_ref_status(
@@ -209,6 +267,7 @@ fn print_one_report(
             Some(b"already exists"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RejectFetchFirst => print_ref_status(
@@ -219,6 +278,7 @@ fn print_one_report(
             Some(b"fetch first"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RejectNeedsForce => print_ref_status(
@@ -229,6 +289,7 @@ fn print_one_report(
             Some(b"needs force"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RejectStale => print_ref_status(
@@ -239,6 +300,7 @@ fn print_one_report(
             Some(b"stale info"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RejectRemoteUpdated => print_ref_status(
@@ -249,6 +311,7 @@ fn print_one_report(
             Some(b"remote ref updated since checkout"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RejectShallow => print_ref_status(
@@ -259,6 +322,7 @@ fn print_one_report(
             Some(b"new shallow roots not allowed"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::RemoteReject => print_ref_status(
@@ -269,6 +333,7 @@ fn print_one_report(
             reference.remote_status.as_deref(),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::ExpectingReport => print_ref_status(
@@ -279,6 +344,7 @@ fn print_one_report(
             Some(b"remote failed to report status"),
             report,
             porcelain,
+            colors,
             out,
         ),
         RefStatus::AtomicPushFailed => print_ref_status(
@@ -289,9 +355,10 @@ fn print_one_report(
             Some(b"atomic push failed"),
             report,
             porcelain,
+            colors,
             out,
         ),
-        RefStatus::Ok => print_ok_ref_status(reference, report, porcelain, out),
+        RefStatus::Ok => print_ok_ref_status(reference, report, porcelain, colors, out),
     }
 }
 
@@ -300,14 +367,15 @@ fn print_one_status(
     dest: &[u8],
     count: usize,
     porcelain: bool,
+    colors: &StatusColors,
     out: &mut dyn Write,
 ) -> Result<usize> {
     if reference.report.is_empty() {
-        print_one_report(reference, dest, count, None, porcelain, out)?;
+        print_one_report(reference, dest, count, None, porcelain, colors, out)?;
         return Ok(1);
     }
     for (index, report) in reference.report.iter().enumerate() {
-        print_one_report(reference, dest, count + index, Some(report), porcelain, out)?;
+        print_one_report(reference, dest, count + index, Some(report), porcelain, colors, out)?;
     }
     Ok(reference.report.len())
 }
@@ -318,24 +386,25 @@ pub fn print_push_status(
     refs: &[Ref],
     verbose: bool,
     porcelain: bool,
+    colors: &StatusColors,
     out: &mut dyn Write,
 ) -> Result<()> {
     let mut count = 0usize;
     if verbose {
         for reference in refs {
             if reference.status == RefStatus::UpToDate {
-                count += print_one_status(reference, dest, count, porcelain, out)?;
+                count += print_one_status(reference, dest, count, porcelain, colors, out)?;
             }
         }
     }
     for reference in refs {
         if reference.status == RefStatus::Ok {
-            count += print_one_status(reference, dest, count, porcelain, out)?;
+            count += print_one_status(reference, dest, count, porcelain, colors, out)?;
         }
     }
     for reference in refs {
         if !matches!(reference.status, RefStatus::None | RefStatus::UpToDate | RefStatus::Ok) {
-            count += print_one_status(reference, dest, count, porcelain, out)?;
+            count += print_one_status(reference, dest, count, porcelain, colors, out)?;
         }
     }
     Ok(())
@@ -427,7 +496,7 @@ mod tests {
         remote.new_oid = oid;
         remote.status = RefStatus::Ok;
         let mut out = Vec::new();
-        print_push_status(b"./remote", std::slice::from_ref(&remote), false, false, &mut out).unwrap();
+        print_push_status(b"./remote", std::slice::from_ref(&remote), false, false, &StatusColors::default(), &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "To ./remote\n * [new branch]      main -> main\n");
     }
 }

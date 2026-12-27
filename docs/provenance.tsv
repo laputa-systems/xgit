@@ -685,3 +685,5 @@ crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
 crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
 crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only
 crates/xgit-core/src/rm/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/push.rs	git	builtin/push.c transport.c remote.c	GPL-2.0-only
+crates/xgit-cli/src/commands/push.rs	git	builtin/push.c	GPL-2.0-only
