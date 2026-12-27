@@ -21,7 +21,7 @@ mod tests {
         let mut out = Vec::new();
         let mut context = Context::new(Environment::default(), &mut out);
         let answer = run(&mut context, &[OsString::from("-h")]);
-        let Some(Err(Error::Usage { text, requested: true })) = answer else {
+        let Err(Error::Usage { text, requested: true }) = answer else {
             panic!("-h was not answered as requested usage");
         };
         assert!(text.starts_with(b"usage: git add [<options>] [--] <pathspec>...\n\n"));
