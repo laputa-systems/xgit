@@ -306,6 +306,7 @@ struct Cli<'a> {
     reflog_args: Vec<Vec<u8>>,
     show_merge: bool,
     read_stdin_done: bool,
+    i_still_use_this: bool,
 }
 
 impl<'a> Cli<'a> {
@@ -1020,6 +1021,14 @@ impl<'a> Cli<'a> {
     }
 
     fn parse_option(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
+        if !xgit_core::BREAKING_CHANGES && arg == b"--i-still-use-this" {
+            self.i_still_use_this = true;
+            return Ok(true);
+        }
+        if !xgit_core::BREAKING_CHANGES && arg == b"--no-i-still-use-this" {
+            self.i_still_use_this = false;
+            return Ok(true);
+        }
         if self.revision_pseudo(argv, i, arg)? {
             return Ok(true);
         }
@@ -1554,6 +1563,19 @@ impl<'a> Cli<'a> {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    run_inner(context, arguments, false)
+}
+
+#[cfg(not(feature = "breaking-changes"))]
+pub(crate) fn run_whatchanged(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    run_inner(context, arguments, true)
+}
+
+fn run_inner(
+    context: &mut Context<'_>,
+    arguments: &[OsString],
+    whatchanged: bool,
+) -> Result<u8> {
     usage_if_asked(arguments)?;
     let repository = context.repository()?;
     let directory = context.directory()?.to_owned();
@@ -1665,7 +1687,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             log_size: false,
             show_root_diff: cfg.default_show_root,
             no_commit_id: false,
-            always_show_header: true,
+            always_show_header: !whatchanged,
             full_diff: false,
             quiet: false,
             verbose_header: true,
@@ -1684,7 +1706,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             reflog_args: Vec::new(),
             show_merge: false,
             read_stdin_done: false,
+            i_still_use_this: false,
         };
+        if whatchanged {
+            cli.revision.options_mut().simplify_history = false;
+        }
         let mut i = 0usize;
         while i < raw_args.len() {
             let arg = raw_args[i].clone();
@@ -1816,9 +1842,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if cli.revision.options().first_parent_only && cli.separate_merges {
             cli.first_parent_merges = true;
         }
-        if cli.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0 {
-            cli.diff_enabled = true;
-        }
         if cli.diff.pickaxe.is_some() || cli.diff.find_object.is_some() || cli.diff.filter.is_some() || follow {
             cli.diff_enabled = true;
         }
@@ -1837,6 +1860,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         if (cli.merges_imply_patch || cli.merges_need_diff) && cli.diff.output_format == 0 {
             cli.diff.output_format = diff::DIFF_FORMAT_PATCH;
+        }
+        if whatchanged {
+            if cli.diff.output_format == 0 {
+                cli.diff.output_format = diff::DIFF_FORMAT_RAW;
+            }
+            cli.diff_enabled = true;
+        }
+        if cli.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0 {
+            cli.diff_enabled = true;
         }
         if cli.saw_g && cli.saw_s {
             return Err(fatal("options '-G', '-S', and '--find-object' cannot be used together"));
@@ -1879,6 +1911,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         if cli.graph {
             cli.revision.options_mut().graph = false;
+        }
+        if whatchanged && !cli.i_still_use_this {
+            refuse_whatchanged()?;
         }
         let configured = pretty::configured_abbrev(&config, cli.abbrev)?;
         let hex_len = odb.hash().hex_len();
@@ -2298,6 +2333,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+fn refuse_whatchanged() -> Result<()> {
+    const MESSAGE: &[u8] = b"'git whatchanged' will be removed soon.\n\nhint: You can replace 'git whatchanged <opts>' with:\nhint:\tgit log <opts> --raw --no-merges\nhint: Or make an alias:\nhint:\tgit config set --global alias.whatchanged 'log --raw --no-merges'\n\nIf you need a replacement:\n\n- Read https://git-scm.com/docs/BreakingChanges.html.\n\n- Check what others on the mailing list suggest as a replacement:\n  https://lore.kernel.org/git/?q=git%20whatchanged\n\n- Send an email to <git@vger.kernel.org> asking for help, only if\n  suggestions by others do not work for you.\n\n";
+    let _ = std::io::stderr().lock().write_all(MESSAGE);
+    Err(fatal("refusing to run without --i-still-use-this"))
 }
 
 fn follow_pathspec_ok(pathspec: &Pathspec) -> bool {
