@@ -232,6 +232,29 @@ check_format() {
 	fi
 }
 
+init_repo() {
+	ir_label=$1
+	ir_dir=$2
+	ir_desc=$3
+	ir_hash=$4
+	ir_refs=$5
+	shift 5
+	case "$ir_hash/$ir_refs" in
+	sha256/reftable)
+		xok "$ir_label: $ir_desc" "$ir_dir" init -q "$@" --object-format=sha256 --ref-format=reftable .
+		;;
+	sha256/files)
+		xok "$ir_label: $ir_desc" "$ir_dir" init -q "$@" --object-format=sha256 .
+		;;
+	sha1/reftable)
+		xok "$ir_label: $ir_desc" "$ir_dir" init -q "$@" --ref-format=reftable .
+		;;
+	*)
+		xok "$ir_label: $ir_desc" "$ir_dir" init -q "$@" .
+		;;
+	esac
+}
+
 lifecycle() {
 	lc_hash=$1
 	lc_refs=$2
@@ -240,11 +263,7 @@ lifecycle() {
 	lc_repo="$lc_dir/repo"
 	lc_linked="$lc_dir/linked"
 	mkdir -p "$lc_repo"
-	lc_flags=""
-	if [ "$lc_hash" = sha256 ]; then lc_flags="$lc_flags --object-format=sha256"; fi
-	if [ "$lc_refs" = reftable ]; then lc_flags="$lc_flags --ref-format=reftable"; fi
-	# shellcheck disable=SC2086
-	xok "$lc_label: xgit init" "$lc_repo" init -q -b main $lc_flags .
+	init_repo "$lc_label" "$lc_repo" "xgit init" "$lc_hash" "$lc_refs" -b main
 	check_format "$lc_label after init" "$lc_repo" "$lc_repo/.git" "$lc_hash" "$lc_refs"
 	check_oracle_strict "$lc_repo" "$lc_label after init"
 	check_xgit_fsck "$lc_repo" "$lc_label after init"
@@ -377,13 +396,8 @@ bare_lifecycle() {
 	bl_repo="$bl_dir/bare.git"
 	bl_seed="$bl_dir/seed"
 	mkdir -p "$bl_repo" "$bl_seed"
-	bl_flags=""
-	if [ "$bl_hash" = sha256 ]; then bl_flags="$bl_flags --object-format=sha256"; fi
-	if [ "$bl_refs" = reftable ]; then bl_flags="$bl_flags --ref-format=reftable"; fi
-	# shellcheck disable=SC2086
-	xok "$bl_label: xgit bare init" "$bl_repo" init -q --bare $bl_flags .
-	# shellcheck disable=SC2086
-	xok "$bl_label: xgit seed init" "$bl_seed" init -q -b main $bl_flags .
+	init_repo "$bl_label" "$bl_repo" "xgit bare init" "$bl_hash" "$bl_refs" --bare
+	init_repo "$bl_label" "$bl_seed" "xgit seed init" "$bl_hash" "$bl_refs" -b main
 	printf 'oracle one\n' >"$bl_seed/a.txt"
 	ook "$bl_label: oracle seed add" "$bl_seed" add a.txt
 	ook "$bl_label: oracle seed commit" "$bl_seed" commit -q -m "oracle first"
@@ -426,16 +440,14 @@ bare_lifecycle() {
 
 shallow_lifecycle() {
 	sh_hash=$1
-	sh_label="shallow-$sh_hash"
+	sh_refs=${2:-files}
+	sh_label="shallow-$sh_hash-$sh_refs"
 	sh_dir="$work/shallow-$sh_label"
 	sh_origin="$sh_dir/origin"
 	sh_o="$sh_dir/oracle-clone"
 	sh_x="$sh_dir/xgit-clone"
 	mkdir -p "$sh_origin" "$sh_dir"
-	sh_flags=""
-	if [ "$sh_hash" = sha256 ]; then sh_flags="--object-format=sha256"; fi
-	# shellcheck disable=SC2086
-	xok "$sh_label: xgit init origin" "$sh_origin" init -q -b main $sh_flags .
+	init_repo "$sh_label" "$sh_origin" "xgit init origin" "$sh_hash" "$sh_refs" -b main
 	printf 'one\n' >"$sh_origin/f.txt"
 	ook "$sh_label: oracle origin add" "$sh_origin" add f.txt
 	ook "$sh_label: oracle origin commit" "$sh_origin" commit -q -m "oracle one"
@@ -476,7 +488,7 @@ shallow_lifecycle() {
 	expect_eq "$sh_lines" "3" "$sh_label: xgit sees three commits after oracle unshallow"
 	check_oracle_strict "$sh_x" "$sh_label after oracle unshallow"
 	check_xgit_fsck "$sh_x" "$sh_label after oracle unshallow"
-	check_format "$sh_label final" "$sh_origin" "$sh_origin/.git" "$sh_hash" "files"
+	check_format "$sh_label final" "$sh_origin" "$sh_origin/.git" "$sh_hash" "$sh_refs"
 	ok "PASS shallow $sh_label"
 }
 
@@ -503,7 +515,11 @@ if [ "$reftable_ok" = yes ]; then
 	bare_lifecycle sha1 reftable
 	bare_lifecycle sha256 reftable
 fi
-shallow_lifecycle sha1
-shallow_lifecycle sha256
+shallow_lifecycle sha1 files
+shallow_lifecycle sha256 files
+if [ "$reftable_ok" = yes ]; then
+	shallow_lifecycle sha1 reftable
+	shallow_lifecycle sha256 reftable
+fi
 
 echo "interop: all scenarios passed"
