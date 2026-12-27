@@ -1169,8 +1169,8 @@ fn switch_branches(
         session.write_out(b"The following paths have local changes:\n");
         show_local_changes(session, options, &new)?;
     }
-    let _ = post_checkout_hook(session, old.commit, new.commit, true)?;
-    Ok(0)
+    let hook = post_checkout_hook(session, old.commit, new.commit, true)?;
+    Ok(if hook != 0 { 1 } else { 0 })
 }
 
 /// Upstream `checkout_branch`.

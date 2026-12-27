@@ -151,10 +151,10 @@ fn parse_modules(data: &[u8], file: Option<&str>, odb: &Odb) -> Result<Gitmodule
             [b"bad config line ", line.to_string().as_bytes(), b" in file ", name.as_bytes()].concat(),
         ));
     }
-    Ok(Gitmodules { modules: parse_entries(&entries, Some(odb)), unmerged: false })
+    Ok(Gitmodules { modules: parse_entries(&entries, Some(odb))?, unmerged: false })
 }
 
-fn parse_entries(entries: &[TextEntry], notices: Option<&Odb>) -> Vec<Submodule> {
+fn parse_entries(entries: &[TextEntry], notices: Option<&Odb>) -> Result<Vec<Submodule>> {
     let mut modules: Vec<Submodule> = Vec::new();
     for entry in entries {
         let Some(rest) = entry.key.strip_prefix(b"submodule.") else { continue };
@@ -201,10 +201,10 @@ fn parse_entries(entries: &[TextEntry], notices: Option<&Odb>) -> Vec<Submodule>
             b"update" => {
                 let Some(value) = entry.value.as_deref() else { continue };
                 let Some(strategy) = UpdateStrategy::parse(value) else {
-                    continue;
+                    return Err(invalid_update(&entry.key));
                 };
                 if matches!(strategy, UpdateStrategy::Command(_)) {
-                    continue;
+                    return Err(invalid_update(&entry.key));
                 }
                 module.update = strategy;
             }
@@ -228,7 +228,14 @@ fn parse_entries(entries: &[TextEntry], notices: Option<&Odb>) -> Vec<Submodule>
             _ => {}
         }
     }
-    modules
+    Ok(modules)
+}
+
+fn invalid_update(key: &[u8]) -> Error {
+    let mut text = b"invalid value for '".to_vec();
+    text.extend_from_slice(key);
+    text.push(b'\'');
+    Error::Fatal(text)
 }
 
 fn parse_fetch_recurse(value: &[u8]) -> FetchRecurse {

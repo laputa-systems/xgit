@@ -5,11 +5,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::config;
-use crate::index::{FullIndex, Index, Worktree};
-use crate::odb::Odb;
-use crate::refs::Refs;
-use crate::repository::{Discovery, Repository};
-use crate::wt_status::{Format, ShowUntracked, Status};
+use crate::index::Index;
 use crate::{Error, Result};
 
 use super::RepoState;
@@ -70,7 +66,7 @@ fn deinit_submodule(
             }
             super::misc::absorb_git_dir_into_superproject(state, path, None, err)?;
         }
-        if !options.force && !submodule_clean_for_rm(state.environment, &work)? {
+        if !options.force && !removable_by_rm(state, path)? {
             return Err(Error::Fatal(super::bytes(&[
                 b"Submodule work tree '",
                 &displaypath,
@@ -144,37 +140,47 @@ fn unset_core_worktree(state: &RepoState<'_>, name: &[u8], _err: &mut dyn std::i
     let _ = config::set_multivar(&config_path, &config_path, &change, options, &notices);
 }
 
-fn submodule_clean_for_rm(environment: &crate::environment::Environment, work: &std::path::Path) -> Result<bool> {
-    if super::read_gitfile(&work.join(".git")).is_none() && !super::is_git_directory_path(&work.join(".git")) {
-        return Ok(false);
-    }
-    let env = super::submodule_env(environment);
-    let repository = match Repository::discover(&env, work)? {
-        Discovery::Found(repository) => repository,
-        Discovery::NotFound(_) => return Ok(false),
+fn removable_by_rm(state: &RepoState<'_>, path: &[u8]) -> Result<bool> {
+    let existing = crate::odb::Odb::open(
+        state.repository,
+        state.environment,
+        &state.work_tree,
+        state.refs,
+    )?;
+    let options = crate::rm::Options {
+        force: false,
+        dry_run: true,
+        recursive: false,
+        cached: false,
+        ignore_unmatch: false,
+        quiet: true,
+        sparse: false,
     };
-    let refs = Refs::open(&repository)?;
-    let odb = Odb::open(&repository, &env, work, &refs)?;
-    let index_path = Index::path(&repository, &env, work);
-    let index = match Index::read_with_sparsity(&repository, &env, &odb, &index_path, FullIndex::NotRequired) {
-        Ok(index) => index,
-        Err(_) => return Ok(false),
+    let parse_options = crate::pathspec::ParseOptions {
+        flags: crate::pathspec::ParseFlags::default(),
+        globals: crate::pathspec::Global::from_environment(state.environment)?,
+        prefix: None,
+        work_tree: state.repository.work_tree.as_deref(),
+        git_dir: Some(state.repository.common_dir.as_path()),
     };
-    let worktree = Worktree::open(&repository, &env, &odb)?;
-    let mut status = Status::new(&repository, &env, &odb, &refs, b"")?;
-    status.show_untracked_files = ShowUntracked::All;
-    status.ignore_submodule_arg = Some(b"none".to_vec());
-    status.status_format = Format::Porcelain;
-    status.hints = false;
-    status.detect_rename = 0;
-    status.finalize_config();
-    if status.collect(&index, &worktree).is_err() {
-        return Ok(false);
+    let borrowed = [path];
+    let pathspec = crate::pathspec::Pathspec::parse(&parse_options, crate::pathspec::Magic::NONE, &borrowed)?;
+    let index_path = Index::path(state.repository, state.environment, &state.work_tree);
+    let mut discard = Vec::new();
+    let outcome = crate::rm::run(
+        state.repository,
+        state.environment,
+        &existing,
+        state.refs,
+        &index_path,
+        OsStr::new(""),
+        &pathspec,
+        &options,
+        &mut discard,
+    );
+    match outcome {
+        Ok(0) => Ok(true),
+        Ok(_) | Err(Error::Status(_)) | Err(Error::Failed { .. }) => Ok(false),
+        Err(error) => Err(error),
     }
-    let dirty = !status.untracked.is_empty()
-        || status
-            .change
-            .values()
-            .any(|data| data.worktree_status != 0 || data.index_status != 0 || data.stagemask != 0);
-    Ok(!dirty)
 }

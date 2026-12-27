@@ -671,14 +671,12 @@ impl<'a> RepoState<'a> {
         let pathspec = crate::pathspec::Pathspec::parse(&options, crate::pathspec::Magic::NONE, &borrowed)?;
         let mut seen = vec![crate::pathspec::Match::NONE; pathspec.items.len()];
         let mut modules = Vec::new();
-        let mut last: Option<Vec<u8>> = None;
+        let mut previous: Option<&[u8]> = None;
         for entry in self.index.entries() {
-            if entry.mode != crate::tree::Mode::GITLINK {
+            if previous == Some(entry.path.as_slice()) {
                 continue;
             }
-            if last.as_deref() == Some(entry.path.as_slice()) {
-                continue;
-            }
+            previous = Some(entry.path.as_slice());
             let matched = if pathspec.items.is_empty() {
                 true
             } else {
@@ -686,10 +684,9 @@ impl<'a> RepoState<'a> {
                     .match_pathspec(&entry.path, 0, Some(&mut seen), true)
                     .is_matched()
             };
-            if !matched {
+            if !matched || entry.mode != crate::tree::Mode::GITLINK {
                 continue;
             }
-            last = Some(entry.path.clone());
             modules.push(ModuleEntry { path: entry.path.clone(), oid: entry.oid, stage: entry.stage });
         }
         let unmatched = pathspec.unmatched(&seen);
@@ -735,6 +732,29 @@ pub fn write_line(out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
 pub fn write_err_line(err: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
     err.write_all(bytes).map_err(write_failure)?;
     err.write_all(b"\n").map_err(write_failure)
+}
+
+pub(crate) fn write_fatal_line(err: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
+    err.write_all(b"fatal: ").map_err(write_failure)?;
+    err.write_all(bytes).map_err(write_failure)?;
+    err.write_all(b"\n").map_err(write_failure)
+}
+
+pub(crate) fn write_error_line(err: &mut dyn std::io::Write, error: &Error) -> Result<()> {
+    match error {
+        Error::Fatal(text) => write_fatal_line(err, text),
+        Error::Failed { message, .. } => {
+            err.write_all(b"error: ").map_err(write_failure)?;
+            err.write_all(message).map_err(write_failure)?;
+            err.write_all(b"\n").map_err(write_failure)
+        }
+        Error::Unsupported(what) => {
+            err.write_all(b"xgit: unsupported: ").map_err(write_failure)?;
+            err.write_all(what).map_err(write_failure)?;
+            err.write_all(b"\n").map_err(write_failure)
+        }
+        Error::Status(_) | Error::Usage { .. } | Error::ClosedOutput => Ok(()),
+    }
 }
 
 pub fn split_path_arguments(arguments: &[Vec<u8>]) -> (&[Vec<u8>], &[Vec<u8>]) {

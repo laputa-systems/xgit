@@ -94,7 +94,8 @@ pub fn module_update(
         return Err(Error::Fatal(b"'--jobs' cannot be negative".to_vec()));
     }
     if options.max_jobs == 0 {
-        options.max_jobs = 1;
+        options.max_jobs = std::thread::available_parallelism()
+            .map_or(1, |count| count.get() as i64);
     }
     if let Some(format) = &options.ref_storage_format
         && crate::repository::ref_storage(format).is_none()
@@ -163,6 +164,9 @@ fn update_submodules(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> Result<u8> {
+    crate::trace::TRACE.printf(
+        format!("run_processes_parallel: preparing to run up to {} tasks", options.max_jobs).as_bytes(),
+    );
     let mut entries: Vec<UpdateEntry> = Vec::new();
     for module in modules {
         let displaypath = super::display_path(
@@ -271,10 +275,20 @@ fn update_submodules(
         }
         entries.push(UpdateEntry { path: module.path.clone(), oid: module.oid, just_cloned });
     }
+    let mut ret: u8 = 0;
     for entry in &entries {
-        update_entry(state, entry, options, out, err)?;
+        match update_entry(state, entry, options, out, err) {
+            Ok(()) => {}
+            Err(Error::Status(code)) if code != 128 => {
+                if ret == 0 {
+                    ret = code;
+                }
+            }
+            Err(Error::Status(code)) => return Ok(code),
+            Err(error) => return Err(error),
+        }
     }
-    Ok(0)
+    Ok(ret)
 }
 
 fn warn_missing(warn: bool, displaypath: &[u8], err: &mut dyn std::io::Write) {
@@ -522,13 +536,24 @@ fn update_submodule(
         child_options.paths = Vec::new();
         child_options.recursive = true;
         child_options.update_default = UpdateStrategy::Unspecified;
-        module_update(&child, &child_options, out, err).map_err(|_| {
-            Error::Fatal(super::bytes(&[
-                b"Failed to recurse into submodule path '",
-                displaypath,
-                b"'",
-            ]))
-        })?;
+        let child_status = match module_update(&child, &child_options, out, err) {
+            Ok(status) => status,
+            Err(error) => {
+                super::write_error_line(err, &error)?;
+                128
+            }
+        };
+        if child_status != 0 {
+            super::write_fatal_line(
+                err,
+                &super::bytes(&[
+                    b"Failed to recurse into submodule path '",
+                    displaypath,
+                    b"'",
+                ]),
+            )?;
+            return Err(Error::Status(if child_status == 128 { 128 } else { child_status }));
+        }
     }
     Ok(())
 }
@@ -683,15 +708,23 @@ fn run_update_command(
     let oid_text = oid.to_string();
     match strategy {
         UpdateStrategy::Checkout => {
-            checkout_commit(state, &entry.path, &oid_text, force, quiet, err).map_err(|_| {
-                Error::Fatal(super::bytes(&[
-                    b"Unable to checkout '",
-                    oid_text.as_bytes(),
-                    b"' in submodule path '",
-                    displaypath,
-                    b"'",
-                ]))
-            })?;
+            if let Err(error) = checkout_commit(state, &entry.path, &oid_text, force, quiet, err) {
+                let status = match &error {
+                    Error::Status(code) if *code != 0 => *code,
+                    _ => 1,
+                };
+                super::write_fatal_line(
+                    err,
+                    &super::bytes(&[
+                        b"Unable to checkout '",
+                        oid_text.as_bytes(),
+                        b"' in submodule path '",
+                        displaypath,
+                        b"'",
+                    ]),
+                )?;
+                return Err(Error::Status(status));
+            }
             if !quiet {
                 let mut line = b"Submodule path '".to_vec();
                 line.extend_from_slice(displaypath);
@@ -717,15 +750,19 @@ fn run_update_command(
             let notices = crate::odb::Notices::default();
             let status = child.run(&notices);
             if status != 0 {
-                return Err(Error::Fatal(super::bytes(&[
-                    b"Execution of '",
-                    command,
-                    b" ",
-                    oid_text.as_bytes(),
-                    b"' failed in submodule path '",
-                    displaypath,
-                    b"'",
-                ])));
+                super::write_fatal_line(
+                    err,
+                    &super::bytes(&[
+                        b"Execution of '",
+                        command,
+                        b" ",
+                        oid_text.as_bytes(),
+                        b"' failed in submodule path '",
+                        displaypath,
+                        b"'",
+                    ]),
+                )?;
+                return Err(Error::Status(if status > 0 { status as u8 } else { 1 }));
             }
             if !quiet {
                 let mut line = b"Submodule path '".to_vec();
@@ -768,7 +805,8 @@ fn checkout_commit(
     let index_path = Index::path(&repository, &env, &work_tree);
     let mut options = crate::checkout::Options::checkout();
     options.force = force;
-    options.quiet = quiet;
+    options.quiet = true;
+    let _ = quiet;
     let arguments = vec![OsString::from(oid_text)];
     let mut discard = Vec::new();
     let _chdir = super::WorkingDirectory::enter(&work_tree)?;

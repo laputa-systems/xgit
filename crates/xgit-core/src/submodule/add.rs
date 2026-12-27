@@ -66,6 +66,9 @@ pub fn module_add(
         Some(path) => path,
         None => crate::clone::url_basename(&repo_url, false, false)?,
     };
+    if sm_path.first() == Some(&b'/') {
+        sm_path = crate::path::prefix_path(state.repository, b"", &sm_path)?;
+    }
     if !state.prefix.is_empty() && sm_path.first() != Some(&b'/') {
         let mut prefixed = state.prefix.clone();
         prefixed.extend_from_slice(&sm_path);
