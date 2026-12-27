@@ -809,3 +809,5 @@ crates/xgit-core/src/rebase/state.rs	git	builtin/rebase.c sequencer.c	GPL-2.0-on
 crates/xgit-core/src/rebase/todo.rs	git	sequencer.c rebase-interactive.c	GPL-2.0-only
 crates/xgit-core/src/rebase/pick.rs	git	sequencer.c	GPL-2.0-only
 crates/xgit-core/src/rebase/ops.rs	git	sequencer.c	GPL-2.0-only
+crates/xgit-cli/src/commands/pull.rs	git	builtin/pull.c	GPL-2.0-only
+crates/xgit-core/src/pull.rs	git	builtin/pull.c merge.c commit.c remote.c	GPL-2.0-only
