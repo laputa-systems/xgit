@@ -66,6 +66,7 @@ mod mv;
 mod ls_files;
 mod ls_remote;
 mod ls_tree;
+mod last_modified;
 mod log;
 mod mailinfo;
 mod mailsplit;
@@ -205,6 +206,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("ls-files", ls_files::run),
     ("ls-remote", ls_remote::run),
     ("ls-tree", ls_tree::run),
+    ("last-modified", last_modified::run),
     ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),

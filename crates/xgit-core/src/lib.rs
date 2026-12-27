@@ -68,6 +68,7 @@ pub mod index_pack;
 pub mod ident;
 pub mod interactive;
 pub mod interrupt;
+pub mod last_modified;
 pub mod list_filter;
 pub mod list_objects;
 pub mod lockfile;
