@@ -134,6 +134,7 @@ pub mod reset;
 pub mod revwalk;
 pub mod rm;
 pub mod run_command;
+pub mod scalar;
 pub mod send_pack;
 pub mod sequencer;
 pub mod serve;

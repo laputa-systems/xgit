@@ -832,6 +832,20 @@ impl<'a> Unpacker<'a> {
         self.result.retain(|pending| !pending.remove);
         let updates: Vec<Entry> =
             self.result.iter().filter(|pending| pending.update).map(|pending| pending.entry.clone()).collect();
+        if self.odb.has_promisor_remote() {
+            let mut to_fetch: Vec<Oid> = Vec::new();
+            for entry in &updates {
+                if entry.mode == Mode::GITLINK {
+                    continue;
+                }
+                if !self.odb.exists(&entry.oid).map_err(Error::from)? {
+                    to_fetch.push(entry.oid);
+                }
+            }
+            if !to_fetch.is_empty() {
+                self.odb.fetch_promised(&to_fetch)?;
+            }
+        }
         let destination = self.repository.work_tree.as_deref();
         let clones = match (self.options.worktree_cow_commit, destination) {
             (Some(commit), Some(root)) => crate::cow::prepare(
