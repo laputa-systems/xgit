@@ -141,7 +141,7 @@ fast-import	builtin/fast-import.c	-	conditional scope; see commands.tsv
 format-patch	builtin/log.c	-	conditional scope; see commands.tsv
 am	builtin/am.c	-	conditional scope; see commands.tsv
 mailinfo	mailinfo.c	-	conditional scope; see commands.tsv
-range-diff	range-diff.c	-	conditional scope; see commands.tsv
+range-diff	range-diff.c linear-assignment.c	-	conditional scope; see commands.tsv
 replace	builtin/replace.c	-	conditional scope; see commands.tsv
 sparse	sparse-index.c builtin/sparse-checkout.c	sparse_checkout.rs	conditional scope; see commands.tsv
 bisect-cmd	builtin/bisect.c	-	conditional scope; see commands.tsv

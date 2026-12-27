@@ -86,6 +86,7 @@ mod refs;
 mod repack;
 mod prune_packed;
 mod push;
+mod range_diff;
 mod rev_parse;
 mod rev_list;
 mod reflog;
@@ -219,6 +220,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("prune", prune::run),
     ("prune-packed", prune_packed::run),
     ("push", push::run),
+    ("range-diff", range_diff::run),
     ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
