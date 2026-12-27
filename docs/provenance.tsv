@@ -308,7 +308,7 @@ crates/xgit-cli/src/commands/pack_refs.rs	git	builtin/pack-refs.c pack-refs.c re
 crates/xgit-cli/src/commands/ls_remote.rs	git	builtin/ls-remote.c ref-filter.c versioncmp.c	GPL-2.0-only
 crates/xgit-core/src/connect.rs	git	connect.c	GPL-2.0-only
 crates/xgit-core/src/refspec.rs	git	refspec.c	GPL-2.0-only
-crates/xgit-core/src/transport.rs	git	transport.c transport-helper.c connect.c remote.c protocol.c	GPL-2.0-only
+crates/xgit-core/src/transport.rs	git	transport.c transport-helper.c connect.c remote.c protocol.c bundle-uri.c	GPL-2.0-only
 crates/xgit-cli/src/commands/help.rs	git	builtin/help.c help.c	GPL-2.0-only
 crates/xgit-core/src/help.rs	git	help.c builtin/help.c	GPL-2.0-only
 crates/xgit-core/src/help/alias.rs	git	alias.c	GPL-2.0-only
@@ -656,7 +656,7 @@ crates/xgit-core/src/send_pack/pack.rs	git	send-pack.c	GPL-2.0-only
 crates/xgit-core/src/send_pack/status.rs	git	transport.c builtin/send-pack.c	GPL-2.0-only
 crates/xgit-core/src/send_pack/wire.rs	git	send-pack.c connect.c pkt-line.c sideband.c	GPL-2.0-only
 crates/xgit-cli/src/commands/upload_pack.rs	git	builtin/upload-pack.c	GPL-2.0-only
-crates/xgit-core/src/serve.rs	git	serve.c ls-refs.c protocol-caps.c	GPL-2.0-only
+crates/xgit-core/src/serve.rs	git	serve.c ls-refs.c protocol-caps.c bundle-uri.c	GPL-2.0-only
 crates/xgit-core/src/upload_pack.rs	git	upload-pack.c	GPL-2.0-only
 crates/xgit-core/src/upload_pack/pack.rs	git	upload-pack.c builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
@@ -699,6 +699,7 @@ crates/xgit-core/src/clone/checkout.rs	git	builtin/clone.c advice.c	GPL-2.0-only
 crates/xgit-core/src/clone/files.rs	git	builtin/clone.c setup.c odb.c dir.c	GPL-2.0-only
 crates/xgit-core/src/clone/refs.rs	git	builtin/clone.c remote.c refs.c	GPL-2.0-only
 crates/xgit-core/src/clone/setup.rs	git	builtin/clone.c list-objects-filter-options.c refspec.c	GPL-2.0-only
+crates/xgit-core/src/clone/uri.rs	git	bundle-uri.c	GPL-2.0-only
 crates/xgit-core/src/clone/urls.rs	git	builtin/clone.c dir.c setup.c transport.c	GPL-2.0-only
 crates/xgit-cli/src/commands/bundle.rs	git	builtin/bundle.c	GPL-2.0-only
 crates/xgit-core/src/bundle.rs	git	bundle.c	GPL-2.0-only

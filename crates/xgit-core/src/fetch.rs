@@ -530,10 +530,23 @@ pub fn run(
     }
     let max_jobs = args.max_jobs.unwrap_or(-1);
 
-    if let Some(uri) = config.string("fetch.bundleuri")?
+    if let Some(uri) = config.get("fetch.bundleuri").and_then(|entry| entry.value.as_deref())
         && !uri.is_empty()
     {
-        return Err(Error::unsupported("fetch.bundleURI"));
+        let mut has_heuristic = false;
+        let status = crate::clone::uri::fetch_bundle_uri(
+            environment,
+            repository,
+            directory,
+            uri,
+            &mut has_heuristic,
+            err,
+        )?;
+        if status != 0 {
+            let _ = err.write_all(b"warning: failed to fetch bundles from '");
+            let _ = err.write_all(uri);
+            let _ = err.write_all(b"'\n");
+        }
     }
 
     let write_commit_graph = args.write_commit_graph.unwrap_or(false)

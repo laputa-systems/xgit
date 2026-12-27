@@ -130,6 +130,18 @@ impl Config {
         Self::from_named_file(environment, Path::new(""), path, scope)
     }
 
+    /// Reads one file without includes and reports whether reading reached its end.
+    /// A malformed line prints its notice and leaves the status false.
+    pub fn from_file_checked(environment: &Environment, path: &Path, scope: Scope) -> Result<(Self, bool)> {
+        let mut reader = Reader::new(environment, None);
+        reader.directory = Path::new("");
+        reader.source = Source::File { name: path, scope };
+        reader.includes = false;
+        let mut config = Self::default();
+        let outcome = config.collect(&reader)?;
+        Ok((config, matches!(outcome, Outcome::Complete)))
+    }
+
     /// As [`Config::from_file`], for a `name` relative to `directory`.
     pub(crate) fn from_named_file(
         environment: &Environment,
