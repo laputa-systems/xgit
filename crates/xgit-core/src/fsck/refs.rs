@@ -783,6 +783,10 @@ fn snapshot_one(run: &mut Run, name: &[u8], oid: &Oid) -> Result<bool> {
     let object = match found {
         Some(object) => object,
         None => {
+            if run.is_promised(oid)? {
+                run.default_refs += 1;
+                return Ok(false);
+            }
             let text = message([
                 &name as _,
                 &": invalid sha1 pointer " as _,
