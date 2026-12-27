@@ -685,3 +685,5 @@ crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
 crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
 crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only
 crates/xgit-core/src/rm/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/fmt_merge_msg.rs	git	fmt-merge-msg.c	GPL-2.0-only
+crates/xgit-cli/src/commands/fmt_merge_msg.rs	git	builtin/fmt-merge-msg.c	GPL-2.0-only
