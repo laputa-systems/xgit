@@ -117,6 +117,15 @@ pub(crate) trait Backend {
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
     ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure>;
+    /// Creates the refs of a new repository, packing ordinary refs into `packed-refs` as
+    /// upstream's initial ref transaction does. Returns the updates that must be loose.
+    fn create_initial(
+        &self,
+        updates: Vec<RefUpdate>,
+        _context: &UpdateContext<'_>,
+    ) -> Result<Vec<RefUpdate>> {
+        Ok(updates)
+    }
     fn duplicate(&self, change: Duplication<'_>, context: &UpdateContext<'_>) -> Result<()>;
     fn create_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
     fn delete_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
@@ -365,6 +374,13 @@ impl Refs {
     /// Begins a transaction that reports the updates it can reject and goes on with the rest.
     pub fn batch_transaction<'a>(&'a self, context: &'a UpdateContext<'a>) -> Transaction<'a> {
         Transaction::new(self, context, true)
+    }
+
+    /// Creates refs in a new repository. Upstream's initial ref transaction packs ordinary
+    /// refs into `packed-refs` and writes only root and symbolic refs loosely.
+    pub fn update_initial(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<()> {
+        let loose = self.backend.create_initial(updates, context)?;
+        if loose.is_empty() { Ok(()) } else { self.update(loose, context) }
     }
 
     /// Checks all updates before it makes any. Those that belong to different worktrees are not

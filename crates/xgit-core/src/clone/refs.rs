@@ -133,7 +133,7 @@ pub fn write_remote_refs(
     if updates.is_empty() {
         return Ok(());
     }
-    refs.update(updates, &context).map_err(update_error)
+    refs.update_initial(updates, &context).map_err(update_error)
 }
 
 pub fn write_followtags(

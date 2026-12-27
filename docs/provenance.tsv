@@ -745,6 +745,7 @@ crates/xgit-core/src/submodule/gitdir.rs	git	submodule.c builtin/submodule--help
 crates/xgit-core/src/submodule/gitmodules.rs	git	submodule-config.c	GPL-2.0-only
 crates/xgit-core/src/submodule/init.rs	git	builtin/submodule--helper.c	GPL-2.0-only
 crates/xgit-core/src/submodule/misc.rs	git	builtin/submodule--helper.c submodule.c	GPL-2.0-only
+crates/xgit-core/src/submodule/push.rs	git	submodule.c transport.c	GPL-2.0-only
 crates/xgit-core/src/submodule/status.rs	git	builtin/submodule--helper.c	GPL-2.0-only
 crates/xgit-core/src/submodule/summary.rs	git	builtin/submodule--helper.c	GPL-2.0-only
 crates/xgit-core/src/submodule/sync.rs	git	builtin/submodule--helper.c	GPL-2.0-only
