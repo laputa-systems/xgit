@@ -1842,6 +1842,9 @@ fn run_inner(
         if cli.revision.options().first_parent_only && cli.separate_merges {
             cli.first_parent_merges = true;
         }
+        if cli.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0 {
+            cli.diff_enabled = true;
+        }
         if cli.diff.pickaxe.is_some() || cli.diff.find_object.is_some() || cli.diff.filter.is_some() || follow {
             cli.diff_enabled = true;
         }
@@ -1865,9 +1868,6 @@ fn run_inner(
             if cli.diff.output_format == 0 {
                 cli.diff.output_format = diff::DIFF_FORMAT_RAW;
             }
-            cli.diff_enabled = true;
-        }
-        if cli.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0 {
             cli.diff_enabled = true;
         }
         if cli.saw_g && cli.saw_s {
