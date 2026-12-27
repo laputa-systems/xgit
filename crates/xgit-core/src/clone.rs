@@ -1025,6 +1025,7 @@ pub fn run(
             let filter_for_fetch = filter.clone().unwrap_or(Filter::None);
             let settings = setup::FetchSettings {
                 upload_pack: &options.upload_pack,
+                family: options.family,
                 verbosity: options.verbosity,
                 progress,
                 include_tag: branch_single,

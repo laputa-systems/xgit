@@ -381,7 +381,7 @@ pub fn fetch_object_info(
             wants_type,
         );
     }
-    let mut link = Link::connect(environment, config, repository, &url, &program, version_requested)?;
+    let mut link = Link::connect(environment, config, repository, &url, &program, version_requested, 0)?;
     let outcome = fetch_on_link(
         &mut link,
         environment,

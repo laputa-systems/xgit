@@ -916,6 +916,7 @@ fn prepare_transport(
 #[derive(Clone)]
 struct TransferOptions {
     uploadpack: Vec<u8>,
+    family: Family,
     ref_prefixes: Vec<Vec<u8>>,
     include_tag: bool,
     from_promisor: bool,
@@ -2391,6 +2392,7 @@ fn do_fetch(
         .unwrap_or_else(|| b"git-upload-pack".to_vec());
     let transfer = TransferOptions {
         uploadpack,
+        family: fx.args.family,
         ref_prefixes: ref_prefixes.clone(),
         include_tag: tags == TagSetting::Default && autotags,
         from_promisor: *filter != Filter::None,
@@ -2961,7 +2963,7 @@ fn transfer_refs(
         });
         sought_index.push(index);
     }
-    let mut args = fetch_pack::Args { uploadpack: options.uploadpack.clone(), ..fetch_pack::Args::default() };
+    let mut args = fetch_pack::Args { uploadpack: options.uploadpack.clone(), family: options.family, ..fetch_pack::Args::default() };
     args.quiet = options.quiet;
     args.lock_pack = true;
     args.pack_lockfiles = true;

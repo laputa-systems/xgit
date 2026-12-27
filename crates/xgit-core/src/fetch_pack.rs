@@ -132,6 +132,7 @@ fn parse_ulong(text: &[u8]) -> Option<u64> {
 #[derive(Clone, Debug)]
 pub struct Args {
     pub uploadpack: Vec<u8>,
+    pub family: connect::Family,
     pub quiet: bool,
     pub lock_pack: bool,
     pub keep_pack: bool,
@@ -165,6 +166,7 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             uploadpack: b"git-upload-pack".to_vec(),
+            family: connect::Family::Auto,
             quiet: false,
             lock_pack: false,
             keep_pack: false,
@@ -213,7 +215,7 @@ pub fn negotiate_only(
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
     let version_requested = connect::client_protocol_version(environment, config)?;
-    let mut link = link::Link::connect(environment, config, repository, url, program, version_requested)?;
+    let mut link = link::Link::connect(environment, config, repository, url, program, version_requested, 0)?;
     let mut acked: Vec<Oid> = Vec::new();
     let outcome = (|| -> Result<u8> {
         let mut reader = pktline::Reader::new(&mut link, HashKind::Sha1);
@@ -365,9 +367,9 @@ pub fn run_sought(
             link
         } else if crate::transport::is_http_url(dest) {
             effective_args.stateless_rpc = true;
-            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested, args.family.flags())?
         } else {
-            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested, args.family.flags())?
         };
         Ok(Box::new(FetchSession { effective_args, resume, link: Some(link) }))
     })()?;
