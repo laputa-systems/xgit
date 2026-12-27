@@ -47,6 +47,7 @@ mod fetch;
 mod fetch_pack;
 mod fmt_merge_msg;
 mod for_each_repo;
+mod fsmonitor_daemon;
 mod format_patch;
 mod fsck;
 mod get_tar_commit_id;
@@ -183,6 +184,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("format-patch", format_patch::run),
     ("fsck", fsck::run),
     ("fsck-objects", fsck::run),
+    ("fsmonitor--daemon", fsmonitor_daemon::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("grep", grep::run),
     ("hash-object", hash_object::run),

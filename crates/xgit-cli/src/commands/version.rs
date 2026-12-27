@@ -28,6 +28,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
              sizeof-size_t: {}\n\
              shell-path: /bin/sh\n\
              rust: enabled\n\
+             feature: fsmonitor--daemon\n\
              SHA-1: sha1-checked (collision detecting)\n\
              SHA-256: sha2\n\
              default-ref-storage-format: files\n\

@@ -741,3 +741,10 @@ crates/xgit-core/src/am/git.rs	git	builtin/am.c merge-ort-wrappers.c	GPL-2.0-onl
 crates/xgit-core/src/am/flow.rs	git	builtin/am.c	GPL-2.0-only
 crates/xgit-core/src/am/patch.rs	git	builtin/am.c mailinfo.c	GPL-2.0-only
 crates/xgit-cli/src/commands/am.rs	git	builtin/am.c	GPL-2.0-only
+crates/xgit-cli/src/commands/fsmonitor_daemon.rs	git	builtin/fsmonitor--daemon.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor.rs	git	fsmonitor.c fsmonitor-settings.c builtin/fsmonitor--daemon.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/client.rs	git	fsmonitor-ipc.c compat/simple-ipc/ipc-unix-socket.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/daemon.rs	git	builtin/fsmonitor--daemon.c compat/fsmonitor/fsm-listen-darwin.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/ipc.rs	git	fsmonitor-ipc.c compat/simple-ipc/ipc-unix-socket.c compat/simple-ipc/ipc-shared.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/unicode.rs	git	compat/precompose_utf8.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/watch.rs	git	compat/fsmonitor/fsm-listen-darwin.c builtin/fsmonitor--daemon.c	GPL-2.0-only

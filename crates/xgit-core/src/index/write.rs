@@ -135,6 +135,14 @@ impl Index {
         if let Some(records) = &self.resolve_undo {
             extensions.push(RESOLVE_UNDO, &resolve_undo::encode(records))?;
         }
+        if self.extension(UNTRACKED_CACHE).is_some()
+            && self.fsmonitor_token().is_some()
+            && !self.fsmonitor_apply()
+        {
+            let work_tree = policy.repository().work_tree.clone();
+            let hash_len = self.hash.raw_len();
+            crate::fsmonitor::invalidate_stale_untracked(self, work_tree.as_deref(), hash_len);
+        }
         if let Some(content) = self.extension(UNTRACKED_CACHE) {
             extensions.push(UNTRACKED_CACHE, content)?;
         }
