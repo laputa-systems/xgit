@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::environment::Environment;
+use crate::lockfile::{Lock, LockOptions};
 use crate::repository::Repository;
 use crate::run_command::Stream;
 use crate::{Error, Result};
@@ -62,7 +63,11 @@ fn write_unit(environment: &Environment, name: &[u8], contents: &[u8], stderr: &
         write_error(stderr, &message);
         return false;
     }
-    if fs::write(&path, contents).is_err() {
+    let mut lock = match Lock::acquire(&path, LockOptions::default()) {
+        Ok(lock) => lock,
+        Err(_) => return false,
+    };
+    if lock.write_all(contents).is_err() || lock.commit().is_err() {
         let mut message = b"failed to write to '".to_vec();
         message.extend_from_slice(path.as_os_str().as_encoded_bytes());
         message.push(b'\'');

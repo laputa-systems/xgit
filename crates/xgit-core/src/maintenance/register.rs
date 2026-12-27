@@ -83,6 +83,10 @@ fn target_config(
     global_config_file(environment, notices).ok_or_else(|| Error::Fatal(b"$HOME not set".to_vec()))
 }
 
+/// Adds the repository to the global `maintenance.repo` list and sets its maintenance config.
+///
+/// # Errors
+/// Returns an error if the repository or global configuration cannot be updated.
 pub fn register(
     repository: &Repository,
     environment: &Environment,
@@ -120,6 +124,11 @@ pub fn register(
     Ok(())
 }
 
+/// Removes the repository from the global `maintenance.repo` list.
+///
+/// # Errors
+/// Returns an error when the repository is not registered unless `force` is set, or when
+/// the configuration cannot be updated.
 pub fn unregister(
     repository: &Repository,
     environment: &Environment,

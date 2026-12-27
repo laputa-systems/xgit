@@ -259,6 +259,10 @@ fn schedule_lock_with_message(
     }
 }
 
+/// Installs the selected scheduler and registers the repository with it.
+///
+/// # Errors
+/// Returns an error for an unknown or unavailable scheduler or a failed schedule update.
 pub fn scheduled_start(
     repository: &Repository,
     environment: &Environment,
@@ -289,6 +293,10 @@ pub fn scheduled_start(
     Ok(())
 }
 
+/// Removes every available scheduler's schedule.
+///
+/// # Errors
+/// Returns an error when the schedule lock or a scheduler command fails.
 pub fn scheduled_stop(
     repository: &Repository,
     environment: &Environment,

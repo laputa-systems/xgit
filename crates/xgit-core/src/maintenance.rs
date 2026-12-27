@@ -17,14 +17,18 @@ use crate::environment::Environment;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
+#[doc(inline)]
 pub use schedule::scheduled_start as start;
+#[doc(inline)]
 pub use schedule::scheduled_stop as stop;
+#[doc(inline)]
 pub use register::{register, unregister};
 
-pub const DAEMONIZED: &str = "XGIT_MAINTENANCE_DAEMONIZED";
-pub const DAEMON_LOCK: &str = "XGIT_MAINTENANCE_LOCK";
-pub const DAEMON_HOOK: &str = "XGIT_MAINTENANCE_HOOK";
+pub(crate) const DAEMONIZED: &str = "XGIT_MAINTENANCE_DAEMONIZED";
+pub(crate) const DAEMON_LOCK: &str = "XGIT_MAINTENANCE_LOCK";
+pub(crate) const DAEMON_HOOK: &str = "XGIT_MAINTENANCE_HOOK";
 
+/// How often a scheduled maintenance task runs, ordered as upstream's priority enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Schedule {
     #[default]
@@ -35,6 +39,7 @@ pub enum Schedule {
 }
 
 impl Schedule {
+    /// Parses `hourly`, `daily`, or `weekly` case-insensitively.
     pub fn parse(value: &[u8]) -> Option<Self> {
         if value.eq_ignore_ascii_case(b"hourly") {
             Some(Self::Hourly)
@@ -47,6 +52,7 @@ impl Schedule {
         }
     }
 
+    /// The name the schedulers write into unit and plist files.
     pub fn frequency(self) -> Option<&'static str> {
         match self {
             Self::Hourly => Some("hourly"),
@@ -57,6 +63,7 @@ impl Schedule {
     }
 }
 
+/// One maintenance task, in the order tasks run within a phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TaskLabel {
     Prefetch,
@@ -72,6 +79,7 @@ pub enum TaskLabel {
 }
 
 impl TaskLabel {
+    /// Every task in the order the configuration and task files list them.
     pub const ALL: [TaskLabel; 10] = [
         Self::Prefetch,
         Self::LooseObjects,
@@ -85,6 +93,7 @@ impl TaskLabel {
         Self::RerereGc,
     ];
 
+    /// The task name used on the command line and in configuration keys.
     pub fn name(self) -> &'static str {
         match self {
             Self::Prefetch => "prefetch",
@@ -100,6 +109,7 @@ impl TaskLabel {
         }
     }
 
+    /// Parses a task name case-insensitively.
     pub fn parse(value: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|task| task.name().as_bytes().eq_ignore_ascii_case(value))
     }
@@ -152,7 +162,7 @@ fn strategy(name: &str) -> Result<[StrategyTask; 10]> {
     Ok(tasks)
 }
 
-pub fn resolve_tasks(
+fn resolve_tasks(
     config: &crate::config::Config,
     schedule: Schedule,
     selected: &[TaskLabel],
@@ -196,6 +206,7 @@ pub fn resolve_tasks(
     Ok(tasks)
 }
 
+/// Parsed options of `git maintenance run`.
 #[derive(Clone, Debug, Default)]
 pub struct RunOptions {
     pub auto: bool,
@@ -205,6 +216,7 @@ pub struct RunOptions {
     pub tasks: Vec<TaskLabel>,
 }
 
+/// Parsed options of `git maintenance is-needed`.
 #[derive(Clone, Debug, Default)]
 pub struct IsNeededOptions {
     pub auto: bool,
@@ -217,6 +229,10 @@ pub(super) fn object_dir(repository: &Repository, environment: &Environment, dir
     Ok(odb.directory().0.to_owned())
 }
 
+/// Runs the selected maintenance tasks, returning the process exit status.
+///
+/// # Errors
+/// Returns an error for fatal configuration or object database failures.
 pub fn run(
     repository: &Repository,
     environment: &Environment,
@@ -237,6 +253,10 @@ pub fn run(
     )
 }
 
+/// Reports whether `--auto` conditions currently want any selected task to run.
+///
+/// # Errors
+/// Returns an error for fatal configuration or object database failures.
 pub fn is_needed(
     repository: &Repository,
     environment: &Environment,
@@ -251,6 +271,10 @@ pub fn is_needed(
     tasks::any_needed(repository, environment, directory, &gc_config, &tasks)
 }
 
+/// Runs the configured auto-maintenance command after a user-facing Git command.
+///
+/// # Errors
+/// Returns an error if configuration cannot be read or the maintenance process cannot start.
 pub fn run_auto_maintenance(
     repository: &Repository,
     environment: &Environment,
