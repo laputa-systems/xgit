@@ -324,6 +324,7 @@ pub struct State {
     pub remotes: Vec<Vec<u8>>,
     pub branches: Vec<Branch>,
     pub current_branch: Option<Vec<u8>>,
+    pub pushremote_name: Option<Vec<u8>>,
     configured: Vec<Remote>,
     rewrites: Vec<config::Rewrite>,
     push_rewrites: Vec<config::Rewrite>,
@@ -368,6 +369,29 @@ impl State {
         err: &mut dyn std::io::Write,
     ) -> Result<Option<Remote>> {
         config::remote_get(self, environment, repository, name, err)
+    }
+
+    /// Upstream `pushremote_get` with no name: the branch's pushRemote, then remote.pushDefault,
+    /// then the remote for fetching, then the single remote or origin.
+    pub fn pushremote_get(
+        &mut self,
+        environment: &Environment,
+        repository: &Repository,
+        hash: HashKind,
+        name: Option<&[u8]>,
+        err: &mut dyn std::io::Write,
+    ) -> Result<Option<Remote>> {
+        config::pushremote_get(self, environment, repository, hash, name, err)
+    }
+
+    /// Upstream `remote_for_branch` for a branch name, or no branch with `None`.
+    pub fn remote_for_branch_name(&self, branch_name: Option<&[u8]>) -> Vec<u8> {
+        config::remote_for_branch_name(self, branch_name)
+    }
+
+    /// Upstream `pushremote_for_branch` for a branch name, or no branch with `None`.
+    pub fn pushremote_for_branch_name(&self, branch_name: Option<&[u8]>) -> Vec<u8> {
+        config::pushremote_for_branch_name(self, branch_name)
     }
 
     /// Upstream `branch_get`. `None`, `Some(b"")` or `Some(b"HEAD")` means the current branch.

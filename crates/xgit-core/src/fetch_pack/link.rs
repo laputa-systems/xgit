@@ -145,7 +145,7 @@ impl Link {
             if version == ProtocolVersion::V2 {
                 helper.write_line(b"stateless-connect git-upload-pack")?;
                 let Some(response) = helper.read_line()? else {
-                    return Err(Error::fatal("remote helper 'http' aborted session"));
+                    return Err(Error::fatal(format!("remote helper '{}' aborted session", helper.name())));
                 };
                 if response.is_empty() {
                     return Ok(Self::Http(Box::new(helper)));

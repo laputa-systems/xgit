@@ -112,7 +112,6 @@ pickaxe
 prune
 prune-packed
 pull
-push
 quiltimport
 range-diff
 read-tree
