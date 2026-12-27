@@ -41,6 +41,7 @@ mod diff_tree;
 mod commit_graph;
 mod commit_tree;
 mod describe;
+mod fast_export;
 mod fast_import;
 mod for_each_ref;
 mod fetch;
@@ -49,6 +50,7 @@ mod fmt_merge_msg;
 mod for_each_repo;
 mod format_patch;
 mod fsck;
+mod gc;
 mod get_tar_commit_id;
 mod grep;
 mod hash_object;
@@ -110,6 +112,7 @@ mod show_branch;
 mod show_index;
 mod sparse_checkout;
 mod show_ref;
+mod shortlog;
 mod stash;
 mod status;
 mod stripspace;
@@ -175,6 +178,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("commit-graph", commit_graph::run),
     ("commit-tree", commit_tree::run),
     ("describe", describe::run),
+    ("fast-export", fast_export::run),
     ("fast-import", fast_import::run),
     ("for-each-ref", for_each_ref::run),
     ("fetch", fetch::run),
@@ -184,6 +188,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("format-patch", format_patch::run),
     ("fsck", fsck::run),
     ("fsck-objects", fsck::run),
+    ("gc", gc::run),
     ("get-tar-commit-id", get_tar_commit_id::run),
     ("grep", grep::run),
     ("hash-object", hash_object::run),
@@ -246,6 +251,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
+    ("shortlog", shortlog::run),
     ("stash", stash::run),
     ("status", status::run),
     ("stripspace", stripspace::run),

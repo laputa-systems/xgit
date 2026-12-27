@@ -33,6 +33,7 @@ use crate::range_diff::{self, NoteArg, ShowOptions};
 use crate::refs::{Refs, Target};
 use crate::repository::Repository;
 use crate::revwalk::{self, RevCommit, Revision, BOUNDARY, UNINTERESTING};
+use crate::shortlog;
 use crate::{Error, Result};
 
 const MAIL_DEFAULT_WRAP: usize = 72;
@@ -858,77 +859,6 @@ fn build_extra_headers(cfg: &FormatConfig) -> Vec<u8> {
         extra.push(b'\n');
     }
     extra
-}
-
-fn commit_message(raw: &[u8]) -> &[u8] {
-    match pretty::find_header_end(raw) {
-        Some(at) => raw.get(at + 1..).unwrap_or_default(),
-        None => b"",
-    }
-}
-
-fn commit_author(raw: &[u8]) -> Option<ident::IdentSplit<'_>> {
-    let end = pretty::find_header_end(raw).unwrap_or(raw.len());
-    for line in raw[..end].split(|&byte| byte == b'\n') {
-        if let Some(rest) = line.strip_prefix(b"author ") {
-            return ident::split_ident_line(rest);
-        }
-    }
-    None
-}
-
-fn shortlog_cover(
-    request: &Request<'_>,
-    mailmap: Option<&Mailmap>,
-    list: &[RevCommit],
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let mut groups: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> =
-        std::collections::BTreeMap::new();
-    for rev in list {
-        let Some(object) = request.odb.read(&rev.oid)? else { continue };
-        let raw = &object.data;
-        let Some(split) = commit_author(raw) else { continue };
-        let name = match mailmap {
-            Some(mailmap) => mailmap
-                .map(split.name, split.mail)
-                .map_or(split.name, |(mapped, _)| mapped),
-            None => split.name,
-        };
-        let mut oneline = commit_message(raw);
-        while let Some(&byte) = oneline.first() {
-            if !crate::ctype::is_space(byte) {
-                break;
-            }
-            oneline = &oneline[1..];
-        }
-        let eol = oneline.iter().position(|&byte| byte == b'\n').unwrap_or(oneline.len());
-        if oneline.starts_with(b"[PATCH")
-            && let Some(close) = oneline[..eol].iter().position(|&byte| byte == b']')
-        {
-            oneline = &oneline[close + 1..];
-        }
-        while let Some(&byte) = oneline.first() {
-            if byte == b' ' || byte == b'\t' {
-                oneline = &oneline[1..];
-            } else {
-                break;
-            }
-        }
-        let mut subject = Vec::new();
-        pretty::format_subject(&mut subject, oneline, b" ");
-        groups.entry(name.to_vec()).or_default().push(subject);
-    }
-    for (name, lines) in groups {
-        out.extend_from_slice(&name);
-        out.extend_from_slice(format!(" ({}):\n", lines.len()).as_bytes());
-        for line in lines.iter().rev() {
-            pretty::wrapped_text(out, line, 2, 4, MAIL_DEFAULT_WRAP as i32);
-            out.push(b'\n');
-        }
-        out.push(b'\n');
-    }
-    Ok(())
 }
 
 fn generate_commit_list_cover(
@@ -2676,7 +2606,19 @@ impl<'a> State<'a> {
                     &mut cover_out,
                 )?;
             } else if fmt == b"shortlog" {
-                shortlog_cover(request, mailmap.as_ref(), &commits, &mut cover_out)?;
+                let oids: Vec<Oid> = commits.iter().map(|rev| rev.oid).collect();
+                shortlog::shortlog_cover(
+                    request.repository,
+                    request.environment,
+                    request.directory,
+                    request.refs,
+                    request.odb,
+                    request.names,
+                    request.config,
+                    mailmap.as_ref(),
+                    &oids,
+                    &mut cover_out,
+                )?;
             } else if fmt == b"modern" {
                 generate_commit_list_cover(
                     request,

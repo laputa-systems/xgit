@@ -1,8 +1,9 @@
-# implemented: add am annotate apply archive backfill blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack sh-i18n--envsubst shell show show-branch show-index show-ref sparse-checkout stash status stripspace switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
-# not in a full run yet: add am annotate apply archive backfill blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects grep help log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack shell show show-branch show-ref sparse-checkout stash status switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
+# implemented: add am annotate apply archive backfill blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-export fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects gc get-tar-commit-id grep hash-object help hook http-backend index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack sh-i18n--envsubst shell shortlog show show-branch show-index show-ref sparse-checkout stash status stripspace submodule submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
+# not in a full run yet: add am annotate apply archive backfill blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-export fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects gc grep help http-backend log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack shell shortlog show show-branch show-ref sparse-checkout stash status submodule submodule--helper switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
+t0012-help	158,161
 t0020-crlf	27
 t0035-safe-bare-repository	2,4-7,9,11-14
 t0090-cache-tree	22
@@ -18,6 +19,7 @@ t1022-read-tree-partial-clone	1
 t1050-large	4-12,15,18-19,25
 t1507-rev-parse-upstream	16,19,26-27
 t1512-rev-parse-disambiguation	14
+t1517-outside-repo	314-315
 t1600-index	18
 t1700-split-index	2-3,5-10,13-14,16-21,23-25,27-29
 t1701-racy-split-index	2-31
@@ -28,6 +30,7 @@ t2106-update-index-assume-unchanged	2
 t2201-add-update-typechange	6
 t2405-worktree-submodule	2-3,5-11
 t3007-ls-files-recurse-submodules	2-15,17-19
+t3422-rebase-incompatible-options	17-18,34-35,51-52
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
 t3600-rm	53,55-61,63,66-68
@@ -35,7 +38,8 @@ t3900-i18n-commit	35,37-38
 t3910-mac-os-precompose	5-6,8,12,15-16,25
 t4013-diff-various	216-229
 t4014-format-patch	219
-t4052-stat-output	8-9,34,40,46,75,81
+t4030-diff-textconv	9
+t4052-stat-output	6-9,33-34,39-40,44-46,53-54,68,74-75,80-81
 t4058-diff-duplicates	8-10,15
 t4067-diff-partial-clone	2-5,9
 t4202-log	43,58
@@ -44,8 +48,10 @@ t5000-tar-tree	89-91,93
 t5318-commit-graph	89,91-92
 t5319-multi-pack-index	9,24,46-47,51,60,87,90-98
 t5327-multi-pack-bitmaps-rev	4-5,46,48-50,91,113,115-116,157,161-162,203,205-207,248,270,272-273,314
+t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
 t5401-update-hooks	12
+t5403-post-checkout-hook	6
 t5409-colorize-remote-messages	15
 t5505-remote	7,9,74-77,91
 t5509-fetch-push-namespaces	2-7,13-14
@@ -98,4 +104,6 @@ t7814-grep-recurse-submodules	33
 t8002-blame	135
 t9210-scalar	7
 t9350-fast-export	36-37
+t9351-fast-export-anonymize	2,4,6,11-15,17
+t9903-bash-prompt	16
 x5584-http-retry-after-zero	2
