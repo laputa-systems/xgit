@@ -376,7 +376,7 @@ fn checkout_worktree(
     info: &BranchInfo,
 ) -> Result<PathLists> {
     let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
-    let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let shadow = crate::submodule::worktree::without_submodule_recurse(session.repository, session.environment, directory)?;
     let checkout_repository = shadow.as_ref().unwrap_or(session.repository);
     let mut state = Checkout::new(checkout_repository, session.environment, session.odb)?;
     state.force = true;

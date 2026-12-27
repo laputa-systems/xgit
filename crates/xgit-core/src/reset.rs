@@ -92,6 +92,20 @@ pub fn reset_index(
         return Err(Error::Status(128));
     };
     trees.push(tree);
+    let recurse = recurse_submodules && update;
+    let work_tree = repository.work_tree.as_deref();
+    let old_entries = index.entries().to_vec();
+    if recurse && let Some(work_tree) = work_tree {
+        let gitmodules = crate::submodule::Gitmodules::load(repository, odb, refs, index)?;
+        let ctx = crate::submodule::worktree::Ctx {
+            repository,
+            environment,
+            refs,
+            odb,
+            work_tree,
+        };
+        crate::submodule::worktree::remove_before_switch(&ctx, &gitmodules, &old_entries, tree)?;
+    }
     let settings = Settings::from_config(&repository.config)?;
     let options = UnpackOptions {
         merge: true,
@@ -115,10 +129,30 @@ pub fn reset_index(
         head_idx: 1,
         kind: if two_way { Merge::TwoWay } else { Merge::OneWay },
         super_prefix: None,
-        recurse_submodules,
+        recurse_submodules: false,
         worktree_cow_commit: None,
     };
-    unpack_trees(repository, environment, odb, index, &trees, &options, &settings)?;
+    let directory = work_tree.unwrap_or(&repository.git_dir);
+    let shadow = crate::submodule::worktree::without_submodule_recurse(repository, environment, directory)?;
+    let unpack_repository = shadow.as_ref().unwrap_or(repository);
+    unpack_trees(unpack_repository, environment, odb, index, &trees, &options, &settings)?;
+    if recurse && let Some(work_tree) = work_tree {
+        let gitmodules = crate::submodule::Gitmodules::load(repository, odb, refs, index)?;
+        let ctx = crate::submodule::worktree::Ctx {
+            repository,
+            environment,
+            refs,
+            odb,
+            work_tree,
+        };
+        crate::submodule::worktree::update_after_switch(
+            &ctx,
+            &gitmodules,
+            &old_entries,
+            index.entries(),
+            reset_type == Mode::Hard,
+        )?;
+    }
     Ok(())
 }
 

@@ -434,7 +434,12 @@ fn execute(
             let failed = match result {
                 Ok(()) => None,
                 Err(error @ Error::Unsupported(_)) => return Err(error),
-                Err(_) => Some(()),
+                Err(error) => {
+                    if let Error::Failed { message: text, .. } | Error::Fatal(text) = &error {
+                        odb.notices().error(text.clone());
+                    }
+                    Some(())
+                }
             };
             if reset_type == Mode::Keep && failed.is_none() {
                 if let Err(error) = reset::reset_index(
@@ -450,6 +455,9 @@ fn execute(
                 ) {
                     if matches!(error, Error::Unsupported(_)) {
                         return Err(error);
+                    }
+                    if let Error::Failed { message: text, .. } | Error::Fatal(text) = &error {
+                        odb.notices().error(text.clone());
                     }
                     return Err(Error::fatal(message([
                         &"Could not reset index file to revision '" as _,
