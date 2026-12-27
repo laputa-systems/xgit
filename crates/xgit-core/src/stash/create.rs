@@ -19,6 +19,7 @@ use crate::pathspec::Pathspec;
 use crate::refs::{Refs, Resolution, Target};
 use crate::repository::Repository;
 use crate::reset::oneline_subject;
+use crate::tree::Mode;
 use crate::{Error, Result};
 
 use super::{
@@ -210,6 +211,12 @@ pub fn untracked_tree(
     let mut index = Index::empty(odb.hash());
     let mut out = Vec::new();
     for path in files {
+        if path.last() == Some(&b'/') {
+            let mut line = b"Ignoring path ".to_vec();
+            line.extend_from_slice(path);
+            odb.notices().push(Notice::Plain(line));
+            continue;
+        }
         let ok = add::stage_file(
             repository,
             environment,
@@ -276,7 +283,12 @@ pub fn working_tree(
         let full = root.join(OsStr::from_bytes(path));
         let meta = fs::symlink_metadata(&full);
         if matches!(&meta, Ok(info) if info.is_dir()) {
-            temp.remove(path)?;
+            let gitlink = temp
+                .find(path, Stage::Merged)?
+                .is_some_and(|entry| entry.mode == Mode::GITLINK);
+            if !gitlink {
+                temp.remove(path)?;
+            }
         } else if meta.is_ok() {
             let ok = add::stage_file(
                 repository,
