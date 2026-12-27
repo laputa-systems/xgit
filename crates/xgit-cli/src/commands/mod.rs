@@ -73,6 +73,7 @@ mod merge_tree;
 mod merge_index;
 mod merge_ours;
 mod merge_recursive;
+mod merge_subtree;
 mod merge_one_file;
 mod merge_octopus;
 mod merge_resolve;
@@ -208,6 +209,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("merge-index", merge_index::run),
     ("merge-ours", merge_ours::run),
     ("merge-recursive", merge_recursive::run),
+    ("merge-subtree", merge_subtree::run),
     ("merge-one-file", merge_one_file::run),
     ("merge-octopus", merge_octopus::run),
     ("merge-resolve", merge_resolve::run),
