@@ -685,3 +685,6 @@ crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
 crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
 crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only
 crates/xgit-core/src/rm/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/promisor.rs	git	promisor-remote.c packfile.c	GPL-2.0-only
+crates/xgit-core/src/promisor/backfill.rs	git	builtin/backfill.c path-walk.c	GPL-2.0-only
+crates/xgit-cli/src/commands/backfill.rs	git	builtin/backfill.c	GPL-2.0-only

@@ -115,7 +115,7 @@ fn walk_reachable(
         if !seen.insert(oid) {
             continue;
         }
-        let object = match odb.read(&oid) {
+        let object = match odb.read_without_lazy_fetch(&oid) {
             Ok(Some(object)) => object,
             Ok(None) => {
                 if options.allow_promisor {

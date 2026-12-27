@@ -87,6 +87,19 @@ impl Store {
         Ok(())
     }
 
+    /// Appends every id of every pack that carries a `.promisor` file, in pack order.
+    pub(super) fn promisor_objects(&self, found: &mut Vec<Oid>) -> ReadResult<()> {
+        for slot in self.known()? {
+            if !slot.path.with_extension("promisor").is_file() {
+                continue;
+            }
+            let Some(pack) = self.usable_pack(&slot)? else { continue };
+            let index = pack.index();
+            found.extend(index.by_offset()?.iter().filter_map(|&(_, at)| index.oid(at)));
+        }
+        Ok(())
+    }
+
     /// Counts the objects of every pack. `None` when a pack is damaged.
     pub fn packed_objects(&self) -> ReadResult<Option<u64>> {
         let mut count = 0;
