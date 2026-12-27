@@ -1042,6 +1042,15 @@ pub fn exchange_refs(
     } else if let Some(scheme) = crate::transport::http_scheme(destination) {
         connect::check_transport_allowed(environment, config, scheme)?;
         let mut helper = RemoteHelper::spawn(environment, Some(repository), destination)?;
+        helper.set_option("progress", if args.progress { b"true" } else { b"false" })?;
+        let helper_verbosity: &[u8] = if args.quiet {
+            b"0"
+        } else if args.verbose {
+            b"2"
+        } else {
+            b"1"
+        };
+        helper.set_option("verbosity", helper_verbosity)?;
         helper.write_line(b"stateless-rpc git-receive-pack")?;
         effective_args.stateless_rpc = true;
         SendStream::Helper(helper)
