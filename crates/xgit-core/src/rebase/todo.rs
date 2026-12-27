@@ -5,6 +5,7 @@
 //! `todo_list_to_strbuf`, `sequencer_make_script`, `todo_list_rearrange_squash`) and
 //! `rebase-interactive.c`.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 
@@ -933,11 +934,60 @@ fn instruction_format(config: &Config) -> Result<Vec<u8>, crate::Error> {
     }
 }
 
+fn pretty_oneline(
+    session: &mut Session<'_, '_>,
+    oid: Oid,
+    flags: u32,
+    format: &[u8],
+    output_encoding: &[u8],
+    now: i64,
+) -> SResult<Vec<u8>> {
+    let pretty_commit = PrettyCommit::load(session.odb, oid, flags).map_err(Failure::Fatal)?;
+    let names = crate::object_name::ObjectNames::new(
+        session.repository,
+        session.environment,
+        session.directory,
+        session.refs,
+        session.odb,
+    );
+    let context = PrettyContext {
+        format: CommitFormat::UserFormat,
+        user_format: format,
+        date_mode: crate::date::DateMode::default(),
+        date_mode_explicit: false,
+        abbrev: -1,
+        use_color: false,
+        expand_tabs_in_log: 0,
+        output_encoding: output_encoding.to_vec(),
+        graph_width: 0,
+        mailmap: None,
+        decorations: None,
+        decoration_full: false,
+        sources: None,
+        grep: None,
+        config: &session.repository.config,
+        repository: session.repository,
+        environment: session.environment,
+        directory: session.directory,
+        odb: session.odb,
+        refs: session.refs,
+        names: &names,
+        now,
+        rev_nr: None,
+        subject_prefix: Vec::new(),
+    };
+    let mut formatted = Vec::new();
+    pretty::format_commit_message(&context, &pretty_commit, format, &mut formatted)
+        .map_err(Failure::Fatal)?;
+    Ok(formatted)
+}
+
 /// Upstream `sequencer_make_script` for a linear todo list.
 pub fn make_script(
     session: &mut Session<'_, '_>,
     revisions: &[u8],
     restrict: Option<Oid>,
+    onto: Option<Oid>,
     flags: u32,
 ) -> SResult<Vec<u8>> {
     let keep_empty = flags & KEEP_EMPTY != 0;
@@ -982,6 +1032,17 @@ pub fn make_script(
     }
     revs.prepare().map_err(Failure::Fatal)?;
     let now = crate::date::now(session.environment);
+    if rebase_merges {
+        return make_script_with_merges(
+            session,
+            &mut revs,
+            onto,
+            flags,
+            &format,
+            &output_encoding,
+            now,
+        );
+    }
     let mut out = Vec::new();
     let mut skipped_commit = false;
     while let Some(entry) = revs.next_commit().map_err(Failure::Fatal)? {
@@ -1006,44 +1067,14 @@ pub fn make_script(
         out.push(b' ');
         out.extend_from_slice(entry.oid.to_string().as_bytes());
         out.push(b' ');
-        let pretty_commit =
-            PrettyCommit::load(session.odb, entry.oid, entry.flags).map_err(Failure::Fatal)?;
-        let names = crate::object_name::ObjectNames::new(
-            session.repository,
-            session.environment,
-            session.directory,
-            session.refs,
-            session.odb,
-        );
-        let context = PrettyContext {
-            format: CommitFormat::UserFormat,
-            user_format: &format,
-            date_mode: crate::date::DateMode::default(),
-            date_mode_explicit: false,
-            abbrev: -1,
-            use_color: false,
-            expand_tabs_in_log: 0,
-            output_encoding: output_encoding.clone(),
-            graph_width: 0,
-            mailmap: None,
-            decorations: None,
-            decoration_full: false,
-            sources: None,
-            grep: None,
-            config: &session.repository.config,
-            repository: session.repository,
-            environment: session.environment,
-            directory: session.directory,
-            odb: session.odb,
-            refs: session.refs,
-            names: &names,
+        let formatted = pretty_oneline(
+            session,
+            entry.oid,
+            entry.flags,
+            &format,
+            &output_encoding,
             now,
-            rev_nr: None,
-            subject_prefix: Vec::new(),
-        };
-        let mut formatted = Vec::new();
-        pretty::format_commit_message(&context, &pretty_commit, &format, &mut formatted)
-            .map_err(Failure::Fatal)?;
+        )?;
         out.extend_from_slice(&formatted);
         if is_empty {
             out.push(b' ');
@@ -1057,6 +1088,356 @@ pub fn make_script(
             crate::advice::Topic::SkippedCherryPicks,
             b"use --reapply-cherry-picks to include skipped commits",
         )?;
+    }
+    Ok(out)
+}
+
+const DEFAULT_MAX_LABEL_LENGTH: usize = 234;
+
+struct LabelState {
+    commit2label: HashMap<Oid, Vec<u8>>,
+    labels: HashSet<Vec<u8>>,
+    max_label_length: usize,
+}
+
+impl LabelState {
+    fn new(max_label_length: usize) -> Self {
+        Self { commit2label: HashMap::new(), labels: HashSet::new(), max_label_length }
+    }
+
+    fn key(label: &[u8]) -> Vec<u8> {
+        label.iter().map(|byte| byte.to_ascii_lowercase()).collect()
+    }
+
+    fn has_label(&self, label: &[u8]) -> bool {
+        self.labels.contains(&Self::key(label))
+    }
+
+    fn add(&mut self, oid: Oid, label: Vec<u8>) -> Vec<u8> {
+        self.labels.insert(Self::key(&label));
+        self.commit2label.insert(oid, label.clone());
+        label
+    }
+}
+
+fn utf8_sequence_len(first: u8, rest: &[u8]) -> Option<usize> {
+    let len = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    if rest.len() + 1 < len || !rest[..len - 1].iter().all(|byte| byte & 0xC0 == 0x80) {
+        return None;
+    }
+    Some(len)
+}
+
+fn label_oid(
+    state: &mut LabelState,
+    session: &mut Session<'_, '_>,
+    oid: &Oid,
+    label: Option<&[u8]>,
+) -> SResult<Vec<u8>> {
+    if let Some(existing) = state.commit2label.get(oid) {
+        return Ok(existing.clone());
+    }
+    let mut buf = Vec::new();
+    if let Some(raw) = label {
+        let mut at = 0usize;
+        let mut utf8 = true;
+        let max = state.max_label_length;
+        while at < raw.len() && buf.len() + 1 < max {
+            let byte = raw[at];
+            if byte.is_ascii_alphanumeric() {
+                buf.push(byte);
+                at += 1;
+            } else if byte & 0x80 != 0 {
+                if utf8 {
+                    match utf8_sequence_len(byte, &raw[at + 1..]) {
+                        Some(len) if buf.len() + len <= max => {
+                            buf.extend_from_slice(&raw[at..at + len]);
+                            at += len;
+                        }
+                        Some(_) => break,
+                        None => {
+                            utf8 = false;
+                            buf.push(byte);
+                            at += 1;
+                        }
+                    }
+                } else {
+                    buf.push(byte);
+                    at += 1;
+                }
+            } else {
+                if !buf.is_empty() && buf.last() != Some(&b'-') {
+                    buf.push(b'-');
+                }
+                at += 1;
+            }
+        }
+        if buf.is_empty() {
+            let abbrev = session.names.abbreviate(oid, None).map_err(Failure::Fatal)?;
+            buf.extend_from_slice(b"rev-");
+            buf.extend_from_slice(&abbrev);
+        }
+        let hex_len = session.hash.hex_len();
+        if (buf.len() == hex_len && Oid::from_hex(session.hash, &buf).is_some())
+            || (buf.len() == 1 && buf[0] == b'#')
+            || state.has_label(&buf)
+        {
+            let base = buf.clone();
+            let mut number = 2usize;
+            loop {
+                buf = base.clone();
+                buf.extend_from_slice(format!("-{number}").as_bytes());
+                if !state.has_label(&buf) {
+                    break;
+                }
+                number += 1;
+            }
+        }
+    } else {
+        let mut abbrev = session.names.abbreviate(oid, None).map_err(Failure::Fatal)?;
+        if state.has_label(&abbrev) {
+            let full = oid.to_string().into_bytes();
+            let mut length = abbrev.len() + 1;
+            loop {
+                if length > full.len() {
+                    abbrev = full.clone();
+                    break;
+                }
+                abbrev = full[..length].to_vec();
+                if !state.has_label(&abbrev) {
+                    break;
+                }
+                length += 1;
+            }
+        }
+        buf = abbrev;
+    }
+    Ok(state.add(*oid, buf))
+}
+
+fn label_from_merge_message(oneline: &[u8]) -> Vec<u8> {
+    if let Some(rest) = oneline.strip_prefix(b"# Merge ") {
+        if let Some(start) = rest.iter().position(|&byte| byte == b'\'') {
+            let after = &rest[start + 1..];
+            if let Some(end) = after.iter().position(|&byte| byte == b'\'') {
+                return after[..end].to_vec();
+            }
+        }
+    } else if let Some(rest) = oneline.strip_prefix(b"# Merge pull request ") {
+        if let Some(at) = rest.windows(b" from ".len()).position(|window| window == b" from ") {
+            return rest[at + 6..].to_vec();
+        }
+    }
+    oneline.to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_script_with_merges(
+    session: &mut Session<'_, '_>,
+    revs: &mut Revision<'_>,
+    onto: Option<Oid>,
+    flags: u32,
+    format: &[u8],
+    output_encoding: &[u8],
+    now: i64,
+) -> SResult<Vec<u8>> {
+    let keep_empty = flags & KEEP_EMPTY != 0;
+    let rebase_cousins = flags & REBASE_COUSINS != 0;
+    let root_with_onto = flags & ROOT_WITH_ONTO != 0;
+    let abbreviate = flags & ABBREVIATE_CMDS != 0;
+    let cmd_pick: &[u8] = if abbreviate { b"p" } else { b"pick" };
+    let cmd_label: &[u8] = if abbreviate { b"l" } else { b"label" };
+    let cmd_reset: &[u8] = if abbreviate { b"t" } else { b"reset" };
+    let cmd_merge: &[u8] = if abbreviate { b"m" } else { b"merge" };
+    let max_label_length = match session.repository.config.integer("rebase.maxlabellength") {
+        Ok(Some(value)) if value > 0 => {
+            usize::try_from(value).unwrap_or(DEFAULT_MAX_LABEL_LENGTH)
+        }
+        Ok(_) => DEFAULT_MAX_LABEL_LENGTH,
+        Err(error) => return Err(Failure::Fatal(error)),
+    };
+    let mut state = LabelState::new(max_label_length);
+    if let Some(onto) = onto {
+        state.add(onto, b"onto".to_vec());
+    }
+    let mut decorations: HashMap<Oid, Vec<u8>> = HashMap::new();
+    if let Ok(refs) = session.refs.list(b"refs/heads/") {
+        for reference in refs {
+            let name = reference
+                .name
+                .strip_prefix(b"refs/heads/")
+                .unwrap_or(&reference.name)
+                .to_vec();
+            decorations.entry(reference.oid).or_insert(name);
+        }
+    }
+    let mut commits: Vec<Oid> = Vec::new();
+    let mut parents_of: HashMap<Oid, Vec<Oid>> = HashMap::new();
+    let mut interesting: HashSet<Oid> = HashSet::new();
+    let mut commit2todo: HashMap<Oid, Vec<u8>> = HashMap::new();
+    let mut tips: Vec<Oid> = Vec::new();
+    let mut skipped_commit = false;
+    while let Some(entry) = revs.next_commit().map_err(Failure::Fatal)? {
+        commits.push(entry.oid);
+        parents_of.insert(entry.oid, entry.parents.clone());
+        interesting.insert(entry.oid);
+        let is_empty = is_original_commit_empty(session, &entry.oid)?;
+        if !is_empty && entry.flags & PATCHSAME != 0 {
+            if flags & WARN_SKIPPED_CHERRY_PICKS != 0 {
+                let short = session
+                    .names
+                    .abbreviate(&entry.oid, Some(crate::diff::DEFAULT_ABBREV))
+                    .map_err(Failure::Fatal)?;
+                let mut text = b"skipped previously applied commit ".to_vec();
+                text.extend_from_slice(&short);
+                session.warning_line(&text)?;
+            }
+            skipped_commit = true;
+            continue;
+        }
+        if is_empty && !keep_empty {
+            continue;
+        }
+        let oneline = pretty_oneline(session, entry.oid, entry.flags, format, output_encoding, now)?;
+        if entry.parents.len() <= 1 {
+            let mut line = Vec::new();
+            line.extend_from_slice(cmd_pick);
+            line.push(b' ');
+            line.extend_from_slice(entry.oid.to_string().as_bytes());
+            line.push(b' ');
+            line.extend_from_slice(&oneline);
+            if is_empty {
+                line.push(b' ');
+                line.extend_from_slice(&session.comment_line);
+                line.extend_from_slice(b" empty");
+            }
+            commit2todo.insert(entry.oid, line);
+            continue;
+        }
+        let label_from_message = label_from_merge_message(&oneline);
+        let mut line = Vec::new();
+        line.extend_from_slice(cmd_merge);
+        line.extend_from_slice(b" -C ");
+        line.extend_from_slice(entry.oid.to_string().as_bytes());
+        for parent in &entry.parents[1..] {
+            line.push(b' ');
+            let mut label = label_from_message.clone();
+            if let Some(decoration) = decorations.get(parent) {
+                label = decoration.clone();
+            }
+            if !interesting.contains(parent) {
+                line.extend_from_slice(&label_oid(&mut state, session, parent, None)?);
+            } else {
+                tips.push(*parent);
+                line.extend_from_slice(&label_oid(&mut state, session, parent, Some(&label))?);
+            }
+        }
+        line.push(b' ');
+        line.extend_from_slice(&oneline);
+        commit2todo.insert(entry.oid, line);
+    }
+    if skipped_commit {
+        session.advise(
+            crate::advice::Topic::SkippedCherryPicks,
+            b"use --reapply-cherry-picks to include skipped commits",
+        )?;
+    }
+    let mut child_seen: HashSet<Oid> = HashSet::new();
+    for (at, &oid) in commits.iter().enumerate() {
+        if let Some(parents) = parents_of.get(&oid).cloned() {
+            for parent in parents {
+                if !interesting.contains(&parent) {
+                    continue;
+                }
+                if child_seen.insert(parent) {
+                    label_oid(&mut state, session, &parent, Some(b"branch-point"))?;
+                }
+            }
+        }
+        if at + 1 == commits.len() {
+            tips.push(oid);
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(cmd_label);
+    out.extend_from_slice(b" onto\n");
+    let mut shown: HashSet<Oid> = HashSet::new();
+    for tip in tips {
+        if shown.contains(&tip) {
+            continue;
+        }
+        if let Some(label) = state.commit2label.get(&tip).cloned() {
+            out.push(b'\n');
+            out.extend_from_slice(&session.comment_line);
+            out.extend_from_slice(b" Branch ");
+            out.extend_from_slice(&label);
+            out.push(b'\n');
+        } else {
+            out.push(b'\n');
+        }
+        let mut list: Vec<Oid> = Vec::new();
+        let mut boundary = Some(tip);
+        while let Some(oid) = boundary {
+            if !interesting.contains(&oid) || shown.contains(&oid) {
+                break;
+            }
+            list.push(oid);
+            match parents_of.get(&oid).and_then(|parents| parents.first()).copied() {
+                Some(parent) => boundary = Some(parent),
+                None => {
+                    boundary = None;
+                    break;
+                }
+            }
+        }
+        match boundary {
+            None => {
+                out.extend_from_slice(cmd_reset);
+                out.push(b' ');
+                if rebase_cousins || root_with_onto {
+                    out.extend_from_slice(b"onto\n");
+                } else {
+                    out.extend_from_slice(b"[new root]\n");
+                }
+            }
+            Some(oid) => {
+                let mut to = state.commit2label.get(&oid).cloned();
+                if to.is_none() && !rebase_cousins {
+                    to = Some(label_oid(&mut state, session, &oid, None)?);
+                }
+                let onto_label = to.as_deref().is_none_or(|label| label == b"onto");
+                if onto_label {
+                    out.extend_from_slice(cmd_reset);
+                    out.extend_from_slice(b" onto\n");
+                } else if let Some(label) = to {
+                    let oneline = pretty_oneline(session, oid, 0, format, output_encoding, now)?;
+                    out.extend_from_slice(cmd_reset);
+                    out.push(b' ');
+                    out.extend_from_slice(&label);
+                    out.push(b' ');
+                    out.extend_from_slice(&oneline);
+                    out.push(b'\n');
+                }
+            }
+        }
+        for oid in list.iter().rev() {
+            if let Some(line) = commit2todo.get(oid) {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+            if let Some(label) = state.commit2label.get(oid) {
+                out.extend_from_slice(cmd_label);
+                out.push(b' ');
+                out.extend_from_slice(label);
+                out.push(b'\n');
+            }
+            shown.insert(*oid);
+        }
     }
     Ok(out)
 }

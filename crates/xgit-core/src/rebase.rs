@@ -559,6 +559,7 @@ fn run_merge_rebase<'a, 'w>(
                 &mut session,
                 &revisions,
                 options.restrict_revision,
+                options.onto,
                 flags,
             ).map_err(Failure::into_error)?;
             if script.is_empty() {
@@ -1184,9 +1185,6 @@ pub fn run<'a, 'w>(
     } else {
         0
     };
-    if options.rebase_merges > 0 {
-        return Err(Error::unsupported("git rebase --rebase-merges"));
-    }
     if options.autosquash == 1 {
         options.imply_merge("--autosquash")?;
     } else if options.autosquash == -1 {
