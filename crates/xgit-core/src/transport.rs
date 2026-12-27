@@ -25,6 +25,7 @@ use crate::url;
 use crate::{BREAKING_CHANGES, Error, Result};
 
 pub(crate) struct RemoteHelper {
+    name: &'static str,
     output: Option<ChildStdin>,
     input: BufReader<ChildStdout>,
     running: Running,
@@ -61,33 +62,39 @@ impl RemoteHelper {
         if let Some(repository) = repository {
             child_environment.set("GIT_DIR", repository.git_dir.as_os_str());
         }
+        let name = http_scheme(url).unwrap_or("http");
+        let helper = if name == "https" { "remote-https" } else { "remote-http" };
         let program = git_program(&mut child_environment);
         let url = OsStr::from_bytes(url).to_os_string();
-        let arguments = vec![program, OsString::from("remote-http"), url.clone(), url];
+        let arguments = vec![program, OsString::from(helper), url.clone(), url];
         let mut process = ChildProcess::new(&child_environment, arguments);
         process.stdin = Stream::Pipe;
         process.stdout = Stream::Pipe;
         process.stderr = Stream::Inherit;
-        process.class = Some("remote-http");
+        process.class = Some(helper);
         let notices = Notices::default();
         let mut running = process.start(&notices).map_err(|error| {
             let _ = notices.write_to(&mut std::io::stderr().lock());
-            Error::fatal(format!("unable to run remote-http: {}", crate::error::errno_text(&error)))
+            Error::fatal(format!("unable to run {helper}: {}", crate::error::errno_text(&error)))
         })?;
         let output = running
             .stdin
             .take()
-            .ok_or_else(|| Error::fatal("remote-http: no standard input"))?;
+            .ok_or_else(|| Error::fatal(format!("{helper}: no standard input")))?;
         let input = running
             .stdout
             .take()
-            .ok_or_else(|| Error::fatal("remote-http: no standard output"))?;
-        Ok(Self { output: Some(output), input: BufReader::new(input), running })
+            .ok_or_else(|| Error::fatal(format!("{helper}: no standard output")))?;
+        Ok(Self { name, output: Some(output), input: BufReader::new(input), running })
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
     }
 
     pub(crate) fn write_line(&mut self, line: &[u8]) -> Result<()> {
         let Some(output) = self.output.as_mut() else {
-            return Err(Error::fatal("remote-http: write to closed helper"));
+            return Err(Error::fatal(format!("remote-{}: write to closed helper", self.name)));
         };
         let mut bytes = line.to_vec();
         bytes.push(b'\n');
@@ -121,7 +128,7 @@ impl RemoteHelper {
         let mut capabilities = Vec::new();
         loop {
             let Some(line) = self.read_line()? else {
-                return Err(Error::fatal("remote helper 'http' aborted session"));
+                return Err(Error::fatal(format!("remote helper '{}' aborted session", self.name)));
             };
             if line.is_empty() {
                 break;
@@ -138,20 +145,24 @@ impl RemoteHelper {
         line.extend_from_slice(value);
         self.write_line(&line)?;
         let Some(response) = self.read_line()? else {
-            return Err(Error::fatal("remote helper 'http' aborted session"));
+            return Err(Error::fatal(format!("remote helper '{}' aborted session", self.name)));
         };
         match response.as_slice() {
             b"ok" => Ok(()),
             b"unsupported" => Ok(()),
-            response if response.starts_with(b"error") => Err(Error::fatal(message([
-                &"remote helper 'http' rejected option '" as _,
-                &name.as_bytes() as _,
-                &"': " as _,
-                &response as _,
-            ]))),
+            response if response.starts_with(b"error") => {
+                let prefix = format!("remote helper '{}' rejected option '", self.name).into_bytes();
+                Err(Error::fatal(message([
+                    &prefix as _,
+                    &name.as_bytes() as _,
+                    &"': " as _,
+                    &response as _,
+                ])))
+            }
             response => {
+                let prefix = format!("{} unexpectedly said: '", self.name).into_bytes();
                 warning(&message([
-                    &"http unexpectedly said: '" as _,
+                    &prefix as _,
                     &response as _,
                     &"'" as _,
                 ]));
@@ -1104,7 +1115,7 @@ impl Transport {
         if version == ProtocolVersion::V2 && has_stateless_connect {
             helper.write_line(b"stateless-connect git-upload-pack")?;
             let Some(response) = helper.read_line()? else {
-                return Err(Error::fatal("remote helper 'http' aborted session"));
+                return Err(Error::fatal(format!("remote helper '{}' aborted session", helper.name())));
             };
             if response.is_empty() {
                 let server_options = match self.cli_server_options.as_deref().filter(|options| !options.is_empty()) {
@@ -1145,7 +1156,7 @@ impl Transport {
         let mut refs: Vec<RemoteRef> = Vec::new();
         loop {
             let Some(line) = helper.read_line()? else {
-                return Err(Error::fatal("remote helper 'http' aborted session"));
+                return Err(Error::fatal(format!("remote helper '{}' aborted session", helper.name())));
             };
             if line.is_empty() {
                 break;
