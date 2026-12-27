@@ -9,6 +9,7 @@ pub mod advice;
 pub mod am;
 pub mod apply;
 pub mod bisect;
+pub mod bisect_cmd;
 pub mod bitmap;
 pub mod blame;
 pub mod bloom;
