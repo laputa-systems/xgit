@@ -105,6 +105,7 @@ crates/xgit-core/src/index/read.rs	git	read-cache.c split-index.c varint.c	GPL-2
 crates/xgit-core/src/index/refresh.rs	git	read-cache.c	GPL-2.0-only
 crates/xgit-core/src/index/resolve_undo.rs	git	resolve-undo.c	GPL-2.0-only
 crates/xgit-core/src/index/settings.rs	git	environment.c config.mak.uname	GPL-2.0-only
+crates/xgit-core/src/index/split.rs	git	split-index.c read-cache.c	GPL-2.0-only
 crates/xgit-core/src/index/stat.rs	git	statinfo.c read-cache.c	GPL-2.0-only
 crates/xgit-core/src/index/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/index/verify.rs	git	read-cache.c read-cache.h utf8.c path.c	GPL-2.0-only
