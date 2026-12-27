@@ -352,3 +352,58 @@ fn report_error(err: &mut dyn Write, error: &Error) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Scope};
+    use crate::odb::tests::Fixture;
+    use crate::oid::HashKind;
+
+    fn configure(fixture: &mut Fixture, text: &str) {
+        let path = fixture.repository.common_dir.join("config");
+        std::fs::write(&path, text).unwrap();
+        fixture.repository.config = Config::from_file(&fixture.environment, &path, Scope::Local).unwrap();
+    }
+
+    #[test]
+    fn the_partial_clone_extension_remote_is_asked_last() {
+        let mut fixture = Fixture::new("promisor-order", HashKind::Sha1);
+        configure(
+            &mut fixture,
+            "[remote \"origin\"]\n\tpromisor = true\n[remote \"large\"]\n\tpromisor = true\n",
+        );
+        fixture.repository.format.partial_clone = Some(b"origin".to_vec());
+        let remotes = remotes(&fixture.repository).unwrap();
+        let names: Vec<&[u8]> = remotes.iter().map(|remote| remote.name.as_slice()).collect();
+        assert_eq!(names, [b"large".as_slice(), b"origin".as_slice()]);
+    }
+
+    #[test]
+    fn a_filter_without_a_promisor_flag_still_names_a_remote() {
+        let mut fixture = Fixture::new("promisor-filter", HashKind::Sha1);
+        configure(&mut fixture, "[remote \"origin\"]\n\tpartialCloneFilter = blob:none\n");
+        let remotes = remotes(&fixture.repository).unwrap();
+        assert_eq!(remotes.len(), 1);
+        assert_eq!(remotes[0].partial_clone_filter.as_deref(), Some(b"blob:none".as_slice()));
+        assert!(has_remote(&fixture.repository).unwrap());
+    }
+
+    #[test]
+    fn a_remote_named_like_a_path_is_refused() {
+        let mut fixture = Fixture::new("promisor-slash", HashKind::Sha1);
+        configure(&mut fixture, "[remote \"/absolute\"]\n\tpromisor = true\n");
+        assert!(remotes(&fixture.repository).unwrap().is_empty());
+        assert!(!has_remote(&fixture.repository).unwrap());
+    }
+
+    #[test]
+    fn only_objects_of_promisor_packs_are_promised() {
+        let fixture = Fixture::new("promisor-objects", HashKind::Sha1);
+        let blob = fixture.put(crate::object::ObjectKind::Blob, b"present");
+        let odb = fixture.odb();
+        let promised = promisor_objects(&odb).unwrap();
+        assert!(!promised.contains(&blob));
+        assert!(!is_promisor_object(&odb, &blob).unwrap());
+    }
+}
