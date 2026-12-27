@@ -247,19 +247,15 @@ fn parse_fetch_recurse(value: &[u8]) -> FetchRecurse {
     }
 }
 
-/// Whether `path` is an active submodule. Upstream `is_submodule_active`.
-pub fn is_active(
+/// Whether `path` is an active submodule named `name`. Upstream `is_tree_submodule_active`
+/// after the mapping from path to module.
+pub(crate) fn is_active_named(
     repository: &Repository,
     environment: &crate::environment::Environment,
-    odb: &Odb,
-    refs: &Refs,
-    index: &Index,
+    name: &[u8],
     path: &[u8],
 ) -> Result<bool> {
-    let Some(module) = super::submodule_from_path(repository, odb, refs, index, path)? else {
-        return Ok(false);
-    };
-    if let Some(active) = super::config_flag(&repository.config, &module.name, b"active")? {
+    if let Some(active) = super::config_flag(&repository.config, name, b"active")? {
         return Ok(active);
     }
     let specs = super::config_multi(&repository.config, b"submodule.active");
@@ -277,6 +273,21 @@ pub fn is_active(
         let pathspec = crate::pathspec::Pathspec::parse(&options, crate::pathspec::Magic::NONE, &borrowed)?;
         return Ok(pathspec.match_pathspec(path, 0, None, true).is_matched());
     }
-    Ok(super::config_value(&repository.config, &module.name, b"url").is_some())
+    Ok(super::config_value(&repository.config, name, b"url").is_some())
+}
+
+/// Whether `path` is an active submodule. Upstream `is_submodule_active`.
+pub fn is_active(
+    repository: &Repository,
+    environment: &crate::environment::Environment,
+    odb: &Odb,
+    refs: &Refs,
+    index: &Index,
+    path: &[u8],
+) -> Result<bool> {
+    let Some(module) = super::submodule_from_path(repository, odb, refs, index, path)? else {
+        return Ok(false);
+    };
+    is_active_named(repository, environment, &module.name, path)
 }
 

@@ -6,7 +6,6 @@
 
 mod patch;
 mod paths;
-mod submodule;
 mod switch;
 mod tracking;
 
@@ -28,12 +27,13 @@ use crate::oid::Oid;
 use crate::pathspec::{Global, Magic, ParseFlags, ParseOptions, Pathspec};
 use crate::refs::Refs;
 use crate::reffilter::Workspace;
-use crate::repository::{Discovery, Repository};
+use crate::repository::Repository;
 use crate::{Error, Result};
 
 pub use paths::checkout_paths;
 #[doc(hidden)]
 pub use switch::checkout_branch;
+pub(crate) use crate::submodule::worktree::without_submodule_recurse;
 
 /// Upstream `struct checkout_opts`, with the defaults `cmd_checkout` sets.
 #[derive(Clone, Debug)]
@@ -268,27 +268,6 @@ impl Session<'_, '_> {
     pub fn tree_of_commit(&self, oid: &Oid) -> Result<Option<Oid>> {
         let Ok(Some(commit)) = self.odb.commit(oid) else { return Ok(None) };
         Ok(Some(commit.tree))
-    }
-}
-
-/// A copy of the repository whose configuration reports `submodule.recurse=false`.
-///
-/// The shared checkout entry writer refuses gitlinks while that setting is on, since
-/// commands without submodule support cannot update them. This module does update them,
-/// so it unpacks with this view while the caller's own decision keeps the real value.
-pub(crate) fn without_submodule_recurse(
-    repository: &Repository,
-    environment: &Environment,
-    directory: &Path,
-) -> Result<Option<Repository>> {
-    if !repository.config.flag("submodule.recurse")?.unwrap_or(false) {
-        return Ok(None);
-    }
-    let mut shadow_environment = environment.clone();
-    shadow_environment.push_config(b"submodule.recurse", Some(b"false"));
-    match Repository::discover(&shadow_environment, directory)? {
-        Discovery::Found(found) => Ok(Some(found)),
-        Discovery::NotFound(_) => Ok(None),
     }
 }
 
@@ -894,7 +873,7 @@ pub(super) mod autostash {
             ..UnpackOptions::default()
         };
         let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
-        let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+        let shadow = crate::submodule::worktree::without_submodule_recurse(session.repository, session.environment, directory)?;
         let repository = shadow.as_ref().unwrap_or(session.repository);
         if let Err(error) = unpack_trees(
             repository,
@@ -1126,7 +1105,7 @@ pub(super) mod autostash {
             ..UnpackOptions::default()
         };
         let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
-        let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+        let shadow = crate::submodule::worktree::without_submodule_recurse(session.repository, session.environment, directory)?;
         let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
         if unpack_trees(
             unpack_repository,

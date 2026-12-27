@@ -16,6 +16,7 @@ mod status;
 mod summary;
 mod sync;
 mod update;
+pub(crate) mod worktree;
 
 pub use gitdir::{
     check_name, connect_work_tree_and_git_dir, create_default_gitdir_config, gitdir_for_name,
