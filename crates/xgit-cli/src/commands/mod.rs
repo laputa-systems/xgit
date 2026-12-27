@@ -47,6 +47,7 @@ mod fetch;
 mod fetch_pack;
 mod fmt_merge_msg;
 mod for_each_repo;
+mod format_patch;
 mod fsck;
 mod get_tar_commit_id;
 mod grep;
@@ -176,6 +177,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("fetch-pack", fetch_pack::run),
     ("fmt-merge-msg", fmt_merge_msg::run),
     ("for-each-repo", for_each_repo::run),
+    ("format-patch", format_patch::run),
     ("fsck", fsck::run),
     ("fsck-objects", fsck::run),
     ("get-tar-commit-id", get_tar_commit_id::run),

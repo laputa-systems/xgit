@@ -26,6 +26,106 @@ use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
+/// Naming settings for one patch file.
+#[derive(Clone, Debug, Default)]
+pub struct PatchNaming {
+    pub suffix: Vec<u8>,
+    pub patch_name_max: i64,
+    pub reroll_count: Option<Vec<u8>>,
+}
+
+/// What format-patch adds to an email-format commit.
+#[derive(Clone, Debug)]
+pub struct PatchMailOptions {
+    pub extra_headers: Option<Vec<u8>>,
+    pub message_id: Option<Vec<u8>>,
+    pub ref_message_ids: Vec<Vec<u8>>,
+    pub mime_boundary: Option<Vec<u8>>,
+    pub no_inline: bool,
+    pub zero_commit: bool,
+    pub from_ident: Option<pretty::OwnedIdent>,
+    pub force_in_body_from: bool,
+    pub preserve_subject: bool,
+    pub encode_email_headers: bool,
+    pub need_8bit_cte: i32,
+    pub add_signoff: bool,
+    pub signoff_ident: Vec<u8>,
+    pub comment_line: Vec<u8>,
+    pub naming: PatchNaming,
+    pub numbered_files: bool,
+    pub mime_part: Option<Vec<u8>>,
+}
+
+impl Default for PatchMailOptions {
+    fn default() -> Self {
+        Self {
+            extra_headers: None,
+            message_id: None,
+            ref_message_ids: Vec::new(),
+            mime_boundary: None,
+            no_inline: false,
+            zero_commit: false,
+            from_ident: None,
+            force_in_body_from: false,
+            preserve_subject: false,
+            encode_email_headers: true,
+            need_8bit_cte: 0,
+            add_signoff: false,
+            signoff_ident: Vec::new(),
+            comment_line: b"#".to_vec(),
+            naming: PatchNaming { suffix: b".patch".to_vec(), patch_name_max: 64, reroll_count: None },
+            numbered_files: false,
+            mime_part: None,
+        }
+    }
+}
+
+const MIME_BOUNDARY_LEADER: &[u8] = b"------------";
+
+/// Upstream `fmt_output_subject`.
+pub fn fmt_output_subject(
+    out: &mut Vec<u8>,
+    subject: &[u8],
+    nr: usize,
+    naming: &PatchNaming,
+) {
+    let start_len = out.len();
+    let max_len = start_len + naming.patch_name_max as usize - (naming.suffix.len() + 1);
+    if let Some(reroll) = &naming.reroll_count {
+        let mut temp = b"v".to_vec();
+        temp.extend_from_slice(reroll);
+        pretty::format_sanitized_subject(out, &temp);
+        out.push(b'-');
+    }
+    out.extend_from_slice(format!("{nr:04}-").as_bytes());
+    out.extend_from_slice(subject);
+    if out.len() > max_len {
+        out.truncate(max_len);
+    }
+    out.extend_from_slice(&naming.suffix);
+}
+
+/// Upstream `fmt_output_commit`: the sanitized first subject line names the file.
+pub fn fmt_output_commit(
+    out: &mut Vec<u8>,
+    commit: &PrettyCommit,
+    nr: usize,
+    naming: &PatchNaming,
+) -> Result<()> {
+    let (raw, _) = pretty::logmsg_reencode(&commit.raw, Some(b"UTF-8"));
+    let message_start = pretty::find_header_end(&raw).map_or(raw.len(), |at| at + 1);
+    let skip = pretty::skip_blank_lines(&raw[message_start..]);
+    let subject_start = message_start + skip;
+    let subject_end = raw[subject_start..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(raw.len(), |offset| subject_start + offset);
+    let mut subject = Vec::new();
+    pretty::format_sanitized_subject(&mut subject, &raw[subject_start..subject_end]);
+    fmt_output_subject(out, &subject, nr, naming);
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct LogTreeOptions {
     pub format: CommitFormat,
@@ -164,6 +264,7 @@ pub struct LogTree<'a> {
     pub shown_diff: bool,
     pub follow_paths: HashMap<Oid, Vec<u8>>,
     pub abbrev_value: i32,
+    pub mail: Option<PatchMailOptions>,
 }
 
 impl<'a> LogTree<'a> {
@@ -218,6 +319,7 @@ impl<'a> LogTree<'a> {
             shown_diff: false,
             follow_paths: HashMap::new(),
             abbrev_value,
+            mail: None,
         })
     }
 
@@ -358,7 +460,74 @@ impl<'a> LogTree<'a> {
                 )?;
             }
         }
-        if format.is_mail() {
+        let mut mail_headers: Option<Vec<u8>> = None;
+        if format.is_mail() && self.mail.is_some() {
+            let mail = self.mail.as_ref().map(Clone::clone).unwrap_or_default();
+            let oid = if mail.zero_commit { Oid::null(self.odb.hash()) } else { commit.oid };
+            let mut line = b"From ".to_vec();
+            line.extend_from_slice(oid.to_string().as_bytes());
+            line.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
+            out.extend_from_slice(&line);
+            self.graph_show_oneline(out);
+            if let Some(id) = &mail.message_id {
+                out.extend_from_slice(b"Message-ID: <");
+                out.extend_from_slice(id);
+                out.extend_from_slice(b">\n");
+                self.graph_show_oneline(out);
+            }
+            if !mail.ref_message_ids.is_empty() {
+                let last = mail.ref_message_ids.last().cloned().unwrap_or_default();
+                out.extend_from_slice(b"In-Reply-To: <");
+                out.extend_from_slice(&last);
+                out.extend_from_slice(b">\n");
+                for (index, id) in mail.ref_message_ids.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b'\t');
+                    } else {
+                        out.extend_from_slice(b"References: ");
+                    }
+                    out.push(b'<');
+                    out.extend_from_slice(id);
+                    out.extend_from_slice(b">\n");
+                }
+                self.graph_show_oneline(out);
+            }
+            let mut headers = mail.extra_headers.clone().unwrap_or_default();
+            if let Some(boundary) = &mail.mime_boundary {
+                if let Some(state) = self.mail.as_mut() {
+                    state.need_8bit_cte = -1;
+                }
+                let mut full_boundary = MIME_BOUNDARY_LEADER.to_vec();
+                full_boundary.extend_from_slice(boundary);
+                headers.extend_from_slice(b"MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"");
+                headers.extend_from_slice(&full_boundary);
+                headers.extend_from_slice(b"\"\n\nThis is a multi-part message in MIME format.\n--");
+                headers.extend_from_slice(&full_boundary);
+                headers.extend_from_slice(b"\nContent-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n");
+                let mut filename = Vec::new();
+                if mail.numbered_files {
+                    filename.extend_from_slice(self.rev_nr.to_string().as_bytes());
+                } else {
+                    fmt_output_commit(&mut filename, commit, self.rev_nr, &mail.naming)?;
+                }
+                let mut part = Vec::new();
+                part.extend_from_slice(b"\n--");
+                part.extend_from_slice(&full_boundary);
+                part.extend_from_slice(b"\nContent-Type: text/x-patch; name=\"");
+                part.extend_from_slice(&filename);
+                part.extend_from_slice(b"\"\nContent-Transfer-Encoding: 8bit\nContent-Disposition: ");
+                part.extend_from_slice(if mail.no_inline { b"attachment" } else { b"inline" });
+                part.extend_from_slice(b"; filename=\"");
+                part.extend_from_slice(&filename);
+                part.extend_from_slice(b"\"\n\n");
+                if let Some(state) = self.mail.as_mut() {
+                    state.mime_part = Some(part);
+                }
+            }
+            if !headers.is_empty() {
+                mail_headers = Some(headers);
+            }
+        } else if format.is_mail() {
             let mut line = b"From ".to_vec();
             line.extend_from_slice(commit.oid.to_string().as_bytes());
             line.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
@@ -435,7 +604,37 @@ impl<'a> LogTree<'a> {
                 commit
             };
             let context = self.pretty_context();
-            pretty::render_commit(&context, rendered, &mut msgbuf)?;
+            if format.is_mail() {
+                if let Some(mail) = self.mail.as_ref() {
+                    let options = pretty::MailRenderOptions {
+                        after_subject: mail_headers,
+                        preserve_subject: mail.preserve_subject,
+                        encode_email_headers: mail.encode_email_headers,
+                        from_ident: mail.from_ident.clone(),
+                        force_in_body_from: mail.force_in_body_from,
+                        need_8bit_cte: mail.need_8bit_cte,
+                    };
+                    pretty::render_mail_commit(&context, rendered, &options, &mut msgbuf)?;
+                } else {
+                    pretty::render_commit(&context, rendered, &mut msgbuf)?;
+                }
+            } else {
+                pretty::render_commit(&context, rendered, &mut msgbuf)?;
+            }
+        }
+        if format.is_mail()
+            && let Some(mail) = self.mail.as_ref()
+            && mail.add_signoff
+        {
+            crate::trailer::append_signoff(
+                &mut msgbuf,
+                0,
+                true,
+                self.config,
+                self.environment,
+                &mail.comment_line,
+                &mail.signoff_ident,
+            )?;
         }
         if format != CommitFormat::UserFormat && !notes_message.is_empty() {
             if format.is_mail() {
@@ -750,6 +949,25 @@ impl<'a> LogTree<'a> {
     }
 
     fn flush_pairs(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<()> {
+        if let Some(part) = self.mail.as_ref().and_then(|mail| mail.mime_part.clone()) {
+            let original = self.options.diff.output_format;
+            let stat_bits = original & !diff::DIFF_FORMAT_PATCH;
+            if stat_bits != 0 {
+                self.options.diff.output_format = stat_bits;
+                self.flush_pairs_formatted(pairs, out)?;
+                out.extend_from_slice(&self.options.diff.line_prefix);
+                out.push(self.options.diff.line_termination);
+                out.extend_from_slice(&part);
+                self.options.diff.output_format = diff::DIFF_FORMAT_PATCH;
+                self.flush_pairs_formatted(pairs, out)?;
+                self.options.diff.output_format = original;
+                return Ok(());
+            }
+        }
+        self.flush_pairs_formatted(pairs, out)
+    }
+
+    fn flush_pairs_formatted(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<()> {
         let sources = crate::attributes::Sources {
             repository: Some(self.repository),
             odb: Some(self.odb),
@@ -801,7 +1019,6 @@ impl<'a> LogTree<'a> {
 
 
     fn log_tree_diff_flush(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<bool> {
-        self.shown_dashes = false;
         if pairs.is_empty() {
             return Ok(false);
         }
@@ -974,6 +1191,7 @@ impl<'a> LogTree<'a> {
             if pairs.is_empty() {
                 return Ok(false);
             }
+            self.shown_dashes = false;
             self.show_log(commit, out)?;
             self.log_tree_diff_flush(&pairs, out)?;
             return Ok(true);
@@ -997,6 +1215,7 @@ impl<'a> LogTree<'a> {
             }
             let mut commit_for_parent = commit.clone();
             commit_for_parent.parent_label = if index > 0 || label_first { Some(parent) } else { None };
+            self.shown_dashes = false;
             self.show_log(&commit_for_parent, out)?;
             self.log_tree_diff_flush(&pairs, out)?;
             shown = true;

@@ -5,7 +5,9 @@
 
 mod show;
 
-pub use show::{LogTree, LogTreeOptions};
+pub use show::{
+    fmt_output_commit, fmt_output_subject, LogTree, LogTreeOptions, PatchMailOptions, PatchNaming,
+};
 
 use std::collections::HashMap;
 
