@@ -630,20 +630,18 @@ fn octopus(
             session.write_err(&line)?;
             return Ok(StrategyResult::Unhandled { ret: 1 });
         };
-        let base_tree = tree_of_commit(session, &base)?;
         if !non_ff && mrc == Some(base) {
             let mut line = b"Fast-forwarding to: ".to_vec();
             line.extend_from_slice(&pretty);
             line.push(b'\n');
             session.write_out(&line)?;
             let remote_tree = tree_of_commit(session, &remote.commit)?;
-            update_two_way(session, head_tree, remote_tree)?;
             mrc_commits.push(remote.commit);
             mrc = Some(remote.commit);
             mrt = remote_tree;
-            let _ = (&mrt, &base_tree, &walk);
             continue;
         }
+        let base_tree = tree_of_commit(session, &base)?;
         non_ff = true;
         let mut line = b"Trying simple merge with ".to_vec();
         line.extend_from_slice(&pretty);
