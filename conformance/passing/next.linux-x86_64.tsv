@@ -78,7 +78,7 @@ t1051-large-conversion	1-10
 t1060-object-corruption	1-11,13,15-18
 t1090-sparse-checkout-scope	1-7
 t1091-sparse-checkout-builtin	1-8,10-32,34-49,51-76
-t1092-sparse-checkout-compatibility	1-10,12-17,19-21,23-44,49,51-52,54-55,57-60,62,64-69,71-79,81
+t1092-sparse-checkout-compatibility	1-10,12-17,19-21,23-44,49,51-52,54-55,57-60,62,64-69,71-79,81-83,86-89,91-98,100-102,104,108,111-117
 t1100-commit-tree-options	1-5
 t1300-config	1-128,130-147,150,152-153,155-225,227-389,391-408,411,413-414,416-486,488-527
 t1301-shared-repo	1-24
@@ -487,7 +487,7 @@ t5306-pack-nobase	1-4
 t5307-pack-missing-commit	1-5
 t5308-pack-detect-duplicates	1-6
 t5309-pack-delta-cycles	1-7
-t5310-pack-bitmaps	1-4,7-13,15-22,24-34,36-43,45-46,48-50,55-56,58-60,71,78-80,83-89,91-98,100-110,112-119,121-122,124-126,131-132,134-136
+t5310-pack-bitmaps	1-4,7-13,15-22,24-34,36-43,45-46,48-50,55-56,58-60,71,78-80,83-89,91-98,100-110,112-119,121-122,124-126,131-132,134-136,147,155-156,158-162,165-171,173-180,182-192,194-201,203-204
 t5311-pack-bitmaps-shallow	1,3-4,6
 t5312-prune-corruption	1-4,6,8-11
 t5313-pack-bounds-checks	1-9
@@ -502,8 +502,8 @@ t5321-pack-large-objects	1-2
 t5322-pack-objects-sparse	1-11
 t5324-split-commit-graph	1-6,10,12,14,17,20,22-23,25-26,28-43
 t5325-reverse-index	1-17
-t5326-multi-pack-bitmaps	1-3,6-45,47,51-90,92-112
-t5327-multi-pack-bitmaps-rev	1-3,6-45,47,51-90,92-112,114,117-121
+t5326-multi-pack-bitmaps	1-3,6-45,47,51-90,92-112,115,117,120-121
+t5327-multi-pack-bitmaps-rev	1-3,6-45,47,51-90,92-112,114,117-126
 t5328-commit-graph-64bit-time	1-7
 t5329-pack-objects-cruft	1-25
 t5330-no-lazy-fetch-with-commit-graph	1-3
@@ -534,7 +534,7 @@ t5505-remote	1-26,28-31,33-73,78-87,92-126,128-137
 t5506-remote-groups	1-10
 t5507-remote-environment	1-5
 t5509-fetch-push-namespaces	1,8,11-12
-t5510-fetch	1-34,36-40,42-43,45-56,58-232
+t5510-fetch	1-34,36-40,42-43,45-56,58-232,238-241
 t5511-refspec	1-47
 t5512-ls-remote	1-45
 t5513-fetch-track	1-2
