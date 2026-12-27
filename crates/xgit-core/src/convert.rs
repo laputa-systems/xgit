@@ -214,6 +214,11 @@ impl Converter {
         self.attributes.set_direction(direction);
     }
 
+    /// The attributes this converter reads, for pathspec `:(attr:...)` matching.
+    pub fn attributes(&self) -> &Attributes {
+        &self.attributes
+    }
+
     /// The conversion attributes a checkout of `path` uses. Upstream `convert_attrs`.
     pub fn checkout_conversion(&self, sources: Sources<'_>, path: &[u8]) -> Result<CheckoutConversion> {
         let actions = self.actions(sources, path)?;

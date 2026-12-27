@@ -18,7 +18,7 @@ use crate::index::{Entry, Index, Stage, Storage, Trust, Worktree, is_missing};
 use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
-use crate::pathspec::{Interesting, Pathspec};
+use crate::pathspec::{AttrLookup, Interesting, Pathspec};
 use crate::refs::Refs;
 use crate::repository::{Discovery, Repository};
 use crate::tree::{self, Mode};
@@ -60,6 +60,7 @@ fn collect_at(
     depth: i64,
     pathspec: &Pathspec,
     max_depth: i64,
+    attrs: Option<AttrLookup<'_>>,
     out: &mut Vec<TreeLeaf>,
 ) -> Result<()> {
     if depth > max_depth {
@@ -69,7 +70,8 @@ fn collect_at(
     for entry in tree::entries(data, oid.kind()) {
         let entry = entry?;
         if state != Interesting::AllEntriesInteresting {
-            state = pathspec.tree_entry_interesting(entry.name, entry.mode, base);
+            state =
+                pathspec.tree_entry_interesting_with_attrs(entry.name, entry.mode, base, attrs)?;
             if state == Interesting::AllEntriesNotInteresting {
                 break;
             }
@@ -92,6 +94,7 @@ fn collect_at(
                 depth + 1,
                 pathspec,
                 max_depth,
+                attrs,
                 out,
             )?;
             base.truncate(base_len);
@@ -702,6 +705,10 @@ pub fn run_diff_index(
         .config
         .integer("core.maxtreedepth")?
         .unwrap_or(diff::DEFAULT_MAX_TREE_DEPTH);
+    let attrs = diff_env.attributes.map(|attributes| AttrLookup {
+        attributes,
+        sources: diff_env.sources,
+    });
     let mut leaves = Vec::new();
     let mut base = Vec::new();
     collect_at(
@@ -712,6 +719,7 @@ pub fn run_diff_index(
         0,
         &options.pathspec,
         max_depth,
+        attrs,
         &mut leaves,
     )?;
     leaves.retain(|leaf| prefix_matches(options, &leaf.path));
@@ -733,7 +741,10 @@ pub fn run_diff_index(
             end += 1;
         }
         let selected = prefix_matches(options, path)
-            && options.pathspec.match_pathspec(path, 0, None, false).is_matched();
+            && options
+                .pathspec
+                .match_pathspec_with_attrs(path, 0, None, false, attrs)?
+                .is_matched();
         if selected {
             if entries[at..end].iter().any(|entry| entry.stage != Stage::Merged) {
                 groups.push((at, end));
@@ -894,11 +905,19 @@ pub fn run_diff_files(
     let hash = odb.hash();
     let entries = index.entries();
     let mut queue = Queue::new(options, hash, repository, index);
+    let attrs = diff_env.attributes.map(|attributes| AttrLookup {
+        attributes,
+        sources: diff_env.sources,
+    });
     let mut i = 0usize;
     while i < entries.len() {
         let first = &entries[i];
         let selected = prefix_matches(queue.options, &first.path)
-            && queue.options.pathspec.match_pathspec(&first.path, 0, None, false).is_matched();
+            && queue
+                .options
+                .pathspec
+                .match_pathspec_with_attrs(&first.path, 0, None, false, attrs)?
+                .is_matched();
         if !selected {
             i += 1;
             continue;

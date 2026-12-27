@@ -351,7 +351,7 @@ fn parse_pathspec_from_file(
     let lines = pathspec_file_lines(file, nul)?;
     let borrowed: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
     let parse_options = pathspec_options(repository, environment, prefix)?;
-    Pathspec::parse(&parse_options, Magic::NONE, &borrowed)
+    Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &borrowed)
 }
 
 fn answer_help(environment: &Environment, arguments: &[OsString]) -> Option<Result<u8>> {
@@ -505,7 +505,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let _ = context.out.flush();
         return result;
     }
-    let mut pathspec = Pathspec::parse(&parse_options, Magic::NONE, &path_arguments)?;
+    let mut pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &path_arguments)?;
     if let Some(file) = &parsed.pathspec_from_file {
         if !pathspec.items.is_empty() {
             return Err(Error::fatal(

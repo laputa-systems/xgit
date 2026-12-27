@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::add::{self, StageFlags};
-use crate::attributes::Sources;
+use crate::attributes::{Attributes, Sources};
 use crate::diff::{self, DiffEnv, Options as DiffOptions};
 use crate::diff_lib::{self, DiffFilesOptions, DiffIndexOptions};
 use crate::dir::Dir;
@@ -15,7 +15,7 @@ use crate::index::{Entry, FullIndex, Index, Stage, Worktree};
 use crate::loose;
 use crate::odb::{Notice, Odb};
 use crate::oid::Oid;
-use crate::pathspec::Pathspec;
+use crate::pathspec::{AttrLookup, Pathspec};
 use crate::refs::{Refs, Resolution, Target};
 use crate::repository::Repository;
 use crate::reset::oneline_subject;
@@ -102,12 +102,17 @@ pub struct Request<'a> {
     pub patch: Option<&'a mut dyn PatchSelect>,
 }
 
-fn diff_env<'a>(repository: &'a Repository, odb: &'a Odb) -> DiffEnv<'a> {
+fn diff_env<'a>(
+    repository: &'a Repository,
+    odb: &'a Odb,
+    index: Option<&'a Index>,
+    attributes: Option<&'a Attributes>,
+) -> DiffEnv<'a> {
     DiffEnv {
         odb,
         config: &repository.config,
-        attributes: None,
-        sources: Sources { repository: Some(repository), odb: Some(odb), index: None },
+        attributes,
+        sources: Sources { repository: Some(repository), odb: Some(odb), index },
         quote_path: true,
         ellipsis: false,
     }
@@ -136,12 +141,13 @@ pub fn check_changes_tracked_files(
     index: &Index,
     head: &Oid,
     pathspec: &Pathspec,
+    attributes: &Attributes,
 ) -> Result<bool> {
     let mut options = name_options(pathspec);
     options.ignore_submodules = true;
     let mut out = Vec::new();
     let cached = DiffIndexOptions { cached: true, ..DiffIndexOptions::default() };
-    let env = diff_env(repository, odb);
+    let env = diff_env(repository, odb, Some(index), Some(attributes));
     diff_lib::run_diff_index(
         repository,
         environment,
@@ -189,12 +195,17 @@ pub fn untracked_files(
     index: &Index,
     pathspec: &Pathspec,
     include: Include,
+    attributes: &Attributes,
 ) -> Result<Vec<Vec<u8>>> {
     let mut dir = Dir::new(environment, repository, index, Some(odb), odb.notices())?;
     if !include.includes_ignored() {
         dir.setup_standard_excludes()?;
     }
-    dir.fill_directory(pathspec)?;
+    let attrs = Some(AttrLookup {
+        attributes,
+        sources: Sources { repository: Some(repository), odb: Some(odb), index: Some(index) },
+    });
+    dir.fill_directory_with_attrs(pathspec, attrs)?;
     Ok(dir.entries().iter().map(|entry| entry.name.clone()).collect())
 }
 
@@ -246,6 +257,7 @@ pub fn working_tree(
     index: &Index,
     head: &Oid,
     pathspec: &Pathspec,
+    attributes: &Attributes,
 ) -> Result<Oid> {
     if let Some(entry) = index.entries().iter().find(|entry| entry.intent_to_add) {
         let mut text = b"Entry '".to_vec();
@@ -258,7 +270,7 @@ pub fn working_tree(
     let mut options = name_options(pathspec);
     let mut out = Vec::new();
     let flags = DiffIndexOptions { cached: false, ..DiffIndexOptions::default() };
-    let env = diff_env(repository, odb);
+    let env = diff_env(repository, odb, Some(index), Some(attributes));
     diff_lib::run_diff_index(
         repository,
         environment,
@@ -337,7 +349,7 @@ pub fn tree_patch(
     diff::diff_trees(odb, &mut pairs, Some(*old_tree), Some(*new_tree), b"", &mut options, max_depth)?;
     crate::diffcore::standard(&mut options, &mut pairs, odb)?;
     let mut out = Vec::new();
-    let env = diff_env(repository, odb);
+    let env = diff_env(repository, odb, None, None);
     let _ = environment;
     diff::flush(&mut options, &pairs, &env, &mut out)?;
     Ok(out)
@@ -430,10 +442,32 @@ pub fn create_stash(
             return Err(Error::Status(128));
         }
     };
+    let attributes = Attributes::load(
+        environment,
+        &repository.config,
+        repository.work_tree.as_deref(),
+        Some(repository.common_dir.as_path()),
+    )?;
     let mut untracked = Vec::new();
-    let tracked = check_changes_tracked_files(repository, environment, odb, &index, &head, request.pathspec)?;
+    let tracked = check_changes_tracked_files(
+        repository,
+        environment,
+        odb,
+        &index,
+        &head,
+        request.pathspec,
+        &attributes,
+    )?;
     if request.include_untracked.is_some() {
-        untracked = untracked_files(repository, environment, odb, &index, request.pathspec, request.include_untracked)?;
+        untracked = untracked_files(
+            repository,
+            environment,
+            odb,
+            &index,
+            request.pathspec,
+            request.include_untracked,
+            &attributes,
+        )?;
     }
     if !tracked && untracked.is_empty() {
         return Ok(Outcome::NoChanges);
@@ -484,7 +518,16 @@ pub fn create_stash(
     }
     let (w_tree, patch) = match request.selection {
         Selection::Normal => {
-            let tree = match working_tree(repository, environment, odb, &writer, &index, &head, request.pathspec) {
+            let tree = match working_tree(
+                repository,
+                environment,
+                odb,
+                &writer,
+                &index,
+                &head,
+                request.pathspec,
+                &attributes,
+            ) {
                 Ok(tree) => tree,
                 Err(error) if matches!(error, Error::Unsupported(_)) => return Err(error),
                 Err(_) => {

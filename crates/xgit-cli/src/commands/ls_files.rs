@@ -21,7 +21,8 @@ use xgit_core::object_name::{self, Answer, ObjectNames};
 use xgit_core::odb::Odb;
 use xgit_core::oid::Oid;
 use xgit_core::path::relative_path;
-use xgit_core::pathspec::{Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
+use xgit_core::attributes::Sources;
+use xgit_core::pathspec::{AttrLookup, Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::quote;
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
@@ -353,10 +354,20 @@ impl Files<'_> {
         abbreviate(self.odb, oid, self.abbrev)
     }
 
-    fn match_path(&mut self, name: &[u8], prefix: usize, is_dir: bool) -> Match {
-        let pathspec = &self.pathspec;
-        let seen = self.ps_matched.as_deref_mut();
-        pathspec.match_pathspec(name, prefix, seen, is_dir)
+    fn match_path(&mut self, name: &[u8], prefix: usize, is_dir: bool) -> Result<Match> {
+        let attributes = self.converter.attributes();
+        let sources = Sources {
+            repository: Some(self.repository),
+            odb: Some(self.odb),
+            index: Some(self.index),
+        };
+        self.pathspec.match_pathspec_with_attrs(
+            name,
+            prefix,
+            self.ps_matched.as_deref_mut(),
+            is_dir,
+            Some(AttrLookup { attributes, sources }),
+        )
     }
 
     fn write_name(&self, record: &mut Vec<u8>, name: &[u8]) {
@@ -453,7 +464,7 @@ impl Files<'_> {
             return Err(Error::fatal("git ls-files: internal error - cache entry not superset of prefix"));
         }
         let is_dir = entry.mode.is_directory() || entry.mode == Mode::GITLINK;
-        if !self.match_path(fullname, self.max_prefix_len, is_dir).is_matched() {
+        if !self.match_path(fullname, self.max_prefix_len, is_dir)?.is_matched() {
             return Ok(());
         }
         if let Some(format) = &self.options.format {
@@ -488,7 +499,7 @@ impl Files<'_> {
         if self.ps_matched.is_some() {
             let has_trailing = name.last() == Some(&b'/');
             let len = name.len() - usize::from(has_trailing);
-            self.match_path(&name[..len], self.max_prefix_len, has_trailing);
+            self.match_path(&name[..len], self.max_prefix_len, has_trailing)?;
         }
         let mut record = Vec::new();
         record.extend_from_slice(tag);
@@ -740,7 +751,14 @@ impl Files<'_> {
             if !self.options.show_others {
                 self.dir.flags.insert(Flags::COLLECT_KILLED_ONLY);
             }
-            self.dir.fill_directory(&self.pathspec)?;
+            let attributes = self.converter.attributes();
+            let sources = Sources {
+                repository: Some(self.repository),
+                odb: Some(self.odb),
+                index: Some(self.index),
+            };
+            let attrs = AttrLookup { attributes, sources };
+            self.dir.fill_directory_with_attrs(&self.pathspec, Some(attrs))?;
             if self.options.show_others {
                 self.show_other_files(out)?;
             }
@@ -799,7 +817,20 @@ impl Files<'_> {
             if self.pathspec.items.len() == 1
                 && !self
                     .pathspec
-                    .match_pathspec(&fullname, self.max_prefix_len, None, is_dir)
+                    .match_pathspec_with_attrs(
+                        &fullname,
+                        self.max_prefix_len,
+                        None,
+                        is_dir,
+                        Some(AttrLookup {
+                            attributes: self.converter.attributes(),
+                            sources: Sources {
+                                repository: Some(self.repository),
+                                odb: Some(self.odb),
+                                index: Some(self.index),
+                            },
+                        }),
+                    )?
                     .is_matched()
             {
                 i += 1;
@@ -867,9 +898,19 @@ impl Files<'_> {
                 continue;
             }
             let matched = {
-                let pathspec = &self.pathspec;
-                let seen = self.ps_matched.as_deref_mut();
-                pathspec.match_pathspec(&path, self.max_prefix_len, seen, false)
+                let attributes = self.converter.attributes();
+                let sources = Sources {
+                    repository: Some(self.repository),
+                    odb: Some(self.odb),
+                    index: Some(self.index),
+                };
+                self.pathspec.match_pathspec_with_attrs(
+                    &path,
+                    self.max_prefix_len,
+                    self.ps_matched.as_deref_mut(),
+                    false,
+                    Some(AttrLookup { attributes, sources }),
+                )?
             };
             if !matched.is_matched() {
                 continue;
@@ -1102,7 +1143,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         work_tree: repository.work_tree.as_deref(),
         git_dir: Some(repository.git_dir.as_path()),
     };
-    let pathspec = Pathspec::parse(&parse_options, Magic::NONE, &byte_arguments)?;
+    let pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &byte_arguments)?;
     let max_prefix = pathspec.common_prefix().map(<[u8]>::to_vec);
     let max_prefix_len = max_prefix.as_ref().map_or(0, |prefix| {
         let len = prefix.len();
