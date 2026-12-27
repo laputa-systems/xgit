@@ -422,7 +422,18 @@ pub(super) fn read_request(input: &mut dyn Read, content_length: i64, max_reques
 
 /// Upstream `cmd_main`: one CGI request.
 pub fn run(environment: &Environment, input: std::fs::File, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8> {
-    match serve(environment, input, out, err) {
+    run_with_program(environment, input, out, err, None)
+}
+
+/// Like [`run`], with the xgit executable that serves `upload-archive` requests.
+pub fn run_with_program(
+    environment: &Environment,
+    input: std::fs::File,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    program: Option<&std::path::Path>,
+) -> Result<u8> {
+    match serve(environment, input, out, err, program) {
         Ok(status) => Ok(status),
         Err(error) if error == Error::ClosedOutput => Err(error),
         Err(error) => {
@@ -436,7 +447,13 @@ pub fn run(environment: &Environment, input: std::fs::File, out: &mut dyn Write,
     }
 }
 
-fn serve(environment: &Environment, input: std::fs::File, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8> {
+fn serve(
+    environment: &Environment,
+    input: std::fs::File,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    program: Option<&std::path::Path>,
+) -> Result<u8> {
     let method = environment
         .get("REQUEST_METHOD")
         .ok_or_else(|| Error::fatal("No REQUEST_METHOD from server"))?;
@@ -557,6 +574,7 @@ fn serve(environment: &Environment, input: std::fs::File, out: &mut dyn Write, e
             &mut headers,
             out,
             err,
+            program,
         ),
     }
 }

@@ -21,6 +21,13 @@ fn stdin_file() -> Result<std::fs::File> {
 
 pub fn run(context: &mut Context<'_>, _arguments: &[OsString]) -> Result<u8> {
     let input = stdin_file()?;
+    let program = std::env::current_exe().ok();
     let mut stderr = io::stderr().lock();
-    xgit_core::http_backend::run(&context.environment, input, &mut *context.out, &mut stderr)
+    xgit_core::http_backend::run_with_program(
+        &context.environment,
+        input,
+        &mut *context.out,
+        &mut stderr,
+        program.as_deref(),
+    )
 }

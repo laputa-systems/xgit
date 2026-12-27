@@ -262,6 +262,7 @@ fn unknown_and_disabled_services_are_forbidden() {
     let (status, out, err) = fixture.run(&mut vars, b"", "upload");
     assert_eq!((status, err.as_slice()), (0, b"".as_slice()));
     assert!(has(&out, b"Content-Type: application/x-git-upload-pack-advert"));
+    assert!(has(&out, b"\r\n\r\n001e# service=git-upload-pack\n0000"));
 }
 
 #[test]
