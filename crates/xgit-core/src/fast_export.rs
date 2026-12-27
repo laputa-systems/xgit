@@ -51,6 +51,7 @@ pub(super) struct Engine<'a> {
     pub(super) out: &'a mut dyn Write,
     pub(super) err: &'a mut dyn Write,
     pub(super) names: ObjectNames<'a>,
+    pub(super) quote_path: bool,
     pub(super) marks: HashMap<Oid, u32>,
     pub(super) commit_marks: BTreeMap<u32, Oid>,
     pub(super) last_idnum: u32,
@@ -204,6 +205,7 @@ pub fn run(context: FastExportContext<'_>, options: Options, arguments: &[Vec<u8
     for spec in &options.refspecs {
         refspecs.append(spec)?;
     }
+    let quote_path = repository.config.flag("core.quotepath")?.unwrap_or(true);
     let mut engine = Engine {
         odb,
         hash,
@@ -211,6 +213,7 @@ pub fn run(context: FastExportContext<'_>, options: Options, arguments: &[Vec<u8
         out: output,
         err: error_output,
         names,
+        quote_path,
         marks: HashMap::new(),
         commit_marks: BTreeMap::new(),
         last_idnum: 0,

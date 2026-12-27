@@ -14,9 +14,9 @@ use super::{Engine, GITLINK_MASK, GITLINK_MODE};
 
 /// Upstream `print_path_1`: C-style quoting when needed, plain double quotes around a path
 /// that has a space, and raw bytes otherwise.
-pub(super) fn path_bytes(path: &[u8]) -> Vec<u8> {
+pub(super) fn path_bytes(path: &[u8], quote_path: bool) -> Vec<u8> {
     let mut quoted = Vec::new();
-    quote::quote_c_style(path, false, &mut quoted);
+    quote::quote_c_style(path, quote_path, &mut quoted);
     if quoted.first() == Some(&b'"') {
         return quoted;
     }
@@ -137,7 +137,7 @@ impl Engine<'_> {
             match status {
                 STATUS_DELETED => {
                     let mut line = b"D ".to_vec();
-                    line.extend_from_slice(&path_bytes(&two_path));
+                    line.extend_from_slice(&path_bytes(&two_path, self.quote_path));
                     line.push(b'\n');
                     self.write(&line)?;
                     changed.insert(two_path);
@@ -148,9 +148,9 @@ impl Engine<'_> {
                         let mut line = Vec::new();
                         line.push(status);
                         line.push(b' ');
-                        line.extend_from_slice(&path_bytes(&one_path));
+                        line.extend_from_slice(&path_bytes(&one_path, self.quote_path));
                         line.push(b' ');
-                        line.extend_from_slice(&path_bytes(&two_path));
+                        line.extend_from_slice(&path_bytes(&two_path, self.quote_path));
                         line.push(b'\n');
                         self.write(&line)?;
                         changed.insert(two_path.clone());
@@ -193,7 +193,7 @@ impl Engine<'_> {
             line.extend_from_slice(mark.to_string().as_bytes());
         }
         line.push(b' ');
-        line.extend_from_slice(&path_bytes(path));
+        line.extend_from_slice(&path_bytes(path, self.quote_path));
         line.push(b'\n');
         self.write(&line)
     }
