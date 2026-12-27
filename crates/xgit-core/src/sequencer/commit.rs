@@ -719,16 +719,17 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
     }
     let current = head_commit(session)?;
     let amend = request.amend;
-    let mut author = match &request.author {
-        Some(author) => author.clone(),
-        None if amend => match &current {
-            Some((_, commit)) => commit.author.clone(),
-            None => {
-                session.error_line(b"cannot amend non-existing commit")?;
-                return Ok(1);
-            }
-        },
-        None => current_author_header(session)?,
+    let mut author = if amend {
+        let Some((_, commit)) = &current else {
+            session.error_line(b"cannot amend non-existing commit")?;
+            return Ok(1);
+        };
+        commit.author.clone()
+    } else {
+        match &request.author {
+            Some(author) => author.clone(),
+            None => current_author_header(session)?,
+        }
     };
 
     let mut message = if let Some(defmsg) = request.defmsg {
