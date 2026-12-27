@@ -271,7 +271,9 @@ fn packs_that_appear_or_lack_an_index_are_handled() {
     fs::remove_file(pack.with_extension("idx")).unwrap();
     assert_eq!(fixture.odb().read(&oid), Ok(None), "a pack without any index is not in use yet");
     fs::write(directory.join("multi-pack-index"), b"").unwrap();
-    assert!(matches!(fixture.odb().read(&oid), Err(ReadError::Failed(Error::Unsupported(_)))));
+    let odb = fixture.odb();
+    assert_eq!(odb.read(&oid), Ok(None), "a pack neither indexed nor covered is not in use");
+    assert!(texts(odb.notices()).contains("multi-pack-index file"));
 }
 
 #[test]

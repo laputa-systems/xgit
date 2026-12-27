@@ -383,6 +383,7 @@ impl Run<'_> {
     }
 
     fn walk_commit(&mut self, oid: &Oid, bytes: &[u8], reachable: bool) -> Result<i32> {
+        self.prepare_commit_graph()?;
         let mut headers = match Headers::parse(oid, bytes) {
             Ok(headers) => headers,
             Err(Error::Fatal(text)) => {
@@ -518,6 +519,72 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
+    fn prepare_commit_graph(&mut self) -> Result<()> {
+        if self.commit_graph_prepared {
+            return Ok(());
+        }
+        self.commit_graph_prepared = true;
+        let mut object_dirs = vec![self.odb.directory().0.to_path_buf()];
+        object_dirs.extend(self.odb.alternates());
+        let _ = crate::commit_graph::prepare_commit_graph(
+            self.repository,
+            self.environment,
+            &self.refs,
+            &self.notices,
+            &object_dirs,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn verify_commit_graphs(&mut self, full: bool) -> Result<bool> {
+        if !self.repository.config.flag("core.commitgraph")?.unwrap_or(true) {
+            return Ok(false);
+        }
+        let settings = crate::commit_graph::ReaderSettings::from_config(&self.repository.config)?;
+        let directories = object_directories(self);
+        let object_dirs: Vec<std::path::PathBuf> =
+            directories.iter().map(|(actual, _)| actual.clone()).collect();
+        let hash = self.odb.hash();
+        let progress = self
+            .flags
+            .show_progress
+            .unwrap_or_else(|| std::io::IsTerminal::is_terminal(&std::io::stderr()));
+        let mut errors = false;
+        for (index, (actual, _)) in directories.into_iter().enumerate() {
+            if index > 0 && !full {
+                break;
+            }
+            let opened = crate::commit_graph::open_for_verify(
+                &actual,
+                &object_dirs,
+                hash,
+                &settings,
+                &self.notices,
+            )?;
+            let Some(graph) = opened.graph else {
+                if opened.opened {
+                    errors = true;
+                }
+                continue;
+            };
+            let status = crate::commit_graph::verify(
+                &graph,
+                crate::commit_graph::VerifyFlags { shallow: false, progress },
+                &self.odb,
+                self.environment,
+                &self.notices,
+                &mut self.stderr,
+            )?;
+            if status != 0 || opened.incomplete {
+                errors = true;
+            }
+            if opened.incomplete {
+                self.notices.error("one or more commit-graph chain files could not be loaded");
+            }
+        }
+        Ok(errors)
+    }
+
     pub(super) fn process_refs(&mut self, snapshot: &Snapshot, include_reflogs: bool) -> Result<()> {
         for (name, oid) in &snapshot.refs {
             let object = match self.odb.read(oid) {

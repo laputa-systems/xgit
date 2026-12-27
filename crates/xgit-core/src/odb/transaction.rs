@@ -49,7 +49,7 @@ impl Transaction {
                         return Err(odb.failed_to_begin(objects_shown, &error));
                     }
                     let shown = objects_shown.join(&name);
-                    let store = Store::new(path.clone(), shown.clone(), odb.hash(), odb.notices().clone());
+                    let store = Store::new(path.clone(), shown.clone(), odb.hash(), odb.notices().clone(), false);
                     return Ok(Self { path, shown, placement, mappings: BTreeMap::new(), store });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = Some(error),

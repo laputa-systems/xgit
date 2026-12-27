@@ -157,6 +157,7 @@ pub struct Odb {
     /// Whether a missing object triggers a fetch from a promisor remote. Upstream
     /// `fetch_if_missing`.
     lazy_fetch: bool,
+    multi_pack_index: bool,
     /// What a lazy fetch needs, when a promisor remote is configured.
     promisor: Option<crate::promisor::Promisor>,
     transaction: RefCell<Option<transaction::Transaction>>,
@@ -191,12 +192,14 @@ impl Odb {
                 None => (repository.common_dir.join("objects"), base.join("objects")),
             },
         };
+        let multi_pack_index =
+            repository.config.flag("core.multipackindex")?.unwrap_or(true);
         let stores: Vec<Store> = alternates::directories(&objects, repository, environment, start, &notices)?
             .into_iter()
             .enumerate()
             .map(|(index, path)| {
                 let shown = if index == 0 { primary_display.clone() } else { path.clone() };
-                Store::new(path, shown, repository.format.hash, notices.clone())
+                Store::new(path, shown, repository.format.hash, notices.clone(), multi_pack_index)
             })
             .collect();
         let directories = stores.iter().map(|store| (store.path.as_path(), store.display.as_path()));
@@ -224,6 +227,7 @@ impl Odb {
             notices,
             promised,
             lazy_fetch: promised && !no_lazy_fetch,
+            multi_pack_index,
             promisor,
             transaction,
         })
@@ -291,6 +295,11 @@ impl Odb {
 
     pub fn notices(&self) -> &Notices {
         &self.notices
+    }
+
+    /// The reverse-index state of the first loaded multi-pack-index, if any.
+    pub fn midx_revindex_state(&self) -> Option<crate::midx::RevindexState> {
+        self.stores.borrow().iter().find_map(|store| store.midx_revindex_state())
     }
 
     /// Whether objects may be absent on purpose, because a remote promised to send them.
@@ -657,7 +666,13 @@ impl Odb {
         let mut pushed = Vec::with_capacity(added.len());
         for path in added {
             let shown = path.clone();
-            let store = Rc::new(Store::new(path, shown, self.hash, self.notices.clone()));
+            let store = Rc::new(Store::new(
+                path,
+                shown,
+                self.hash,
+                self.notices.clone(),
+                self.multi_pack_index,
+            ));
             stores.push(store.clone());
             pushed.push(store);
         }
