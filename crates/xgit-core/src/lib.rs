@@ -108,6 +108,7 @@ pub mod refname;
 pub mod refspec;
 pub mod reftable;
 pub mod regex;
+pub mod repack;
 pub mod replace;
 pub mod repo;
 pub mod repo_info;
