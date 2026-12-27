@@ -16,10 +16,11 @@ use crate::environment::Environment;
 use crate::error::errno_text;
 use crate::fsck_object;
 use crate::index_pack::{self, Checks, Display, Options, Purpose, Settings as IndexSettings, Source, Thin};
+use crate::object::ObjectKind;
 use crate::packidx::IndexOptions;
 use crate::loose;
-use crate::odb::Odb;
-use crate::oid::HashKind;
+use crate::odb::{Notices, Odb};
+use crate::oid::{HashKind, Oid};
 use crate::pack::unpack::{self, UnpackOptions};
 use crate::packidx::Version;
 use crate::refs::Refs;
@@ -297,7 +298,8 @@ pub fn receive_pack<R: Read + Write>(
     use_sideband: usize,
     shallow_path: Option<&Path>,
     lockfiles: &mut Vec<Vec<u8>>,
-) -> Result<bool> {
+    uri_mode: bool,
+) -> Result<(bool, Vec<Oid>)> {
     let hash = intake.repository.format.hash;
     let mut pack_environment = intake.environment.clone();
     if let Some(path) = shallow_path {
@@ -317,6 +319,7 @@ pub fn receive_pack<R: Read + Write>(
             shallow_path,
             lockfiles,
             hash,
+            uri_mode,
         );
         if result.is_ok() {
             let mut drain = vec![0u8; 4096];
@@ -332,7 +335,7 @@ pub fn receive_pack<R: Read + Write>(
         }
         return result;
     }
-    receive_stream(intake, reader.input_mut(), &pack_environment, do_keep, limit, shallow_path, lockfiles, hash)
+    receive_stream(intake, reader.input_mut(), &pack_environment, do_keep, limit, shallow_path, lockfiles, hash, uri_mode)
 }
 
 fn receive_stream(
@@ -344,19 +347,20 @@ fn receive_stream(
     shallow_path: Option<&Path>,
     lockfiles: &mut Vec<Vec<u8>>,
     hash: HashKind,
-) -> Result<bool> {
+    uri_mode: bool,
+) -> Result<(bool, Vec<Oid>)> {
     let args = intake.args;
     let mut do_keep = keep_pack;
     let mut header = Vec::new();
     let mut pass_header = false;
-    if !args.keep_pack && limit != 0 {
+    if !args.keep_pack && limit != 0 && !uri_mode {
         header = read_header(stream)?;
         pass_header = true;
         let entries = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
         do_keep = i64::from(entries) >= limit;
     }
     let fsck = fsck_objects(intake.config)?;
-    if do_keep || fsck || args.from_promisor {
+    if do_keep || fsck || args.from_promisor || uri_mode {
         return index_pack_receive(
             intake,
             stream,
@@ -367,9 +371,11 @@ fn receive_stream(
             lockfiles,
             hash,
             fsck,
+            uri_mode,
         );
     }
     unpack_receive(intake, stream, pack_environment, &header, pass_header, shallow_path, hash)
+        .map(|self_contained| (self_contained, Vec::new()))
 }
 
 fn index_pack_receive(
@@ -382,32 +388,33 @@ fn index_pack_receive(
     lockfiles: &mut Vec<Vec<u8>>,
     hash: HashKind,
     fsck: bool,
-) -> Result<bool> {
+    uri_mode: bool,
+) -> Result<(bool, Vec<Oid>)> {
     let args = intake.args;
     let prefix = [intake.repository.common_dir.join(".fetch-pack-tmp-").as_os_str().as_bytes(), b""].concat();
     let (temp_name, mut temp_file) = tempfile::create(&prefix)
         .map_err(|error| Error::fatal(format!("unable to create temporary file: {}", errno_text(&error))))?;
     let temp_path = PathBuf::from(std::ffi::OsStr::from_bytes(&temp_name));
-    let check_self = args.check_self_contained_and_connected;
-    let capture = args.pack_lockfiles || fsck;
-    let outcome = (|| -> Result<bool> {
+    let check_self = args.check_self_contained_and_connected && !uri_mode;
+    let capture = args.pack_lockfiles || fsck || uri_mode;
+    let outcome = (|| -> Result<(bool, Vec<Oid>)> {
         let (options, settings) = (|| -> Result<_> {
             copy_to_file(stream, &mut temp_file)?;
             drop(temp_file);
             let input_file = File::open(&temp_path)
                 .map_err(|error| Error::io("cannot open", &temp_path, &error))?;
-            let mut connectivity = args.check_self_contained_and_connected;
-            let self_contained = args.check_self_contained_and_connected;
+            let mut connectivity = check_self;
+            let self_contained = check_self;
             let mut content = None;
             if fsck {
-                if args.from_promisor {
+                if args.from_promisor || uri_mode {
                     content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
                 } else {
                     connectivity = true;
                     content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
                 }
             }
-            let keep = if do_keep && (args.lock_pack || unpack_limit(intake.config)? != 0) {
+            let keep = if (do_keep || uri_mode) && (args.lock_pack || unpack_limit(intake.config)? != 0) {
                 Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
             } else {
                 None
@@ -458,25 +465,153 @@ fn index_pack_receive(
             &mut out,
             &mut *intake.err,
         )?;
-        (|| -> Result<bool> {
+        (|| -> Result<(bool, Vec<Oid>)> {
             if status != 0 && !(check_self && status == 1) {
                 return Err(Error::fatal("index-pack failed"));
             }
             let self_contained = check_self && status == 0;
-            if do_keep && capture {
-                let (objects_path, _) = intake.odb.directory();
-                if let Some(path) = parse_lockfile(&captured, objects_path.as_os_str().as_bytes())?
-                    && args.pack_lockfiles
-                {
-                    lockfiles.push(path);
+            let mut missing = Vec::new();
+            if capture {
+                if do_keep && args.pack_lockfiles {
+                    let (objects_path, _) = intake.odb.directory();
+                    if let Some(path) = parse_lockfile(&captured, objects_path.as_os_str().as_bytes())? {
+                        lockfiles.push(path);
+                    }
                 }
+                let rest = captured.iter().position(|&byte| byte == b'\n').map_or(captured.len(), |at| at + 1);
+                missing = parse_missing_modules(&captured[rest..], hash);
             }
             intake.odb.look_for_new_packs().map_err(Error::from)?;
-            Ok(self_contained)
+            Ok((self_contained, missing))
         })()
     })();
     let _ = fs::remove_file(&temp_path);
     outcome
+}
+
+fn parse_missing_modules(output: &[u8], hash: HashKind) -> Vec<Oid> {
+    let mut missing = Vec::new();
+    for line in output.split(|&byte| byte == b'\n') {
+        if line.len() == hash.hex_len()
+            && let Some(oid) = Oid::from_hex(hash, line)
+        {
+            missing.push(oid);
+        }
+    }
+    missing
+}
+
+pub fn index_downloaded_pack(
+    environment: &Environment,
+    config: &Config,
+    repository: &Repository,
+    directory: &Path,
+    odb: &Odb,
+    err: &mut dyn Write,
+    hash: HashKind,
+    input_file: File,
+    lock_pack: bool,
+) -> Result<(Vec<u8>, Vec<Oid>)> {
+    let fsck = fsck_objects(config)?;
+    let content = if fsck { Some(fetch_fsck_options(config, environment, hash)?) } else { None };
+    let keep = if lock_pack || unpack_limit(config)? != 0 {
+        Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
+    } else {
+        None
+    };
+    let format = IndexOptions { version: index_version(config)?, ..IndexOptions::default() };
+    let reverse_index = if environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
+        false
+    } else {
+        config.flag("pack.writereverseindex")?.unwrap_or(true)
+    };
+    let settings = IndexSettings::from_config(config)?;
+    let options = Options {
+        source: Source::Stream { input: input_file, name: None, thin: Thin::Refuse },
+        index: None,
+        purpose: Purpose::Write,
+        hash,
+        format,
+        reverse_index,
+        checks: Checks { connectivity: false, self_contained: false, content },
+        keep,
+        promisor: None,
+        start: Vec::new(),
+        max_input_size: None,
+        display: Display::default(),
+    };
+    let mut captured: Vec<u8> = Vec::new();
+    let mut out = |bytes: &[u8]| -> Result<()> {
+        captured.extend_from_slice(bytes);
+        Ok(())
+    };
+    let status = index_pack::run(&options, &settings, Some(repository), environment, directory, &mut out, err)?;
+    if status != 0 {
+        return Err(Error::fatal("index-pack failed"));
+    }
+    let newline = captured
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .ok_or_else(|| Error::fatal("index-pack did not report a pack hash"))?;
+    let first = &captured[..newline];
+    let hash_hex = first
+        .strip_prefix(b"keep\t")
+        .or_else(|| first.strip_prefix(b"pack\t"))
+        .unwrap_or(first)
+        .to_vec();
+    let missing = parse_missing_modules(&captured[newline + 1..], hash);
+    odb.look_for_new_packs().map_err(Error::from)?;
+    Ok((hash_hex, missing))
+}
+
+pub fn finish_missing_modules(
+    environment: &Environment,
+    config: &Config,
+    odb: &Odb,
+    hash: HashKind,
+    oids: &[Oid],
+    err: &mut dyn Write,
+) -> Result<()> {
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let options = fetch_fsck_options(config, environment, hash)?;
+    let notices = Notices::default();
+    let mut checker = fsck_object::Checker::new(options, notices.clone());
+    let mut failed = false;
+    {
+        let mut report = |problem: &fsck_object::Problem<'_>| {
+            if problem.id == fsck_object::MsgId::GitmodulesMissing {
+                return false;
+            }
+            let recorded = fsck_object::record(&notices, problem)
+                && problem.msg_type == fsck_object::MsgType::Error;
+            if recorded {
+                failed = true;
+            }
+            recorded
+        };
+        for oid in oids {
+            let mut tree = b"100644 .gitmodules\0".to_vec();
+            tree.extend_from_slice(oid.as_raw());
+            let _ = checker.check(oid, ObjectKind::Tree, Some(&tree), &mut report)?;
+        }
+        let mut read = |oid: &Oid| -> Result<Option<crate::odb::Object>> {
+            match odb.read(oid) {
+                Ok(found) => Ok(found),
+                Err(crate::odb::ReadError::Corrupt(_)) => Ok(None),
+                Err(crate::odb::ReadError::Failed(error)) => Err(error),
+            }
+        };
+        if checker.finish(&mut read, &mut report)? {
+            failed = true;
+        }
+    }
+    let _ = notices.write_to(err);
+    if failed {
+        return Err(Error::fatal("fsck failed"));
+    }
+    Ok(())
 }
 
 fn unpack_receive(

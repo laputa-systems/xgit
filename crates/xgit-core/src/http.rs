@@ -9,4 +9,6 @@ mod remote;
 mod trace;
 mod url;
 
+pub(crate) use client::{Client, Method, Request};
 pub use remote::run;
+pub(crate) use url::parse as parse_url;

@@ -5,8 +5,10 @@
 //! `get_remote_refs` / `process_ack` paths of protocol v2.
 
 use std::collections::{BinaryHeap, HashSet};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::connect::ProtocolVersion;
@@ -430,6 +432,8 @@ pub struct Client<'a> {
     no_progress: bool,
     include_tag: bool,
     recent_sequence: u64,
+    sideband_all: bool,
+    gitmodules_found: HashSet<Oid>,
 }
 
 pub struct FetchResult {
@@ -517,6 +521,8 @@ impl<'a> Client<'a> {
             no_progress: args.no_progress,
             include_tag: args.include_tag,
             recent_sequence: 0,
+            sideband_all: false,
+            gitmodules_found: HashSet::new(),
         })
     }
 
@@ -1015,7 +1021,7 @@ impl Client<'_> {
                 write_flush_to(reader.input_mut())?;
             }
             self.setup_shallow_before_pack()?;
-            self_contained = self.get_pack(reader, lockfiles)?;
+            self_contained = self.get_pack(reader, lockfiles, false)?.0;
         }
         Ok((remote_refs, self_contained))
     }
@@ -1485,7 +1491,8 @@ impl Client<'_> {
         &mut self,
         reader: &mut pktline::Reader<R>,
         lockfiles: &mut Vec<Vec<u8>>,
-    ) -> Result<bool> {
+        uri_mode: bool,
+    ) -> Result<(bool, Vec<Oid>)> {
         let shallow_path = self
             .temporary_shallow
             .as_ref()
@@ -1507,7 +1514,7 @@ impl Client<'_> {
             odb,
             err: &mut *self.err,
         };
-        receive::receive_pack(&mut intake, reader, use_sideband, shallow_path.as_deref(), lockfiles)
+        receive::receive_pack(&mut intake, reader, use_sideband, shallow_path.as_deref(), lockfiles, uri_mode)
     }
 
     fn do_fetch_pack_v2<R: Transport>(
@@ -1517,11 +1524,12 @@ impl Client<'_> {
         sought: &mut [Sought],
         lockfiles: &mut Vec<Vec<u8>>,
     ) -> Result<(Vec<Ref>, bool)> {
-        if self.caps.supports_feature(b"fetch", b"sideband-all")
-            && self.environment.flag("GIT_TEST_SIDEBAND_ALL", true)?
-        {
-            return Err(Error::unsupported("sideband-all"));
+        self.sideband_all = self.caps.supports_feature(b"fetch", b"sideband-all")
+            && self.environment.flag("GIT_TEST_SIDEBAND_ALL", true)?;
+        if self.sideband_all {
+            reader.use_sideband = true;
         }
+        let mut packfile_uris: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         self.allow_unadvertised |= ALLOW_REACHABLE_SHA1;
         self.use_sideband = 2;
         if self.args.depth > 0 || self.args.deepen_since.is_some() || !self.args.deepen_not.is_empty() {
@@ -1648,11 +1656,17 @@ impl Client<'_> {
                             receive_wanted_refs(reader, sought, self.hash)?;
                         }
                         if process_section_header(reader, b"packfile-uris", true)? {
-                            return Err(Error::unsupported("packfile-uris"));
+                            reader.redact_uri_path = self.environment.flag("GIT_TRACE_REDACT", true)?;
+                            receive_packfile_uris(reader, self.hash, &mut packfile_uris)?;
+                            reader.redact_uri_path = false;
                         }
                         process_section_header(reader, b"packfile", false)?;
                         reader.input_mut().half_close();
-                        let self_contained = self.get_pack(reader, lockfiles)?;
+                        let (self_contained, missing) =
+                            self.get_pack(reader, lockfiles, !packfile_uris.is_empty())?;
+                        for oid in missing {
+                            self.gitmodules_found.insert(oid);
+                        }
                         self.check_stateless_delimiter(reader)?;
                         Ok(self_contained)
                     })()?;
@@ -1660,6 +1674,34 @@ impl Client<'_> {
                 }
                 _ => break,
             }
+        }
+        if !packfile_uris.is_empty() {
+            let trace_repo = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
+            let region = crate::trace2::Region::new("fetch-pack", "packfile-uris", trace_repo);
+            crate::trace2::region_enter(&region);
+            if let Some(id) = trace_repo {
+                crate::trace2::data_integer(
+                    "fetch-pack",
+                    Some(id),
+                    "packfile-uris/count",
+                    packfile_uris.len() as i64,
+                );
+            }
+            for (expected, uri) in &packfile_uris {
+                self.download_pack_uri(expected, uri)?;
+            }
+            crate::trace2::region_leave(&region);
+        }
+        if !self.gitmodules_found.is_empty() {
+            let oids: Vec<Oid> = self.gitmodules_found.iter().copied().collect();
+            receive::finish_missing_modules(
+                self.environment,
+                self.config,
+                self.odb,
+                self.hash,
+                &oids,
+                self.err,
+            )?;
         }
         Ok((remote_refs, self_contained))
     }
@@ -1784,6 +1826,9 @@ impl Client<'_> {
         if self.prefer_ofs_delta {
             push_line(&mut request, b"ofs-delta");
         }
+        if self.sideband_all {
+            push_line(&mut request, b"sideband-all");
+        }
         let shallows = if self.caps.supports_feature(b"fetch", b"shallow") {
             let count = self.shallow.oids().count();
             self.add_shallow_requests(&mut request)?;
@@ -1795,6 +1840,26 @@ impl Client<'_> {
         };
         let supports = self.caps.supports_feature(b"fetch", b"filter");
         self.send_filter(&mut request, supports)?;
+        if self.caps.supports_feature(b"fetch", b"packfile-uris")
+            && let Some(value) = self.config.string("fetch.uriprotocols")?
+        {
+            let mut selected: Vec<&[u8]> = Vec::new();
+            for protocol in value.split(|&byte| byte == b',') {
+                if protocol == b"http" || protocol == b"https" {
+                    selected.push(protocol);
+                }
+            }
+            if !selected.is_empty() {
+                let mut line = b"packfile-uris ".to_vec();
+                for (index, protocol) in selected.iter().enumerate() {
+                    if index > 0 {
+                        line.push(b',');
+                    }
+                    line.extend_from_slice(protocol);
+                }
+                push_line(&mut request, &line);
+            }
+        }
         let (wants, want_refs) = self.add_wants(refs, &mut request);
         let mut sent_haves: HashSet<Oid> = common.iter().copied().collect();
         for oid in common {
@@ -1901,6 +1966,93 @@ impl Client<'_> {
             self.setup_shallow_before_pack()?;
         }
         Ok(())
+    }
+
+    fn download_pack_uri(&mut self, expected_hex: &[u8], uri: &[u8]) -> Result<()> {
+        let Some(scheme) = crate::transport::http_scheme(uri) else {
+            return Err(Error::fatal(message([
+                &"unable to get pack file '" as _,
+                &uri as _,
+                &"'" as _,
+            ])));
+        };
+        crate::connect::check_transport_allowed(self.environment, self.config, scheme)?;
+        let parsed = crate::http::parse_url(uri)?;
+        let repo_id = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
+        let mut http = crate::http::Client::new(self.environment, self.config, parsed, repo_id)?;
+        let mut headers = http.settings.extra_headers.clone();
+        if let Some(language) = http.accept_language.clone() {
+            headers.push(language);
+        }
+        headers.push(b"Pragma: no-cache".to_vec());
+        let parsed = crate::http::parse_url(uri)?;
+        let request = crate::http::Request {
+            method: crate::http::Method::Get,
+            url: parsed,
+            headers,
+            body: b"",
+            initial: true,
+            update_base: false,
+            all_capabilities: false,
+            probe: false,
+            service: None,
+            verbosity: 0,
+        };
+        let prefix = [self.repository.common_dir.join(".fetch-pack-tmp-").as_os_str().as_bytes(), b""].concat();
+        let (temp_name, mut file) = crate::tempfile::create(&prefix)
+            .map_err(|error| Error::fatal(format!("unable to create temporary file: {}", crate::error::errno_text(&error))))?;
+        let temp_path = PathBuf::from(std::ffi::OsStr::from_bytes(&temp_name));
+        let downloaded = (|| -> Result<()> {
+            let mut written = 0usize;
+            {
+                let mut sink = |chunk: &[u8]| -> Result<()> {
+                    written += chunk.len();
+                    file.write_all(chunk)
+                        .map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))
+                };
+                let response = http.execute(&request, &mut sink)?;
+                if !(200..300).contains(&response.status) {
+                    return Err(Error::fatal(format!(
+                        "unable to get pack file '{}': HTTP {}",
+                        String::from_utf8_lossy(uri),
+                        response.status
+                    )));
+                }
+                if written == 0 && !response.body.is_empty() {
+                    file.write_all(&response.body).map_err(|error| {
+                        Error::fatal(format!("write error: {}", crate::error::errno_text(&error)))
+                    })?;
+                }
+            }
+            drop(file);
+            let input_file = File::open(&temp_path)
+                .map_err(|error| Error::io("cannot open", &temp_path, &error))?;
+            let (hash_hex, missing) = receive::index_downloaded_pack(
+                self.environment,
+                self.config,
+                self.repository,
+                self.directory,
+                self.odb,
+                self.err,
+                self.hash,
+                input_file,
+                self.args.lock_pack,
+            )?;
+            if hash_hex.as_slice() != expected_hex {
+                return Err(Error::fatal(message([
+                    &"fetch-pack: pack downloaded from " as _,
+                    &uri as _,
+                    &" does not match expected hash " as _,
+                    &expected_hex as _,
+                ])));
+            }
+            for oid in missing {
+                self.gitmodules_found.insert(oid);
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&temp_path);
+        downloaded
     }
 
     fn check_connected(&self, fetched: &[Ref]) -> Result<bool> {
@@ -2170,6 +2322,33 @@ fn process_ack<R: Read>(
             _ => return Err(Error::fatal("error processing acks")),
         }
     }
+}
+
+fn receive_packfile_uris<R: Read>(
+    reader: &mut pktline::Reader<R>,
+    hash: HashKind,
+    uris: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<()> {
+    process_section_header(reader, b"packfile-uris", false)?;
+    let status = loop {
+        match reader.read()? {
+            ReadStatus::Normal(line) => {
+                let hex_len = hash.hex_len();
+                if line.len() < hex_len || line.get(hex_len) != Some(&b' ') {
+                    return Err(Error::fatal(message([
+                        &"expected '<hash> <uri>', got: " as _,
+                        &line as _,
+                    ])));
+                }
+                uris.push((line[..hex_len].to_vec(), line[hex_len + 1..].to_vec()));
+            }
+            other => break other,
+        }
+    };
+    if !matches!(status, ReadStatus::Delim) {
+        return Err(Error::fatal("expected DELIM"));
+    }
+    Ok(())
 }
 
 fn receive_wanted_refs<R: Read>(
