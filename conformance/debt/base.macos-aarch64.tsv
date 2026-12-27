@@ -1,5 +1,5 @@
-# implemented: add annotate apply archive blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed read-tree receive-pack reflog refs remote remote-http remote-https replace repo rerere reset restore rev-list rev-parse revert rm send-pack sh-i18n--envsubst shell show show-branch show-index show-ref sparse-checkout status stripspace switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
-# not in a full run yet: add annotate apply archive blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo fsck fsck-objects grep help log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune read-tree receive-pack reflog refs remote remote-http remote-https replace repo rerere reset restore rev-list rev-parse revert rm send-pack shell show show-branch show-ref sparse-checkout status switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
+# implemented: add am annotate apply archive blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack sh-i18n--envsubst shell show show-branch show-index show-ref sparse-checkout status stripspace switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
+# not in a full run yet: add am annotate apply archive blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo fsck fsck-objects grep help log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack shell show show-branch show-ref sparse-checkout status switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
@@ -51,11 +51,16 @@ t5509-fetch-push-namespaces	2-7,13-14
 t5510-fetch	41,57,207,236
 t5514-fetch-multiple	7
 t5516-fetch-push	70,125,133
+t5523-push-upstream	13
 t5526-fetch-submodules	2-5,8,11-17,20,22-23,25-31,33-45,47,51-56
 t5532-fetch-proxy	4
+t5534-push-signed	8,12
 t5537-fetch-shallow	16
+t5538-push-shallow	2-8
 t5539-fetch-http-shallow	3
 t5541-http-push-smart	41
+t5545-push-options	4
+t5547-push-quarantine	7-8
 t5551-http-fetch-smart	37-38,44-46,48-50,56-57
 t5558-clone-bundle-uri	1-2,4-8,10,12-32,34-40
 t5601-clone	6,21,50-54,57-66,110-111,113-117,119,121-123
@@ -72,7 +77,7 @@ t5703-upload-pack-ref-in-want	9,11,25,27
 t6020-bundle-misc	14,17,19-23,33
 t6111-rev-list-treesame	5-6,15
 t6115-rev-list-du	1,11
-t6120-describe	95,114,123
+t6120-describe	95
 t6135-pathspec-with-attrs	3,7-20,22,30-37
 t6200-fmt-merge-msg	3-4,8-13,35-37
 t6300-for-each-ref	421,424
@@ -83,7 +88,9 @@ t7425-submodule-gitdir-path-extension	7,9
 t7519-status-fsmonitor	1-2,6,8-10,12-13,29-34,36
 t7527-builtin-fsmonitor	1-4,7-70
 t7528-signed-commit-ssh	1,4
-t7706-repack-drop-filtered	1
+t7700-repack	2-3,15,22,26,32,35
+t7704-repack-cruft	24
+t7705-repack-incremental-midx	1-3,11
 t7810-grep	265
 t7814-grep-recurse-submodules	33
 t8002-blame	135
