@@ -1079,7 +1079,6 @@ impl<'a> LogTree<'a> {
         let recursive = self.options.diff.recursive;
         self.options.diff.recursive = true;
         let mut paths: Vec<diff::combine::CombinedPath> = Vec::new();
-        let mut any = false;
         for (index, parent) in parents.iter().enumerate() {
             let Some(parent_tree) = self.parent_tree(*parent)? else { continue };
             let stat_opt = output_format & diff::STAT_FORMAT_MASK;
@@ -1099,13 +1098,12 @@ impl<'a> LogTree<'a> {
             );
             if !pairs.is_empty() {
                 self.flush_pairs(&pairs, out)?;
-                any = true;
             }
         }
         self.options.diff.output_format = output_format;
         self.options.diff.recursive = recursive;
         if paths.is_empty() {
-            return Ok(any);
+            return Ok(true);
         }
         let mut needsep = output_format & diff::STAT_FORMAT_MASK != 0;
         if output_format
