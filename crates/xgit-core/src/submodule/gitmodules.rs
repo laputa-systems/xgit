@@ -135,7 +135,7 @@ impl Gitmodules {
     }
 
     /// Reads `.gitmodules` from `commit`'s tree, as `config_from` does for a treeish.
-    pub fn load_commit(odb: &Odb, commit: &crate::oid::Oid) -> Result<Option<Self>> {
+    pub(crate) fn load_commit(odb: &Odb, commit: &crate::oid::Oid) -> Result<Option<Self>> {
         let Some(headers) = odb.commit(commit).map_err(Error::from)? else { return Ok(None) };
         let Some(located) = tree::find(odb, &headers.tree, b".gitmodules").map_err(Error::from)? else {
             return Ok(None);
@@ -261,8 +261,7 @@ fn parse_fetch_recurse(value: &[u8]) -> FetchRecurse {
 }
 
 /// Whether `path` is an active submodule with this `.gitmodules` entry.
-/// Upstream `is_tree_submodule_active` after the module lookup.
-pub fn is_module_active(
+pub(crate) fn is_module_active(
     repository: &Repository,
     environment: &crate::environment::Environment,
     module: &Submodule,
