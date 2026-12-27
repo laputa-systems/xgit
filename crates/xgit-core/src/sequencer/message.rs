@@ -45,7 +45,7 @@ pub(crate) fn load_commit(session: &Session<'_, '_>, oid: &Oid) -> SResult<Repla
     let message_from_subject = if rest.is_empty() { Vec::new() } else { rest.to_vec() };
     let short = session
         .names
-        .abbreviate(oid, Some(crate::diff::DEFAULT_ABBREV))
+        .abbreviate(oid, None)
         .map_err(Error::from)?;
     let mut label = short.clone();
     label.extend_from_slice(b" (");

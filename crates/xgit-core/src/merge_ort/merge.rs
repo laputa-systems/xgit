@@ -1228,7 +1228,8 @@ impl<'a> MergeState<'a> {
             let text = message([&"Auto-merging " as _, &path as _]);
             self.path_msg("Auto-merging", &[path], text);
         } else if is_gitlink(a.mode) {
-            return Err(Error::unsupported("merging submodule commits"));
+            clean = false;
+            result.oid = if self.call_depth > 0 { o.oid } else { a.oid };
         } else if is_lnk(a.mode) {
             if self.call_depth > 0 {
                 clean = false;

@@ -493,6 +493,16 @@ impl Strategies for CliStrategies {
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
     let repository = context.repository()?;
+    if let Some(warning) = xgit_core::config::auto_comment_char_warning(
+        &repository.config,
+        &context.environment,
+    ) {
+        let _ = io::stderr().lock().write_all(&warning);
+        context.environment.set(
+            xgit_core::config::AUTO_COMMENT_CHAR_WARNING_ENV,
+            "true",
+        );
+    }
     let notices = Notices::default();
     let mut options = Options::load_config(&repository.config, &notices)?;
     let mut gpg_sign = options.gpg_sign_opt.is_some();
