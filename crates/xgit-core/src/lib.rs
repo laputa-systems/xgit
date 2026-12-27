@@ -114,6 +114,7 @@ pub mod quarantine;
 pub mod range_diff;
 pub mod quote;
 pub mod reachable;
+pub mod rebase;
 pub mod receive_pack;
 pub mod reffilter;
 pub mod reflog;

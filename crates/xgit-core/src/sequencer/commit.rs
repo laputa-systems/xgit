@@ -12,7 +12,7 @@ use crate::commit_object::{self, Commit};
 use crate::editor;
 use crate::environment::Environment;
 use crate::hooks::{self, Hooks, Place, RunOptions};
-use crate::ident::{self, IdentFlags};
+use crate::ident::{self, IdentFlags, IdentSettings};
 use crate::index::Stage;
 use crate::object::ObjectKind;
 use crate::odb::Notices;
@@ -30,6 +30,91 @@ pub(crate) const EDIT_MSG: u32 = 1 << 1;
 pub(crate) const AMEND_MSG: u32 = 1 << 2;
 pub(crate) const CLEANUP_MSG: u32 = 1 << 3;
 pub(crate) const VERIFY_MSG: u32 = 1 << 4;
+pub(crate) const CREATE_ROOT_COMMIT: u32 = 1 << 5;
+
+/// The head commit's extra headers without any signature header, as an amend copy keeps them.
+pub(crate) fn extra_headers_without_signatures(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for line in raw.split_inclusive(|&byte| byte == b'\n') {
+        if line.first() == Some(&b' ') {
+            if !skip {
+                out.extend_from_slice(line);
+            }
+            continue;
+        }
+        let name_end = line.iter().position(|&byte| byte == b' ').unwrap_or(line.len());
+        let name = &line[..name_end];
+        skip = name == b"gpgsig" || name == b"gpgsig-sha256";
+        if !skip {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
+/// The author identity with the date ignored, as `--reset-author-date`/`--ignore-date` asks.
+pub(crate) fn author_without_date(
+    environment: &Environment,
+    settings: &IdentSettings,
+    author: &[u8],
+) -> SResult<Vec<u8>> {
+    let Some(split) = ident::split_ident_line(author) else {
+        let mut text = b"invalid author identity '".to_vec();
+        text.extend_from_slice(author);
+        text.push(b'\'');
+        return Err(Failure::Fatal(Error::Fatal(text)));
+    };
+    ident::fmt_ident(
+        environment,
+        settings,
+        Some(split.name),
+        Some(split.mail),
+        ident::Role::Author,
+        None,
+        IdentFlags::STRICT,
+    )
+    .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
+}
+
+/// The committer identity with `--committer-date-is-author-date` applied.
+pub(crate) fn committer_with_author_date(
+    environment: &Environment,
+    settings: &IdentSettings,
+    author: Option<&[u8]>,
+    ignore_date: bool,
+) -> SResult<Vec<u8>> {
+    let mut date = None;
+    if !ignore_date {
+        let Some(author) = author else {
+            return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
+        };
+        let Some(split) = ident::split_ident_line(author) else {
+            return Err(Failure::Fatal(Error::Fatal(format!(
+                "invalid author identity '{}'",
+                String::from_utf8_lossy(author)
+            ).into_bytes())));
+        };
+        let (Some(author_date), Some(tz)) = (split.date, split.tz) else {
+            return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
+        };
+        let mut value = b"@".to_vec();
+        value.extend_from_slice(author_date);
+        value.push(b' ');
+        value.extend_from_slice(tz);
+        date = Some(value);
+    }
+    ident::fmt_ident(
+        environment,
+        settings,
+        environment.get("GIT_COMMITTER_NAME").map(OsStr::as_bytes),
+        environment.get("GIT_COMMITTER_EMAIL").map(OsStr::as_bytes),
+        ident::Role::Committer,
+        date.as_deref(),
+        IdentFlags::STRICT,
+    )
+    .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
+}
 
 const EMPTY_CHERRY_PICK_ADVICE: &[u8] = b"The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
 If you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n";
@@ -380,9 +465,24 @@ pub(crate) fn try_to_commit(
     oid_out: &mut Option<Oid>,
 ) -> SResult<i32> {
     let current = head_commit(session)?;
+    let amend = flags & AMEND_MSG != 0;
+    let mut amended_author: Option<Vec<u8>> = None;
+    let mut amended_extra: Vec<u8> = Vec::new();
+    let mut amended_message: Option<Vec<u8>> = None;
     let mut parents = Vec::new();
-    if let Some((oid, _)) = &current {
-        if flags & AMEND_MSG == 0 {
+    if amend {
+        let Some((_, commit)) = &current else {
+            session.error_line(b"cannot amend non-existing commit")?;
+            return Ok(-1);
+        };
+        amended_author = Some(commit.author.clone());
+        amended_extra = extra_headers_without_signatures(&commit.extra_headers);
+        parents = commit.parents.clone();
+        if msg.is_none() {
+            amended_message = Some(commit.message.clone());
+        }
+    } else if let Some((oid, _)) = &current {
+        if flags & CREATE_ROOT_COMMIT == 0 {
             parents.push(*oid);
         }
     }
@@ -394,22 +494,33 @@ pub(crate) fn try_to_commit(
     };
 
     if flags & ALLOW_EMPTY == 0 {
-        let first_tree = match &current {
-            Some((_, commit)) => {
-                if commit.tree == super::merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)? {
-                    super::merge::ensure_empty_tree(session)?
-                } else {
-                    commit.tree
-                }
+        let first_tree = if amend {
+            let parent = current.as_ref().and_then(|(_, commit)| commit.parents.first().copied());
+            match parent {
+                Some(parent) => read_commit(session, &parent)?.tree,
+                None => super::merge::ensure_empty_tree(session)?,
             }
-            None => super::merge::ensure_empty_tree(session)?,
+        } else {
+            match &current {
+                Some((_, commit)) => {
+                    if commit.tree == super::merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)? {
+                        super::merge::ensure_empty_tree(session)?
+                    } else {
+                        commit.tree
+                    }
+                }
+                None => super::merge::ensure_empty_tree(session)?,
+            }
         };
         if first_tree == tree {
             return Ok(1);
         }
     }
 
-    let mut message = msg.unwrap_or_default().to_vec();
+    let mut message = msg
+        .map(<[u8]>::to_vec)
+        .or(amended_message)
+        .unwrap_or_default();
     if hook_exists(session, "prepare-commit-msg").map_err(Failure::Fatal)? {
         let path = session.repository.git_dir.join("COMMIT_EDITMSG");
         super::write_atomic(&path, &message)?;
@@ -440,24 +551,50 @@ pub(crate) fn try_to_commit(
         return Ok(1);
     }
 
-    let author_ident = match author {
-        Some(author) => author.to_vec(),
-        None => ident::author_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
-            .map_err(ident::report_failure)?,
+    let mut author_ident = match amended_author {
+        Some(author) => author,
+        None => match author {
+            Some(author) => author.to_vec(),
+            None => ident::author_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
+                .map_err(ident::report_failure)?,
+        },
     };
-    let committer = ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
-        .map_err(ident::report_failure)?;
-    let oid = write_commit_object(session, tree, parents, author_ident, committer, &message, &mut Vec::new())?;
+    let options = session.options.clone();
+    if options.ignore_date {
+        author_ident = author_without_date(session.environment, &session.ident_settings, &author_ident)?;
+    }
+    let committer = if options.committer_date_is_author_date {
+        committer_with_author_date(
+            session.environment,
+            &session.ident_settings,
+            Some(&author_ident),
+            options.ignore_date,
+        )?
+    } else {
+        ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
+            .map_err(ident::report_failure)?
+    };
+    let oid = write_commit_object(
+        session,
+        tree,
+        parents,
+        author_ident,
+        committer,
+        &message,
+        &mut amended_extra,
+    )?;
     update_head(session, current.map(|(oid, _)| oid), oid, Some(reflog_action), &message)?;
     let _ = run_hook(session, false, "post-commit", &[]);
     let _ = delete_ref(session.repository, session.environment, session.odb, session.refs, b"CHERRY_PICK_HEAD");
     super::unlink(&session.repository.git_dir.join("MERGE_MSG"));
     *oid_out = Some(oid);
-    print_summary(
-        session,
-        &oid,
-        SummaryFlags { initial: false, show_author_date: true },
-    )?;
+    if !session.options.action.is_rebase() {
+        print_summary(
+            session,
+            &oid,
+            SummaryFlags { initial: false, show_author_date: true },
+        )?;
+    }
     Ok(0)
 }
 
@@ -512,6 +649,7 @@ pub(crate) struct CommitRequest<'a> {
     pub defmsg: Option<&'a [u8]>,
     pub reflog_action: Option<&'a [u8]>,
     pub author: Option<Vec<u8>>,
+    pub amend: bool,
     pub use_editor: bool,
     pub no_verify: bool,
     pub allow_empty: bool,
@@ -570,8 +708,16 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         return Ok(128);
     }
     let current = head_commit(session)?;
-    let author = match &request.author {
+    let amend = request.amend;
+    let mut author = match &request.author {
         Some(author) => author.clone(),
+        None if amend => match &current {
+            Some((_, commit)) => commit.author.clone(),
+            None => {
+                session.error_line(b"cannot amend non-existing commit")?;
+                return Ok(1);
+            }
+        },
         None => current_author_header(session)?,
     };
 
@@ -581,6 +727,8 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         data
     } else if let Ok(data) = fs::read(session.repository.git_dir.join("SQUASH_MSG")) {
         data
+    } else if amend {
+        current.as_ref().map(|(_, commit)| commit.message.clone()).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -674,15 +822,23 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         Err(other) => return Err(other),
     };
     if !request.allow_empty {
-        let first_tree = match &current {
-            Some((_, commit)) => {
-                if commit.tree == super::merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)? {
-                    super::merge::ensure_empty_tree(session)?
-                } else {
-                    commit.tree
-                }
+        let first_tree = if amend {
+            let parent = current.as_ref().and_then(|(_, commit)| commit.parents.first().copied());
+            match parent {
+                Some(parent) => read_commit(session, &parent)?.tree,
+                None => super::merge::ensure_empty_tree(session)?,
             }
-            None => super::merge::ensure_empty_tree(session)?,
+        } else {
+            match &current {
+                Some((_, commit)) => {
+                    if commit.tree == super::merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)? {
+                        super::merge::ensure_empty_tree(session)?
+                    } else {
+                        commit.tree
+                    }
+                }
+                None => super::merge::ensure_empty_tree(session)?,
+            }
         };
         if first_tree == tree {
             empty_commit_advice(session)?;
@@ -690,13 +846,38 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         }
     }
 
-    let parents = match &current {
-        Some((oid, _)) => vec![*oid],
-        None => Vec::new(),
+    let (parents, mut extra) = if amend {
+        match &current {
+            Some((_, commit)) => (
+                commit.parents.clone(),
+                extra_headers_without_signatures(&commit.extra_headers),
+            ),
+            None => (Vec::new(), Vec::new()),
+        }
+    } else {
+        (
+            match &current {
+                Some((oid, _)) => vec![*oid],
+                None => Vec::new(),
+            },
+            Vec::new(),
+        )
     };
-    let committer = ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
-        .map_err(ident::report_failure)?;
-    let mut extra = Vec::new();
+    let options = session.options.clone();
+    if options.ignore_date {
+        author = author_without_date(session.environment, &session.ident_settings, &author)?;
+    }
+    let committer = if options.committer_date_is_author_date {
+        committer_with_author_date(
+            session.environment,
+            &session.ident_settings,
+            Some(&author),
+            options.ignore_date,
+        )?
+    } else {
+        ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
+            .map_err(ident::report_failure)?
+    };
     let oid = match write_commit_object(session, tree, parents, author, committer, &message, &mut extra) {
         Ok(oid) => oid,
         Err(Failure::Printed) => return Ok(1),
@@ -727,11 +908,13 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
     for name in ["MERGE_MSG", "MERGE_LABELS", "SQUASH_MSG", "MERGE_MODE", "MERGE_HEAD"] {
         super::unlink(&session.repository.git_dir.join(name));
     }
-    print_summary(
-        session,
-        &oid,
-        SummaryFlags { initial: current.is_none(), show_author_date: request.author_message },
-    )?;
+    if !session.options.action.is_rebase() {
+        print_summary(
+            session,
+            &oid,
+            SummaryFlags { initial: current.is_none(), show_author_date: request.author_message },
+        )?;
+    }
     Ok(0)
 }
 
@@ -775,10 +958,31 @@ pub(crate) fn do_commit(
         }
     }
     if res == 1 {
+        if session.options.action.is_rebase()
+            && let Some(oid) = _oid
+        {
+            write_rebase_head(session, &oid)?;
+        }
+        let mut defmsg: Option<Vec<u8>> = None;
+        if let Some(path) = msg_file {
+            let path = Path::new(OsStr::from_bytes(path));
+            match fs::read(path) {
+                Ok(data) => defmsg = Some(data),
+                Err(error) => {
+                    let mut text = b"unable to read commit message from '".to_vec();
+                    text.extend_from_slice(path.as_os_str().as_bytes());
+                    text.extend_from_slice(b"': ");
+                    text.extend_from_slice(crate::error::errno_text(&error).as_bytes());
+                    session.error_line(&text)?;
+                    return Ok(-1);
+                }
+            }
+        }
         let request = CommitRequest {
-            defmsg: None,
+            defmsg: defmsg.as_deref(),
             reflog_action: Some(reflog_action),
             author: author.map(<[u8]>::to_vec),
+            amend: flags & AMEND_MSG != 0,
             use_editor: flags & EDIT_MSG != 0,
             no_verify: flags & VERIFY_MSG == 0,
             allow_empty: flags & ALLOW_EMPTY != 0,
@@ -788,8 +992,37 @@ pub(crate) fn do_commit(
             author_message: author.is_some(),
         };
         res = commit_via_machinery(session, &request)?;
+        if res == 0 && session.options.action.is_rebase() && _oid.is_some() {
+            let _ = delete_ref(
+                session.repository,
+                session.environment,
+                session.odb,
+                session.refs,
+                b"REBASE_HEAD",
+            );
+        }
     }
     Ok(if res == 0 { 0 } else if res < 0 { -1 } else { 1 })
+}
+
+/// Upstream `write_rebase_head`.
+pub(crate) fn write_rebase_head(session: &mut Session<'_, '_>, oid: &Oid) -> SResult<()> {
+    if let Err(error) = super::state::set_ref(
+        session.repository,
+        session.environment,
+        session.odb,
+        session.refs,
+        b"REBASE_HEAD",
+        Some(oid),
+    ) {
+        let text = match error {
+            Error::Fatal(text) | Error::Failed { message: text, .. } => text,
+            other => format!("{other:?}").into_bytes(),
+        };
+        session.error_line(&text)?;
+        return Err(Failure::Printed);
+    }
+    Ok(())
 }
 
 /// Upstream `continue_single_pick`: the `git commit` of a resolved conflict.
@@ -805,6 +1038,7 @@ pub(crate) fn continue_single_pick(session: &mut Session<'_, '_>, edit: i32) -> 
         defmsg: None,
         reflog_action: None,
         author: None,
+        amend: false,
         use_editor,
         no_verify: false,
         allow_empty: false,
