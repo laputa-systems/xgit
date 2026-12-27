@@ -407,6 +407,11 @@ crates/xgit-core/src/revwalk/simplify.rs	git	revision.c commit-reach.c	GPL-2.0-o
 crates/xgit-core/src/list_objects.rs	git	list-objects.c list-objects-filter.c list-objects-filter-options.c	GPL-2.0-only
 crates/xgit-core/src/last_modified.rs	git	builtin/last-modified.c hashmap.c prio-queue.c revision.c	GPL-2.0-only
 crates/xgit-core/src/bisect.rs	git	bisect.c	GPL-2.0-only
+crates/xgit-core/src/bisect_cmd.rs	git	builtin/bisect.c	GPL-2.0-only
+crates/xgit-core/src/bisect_cmd/next.rs	git	builtin/bisect.c bisect.c	GPL-2.0-only
+crates/xgit-core/src/bisect_cmd/run.rs	git	builtin/bisect.c	GPL-2.0-only
+crates/xgit-core/src/bisect_cmd/state.rs	git	builtin/bisect.c	GPL-2.0-only
+crates/xgit-core/src/bisect_cmd/support.rs	git	builtin/bisect.c bisect.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/cherry.rs	git	patch-ids.c diff.c revision.c	GPL-2.0-only
 crates/xgit-cli/src/commands/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
 crates/xgit-core/src/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
@@ -707,6 +712,7 @@ crates/xgit-cli/src/commands/stash.rs	git	builtin/stash.c	GPL-2.0-only
 crates/xgit-core/src/promisor.rs	git	promisor-remote.c packfile.c	GPL-2.0-only
 crates/xgit-core/src/promisor/backfill.rs	git	builtin/backfill.c path-walk.c	GPL-2.0-only
 crates/xgit-cli/src/commands/backfill.rs	git	builtin/backfill.c	GPL-2.0-only
+crates/xgit-cli/src/commands/bisect.rs	git	builtin/bisect.c	GPL-2.0-only
 crates/xgit-cli/src/commands/format_patch.rs	git	builtin/log.c log-tree.c	GPL-2.0-only
 crates/xgit-core/src/format_patch.rs	git	builtin/log.c log-tree.c pretty.c revision.c diff.c notes.c trailer.c	GPL-2.0-only
 crates/xgit-cli/src/commands/http_backend.rs	git	http-backend.c	GPL-2.0-only
