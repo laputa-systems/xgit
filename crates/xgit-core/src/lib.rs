@@ -48,6 +48,7 @@ pub mod error;
 pub mod fast_import;
 pub mod fetch;
 pub mod fetch_pack;
+pub mod fmt_merge_msg;
 pub mod fsck;
 pub mod fsck_object;
 pub mod gpg;

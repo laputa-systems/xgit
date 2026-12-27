@@ -44,6 +44,7 @@ mod fast_import;
 mod for_each_ref;
 mod fetch;
 mod fetch_pack;
+mod fmt_merge_msg;
 mod for_each_repo;
 mod fsck;
 mod get_tar_commit_id;
@@ -87,9 +88,11 @@ mod read_tree;
 mod receive_pack;
 mod remote;
 mod remote_http;
+mod remote_https;
 mod replace;
 mod repo;
 mod restore;
+mod revert;
 mod rerere;
 mod reset;
 mod rm;
@@ -166,6 +169,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("for-each-ref", for_each_ref::run),
     ("fetch", fetch::run),
     ("fetch-pack", fetch_pack::run),
+    ("fmt-merge-msg", fmt_merge_msg::run),
     ("for-each-repo", for_each_repo::run),
     ("fsck", fsck::run),
     ("fsck-objects", fsck::run),
@@ -211,6 +215,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("refs", refs::run),
     ("remote", remote::run),
     ("remote-http", remote_http::run),
+    ("remote-https", remote_https::run),
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
@@ -218,6 +223,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("rm", rm::run),
     ("send-pack", send_pack::run),
     ("restore", restore::run),
+    ("revert", revert::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("shell", shell::run),
     ("show", show::run),
