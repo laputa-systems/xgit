@@ -29,6 +29,7 @@ crates/xgit-cli/src/commands/merge_base.rs	git	builtin/merge-base.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktag.rs	git	builtin/mktag.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mktree.rs	git	builtin/mktree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/ls_tree.rs	git	builtin/ls-tree.c	GPL-2.0-only
+crates/xgit-cli/src/commands/last_modified.rs	git	builtin/last-modified.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mailsplit.rs	git	builtin/mailsplit.c	GPL-2.0-only
 crates/xgit-cli/src/commands/read_tree.rs	git	builtin/read-tree.c	GPL-2.0-only
 crates/xgit-cli/src/commands/rev_parse.rs	git	builtin/rev-parse.c path.c setup.c submodule.c	GPL-2.0-only
@@ -396,6 +397,7 @@ crates/xgit-cli/src/commands/rev_list.rs	git	builtin/rev-list.c revision.c prett
 crates/xgit-core/src/revwalk/revision.rs	git	revision.c commit.c prio-queue.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/simplify.rs	git	revision.c commit-reach.c	GPL-2.0-only
 crates/xgit-core/src/list_objects.rs	git	list-objects.c list-objects-filter.c list-objects-filter-options.c	GPL-2.0-only
+crates/xgit-core/src/last_modified.rs	git	builtin/last-modified.c hashmap.c prio-queue.c revision.c	GPL-2.0-only
 crates/xgit-core/src/bisect.rs	git	bisect.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/cherry.rs	git	patch-ids.c diff.c revision.c	GPL-2.0-only
 crates/xgit-cli/src/commands/name_rev.rs	git	builtin/name-rev.c	GPL-2.0-only
