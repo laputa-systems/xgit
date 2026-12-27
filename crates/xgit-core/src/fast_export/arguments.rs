@@ -51,6 +51,7 @@ struct Parser<'a, 'n, 'b> {
     revision: &'b mut Revision<'a>,
     diff: &'b mut DiffOptions,
     flags: u32,
+    excluded: Vec<Vec<u8>>,
     cmdline: Vec<CmdlineEntry>,
     pending: Vec<PendingEntry>,
 }
@@ -138,6 +139,13 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
             if !matches_pattern(&reference.name, prefix, pattern) {
                 continue;
             }
+            if self
+                .excluded
+                .iter()
+                .any(|excluded| crate::wildmatch::matches(excluded, &reference.name, crate::wildmatch::Flags::default()))
+            {
+                continue;
+            }
             let Some(kind) = object_kind(self.setup.odb, &reference.oid)? else { continue };
             self.cmdline.push(CmdlineEntry {
                 name: reference.name.clone(),
@@ -152,6 +160,10 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
             });
         }
         if include_head
+            && !self
+                .excluded
+                .iter()
+                .any(|excluded| crate::wildmatch::matches(excluded, b"HEAD", crate::wildmatch::Flags::default()))
             && let Resolution::Found { oid, .. } = self.setup.refs.resolve(b"HEAD")?
             && let Some(kind) = object_kind(self.setup.odb, &oid)?
         {
@@ -174,7 +186,7 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
             let mut right = &word[at + 2..];
             let symmetric = right.first() == Some(&b'.');
             if symmetric {
-                right = &right[1..];
+                return Err(Error::unsupported("fast-export symmetric revision ranges"));
             }
             let mut left = &word[..at];
             if left.is_empty() {
@@ -195,7 +207,7 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
             name = rest;
         }
         if name.ends_with(b"^@") || name.ends_with(b"^!") || name.contains(&b'^') && name.windows(2).any(|w| w == b"^-") {
-            return Ok(());
+            return Err(Error::unsupported("fast-export parent-shorthand revision arguments"));
         }
         self.record_simple_arg_named(name, name, entry_flags)
     }
@@ -225,50 +237,58 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
         if arg == b"--all" {
             self.revision.add_all_refs(self.flags)?;
             self.record_ref_set(b"refs/", None, true)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if arg == b"--branches" {
             self.revision.add_branch_refs(None, self.flags)?;
             self.record_ref_set(b"refs/heads/", None, false)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--branches=") {
             self.revision.add_branch_refs(Some(pattern), self.flags)?;
             self.record_ref_set(b"refs/heads/", Some(pattern), false)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if arg == b"--tags" {
             self.revision.add_tag_refs(None, self.flags)?;
             self.record_ref_set(b"refs/tags/", None, false)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--tags=") {
             self.revision.add_tag_refs(Some(pattern), self.flags)?;
             self.record_ref_set(b"refs/tags/", Some(pattern), false)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if arg == b"--remotes" {
             self.revision.add_remote_refs(None, self.flags)?;
             self.record_ref_set(b"refs/remotes/", None, false)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--remotes=") {
             self.revision.add_remote_refs(Some(pattern), self.flags)?;
             self.record_ref_set(b"refs/remotes/", Some(pattern), false)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--glob=") {
             self.revision.add_glob_refs(pattern, self.flags)?;
             self.record_ref_set(b"refs/", Some(pattern), false)?;
+            self.excluded.clear();
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--exclude=") {
             self.revision.add_exclude(pattern);
+            self.excluded.push(pattern.to_vec());
             return Ok(true);
         }
-        if let Some(section) = arg.strip_prefix(b"--exclude-hidden=") {
-            self.revision.add_exclude_hidden(section)?;
-            return Ok(true);
+        if arg.starts_with(b"--exclude-hidden=") {
+            return Err(Error::unsupported("fast-export --exclude-hidden"));
         }
         if arg == b"--not" {
             self.flags ^= UNINTERESTING | BOTTOM;
@@ -304,7 +324,7 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
                 *at += 1;
                 return args.get(*at).cloned().map(Some).ok_or_else(|| {
                     Error::failed(format!(
-                        "error: option `{}' requires a value",
+                        "option `{}' requires a value",
                         String::from_utf8_lossy(&prefix[..prefix.len() - 1])
                     ))
                 });
@@ -360,8 +380,7 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
             return Ok(true);
         }
         if arg == b"--show-pulls" {
-            self.revision.options_mut().show_pulls = true;
-            return Ok(true);
+            return Err(Error::unsupported("fast-export --show-pulls"));
         }
         if arg == b"--dense" {
             self.revision.options_mut().dense = true;
@@ -376,21 +395,14 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
             return Ok(true);
         }
         if arg == b"--boundary" {
-            self.revision.options_mut().boundary = 1;
-            return Ok(true);
+            return Err(Error::unsupported("fast-export --boundary"));
         }
         if arg == b"--parents" {
             self.revision.options_mut().rewrite_parents = true;
             return Ok(true);
         }
         if arg == b"--simplify-merges" {
-            let options = self.revision.options_mut();
-            options.simplify_merges = true;
-            options.topo_order = true;
-            options.rewrite_parents = true;
-            options.simplify_history = false;
-            options.limited = true;
-            return Ok(true);
+            return Err(Error::unsupported("fast-export --simplify-merges"));
         }
         if arg == b"--ancestry-path" {
             let options = self.revision.options_mut();
@@ -454,7 +466,7 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
         if arg == b"-n" || arg.starts_with(b"-n") {
             let text = if arg == b"-n" {
                 *at += 1;
-                args.get(*at).cloned().ok_or_else(|| Error::failed("error: switch `n' requires a value"))?
+                args.get(*at).cloned().ok_or_else(|| Error::failed("switch `n' requires a value"))?
             } else {
                 arg[2..].to_vec()
             };
@@ -503,11 +515,20 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
                 return Ok(());
             }
             return Err(Error::failed(format!(
-                "error: unknown option `{}'",
+                "unknown option `{}'",
                 String::from_utf8_lossy(&arg[2..])
             )));
         }
         let bundle = &arg[1..];
+        if bundle.first().is_some_and(u8::is_ascii_digit) {
+            let parsed: i64 = std::str::from_utf8(bundle)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .ok_or_else(|| Error::failed("invalid count"))?;
+            self.revision.options_mut().max_count = parsed;
+            self.revision.options_mut().no_walk = false;
+            return Ok(());
+        }
         let mut index = 0usize;
         while index < bundle.len() {
             let ch = bundle[index] as char;
@@ -515,7 +536,7 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
             if ch == 'n' {
                 let text = if rest.is_empty() {
                     *at += 1;
-                    args.get(*at).cloned().ok_or_else(|| Error::failed("error: switch `n' requires a value"))?
+                    args.get(*at).cloned().ok_or_else(|| Error::failed("switch `n' requires a value"))?
                 } else {
                     rest.to_vec()
                 };
@@ -540,7 +561,7 @@ impl<'a, 'n, 'b> Parser<'a, 'n, 'b> {
                 }
                 None => {
                     return Err(Error::failed(format!(
-                        "error: unknown switch `{}'",
+                        "unknown switch `{}'",
                         String::from_utf8_lossy(&bundle[index..index + 1])
                     )));
                 }
@@ -628,6 +649,7 @@ pub(super) fn setup<'a, 'n, 'b>(
         revision,
         diff,
         flags: 0,
+        excluded: Vec::new(),
         cmdline: Vec::new(),
         pending: Vec::new(),
     };
