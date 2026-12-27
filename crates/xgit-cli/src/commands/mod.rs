@@ -80,6 +80,7 @@ mod patch_id;
 mod prune;
 mod refs;
 mod prune_packed;
+mod push;
 mod rev_parse;
 mod rev_list;
 mod reflog;
@@ -205,6 +206,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("patch-id", patch_id::run),
     ("prune", prune::run),
     ("prune-packed", prune_packed::run),
+    ("push", push::run),
     ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),

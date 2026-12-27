@@ -779,6 +779,41 @@ fn clone_fetch_push_lifecycle_runs_natively() {
     assert_eq!(bare_repo.ok(&["rev-parse", "refs/heads/topic"]).trim(), third);
 }
 
+/// `git push` selects the default remote and refspec, sets upstream with `-u`, reports
+/// porcelain status and deletes a remote branch, all natively over a local transport.
+#[test]
+fn push_defaults_tracking_and_porcelain_run_natively() {
+    let workspace = Workspace::new("push");
+    let bare = command_at(&workspace.home, &workspace.root, &workspace.root, &["init", "--bare", "origin.git"])
+        .output()
+        .unwrap();
+    assert!(bare.status.success(), "bare init failed: {}", String::from_utf8_lossy(&bare.stderr));
+    let origin = workspace.repo("origin.git");
+    let origin_path = origin.path.to_str().unwrap();
+
+    let repo = workspace.init("repo");
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.ok(&["remote", "add", "origin", origin_path]);
+    repo.ok(&["push", "-u", "origin", "main"]);
+    assert_eq!(origin.ok(&["rev-parse", "refs/heads/main"]).trim(), first);
+    assert_eq!(repo.ok(&["config", "branch.main.remote"]).trim(), "origin");
+    assert_eq!(repo.ok(&["config", "branch.main.merge"]).trim(), "refs/heads/main");
+    assert_eq!(repo.ok(&["rev-parse", "refs/remotes/origin/main"]).trim(), first);
+
+    let porcelain = repo.ok(&["push", "--porcelain", "origin", "main"]);
+    assert_eq!(
+        porcelain,
+        format!("To {origin_path}\n=\trefs/heads/main:refs/heads/main\t[up to date]\nDone\n")
+    );
+    repo.ok(&["push", "origin", "--delete", "main"]);
+    assert!(!origin.run(&["show-ref", "--verify", "refs/heads/main"]).status.success());
+}
+
 /// Zip archives preserve Git's headers, attributes and EXTENDED_TIMESTAMP layout through rawzip.
 #[test]
 fn zip_archive_serialization_matches_git_layout() {

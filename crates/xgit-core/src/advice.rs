@@ -155,7 +155,17 @@ impl Advice {
             let instructions = format!("\nDisable this message with \"git config set --global advice.{name} false\"");
             text.extend_from_slice(instructions.as_bytes());
         }
-        for line in text.strip_suffix(b"\n").unwrap_or(&text).split(|&byte| byte == b'\n') {
+        self.write_hints(&text, notices);
+    }
+
+    /// Records hints without the turn-off instructions, for callers that checked the settings.
+    /// Upstream `advise`.
+    pub fn advise(&self, text: &[u8], notices: &Notices) {
+        self.write_hints(text, notices);
+    }
+
+    fn write_hints(&self, text: &[u8], notices: &Notices) {
+        for line in text.strip_suffix(b"\n").unwrap_or(text).split(|&byte| byte == b'\n') {
             let space = if line.is_empty() { "" } else { " " };
             let parts = [&self.hint as _, &"hint:" as _, &space as _, &line as _, &self.reset as _];
             notices.push(Notice::Plain(message(parts)));
