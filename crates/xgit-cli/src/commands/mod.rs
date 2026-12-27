@@ -91,6 +91,7 @@ mod remote_https;
 mod replace;
 mod repo;
 mod restore;
+mod revert;
 mod rerere;
 mod reset;
 mod rm;
@@ -220,6 +221,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("rm", rm::run),
     ("send-pack", send_pack::run),
     ("restore", restore::run),
+    ("revert", revert::run),
     ("sh-i18n--envsubst", sh_i18n_envsubst::run),
     ("shell", shell::run),
     ("show", show::run),

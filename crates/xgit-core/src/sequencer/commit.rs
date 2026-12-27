@@ -593,6 +593,9 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         return Ok(1);
     }
 
+    if request.use_editor {
+        message.push(b'\n');
+    }
     write_editmsg(session, &message)?;
 
     if !request.no_verify {
