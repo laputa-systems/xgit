@@ -54,6 +54,7 @@ mod grep;
 mod hash_object;
 mod help;
 mod hook;
+mod http_backend;
 mod index_pack;
 mod init;
 mod mktag;
@@ -185,6 +186,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("hash-object", hash_object::run),
     ("help", help::run),
     ("hook", hook::run),
+    ("http-backend", http_backend::run),
     ("index-pack", index_pack::run),
     ("init", init::run),
     ("init-db", init::run),

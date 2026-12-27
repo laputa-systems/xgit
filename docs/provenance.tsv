@@ -698,6 +698,12 @@ crates/xgit-core/src/promisor/backfill.rs	git	builtin/backfill.c path-walk.c	GPL
 crates/xgit-cli/src/commands/backfill.rs	git	builtin/backfill.c	GPL-2.0-only
 crates/xgit-cli/src/commands/format_patch.rs	git	builtin/log.c log-tree.c	GPL-2.0-only
 crates/xgit-core/src/format_patch.rs	git	builtin/log.c log-tree.c pretty.c revision.c diff.c notes.c trailer.c	GPL-2.0-only
+crates/xgit-cli/src/commands/http_backend.rs	git	http-backend.c	GPL-2.0-only
+crates/xgit-core/src/http_backend.rs	git	http-backend.c	GPL-2.0-only
+crates/xgit-core/src/http_backend/dumb.rs	git	http-backend.c	GPL-2.0-only
+crates/xgit-core/src/http_backend/gzip.rs	git	http-backend.c	GPL-2.0-only
+crates/xgit-core/src/http_backend/service.rs	git	http-backend.c	GPL-2.0-only
+crates/xgit-core/src/http_backend/tests.rs	git	http-backend.c	GPL-2.0-only
 crates/xgit-core/src/fmt_merge_msg.rs	git	fmt-merge-msg.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fmt_merge_msg.rs	git	builtin/fmt-merge-msg.c	GPL-2.0-only
 crates/xgit-core/src/push.rs	git	builtin/push.c transport.c remote.c	GPL-2.0-only
