@@ -67,6 +67,7 @@ mod ls_tree;
 mod log;
 mod mailinfo;
 mod mailsplit;
+mod merge;
 mod merge_base;
 mod merge_file;
 mod merge_tree;
@@ -202,6 +203,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
+    ("merge", merge::run),
     ("merge-base", merge_base::run),
     ("merge-file", merge_file::run),
     ("merge-tree", merge_tree::run),

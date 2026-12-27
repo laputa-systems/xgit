@@ -1,0 +1,700 @@
+//! Merge strategies: ort/recursive, resolve, ours, octopus and fast-forward.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+
+
+use crate::index::{
+    AddOptions, Entry, FullIndex, Index, RefreshOptions, Settings as IndexSettings, Stage, Storage,
+    Worktree, WritePolicy,
+};
+use crate::lockfile::Lock;
+use crate::merge_ort::{self, Options as MergeOptions};
+use crate::object::ObjectKind;
+use crate::oid::Oid;
+use crate::refs::{LogPolicy, NewValue, RefUpdate, SymbolicPolicy};
+use crate::revwalk::Walk;
+use crate::tree::{self, Mode};
+use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees};
+use crate::{Error, Result};
+
+use super::message::Remote;
+use super::state;
+use super::Session;
+
+pub(crate) enum StrategyResult {
+    /// A clean tree, and the worktree/index already updated to it.
+    Clean { tree: Oid, conflicts: usize },
+    /// Conflicts left in the index and worktree.
+    Conflict { measure: usize },
+    /// The strategy cannot handle this merge; `ret` is upstream's exit status (usually 2).
+    Unhandled { ret: i32 },
+}
+
+impl StrategyResult {
+    pub fn code(&self) -> i32 {
+        match self {
+            Self::Clean { .. } => 0,
+            Self::Conflict { .. } => 1,
+            Self::Unhandled { ret } => *ret,
+        }
+    }
+    pub fn measure(&self) -> Option<usize> {
+        match self {
+            Self::Clean { conflicts, .. } => Some(*conflicts),
+            Self::Conflict { measure } => Some(*measure),
+            Self::Unhandled { .. } => None,
+        }
+    }
+}
+
+fn tree_entries(odb: &crate::odb::Odb, tree_oid: Option<Oid>) -> Result<BTreeMap<Vec<u8>, (Mode, Oid)>> {
+    let mut entries = BTreeMap::new();
+    let Some(tree_oid) = tree_oid else { return Ok(entries) };
+    let mut stack = vec![(Vec::new(), tree_oid)];
+    while let Some((prefix, oid)) = stack.pop() {
+        let Some(object) = odb.read(&oid)? else {
+            return Err(Error::fatal(format!("unable to read tree ({oid})")));
+        };
+        if object.kind != ObjectKind::Tree {
+            return Err(Error::fatal(format!("unable to read tree ({oid})")));
+        }
+        let mut children = Vec::new();
+        for entry in tree::entries(&object.data, oid.kind()) {
+            let entry = entry?;
+            let mut path = prefix.clone();
+            path.extend_from_slice(entry.name);
+            if entry.mode.is_directory() {
+                let mut child = path;
+                child.push(b'/');
+                children.push((child, entry.oid));
+            } else {
+                entries.insert(path, (entry.mode, entry.oid));
+            }
+        }
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    Ok(entries)
+}
+
+fn tree_of_commit(session: &Session<'_, '_>, oid: &Oid) -> Result<Oid> {
+    session.tree_of_commit(oid)
+}
+
+fn abbreviated_oid(session: &Session<'_, '_>, oid: &Oid) -> Vec<u8> {
+    session
+        .names
+        .abbreviate(oid, Some(crate::diff::DEFAULT_ABBREV))
+        .unwrap_or_else(|_| oid.to_string().into_bytes())
+}
+
+/// Upstream `repo_index_has_changes`: paths that differ between the index and `tree`.
+pub(crate) fn index_changes(session: &Session<'_, '_>, tree: &Oid) -> Result<Vec<Vec<u8>>> {
+    let mut index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        &session.index_path,
+        FullIndex::NotRequired,
+    )?;
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    let mut refresh = RefreshOptions::default();
+    refresh.ignore_missing = true;
+    let _ = index.refresh(&worktree, refresh)?;
+    let head_entries = tree_entries(session.odb, Some(*tree))?;
+    let mut index_entries: BTreeMap<Vec<u8>, (Mode, Oid)> = BTreeMap::new();
+    let mut unmerged: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for entry in index.entries() {
+        if entry.stage != Stage::Merged {
+            unmerged.insert(entry.path.clone());
+            index_entries.remove(&entry.path);
+            continue;
+        }
+        if entry.intent_to_add {
+            index_entries.insert(entry.path.clone(), (entry.mode, entry.oid));
+            continue;
+        }
+        index_entries.insert(entry.path.clone(), (entry.mode, entry.oid));
+    }
+    let mut changed = Vec::new();
+    let keys: BTreeSet<Vec<u8>> = head_entries
+        .keys()
+        .chain(index_entries.keys())
+        .chain(unmerged.iter())
+        .cloned()
+        .collect();
+    for path in keys {
+        if unmerged.contains(&path) || head_entries.get(&path) != index_entries.get(&path) {
+            changed.push(path);
+        }
+    }
+    Ok(changed)
+}
+
+fn print_local_changes(session: &mut Session<'_, '_>, paths: &[Vec<u8>]) -> Result<()> {
+    let mut text = b"error: Your local changes to the following files would be overwritten by merge:\n".to_vec();
+    for path in paths {
+        text.extend_from_slice(b"  ");
+        text.extend_from_slice(path);
+        text.push(b'\n');
+    }
+    session.write_err(&text)
+}
+
+/// Worktree paths that differ from the index and would be overwritten by changing the tree
+/// from `head_tree` to `result_tree`.
+fn dirty_worktree_paths(
+    session: &Session<'_, '_>,
+    index: &Index,
+    head_tree: &Oid,
+    result_tree: &Oid,
+) -> Result<Vec<Vec<u8>>> {
+    let head_entries = tree_entries(session.odb, Some(*head_tree))?;
+    let result_entries = tree_entries(session.odb, Some(*result_tree))?;
+    let mut changed: BTreeSet<&Vec<u8>> = BTreeSet::new();
+    for path in head_entries.keys().chain(result_entries.keys()) {
+        if head_entries.get(path) != result_entries.get(path) {
+            changed.insert(path);
+        }
+    }
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    let index_settings = IndexSettings::from_config(&session.repository.config)?;
+    let _ = index_settings;
+    let mut dirty = Vec::new();
+    let mut index_by_path: BTreeMap<&[u8], &Entry> = BTreeMap::new();
+    for entry in index.entries() {
+        if entry.stage == Stage::Merged {
+            index_by_path.insert(entry.path.as_slice(), entry);
+        }
+    }
+    for path in changed {
+        match index_by_path.get(path.as_slice()) {
+            Some(entry) => {
+                match worktree.lstat(path) {
+                    Ok(meta) if !meta.is_dir() => {
+                        let mode = worktree.mode(Some(entry), &meta);
+                        let oid = worktree.hash_file(index, path, &meta, Storage::HashOnly)?;
+                        if mode != entry.mode || oid != entry.oid {
+                            dirty.push(path.clone());
+                        }
+                    }
+                    Ok(_) => dirty.push(path.clone()),
+                    Err(error) if crate::index::is_missing(&error) => {
+                        if entry.mode != Mode::GITLINK {
+                            // Deleted in the worktree while the merge wants to change it.
+                            dirty.push(path.clone());
+                        }
+                    }
+                    Err(error) => {
+                        return Err(Error::io(
+                            "unable to stat",
+                            std::path::Path::new(OsStr::from_bytes(path)),
+                            &error,
+                        ));
+                    }
+                }
+            }
+            None => {
+                if worktree.lstat(path).is_ok() {
+                    dirty.push(path.clone());
+                }
+            }
+        }
+    }
+    Ok(dirty)
+}
+
+fn record_conflicts(session: &Session<'_, '_>, index: &mut Index, output: &merge_ort::MergeOutput) -> Result<()> {
+    let settings = IndexSettings::from_config(&session.repository.config)?;
+    let mut at = 0usize;
+    while at < output.conflicted_files.len() {
+        let path = output.conflicted_files[at].path.clone();
+        let mut end = at;
+        while end < output.conflicted_files.len() && output.conflicted_files[end].path == path {
+            end += 1;
+        }
+        index.remove(&path)?;
+        for conflict in &output.conflicted_files[at..end] {
+            let stage = match conflict.stage {
+                1 => Stage::Base,
+                2 => Stage::Ours,
+                3 => Stage::Theirs,
+                _ => continue,
+            };
+            let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
+            index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
+        }
+        at = end;
+    }
+    Ok(())
+}
+
+fn update_auto_merge(session: &Session<'_, '_>, tree: &Oid) -> Result<()> {
+    let update = RefUpdate {
+        name: b"AUTO_MERGE".to_vec(),
+        new: Some(NewValue::Oid(*tree)),
+        old: None,
+        symbolic: SymbolicPolicy::Replace,
+        log: LogPolicy::Never,
+        message: Vec::new(),
+    };
+    let context = crate::refs::UpdateContext {
+        repository: session.repository,
+        environment: session.environment,
+        odb: session.odb,
+    };
+    match session.refs.update(vec![update], &context) {
+        Ok(()) => Ok(()),
+        Err(error @ Error::Unsupported(_)) => Err(error),
+        Err(_) => Ok(()),
+    }
+}
+
+fn write_merge_labels(session: &Session<'_, '_>, labels: &[Vec<u8>; 3]) -> Result<()> {
+    let mut data = Vec::new();
+    for label in labels {
+        data.extend_from_slice(label);
+        data.push(b'\n');
+    }
+    state::write_file(&session.repository.git_dir.join("MERGE_LABELS"), &data)
+}
+
+/// Applies a merge result tree to the index and worktree, recording conflict stages.
+fn apply_result_tree(
+    session: &mut Session<'_, '_>,
+    head_tree: &Oid,
+    output: &merge_ort::MergeOutput,
+    labels: &[Vec<u8>; 3],
+) -> Result<()> {
+    let Some(result_tree) = output.tree else {
+        return Err(Error::fatal("failure to merge"));
+    };
+    let settings = IndexSettings::from_config(&session.repository.config)?;
+    let mut index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        &session.index_path,
+        FullIndex::NotRequired,
+    )?;
+    let policy = WritePolicy::load(
+        session.repository,
+        session.environment,
+        OsStr::from_bytes(b""),
+        session.odb.notices(),
+    )?;
+    let lock = Lock::acquire(&session.index_path, policy.lock_options())?;
+    policy.prepare(&mut index)?;
+    let options = UnpackOptions {
+        merge: true,
+        update: true,
+        preserve_ignored: !session.options.overwrite_ignore,
+        head_idx: 1,
+        kind: Merge::TwoWay,
+        ..UnpackOptions::default()
+    };
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.directory);
+    let shadow = crate::checkout::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let repository = shadow.as_ref().unwrap_or(session.repository);
+    if let Err(error) = unpack_trees(
+        repository,
+        session.environment,
+        session.odb,
+        &mut index,
+        &[*head_tree, result_tree],
+        &options,
+        &settings,
+    ) {
+        session.flush_messages()?;
+        return match error {
+            Error::Unsupported(what) => Err(Error::Unsupported(what)),
+            _ => Err(Error::fatal("unable to write new index file")),
+        };
+    }
+    if !output.clean {
+        record_conflicts(session, &mut index, output)?;
+        update_auto_merge(session, &result_tree)?;
+        write_merge_labels(session, labels)?;
+    }
+    policy.mark_worktree_updated();
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    index.write(lock, &policy, &worktree, session.odb.notices(), || {
+        Error::fatal("unable to write new index file")
+    })?;
+    Ok(())
+}
+
+fn strategy_options(session: &Session<'_, '_>, detect_renames: Option<bool>) -> Result<MergeOptions> {
+    let mut options = MergeOptions::default();
+    if let Some(detect) = detect_renames {
+        options.detect_renames = Some(detect);
+    }
+    for xopt in &session.options.xopts {
+        if !options.parse_strategy_option(xopt)? {
+            let mut text = b"unknown strategy option: -X".to_vec();
+            text.extend_from_slice(xopt);
+            return Err(Error::Fatal(text));
+        }
+    }
+    Ok(options)
+}
+
+fn display_merge_messages(session: &mut Session<'_, '_>, output: &merge_ort::MergeOutput) -> Result<()> {
+    if session.options.verbosity < 0 {
+        return Ok(());
+    }
+    let mut display = Vec::new();
+    merge_ort::display_messages(output, false, &mut display);
+    if !display.is_empty() {
+        session.write_out(&display)?;
+    }
+    Ok(())
+}
+
+/// The ort or recursive strategy for one remote head.
+fn merge_two_head(
+    session: &mut Session<'_, '_>,
+    common: &[Oid],
+    head_tree: Oid,
+    remote: &Remote,
+    detect_renames: Option<bool>,
+    only_first_base: bool,
+) -> Result<StrategyResult> {
+    let changed = index_changes(session, &head_tree)?;
+    if !changed.is_empty() {
+        print_local_changes(session, &changed)?;
+        return Ok(StrategyResult::Unhandled { ret: 2 });
+    }
+    let remote_tree = tree_of_commit(session, &remote.commit)?;
+    let (base_tree, ancestor) = match common.len() {
+        0 => (session.empty_tree()?, b"empty tree".to_vec()),
+        1 => (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0])),
+        _ => {
+            if only_first_base {
+                (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0]))
+            } else {
+                return Err(Error::unsupported("merge with multiple merge bases"));
+            }
+        }
+    };
+    let mut options = strategy_options(session, detect_renames)?;
+    let output = match merge_ort::merge_nonrecursive(
+        session.repository,
+        session.environment,
+        session.odb,
+        &mut options,
+        base_tree,
+        head_tree,
+        remote_tree,
+        &ancestor,
+        b"HEAD",
+        &remote.name,
+    ) {
+        Ok(output) => output,
+        Err(error @ Error::Unsupported(_)) => return Err(error),
+        Err(error) => {
+            session.flush_messages()?;
+            return Err(error);
+        }
+    };
+    let Some(result_tree) = output.tree else {
+        return Err(Error::fatal("failure to merge"));
+    };
+    let index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        &session.index_path,
+        FullIndex::NotRequired,
+    )?;
+    let dirty = dirty_worktree_paths(session, &index, &head_tree, &result_tree)?;
+    if !dirty.is_empty() {
+        print_local_changes(session, &dirty)?;
+        return Ok(StrategyResult::Unhandled { ret: 2 });
+    }
+    display_merge_messages(session, &output)?;
+    let labels = [ancestor, b"HEAD".to_vec(), remote.name.clone()];
+    apply_result_tree(session, &head_tree, &output, &labels)?;
+    let unique: BTreeSet<Vec<u8>> = output.conflicted_files.iter().map(|c| c.path.clone()).collect();
+    let conflicts = unique.len();
+    let _ = &index;
+    if output.clean {
+        Ok(StrategyResult::Clean { tree: result_tree, conflicts: 0 })
+    } else {
+        Ok(StrategyResult::Conflict { measure: conflicts })
+    }
+}
+
+/// Upstream `checkout_fast_forward`.
+pub(crate) fn checkout_fast_forward(
+    session: &mut Session<'_, '_>,
+    head: Oid,
+    remote: Oid,
+) -> Result<bool> {
+    let head_tree = tree_of_commit(session, &head)?;
+    let remote_tree = tree_of_commit(session, &remote)?;
+    let settings = IndexSettings::from_config(&session.repository.config)?;
+    let mut index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        &session.index_path,
+        FullIndex::NotRequired,
+    )?;
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    let _ = index.refresh(&worktree, RefreshOptions { ignore_missing: true, ..RefreshOptions::default() })?;
+    let policy = WritePolicy::load(
+        session.repository,
+        session.environment,
+        OsStr::from_bytes(b""),
+        session.odb.notices(),
+    )?;
+    let lock = match Lock::acquire(&session.index_path, policy.lock_options()) {
+        Ok(lock) => lock,
+        Err(error) => {
+            session.flush_messages()?;
+            return Err(error);
+        }
+    };
+    policy.prepare(&mut index)?;
+    let options = UnpackOptions {
+        merge: true,
+        update: true,
+        preserve_ignored: !session.options.overwrite_ignore,
+        head_idx: 1,
+        kind: Merge::TwoWay,
+        ..UnpackOptions::default()
+    };
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.directory);
+    let shadow = crate::checkout::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let repository = shadow.as_ref().unwrap_or(session.repository);
+    if let Err(error) = unpack_trees(
+        repository,
+        session.environment,
+        session.odb,
+        &mut index,
+        &[head_tree, remote_tree],
+        &options,
+        &settings,
+    ) {
+        drop(lock);
+        session.flush_messages()?;
+        return match error {
+            Error::Unsupported(what) => Err(Error::Unsupported(what)),
+            _ => Ok(false),
+        };
+    }
+    policy.mark_worktree_updated();
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    index.write(lock, &policy, &worktree, session.odb.notices(), || {
+        Error::fatal("unable to write new index file")
+    })?;
+    Ok(true)
+}
+
+/// Applies a two-way tree update without checking content conflicts.
+fn update_two_way(session: &mut Session<'_, '_>, from_tree: Oid, to_tree: Oid) -> Result<()> {
+    let settings = IndexSettings::from_config(&session.repository.config)?;
+    let mut index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        &session.index_path,
+        FullIndex::NotRequired,
+    )?;
+    let policy = WritePolicy::load(
+        session.repository,
+        session.environment,
+        OsStr::from_bytes(b""),
+        session.odb.notices(),
+    )?;
+    let lock = Lock::acquire(&session.index_path, policy.lock_options())?;
+    policy.prepare(&mut index)?;
+    let options = UnpackOptions {
+        merge: true,
+        update: true,
+        preserve_ignored: !session.options.overwrite_ignore,
+        head_idx: 1,
+        kind: Merge::TwoWay,
+        ..UnpackOptions::default()
+    };
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.directory);
+    let shadow = crate::checkout::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let repository = shadow.as_ref().unwrap_or(session.repository);
+    if let Err(error) = unpack_trees(
+        repository,
+        session.environment,
+        session.odb,
+        &mut index,
+        &[from_tree, to_tree],
+        &options,
+        &settings,
+    ) {
+        session.flush_messages()?;
+        return match error {
+            Error::Unsupported(what) => Err(Error::Unsupported(what)),
+            _ => Err(Error::fatal("Unable to write new index file")),
+        };
+    }
+    policy.mark_worktree_updated();
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    index.write(lock, &policy, &worktree, session.odb.notices(), || {
+        Error::fatal("Unable to write new index file")
+    })?;
+    Ok(())
+}
+
+/// Upstream `try_merge_strategy` for the `octopus` strategy.
+fn octopus(
+    session: &mut Session<'_, '_>,
+    _common: &[Oid],
+    head: Oid,
+    head_tree: Oid,
+    remotes: &[Remote],
+) -> Result<StrategyResult> {
+    if remotes.len() < 2 {
+        session.write_err(b"error: Not handling anything other than two heads merge.\n")?;
+        return Ok(StrategyResult::Unhandled { ret: 2 });
+    }
+    let changed = index_changes(session, &head_tree)?;
+    if !changed.is_empty() {
+        let mut text = b"Error: Your local changes to the following files would be overwritten by merge\n".to_vec();
+        for path in &changed {
+            text.extend_from_slice(b"    ");
+            text.extend_from_slice(path);
+            text.push(b'\n');
+        }
+        session.write_out(&text)?;
+        return Ok(StrategyResult::Unhandled { ret: 2 });
+    }
+    let mut walk = Walk::new(session.odb, session.repository, session.environment, session.directory);
+    let mut mrc_commits: Vec<Oid> = vec![head];
+    let mut mrc: Option<Oid> = Some(head);
+    let mut mrt = head_tree;
+    let mut non_ff = false;
+    let mut octopus_failure = false;
+    for (remote_index, remote) in remotes.iter().enumerate() {
+        if octopus_failure {
+            session.write_out(b"Automated merge did not work.\nShould not be doing an octopus.\n")?;
+            return Ok(StrategyResult::Unhandled { ret: 2 });
+        }
+        let pretty = remote.name.clone();
+        let bases = walk.merge_bases_many(remote.commit, &mrc_commits)?;
+        if bases.contains(&remote.commit) {
+            let mut line = b"Already up to date with ".to_vec();
+            line.extend_from_slice(&pretty);
+            line.push(b'\n');
+            session.write_out(&line)?;
+            continue;
+        }
+        let Some(&base) = bases.first() else {
+            let mut line = b"fatal: Unable to find common commit with ".to_vec();
+            line.extend_from_slice(&pretty);
+            line.push(b'\n');
+            session.write_err(&line)?;
+            return Ok(StrategyResult::Unhandled { ret: 1 });
+        };
+        let base_tree = tree_of_commit(session, &base)?;
+        if !non_ff && mrc == Some(base) {
+            let mut line = b"Fast-forwarding to: ".to_vec();
+            line.extend_from_slice(&pretty);
+            line.push(b'\n');
+            session.write_out(&line)?;
+            let remote_tree = tree_of_commit(session, &remote.commit)?;
+            update_two_way(session, head_tree, remote_tree)?;
+            mrc_commits.push(remote.commit);
+            mrc = Some(remote.commit);
+            mrt = remote_tree;
+            let _ = (&mrt, &base_tree, &walk);
+            continue;
+        }
+        non_ff = true;
+        let mut line = b"Trying simple merge with ".to_vec();
+        line.extend_from_slice(&pretty);
+        line.push(b'\n');
+        session.write_out(&line)?;
+        let remote_tree = tree_of_commit(session, &remote.commit)?;
+        let mut options = strategy_options(session, None)?;
+        let ancestor = abbreviated_oid(session, &base);
+        let output = merge_ort::merge_nonrecursive(
+            session.repository,
+            session.environment,
+            session.odb,
+            &mut options,
+            base_tree,
+            mrt,
+            remote_tree,
+            &ancestor,
+            b"HEAD",
+            &pretty,
+        )?;
+        mrc_commits.push(remote.commit);
+        mrc = Some(remote.commit);
+        let Some(next_tree) = output.tree else {
+            session.write_err(b"fatal: merge program failed\n")?;
+            octopus_failure = true;
+            continue;
+        };
+        if !output.clean {
+            if remote_index + 1 == remotes.len() {
+                display_merge_messages(session, &output)?;
+                let labels = [ancestor, b"HEAD".to_vec(), pretty];
+                apply_result_tree(session, &head_tree, &output, &labels)?;
+                let unique: BTreeSet<Vec<u8>> =
+                    output.conflicted_files.iter().map(|c| c.path.clone()).collect();
+                return Ok(StrategyResult::Conflict { measure: unique.len() });
+            }
+            session.write_err(b"fatal: merge program failed\n")?;
+            session.write_out(b"Simple merge did not work, trying automatic merge.\n")?;
+            octopus_failure = true;
+            continue;
+        }
+        mrt = next_tree;
+    }
+    if octopus_failure {
+        return Ok(StrategyResult::Conflict { measure: 1 });
+    }
+    let final_tree = mrt;
+    update_two_way(session, head_tree, final_tree)?;
+    Ok(StrategyResult::Clean { tree: final_tree, conflicts: 0 })
+}
+
+/// Runs one named strategy.
+pub(crate) fn run(
+    session: &mut Session<'_, '_>,
+    name: &[u8],
+    common: &[Oid],
+    head: Oid,
+    head_tree: Oid,
+    remotes: &[Remote],
+) -> Result<StrategyResult> {
+    match name {
+        b"ort" | b"recursive" => {
+            if remotes.len() != 1 {
+                session.write_err(b"error: Not handling anything other than two heads merge.\n")?;
+                return Ok(StrategyResult::Unhandled { ret: 2 });
+            }
+            merge_two_head(session, common, head_tree, &remotes[0], None, false)
+        }
+        b"resolve" => {
+            if remotes.len() != 1 {
+                session.write_err(b"error: Not handling anything other than two heads merge.\n")?;
+                return Ok(StrategyResult::Unhandled { ret: 2 });
+            }
+            merge_two_head(session, common, head_tree, &remotes[0], Some(false), true)
+        }
+        b"ours" => Ok(StrategyResult::Clean { tree: head_tree, conflicts: 0 }),
+        b"octopus" => octopus(session, common, head, head_tree, remotes),
+        b"subtree" => Err(Error::unsupported("the subtree merge strategy")),
+        other => Err(Error::unsupported(format!(
+            "merge strategy {}",
+            String::from_utf8_lossy(other)
+        ))),
+    }
+}

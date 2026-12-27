@@ -73,6 +73,7 @@ pub mod log_tree;
 pub mod loose;
 pub mod mailinfo;
 pub mod merge_dir_rename;
+pub mod merge_cmd;
 pub mod merge_ort;
 pub mod mailmap;
 pub mod merge_strategies;
