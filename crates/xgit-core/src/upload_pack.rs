@@ -435,9 +435,6 @@ impl Service {
         if policy.promisor_advertise {
             return Err(Error::unsupported("promisor.advertise"));
         }
-        if policy.advertise_bundle_uris {
-            return Err(Error::unsupported("uploadpack.advertiseBundleURIs"));
-        }
         let hidden = HiddenRules::read(&repository.config)?;
         let namespace = Namespace::read(&environment)?;
         let hash = repository.format.hash;

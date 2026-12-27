@@ -407,7 +407,30 @@ fn object_info(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Resu
     flush(out)
 }
 
-fn bundle_uri(_service: &Service, args: &[Vec<u8>], _out: &mut dyn Write) -> Result<()> {
+pub(crate) fn bundle_uri_response(config: &crate::config::Config, out: &mut dyn Write) -> Result<()> {
+    let mut stderr = std::io::stderr().lock();
+    for entry in config.entries() {
+        if !entry.key.starts_with(b"bundle.") {
+            continue;
+        }
+        match entry.value.as_deref() {
+            Some(value) if !value.is_empty() => {
+                let mut line = entry.key.clone();
+                line.push(b'=');
+                line.extend_from_slice(value);
+                packet_line(out, &line)?;
+            }
+            _ => {
+                let _ = stderr.write_all(b"warning: config '");
+                let _ = stderr.write_all(&entry.key);
+                let _ = stderr.write_all(b"' has no value\n");
+            }
+        }
+    }
+    flush(out)
+}
+
+fn bundle_uri(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
     if let Some(arg) = args.first() {
         return Err(Error::fatal(message([
             &"bundle-uri: unexpected argument: '" as _,
@@ -415,7 +438,7 @@ fn bundle_uri(_service: &Service, args: &[Vec<u8>], _out: &mut dyn Write) -> Res
             &"'" as _,
         ])));
     }
-    Err(Error::unsupported("the bundle-uri protocol v2 command"))
+    bundle_uri_response(&service.repository.config, out)
 }
 
 fn parse_want_ref(

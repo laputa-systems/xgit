@@ -1216,6 +1216,143 @@ impl Transport {
         Ok(advertisement)
     }
 
+    /// Asks the server for its advertised bundle list when `transfer.bundleURI` is true.
+    /// Reports failures without stopping the clone, as upstream `transport_get_remote_bundle_uri`.
+    pub fn get_remote_bundle_uri(&mut self) -> Option<crate::clone::uri::BundleList> {
+        let enabled = self
+            .config
+            .get("transfer.bundleuri")
+            .and_then(|entry| entry.flag().ok())
+            .unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        let mut list = crate::clone::uri::BundleList::new();
+        list.base_uri = Some(self.url.clone());
+        let mut err = std::io::stderr().lock();
+        if self.is_http {
+            let mut session = take_http_session(&self.url)?;
+            let caps_lines = session.streaming.as_ref().map(|streaming| streaming.caps_lines.clone());
+            let Some(caps_lines) = caps_lines else {
+                replace_http_session(Some(session));
+                return None;
+            };
+            let caps = V2Caps { lines: caps_lines };
+            if !caps.supports(b"bundle-uri") {
+                replace_http_session(Some(session));
+                return None;
+            }
+            let hash = match caps.feature_value(b"object-format") {
+                Some(name) => match HashKind::from_name(name) {
+                    Some(kind) => kind,
+                    None => {
+                        let _ = err.write_all(b"error: unknown object format '");
+                        let _ = err.write_all(name);
+                        let _ = err.write_all(b"' specified by server\n");
+                        replace_http_session(Some(session));
+                        return None;
+                    }
+                },
+                None => HashKind::Sha1,
+            };
+            let mut request = Vec::new();
+            if caps.supports(b"agent") {
+                let _ = pktline::write(&mut request, format!("agent=git/{}\n", crate::COMPATIBLE_WITH).as_bytes());
+            }
+            if caps.feature_value(b"object-format").is_some() {
+                let _ = pktline::write(&mut request, format!("object-format={}\n", hash.name()).as_bytes());
+            }
+            let _ = pktline::write(&mut request, b"command=bundle-uri\n");
+            let _ = pktline::write_delim(&mut request);
+            let _ = pktline::write_flush(&mut request);
+            if session.helper.write_all(&request).and_then(|()| session.helper.flush()).is_err() {
+                return None;
+            }
+            let mut failed = false;
+            {
+                let mut reader = pktline::Reader::new(&mut session.helper, hash);
+                reader.die_on_err = true;
+                let mut line_nr = 1u32;
+                let outcome = (|| -> Result<()> {
+                    loop {
+                        match reader.read()? {
+                            pktline::ReadStatus::Normal(line) => {
+                                line_nr += 1;
+                                if !failed
+                                    && crate::clone::uri::parse_line(&mut list, &line, &mut err).is_err()
+                                {
+                                    let _ = err.write_all(b"error: error on bundle-uri response line ");
+                                    let _ = err.write_all(line_nr.to_string().as_bytes());
+                                    let _ = err.write_all(b": ");
+                                    let _ = err.write_all(&line);
+                                    let _ = err.write_all(b"\n");
+                                    failed = true;
+                                }
+                            }
+                            pktline::ReadStatus::Flush => break,
+                            _ => {
+                                let _ = err.write_all(b"error: expected flush after bundle-uri listing\n");
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !failed {
+                        match reader.read()? {
+                            pktline::ReadStatus::ResponseEnd => {}
+                            _ => {
+                                let _ = err
+                                    .write_all(b"error: expected response end packet after ref listing\n");
+                                failed = true;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if outcome.is_err() {
+                    failed = true;
+                }
+            }
+            if failed {
+                let _ = err.write_all(b"error: could not retrieve server-advertised bundle-uri list\n");
+                return None;
+            }
+            replace_http_session(Some(session));
+            return Some(list);
+        }
+        let response = match self.connection.as_ref() {
+            Some(Connection::Local(service)) => {
+                let advertise = service
+                    .repository
+                    .config
+                    .get("uploadpack.advertisebundleuris")
+                    .and_then(|entry| entry.flag().ok())
+                    .unwrap_or(false);
+                if self.version != ProtocolVersion::V2 || !advertise {
+                    return None;
+                }
+                let mut response = Vec::new();
+                crate::serve::bundle_uri_response(&service.repository.config, &mut response).ok()?;
+                response
+            }
+            _ => return None,
+        };
+        let mut cursor = std::io::Cursor::new(response);
+        let mut reader = pktline::Reader::new(&mut cursor, self.hash);
+        loop {
+            match reader.read().ok()? {
+                pktline::ReadStatus::Normal(line) => {
+                    if crate::clone::uri::parse_line(&mut list, &line, &mut err).is_err() {
+                        return None;
+                    }
+                }
+                pktline::ReadStatus::Flush => break,
+                _ => return None,
+            }
+        }
+        Some(list)
+    }
+
     /// Upstream `transport_disconnect`: sends the final flush, waits for the child and
     /// reports whether disconnecting failed.
     pub fn disconnect(&mut self) -> bool {
