@@ -562,6 +562,7 @@ crates/xgit-core/src/trailer/lists.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/tests.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/commit/notes.rs	git	sequencer.c	GPL-2.0-only
 crates/xgit-cli/src/commands/add.rs	git	builtin/add.c	GPL-2.0-only
+crates/xgit-cli/src/commands/stage.rs	git	builtin/add.c	GPL-2.0-only
 crates/xgit-core/src/add.rs	git	builtin/add.c read-cache.c dir.c pathspec.c	GPL-2.0-only
 crates/xgit-core/src/add/stage.rs	git	read-cache.c builtin/add.c	GPL-2.0-only
 crates/xgit-core/src/interactive.rs	git	add-interactive.c add-patch.c	GPL-2.0-only
