@@ -9,7 +9,7 @@ mod refs;
 mod setup;
 mod urls;
 
-pub mod uri;
+pub(crate) mod uri;
 
 /// Upstream `git_url_basename` in `dir.c`: the default directory name of a repository URL.
 pub fn url_basename(repo: &[u8], is_bundle: bool, is_bare: bool) -> Result<Vec<u8>> {

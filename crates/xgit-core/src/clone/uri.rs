@@ -696,3 +696,57 @@ pub fn fetch_bundle_list(
     cleanup(&mut ctx);
     outcome
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(list: &mut BundleList, line: &[u8]) -> Result<()> {
+        let mut err = Vec::new();
+        parse_line(list, line, &mut err)
+    }
+
+    #[test]
+    fn protocol_lines_update_a_list() {
+        let mut list = BundleList::new();
+        list.base_uri = Some(b"https://example.com/repo.git".to_vec());
+        parse(&mut list, b"bundle.version=1").unwrap();
+        parse(&mut list, b"bundle.mode=any").unwrap();
+        parse(&mut list, b"bundle.heuristic=creationToken").unwrap();
+        parse(&mut list, b"bundle.one.uri=bundles/one.bundle").unwrap();
+        parse(&mut list, b"bundle.one.creationToken=7").unwrap();
+        parse(&mut list, b"bundle.unknown.hint=ignored").unwrap();
+        assert_eq!(list.mode, Mode::Any);
+        assert_eq!(list.heuristic, Heuristic::CreationToken);
+        assert_eq!(list.bundles.len(), 2);
+        assert_eq!(
+            list.bundles[0].uri.as_deref(),
+            Some(&b"https://example.com/repo.git/bundles/one.bundle"[..])
+        );
+        assert_eq!(list.bundles[0].creation_token, 7);
+        assert_eq!(list.bundles[1].id, b"unknown");
+        assert_eq!(list.bundles[1].uri, None);
+    }
+
+    #[test]
+    fn malformed_protocol_lines_are_refused() {
+        let mut list = BundleList::new();
+        list.base_uri = Some(b"https://example.com/".to_vec());
+        assert!(parse(&mut list, b"").is_err());
+        assert!(parse(&mut list, b"noequals").is_err());
+        assert!(parse(&mut list, b"=value").is_err());
+        assert!(parse(&mut list, b"key=").is_err());
+        assert!(parse(&mut list, b"bundle.version=2").is_err());
+        assert!(parse(&mut list, b"bundle.mode=some").is_err());
+        assert!(parse(&mut list, b"bundle.one.uri=a").is_ok());
+        assert!(parse(&mut list, b"bundle.one.uri=b").is_err());
+        assert!(parse(&mut list, b"bundle.two.uri").is_err());
+    }
+
+    #[test]
+    fn file_paths_drop_the_last_component() {
+        assert_eq!(strip_file_from_path(b"file:///a/b/list"), b"file:///a/b/");
+        assert_eq!(strip_file_from_path(b"https://host"), b"https://");
+        assert_eq!(strip_file_from_path(b"no-slash"), Vec::<u8>::new());
+    }
+}

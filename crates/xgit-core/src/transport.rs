@@ -1218,7 +1218,7 @@ impl Transport {
 
     /// Asks the server for its advertised bundle list when `transfer.bundleURI` is true.
     /// Reports failures without stopping the clone, as upstream `transport_get_remote_bundle_uri`.
-    pub fn get_remote_bundle_uri(&mut self) -> Option<crate::clone::uri::BundleList> {
+    pub(crate) fn get_remote_bundle_uri(&mut self) -> Option<crate::clone::uri::BundleList> {
         let enabled = self
             .config
             .get("transfer.bundleuri")
