@@ -8,13 +8,15 @@ use std::path::Path;
 
 use xgit_core::attributes::{Attributes, Sources};
 use xgit_core::convert::{CheckoutMetadata, Converter};
+use xgit_core::ctype;
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
+use xgit_core::fetch_pack;
 use xgit_core::mailmap::Mailmap;
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{Answer, Named, ObjectNames, Options};
 use xgit_core::odb::{Info, Object, Odb, Order, ReadError, ReadResult, Storage};
-use xgit_core::oid::Oid;
+use xgit_core::oid::{HashKind, Oid};
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
 use xgit_core::tree::{self, Mode};
@@ -369,6 +371,50 @@ struct Batch {
 }
 
 const DEFAULT_FORMAT: &[u8] = b"%(objectname) %(objecttype) %(objectsize)";
+const MAX_REMOTE_OBJECTS: usize = 10_000;
+const MAX_REMOTE_URL: usize = 8 * 1024;
+
+/// Splits a command line the way upstream `split_cmdline` does.
+fn split_cmdline(line: &[u8]) -> std::result::Result<Vec<Vec<u8>>, &'static str> {
+    let mut buffer = line.to_vec();
+    buffer.push(0);
+    let mut words = vec![Vec::new()];
+    let mut quoted: Option<u8> = None;
+    let mut src = 0usize;
+    while buffer[src] != 0 {
+        let c = buffer[src];
+        if quoted.is_none() && ctype::is_space(c) {
+            words.push(Vec::new());
+            src += 1;
+            while buffer[src] != 0 && ctype::is_space(buffer[src]) {
+                src += 1;
+            }
+        } else if quoted.is_none() && (c == b'\'' || c == b'"') {
+            quoted = Some(c);
+            src += 1;
+        } else if Some(c) == quoted {
+            quoted = None;
+            src += 1;
+        } else {
+            let mut byte = c;
+            if byte == b'\\' && quoted != Some(b'\'') {
+                src += 1;
+                byte = buffer[src];
+                if byte == 0 {
+                    return Err("cmdline ends with \\");
+                }
+            }
+            if let Some(word) = words.last_mut() {
+                word.push(byte);
+            }
+            src += 1;
+        }
+    }
+    if quoted.is_some() {
+        return Err("unclosed quote");
+    }
+    Ok(words)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Atom {
@@ -441,18 +487,37 @@ impl Format {
         for piece in &self.0 {
             match piece {
                 Piece::Text(text) => out.extend_from_slice(text),
-                Piece::Atom(Atom::Rest) => out.extend_from_slice(row.rest.unwrap_or_default()),
-                Piece::Atom(Atom::Type) => out.extend(row.info.iter().flat_map(|info| info.kind.name().bytes())),
-                Piece::Atom(Atom::Name) => out.extend(row.oid.to_string().bytes()),
-                Piece::Atom(Atom::Size) => out.extend(row.info.map_or(0, |info| info.size).to_string().bytes()),
-                Piece::Atom(Atom::DiskSize) => {
-                    out.extend(row.storage.map_or(0, |storage| storage.size).to_string().bytes());
+                Piece::Atom(atom) => {
+                    if let Some(remote) = row.remote {
+                        match atom {
+                            Atom::Name => out.extend(row.oid.to_string().bytes()),
+                            Atom::Type if remote.allowed_kind => {
+                                if let Some(kind) = remote.kind {
+                                    out.extend(kind.name().bytes());
+                                }
+                            }
+                            Atom::Size if remote.allowed_size => {
+                                out.extend(remote.size.to_string().bytes());
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    match atom {
+                        Atom::Rest => out.extend_from_slice(row.rest.unwrap_or_default()),
+                        Atom::Type => out.extend(row.info.iter().flat_map(|info| info.kind.name().bytes())),
+                        Atom::Name => out.extend(row.oid.to_string().bytes()),
+                        Atom::Size => out.extend(row.info.map_or(0, |info| info.size).to_string().bytes()),
+                        Atom::DiskSize => {
+                            out.extend(row.storage.map_or(0, |storage| storage.size).to_string().bytes());
+                        }
+                        Atom::DeltaBase => {
+                            let base = row.storage.and_then(|storage| storage.delta_base);
+                            out.extend(base.unwrap_or_else(|| Oid::null(row.oid.kind())).to_string().bytes());
+                        }
+                        Atom::Mode => out.extend(row.mode.iter().flat_map(|mode| mode.to_string().into_bytes())),
+                    }
                 }
-                Piece::Atom(Atom::DeltaBase) => {
-                    let base = row.storage.and_then(|storage| storage.delta_base);
-                    out.extend(base.unwrap_or_else(|| Oid::null(row.oid.kind())).to_string().bytes());
-                }
-                Piece::Atom(Atom::Mode) => out.extend(row.mode.iter().flat_map(|mode| mode.to_string().into_bytes())),
             }
         }
         out
@@ -466,6 +531,15 @@ struct Row<'a> {
     rest: Option<&'a [u8]>,
     info: Option<Info>,
     storage: Option<Storage>,
+    remote: Option<RemoteRow>,
+}
+
+#[derive(Clone, Copy)]
+struct RemoteRow {
+    allowed_size: bool,
+    allowed_kind: bool,
+    size: u64,
+    kind: Option<ObjectKind>,
 }
 
 /// One line of `--batch-command`.
@@ -473,6 +547,7 @@ enum Command {
     Contents(Vec<u8>),
     Info(Vec<u8>),
     Mailmap(Vec<u8>),
+    RemoteObjectInfo(Vec<u8>),
     Flush,
 }
 
@@ -496,7 +571,7 @@ impl Command {
             "contents" => Ok(Self::Contents(argument)),
             "info" => Ok(Self::Info(argument)),
             "mailmap" => Ok(Self::Mailmap(argument)),
-            _ => Err(Error::unsupported("remote-object-info, which needs a transport")),
+            _ => Ok(Self::RemoteObjectInfo(argument)),
         }
     }
 }
@@ -777,7 +852,7 @@ impl Session<'_> {
             self.odb.notices().warning(text);
         }
         for oid in self.odb.objects(batch.order)? {
-            let row = Row { oid, mode: None, rest: None, info: None, storage: None };
+            let row = Row { oid, mode: None, rest: None, info: None, storage: None, remote: None };
             self.batch_object(batch, None, row, batch.input == Input::Contents)?;
         }
         Ok(())
@@ -818,8 +893,87 @@ impl Session<'_> {
                 self.mailmap = None;
                 Ok(())
             }
+            Command::RemoteObjectInfo(line) => self.remote_object_info(batch, line),
             Command::Flush => Ok(()),
         }
+    }
+
+    fn remote_object_info(&mut self, batch: &Batch, line: &[u8]) -> Result<()> {
+        let max_hex = HashKind::Sha256.hex_len();
+        if line.len() >= MAX_REMOTE_URL + MAX_REMOTE_OBJECTS * (max_hex + 1) {
+            return Err(Error::fatal("remote-object-info command too long"));
+        }
+        let args = split_cmdline(line).map_err(|reason| {
+            Error::Fatal(message([
+                &"remote-object-info: failed to parse command line: " as _,
+                &reason.as_bytes() as _,
+            ]))
+        })?;
+        if args.len().saturating_sub(1) > MAX_REMOTE_OBJECTS {
+            return Err(Error::fatal(format!(
+                "remote-object-info supports at most {MAX_REMOTE_OBJECTS} objects"
+            )));
+        }
+        let remote = args.first().map_or(&[][..], Vec::as_slice);
+        let hash = self.repository.format.hash;
+        let hex_len = hash.hex_len();
+        let mut oids = Vec::new();
+        for argument in args.iter().skip(1) {
+            let Some(oid) = Oid::from_hex(hash, argument) else {
+                if argument.len() < hex_len
+                    && argument.len() >= 4
+                    && argument.iter().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err(Error::fatal(format!(
+                        "remote-object-info does not support short oids, {hex_len} characters required"
+                    )));
+                }
+                return Err(Error::Fatal(message([
+                    &"not a valid object name '" as _,
+                    argument as _,
+                    &"'" as _,
+                ])));
+            };
+            oids.push(oid);
+        }
+        if oids.is_empty() {
+            return Err(Error::fatal("remote-object-info requires objects"));
+        }
+        let wants_size = batch.format.uses(&[Atom::Size]);
+        let wants_type = batch.format.uses(&[Atom::Type]);
+        let results = fetch_pack::fetch_object_info(
+            self.environment,
+            &self.repository.config,
+            self.repository,
+            remote,
+            &oids,
+            wants_size,
+            wants_type,
+        )?;
+        let allowed_size = results.sizes.is_some();
+        let allowed_kind = results.types.is_some();
+        for (index, oid) in oids.iter().enumerate() {
+            if results.unrecognized[index] {
+                let hex = oid.to_string();
+                self.status(batch, hex.as_bytes(), "missing")?;
+                continue;
+            }
+            let remote = RemoteRow {
+                allowed_size,
+                allowed_kind,
+                size: results.sizes.as_ref().map_or(0, |sizes| sizes[index]),
+                kind: results.types.as_ref().map(|types| types[index]),
+            };
+            let row = Row { oid: *oid, mode: None, rest: None, info: None, storage: None, remote: Some(remote) };
+            self.print_notices();
+            let mut output = batch.format.expand(&row);
+            output.push(batch.output_end);
+            self.write(&output)?;
+            if !batch.buffered {
+                self.flush()?;
+            }
+        }
+        Ok(())
     }
 
     fn batch_name(&mut self, batch: &Batch, name: &[u8], rest: Option<&[u8]>, contents: bool) -> Result<()> {
@@ -833,7 +987,7 @@ impl Session<'_> {
         };
         match answer {
             Answer::Found(named) => {
-                let row = Row { oid: named.oid, mode: named.mode, rest, info: None, storage: None };
+                let row = Row { oid: named.oid, mode: named.mode, rest, info: None, storage: None, remote: None };
                 self.batch_object(batch, Some(name), row, contents)
             }
             Answer::Missing => self.status(batch, name, "missing"),
