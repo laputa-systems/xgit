@@ -16,7 +16,7 @@ use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, RefUpdate, SymbolicPolicy};
 use crate::revwalk::Walk;
 use crate::tree::{self, Mode};
-use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees};
+use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees, unpack_trees_porcelain};
 use crate::{Error, Result};
 
 use super::message::Remote;
@@ -205,44 +205,30 @@ fn dirty_worktree_paths(
         }
     }
     for path in changed {
-        let head_mode = head_entries.get(path).map(|(mode, _)| *mode);
-        let result_mode = result_entries.get(path).map(|(mode, _)| *mode);
-        match index_by_path.get(path.as_slice()) {
-            Some(entry) => {
-                if entry.mode == Mode::GITLINK {
-                    continue;
-                }
-                match worktree.lstat(path) {
-                    Ok(meta) if !meta.is_dir() => {
-                        let mode = worktree.mode(Some(entry), &meta);
-                        let oid = worktree.hash_file(index, path, &meta, Storage::HashOnly)?;
-                        if mode != entry.mode || oid != entry.oid {
-                            dirty.push(path.clone());
-                        }
-                    }
-                    Ok(_) => dirty.push(path.clone()),
-                    Err(error) if crate::index::is_missing(&error) => {
-                        if entry.mode != Mode::GITLINK {
-                            // Deleted in the worktree while the merge wants to change it.
-                            dirty.push(path.clone());
-                        }
-                    }
-                    Err(error) => {
-                        return Err(Error::io(
-                            "unable to stat",
-                            std::path::Path::new(OsStr::from_bytes(path)),
-                            &error,
-                        ));
-                    }
+        let Some(entry) = index_by_path.get(path.as_slice()) else { continue };
+        if entry.mode == Mode::GITLINK {
+            continue;
+        }
+        match worktree.lstat(path) {
+            Ok(meta) if !meta.is_dir() => {
+                let mode = worktree.mode(Some(entry), &meta);
+                let oid = worktree.hash_file(index, path, &meta, Storage::HashOnly)?;
+                if mode != entry.mode || oid != entry.oid {
+                    dirty.push(path.clone());
                 }
             }
-            None => match worktree.lstat(path) {
-                Ok(meta)
-                    if meta.is_dir()
-                        && (head_mode == Some(Mode::GITLINK) || result_mode == Some(Mode::GITLINK)) => {}
-                Ok(_) => dirty.push(path.clone()),
-                Err(_) => {}
-            },
+            Ok(_) => dirty.push(path.clone()),
+            Err(error) if crate::index::is_missing(&error) => {
+                // Deleted in the worktree while the merge wants to change it.
+                dirty.push(path.clone());
+            }
+            Err(error) => {
+                return Err(Error::io(
+                    "unable to stat",
+                    std::path::Path::new(OsStr::from_bytes(path)),
+                    &error,
+                ));
+            }
         }
     }
     Ok(dirty)
@@ -340,7 +326,7 @@ fn apply_result_tree(
     let directory = session.repository.work_tree.as_deref().unwrap_or(session.directory);
     let shadow = crate::checkout::without_submodule_recurse(session.repository, session.environment, directory)?;
     let repository = shadow.as_ref().unwrap_or(session.repository);
-    if let Err(error) = unpack_trees(
+    if let Err(error) = unpack_trees_porcelain(
         repository,
         session.environment,
         session.odb,
@@ -348,10 +334,12 @@ fn apply_result_tree(
         &[*head_tree, result_tree],
         &options,
         &settings,
+        b"merge",
     ) {
         session.flush_messages()?;
         return match error {
             Error::Unsupported(what) => Err(Error::Unsupported(what)),
+            Error::Status(128) => Err(Error::Status(128)),
             _ => Err(Error::fatal("unable to write new index file")),
         };
     }
@@ -395,6 +383,53 @@ fn display_merge_messages(session: &mut Session<'_, '_>, output: &merge_ort::Mer
     Ok(())
 }
 
+fn merge_base_tree(
+    session: &Session<'_, '_>,
+    options: &mut MergeOptions,
+    bases: &[Oid],
+    call_depth: usize,
+) -> Result<Oid> {
+    match bases.len() {
+        0 => session.empty_tree(),
+        1 => tree_of_commit(session, &bases[0]),
+        2 => {
+            let inner = merge_ort::merge_bases(
+                session.repository,
+                session.environment,
+                session.directory,
+                session.odb,
+                bases[0],
+                bases[1],
+            )?;
+            let (inner_tree, inner_ancestor) = match inner.len() {
+                0 => (session.empty_tree()?, b"empty tree".to_vec()),
+                1 => (tree_of_commit(session, &inner[0])?, abbreviated_oid(session, &inner[0])),
+                _ => (
+                    merge_base_tree(session, options, &inner, call_depth + 1)?,
+                    b"merged common ancestors".to_vec(),
+                ),
+            };
+            let left_tree = tree_of_commit(session, &bases[0])?;
+            let right_tree = tree_of_commit(session, &bases[1])?;
+            let output = merge_ort::merge_nonrecursive_depth(
+                session.repository,
+                session.environment,
+                session.odb,
+                options,
+                inner_tree,
+                left_tree,
+                right_tree,
+                &inner_ancestor,
+                b"Temporary merge branch 1",
+                b"Temporary merge branch 2",
+                call_depth,
+            )?;
+            output.tree.ok_or_else(|| Error::fatal("failure to merge"))
+        }
+        _ => Err(Error::unsupported("recursive merge with more than two merge bases")),
+    }
+}
+
 /// The ort or recursive strategy for one remote head.
 fn merge_two_head(
     session: &mut Session<'_, '_>,
@@ -410,6 +445,7 @@ fn merge_two_head(
         return Ok(StrategyResult::Unhandled { ret: 2 });
     }
     let remote_tree = tree_of_commit(session, &remote.commit)?;
+    let mut options = strategy_options(session, detect_renames)?;
     let (base_tree, ancestor) = match common.len() {
         0 => (session.empty_tree()?, b"empty tree".to_vec()),
         1 => (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0])),
@@ -417,11 +453,13 @@ fn merge_two_head(
             if only_first_base {
                 (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0]))
             } else {
-                return Err(Error::unsupported("merge with multiple merge bases"));
+                (
+                    merge_base_tree(session, &mut options, common, 1)?,
+                    b"merged common ancestors".to_vec(),
+                )
             }
         }
     };
-    let mut options = strategy_options(session, detect_renames)?;
     let output = match merge_ort::merge_nonrecursive(
         session.repository,
         session.environment,
@@ -456,9 +494,13 @@ fn merge_two_head(
         print_local_changes(session, &dirty)?;
         return Ok(StrategyResult::Unhandled { ret: 2 });
     }
-    display_merge_messages(session, &output)?;
     let labels = [ancestor, b"HEAD".to_vec(), remote.name.clone()];
-    apply_result_tree(session, &head_tree, &output, &labels)?;
+    match apply_result_tree(session, &head_tree, &output, &labels) {
+        Ok(()) => {}
+        Err(Error::Status(128)) => return Ok(StrategyResult::Unhandled { ret: 2 }),
+        Err(error) => return Err(error),
+    }
+    display_merge_messages(session, &output)?;
     let unique: BTreeSet<Vec<u8>> = output.conflicted_files.iter().map(|c| c.path.clone()).collect();
     let conflicts = unique.len();
     if output.clean {
@@ -511,7 +553,7 @@ pub(crate) fn checkout_fast_forward(
     let directory = session.repository.work_tree.as_deref().unwrap_or(session.directory);
     let shadow = crate::checkout::without_submodule_recurse(session.repository, session.environment, directory)?;
     let repository = shadow.as_ref().unwrap_or(session.repository);
-    if let Err(error) = unpack_trees(
+    if let Err(error) = unpack_trees_porcelain(
         repository,
         session.environment,
         session.odb,
@@ -519,6 +561,7 @@ pub(crate) fn checkout_fast_forward(
         &[head_tree, remote_tree],
         &options,
         &settings,
+        b"merge",
     ) {
         drop(lock);
         session.flush_messages()?;

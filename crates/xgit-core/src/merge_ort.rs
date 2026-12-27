@@ -230,13 +230,17 @@ pub(crate) fn load_settings(config: &Config, options: &Options, odb: &Odb) -> Re
         detect_renames = value;
     }
     let mut directory_renames = DirectoryRenames::Conflict;
-    if let Some(entry) = config.get("merge.directoryrenames")
-        && let Some(value) = entry.value.as_deref()
-    {
-        if let Some(flag) = crate::config::parse_bool(value) {
-            directory_renames = if flag { DirectoryRenames::True } else { DirectoryRenames::None };
-        } else if value.eq_ignore_ascii_case(b"conflict") {
-            directory_renames = DirectoryRenames::Conflict;
+    if let Some(entry) = config.get("merge.directoryrenames") {
+        match entry.value.as_deref() {
+            None => directory_renames = DirectoryRenames::True,
+            Some(value) => {
+                if let Some(flag) = crate::config::parse_bool(value) {
+                    directory_renames =
+                        if flag { DirectoryRenames::True } else { DirectoryRenames::None };
+                } else if value.eq_ignore_ascii_case(b"conflict") {
+                    directory_renames = DirectoryRenames::Conflict;
+                }
+            }
         }
     }
     if let Some(value) = options.directory_renames {
@@ -326,6 +330,36 @@ pub fn merge_nonrecursive(
     branch1: &[u8],
     branch2: &[u8],
 ) -> Result<MergeOutput> {
+    merge_nonrecursive_depth(
+        repository,
+        environment,
+        odb,
+        options,
+        base_tree,
+        head_tree,
+        next_tree,
+        ancestor,
+        branch1,
+        branch2,
+        0,
+    )
+}
+
+/// `merge_incore_nonrecursive` at a recursion depth when building a virtual merge base.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_nonrecursive_depth(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    options: &mut Options,
+    base_tree: Oid,
+    head_tree: Oid,
+    next_tree: Oid,
+    ancestor: &[u8],
+    branch1: &[u8],
+    branch2: &[u8],
+    call_depth: usize,
+) -> Result<MergeOutput> {
     let settings = load_settings(&repository.config, options, odb)?;
     if settings.renormalize {
         return Err(Error::unsupported("merge.renormalize"));
@@ -345,7 +379,7 @@ pub fn merge_nonrecursive(
         branch1.to_vec(),
         branch2.to_vec(),
         ancestor.to_vec(),
-        0,
+        call_depth,
     )?;
     Ok(MergeOutput {
         clean: outcome.clean,

@@ -85,7 +85,7 @@ struct PathInfo {
     match_mask: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FlatEntry {
     mode: u16,
     oid: Oid,
@@ -151,6 +151,105 @@ impl<'a> Runner<'a> {
     ) -> Self {
         Self { odb, writer, attributes, settings, repository }
     }
+}
+
+fn read_tree_level(odb: &Odb, tree_oid: Option<Oid>) -> Result<BTreeMap<Vec<u8>, FlatEntry>> {
+    let mut out = BTreeMap::new();
+    let Some(tree_oid) = tree_oid else { return Ok(out) };
+    let Some(object) = odb.read(&tree_oid)? else {
+        return Err(Error::fatal(format!("unable to read tree ({tree_oid})")));
+    };
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::fatal(format!("unable to read tree ({tree_oid})")));
+    }
+    for entry in tree::entries(&object.data, tree_oid.kind()) {
+        let entry = entry?;
+        out.insert(entry.name.to_vec(), FlatEntry { mode: entry.mode.bits(), oid: entry.oid });
+    }
+    Ok(out)
+}
+
+fn count_tree_level(
+    odb: &Odb,
+    base_oid: Option<Oid>,
+    side0_oid: Option<Oid>,
+    side1_oid: Option<Oid>,
+    dir_rename_mask: u8,
+) -> Result<usize> {
+    let maps = [
+        read_tree_level(odb, base_oid)?,
+        read_tree_level(odb, side0_oid)?,
+        read_tree_level(odb, side1_oid)?,
+    ];
+    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for map in &maps {
+        names.extend(map.keys().cloned());
+    }
+    let mut effective_mask = dir_rename_mask;
+    if effective_mask == 2 || effective_mask == 4 {
+        for name in &names {
+            let mut filemask = 0u8;
+            for (index, map) in maps.iter().enumerate() {
+                if map.get(name).is_some_and(|entry| !is_dir(entry.mode)) {
+                    filemask |= 1 << index;
+                }
+            }
+            if filemask != 0 && filemask == dir_rename_mask {
+                effective_mask = 7;
+                break;
+            }
+        }
+    }
+    let mut count = 0usize;
+    for name in names {
+        let mut mask = 0u8;
+        let mut dirmask = 0u8;
+        for (index, map) in maps.iter().enumerate() {
+            if let Some(entry) = map.get(&name) {
+                mask |= 1 << index;
+                if is_dir(entry.mode) {
+                    dirmask |= 1 << index;
+                }
+            }
+        }
+        let filemask = mask & !dirmask;
+        count += 1;
+        if dirmask == 0 {
+            continue;
+        }
+        let base = maps[0].get(&name);
+        let side0 = maps[1].get(&name);
+        let side1 = maps[2].get(&name);
+        let side0_matches_base = base.is_some() && side0.is_some() && base == side0;
+        let side1_matches_base = base.is_some() && side1.is_some() && base == side1;
+        let mut child_mask = effective_mask;
+        if child_mask != 7 && (dirmask == 3 || dirmask == 5) {
+            child_mask = dirmask & !1;
+        }
+        let side = if filemask == 0 && (dirmask == 2 || dirmask == 4) {
+            dirmask / 2
+        } else if side0_matches_base {
+            2
+        } else if side1_matches_base {
+            1
+        } else {
+            0
+        };
+        if child_mask != 7 && side != 0 {
+            continue;
+        }
+        let child = |entry: Option<&FlatEntry>| {
+            entry.filter(|entry| is_dir(entry.mode)).map(|entry| entry.oid)
+        };
+        count += count_tree_level(
+            odb,
+            child(base),
+            child(side0),
+            child(side1),
+            child_mask,
+        )?;
+    }
+    Ok(count)
 }
 
 fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>) -> Result<()> {
@@ -398,6 +497,57 @@ impl<'a> MergeState<'a> {
 }
 
 impl<'a> MergeState<'a> {
+    fn relevant_sources(&self, side: usize) -> BTreeSet<Vec<u8>> {
+        let mut relevant = BTreeSet::new();
+        let entry_at = |map: &BTreeMap<Vec<u8>, FlatEntry>, path: &[u8]| -> Option<(u16, Oid)> {
+            map.get(path).map(|entry| (entry.mode, entry.oid))
+        };
+        for (path, base) in &self.base_tree {
+            if is_dir(base.mode) {
+                continue;
+            }
+            if self.side_trees[side].get(path).is_some_and(|entry| !is_dir(entry.mode)) {
+                continue;
+            }
+            let base_spec = Some((base.mode, base.oid));
+            let side0 = entry_at(&self.side_trees[0], path);
+            let side1 = entry_at(&self.side_trees[1], path);
+            let side0_matches_base = side0.is_some() && side0 == base_spec;
+            let side1_matches_base = side1.is_some() && side1 == base_spec;
+            let sides_match = side0.is_some() && side0 == side1;
+            let match_mask = if side0_matches_base {
+                if side1_matches_base { 7 } else { 3 }
+            } else if side1_matches_base {
+                5
+            } else if sides_match {
+                6
+            } else {
+                0
+            };
+            let mut filemask = 1u8;
+            if self.side_trees[0].get(path).is_some_and(|entry| !is_dir(entry.mode)) {
+                filemask |= 2;
+            }
+            if self.side_trees[1].get(path).is_some_and(|entry| !is_dir(entry.mode)) {
+                filemask |= 4;
+            }
+            let content_relevant = match_mask & filemask == 0;
+            let mut ancestor = parent_dir(path);
+            let mut location_relevant = false;
+            while !ancestor.is_empty() {
+                if self.dirs_removed[side].get(&ancestor) == Some(&RELEVANT_FOR_SELF) {
+                    location_relevant = true;
+                    break;
+                }
+                ancestor = parent_dir(&ancestor);
+            }
+            if content_relevant || location_relevant {
+                relevant.insert(path.clone());
+            }
+        }
+        relevant
+    }
+
     fn detect_regular_renames(&mut self, side: usize) -> Result<()> {
         let mut options = DiffOptions {
             recursive: true,
@@ -416,6 +566,26 @@ impl<'a> MergeState<'a> {
             output_format: diff::DIFF_FORMAT_NO_OUTPUT,
             ..DiffOptions::default()
         };
+        let relevant = self.relevant_sources(side);
+        if relevant.is_empty() {
+            options.detect_rename = 0;
+            let mut pairs = Vec::new();
+            diff::diff_trees(
+                self.odb,
+                &mut pairs,
+                Some(self.base_tree_oid),
+                Some(self.side_tree_oids[side]),
+                b"",
+                &mut options,
+                DEFAULT_MAX_TREE_DEPTH,
+            )?;
+            self.pairs[side] = pairs
+                .into_iter()
+                .filter(|pair| pair.status == diff::STATUS_ADDED)
+                .collect();
+            self.dir_rename_count[side] = BTreeMap::new();
+            return Ok(());
+        }
         let mut pairs = Vec::new();
         diff::diff_trees(
             self.odb,
@@ -616,7 +786,7 @@ impl<'a> MergeState<'a> {
         let Some(mut ci) = self.paths.remove(&old_path) else { return };
         let mut parent_name;
         let mut dirs_to_insert: Vec<Vec<u8>> = Vec::new();
-        let mut cur_path = new_path;
+        let mut cur_path = new_path.clone();
         loop {
             let Some(at) = cur_path.iter().rposition(|&byte| byte == b'/') else {
                 parent_name = Vec::new();
@@ -672,7 +842,7 @@ impl<'a> MergeState<'a> {
         let branch_with_dir_rename = if ci.filemask == 2 { branch2.clone() } else { branch1.clone() };
         ci.merged.directory_name = parent_name;
         ci.merged.basename_offset = basename_offset_for(&ci.merged.directory_name);
-        if let Some(existing) = self.paths.remove(&cur_path) {
+        if let Some(existing) = self.paths.remove(&new_path) {
             let mut combined = existing;
             combined.filemask |= ci.filemask;
             if combined.dirmask != 0 {
@@ -696,7 +866,7 @@ impl<'a> MergeState<'a> {
                     &" inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &"; moving it to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             } else {
@@ -710,13 +880,13 @@ impl<'a> MergeState<'a> {
                     &", inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &"; moving it to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             };
             self.path_msg(
                 "Path updated due to directory rename",
-                &[&cur_path, &old_path],
+                &[&new_path, &old_path],
                 text,
             );
         } else {
@@ -730,7 +900,7 @@ impl<'a> MergeState<'a> {
                     &" inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &", suggesting it should perhaps be moved to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             } else {
@@ -744,18 +914,18 @@ impl<'a> MergeState<'a> {
                     &", inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &", suggesting it should perhaps be moved to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             };
             self.path_msg(
                 "CONFLICT (directory rename suggested)",
-                &[&cur_path, &old_path],
+                &[&new_path, &old_path],
                 text,
             );
         }
-        self.paths.insert(cur_path.clone(), ci);
-        pair.two.path = cur_path;
+        self.paths.insert(new_path.clone(), ci);
+        pair.two.path = new_path;
     }
 
     fn collect_renames(
@@ -1732,18 +1902,53 @@ impl<'a> Runner<'a> {
         ancestor: Vec<u8>,
         call_depth: usize,
     ) -> Result<CoreOutcome> {
+        let repo_id = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
         let mut state = MergeState::new(
             self,
             base_tree,
             [side1_tree, side2_tree],
-            branch1,
-            branch2,
-            ancestor,
+            branch1.clone(),
+            branch2.clone(),
+            ancestor.clone(),
             call_depth,
         );
+        let collect = crate::trace2::Region::new("merge", "collect_merge_info", repo_id);
+        crate::trace2::region_enter(&collect);
         state.collect_merge_info(base_tree, side1_tree, side2_tree)?;
+        crate::trace2::region_leave(&collect);
+        if state.settings.detect_renames {
+            let before = count_tree_level(self.odb, Some(base_tree), Some(side1_tree), Some(side2_tree), 0)?;
+            let after = state.paths.len();
+            if before > 0
+                && after / before >= 3
+                && (!state.relevant_sources(0).is_empty() || !state.relevant_sources(1).is_empty())
+            {
+                let reset = crate::trace2::Region::new("merge", "reset_maps", repo_id);
+                crate::trace2::region_enter(&reset);
+                state = MergeState::new(
+                    self,
+                    base_tree,
+                    [side1_tree, side2_tree],
+                    branch1,
+                    branch2,
+                    ancestor,
+                    call_depth,
+                );
+                crate::trace2::region_leave(&reset);
+                let collect = crate::trace2::Region::new("merge", "collect_merge_info", repo_id);
+                crate::trace2::region_enter(&collect);
+                state.collect_merge_info(base_tree, side1_tree, side2_tree)?;
+                crate::trace2::region_leave(&collect);
+            }
+        }
+        let renames = crate::trace2::Region::new("merge", "renames", repo_id);
+        crate::trace2::region_enter(&renames);
         let mut clean = state.detect_and_process_renames()?;
+        crate::trace2::region_leave(&renames);
+        let process = crate::trace2::Region::new("merge", "process_entries", repo_id);
+        crate::trace2::region_enter(&process);
         let tree = state.process_entries()?;
+        crate::trace2::region_leave(&process);
         if !state.conflicted.is_empty() {
             clean = false;
         }
