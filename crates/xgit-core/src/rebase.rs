@@ -999,6 +999,9 @@ pub fn run<'a, 'w>(
     if options.preserve_merges {
         return Err(die("--preserve-merges was replaced by --rebase-merges\nNote: Your `pull.rebase` configuration may also be set to 'preserve',\nwhich is no longer supported; use 'merges' instead"));
     }
+    if options.gpg_sign_opt.is_some() {
+        return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
+    }
     if !options.trailer_args.is_empty() {
         let comment = crate::stripspace::comment_marker(&repository.config)?;
         crate::trailer::validate_trailer_args(
@@ -1181,6 +1184,9 @@ pub fn run<'a, 'w>(
     } else {
         0
     };
+    if options.rebase_merges > 0 {
+        return Err(Error::unsupported("git rebase --rebase-merges"));
+    }
     if options.autosquash == 1 {
         options.imply_merge("--autosquash")?;
     } else if options.autosquash == -1 {
