@@ -83,7 +83,7 @@ fn run_in_submodule(
         let mut line = b"Entering '".to_vec();
         line.extend_from_slice(&displaypath);
         line.extend_from_slice(b"'\n");
-        out.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+        out.write_all(&line).map_err(super::write_failure)?;
     }
     let _ = out.flush();
     if !arguments.is_empty() {

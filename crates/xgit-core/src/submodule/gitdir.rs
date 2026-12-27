@@ -11,12 +11,11 @@ use crate::environment::Environment;
 use crate::error::message;
 use crate::object::hash_object;
 use crate::object::ObjectKind;
-use crate::oid::HashKind;
 use crate::path::relative_path;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
-use super::{config_value, is_git_directory_path, set_config, set_config_file};
+use super::{is_git_directory_path, set_config, set_config_file};
 
 /// Upstream `check_submodule_name`: a non-empty name with no `..` path component.
 pub fn check_name(name: &[u8]) -> bool {
@@ -40,9 +39,18 @@ pub fn submodule_path_config_enabled(repository: &Repository) -> bool {
     repository.format.submodule_path_config
 }
 
-fn config_gitdir(environment: &Environment, repository: &Repository, name: &[u8]) -> Result<Option<Vec<u8>>> {
-    let _ = environment;
-    Ok(config_value(&repository.config, name, b"gitdir").map(<[u8]>::to_vec))
+fn read_gitdir_from(path: &Path, name: &[u8]) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
+    let (entries, _) = crate::config::parse_text(&data);
+    let key = super::config_key(name, b"gitdir");
+    entries.into_iter().rev().find(|entry| entry.key == key).and_then(|entry| entry.value)
+}
+
+/// The `submodule.<name>.gitdir` setting as the configuration files hold it now, which may
+/// differ from the snapshot the repository was opened with after this process wrote it.
+fn fresh_gitdir_value(repository: &Repository, name: &[u8]) -> Option<Vec<u8>> {
+    read_gitdir_from(&repository.git_dir.join("config.worktree"), name)
+        .or_else(|| read_gitdir_from(&repository.common_dir.join("config"), name))
 }
 
 /// Resolves a configured `submodule.<name>.gitdir` path against the worktree root.
@@ -76,8 +84,7 @@ fn absolute_gitdir(repository: &Repository, name: &[u8]) -> Result<PathBuf> {
     if !submodule_path_config_enabled(repository) {
         return Ok(repository.git_dir.join("modules").join(OsStr::from_bytes(name)));
     }
-    let environment = Environment::default();
-    let Some(value) = config_gitdir(&environment, repository, name)? else {
+    let Some(value) = fresh_gitdir_value(repository, name) else {
         let name_text = String::from_utf8_lossy(name);
         let text = format!(
             "the 'submodule.{name_text}.gitdir' config does not exist for module '{name_text}'. \
@@ -168,6 +175,9 @@ fn casefolding_conflict(
     name: &[u8],
     suffixes_match: bool,
 ) -> bool {
+    if !suffixes_match && !is_git_directory_path(candidate) {
+        return false;
+    }
     let Some(parent) = candidate.parent() else { return false };
     if !parent.is_dir() {
         return false;
@@ -288,20 +298,33 @@ fn percent_encode(input: &[u8], allowed: fn(u8) -> bool) -> Vec<u8> {
 
 fn relative_gitdir_value(repository: &Repository, path: &Path) -> Vec<u8> {
     if let Some(work_tree) = repository.work_tree.as_deref() {
-        let work = fs::canonicalize(work_tree).unwrap_or_else(|_| work_tree.to_path_buf());
-        let target = path.to_path_buf();
-        if let Ok(stripped) = target.strip_prefix(&work) {
-            return stripped.as_os_str().as_bytes().to_vec();
+        let candidates = [
+            (work_tree.to_path_buf(), path.to_path_buf()),
+            (
+                fs::canonicalize(work_tree).unwrap_or_else(|_| work_tree.to_path_buf()),
+                fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            ),
+        ];
+        for (base, target) in candidates {
+            if let Ok(stripped) = target.strip_prefix(&base) {
+                return stripped.as_os_str().as_bytes().to_vec();
+            }
+            let base_bytes = base.as_os_str().as_bytes();
+            let target_bytes = target.as_os_str().as_bytes();
+            if target_bytes.starts_with(base_bytes)
+                && target_bytes.get(base_bytes.len()) == Some(&b'/')
+            {
+                return target_bytes[base_bytes.len() + 1..].to_vec();
+            }
         }
-        let work_bytes = work.as_os_str().as_bytes();
-        let target_bytes = path.as_os_str().as_bytes();
-        if target_bytes.starts_with(work_bytes)
-            && target_bytes.get(work_bytes.len()) == Some(&b'/')
-        {
-            return target_bytes[work_bytes.len() + 1..].to_vec();
+        let work_bytes = work_tree.as_os_str().as_bytes();
+        let mut prefix = work_bytes.to_vec();
+        if !prefix.ends_with(b"/") {
+            prefix.push(b'/');
         }
-        let rel = relative_path(path.as_os_str().as_bytes(), work_bytes);
-        return rel;
+        if path.is_absolute() && work_tree.is_absolute() {
+            return relative_path(path.as_os_str().as_bytes(), &prefix);
+        }
     }
     path.as_os_str().as_bytes().to_vec()
 }
@@ -361,11 +384,7 @@ pub fn create_default_gitdir_config(
             }
         }
     }
-    let mut header = format!("blob {}", name.len()).into_bytes();
-    header.push(0);
-    let mut data = header;
-    data.extend_from_slice(name);
-    let oid = hash_object(HashKind::Sha1, ObjectKind::Blob, &data)?;
+    let oid = hash_object(repository.format.hash, ObjectKind::Blob, name)?;
     let hex = oid.to_string();
     let candidate = modules.join(&hex);
     if set_gitdir_if_absent(repository, environment, &candidate, name).is_ok() {

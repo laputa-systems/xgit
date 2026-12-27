@@ -393,8 +393,6 @@ pub fn submodule_env(environment: &Environment) -> Environment {
     for name in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
         "GIT_OBJECT_DIRECTORY",
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -445,7 +443,10 @@ pub fn read_gitfile(path: &Path) -> Option<PathBuf> {
     } else {
         path.parent().unwrap_or(Path::new(".")).join(target)
     };
-    fs::canonicalize(&joined).ok().or(Some(joined))
+    if !is_git_directory_path(&joined) {
+        return None;
+    }
+    fs::canonicalize(&joined).ok()
 }
 
 /// Upstream `submodule_to_gitdir`: the gitdir path of a populated submodule, or its configured
@@ -719,14 +720,21 @@ impl<'a> RepoState<'a> {
     }
 }
 
+pub(crate) fn write_failure(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        return Error::ClosedOutput;
+    }
+    Error::fatal(format!("write error: {error}"))
+}
+
 pub fn write_line(out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
-    out.write_all(bytes).map_err(|error| Error::fatal(format!("write error: {error}")))?;
-    out.write_all(b"\n").map_err(|error| Error::fatal(format!("write error: {error}")))
+    out.write_all(bytes).map_err(write_failure)?;
+    out.write_all(b"\n").map_err(write_failure)
 }
 
 pub fn write_err_line(err: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
-    err.write_all(bytes).map_err(|error| Error::fatal(format!("write error: {error}")))?;
-    err.write_all(b"\n").map_err(|error| Error::fatal(format!("write error: {error}")))
+    err.write_all(bytes).map_err(write_failure)?;
+    err.write_all(b"\n").map_err(write_failure)
 }
 
 pub fn split_path_arguments(arguments: &[Vec<u8>]) -> (&[Vec<u8>], &[Vec<u8>]) {
@@ -735,6 +743,28 @@ pub fn split_path_arguments(arguments: &[Vec<u8>]) -> (&[Vec<u8>], &[Vec<u8>]) {
 
 pub fn bytes(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
+}
+
+/// The process stays in the worktree root of the repository the command entered. Moving into
+/// a submodule's worktree for an in-process checkout puts the checked-out files there.
+pub(crate) struct WorkingDirectory {
+    previous: PathBuf,
+}
+
+impl WorkingDirectory {
+    pub(crate) fn enter(path: &Path) -> Result<Self> {
+        let previous = std::env::current_dir()
+            .map_err(|error| Error::io("unable to get current directory", path, &error))?;
+        std::env::set_current_dir(path)
+            .map_err(|error| Error::io("cannot change to", path, &error))?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for WorkingDirectory {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
 }
 
 /// The repository with its configuration read again after this command wrote to it.

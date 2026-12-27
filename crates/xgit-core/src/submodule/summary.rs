@@ -144,10 +144,11 @@ pub fn module_summary(
             continue;
         }
         let old = old_map.get(&path).copied();
+        let index_entry = new_index.get(&path).copied();
         let new = if options.cached {
-            new_index.get(&path).copied()
+            index_entry
         } else {
-            worktree_side(state, &path)?
+            worktree_side(state, &path, index_entry)?
         };
         let (mod_src, oid_src, mod_dst, oid_dst, status) = match (old, new) {
             (None, None) => continue,
@@ -272,7 +273,11 @@ fn tree_map(odb: &Odb, tree: Oid) -> Result<LeafMap> {
     Ok(map)
 }
 
-fn worktree_side(state: &RepoState<'_>, path: &[u8]) -> Result<Option<(Mode, Oid)>> {
+fn worktree_side(
+    state: &RepoState<'_>,
+    path: &[u8],
+    index_entry: Option<(Mode, Oid)>,
+) -> Result<Option<(Mode, Oid)>> {
     let full = state.work_tree.join(OsStr::from_bytes(path));
     let Ok(meta) = fs::symlink_metadata(&full) else { return Ok(None) };
     if meta.file_type().is_symlink() {
@@ -282,15 +287,15 @@ fn worktree_side(state: &RepoState<'_>, path: &[u8]) -> Result<Option<(Mode, Oid
     }
     if meta.is_dir() {
         if fs::symlink_metadata(full.join(".git")).is_err() {
-            return Ok(None);
+            return Ok(index_entry.filter(|(mode, _)| *mode == Mode::GITLINK));
         }
         let env = super::submodule_env(state.environment);
         let Ok(Discovery::Found(repository)) = Repository::discover(&env, &full) else {
-            return Ok(None);
+            return Ok(index_entry.filter(|(mode, _)| *mode == Mode::GITLINK));
         };
         let refs = Refs::open(&repository)?;
         let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? else {
-            return Ok(None);
+            return Ok(index_entry.filter(|(mode, _)| *mode == Mode::GITLINK));
         };
         return Ok(Some((Mode::GITLINK, oid)));
     }
@@ -523,9 +528,9 @@ fn generate_summary(
     } else {
         header.extend_from_slice(format!(" ({total_commits}):\n").as_bytes());
     }
-    out.write_all(&header).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+    out.write_all(&header).map_err(super::write_failure)?;
     if !errmsg.is_empty() {
-        out.write_all(&errmsg).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+        out.write_all(&errmsg).map_err(super::write_failure)?;
     } else if total_commits > 0 {
         let mut lines: Vec<Vec<u8>> = Vec::new();
         if is_gitlink_bits(entry.mod_src) && is_gitlink_bits(entry.mod_dst) {
@@ -579,10 +584,10 @@ fn generate_summary(
             lines.truncate(options.summary_limit as usize);
         }
         for line in lines {
-            out.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+            out.write_all(&line).map_err(super::write_failure)?;
         }
     }
-    out.write_all(b"\n").map_err(|error| Error::fatal(format!("write error: {error}")))?;
+    out.write_all(b"\n").map_err(super::write_failure)?;
     let _ = null;
     let _ = hash;
     let _ = oid_src;

@@ -72,9 +72,9 @@ pub(crate) fn sync_submodule(
     };
     if !options.quiet {
         out.write_all(b"Synchronizing submodule url for '")
-            .map_err(|error| Error::fatal(format!("write error: {error}")))?;
-        out.write_all(&displaypath).map_err(|error| Error::fatal(format!("write error: {error}")))?;
-        out.write_all(b"'\n").map_err(|error| Error::fatal(format!("write error: {error}")))?;
+            .map_err(super::write_failure)?;
+        out.write_all(&displaypath).map_err(super::write_failure)?;
+        out.write_all(b"'\n").map_err(super::write_failure)?;
     }
     let url_key = super::config_key(&module.name, b"url");
     super::set_config(state.repository, state.environment, &url_key, &super_config_url).map_err(|_| {

@@ -31,7 +31,6 @@ impl UpdateStrategy {
             b"checkout" => Some(Self::Checkout),
             b"rebase" => Some(Self::Rebase),
             b"merge" => Some(Self::Merge),
-            b"!command" => Some(Self::Command(Vec::new())),
             [b'!', rest @ ..] => Some(Self::Command(rest.to_vec())),
             _ => None,
         }
@@ -84,6 +83,14 @@ impl Submodule {
     }
 }
 
+fn warn_option_like(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut text = b"ignoring '".to_vec();
+    text.extend_from_slice(key);
+    text.extend_from_slice(b"' which may be interpreted as a command-line option: ");
+    text.extend_from_slice(value);
+    text
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Gitmodules {
     pub modules: Vec<Submodule>,
@@ -104,7 +111,7 @@ impl Gitmodules {
         let Some(work_tree) = repository.work_tree.as_deref() else { return Ok(Self::default()) };
         let path = work_tree.join(".gitmodules");
         match fs::read(&path) {
-            Ok(data) => return parse_modules(&data, Some(".gitmodules")),
+            Ok(data) => return parse_modules(&data, Some(".gitmodules"), odb),
             Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
             Err(error) => return Err(Error::io("could not read", &path, &error)),
         }
@@ -113,7 +120,7 @@ impl Gitmodules {
             && let Some(object) = odb.read(&entry.oid)?
             && object.kind == ObjectKind::Blob
         {
-            return parse_modules(&object.data, None);
+            return parse_modules(&object.data, None, odb);
         }
         let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? else { return Ok(Self::default()) };
         let Some(commit) = odb.commit(&oid)? else { return Ok(Self::default()) };
@@ -124,7 +131,7 @@ impl Gitmodules {
         if object.kind != ObjectKind::Blob {
             return Ok(Self::default());
         }
-        parse_modules(&object.data, None)
+        parse_modules(&object.data, None, odb)
     }
 
     pub fn by_path(&self, path: &[u8]) -> Option<&Submodule> {
@@ -136,7 +143,7 @@ impl Gitmodules {
     }
 }
 
-fn parse_modules(data: &[u8], file: Option<&str>) -> Result<Gitmodules> {
+fn parse_modules(data: &[u8], file: Option<&str>, odb: &Odb) -> Result<Gitmodules> {
     let (entries, error) = config::parse_text(data);
     if let Some(line) = error {
         let name = file.unwrap_or(".gitmodules");
@@ -144,10 +151,10 @@ fn parse_modules(data: &[u8], file: Option<&str>) -> Result<Gitmodules> {
             [b"bad config line ", line.to_string().as_bytes(), b" in file ", name.as_bytes()].concat(),
         ));
     }
-    Ok(Gitmodules { modules: parse_entries(&entries), unmerged: false })
+    Ok(Gitmodules { modules: parse_entries(&entries, Some(odb)), unmerged: false })
 }
 
-fn parse_entries(entries: &[TextEntry]) -> Vec<Submodule> {
+fn parse_entries(entries: &[TextEntry], notices: Option<&Odb>) -> Vec<Submodule> {
     let mut modules: Vec<Submodule> = Vec::new();
     for entry in entries {
         let Some(rest) = entry.key.strip_prefix(b"submodule.") else { continue };
@@ -168,13 +175,21 @@ fn parse_entries(entries: &[TextEntry]) -> Vec<Submodule> {
         match variable {
             b"path" => {
                 let Some(value) = entry.value.as_deref() else { continue };
-                if !looks_like_command_line_option(value) {
+                if looks_like_command_line_option(value) {
+                    if let Some(odb) = notices {
+                        odb.notices().warning(warn_option_like(&entry.key, value));
+                    }
+                } else {
                     module.path = Some(value.to_vec());
                 }
             }
             b"url" => {
                 let Some(value) = entry.value.as_deref() else { continue };
-                if !looks_like_command_line_option(value) {
+                if looks_like_command_line_option(value) {
+                    if let Some(odb) = notices {
+                        odb.notices().warning(warn_option_like(&entry.key, value));
+                    }
+                } else {
                     module.url = Some(value.to_vec());
                 }
             }

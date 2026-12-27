@@ -101,7 +101,7 @@ pub fn init_submodule(
             line.extend_from_slice(b") registered for path '");
             line.extend_from_slice(&displaypath);
             line.extend_from_slice(b"'\n");
-            err.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+            err.write_all(&line).map_err(super::write_failure)?;
         }
     }
     let update_key = super::config_key(&module.name, b"update");
@@ -113,7 +113,7 @@ pub fn init_submodule(
                 let mut line = b"warning: command update mode suggested for submodule '".to_vec();
                 line.extend_from_slice(&module.name);
                 line.extend_from_slice(b"'\n");
-                err.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+                err.write_all(&line).map_err(super::write_failure)?;
                 b"none"
             }
             other => other.type_name().unwrap_or(b""),

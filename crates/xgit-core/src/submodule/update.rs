@@ -771,6 +771,7 @@ fn checkout_commit(
     options.quiet = quiet;
     let arguments = vec![OsString::from(oid_text)];
     let mut discard = Vec::new();
+    let _chdir = super::WorkingDirectory::enter(&work_tree)?;
     let status = crate::checkout::run(
         &workspace,
         &index_path,
@@ -781,5 +782,6 @@ fn checkout_commit(
         &mut discard,
         err,
     )?;
+    drop(_chdir);
     if status == 0 { Ok(()) } else { Err(Error::Status(status)) }
 }

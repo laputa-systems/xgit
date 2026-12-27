@@ -700,6 +700,14 @@ pub fn run(
 
     setup::write_configs(environment, &repository, &submodule_entries)?;
     setup::reload(&mut repository, environment)?;
+    if repository.config.flag("extensions.submodulepathconfig")?.unwrap_or(false) {
+        repository.format.submodule_path_config = true;
+        if repository.format.version < 1 {
+            setup::set_config(environment, &repository, b"core.repositoryformatversion", b"1")?;
+            setup::reload(&mut repository, environment)?;
+            repository.format.version = 1;
+        }
+    }
     let clone_config = setup::read_clone_config(&repository.config)?;
     let reject_shallow = options
         .reject_shallow
@@ -1054,9 +1062,6 @@ pub fn run(
         && !options.recurse_submodules.is_empty()
         && let Some(work_tree) = repository.work_tree.clone()
     {
-        if repository.config.flag("extensions.submodulepathconfig")?.unwrap_or(false) {
-            repository.format.submodule_path_config = true;
-        }
         let update_refs = Refs::open(&repository)?;
         let update_odb = Odb::open(&repository, environment, &work_tree, &update_refs)?;
         let index_path = crate::index::Index::path(&repository, environment, &work_tree);
@@ -1106,10 +1111,11 @@ pub fn run(
         };
         let mut update_out = Vec::new();
         let mut update_err = Vec::new();
-        let outcome = crate::submodule::module_update(&state, &update_options, &mut update_out, &mut update_err)?;
+        let outcome = crate::submodule::module_update(&state, &update_options, &mut update_out, &mut update_err);
+        let _ = update_odb.notices().write_to(&mut *err);
         let _ = err.write_all(&update_err);
-        if outcome != 0 {
-            return Ok(outcome);
+        if outcome? != 0 {
+            return Ok(1);
         }
     }
         Ok(status)

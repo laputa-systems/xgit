@@ -231,8 +231,7 @@ pub(crate) fn absorb_git_dir_into_superproject(
     };
     let child = sub.state();
     let options = AbsorbOptions { super_prefix: Some(child_super), paths: Vec::new() };
-    let mut discard = Vec::new();
-    module_absorbgitdirs(&child, &options, &mut discard).map_err(|_| {
+    module_absorbgitdirs(&child, &options, err).map_err(|_| {
         Error::Fatal(super::bytes(&[
             b"could not recurse into submodule '",
             path,
@@ -288,7 +287,7 @@ fn relocate_single_git_dir_into_superproject(
     line.extend_from_slice(b"' to\n'");
     line.extend_from_slice(real_new.as_os_str().as_bytes());
     line.extend_from_slice(b"'\n");
-    err.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+    err.write_all(&line).map_err(super::write_failure)?;
     if let Some(parent) = new_git_dir.parent() {
         fs::create_dir_all(parent).map_err(|error| Error::io("could not create directory", parent, &error))?;
     }

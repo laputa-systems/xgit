@@ -346,7 +346,7 @@ fn add_submodule(
         let mut line = b"Adding existing repo at '".to_vec();
         line.extend_from_slice(sm_path);
         line.extend_from_slice(b"' to the index\n");
-        out.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+        out.write_all(&line).map_err(super::write_failure)?;
     } else {
         let submod_gitdir = super::submodule_name_to_gitdir(state.repository, name)?;
         if super::is_directory(&submod_gitdir) {
@@ -368,7 +368,7 @@ fn add_submodule(
             let mut line = b"Reactivating local git directory for submodule '".to_vec();
             line.extend_from_slice(name);
             line.extend_from_slice(b"'\n");
-            out.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+            out.write_all(&line).map_err(super::write_failure)?;
         }
         let mut clone = CloneOptions::new(sm_path, name, realrepo);
         clone.quiet = options.quiet;
@@ -439,6 +439,7 @@ pub fn checkout_submodule(
         None => Vec::new(),
     };
     let mut discard = Vec::new();
+    let _chdir = super::WorkingDirectory::enter(&work_tree)?;
     let status = crate::checkout::run(
         &workspace,
         &index_path,
@@ -449,6 +450,7 @@ pub fn checkout_submodule(
         &mut discard,
         err,
     )?;
+    drop(_chdir);
     let _ = (refs, odb);
     if status != 0 {
         return Err(Error::Fatal(super::bytes(&[b"unable to checkout submodule '", path, b"'"])));

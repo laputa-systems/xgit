@@ -66,7 +66,7 @@ fn deinit_submodule(
                 line.extend_from_slice(
                     b"' contains a .git directory. This will be replaced with a .git file by using absorbgitdirs.\n",
                 );
-                err.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+                err.write_all(&line).map_err(super::write_failure)?;
             }
             super::misc::absorb_git_dir_into_superproject(state, path, None, err)?;
         }
@@ -86,7 +86,7 @@ fn deinit_submodule(
             };
             line.extend_from_slice(&displaypath);
             line.extend_from_slice(b"'\n");
-            out.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+            out.write_all(&line).map_err(super::write_failure)?;
         }
         unset_core_worktree(state, &module.name, err);
     }
@@ -94,7 +94,7 @@ fn deinit_submodule(
         let mut line = b"could not create empty submodule directory ".to_vec();
         line.extend_from_slice(&displaypath);
         line.extend_from_slice(format!(": {}\n", crate::error::errno_text(&error)).as_bytes());
-        out.write_all(&line).map_err(|e| Error::fatal(format!("write error: {e}")))?;
+        out.write_all(&line).map_err(super::write_failure)?;
     }
     let prefix = super::config_key(&module.name, b"");
     let has_entries = state.repository.config.entries().iter().any(|entry| {
@@ -121,7 +121,7 @@ fn deinit_submodule(
             line.extend_from_slice(b") unregistered for path '");
             line.extend_from_slice(&displaypath);
             line.extend_from_slice(b"'\n");
-            out.write_all(&line).map_err(|error| Error::fatal(format!("write error: {error}")))?;
+            out.write_all(&line).map_err(super::write_failure)?;
         }
     }
     Ok(())
