@@ -641,6 +641,7 @@ fn synthetic_repository(root: &Path, config: Config) -> Repository {
             precious_objects: false,
             partial_clone: None,
             relative_worktrees: false,
+            submodule_path_config: false,
         },
         config,
         setup: SetupPaths {

@@ -1035,9 +1035,18 @@ fn submodule_fetch_needed(
     if gitlinks.is_empty() && !has_gitmodules && !configured_submodule {
         return Ok(false);
     }
-    let initialized = |path: &[u8]| submodule_path_initialized(repository, path);
+    let populated = |path: &[u8]| -> bool {
+        if submodule_path_initialized(repository, path) {
+            return true;
+        }
+        match crate::submodule::submodule_from_path(repository, odb, refs, &index, path) {
+            Ok(Some(module)) => crate::submodule::submodule_name_to_gitdir(repository, &module.name)
+                .is_ok_and(|gitdir| crate::submodule::is_git_directory_path(&gitdir)),
+            _ => false,
+        }
+    };
     if mode == RecurseSubmodules::On {
-        return Ok(gitlinks.iter().any(|path| initialized(path)));
+        return Ok(gitlinks.iter().any(|path| populated(path)));
     }
     if updated_tips.is_empty() {
         return Ok(false);
@@ -1064,16 +1073,14 @@ fn submodule_fetch_needed(
         let Some(headers) = odb.commit(&oid).map_err(Error::from)? else { continue };
         let current = gitlinks_of_commit(odb, &oid)?;
         if headers.parents.is_empty() {
-            if !current.is_empty() {
+            if current.keys().any(|path| populated(path)) {
                 return Ok(true);
             }
         } else {
             for parent in &headers.parents {
                 let parent_links = gitlinks_of_commit(odb, parent)?;
                 for path in parent_links.keys().chain(current.keys()) {
-                    if parent_links.get(path) != current.get(path)
-                        && (initialized(path) || has_gitmodules || configured_submodule)
-                    {
+                    if parent_links.get(path) != current.get(path) && populated(path) {
                         return Ok(true);
                     }
                 }

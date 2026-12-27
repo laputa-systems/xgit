@@ -273,10 +273,8 @@ fn templates_are_copied_as_upstream_does() {
 }
 
 #[test]
-fn a_default_that_xgit_cannot_follow_is_refused_before_anything_is_made() {
-    let pair = Pair::new("init-refused");
+fn a_default_submodule_path_config_is_written_to_new_repositories() {
+    let pair = Pair::new("init-submodule-path-config");
     pair.on_both(|root| fs::write(root.join("global"), "[init]\ndefaultSubmodulePathConfig = true\n").unwrap());
-    let before = pair.files("xgit");
-    assert_eq!(pair.xgit(|_| {}).0, Err(Error::unsupported("init.defaultSubmodulePathConfig")));
-    assert_eq!(pair.files("xgit"), before);
+    pair.check(&[], |_| {});
 }

@@ -9,6 +9,11 @@ mod refs;
 mod setup;
 mod urls;
 
+/// Upstream `git_url_basename` in `dir.c`: the default directory name of a repository URL.
+pub fn url_basename(repo: &[u8], is_bundle: bool, is_bare: bool) -> Result<Vec<u8>> {
+    urls::git_url_basename(repo, is_bundle, is_bare)
+}
+
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -179,15 +184,6 @@ fn configured_fetch_specs(config: &Config, remote: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     specs
-}
-
-fn source_has_submodules(
-    environment: &Environment,
-    repo_name: &[u8],
-    source_path: Option<&Path>,
-    is_bundle: bool,
-) -> Option<bool> {
-    urls::source_has_gitlinks(environment, repo_name, source_path, is_bundle)
 }
 
 fn initial_branch_hint(
@@ -450,10 +446,7 @@ pub fn run(
                 "clone --recursive is not compatible with both --reference and --reference-if-able",
             ));
         }
-        match source_has_submodules(environment, &repo_name, source_path.as_deref(), is_bundle) {
-            Some(false) => {}
-            _ => return Err(Error::unsupported("--recurse-submodules")),
-        }
+        let _ = source_path;
     }
 
     let base_config = Config::load(environment, None)?;
@@ -707,6 +700,14 @@ pub fn run(
 
     setup::write_configs(environment, &repository, &submodule_entries)?;
     setup::reload(&mut repository, environment)?;
+    if repository.config.flag("extensions.submodulepathconfig")?.unwrap_or(false) {
+        repository.format.submodule_path_config = true;
+        if repository.format.version < 1 {
+            setup::set_config(environment, &repository, b"core.repositoryformatversion", b"1")?;
+            setup::reload(&mut repository, environment)?;
+            repository.format.version = 1;
+        }
+    }
     let clone_config = setup::read_clone_config(&repository.config)?;
     let reject_shallow = options
         .reject_shallow
@@ -1051,10 +1052,69 @@ pub fn run(
     let checkout_options = checkout::CheckoutOptions {
         verbosity: options.verbosity,
         no_checkout,
-        recurse_submodules: &options.recurse_submodules,
+        recurse_submodules: &[],
         sparse: false,
     };
     let status = checkout::checkout(environment, &repository, err, &checkout_options)?;
+    if status == 0
+        && !no_checkout
+        && !bare
+        && !options.recurse_submodules.is_empty()
+        && let Some(work_tree) = repository.work_tree.clone()
+    {
+        let update_refs = Refs::open(&repository)?;
+        let update_odb = Odb::open(&repository, environment, &work_tree, &update_refs)?;
+        let index_path = crate::index::Index::path(&repository, environment, &work_tree);
+        let index = crate::index::Index::read_with_sparsity(
+            &repository,
+            environment,
+            &update_odb,
+            &index_path,
+            crate::index::FullIndex::NotRequired,
+        )?;
+        let state = crate::submodule::RepoState {
+            repository: &repository,
+            environment,
+            refs: &update_refs,
+            odb: &update_odb,
+            index: &index,
+            work_tree,
+            prefix: Vec::new(),
+            super_prefix: None,
+        };
+        let filter_submodules = options
+            .also_filter_submodules
+            .or(setup::read_clone_config(&repository.config)?.filter_submodules)
+            .unwrap_or(false);
+        let update_options = crate::submodule::UpdateOptions {
+            require_init: true,
+            init: true,
+            recursive: true,
+            depth: if options.shallow_submodules { 1 } else { 0 },
+            max_jobs: options.max_jobs,
+            progress: options.progress.unwrap_or(false),
+            quiet: options.verbosity < 0,
+            remote: options.remote_submodules,
+            nofetch: options.remote_submodules,
+            filter: if filter_submodules { options.filter.clone() } else { None },
+            single_branch: match options.single_branch {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            },
+            ref_storage_format: options.ref_storage_format.as_ref().map(|value| value.as_bytes().to_vec()),
+            object_storage_format: options.object_storage_format.as_ref().map(|value| value.as_bytes().to_vec()),
+            ..crate::submodule::UpdateOptions::default()
+        };
+        let mut update_out = Vec::new();
+        let mut update_err = Vec::new();
+        let outcome = crate::submodule::module_update(&state, &update_options, &mut update_out, &mut update_err);
+        let _ = update_odb.notices().write_to(&mut *err);
+        let _ = err.write_all(&update_err);
+        if outcome? != 0 {
+            return Ok(1);
+        }
+    }
         Ok(status)
     })()?;
     if status != 0 {

@@ -134,6 +134,7 @@ pub mod sparse;
 pub mod show_branch;
 pub mod stash;
 pub mod stripspace;
+pub mod submodule;
 pub mod tag;
 pub mod template;
 pub mod tree;
