@@ -437,7 +437,7 @@ impl Inner<'_> {
             None
         } else if self.base_oids.len() == 1 {
             let (peeled, _) = peel_to_object(odb, self.base_oids[0])?;
-            Some(self.names.abbreviate(&peeled, Some(DEFAULT_ABBREV))?)
+            Some(peeled.to_string().into_bytes())
         } else {
             return Err(Error::unsupported("recursive merge with multiple merge bases"));
         };
