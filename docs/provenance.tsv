@@ -685,3 +685,9 @@ crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
 crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
 crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only
 crates/xgit-core/src/rm/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/stash.rs	git	builtin/stash.c	GPL-2.0-only
+crates/xgit-core/src/stash/apply.rs	git	builtin/stash.c	GPL-2.0-only
+crates/xgit-core/src/stash/create.rs	git	builtin/stash.c	GPL-2.0-only
+crates/xgit-core/src/stash/export.rs	git	builtin/stash.c	GPL-2.0-only
+crates/xgit-core/src/stash/show.rs	git	builtin/stash.c unpack-trees.c	GPL-2.0-only
+crates/xgit-cli/src/commands/stash.rs	git	builtin/stash.c	GPL-2.0-only
