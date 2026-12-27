@@ -786,6 +786,32 @@ pub fn run(
             err,
         )?;
     }
+    if args.enable_auto_gc {
+        let mut maint_env = environment.clone();
+        if args.refetch {
+            let pack_limit = match config.get("gc.autopacklimit") {
+                Some(entry) => entry.small_integer()?,
+                None => -1,
+            };
+            if pack_limit != 0 {
+                maint_env.push_config(b"gc.autoPackLimit", Some(b"1"));
+            }
+            let auto = match config.get("maintenance.incremental-repack.auto") {
+                Some(entry) => entry.small_integer()?,
+                None => -1,
+            };
+            if auto != 0 {
+                maint_env.push_config(b"maintenance.incremental-repack.auto", Some(b"-1"));
+            }
+        }
+        let _ = crate::maintenance::run_auto_maintenance(
+            repository,
+            &maint_env,
+            directory,
+            args.verbosity < 0,
+            false,
+        )?;
+    }
     Ok(result as u8)
 }
 
@@ -2254,7 +2280,7 @@ fn transfer_refs(
     url: &[u8],
     ref_map: &mut [FetchRef],
     options: &TransferOptions,
-) -> Result<u8> {
+) -> Result<(u8, Vec<Vec<u8>>)> {
     let mut indices: Vec<usize> = ref_map
         .iter()
         .enumerate()
@@ -2282,6 +2308,7 @@ fn transfer_refs(
     let mut args = fetch_pack::Args { uploadpack: options.uploadpack.clone(), ..fetch_pack::Args::default() };
     args.quiet = options.quiet;
     args.lock_pack = true;
+    args.pack_lockfiles = true;
     args.keep_pack = options.keep;
     args.use_thin_pack = true;
     args.include_tag = options.include_tag;
@@ -2316,7 +2343,36 @@ fn transfer_refs(
             ref_map[index].status = RefStatus::RejectShallow;
         }
     }
-    Ok(status)
+    let all: Vec<u8> = captured.concat();
+    let mut lockfiles = Vec::new();
+    for line in all.split(|&byte| byte == b'\n') {
+        if let Some(path) = line.strip_prefix(b"lock ") {
+            lockfiles.push(path.to_vec());
+        }
+    }
+    Ok((status, lockfiles))
+}
+
+fn unlock_pack_files(lockfiles: &[Vec<u8>], err: &mut dyn Write) {
+    for path in lockfiles {
+        let path = Path::new(OsStr::from_bytes(path));
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = err.write_all(
+                    message([
+                        &"warning: unable to unlink '" as _,
+                        &path as _,
+                        &"': " as _,
+                        &crate::error::errno_text(&error) as _,
+                        &"\n" as _,
+                    ])
+                    .as_slice(),
+                );
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2339,6 +2395,7 @@ fn fetch_and_consume_refs(
         fx.deepen,
         transfer.refetch,
     )?;
+    let mut lockfiles = Vec::new();
     if !exists {
         trace2::region_enter(&Region::new(
             "fetch",
@@ -2351,8 +2408,10 @@ fn fetch_and_consume_refs(
             "fetch_refs",
             Some(RepositoryId::of(fx.repository)),
         ));
-        let status = result?;
+        let (status, files) = result?;
+        lockfiles = files;
         if status != 0 {
+            unlock_pack_files(&lockfiles, fx.err);
             return Ok(true);
         }
     }
@@ -2377,6 +2436,7 @@ fn fetch_and_consume_refs(
         "consume_refs",
         Some(RepositoryId::of(fx.repository)),
     ));
+    unlock_pack_files(&lockfiles, fx.err);
     result
 }
 

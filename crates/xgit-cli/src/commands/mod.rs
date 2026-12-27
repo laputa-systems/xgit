@@ -72,6 +72,7 @@ mod last_modified;
 mod log;
 mod mailinfo;
 mod mailsplit;
+mod maintenance;
 mod merge;
 mod merge_base;
 mod merge_file;
@@ -221,6 +222,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("log", log::run),
     ("mailinfo", mailinfo::run),
     ("mailsplit", mailsplit::run),
+    ("maintenance", maintenance::run),
     ("merge", merge::run),
     ("merge-base", merge_base::run),
     ("merge-file", merge_file::run),

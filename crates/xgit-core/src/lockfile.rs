@@ -25,7 +25,7 @@ pub struct LockOptions {
     pub timeout: Option<Duration>,
     /// Lock the file a symlink points at, not the symlink.
     pub follow_symlinks: bool,
-    /// `core.lockfilePid`: leave `<path>-pid.lock` so others can tell a stale lock.
+    /// `core.lockfilePid`: leave `<path>~pid.lock` so others can tell a stale lock.
     pub record_pid: bool,
 }
 
@@ -77,7 +77,7 @@ impl Lock {
         let mut held = Self { target, lock, pid: None, file: Some(file) };
         options.sharing.apply(&held.lock)?;
         if options.record_pid {
-            let pid = suffixed(&held.target, "-pid.lock");
+            let pid = suffixed(&held.target, "~pid.lock");
             if let Ok(mut file) = create_temporary(&pid, || create(&pid, options.mode)) {
                 held.pid = Some(pid);
                 writeln!(file, "pid {}", std::process::id())?;
@@ -161,7 +161,7 @@ fn refusal(path: &Path, error: &io::Error) -> Vec<u8> {
     if error.kind() != io::ErrorKind::AlreadyExists {
         return text;
     }
-    let holder = fs::read_to_string(suffixed(&absolute, "-pid.lock")).ok();
+    let holder = fs::read_to_string(suffixed(&absolute, "~pid.lock")).ok();
     let holder = holder.and_then(|text| text.trim_end().strip_prefix("pid ")?.parse::<i32>().ok());
     let holder = holder.and_then(rustix::process::Pid::from_raw);
     let advice = match holder.map(|pid| (pid.as_raw_nonzero(), rustix::process::test_kill_process(pid))) {
