@@ -1,8 +1,9 @@
-# implemented: add am annotate apply archive backfill blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects get-tar-commit-id grep hash-object help hook index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack sh-i18n--envsubst shell show show-branch show-index show-ref sparse-checkout stash status stripspace switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
-# not in a full run yet: add am annotate apply archive backfill blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects grep help log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack shell show show-branch show-ref sparse-checkout stash status switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
+# implemented: add am annotate apply archive backfill blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects gc get-tar-commit-id grep hash-object help hook http-backend index-pack init init-db log ls-files ls-remote ls-tree mailinfo mailsplit merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack sh-i18n--envsubst shell show show-branch show-index show-ref sparse-checkout stash status stripspace submodule submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version worktree write-tree
+# not in a full run yet: add am annotate apply archive backfill blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects gc grep help http-backend log ls-files ls-remote mailinfo merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune push read-tree receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm send-pack shell show show-branch show-ref sparse-checkout stash status submodule submodule--helper switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag worktree
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
+t0012-help	158,161
 t0020-crlf	27
 t0035-safe-bare-repository	2,4-7,9,11-14
 t0090-cache-tree	22
@@ -18,6 +19,7 @@ t1022-read-tree-partial-clone	1
 t1050-large	4-12,15,18-19,25
 t1507-rev-parse-upstream	16,19,26-27
 t1512-rev-parse-disambiguation	14
+t1517-outside-repo	314-315
 t1600-index	18
 t1700-split-index	2-3,5-10,13-14,16-21,23-25,27-29
 t1701-racy-split-index	2-31
@@ -44,6 +46,7 @@ t5000-tar-tree	89-91,93
 t5318-commit-graph	89,91-92
 t5319-multi-pack-index	9,24,46-47,51,60,87,90-98
 t5327-multi-pack-bitmaps-rev	4-5,46,48-50,91,113,115-116,157,161-162,203,205-207,248,270,272-273,314
+t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
 t5401-update-hooks	12
 t5409-colorize-remote-messages	15
