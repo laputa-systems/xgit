@@ -146,8 +146,12 @@ fn fold(events: &[Event<Id>]) -> Result<Args> {
                 if event.negated {
                     args.recurse_submodules = Some(RecurseSubmodules::Off);
                 } else if let Some(value) = value {
-                    args.recurse_submodules =
-                        Some(push::parse_recurse_submodules("--recurse-submodules", &value)?);
+                    if value == b"only-is-on-demand" {
+                        args.recurse_only_is_on_demand = true;
+                    } else {
+                        args.recurse_submodules =
+                            Some(push::parse_recurse_submodules("--recurse-submodules", &value)?);
+                    }
                 }
             }
             Id::Thin => args.thin = on,

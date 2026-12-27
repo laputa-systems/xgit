@@ -1011,7 +1011,7 @@ fn collect_gitlinks(
     Ok(())
 }
 
-fn gitlinks_of_commit(odb: &Odb, commit: &Oid) -> Result<std::collections::BTreeMap<Vec<u8>, Oid>> {
+pub(crate) fn gitlinks_of_commit(odb: &Odb, commit: &Oid) -> Result<std::collections::BTreeMap<Vec<u8>, Oid>> {
     let mut out = std::collections::BTreeMap::new();
     let Some(headers) = odb.commit(commit).map_err(Error::from)? else { return Ok(out) };
     let mut prefix = Vec::new();
@@ -1168,7 +1168,7 @@ fn fetch_recurse_mode(
         crate::submodule::FetchRecurse::None => RecurseSubmodules::Default,
     });
     if let Some(module) = module
-        && let Some(value) = crate::submodule::config_value(config, &module.name, b"fetchRecurseSubmodules")
+        && let Some(value) = crate::submodule::config_value(config, &module.name, b"fetchrecursesubmodules")
     {
         fetch_recurse = Some(parse_fetch_recurse_submodules_arg(
             "submodule.fetchRecurseSubmodules",
