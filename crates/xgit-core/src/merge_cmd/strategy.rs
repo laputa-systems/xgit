@@ -205,8 +205,13 @@ fn dirty_worktree_paths(
         }
     }
     for path in changed {
+        let head_mode = head_entries.get(path).map(|(mode, _)| *mode);
+        let result_mode = result_entries.get(path).map(|(mode, _)| *mode);
         match index_by_path.get(path.as_slice()) {
             Some(entry) => {
+                if entry.mode == Mode::GITLINK {
+                    continue;
+                }
                 match worktree.lstat(path) {
                     Ok(meta) if !meta.is_dir() => {
                         let mode = worktree.mode(Some(entry), &meta);
@@ -231,11 +236,13 @@ fn dirty_worktree_paths(
                     }
                 }
             }
-            None => {
-                if worktree.lstat(path).is_ok() {
-                    dirty.push(path.clone());
-                }
-            }
+            None => match worktree.lstat(path) {
+                Ok(meta)
+                    if meta.is_dir()
+                        && (head_mode == Some(Mode::GITLINK) || result_mode == Some(Mode::GITLINK)) => {}
+                Ok(_) => dirty.push(path.clone()),
+                Err(_) => {}
+            },
         }
     }
     Ok(dirty)
