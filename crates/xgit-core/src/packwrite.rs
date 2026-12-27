@@ -22,6 +22,7 @@ use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
 use crate::packidx::{IndexOptions, Version};
+use crate::progress::Progress as Meter;
 use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::{Error, Result};
@@ -411,7 +412,18 @@ pub fn run(
         warnings: Vec::new(),
         write_bitmap_index: options.write_bitmap_index,
     };
+    let mut enumerating = (options.progress != Progress::None && !options.cruft)
+        .then(|| Meter::start(environment, "Enumerating objects", None));
     packer.select()?;
+    if let Some(progress) = enumerating.as_mut() {
+        if packer.entries.nr_result > 0 {
+            let count = u64::try_from(packer.entries.nr_result).unwrap_or(u64::MAX);
+            progress.update(stderr, count);
+        }
+    }
+    if let Some(progress) = enumerating {
+        progress.stop(stderr);
+    }
     // Bitmap writing depends on the bitmap module; quiet mode writes the pack without one.
     if packer.write_bitmap_index == BitmapWrite::Yes {
         return Err(Error::unsupported("--write-bitmap-index"));

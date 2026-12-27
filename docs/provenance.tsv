@@ -788,4 +788,14 @@ crates/xgit-core/src/fsmonitor/ipc.rs	git	fsmonitor-ipc.c compat/simple-ipc/ipc-
 crates/xgit-core/src/fsmonitor/unicode.rs	git	compat/precompose_utf8.c	GPL-2.0-only
 crates/xgit-core/src/fsmonitor/watch.rs	git	compat/fsmonitor/fsm-listen-darwin.c builtin/fsmonitor--daemon.c	GPL-2.0-only
 crates/xgit-cli/src/commands/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only
+crates/xgit-cli/src/commands/maintenance.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/config.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/register.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/schedule.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/tasks.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/schedule/crontab.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/schedule/launchctl.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/schedule/schtasks.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/maintenance/schedule/systemd.rs	git	builtin/gc.c	GPL-2.0-only
 crates/xgit-core/src/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only

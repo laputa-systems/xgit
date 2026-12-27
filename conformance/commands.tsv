@@ -115,7 +115,7 @@ repack	G	required	pack-objects,multi-pack-index	repack	2
 prune-packed	G	required	cat-file	-	1	
 prune	G	required	rev-list,prune-packed	reachable	1	
 gc	G	required	repack,prune,reflog,commit-graph,pack-refs	gc	6	
-maintenance	G	required	gc	maintenance	0	
+maintenance	G	required	gc	maintenance,conformance/commands.tsv,crates/xgit-core/src/fetch.rs,crates/xgit-core/src/clone/setup.rs,crates/xgit-core/src/receive_pack.rs,crates/xgit-cli/src/commands/commit.rs,crates/xgit-core/src/lockfile.rs,crates/xgit-core/src/packwrite.rs	0	
 commit-graph	G	required	rev-list	commit-graph,bloom,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-cli/src/commands/rev_parse.rs	0	
 multi-pack-index	G	required	pack-objects	midx,bitmap	0	
 backfill	G	required	fetch	promisor,crates/xgit-core/src/odb.rs,crates/xgit-core/src/odb/,crates/xgit-core/src/fetch_pack/packgen.rs,crates/xgit-core/src/fetch_pack/client.rs,crates/xgit-core/src/fetch/connectivity.rs,crates/xgit-core/src/index_pack/examine.rs,conformance/commands.tsv	0	partial clone, used by the fleet

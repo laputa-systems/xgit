@@ -410,6 +410,9 @@ pub fn run(
         &commands,
         &push_options,
     )?;
+    if settings.auto_gc {
+        let _ = crate::maintenance::run_auto_maintenance(repository, environment, directory, true, true)?;
+    }
     if client.use_sideband {
         wire::flush(&mut *diag.out)?;
         diag.out.flush().map_err(wire::write_failure)?;

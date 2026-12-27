@@ -358,6 +358,7 @@ pub fn fetch_mapped_refs(
         };
         args.quiet = settings.verbosity < 0;
         args.lock_pack = true;
+        args.pack_lockfiles = true;
         args.keep_pack = true;
         args.use_thin_pack = true;
         args.include_tag = settings.include_tag;

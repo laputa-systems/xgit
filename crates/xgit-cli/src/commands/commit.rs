@@ -2690,6 +2690,14 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
         }
 
+        let _ = xgit_core::maintenance::run_auto_maintenance(
+            &repository,
+            &environment,
+            &directory,
+            cli.quiet != 0,
+            false,
+        )?;
+
         let root = repository.work_tree.as_deref().unwrap_or(repository.git_dir.as_path());
         let mut child_env = environment.clone();
         let author_split = ident::split_ident_line(&commit.author);
