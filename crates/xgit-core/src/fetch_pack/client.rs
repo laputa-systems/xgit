@@ -238,21 +238,21 @@ fn write_flush_to<W: Write>(out: &mut W) -> Result<()> {
     pktline::write_flush(out).map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))
 }
 
-fn push_line(buffer: &mut Vec<u8>, line: &[u8]) {
+pub(super) fn push_line(buffer: &mut Vec<u8>, line: &[u8]) {
     let mut with_newline = line.to_vec();
     with_newline.push(b'\n');
     let _ = pktline::write(buffer, &with_newline);
 }
 
-fn push_flush(buffer: &mut Vec<u8>) {
+pub(super) fn push_flush(buffer: &mut Vec<u8>) {
     let _ = pktline::write_flush(buffer);
 }
 
-fn push_delim(buffer: &mut Vec<u8>) {
+pub(super) fn push_delim(buffer: &mut Vec<u8>) {
     let _ = pktline::write_delim(buffer);
 }
 
-fn send_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
+pub(super) fn send_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
     out.write_all(buffer).map_err(|error| Error::fatal(format!("unable to write to remote: {}", crate::error::errno_text(&error))))
 }
 
