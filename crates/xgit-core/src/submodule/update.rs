@@ -32,7 +32,7 @@ pub struct UpdateOptions {
     pub object_storage_format: Option<Vec<u8>>,
     pub dissociate: bool,
     pub depth: i64,
-    pub max_jobs: i64,
+    pub max_jobs: Option<i64>,
     pub recommend_shallow: i32,
     pub quiet: bool,
     pub progress: bool,
@@ -57,7 +57,7 @@ impl Default for UpdateOptions {
             object_storage_format: None,
             dissociate: false,
             depth: 0,
-            max_jobs: 1,
+            max_jobs: None,
             recommend_shallow: -1,
             quiet: false,
             progress: false,
@@ -90,13 +90,29 @@ pub fn module_update(
             requested: false,
         });
     }
-    if options.max_jobs < 0 {
+    let requested_jobs = options.max_jobs;
+    if let Some(jobs) = requested_jobs
+        && jobs < 0
+    {
         return Err(Error::Fatal(b"'--jobs' cannot be negative".to_vec()));
     }
-    if options.max_jobs == 0 {
-        options.max_jobs = std::thread::available_parallelism()
-            .map_or(1, |count| count.get() as i64);
+    let mut jobs_choice = requested_jobs;
+    if jobs_choice.is_none()
+        && let Some(jobs) = state.repository.config.integer("submodule.fetchjobs")?
+    {
+        if jobs < 0 {
+            return Err(Error::Fatal(
+                b"negative values not allowed for submodule.fetchJobs".to_vec(),
+            ));
+        }
+        jobs_choice = Some(jobs);
     }
+    options.max_jobs = Some(match jobs_choice {
+        None => 1,
+        Some(0) => std::thread::available_parallelism()
+            .map_or(1, |count| count.get() as i64),
+        Some(jobs) => jobs,
+    });
     if let Some(format) = &options.ref_storage_format
         && crate::repository::ref_storage(format).is_none()
     {
@@ -106,16 +122,6 @@ pub fn module_update(
         && crate::repository::object_storage(format).is_none()
     {
         return Err(Error::Fatal(super::bytes(&[b"unknown object storage format '", format, b"'"])));
-    }
-    if let Some(jobs) = state.repository.config.integer("submodule.fetchjobs")? {
-        if jobs < 0 {
-            return Err(Error::Fatal(
-                b"negative values not allowed for submodule.fetchJobs".to_vec(),
-            ));
-        }
-        if jobs > 0 {
-            options.max_jobs = jobs;
-        }
     }
     let modules = state.modules(&options.paths, err)?;
     let warn_if_uninitialized = !options.paths.is_empty();
@@ -165,7 +171,11 @@ fn update_submodules(
     err: &mut dyn std::io::Write,
 ) -> Result<u8> {
     crate::trace::TRACE.printf(
-        format!("run_processes_parallel: preparing to run up to {} tasks", options.max_jobs).as_bytes(),
+        format!(
+            "run_processes_parallel: preparing to run up to {} tasks",
+            options.max_jobs.unwrap_or(1)
+        )
+        .as_bytes(),
     );
     let mut entries: Vec<UpdateEntry> = Vec::new();
     for module in modules {

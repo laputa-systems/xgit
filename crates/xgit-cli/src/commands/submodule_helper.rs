@@ -598,9 +598,9 @@ fn dispatch(
                 dissociate: parsed.flag("dissociate"),
                 depth: parsed.integer("depth", "option `depth'")?,
                 max_jobs: if parsed.value("jobs").is_some() {
-                    parsed.integer("jobs", "option `jobs'")?
+                    Some(parsed.integer("jobs", "option `jobs'")?)
                 } else {
-                    1
+                    None
                 },
                 recommend_shallow,
                 quiet: parsed.flag("quiet"),

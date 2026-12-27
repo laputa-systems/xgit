@@ -1091,10 +1091,7 @@ pub fn run(
             init: true,
             recursive: true,
             depth: if options.shallow_submodules { 1 } else { 0 },
-            max_jobs: match options.max_jobs {
-                Some(jobs) if jobs >= 0 => jobs,
-                _ => 1,
-            },
+            max_jobs: options.max_jobs,
             progress: options.progress.unwrap_or(false),
             quiet: options.verbosity < 0,
             remote: options.remote_submodules,
