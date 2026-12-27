@@ -456,6 +456,16 @@ impl Strategies for CliStrategies {
             };
             return xgit_core::merge_strategies::resolve(&words, &mut shell);
         }
+        if strategy == b"octopus" {
+            let words: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
+            let mut shell = StrategyShell {
+                environment: &self.environment,
+                is_forced_bare: self.is_forced_bare,
+                out,
+                err,
+            };
+            return xgit_core::merge_strategies::octopus(&words, &mut shell);
+        }
         if strategy == b"recursive" || strategy == b"ort" {
             return Err(Error::unsupported(format!(
                 "merge strategy '{}'",

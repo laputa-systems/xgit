@@ -747,7 +747,7 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
     let has_squash_msg = session.repository.git_dir.join("SQUASH_MSG").exists();
 
     let committable = index_differs_from_head(session)?;
-    if !committable && !request.allow_empty {
+    if !amend && !committable && !request.allow_empty {
         empty_commit_advice(session)?;
         return Ok(1);
     }
@@ -832,24 +832,16 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         Err(Failure::Printed) => return Ok(1),
         Err(other) => return Err(other),
     };
-    if !request.allow_empty {
-        let first_tree = if amend {
-            let parent = current.as_ref().and_then(|(_, commit)| commit.parents.first().copied());
-            match parent {
-                Some(parent) => read_commit(session, &parent)?.tree,
-                None => super::merge::ensure_empty_tree(session)?,
-            }
-        } else {
-            match &current {
-                Some((_, commit)) => {
-                    if commit.tree == super::merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)? {
-                        super::merge::ensure_empty_tree(session)?
-                    } else {
-                        commit.tree
-                    }
+    if !amend && !request.allow_empty {
+        let first_tree = match &current {
+            Some((_, commit)) => {
+                if commit.tree == super::merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)? {
+                    super::merge::ensure_empty_tree(session)?
+                } else {
+                    commit.tree
                 }
-                None => super::merge::ensure_empty_tree(session)?,
             }
+            None => super::merge::ensure_empty_tree(session)?,
         };
         if first_tree == tree {
             empty_commit_advice(session)?;
@@ -866,13 +858,19 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
             None => (Vec::new(), Vec::new()),
         }
     } else {
-        (
-            match &current {
-                Some((oid, _)) => vec![*oid],
-                None => Vec::new(),
-            },
-            Vec::new(),
-        )
+        let mut parents = match &current {
+            Some((oid, _)) => vec![*oid],
+            None => Vec::new(),
+        };
+        if let Ok(data) = fs::read(session.repository.git_dir.join("MERGE_HEAD")) {
+            for line in data.split(|&byte| byte == b'\n') {
+                let line = crate::ctype::trim(line);
+                if let Some(oid) = Oid::from_hex(session.hash, line) {
+                    parents.push(oid);
+                }
+            }
+        }
+        (parents, Vec::new())
     };
     let options = session.options.clone();
     if options.ignore_date {
