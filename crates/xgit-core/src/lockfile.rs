@@ -90,6 +90,10 @@ impl Lock {
         &self.lock
     }
 
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+
     /// Replaces the target atomically. Durability is the caller's choice: sync first when
     /// `core.fsync` covers this kind of file.
     pub fn commit(mut self) -> io::Result<()> {

@@ -280,19 +280,25 @@ fn read_update_refs(session: &mut Session<'_, '_>) -> BTreeMap<Vec<u8>, UpdateRe
     let mut index = 0usize;
     while index + 2 < lines.len() {
         let name = lines[index].to_vec();
-        let before = Oid::from_hex(session.hash, lines[index + 1]);
-        let after = Oid::from_hex(session.hash, lines[index + 2]);
-        if before.is_none() || after.is_none() {
+        let Some(before) = Oid::from_hex(session.hash, lines[index + 1]) else {
             let mut text = b"warning: update-refs file at '".to_vec();
             text.extend_from_slice(path.as_os_str().as_bytes());
             text.extend_from_slice(b"' is invalid\n");
             let _ = session.err.write_all(&text);
             break;
-        }
-        map.insert(
-            name,
-            UpdateRefRecord { before, after },
-        );
+        };
+        let Some(after) = Oid::from_hex(session.hash, lines[index + 2]) else {
+            let mut text = b"warning: update-refs file at '".to_vec();
+            text.extend_from_slice(path.as_os_str().as_bytes());
+            text.extend_from_slice(b"' is invalid\n");
+            let _ = session.err.write_all(&text);
+            break;
+        };
+        let record = UpdateRefRecord {
+            before: if before.is_null() { None } else { Some(before) },
+            after: if after.is_null() { None } else { Some(after) },
+        };
+        map.insert(name, record);
         index += 3;
     }
     map
@@ -420,6 +426,46 @@ pub fn add_update_ref_commands(
     Ok(())
 }
 
+/// Upstream `todo_list_filter_update_refs`.
+pub fn todo_list_filter_update_refs(
+    session: &mut Session<'_, '_>,
+    list: &TodoList,
+) -> SResult<()> {
+    let mut map = read_update_refs(session);
+    let mut updated = false;
+    map.retain(|name, record| {
+        if record.after.is_some() {
+            return true;
+        }
+        let found = list.items.iter().any(|item| {
+            item.command == TodoCommand::UpdateRef && list.arg(item) == name.as_slice()
+        });
+        if !found {
+            updated = true;
+        }
+        found
+    });
+    for item in &list.items {
+        if item.command != TodoCommand::UpdateRef {
+            continue;
+        }
+        let name = list.arg(item).to_vec();
+        if map.contains_key(&name) {
+            continue;
+        }
+        let before = match session.refs.resolve(&name).map_err(Failure::Fatal)? {
+            crate::refs::Resolution::Found { oid, .. } => Some(oid),
+            _ => None,
+        };
+        map.insert(name, UpdateRefRecord { before, after: None });
+        updated = true;
+    }
+    if updated {
+        write_update_refs(session, &map)?;
+    }
+    Ok(())
+}
+
 pub fn do_update_ref(session: &mut Session<'_, '_>, refname: &[u8]) -> SResult<i32> {
     let mut map = read_update_refs(session);
     if let Some(record) = map.get_mut(refname) {
@@ -452,7 +498,11 @@ pub fn do_update_refs(session: &mut Session<'_, '_>, quiet: bool) -> SResult<i32
         };
         match session.refs.update(vec![update], &context) {
             Ok(()) => updated.push(name.clone()),
-            Err(_) => {
+            Err(error) => {
+                let line = crate::reset::reflog_error(name, &error);
+                if let crate::Error::Failed { message, .. } = line {
+                    session.error_line(&message)?;
+                }
                 result = 1;
                 failed.push(name.clone());
             }
@@ -478,8 +528,6 @@ pub fn do_update_refs(session: &mut Session<'_, '_>, quiet: bool) -> SResult<i32
             session.write_err(&text)?;
         }
     }
-    let path = update_refs_path(session);
-    let _ = fs::remove_file(path);
     Ok(result)
 }
 
@@ -498,6 +546,11 @@ fn commit_merge_commit(
     reflog_action: &[u8],
     edit_message: bool,
 ) -> SResult<i32> {
+    if session.options.gpg_sign.is_some() {
+        return Err(Failure::Fatal(crate::Error::unsupported(
+            "signing a commit with -S/--gpg-sign",
+        )));
+    }
     let tree = match crate::cache_tree::write_tree(
         &mut session.index,
         session.odb,
@@ -741,9 +794,7 @@ pub fn do_merge(
             IdentFlags::STRICT,
         )
         .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))?;
-        let mut script = b"author ".to_vec();
-        script.extend_from_slice(&info);
-        write_author_script(session, &script)?;
+        write_author_script(session, &info)?;
         session.message = if let Some(oneline) = oneline {
             oneline.to_vec()
         } else {
@@ -906,7 +957,7 @@ fn stopped_at_head(session: &mut Session<'_, '_>) -> SResult<()> {
     {
         let short = session
             .names
-            .abbreviate(&oid, Some(crate::diff::DEFAULT_ABBREV))
+            .abbreviate(&oid, None)
             .map_err(Failure::Fatal)?;
         let rest = commit::skip_blank_lines(&commit.message);
         let end = rest.iter().position(|&byte| byte == b'\n').unwrap_or(rest.len());
@@ -960,23 +1011,20 @@ fn pick_one_commit(
     list: &TodoList,
     final_fixup: bool,
     check_todo: &mut bool,
+    reschedule: &mut bool,
 ) -> SResult<i32> {
     let item = list.items[list.current].clone();
     let arg = list.arg(&item).to_vec();
     let outcome = pick::do_rebase_pick(session, ctx, &item, final_fixup, check_todo)?;
-    let mut reschedule = false;
     let mut res = match outcome {
         PickOutcome::Error => {
-            reschedule = true;
+            *reschedule = true;
             -1
         }
         PickOutcome::Conflicts => 1,
         PickOutcome::Ok | PickOutcome::Dropped => 0,
     };
-    if reschedule {
-        let advice = rescheduled_advice(list, &item);
-        let topic = Topic::MergeConflict;
-        let _ = session.advise_plain(topic, &advice);
+    if *reschedule {
         return Ok(-1);
     }
     if item.command == TodoCommand::Edit {
@@ -987,7 +1035,7 @@ fn pick_one_commit(
                 .names
                 .abbreviate(
                     item.commit.as_ref().unwrap_or(&Oid::null(session.hash)),
-                    Some(crate::diff::DEFAULT_ABBREV),
+                    None,
                 )
                 .map_err(Failure::Fatal)?;
             let mut text = b"Stopped at ".to_vec();
@@ -1127,7 +1175,7 @@ pub fn pick_commits(
         let mut res: i32 = 0;
         if item.command.is_pick_or_similar() {
             let final_fixup = list.is_final_fixup();
-            res = pick_one_commit(session, ctx, list, final_fixup, &mut check_todo)?;
+            res = pick_one_commit(session, ctx, list, final_fixup, &mut check_todo, &mut reschedule)?;
             if res == 0 && item.command == TodoCommand::Edit {
                 return Ok(0);
             }
@@ -1281,7 +1329,7 @@ pub fn pick_commits(
         {
             let stat = pick::render_diffstat(session, &orig, &head)?;
             if !stat.is_empty() {
-                session.write_err(&stat)?;
+                session.write_out(&stat)?;
             }
         }
     }
@@ -1298,11 +1346,10 @@ pub fn pick_commits(
         session.write_err(&text)?;
     }
     let quiet = session.options.quiet;
-    let update_status = do_update_refs(session, quiet)?;
-    rebase_state::remove_merge_state(session)?;
-    if update_status != 0 {
+    if do_update_refs(session, quiet)? != 0 {
         return Ok(1);
     }
+    rebase_state::remove_merge_state(session)?;
     Ok(0)
 }
 

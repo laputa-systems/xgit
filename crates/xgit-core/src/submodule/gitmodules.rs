@@ -134,6 +134,19 @@ impl Gitmodules {
         parse_modules(&object.data, None, odb)
     }
 
+    /// Reads `.gitmodules` from `commit`'s tree, as `config_from` does for a treeish.
+    pub(crate) fn load_commit(odb: &Odb, commit: &crate::oid::Oid) -> Result<Option<Self>> {
+        let Some(headers) = odb.commit(commit).map_err(Error::from)? else { return Ok(None) };
+        let Some(located) = tree::find(odb, &headers.tree, b".gitmodules").map_err(Error::from)? else {
+            return Ok(None);
+        };
+        let Some(object) = odb.read(&located.oid)? else { return Ok(None) };
+        if object.kind != ObjectKind::Blob {
+            return Ok(None);
+        }
+        parse_modules(&object.data, None, odb).map(Some)
+    }
+
     pub fn by_path(&self, path: &[u8]) -> Option<&Submodule> {
         self.modules.iter().rev().find(|module| module.path.as_deref() == Some(path))
     }
@@ -274,6 +287,16 @@ pub(crate) fn is_active_named(
         return Ok(pathspec.match_pathspec(path, 0, None, true).is_matched());
     }
     Ok(super::config_value(&repository.config, name, b"url").is_some())
+}
+
+/// Whether `path` is an active submodule with this `.gitmodules` entry.
+pub(crate) fn is_module_active(
+    repository: &Repository,
+    environment: &crate::environment::Environment,
+    module: &Submodule,
+    path: &[u8],
+) -> Result<bool> {
+    is_active_named(repository, environment, &module.name, path)
 }
 
 /// Whether `path` is an active submodule. Upstream `is_submodule_active`.

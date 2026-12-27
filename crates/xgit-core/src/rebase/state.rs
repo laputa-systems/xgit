@@ -585,7 +585,7 @@ pub fn create_autostash(session: &mut Session<'_, '_>, path: &Path) -> SResult<(
     write_file(path, oid.to_string().as_bytes()).map_err(Failure::Fatal)?;
     let short = session
         .names
-        .abbreviate(&oid, Some(crate::diff::DEFAULT_ABBREV))
+        .abbreviate(&oid, None)
         .map_err(Failure::Fatal)?;
     let mut line = b"Created autostash: ".to_vec();
     line.extend_from_slice(&short);
@@ -946,7 +946,10 @@ pub fn replay_options(options: &Options, config: &crate::config::Config) -> Resu
     replay.reschedule_failed_exec = options.reschedule_failed_exec > 0;
     replay.committer_date_is_author_date = options.committer_date_is_author_date;
     replay.ignore_date = options.ignore_date;
-    replay.gpg_sign = options.gpg_sign_opt.clone();
+    replay.gpg_sign = options
+        .gpg_sign_opt
+        .as_ref()
+        .map(|value| value.strip_prefix(b"-S").unwrap_or(value).to_vec());
     replay.reflog_action = Some(options.reflog_action.clone());
     replay.strategy = options.strategy.clone();
     replay.xopts = options.strategy_opts.clone();

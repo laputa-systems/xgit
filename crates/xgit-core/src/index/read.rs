@@ -2,6 +2,7 @@
 //! allocated from a count alone.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
@@ -11,6 +12,7 @@ use super::{
     Index, NAME_LENGTH, RESOLVE_UNDO, SKIP_WORKTREE, SPARSE_DIRECTORIES, SPLIT_INDEX, Stage, Stat, UNTRACKED_CACHE,
     resolve_undo,
 };
+use super::split::{self, Link, Split};
 use crate::error::{errno_text, message};
 use crate::odb::{Notice, Notices};
 use crate::oid::{HashKind, Oid};
@@ -48,57 +50,12 @@ impl Index {
     /// Parses a whole file and checks its order and its checksum. A checksum of zeros, which
     /// `index.skipHash` writes, is not checked.
     pub fn parse(path: &Path, data: &[u8], hash: HashKind, notices: &Notices) -> Result<Self> {
-        if data.len() < HEADER + hash.raw_len() {
-            let text = ": index file smaller than expected";
-            return Err(Error::Fatal(message([&path as _, &text as _])));
-        }
-        let (body, trailer) = data.split_at(data.len() - hash.raw_len());
-        if !body.starts_with(b"DIRC") {
-            let signature = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
-            notices.error(format!("bad signature 0x{signature:08x}"));
-            return Err(corrupt());
-        }
-        let version = read_u32(body, 4).ok_or_else(corrupt)?;
-        if !(2..=4).contains(&version) {
-            notices.error(format!("bad index version {version}"));
-            return Err(corrupt());
-        }
-        let checksum = Oid::from_raw(hash, trailer).ok_or_else(corrupt)?;
-        if !checksum.is_null() {
-            let mut hasher = hash.hasher();
-            hasher.update(body);
-            if hasher.finish() != Ok(checksum) {
-                notices.error("bad index file sha1 signature");
-                return Err(corrupt());
-            }
-        }
-
-        let count = read_u32(body, 8).ok_or_else(corrupt)?;
-        let mut entries: Vec<Entry> = Vec::new();
-        let mut names = 0_usize;
-        let mut at = HEADER;
-        for _ in 0..count {
-            let previous = (version == 4).then(|| entries.last().map_or(&b""[..], |entry| &entry.path));
-            let (entry, length) = parse_entry(&body[at..], previous, hash)?;
-            if let Some(previous) = entries.last() {
-                check_order(previous, &entry)?;
-            }
-            names = names.saturating_add(entry.path.len());
-            if names / MAX_EXPANSION > data.len() {
-                return Err(Error::unsupported("an index whose paths take over 128 times its size"));
-            }
-            entries.push(entry);
-            at += length;
-        }
-        let mut index = Self { version, entries, ..Self::empty(hash) };
-        if index.entries.iter().any(|entry| entry.mode.is_directory()) {
-            index.sparsity = super::sparse::Sparsity::Collapsed;
-        }
-        index.parse_extensions(&body[at..], notices)?;
-        Ok(index)
+        let (index, raw) = parse_raw(path, data, hash, notices)?;
+        finish_parse(index, raw, path, hash, notices)
     }
 
-    fn parse_extensions(&mut self, mut data: &[u8], notices: &Notices) -> Result<()> {
+    fn parse_extensions(&mut self, mut data: &[u8], notices: &Notices) -> Result<RawParse> {
+        let mut raw = RawParse { link: None, fsmonitor: None };
         while !data.is_empty() {
             let (signature, rest) = data.split_first_chunk::<4>().ok_or_else(corrupt)?;
             let size = read_u32(rest, 0).ok_or_else(corrupt)? as usize;
@@ -108,11 +65,7 @@ impl Index {
                 CACHE_TREE | UNTRACKED_CACHE => {}
                 FSMONITOR => {
                     if let Some((token, dirty)) = parse_fsmonitor_extension(content) {
-                        let dirty: std::collections::HashSet<usize> = dirty.into_iter().collect();
-                        for (at, entry) in self.entries.iter_mut().enumerate() {
-                            entry.fsmonitor_valid = entry.mode != Mode::GITLINK && !dirty.contains(&at);
-                        }
-                        self.fsmonitor_token = Some(token);
+                        raw.fsmonitor = Some((token, dirty));
                     }
                 }
                 SPARSE_DIRECTORIES => {
@@ -128,10 +81,8 @@ impl Index {
                     continue;
                 }
                 SPLIT_INDEX => {
-                    let base = content.get(..self.hash.raw_len()).ok_or_else(corrupt)?;
-                    if base.iter().any(|&byte| byte != 0) {
-                        return Err(Error::unsupported("reading a split index"));
-                    }
+                    raw.link = Some(split::parse_link(content, self.hash)?);
+                    continue;
                 }
                 [b'A'..=b'Z', ..] => {
                     let text = message([&"ignoring " as _, &&signature[..] as _, &" extension" as _]);
@@ -146,12 +97,226 @@ impl Index {
             }
             self.extensions.push(Extension { signature: *signature, data: content.to_vec() });
         }
-        Ok(())
+        Ok(raw)
     }
 }
 
 fn corrupt() -> Error {
     Error::fatal("index file corrupt")
+}
+
+struct RawParse {
+    link: Option<Link>,
+    fsmonitor: Option<(Vec<u8>, Vec<usize>)>,
+}
+
+fn parse_raw(path: &Path, data: &[u8], hash: HashKind, notices: &Notices) -> Result<(Index, RawParse)> {
+    if data.len() < HEADER + hash.raw_len() {
+        let text = ": index file smaller than expected";
+        return Err(Error::Fatal(message([&path as _, &text as _])));
+    }
+    let (body, trailer) = data.split_at(data.len() - hash.raw_len());
+    if !body.starts_with(b"DIRC") {
+        let signature = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+        notices.error(format!("bad signature 0x{signature:08x}"));
+        return Err(corrupt());
+    }
+    let version = read_u32(body, 4).ok_or_else(corrupt)?;
+    if !(2..=4).contains(&version) {
+        notices.error(format!("bad index version {version}"));
+        return Err(corrupt());
+    }
+    let checksum = Oid::from_raw(hash, trailer).ok_or_else(corrupt)?;
+    if !checksum.is_null() {
+        let mut hasher = hash.hasher();
+        hasher.update(body);
+        if hasher.finish() != Ok(checksum) {
+            notices.error("bad index file sha1 signature");
+            return Err(corrupt());
+        }
+    }
+
+    let count = read_u32(body, 8).ok_or_else(corrupt)?;
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut names = 0_usize;
+    let mut at = HEADER;
+    for _ in 0..count {
+        let previous = (version == 4).then(|| entries.last().map_or(&b""[..], |entry| &entry.path));
+        let (entry, length) = parse_entry(&body[at..], previous, hash)?;
+        names = names.saturating_add(entry.path.len());
+        if names / MAX_EXPANSION > data.len() {
+            return Err(Error::unsupported("an index whose paths take over 128 times its size"));
+        }
+        entries.push(entry);
+        at += length;
+    }
+    let mut index = Index { version, entries, ..Index::empty(hash) };
+    if index.entries.iter().any(|entry| entry.mode.is_directory()) {
+        index.sparsity = super::sparse::Sparsity::Collapsed;
+    }
+    let raw = index.parse_extensions(&body[at..], notices)?;
+    Ok((index, raw))
+}
+
+fn finish_parse(
+    mut index: Index,
+    raw: RawParse,
+    path: &Path,
+    hash: HashKind,
+    notices: &Notices,
+) -> Result<Index> {
+    let RawParse { link, fsmonitor } = raw;
+    match link {
+        Some(link) if !link.base_oid.is_null() => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let base_path = parent.join(format!("sharedindex.{}", link.base_oid));
+            let data = match std::fs::read(&base_path) {
+                Ok(data) => data,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::fatal(format!(
+                        "broken index, expect {} in {}, got {}",
+                        link.base_oid,
+                        base_path.display(),
+                        Oid::null(hash)
+                    )));
+                }
+                Err(error) => return Err(Error::io("cannot read", &base_path, &error)),
+            };
+            let (base_index, base_raw) = parse_raw(&base_path, &data, hash, notices)?;
+            if base_raw.link.is_some() {
+                return Err(Error::fatal("a shared index cannot be split"));
+            }
+            let got = data
+                .get(data.len() - hash.raw_len()..)
+                .and_then(|raw| Oid::from_raw(hash, raw))
+                .unwrap_or_else(|| Oid::null(hash));
+            if got != link.base_oid {
+                return Err(Error::fatal(format!(
+                    "broken index, expect {} in {}, got {}",
+                    link.base_oid,
+                    base_path.display(),
+                    got
+                )));
+            }
+            let base_entries = base_index.entries;
+            if base_entries.iter().any(|entry| entry.path.is_empty()) {
+                return Err(corrupt());
+            }
+            let main_entries = std::mem::take(&mut index.entries);
+            let replacements = link.replace.len();
+            if replacements > main_entries.len()
+                || main_entries[..replacements].iter().any(|entry| !entry.path.is_empty())
+                || main_entries[replacements..].iter().any(|entry| entry.path.is_empty())
+            {
+                return Err(corrupt());
+            }
+            let base_len = base_entries.len();
+            let mut slots: Vec<Option<Entry>> = base_entries
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(at, mut entry)| {
+                    entry.base_index = u32::try_from(at + 1).unwrap_or(u32::MAX);
+                    Some(entry)
+                })
+                .collect();
+            for (at, &position) in link.replace.iter().enumerate() {
+                if position >= base_len {
+                    return Err(Error::fatal(format!(
+                        "position for replacement {position} exceeds base index size {base_len}"
+                    )));
+                }
+                let mut entry = main_entries[at].clone();
+                entry.path = base_entries[position].path.clone();
+                entry.base_index = u32::try_from(position + 1).unwrap_or(u32::MAX);
+                slots[position] = Some(entry);
+            }
+            for &position in &link.delete {
+                if position >= base_len {
+                    return Err(Error::fatal(format!(
+                        "position for delete {position} exceeds base index size {base_len}"
+                    )));
+                }
+                slots[position] = None;
+            }
+            let base: Vec<Entry> = slots.into_iter().flatten().collect();
+            let entries = merge_sorted(base, &main_entries[replacements..]);
+            let base_snapshot = base_entries
+                .into_iter()
+                .map(|mut entry| {
+                    entry.base_index = 0;
+                    entry
+                })
+                .collect();
+            index.entries = entries;
+            index.split = Some(Split { base_oid: Some(link.base_oid), base: base_snapshot, ordered: false });
+            record_order(&index.entries)?;
+        }
+        Some(_) => {
+            if index.entries.iter().any(|entry| entry.path.is_empty()) {
+                return Err(corrupt());
+            }
+            index.split = Some(Split { base_oid: None, base: Vec::new(), ordered: false });
+            record_order(&index.entries)?;
+        }
+        None => {
+            if index.entries.iter().any(|entry| entry.path.is_empty()) {
+                return Err(corrupt());
+            }
+            record_order(&index.entries)?;
+        }
+    }
+    if let Some((token, dirty)) = fsmonitor {
+        let dirty: HashSet<usize> = dirty.into_iter().collect();
+        for (at, entry) in index.entries.iter_mut().enumerate() {
+            entry.fsmonitor_valid = entry.mode != Mode::GITLINK && !dirty.contains(&at);
+        }
+        index.fsmonitor_token = Some(token);
+    }
+    Ok(index)
+}
+
+fn merge_sorted(base: Vec<Entry>, additions: &[Entry]) -> Vec<Entry> {
+    let mut out = Vec::with_capacity(base.len() + additions.len());
+    let mut at = 0usize;
+    let mut next = 0usize;
+    while at < base.len() || next < additions.len() {
+        if next >= additions.len() {
+            out.push(base[at].clone());
+            at += 1;
+            continue;
+        }
+        if at >= base.len() {
+            out.push(additions[next].clone());
+            next += 1;
+            continue;
+        }
+        let base_key = (base[at].path.as_slice(), base[at].stage);
+        let add_key = (additions[next].path.as_slice(), additions[next].stage);
+        match base_key.cmp(&add_key) {
+            Ordering::Less => {
+                out.push(base[at].clone());
+                at += 1;
+            }
+            Ordering::Greater => {
+                out.push(additions[next].clone());
+                next += 1;
+            }
+            Ordering::Equal => {
+                at += 1;
+                out.push(additions[next].clone());
+                next += 1;
+            }
+        }
+    }
+    out
+}
+
+fn record_order(entries: &[Entry]) -> Result<()> {
+    for pair in entries.windows(2) {
+        check_order(&pair[0], &pair[1])?;
+    }
+    Ok(())
 }
 
 /// The token and dirty entries of the `FSMN` extension. Upstream
@@ -181,17 +346,19 @@ pub(crate) fn parse_fsmonitor_extension(data: &[u8]) -> Option<(Vec<u8>, Vec<usi
     }
     let size = read_u32(rest, 0)? as usize;
     let bitmap = rest.get(4..4 + size)?;
-    let bits = parse_ewah(bitmap)?;
+    let (bits, _) = parse_ewah(bitmap)?;
     Some((token, bits))
 }
 
-fn parse_ewah(data: &[u8]) -> Option<Vec<usize>> {
+pub(super) fn parse_ewah(data: &[u8]) -> Option<(Vec<usize>, usize)> {
     let bit_size = read_u32(data, 0)? as usize;
     let word_count = read_u32(data, 4)? as usize;
     let words_start = 8usize;
     let words_bytes = word_count.checked_mul(8)?;
     let words_end = words_start.checked_add(words_bytes)?;
     data.get(words_start..words_end)?;
+    let used = words_end.checked_add(4)?;
+    data.get(used..)?;
     let mut words = Vec::with_capacity(word_count);
     for chunk in data[words_start..words_end].as_chunks::<8>().0 {
         words.push(u64::from_be_bytes(*chunk));
@@ -226,10 +393,10 @@ fn parse_ewah(data: &[u8]) -> Option<Vec<usize>> {
             pointer += 1;
         }
     }
-    Some(set)
+    Some((set, used))
 }
 
-fn encode_ewah(bits: &[usize]) -> Vec<u8> {
+pub(super) fn encode_ewah(bits: &[usize]) -> Vec<u8> {
     let mut set = bits.to_vec();
     set.sort_unstable();
     set.dedup();
@@ -341,7 +508,7 @@ fn parse_entry(data: &[u8], previous: Option<&[u8]>, hash: HashKind) -> Result<(
     path.extend_from_slice(&data[at..at + end]);
     at += end + 1;
     let declared = usize::from(flags & NAME_LENGTH);
-    if declared != path.len().min(usize::from(NAME_LENGTH)) || path.is_empty() {
+    if declared != path.len().min(usize::from(NAME_LENGTH)) {
         return Err(corrupt());
     }
     if previous.is_none() {
