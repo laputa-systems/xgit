@@ -52,6 +52,7 @@ pub mod fsck;
 pub mod fsck_object;
 pub mod gpg;
 pub mod http;
+pub mod http_backend;
 pub mod grep;
 pub mod graph;
 pub mod help;
