@@ -27,6 +27,7 @@ use crate::tempfile;
 use crate::trace2::{self, Region, RepositoryId};
 use crate::{Error, Result};
 
+/// How pushing treats submodules. Upstream `enum recurse_submodules`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecurseSubmodules {
     Default,
@@ -36,6 +37,7 @@ pub enum RecurseSubmodules {
     Only,
 }
 
+/// Parses one push `--recurse-submodules` or `push.recurseSubmodules` value.
 pub fn parse_recurse_submodules(opt: &str, value: &[u8]) -> Result<RecurseSubmodules> {
     if let Some(truth) = crate::config::parse_bool(value) {
         if truth {
@@ -59,6 +61,7 @@ pub fn parse_recurse_submodules(opt: &str, value: &[u8]) -> Result<RecurseSubmod
     }
 }
 
+/// An address family option, which xgit does not yet pass to the transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Ipv4,
@@ -73,6 +76,7 @@ pub enum CasEvent {
     Entry(Vec<u8>),
 }
 
+/// The options `git push` takes, after parsing.
 #[derive(Clone, Debug)]
 pub struct Args {
     pub verbosity: i32,
@@ -486,7 +490,9 @@ fn die_if_repo_looks_like_ref(
         &"?" as _,
     ]);
     advice.give(Topic::PushRepoLooksLikeRef, &text, &notices);
-    let _ = notices.write_to(err);
+    notices
+        .write_to(err)
+        .map_err(|error| Error::fatal(format!("write failure: {}", crate::error::errno_text(&error))))?;
     Err(Error::Status(128))
 }
 
@@ -500,6 +506,7 @@ fn render_error(error: &Error, err: &mut dyn Write) {
     let _ = send_pack::put(err, &[prefix, &crate::ctype::without_controls(text), b"\n"].concat());
 }
 
+/// Runs `git push` and returns its exit status. The caller renders errors.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     environment: &Environment,

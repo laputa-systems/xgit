@@ -12,17 +12,26 @@ const ABBREV: usize = 7;
 /// ANSI sequences around a rejected status line, from `color.transport`.
 #[derive(Clone, Debug, Default)]
 pub struct StatusColors {
+    /// Escape sequence before a rejected status line.
     pub rejected: Vec<u8>,
+    /// Escape sequence after it.
     pub reset: Vec<u8>,
 }
 
+/// A non-fast-forward rejection of the current branch.
 pub const REJECT_NON_FF_HEAD: u8 = 1 << 0;
+/// A non-fast-forward rejection of another ref.
 pub const REJECT_NON_FF_OTHER: u8 = 1 << 1;
+/// A rejected tag overwrite.
 pub const REJECT_ALREADY_EXISTS: u8 = 1 << 2;
+/// A rejection whose old value the remote lacks.
 pub const REJECT_FETCH_FIRST: u8 = 1 << 3;
+/// A rejection of a non-commit update without force.
 pub const REJECT_NEEDS_FORCE: u8 = 1 << 4;
+/// A rejection because the tracking ref moved since checkout.
 pub const REJECT_REF_NEEDS_UPDATE: u8 = 1 << 5;
 
+/// Whether any ref has a status other than up to date or accepted.
 pub fn push_had_errors(refs: &[Ref]) -> bool {
     refs.iter().any(|reference| {
         !matches!(reference.status, RefStatus::None | RefStatus::UpToDate | RefStatus::Ok)
@@ -172,7 +181,7 @@ fn print_ok_ref_status(
     let old_oid = report.and_then(|report| report.old_oid).unwrap_or(reference.old_oid);
     let new_oid = report.and_then(|report| report.new_oid).unwrap_or(reference.new_oid);
     let ref_name = report.and_then(|report| report.ref_name.as_deref()).unwrap_or(&reference.name);
-    let forced = report.map_or(reference.forced_update, |report| report.forced_update);
+    let forced = reference.forced_update || report.is_some_and(|report| report.forced_update);
     if reference.deletion {
         return print_ref_status(b'-', b"[deleted]", reference, None, None, report, porcelain, colors, out);
     }
@@ -381,6 +390,7 @@ fn print_one_status(
 }
 
 /// Upstream `transport_print_push_status`.
+/// Writes the `To` line and every ref status, and reports nothing when no ref matches.
 pub fn print_push_status(
     dest: &[u8],
     refs: &[Ref],

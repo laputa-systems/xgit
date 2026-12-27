@@ -994,6 +994,7 @@ pub fn apply_push_cas(
 }
 
 /// What one exchange over a transport did, before the push command reports it.
+#[derive(Debug)]
 pub struct ExchangeResult {
     pub refs: Vec<Ref>,
     /// Upstream `send_pack()` return: 0 all refs fine, 1 a rejected ref, negative a send failure.
@@ -1022,9 +1023,6 @@ pub fn exchange_refs(
     before_send: Option<&mut dyn FnMut(&[Ref]) -> Result<bool>>,
     err: &mut dyn Write,
 ) -> Result<ExchangeResult> {
-    if args.push_cert != PushCertificate::Never {
-        return Err(Error::unsupported("signed pushes"));
-    }
     if let Some(remote) = remote
         && !remote_has_url(remote, destination)
     {
@@ -1058,7 +1056,6 @@ pub fn exchange_refs(
             }
         }
     };
-    let args = &effective_args;
     let advertised = match wire::advertisement(&mut stream, repository.format.hash) {
         Ok(advertised) => advertised,
         Err(error) => {
@@ -1067,6 +1064,30 @@ pub fn exchange_refs(
             return Err(error);
         }
     };
+    if effective_args.push_cert != PushCertificate::Never {
+        if !wire::server_supports(&advertised.capabilities, b"push-cert") {
+            match effective_args.push_cert {
+                PushCertificate::Always => {
+                    stream.half_close();
+                    let _ = stream.finish();
+                    return Err(Error::fatal("the receiving end does not support --signed push"));
+                }
+                PushCertificate::IfAsked => {
+                    warning_line(
+                        err,
+                        b"not sending a push certificate since the receiving end does not support --signed push",
+                    )?;
+                    effective_args.push_cert = PushCertificate::Never;
+                }
+                PushCertificate::Never => {}
+            }
+        } else {
+            stream.half_close();
+            let _ = stream.finish();
+            return Err(Error::unsupported("signed pushes"));
+        }
+    }
+    let args = &effective_args;
     let mut remote_refs = advertised.refs.clone();
     let local_refs = get_local_heads(&refs)?;
     let mut match_flags = match_flags;
