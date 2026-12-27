@@ -595,6 +595,7 @@ crates/xgit-core/src/notes/rewrite.rs	git	notes-utils.c notes.c	GPL-2.0-only
 crates/xgit-core/src/notes/merge.rs	git	notes-merge.c notes-merge.h	GPL-2.0-only
 crates/xgit-core/src/notes/tests.rs	git	notes.c	GPL-2.0-only
 crates/xgit-cli/src/commands/merge_recursive.rs	git	builtin/merge-recursive.c merge-ort-wrappers.c	GPL-2.0-only
+crates/xgit-cli/src/commands/merge_recursive_theirs.rs	git	builtin/merge-recursive.c git.c	GPL-2.0-only
 crates/xgit-core/src/cow.rs	git-build	src/git-2.56.0/worktree-cow.c src/git-2.56.0/worktree-cow.h src/git-2.56.0/src/worktree_cow.rs	MIT
 crates/xgit-core/src/cow/clone.rs	git-build	src/git-2.56.0/worktree-cow.c src/git-2.56.0/src/worktree_cow.rs	MIT
 crates/xgit-core/src/cow/tests.rs	original	-	GPL-2.0-only
