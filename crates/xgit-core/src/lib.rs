@@ -109,6 +109,7 @@ pub mod pktline;
 pub mod progress;
 pub mod promisor;
 pub mod pretty;
+pub mod pull;
 pub mod push;
 pub mod quarantine;
 pub mod range_diff;
