@@ -60,7 +60,7 @@ t4202-log	43,58
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5318-commit-graph	89,91-92
-t5319-multi-pack-index	9,24,46-47,51,60,87,90-98
+t5319-multi-pack-index	60
 t5327-multi-pack-bitmaps-rev	4-5,46,48-50,91,113,115-116,157,161-162,203,205-207,248,270,272-273,314
 t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
