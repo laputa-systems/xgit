@@ -86,6 +86,7 @@ mod read_tree;
 mod receive_pack;
 mod remote;
 mod remote_http;
+mod remote_https;
 mod replace;
 mod repo;
 mod restore;
@@ -209,6 +210,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("refs", refs::run),
     ("remote", remote::run),
     ("remote-http", remote_http::run),
+    ("remote-https", remote_https::run),
     ("replace", replace::run),
     ("repo", repo::run),
     ("rerere", rerere::run),
