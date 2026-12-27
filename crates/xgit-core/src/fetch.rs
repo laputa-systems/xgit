@@ -1009,7 +1009,7 @@ fn collect_gitlinks(
     Ok(())
 }
 
-fn gitlinks_of_commit(odb: &Odb, commit: &Oid) -> Result<std::collections::BTreeMap<Vec<u8>, Oid>> {
+pub(crate) fn gitlinks_of_commit(odb: &Odb, commit: &Oid) -> Result<std::collections::BTreeMap<Vec<u8>, Oid>> {
     let mut out = std::collections::BTreeMap::new();
     let Some(headers) = odb.commit(commit).map_err(Error::from)? else { return Ok(out) };
     let mut prefix = Vec::new();

@@ -11,6 +11,7 @@ mod gitdir;
 mod gitmodules;
 mod init;
 pub(crate) mod misc;
+mod push;
 mod status;
 mod summary;
 mod sync;
@@ -35,6 +36,10 @@ pub use misc::{
     module_absorbgitdirs, module_create_branch, module_get_default_remote, module_gitdir,
     module_migrate_gitdir_configs, module_push_check, module_set_branch, module_set_url,
     AbsorbOptions, PushCheckOptions, SetBranchOptions, SetUrlOptions,
+};
+pub(crate) use push::{
+    find_unpushed_submodules, push_unpushed_submodules, write_unpushed_submodules_error,
+    PushUnpushedOptions,
 };
 
 use std::ffi::OsStr;

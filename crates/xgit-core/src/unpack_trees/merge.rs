@@ -376,11 +376,11 @@ impl Unpacker<'_> {
         Ok(())
     }
 
-    pub(super) fn verify_uptodate(&self, ce: &Arg, kind: Reject) -> Result<()> {
+    pub(super) fn verify_uptodate(&mut self, ce: &Arg, kind: Reject) -> Result<()> {
         self.verify_uptodate_1(ce, kind)
     }
 
-    fn verify_uptodate_1(&self, ce: &Arg, kind: Reject) -> Result<()> {
+    fn verify_uptodate_1(&mut self, ce: &Arg, kind: Reject) -> Result<()> {
         if self.options.index_only || ce.entry.mode.is_directory() {
             return Ok(());
         }
