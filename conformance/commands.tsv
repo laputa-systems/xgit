@@ -121,7 +121,7 @@ multi-pack-index	G	required	pack-objects	midx,bitmap	0
 backfill	G	required	fetch	promisor,crates/xgit-core/src/odb.rs,crates/xgit-core/src/odb/,crates/xgit-core/src/fetch_pack/packgen.rs,crates/xgit-core/src/fetch_pack/client.rs,crates/xgit-core/src/fetch/connectivity.rs,crates/xgit-core/src/index_pack/examine.rs,conformance/commands.tsv	0	partial clone, used by the fleet
 fsck	A	required	rev-list,index-pack	fsck,crates/xgit-cli/src/commands/rev_list.rs	4	
 fsck-objects	A	required	fsck	-	0	alias of fsck
-scalar	G	required	clone,maintenance	scalar	0	
+scalar	G	required	clone,maintenance	scalar,crates/xgit-cli/src/main.rs,scripts/prefix.sh,crates/xgit-core/src/unpack_trees.rs,conformance/commands.tsv	0	
 submodule--helper	I	required	clone,status	submodule,crates/xgit-cli/src/commands/submodule.rs,crates/xgit-cli/src/commands/diff.rs,crates/xgit-cli/src/commands/grep.rs,crates/xgit-core/src/repository.rs,crates/xgit-core/src/repo.rs,crates/xgit-core/src/repo/tests.rs,crates/xgit-core/src/clone.rs,crates/xgit-core/src/clone/urls.rs,crates/xgit-core/src/odb/tests.rs,crates/xgit-cli/tests/config.rs,crates/xgit-core/src/fetch.rs,crates/xgit-core/src/checkout/switch.rs,conformance/commands.tsv	0	
 submodule	I	required	submodule--helper	submodule	15	shell helper upstream
 sh-i18n--envsubst	I	required	-	-	0	

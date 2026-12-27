@@ -112,6 +112,7 @@ mod revert;
 mod rerere;
 mod reset;
 mod rm;
+mod scalar;
 mod send_pack;
 mod sh_i18n_envsubst;
 mod shell;
@@ -260,6 +261,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("rerere", rerere::run),
     ("reset", reset::run),
     ("rm", rm::run),
+    ("scalar", scalar::run),
     ("send-pack", send_pack::run),
     ("restore", restore::run),
     ("revert", revert::run),

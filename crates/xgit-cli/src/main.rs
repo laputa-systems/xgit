@@ -148,6 +148,17 @@ fn run(context: &mut Context<'_>, words: &[OsString]) -> Result<u8> {
         setup_path(context)?;
         return dispatch(context, OsStr::from_bytes(command), words);
     }
+    if name == "scalar" {
+        setup_path(context)?;
+        if let Some((_, run)) = COMMANDS.iter().find(|(command, _)| *command == "scalar") {
+            trace_command(context, OsStr::new("scalar"), words);
+            let mut argv: Vec<&[u8]> = Vec::with_capacity(words.len() + 1);
+            argv.push(b"scalar");
+            argv.extend(words.iter().map(|word| word.as_bytes()));
+            xgit_core::trace::builtin_argv(&argv);
+            return run(context, words);
+        }
+    }
     let Some(rest) = global_options(context, words)? else { return Ok(0) };
     setup_path(context)?;
     let Some((command, arguments)) = rest.split_first() else {

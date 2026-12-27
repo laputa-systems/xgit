@@ -26,7 +26,7 @@ rm -rf "$prefix"
 mkdir -p "$prefix/bin" "$prefix/libexec/git-core"
 cp "$built" "$prefix/bin/git"
 ln -s ../../bin/git "$prefix/libexec/git-core/git"
-for name in git-receive-pack git-upload-archive git-upload-pack; do
+for name in git-receive-pack git-upload-archive git-upload-pack scalar; do
 	ln -s git "$prefix/bin/$name"
 done
 commands=$("$prefix/bin/git" --list-cmds=builtins)

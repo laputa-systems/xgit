@@ -799,3 +799,5 @@ crates/xgit-core/src/maintenance/schedule/launchctl.rs	git	builtin/gc.c	GPL-2.0-
 crates/xgit-core/src/maintenance/schedule/schtasks.rs	git	builtin/gc.c	GPL-2.0-only
 crates/xgit-core/src/maintenance/schedule/systemd.rs	git	builtin/gc.c	GPL-2.0-only
 crates/xgit-core/src/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only
+crates/xgit-core/src/scalar.rs	git	scalar.c	GPL-2.0-only
+crates/xgit-cli/src/commands/scalar.rs	git	scalar.c	GPL-2.0-only
