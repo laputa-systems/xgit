@@ -482,8 +482,7 @@ fn run_in_progress_action<'a, 'w>(
             let data = fs::read(&todo_path)
                 .map_err(|error| Error::io("could not read", &todo_path, &error))?;
             let stripped = crate::stripspace::strip(&data, Some(&session.comment_line));
-            let mut list = todo::parse_insn_buffer(&mut session, &stripped, true, true)
-                .map_err(Failure::into_error)?;
+            let mut list = TodoList { buf: stripped, ..TodoList::default() };
             let outcome = todo::edit_todo_list(&mut session, &mut list, None, None, flags, true)
                 .map_err(Failure::into_error)?;
             if outcome == todo::EditOutcome::Ok {
@@ -827,6 +826,9 @@ fn skip_unnecessary_picks(
         list.items.drain(..picked);
         list.current = 0;
         list.done_nr += picked;
+        if list.peek_command(0).is_some_and(|command| command.is_fixup()) {
+            pick::record_in_rewritten(session, &*base_oid, list.peek_command(0));
+        }
     }
     Ok(false)
 }
@@ -998,9 +1000,6 @@ pub fn run<'a, 'w>(
     }
     if options.preserve_merges {
         return Err(die("--preserve-merges was replaced by --rebase-merges\nNote: Your `pull.rebase` configuration may also be set to 'preserve',\nwhich is no longer supported; use 'merges' instead"));
-    }
-    if options.gpg_sign_opt.is_some() {
-        return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
     }
     if !options.trailer_args.is_empty() {
         let comment = crate::stripspace::comment_marker(&repository.config)?;

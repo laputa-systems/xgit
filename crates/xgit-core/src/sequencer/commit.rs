@@ -464,6 +464,11 @@ pub(crate) fn try_to_commit(
     flags: u32,
     oid_out: &mut Option<Oid>,
 ) -> SResult<i32> {
+    if session.options.gpg_sign.is_some() {
+        return Err(Failure::Fatal(Error::unsupported(
+            "signing a commit with -S/--gpg-sign",
+        )));
+    }
     let current = head_commit(session)?;
     let amend = flags & AMEND_MSG != 0;
     let mut amended_author: Option<Vec<u8>> = None;
@@ -696,6 +701,11 @@ fn current_author_header(session: &mut Session<'_, '_>) -> SResult<Vec<u8>> {
 
 /// The commit rules `run_git_commit` and `continue_single_pick` ask upstream's `git commit` for.
 pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &CommitRequest<'_>) -> SResult<i32> {
+    if session.options.gpg_sign.is_some() {
+        return Err(Failure::Fatal(Error::unsupported(
+            "signing a commit with -S/--gpg-sign",
+        )));
+    }
     if session.index.entries().iter().any(|entry| entry.stage != Stage::Merged) {
         session.error_line(b"Committing is not possible because you have unmerged files.")?;
         if session.advice.is_enabled(crate::advice::Topic::ResolveConflict) {

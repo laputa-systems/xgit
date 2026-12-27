@@ -218,6 +218,13 @@ fn read_blob(rev: &Revision<'_>, oid: Option<Oid>) -> Result<Vec<u8>> {
     }
 }
 
+fn submodule_text(oid: Option<Oid>) -> Vec<u8> {
+    match oid {
+        Some(oid) => format!("Subproject commit {oid}\n").into_bytes(),
+        None => Vec::new(),
+    }
+}
+
 fn is_binary(data: &[u8]) -> bool {
     data.iter().take(8000).any(|&byte| byte == 0)
 }
@@ -425,9 +432,18 @@ fn patch_id(rev: &Revision<'_>, commit: Oid) -> Result<Option<Oid>> {
     collect_diff(rev, parent_tree, Some(tree), &mut base, &mut pairs)?;
     let kind = rev.odb().hash();
     let mut hasher = PatchHasher::new(kind);
+    let gitlink = u32::from(Mode::GITLINK.bits());
     for pair in pairs {
-        let old_data = read_blob(rev, pair.old_oid)?;
-        let new_data = read_blob(rev, pair.new_oid)?;
+        let old_data = if pair.old_mode == gitlink {
+            submodule_text(pair.old_oid)
+        } else {
+            read_blob(rev, pair.old_oid)?
+        };
+        let new_data = if pair.new_mode == gitlink {
+            submodule_text(pair.new_oid)
+        } else {
+            read_blob(rev, pair.new_oid)?
+        };
         let path = remove_space(&pair.path);
         hasher.update(b"diff--git");
         hasher.update(b"a/");

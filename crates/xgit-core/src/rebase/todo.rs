@@ -244,9 +244,7 @@ fn check_merge_commit_insn(session: &mut Session<'_, '_>, command: TodoCommand) 
                     b"'edit' does not take a merge commit. If you wanted to\nreplay the merge, use 'merge -C' on the commit, and then\n'break' to give the control back to you so that you can\ndo 'git commit --amend && git rebase --continue'."
                 }
             };
-            if session.advice.is_enabled(crate::advice::Topic::RebaseTodoError) {
-                session.advise_plain(crate::advice::Topic::RebaseTodoError, advice)?;
-            }
+            session.advise(crate::advice::Topic::RebaseTodoError, advice)?;
             Err(Failure::Printed)
         }
         TodoCommand::Fixup | TodoCommand::Squash => {
@@ -545,13 +543,15 @@ pub fn commented_lines(comment: &[u8], text: &[u8]) -> Vec<u8> {
 
 fn missing_commit_check_level(config: &Config, notices: &crate::odb::Notices) -> u8 {
     let Some(entry) = config.get("rebase.missingcommitscheck") else { return 0 };
-    let Ok(value) = entry.string() else { return 0 };
-    if value.is_empty() {
-        notices.warning(
-            b"missing value for option rebase.missingCommitsCheck. Ignoring.".to_vec(),
-        );
-        return 0;
-    }
+    let value: &[u8] = match entry.value.as_deref() {
+        Some(value) if !value.is_empty() => value,
+        _ => {
+            notices.warning(
+                b"missing value for option rebase.missingCommitsCheck. Ignoring.".to_vec(),
+            );
+            return 0;
+        }
+    };
     if value.eq_ignore_ascii_case(b"ignore") {
         0
     } else if value.eq_ignore_ascii_case(b"warn") {
@@ -741,7 +741,7 @@ pub fn todo_list_check(
         reported.push(commit);
         let short = session
             .names
-            .abbreviate(&commit, Some(crate::diff::DEFAULT_ABBREV))
+            .abbreviate(&commit, None)
             .map_err(Failure::Fatal)?;
         let arg = &old.buf[item.arg_offset..item.arg_offset + item.arg_len];
         missing.extend_from_slice(b" - ");
@@ -827,10 +827,18 @@ pub fn edit_todo_list(
     let backup = super::state::state_path(session.repository, "git-rebase-todo.backup");
     let dropped = super::state::state_path(session.repository, "dropped");
     let initial = shortrevisions.is_some() && shortonto.is_some();
-    let mut incorrect = false;
+    let mut incorrect: i32 = 0;
     if !initial {
-        let parsed = parse_insn_buffer(session, &list.buf, true, dropped.exists())?;
-        incorrect = parsed.had_error || dropped.exists();
+        let done_exists = super::state::state_path(session.repository, "done").exists();
+        let parsed = parse_insn_buffer(session, &list.buf, true, done_exists)?;
+        incorrect = if parsed.had_error {
+            -1
+        } else if dropped.exists() {
+            1
+        } else {
+            0
+        };
+        *list = parsed;
     }
     if todo_list_write_to_file(
         session,
@@ -846,7 +854,7 @@ pub fn edit_todo_list(
         session.error_line(b"could not write 'git-rebase-todo'")?;
         return Err(Failure::Printed);
     }
-    if !incorrect
+    if incorrect == 0
         && todo_list_write_to_file(
             session,
             list,
@@ -882,7 +890,7 @@ pub fn edit_todo_list(
         session.write_err(EDIT_TODO_ADVICE)?;
         return Ok(EditOutcome::Incorrect);
     }
-    if incorrect {
+    if incorrect != 0 {
         if backup.exists() {
             if let Some(data) = super::state::read_file(&backup).map_err(Failure::Fatal)?
                 && !data.is_empty()
@@ -894,11 +902,14 @@ pub fn edit_todo_list(
                 }
             }
         }
-        let _ = fs::remove_file(&dropped);
+        if incorrect > 0 {
+            let _ = fs::remove_file(&dropped);
+        }
     } else if todo_list_check(session, list, &new_list)? {
         let _ = super::state::write_file(&dropped, b"");
         return Ok(EditOutcome::Incorrect);
     }
+    super::ops::todo_list_filter_update_refs(session, &new_list)?;
     *list = new_list;
     Ok(EditOutcome::Ok)
 }
@@ -990,7 +1001,7 @@ pub fn make_script(
             if flags & WARN_SKIPPED_CHERRY_PICKS != 0 {
                 let short = session
                     .names
-                    .abbreviate(&entry.oid, Some(crate::diff::DEFAULT_ABBREV))
+                    .abbreviate(&entry.oid, None)
                     .map_err(Failure::Fatal)?;
                 let mut text = b"skipped previously applied commit ".to_vec();
                 text.extend_from_slice(&short);
