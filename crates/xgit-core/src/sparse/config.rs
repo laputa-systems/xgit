@@ -121,6 +121,76 @@ pub fn disable_sparse_index_config(
     set_worktree_config(repository, environment, notices, file, b"index.sparse", b"false")
 }
 
+/// Which sparse-checkout configuration a command asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparseMode {
+    No,
+    All,
+    Cone,
+}
+
+/// Writes the sparse-checkout mode into worktree configuration, enabling worktree config first.
+pub fn set_config(
+    repository: &Repository,
+    environment: &Environment,
+    notices: &Notices,
+    mode: SparseMode,
+) -> Result<ConfigFile> {
+    let file = ensure_worktree_config(repository, environment, notices).map_err(config_error)?;
+    let apply: &[u8] = if matches!(mode, SparseMode::No) { b"false" } else { b"true" };
+    set_worktree_config(repository, environment, notices, file, b"core.sparseCheckout", apply)
+        .map_err(config_error)?;
+    let cone: &[u8] = if matches!(mode, SparseMode::Cone) { b"true" } else { b"false" };
+    set_worktree_config(repository, environment, notices, file, b"core.sparseCheckoutCone", cone)
+        .map_err(config_error)?;
+    if matches!(mode, SparseMode::No) {
+        disable_sparse_index_config(repository, environment, notices, file).map_err(config_error)?;
+    }
+    Ok(file)
+}
+
+/// Applies the requested cone and sparse-index modes, recording the mode when sparse checkout
+/// was off. Upstream `update_modes`.
+pub fn update_modes(
+    repository: &Repository,
+    environment: &Environment,
+    notices: &Notices,
+    cone_mode: Option<bool>,
+    sparse_index: Option<bool>,
+    settings: &mut super::update::SparseSettings,
+) -> Result<()> {
+    let record_mode = cone_mode.is_some() || !settings.apply_sparse_checkout;
+    let cone = match cone_mode {
+        Some(cone) => cone,
+        None => {
+            if settings.apply_sparse_checkout {
+                settings.core_sparse_checkout_cone
+            } else {
+                true
+            }
+        }
+    };
+    settings.apply_sparse_checkout = true;
+    settings.core_sparse_checkout_cone = cone;
+    let mode = if cone { SparseMode::Cone } else { SparseMode::All };
+    let file = if record_mode {
+        set_config(repository, environment, notices, mode)?
+    } else if repository.format.worktree_config {
+        ConfigFile::Worktree
+    } else {
+        ConfigFile::Common
+    };
+    if let Some(enable) = sparse_index {
+        if enable {
+            enable_sparse_index_config(repository, environment, notices, file).map_err(config_error)?;
+        } else {
+            disable_sparse_index_config(repository, environment, notices, file).map_err(config_error)?;
+        }
+        settings.sparse_index = enable;
+    }
+    Ok(())
+}
+
 /// Renders a configuration write failure the way `sparse-checkout` reports it.
 pub fn config_error(error: Error) -> Error {
     match error {

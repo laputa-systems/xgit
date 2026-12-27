@@ -258,6 +258,37 @@ fn sparse_checkout_and_archive_run_natively() {
     assert!(repo.exists("drop/b.txt"), "disable restores the full checkout");
 }
 
+/// `clone --sparse` sets up a cone sparse-checkout rooted at the top-level files.
+#[test]
+fn clone_sparse_starts_with_only_root_files() {
+    let workspace = Workspace::new("clone-sparse");
+    let source = workspace.init("source");
+    source.ok(&["config", "user.name", "Workflow Tester"]);
+    source.ok(&["config", "user.email", "workflow@example.com"]);
+    source.write("root.txt", "root\n");
+    source.write("drop/b.txt", "beta\n");
+    source.ok(&["update-index", "--add", "root.txt", "drop/b.txt"]);
+    let tree = source.ok(&["write-tree"]).trim().to_owned();
+    let commit = source.ok(&["commit-tree", &tree, "-m", "initial"]).trim().to_owned();
+    source.ok(&["update-ref", "refs/heads/main", &commit]);
+    source.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let destination = workspace.root.join("clone");
+    let output = command_at(
+        &workspace.home,
+        &workspace.root,
+        &workspace.root,
+        &["clone", "--sparse", source.path.to_str().unwrap(), destination.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(destination.join("root.txt").exists());
+    assert!(!destination.join("drop/b.txt").exists(), "clone --sparse leaves out directories");
+    let patterns = fs::read_to_string(destination.join(".git/info/sparse-checkout")).unwrap();
+    assert_eq!(patterns, "/*\n!/*/\n");
+}
+
 /// Fast-import builds history, and ls-remote and fetch-pack read it over a local transport.
 #[test]
 fn fast_import_and_local_transport_run_natively() {
