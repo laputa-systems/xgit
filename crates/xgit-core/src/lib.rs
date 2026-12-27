@@ -96,6 +96,7 @@ pub mod pathspec;
 pub mod permissions;
 pub mod pktline;
 pub mod progress;
+pub mod promisor;
 pub mod pretty;
 pub mod push;
 pub mod quarantine;

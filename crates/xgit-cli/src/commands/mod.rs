@@ -11,6 +11,7 @@ mod add;
 mod am;
 mod apply;
 mod archive;
+mod backfill;
 mod blame;
 mod branch;
 mod bundle;
@@ -138,6 +139,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("am", am::run),
     ("apply", apply::run),
     ("archive", archive::run),
+    ("backfill", backfill::run),
     ("annotate", blame::annotate),
     ("blame", blame::run),
     ("branch", branch::run),

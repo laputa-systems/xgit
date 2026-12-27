@@ -134,9 +134,8 @@ impl Examiner<'_> {
                     Err(ReadError::Failed(error)) => Err(error),
                 };
             }
-            if odb.has_promisor_remote() {
-                let text = format!("deciding whether the missing object {oid} is promised by a remote");
-                return Err(Error::unsupported(text));
+            if odb.has_promisor_remote() && crate::promisor::is_promisor_object(odb, oid)? {
+                return Ok(None);
             }
             Ok(None)
         };

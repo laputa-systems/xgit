@@ -56,7 +56,7 @@ fn reachable_from(walker: &Walker<'_>, roots: &[Oid]) -> Result<HashSet<Oid>> {
             ObjectKind::Tree => {
                 for entry in tree::entries(&object.data, walker.hash) {
                     let entry = entry?;
-                    if !entry.mode.is_directory() && entry.mode != tree::Mode::GITLINK {
+                    if entry.mode != tree::Mode::GITLINK {
                         stack.push(entry.oid);
                     }
                 }
@@ -78,6 +78,7 @@ fn collect_wanted(
     excluded: &HashSet<Oid>,
     filter: &Filter,
 ) -> Result<Vec<Oid>> {
+    let direct: HashSet<Oid> = wants.iter().copied().collect();
     let mut seen: HashSet<Oid> = HashSet::new();
     let mut included = Vec::new();
     let mut stack: Vec<Oid> = wants.to_vec();
@@ -97,7 +98,7 @@ fn collect_wanted(
                 included.push(oid);
                 for entry in tree::entries(&object.data, walker.hash) {
                     let entry = entry?;
-                    if !entry.mode.is_directory() && entry.mode != tree::Mode::GITLINK {
+                    if entry.mode != tree::Mode::GITLINK {
                         stack.push(entry.oid);
                     }
                 }
@@ -109,7 +110,7 @@ fn collect_wanted(
                 }
             }
             ObjectKind::Blob => {
-                if filter.omits_blob(object.data.len() as u64) {
+                if !direct.contains(&oid) && filter.omits_blob(object.data.len() as u64) {
                     continue;
                 }
                 included.push(oid);

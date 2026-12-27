@@ -438,13 +438,14 @@ fn enumeration_is_unique_and_ordered() {
 }
 
 #[test]
-fn a_missing_object_that_a_remote_promised_is_refused() {
+fn a_missing_object_is_fetched_from_a_promisor_remote_when_it_has_one() {
     let mut fixture = Fixture::new("odb-promised", HashKind::Sha1);
     fixture.configure("[remote \"o\"]\n\tpromisor = true\n");
     let odb = fixture.odb();
     let missing = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"missing").unwrap();
     assert!(odb.has_promisor_remote());
-    assert!(matches!(odb.read(&missing), Err(ReadError::Failed(Error::Unsupported(_)))));
+    assert_eq!(odb.read(&missing), Ok(None));
+    assert_eq!(odb.read_without_lazy_fetch(&missing), Ok(None));
     assert_eq!(odb.exists(&missing), Ok(false));
 }
 

@@ -108,6 +108,7 @@ fn walk_reachable(
 ) -> Result<bool> {
     let mut stack: Vec<Oid> = roots.to_vec();
     let mut seen: HashSet<Oid> = HashSet::new();
+    let mut promised: Option<HashSet<Oid>> = None;
     while let Some(oid) = stack.pop() {
         if oid.is_null() {
             return Ok(false);
@@ -115,11 +116,17 @@ fn walk_reachable(
         if !seen.insert(oid) {
             continue;
         }
-        let object = match odb.read(&oid) {
+        let object = match odb.read_without_lazy_fetch(&oid) {
             Ok(Some(object)) => object,
             Ok(None) => {
                 if options.allow_promisor {
-                    continue;
+                    let promised = match &mut promised {
+                        Some(promised) => promised,
+                        None => promised.insert(crate::promisor::promisor_objects(odb)?),
+                    };
+                    if promised.contains(&oid) {
+                        continue;
+                    }
                 }
                 return Ok(false);
             }

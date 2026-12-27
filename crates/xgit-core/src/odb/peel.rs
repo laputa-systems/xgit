@@ -105,6 +105,22 @@ impl Odb {
         Ok(None)
     }
 
+    /// Reads and parses a commit without asking a promisor remote for it. Upstream
+    /// `deref_without_lazy_fetch`.
+    pub fn commit_without_lazy_fetch(&self, oid: &Oid) -> ReadResult<Option<Commit>> {
+        match self.read_without_lazy_fetch(oid)? {
+            Some(object) if object.kind == ObjectKind::Commit => match Commit::parse(oid, &object.data) {
+                Ok(commit) => Ok(Some(commit)),
+                Err(Error::Fatal(text)) => {
+                    self.notices.error(text);
+                    Ok(None)
+                }
+                Err(error) => Err(error.into()),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// Replacements can make a chain of tags lead back to its start.
     fn visit(&self, seen: &mut HashSet<Oid>, oid: &Oid) -> ReadResult<()> {
         if seen.insert(*oid) {

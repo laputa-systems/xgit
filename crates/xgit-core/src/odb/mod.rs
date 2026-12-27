@@ -152,10 +152,13 @@ pub struct Odb {
     alternates: RefCell<alternates::Reload>,
     replacements: Replacements,
     notices: Notices,
-    /// Missing objects may be fetched from a promisor remote, which xgit cannot do yet.
+    /// A remote promised to supply objects that are absent on purpose.
     promised: bool,
-    /// Whether a missing object triggers that fetch. Upstream `fetch_if_missing`.
+    /// Whether a missing object triggers a fetch from a promisor remote. Upstream
+    /// `fetch_if_missing`.
     lazy_fetch: bool,
+    /// What a lazy fetch needs, when a promisor remote is configured.
+    promisor: Option<crate::promisor::Promisor>,
     transaction: RefCell<Option<transaction::Transaction>>,
 }
 
@@ -206,7 +209,9 @@ impl Odb {
         let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
         let alternates = RefCell::new(alternates::Reload::new(primary_path.clone(), ignore_case));
         let replacements = Replacements::load(repository, environment, refs)?;
-        let promised = repository.format.partial_clone.is_some() || has_promisor_remote(repository)?;
+        let promised = crate::promisor::has_remote(repository)?;
+        let no_lazy_fetch = environment.flag(crate::promisor::NO_LAZY_FETCH, false)?;
+        let promisor = promised.then(|| crate::promisor::Promisor::new(repository, environment, directory));
         let transaction = RefCell::new(None);
         Ok(Self {
             hash: repository.format.hash,
@@ -218,7 +223,8 @@ impl Odb {
             replacements,
             notices,
             promised,
-            lazy_fetch: promised,
+            lazy_fetch: promised && !no_lazy_fetch,
+            promisor,
             transaction,
         })
     }
@@ -232,7 +238,33 @@ impl Odb {
     /// `fetch_if_missing = 0`, which rev-list sets whenever --missing is given.
     pub fn without_lazy_fetch(mut self) -> Self {
         self.lazy_fetch = false;
+        self.promisor = None;
         self
+    }
+
+    /// Fetches `oids` from the promisor remotes, as `git backfill` does. Fails as upstream
+    /// `promisor_remote_get_direct` when a promised object cannot be fetched.
+    pub fn fetch_promised(&self, oids: &[Oid]) -> crate::Result<()> {
+        match &self.promisor {
+            Some(promisor) => crate::promisor::fetch_direct(promisor, self, oids),
+            None => Ok(()),
+        }
+    }
+
+    /// Every object held by a pack with a `.promisor` file, in pack order, each once.
+    /// Upstream `odb_for_each_object` with `ODB_FOR_EACH_OBJECT_PROMISOR_ONLY`.
+    pub fn promisor_pack_objects(&self) -> ReadResult<Vec<Oid>> {
+        let mut found = Vec::new();
+        let transaction = self.transaction.borrow();
+        if let Some(store) = transaction.as_ref().map(transaction::Transaction::store) {
+            store.promisor_objects(&mut found)?;
+        }
+        for store in self.stores.borrow().iter() {
+            store.promisor_objects(&mut found)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|oid| seen.insert(*oid));
+        Ok(found)
     }
 
     pub fn hash(&self) -> HashKind {
@@ -284,11 +316,14 @@ impl Odb {
             return Ok(Some(Info { kind: ObjectKind::Tree, size: 0 }));
         }
         let found = self.search(stored, |store| store.info(stored, &|base| self.read_stored(base)))?;
+        let found = self.or_promised(stored, found, || {
+            self.search(stored, |store| store.info(stored, &|base| self.read_stored(base)))
+        })?;
         if oid.kind() != self.hash && found.is_some_and(|info| info.kind != ObjectKind::Blob) {
             let converted = self.read(oid)?;
             return Ok(converted.map(|object| Info { kind: object.kind, size: object.data.len() as u64 }));
         }
-        self.or_promised(stored, found)
+        Ok(found)
     }
 
     /// `None` also when the base of a delta has no known id in the hash of `oid`.
@@ -298,7 +333,8 @@ impl Odb {
         if self.is_built_in(stored) {
             return Ok(Some(Storage { size: 0, delta_base: None }));
         }
-        let found = self.or_promised(stored, self.search(stored, |store| store.storage(stored))?)?;
+        let found = self.search(stored, |store| store.storage(stored))?;
+        let found = self.or_promised(stored, found, || self.search(stored, |store| store.storage(stored)))?;
         let Some(Storage { size, delta_base: Some(base) }) = found else { return Ok(found) };
         let base = self.translate(&base, oid.kind());
         Ok(base.map(|base| Storage { size, delta_base: Some(base) }))
@@ -309,10 +345,27 @@ impl Odb {
         let Some(original) = self.stored_id(oid) else { return Ok(None) };
         let stored = self.replacements.resolve(&original)?;
         let found = self.read_stored(&stored)?;
-        if found.is_none() && stored != original {
-            return Err(Error::fatal(format!("replacement {stored} not found for {oid}")).into());
-        }
-        let Some(object) = self.or_promised(&stored, found)? else { return Ok(None) };
+        let Some(object) = self.or_promised(&stored, found, || self.read_stored(&stored))? else {
+            if stored != original {
+                return Err(Error::fatal(format!("replacement {stored} not found for {oid}")).into());
+            }
+            return Ok(None);
+        };
+        self.in_hash(oid.kind(), object).map(Some)
+    }
+
+    /// Reads an object without asking a promisor remote for it. Upstream
+    /// `OBJECT_INFO_SKIP_FETCH_OBJECT`.
+    pub fn read_without_lazy_fetch(&self, oid: &Oid) -> ReadResult<Option<Object>> {
+        let Some(original) = self.stored_id(oid) else { return Ok(None) };
+        let stored = self.replacements.resolve(&original)?;
+        let found = self.read_stored(&stored)?;
+        let Some(object) = found else {
+            if stored != original {
+                return Err(Error::fatal(format!("replacement {stored} not found for {oid}")).into());
+            }
+            return Ok(None);
+        };
         self.in_hash(oid.kind(), object).map(Some)
     }
 
@@ -611,12 +664,18 @@ impl Odb {
         pushed
     }
 
-    fn or_promised<T>(&self, oid: &Oid, found: Option<T>) -> ReadResult<Option<T>> {
-        if found.is_none() && self.lazy_fetch && !oid.is_null() {
-            let text = format!("fetching the missing object {oid} from a promisor remote");
-            return Err(Error::unsupported(text).into());
+    fn or_promised<T>(
+        &self,
+        oid: &Oid,
+        found: Option<T>,
+        retry: impl FnOnce() -> ReadResult<Option<T>>,
+    ) -> ReadResult<Option<T>> {
+        if found.is_some() || !self.lazy_fetch || oid.is_null() {
+            return Ok(found);
         }
-        Ok(found)
+        let Some(promisor) = &self.promisor else { return Ok(found) };
+        crate::promisor::fetch_direct(promisor, self, std::slice::from_ref(oid))?;
+        retry()
     }
 }
 
@@ -664,16 +723,6 @@ pub fn linked_checkout_garbage(repository: &Repository) -> Vec<PathBuf> {
         .map(|name| repository.git_dir.join(name))
         .filter(|path| std::fs::metadata(path).is_ok())
         .collect()
-}
-
-fn has_promisor_remote(repository: &Repository) -> crate::Result<bool> {
-    for entry in repository.config.entries() {
-        let key = &entry.key;
-        if key.starts_with(b"remote.") && key.ends_with(b".promisor") && entry.flag()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn corrupt_loose(oid: &Oid, path: &Path) -> ReadError {

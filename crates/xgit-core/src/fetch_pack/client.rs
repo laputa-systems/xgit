@@ -538,7 +538,7 @@ impl<'a> Client<'a> {
     }
 
     fn read_object(&self, oid: &Oid) -> Result<Option<crate::odb::Object>> {
-        self.odb.read(oid).map_err(Error::from)
+        self.odb.read_without_lazy_fetch(oid).map_err(Error::from)
     }
 
     fn deref_commit(&mut self, oid: &Oid, mark_tags: bool) -> Result<Option<Oid>> {
@@ -561,7 +561,7 @@ impl<'a> Client<'a> {
                     current = tag.target;
                 }
                 ObjectKind::Commit => {
-                    if self.odb.commit(&current).map_err(Error::from)?.is_none() {
+                    if self.odb.commit_without_lazy_fetch(&current).map_err(Error::from)?.is_none() {
                         return Ok(None);
                     }
                     return Ok(Some(current));
@@ -575,7 +575,7 @@ impl<'a> Client<'a> {
     fn mark_complete(&mut self, oid: &Oid, mark_tags: bool, queue: &mut BinaryHeap<Recent>) -> Result<()> {
         let Some(commit) = self.deref_commit(oid, mark_tags)? else { return Ok(()) };
         if self.complete.insert(commit) {
-            let date = self.odb.commit(&commit).map_err(Error::from)?.map_or(0, |headers| headers.date);
+            let date = self.odb.commit_without_lazy_fetch(&commit).map_err(Error::from)?.map_or(0, |headers| headers.date);
             self.recent_sequence += 1;
             queue.push(Recent { date, sequence: self.recent_sequence, oid: commit });
         }
@@ -588,12 +588,12 @@ impl<'a> Client<'a> {
                 break;
             }
             let item = queue.pop().ok_or_else(|| Error::fatal("empty queue"))?;
-            let Some(headers) = self.odb.commit(&item.oid).map_err(Error::from)? else { continue };
+            let Some(headers) = self.odb.commit_without_lazy_fetch(&item.oid).map_err(Error::from)? else { continue };
             for parent in headers.parents {
                 if self.complete.contains(&parent) {
                     continue;
                 }
-                let Some(parent_headers) = self.odb.commit(&parent).map_err(Error::from)? else { continue };
+                let Some(parent_headers) = self.odb.commit_without_lazy_fetch(&parent).map_err(Error::from)? else { continue };
                 self.complete.insert(parent);
                 self.recent_sequence += 1;
                 queue.push(Recent { date: parent_headers.date, sequence: self.recent_sequence, oid: parent });
@@ -1314,7 +1314,7 @@ impl Client<'_> {
                             break 'negotiation;
                         }
                         Ack::Continue | Ack::Common | Ack::Ready => {
-                            if self.odb.commit(&ack_oid).map_err(Error::from)?.is_none() {
+                            if self.odb.commit_without_lazy_fetch(&ack_oid).map_err(Error::from)?.is_none() {
                                 return Err(Error::fatal(format!("invalid commit {ack_oid}")));
                             }
                             let was_common = negotiator.ack(ack_oid)?;
