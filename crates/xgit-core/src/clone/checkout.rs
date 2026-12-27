@@ -93,6 +93,7 @@ pub fn checkout(
         &unpack_options,
         &settings,
     );
+    let _ = odb.notices().write_to(&mut *err);
     if let Err(error) = unpacked {
         return match error {
             Error::Status(_) => Err(Error::fatal("unable to checkout working tree")),
@@ -101,6 +102,7 @@ pub fn checkout(
     }
     let worktree = Worktree::open(repository, environment, &odb)?;
     index.write(lock, &policy, &worktree, odb.notices(), || Error::fatal("unable to write new index file"))?;
+    let _ = odb.notices().write_to(&mut *err);
     if options
         .recurse_submodules
         .iter()
