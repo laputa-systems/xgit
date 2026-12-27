@@ -89,6 +89,9 @@ impl Index {
                 }
             }
         }
+        if self.fsmonitor_active {
+            self.refresh_fsmonitor_extension();
+        }
         Ok(stale)
     }
 
@@ -109,6 +112,9 @@ impl Index {
             return Ok(Refreshed::Same);
         }
         if entry.skip_worktree || entry.assume_valid && !options.really {
+            return Ok(Refreshed::UpToDate);
+        }
+        if entry.fsmonitor_valid {
             return Ok(Refreshed::UpToDate);
         }
         let file = if worktree.is_beyond_symlink(&entry.path) {
