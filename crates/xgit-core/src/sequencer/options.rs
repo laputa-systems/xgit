@@ -4,6 +4,7 @@ use crate::commit::{CleanupMode, cleanup_mode};
 use crate::config::{self, Change, Config, Pattern, Scope, WriteOptions};
 use crate::environment::Environment;
 use crate::odb::Notices;
+use crate::oid::Oid;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
@@ -11,6 +12,7 @@ use crate::{Error, Result};
 pub enum Action {
     Pick,
     Revert,
+    Rebase,
 }
 
 impl Action {
@@ -18,7 +20,12 @@ impl Action {
         match self {
             Self::Pick => b"cherry-pick",
             Self::Revert => b"revert",
+            Self::Rebase => b"rebase",
         }
+    }
+
+    pub fn is_rebase(self) -> bool {
+        self == Self::Rebase
     }
 }
 
@@ -45,6 +52,14 @@ pub struct ReplayOptions {
     pub strategy: Option<Vec<u8>>,
     pub xopts: Vec<Vec<u8>>,
     pub commit_use_reference: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub reschedule_failed_exec: bool,
+    pub committer_date_is_author_date: bool,
+    pub ignore_date: bool,
+    pub reflog_action: Option<Vec<u8>>,
+    pub squash_onto: Option<Oid>,
+    pub trailer_args: Vec<Vec<u8>>,
 }
 
 impl ReplayOptions {
@@ -69,6 +84,14 @@ impl ReplayOptions {
             strategy: None,
             xopts: Vec::new(),
             commit_use_reference: false,
+            quiet: false,
+            verbose: false,
+            reschedule_failed_exec: false,
+            committer_date_is_author_date: false,
+            ignore_date: false,
+            reflog_action: None,
+            squash_onto: None,
+            trailer_args: Vec::new(),
         }
     }
 

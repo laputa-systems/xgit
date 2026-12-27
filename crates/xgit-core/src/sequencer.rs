@@ -3,14 +3,14 @@
 //! Ported from upstream `sequencer.c`, `builtin/revert.c`, `merge.c` and the sequencer parts
 //! of `builtin/commit.c`.
 
-mod commit;
-mod control;
-mod merge;
-mod message;
-mod options;
-mod pick;
-mod state;
-mod todo;
+pub(crate) mod commit;
+pub(crate) mod control;
+pub(crate) mod merge;
+pub(crate) mod message;
+pub(crate) mod options;
+pub(crate) mod pick;
+pub(crate) mod state;
+pub(crate) mod todo;
 
 use std::fs;
 use std::io::Write;
@@ -67,6 +67,15 @@ pub(crate) enum Failure {
     Fatal(Error),
 }
 
+impl Failure {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::Fatal(error) => error,
+            Self::Printed => Error::failed("failed"),
+        }
+    }
+}
+
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self::Fatal(error)
@@ -96,27 +105,27 @@ pub(crate) struct Session<'a, 'w> {
     pub hash: HashKind,
 }
 
+/// Builds a session for a caller that drives the sequencer steps itself, as `git rebase` does.
 #[allow(clippy::too_many_arguments)]
-pub fn run<'a, 'w>(
+pub(crate) fn open<'a, 'w>(
     repository: &'a Repository,
     environment: &'a Environment,
     odb: &'a Odb,
     refs: &'a Refs,
     directory: &'a Path,
-    options: &ReplayOptions,
-    invocation: Invocation,
+    options: ReplayOptions,
     strategies: &'w mut dyn Strategies,
     out: &'w mut dyn Write,
     err: &'w mut dyn Write,
-) -> Result<Outcome> {
-    options.validate_signing(environment)?;
+) -> Result<Session<'a, 'w>> {
     let advice = Advice::load(environment, &repository.config)?;
     let ident_settings = IdentSettings::from_config(&repository.config)?;
     let comment_line = crate::stripspace::comment_marker(&repository.config)?;
     let index_path = Index::path(repository, environment, directory);
     let names = ObjectNames::new(repository, environment, directory, refs, odb);
     let writer = loose::Writer::open(odb, &repository.config, environment)?;
-    let mut session = Session {
+    let hash = repository.format.hash;
+    Ok(Session {
         repository,
         environment,
         odb,
@@ -131,11 +140,38 @@ pub fn run<'a, 'w>(
         err,
         strategies,
         writer,
-        options: options.clone(),
-        index: Index::empty(repository.format.hash),
+        options,
+        index: Index::empty(hash),
         message: Vec::new(),
-        hash: repository.format.hash,
-    };
+        hash,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run<'a, 'w>(
+    repository: &'a Repository,
+    environment: &'a Environment,
+    odb: &'a Odb,
+    refs: &'a Refs,
+    directory: &'a Path,
+    options: &ReplayOptions,
+    invocation: Invocation,
+    strategies: &'w mut dyn Strategies,
+    out: &'w mut dyn Write,
+    err: &'w mut dyn Write,
+) -> Result<Outcome> {
+    options.validate_signing(environment)?;
+    let mut session = open(
+        repository,
+        environment,
+        odb,
+        refs,
+        directory,
+        options.clone(),
+        strategies,
+        out,
+        err,
+    )?;
     let result = session.dispatch(invocation);
     let flushed = session.flush_notices();
     match result {

@@ -100,6 +100,7 @@ mod rev_parse;
 mod rev_list;
 mod reflog;
 mod read_tree;
+mod rebase;
 mod receive_pack;
 mod remote;
 mod remote_http;
@@ -246,6 +247,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("rev-list", rev_list::run),
     ("rev-parse", rev_parse::run),
     ("read-tree", read_tree::run),
+    ("rebase", rebase::run),
     ("receive-pack", receive_pack::run),
     ("reflog", reflog::run),
     ("refs", refs::run),

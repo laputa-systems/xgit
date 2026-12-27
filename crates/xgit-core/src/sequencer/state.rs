@@ -485,6 +485,10 @@ pub(crate) fn skip(session: &mut Session<'_, '_>) -> SResult<u8> {
                 }
             }
         }
+        Action::Rebase => {
+            session.error_line(b"no rebase in progress")?;
+            return Err(Failure::Printed);
+        }
     }
     if let Err(failure) = skip_single_pick(session) {
         match failure {
@@ -508,6 +512,7 @@ fn give_advice(session: &mut Session<'_, '_>) -> SResult<u8> {
         match session.options.action {
             Action::Pick => text.extend_from_slice(b"cherry-pick"),
             Action::Revert => text.extend_from_slice(b"revert"),
+            Action::Rebase => text.extend_from_slice(b"rebase"),
         }
         text.extend_from_slice(b" --continue\"");
         session.advise_plain(crate::advice::Topic::ResolveConflict, &text)?;

@@ -213,7 +213,7 @@ pub(crate) fn last_command(session: &mut Session<'_, '_>) -> SResult<Option<Acti
 /// Upstream `walk_revs_populate_todo` for the commits a revision walk produced.
 pub(crate) fn build_buffer(session: &mut Session<'_, '_>, commits: &[Oid]) -> SResult<Vec<u8>> {
     let command: &[u8] = match session.options.action {
-        Action::Pick => b"pick",
+        Action::Pick | Action::Rebase => b"pick",
         Action::Revert => b"revert",
     };
     let encoding = pretty::output_encoding(&session.repository.config, None).map_err(Error::from)?;
@@ -311,7 +311,7 @@ pub(crate) fn read_populate_todo(session: &mut Session<'_, '_>) -> SResult<TodoL
         return Err(Failure::Printed);
     }
     let valid = match session.options.action {
-        Action::Pick => TodoCommand::Pick,
+        Action::Pick | Action::Rebase => TodoCommand::Pick,
         Action::Revert => TodoCommand::Revert,
     };
     for item in &list.items {
@@ -319,7 +319,7 @@ pub(crate) fn read_populate_todo(session: &mut Session<'_, '_>) -> SResult<TodoL
             continue;
         }
         let message: &[u8] = match session.options.action {
-            Action::Pick => b"cannot revert during a cherry-pick.",
+            Action::Pick | Action::Rebase => b"cannot revert during a cherry-pick.",
             Action::Revert => b"cannot cherry-pick during a revert.",
         };
         session.error_line(message)?;

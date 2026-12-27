@@ -789,3 +789,10 @@ crates/xgit-core/src/fsmonitor/unicode.rs	git	compat/precompose_utf8.c	GPL-2.0-o
 crates/xgit-core/src/fsmonitor/watch.rs	git	compat/fsmonitor/fsm-listen-darwin.c builtin/fsmonitor--daemon.c	GPL-2.0-only
 crates/xgit-cli/src/commands/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only
 crates/xgit-core/src/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only
+crates/xgit-cli/src/commands/rebase.rs	git	builtin/rebase.c rebase-interactive.c	GPL-2.0-only
+crates/xgit-core/src/rebase.rs	git	builtin/rebase.c	GPL-2.0-only
+crates/xgit-core/src/rebase/options.rs	git	builtin/rebase.c	GPL-2.0-only
+crates/xgit-core/src/rebase/state.rs	git	builtin/rebase.c sequencer.c	GPL-2.0-only
+crates/xgit-core/src/rebase/todo.rs	git	sequencer.c rebase-interactive.c	GPL-2.0-only
+crates/xgit-core/src/rebase/pick.rs	git	sequencer.c	GPL-2.0-only
+crates/xgit-core/src/rebase/ops.rs	git	sequencer.c	GPL-2.0-only
