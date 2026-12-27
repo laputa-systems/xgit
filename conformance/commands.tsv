@@ -95,7 +95,7 @@ upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4
 fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator,crates/xgit-core/src/http/remote.rs,crates/xgit-core/src/http/client.rs,conformance/commands.tsv	0	
 fetch	F	required	fetch-pack,for-each-ref	fetch,remote,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,crates/xgit-core/src/index_pack.rs,crates/xgit-core/src/index_pack/,crates/xgit-core/src/negotiator.rs,crates/xgit-core/src/negotiator/,conformance/commands.tsv	40	
 clone	F	required	fetch,checkout,init	clone,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,conformance/commands.tsv,crates/xgit-core/src/credential/prompt.rs,crates/xgit-cli/tests/workflow.rs	53	
-pull	F	required	fetch,merge,rebase	pull	14	
+pull	F	required	fetch,merge,rebase	pull,crates/xgit-core/src/merge_cmd/strategy.rs,crates/xgit-core/src/fetch.rs,crates/xgit-core/src/fetch/,crates/xgit-core/src/submodule/update.rs	14	
 remote	F	required	config,for-each-ref	remote	26	
 receive-pack	F	required	unpack-objects,index-pack,rev-list	receive-pack,quarantine	1	
 send-pack	F	required	pack-objects,ls-remote	send-pack	0	
