@@ -148,7 +148,7 @@ credential-cache	F	excluded	credential	-	0	owner decision 2026-12-24: no caller 
 credential-cache--daemon	F	excluded	credential-cache	-	0	owner decision 2026-12-24: started only by credential-cache
 credential-store	F	required	credential	-	0	caller: the credential tests of gh
 daemon	F	excluded	upload-pack	daemon	0	owner decision 2026-12-24: no caller found by source scan or trace
-fsmonitor--daemon	C	required	status	fsmonitor,crates/xgit-core/src/index.rs,crates/xgit-core/src/index/refresh.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/version.rs	0	caller: the git tuning command of usr, on macOS
+fsmonitor--daemon	C	required	status	fsmonitor,crates/xgit-core/src/index.rs,crates/xgit-core/src/index/refresh.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/version.rs,conformance/commands.tsv	0	caller: the git tuning command of usr, on macOS
 filter-branch	E	excluded	-	-	1	owner decision 2026-12-24: no caller found by source scan or trace: the hit is test data of a shell linter
 history	E	excluded	cherry-pick	history	20	owner decision 2026-12-24: no caller found by source scan or trace: census hits are the ordinary word
 replay	E	excluded	cherry-pick	replay	0	owner decision 2026-12-24: no caller found by source scan or trace

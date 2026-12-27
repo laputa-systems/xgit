@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -302,6 +303,23 @@ fn run_server(repository: &Repository, environment: &Environment) -> Result<()> 
         cookie_dir,
     });
 
+    let gitdir_gone = Arc::new(AtomicBool::new(false));
+    let stop_watch = Arc::new(AtomicBool::new(false));
+    let watch_flag = Arc::clone(&gitdir_gone);
+    let watch_stop = Arc::clone(&stop_watch);
+    let watch_dir = gitdir.clone();
+    let _gitdir_watch = std::thread::Builder::new()
+        .name("fsm-gitdir".to_owned())
+        .spawn(move || {
+            while !watch_stop.load(Ordering::Relaxed) {
+                if fs::symlink_metadata(&watch_dir).is_err() {
+                    watch_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .map_err(|error| Error::fatal(format!("could not start fsmonitor watcher thread: {error}")))?;
     let accept_shared = Arc::clone(&shared);
     let _accept = std::thread::Builder::new()
         .name("fsm-ipc".to_owned())
@@ -333,6 +351,9 @@ fn run_server(repository: &Repository, environment: &Environment) -> Result<()> 
         for raw in &scan.events {
             collect_traced_paths(raw, &mut paths);
         }
+        let shutdown = scan
+            .shutdown
+            .or_else(|| gitdir_gone.load(Ordering::SeqCst).then_some("gitdir removed"));
         {
             let mut state = lock(&shared);
             state.publish(paths);
@@ -341,13 +362,13 @@ fn run_server(repository: &Repository, environment: &Environment) -> Result<()> 
                 state.sync_completed = completed;
                 shared.cond.notify_all();
             }
-            if let Some(reason) = scan.shutdown {
+            if let Some(reason) = shutdown {
                 trace_parts(&[b"event: ", reason.as_bytes()]);
                 state.shutdown = true;
                 shared.cond.notify_all();
             }
         }
-        if scan.shutdown.is_some() {
+        if shutdown.is_some() {
             break Ok(());
         }
         snapshot = scan.snapshot;
@@ -369,6 +390,7 @@ fn run_server(repository: &Repository, environment: &Environment) -> Result<()> 
             break Ok(());
         }
     };
+    stop_watch.store(true, Ordering::Relaxed);
     let _ = fs::remove_file(&socket);
     outcome
 }

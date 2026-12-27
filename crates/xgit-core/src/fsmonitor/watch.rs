@@ -108,26 +108,27 @@ impl Watch {
             Err(error) => return Err(error),
         };
         let gitdir_meta = match fs::symlink_metadata(&self.gitdir) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ScanResult {
-                    events: Vec::new(),
-                    snapshot: previous.clone(),
-                    shutdown: Some("gitdir removed"),
-                });
-            }
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
+        };
+        let (root, nodes, stable) = self.stable_tree()?;
+        let events = diff(&previous.nodes, &nodes);
+        let Some(gitdir_meta) = gitdir_meta else {
+            return Ok(ScanResult {
+                events,
+                snapshot: previous.clone(),
+                shutdown: Some("gitdir removed"),
+            });
         };
         let gitdir = Node::from_metadata(&gitdir_meta);
         if gitdir.dev != previous.gitdir.dev || gitdir.ino != previous.gitdir.ino {
             return Ok(ScanResult {
-                events: Vec::new(),
-                snapshot: previous.clone(),
+                events,
+                snapshot: Snapshot { nodes, root, gitdir },
                 shutdown: Some("gitdir renamed"),
             });
         }
-        let (root, nodes, stable) = self.stable_tree()?;
-        let events = diff(&previous.nodes, &nodes);
         let root_changed = root.ino != previous.root.ino
             || root.dev != previous.root.dev
             || root.mtime != previous.root.mtime
