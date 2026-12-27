@@ -259,6 +259,9 @@ impl Run<'_> {
             state.reachable = true;
             state.has_obj
         };
+        if self.is_promised(oid)? {
+            return Ok(0);
+        }
         if !has_obj {
             if let Some(parent) = parent {
                 let exists = match self.odb.exists(oid) {
@@ -568,7 +571,7 @@ impl Run<'_> {
             }
             self.state(oid).used = true;
             self.mark_object_reachable(oid)?;
-        } else {
+        } else if !self.is_promised(oid)? {
             let line = message([
                 &refname as _,
                 &": invalid reflog entry " as _,
@@ -800,6 +803,9 @@ impl Run<'_> {
 
     fn check_reachable_object(&mut self, oid: &Oid, state: &State) -> Result<()> {
         if state.has_obj {
+            return Ok(());
+        }
+        if self.is_promised(oid)? {
             return Ok(());
         }
         if self.odb.packed(oid).unwrap_or(false) {
