@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -292,11 +292,15 @@ fn run_server(repository: &Repository, environment: &Environment) -> Result<()> 
     let gitdir = repository.git_dir.clone();
     let watch = Watch::new(&worktree, &gitdir);
     let mut snapshot = watch.initial().map_err(|error| Error::io("cannot watch", &worktree, &error))?;
-    let cookie_dir = gitdir.join(FSMONITOR_DIR).join(COOKIE_DIR);
-    let _ = fs::create_dir_all(&cookie_dir);
+    let fsmonitor_dir = gitdir.join(FSMONITOR_DIR);
+    let cookie_dir = fsmonitor_dir.join(COOKIE_DIR);
+    let _ = fs::create_dir(&fsmonitor_dir);
+    let _ = fs::create_dir(&cookie_dir);
     let socket = ipc::socket_path(repository);
     let listener: UnixListener =
         ipc::bind(&socket).map_err(|error| Error::io("could not start IPC thread pool on", &socket, &error))?;
+    let socket_meta = fs::symlink_metadata(&socket).map_err(|error| Error::io("cannot access", &socket, &error))?;
+    let socket_id = (socket_meta.dev(), socket_meta.ino());
     let shared = Arc::new(Shared {
         state: Mutex::new(State::new(environment)?),
         cond: Condvar::new(),
@@ -351,9 +355,12 @@ fn run_server(repository: &Repository, environment: &Environment) -> Result<()> 
         for raw in &scan.events {
             collect_traced_paths(raw, &mut paths);
         }
+        let socket_intact = fs::symlink_metadata(&socket)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_id);
         let shutdown = scan
             .shutdown
-            .or_else(|| gitdir_gone.load(Ordering::SeqCst).then_some("gitdir removed"));
+            .or_else(|| gitdir_gone.load(Ordering::SeqCst).then_some("gitdir removed"))
+            .or_else(|| (!socket_intact).then_some("socket removed"));
         {
             let mut state = lock(&shared);
             state.publish(paths);
@@ -391,7 +398,9 @@ fn run_server(repository: &Repository, environment: &Environment) -> Result<()> 
         }
     };
     stop_watch.store(true, Ordering::Relaxed);
-    let _ = fs::remove_file(&socket);
+    if fs::symlink_metadata(&socket).is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_id) {
+        let _ = fs::remove_file(&socket);
+    }
     outcome
 }
 

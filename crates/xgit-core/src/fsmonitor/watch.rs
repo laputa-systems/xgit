@@ -112,7 +112,17 @@ impl Watch {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let (root, nodes, stable) = self.stable_tree()?;
+        let (root, nodes, stable) = match self.stable_tree() {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ScanResult {
+                    events: Vec::new(),
+                    snapshot: previous.clone(),
+                    shutdown: Some("worktree removed"),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let events = diff(&previous.nodes, &nodes);
         let Some(gitdir_meta) = gitdir_meta else {
             return Ok(ScanResult {
@@ -129,11 +139,9 @@ impl Watch {
                 shutdown: Some("gitdir renamed"),
             });
         }
-        let root_changed = root.ino != previous.root.ino
-            || root.dev != previous.root.dev
-            || root.mtime != previous.root.mtime
-            || root.ctime != previous.root.ctime;
-        if stable && events.is_empty() && root_changed {
+        let root_replaced = root.ino != previous.root.ino || root.dev != previous.root.dev;
+        let root_metadata_changed = root.mtime != previous.root.mtime || root.ctime != previous.root.ctime;
+        if root_replaced || (stable && events.is_empty() && root_metadata_changed) {
             return Ok(ScanResult {
                 events,
                 snapshot: previous.clone(),
@@ -217,5 +225,30 @@ fn push_event(events: &mut Vec<Vec<u8>>, path: &[u8], is_dir: bool) {
         events.push([path, b"/"].concat());
     } else {
         events.push(path.to_vec());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_the_worktree_root_shuts_down_even_with_events() {
+        let root = std::env::temp_dir().join(format!("xgit-fsmonitor-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let worktree = root.join("work");
+        let gitdir = root.join("gitdir");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(worktree.join("old"), b"one").unwrap();
+        let watch = Watch::new(&worktree, &gitdir);
+        let snapshot = watch.initial().unwrap();
+        fs::rename(&worktree, root.join("moved")).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("new"), b"two").unwrap();
+        let scan = watch.scan(&snapshot).unwrap();
+        assert_eq!(scan.shutdown, Some("root changed"));
+        assert!(!scan.events.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

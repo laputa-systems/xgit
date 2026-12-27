@@ -54,6 +54,7 @@ crates/xgit-cli/src/context.rs	git	trace.c	GPL-2.0-only
 crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/config.rs	original	-	GPL-2.0-only
+crates/xgit-cli/tests/fsmonitor_daemon.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/signals.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/storage.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/advice.rs	git	advice.c advice.h	GPL-2.0-only
