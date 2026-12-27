@@ -789,11 +789,87 @@ fn run_update_command(
             return Err(Error::unsupported("submodule update --merge without the merge command"));
         }
         UpdateStrategy::Rebase => {
-            return Err(Error::unsupported("submodule update --rebase without the rebase command"));
+            let Some((repository, environment, refs)) = open_submodule_repository(state, &entry.path)? else {
+                super::write_fatal_line(
+                    err,
+                    &super::bytes(&[
+                        b"Unable to rebase '",
+                        oid_text.as_bytes(),
+                        b"' in submodule path '",
+                        displaypath,
+                        b"'",
+                    ]),
+                )?;
+                return Err(Error::Status(1));
+            };
+            let work = repository.work_tree.clone().unwrap_or_else(|| {
+                state.work_tree.join(OsStr::from_bytes(&entry.path))
+            });
+            let odb = Odb::open(&repository, &environment, &work, &refs)?;
+            let notices = crate::odb::Notices::default();
+            let mut options = crate::rebase::Options::load_config(&repository.config, &notices)?;
+            if quiet {
+                options.flags &=
+                    !(crate::rebase::NO_QUIET | crate::rebase::VERBOSE | crate::rebase::DIFFSTAT);
+            }
+            let mut strategies = RebaseStrategies;
+            let arguments = vec![oid_text.as_bytes().to_vec()];
+            let result = crate::rebase::run(
+                &repository,
+                &environment,
+                &odb,
+                &refs,
+                &work,
+                &mut options,
+                &arguments,
+                &mut strategies,
+                out,
+                err,
+            );
+            let _ = odb.notices().write_to(err);
+            let status = result?;
+            if status != 0 {
+                super::write_fatal_line(
+                    err,
+                    &super::bytes(&[
+                        b"Unable to rebase '",
+                        oid_text.as_bytes(),
+                        b"' in submodule path '",
+                        displaypath,
+                        b"'",
+                    ]),
+                )?;
+                return Err(Error::Status(status));
+            }
+            if !quiet {
+                let mut line = b"Submodule path '".to_vec();
+                line.extend_from_slice(displaypath);
+                line.extend_from_slice(b"': rebased into '");
+                line.extend_from_slice(oid_text.as_bytes());
+                line.extend_from_slice(b"'\n");
+                let _ = out.write_all(&line);
+            }
         }
         UpdateStrategy::Unspecified | UpdateStrategy::None => {}
     }
     Ok(())
+}
+
+struct RebaseStrategies;
+
+impl crate::sequencer::Strategies for RebaseStrategies {
+    fn run(
+        &mut self,
+        strategy: &[u8],
+        _arguments: &[Vec<u8>],
+        _out: &mut dyn std::io::Write,
+        _err: &mut dyn std::io::Write,
+    ) -> Result<u8> {
+        Err(Error::unsupported(format!(
+            "merge strategy '{}'",
+            String::from_utf8_lossy(strategy)
+        )))
+    }
 }
 
 fn checkout_commit(
