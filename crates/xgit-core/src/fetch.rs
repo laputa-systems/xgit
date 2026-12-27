@@ -1260,6 +1260,13 @@ fn fetch_in_submodule(
             return true;
         }
     };
+    let _chdir = match crate::submodule::WorkingDirectory::enter(&sub_directory) {
+        Ok(chdir) => chdir,
+        Err(error) => {
+            write_fetch_error(&error, err);
+            return true;
+        }
+    };
     let mut failed = match run(
         &sub_env,
         sub_repository,

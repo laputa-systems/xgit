@@ -814,6 +814,7 @@ fn run_update_command(
             }
             let mut strategies = RebaseStrategies;
             let arguments = vec![oid_text.as_bytes().to_vec()];
+            let _chdir = super::WorkingDirectory::enter(&work)?;
             let result = crate::rebase::run(
                 &repository,
                 &environment,
