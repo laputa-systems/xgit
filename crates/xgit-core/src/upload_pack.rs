@@ -45,6 +45,7 @@ pub(crate) struct Policy {
     pub allow_ref_in_want: bool,
     pub allow_sideband_all: bool,
     pub allow_packfile_uris: bool,
+    pub blob_packfile_uris: Vec<Option<Vec<u8>>>,
     pub advertise_sid: bool,
     pub session_id: Option<Vec<u8>>,
     pub lsrefs_unborn: Unborn,
@@ -68,6 +69,7 @@ impl Policy {
             allow_ref_in_want: false,
             allow_sideband_all: false,
             allow_packfile_uris: false,
+            blob_packfile_uris: Vec::new(),
             advertise_sid: false,
             session_id: None,
             lsrefs_unborn: Unborn::Advertise,
@@ -90,7 +92,12 @@ impl Policy {
                 b"uploadpack.allowfilter" => policy.allow_filter = entry.flag()?,
                 b"uploadpack.allowrefinwant" => policy.allow_ref_in_want = entry.flag()?,
                 b"uploadpack.allowsidebandall" => policy.allow_sideband_all = entry.flag()?,
-                b"uploadpack.blobpackfileuri" => policy.allow_packfile_uris = entry.value.is_some(),
+                b"uploadpack.blobpackfileuri" => {
+                    if entry.value.is_some() {
+                        policy.allow_packfile_uris = true;
+                    }
+                    policy.blob_packfile_uris.push(entry.value.clone());
+                }
                 b"uploadpack.keepalive" => {
                     let value = entry.small_integer()?;
                     policy.keepalive = if value == 0 { -1 } else { value };
@@ -429,9 +436,6 @@ impl Service {
     pub fn open(repository: Repository, environment: Environment, directory: &Path) -> Result<Self> {
         let protected = Config::load_protected(&environment)?;
         let policy = Policy::read(&repository.config, &protected, &environment, &repository.git_dir)?;
-        if policy.allow_packfile_uris {
-            return Err(Error::unsupported("uploadpack.blobPackfileUri"));
-        }
         if policy.promisor_advertise {
             return Err(Error::unsupported("promisor.advertise"));
         }
@@ -603,6 +607,7 @@ pub(crate) struct UploadData {
     pub sent_shallows: HashSet<Oid>,
     pub extra_edge: Vec<Oid>,
     pub shallow_nr: usize,
+    pub uri_protocols: Vec<Vec<u8>>,
 }
 
 impl UploadData {
@@ -643,6 +648,7 @@ impl UploadData {
             sent_shallows: HashSet::new(),
             extra_edge: Vec::new(),
             shallow_nr: 0,
+            uri_protocols: Vec::new(),
         }
     }
 

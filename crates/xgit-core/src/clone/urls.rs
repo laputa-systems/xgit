@@ -317,21 +317,39 @@ fn open_source_repository(
     None
 }
 
-/// The unborn branch the source's `HEAD` names, when it names one.
+/// The unborn branch the source's `HEAD` names, when it names one and advertises it.
 pub fn source_unborn_head(
     environment: &Environment,
     repo_name: &[u8],
     source_path: Option<&Path>,
     is_bundle: bool,
-) -> Option<Vec<u8>> {
-    let repository = open_source_repository(environment, repo_name, source_path, is_bundle)?;
-    let refs = crate::refs::Refs::open(&repository).ok()?;
-    let crate::refs::Target::Symbolic(target) = refs.read(b"HEAD").ok()?? else { return None };
+) -> Result<Option<Vec<u8>>> {
+    let Some(repository) = open_source_repository(environment, repo_name, source_path, is_bundle) else {
+        return Ok(None);
+    };
+    for entry in repository.config.entries() {
+        if entry.key != b"lsrefs.unborn" {
+            continue;
+        }
+        match entry.string()? {
+            b"advertise" => {}
+            b"allow" | b"ignore" => return Ok(None),
+            other => {
+                return Err(Error::fatal(message([
+                    &"invalid value for 'lsrefs.unborn': '" as _,
+                    &other as _,
+                    &"'" as _,
+                ])));
+            }
+        }
+    }
+    let Ok(refs) = crate::refs::Refs::open(&repository) else { return Ok(None) };
+    let Ok(Some(crate::refs::Target::Symbolic(target))) = refs.read(b"HEAD") else { return Ok(None) };
     if !target.starts_with(b"refs/heads/") {
-        return None;
+        return Ok(None);
     }
     if !crate::refname::check_refname_format(&target, crate::refname::RefNameOptions::default()) {
-        return None;
+        return Ok(None);
     }
-    Some(target)
+    Ok(Some(target))
 }

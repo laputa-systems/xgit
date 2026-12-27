@@ -525,12 +525,10 @@ pub fn run(
     if args.dry_run {
         args.write_fetch_head = false;
     }
-    let max_jobs = match args.max_jobs {
-        Some(0) => online_cpus(),
-        Some(jobs) => jobs,
-        None => -1,
-    };
-    let _ = max_jobs;
+    if args.max_jobs == Some(0) {
+        args.max_jobs = Some(online_cpus());
+    }
+    let max_jobs = args.max_jobs.unwrap_or(-1);
 
     if let Some(uri) = config.string("fetch.bundleuri")?
         && !uri.is_empty()
@@ -1011,7 +1009,7 @@ fn collect_gitlinks(
     Ok(())
 }
 
-fn gitlinks_of_commit(odb: &Odb, commit: &Oid) -> Result<std::collections::BTreeMap<Vec<u8>, Oid>> {
+pub(crate) fn gitlinks_of_commit(odb: &Odb, commit: &Oid) -> Result<std::collections::BTreeMap<Vec<u8>, Oid>> {
     let mut out = std::collections::BTreeMap::new();
     let Some(headers) = odb.commit(commit).map_err(Error::from)? else { return Ok(out) };
     let mut prefix = Vec::new();
@@ -1026,7 +1024,71 @@ struct ChangedSubmodule {
     new_commits: Vec<Oid>,
 }
 
+fn default_name_or_path(work_tree: &Path, path_or_name: &[u8]) -> Option<Vec<u8>> {
+    if crate::submodule::is_submodule_populated(work_tree, path_or_name) {
+        Some(path_or_name.to_vec())
+    } else {
+        None
+    }
+}
+
+fn commit_gitmodules<'a>(
+    odb: &Odb,
+    cache: &'a mut HashMap<Oid, Option<crate::submodule::Gitmodules>>,
+    commit: &Oid,
+) -> Result<Option<&'a crate::submodule::Gitmodules>> {
+    if !cache.contains_key(commit) {
+        let modules = crate::submodule::Gitmodules::load_commit(odb, commit)?;
+        cache.insert(*commit, modules);
+    }
+    Ok(cache.get(commit).and_then(|modules| modules.as_ref()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_changed_submodule(
+    odb: &Odb,
+    work_tree: &Path,
+    modules: Option<&crate::submodule::Gitmodules>,
+    super_oid: Oid,
+    path: &[u8],
+    new_oid: Oid,
+    entries: &mut Vec<ChangedSubmodule>,
+) -> Result<()> {
+    let name = match modules.and_then(|modules| modules.by_path(path)) {
+        Some(module) => module.name.clone(),
+        None => {
+            let Some(name) = default_name_or_path(work_tree, path) else { return Ok(()) };
+            if modules.and_then(|modules| modules.by_name(&name)).is_some() {
+                let text = message([
+                    &"Submodule in commit " as _,
+                    &super_oid.to_string() as _,
+                    &" at path: '" as _,
+                    &path as _,
+                    &"' collides with a submodule named the same. Skipping it." as _,
+                ]);
+                odb.notices().warning(text);
+                return Ok(());
+            }
+            name
+        }
+    };
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.name == name) {
+        if !entry.new_commits.contains(&new_oid) {
+            entry.new_commits.push(new_oid);
+        }
+        return Ok(());
+    }
+    entries.push(ChangedSubmodule {
+        name,
+        path: path.to_vec(),
+        super_oid,
+        new_commits: vec![new_oid],
+    });
+    Ok(())
+}
+
 fn collected_changed_submodules(
+    repository: &Repository,
     refs: &Refs,
     odb: &Odb,
     before_tips: &HashSet<Oid>,
@@ -1035,6 +1097,7 @@ fn collected_changed_submodules(
     if updated_tips.is_empty() {
         return Ok(Vec::new());
     }
+    let Some(work_tree) = repository.work_tree.as_deref() else { return Ok(Vec::new()) };
     let mut known: HashSet<Oid> = HashSet::new();
     let mut stack: Vec<Oid> = before_tips.iter().copied().collect();
     if let crate::refs::Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? {
@@ -1049,20 +1112,7 @@ fn collected_changed_submodules(
         }
     }
     let mut entries: Vec<ChangedSubmodule> = Vec::new();
-    let add = |path: &[u8], super_oid: Oid, new_oid: Oid, entries: &mut Vec<ChangedSubmodule>| {
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
-            if !entry.new_commits.contains(&new_oid) {
-                entry.new_commits.push(new_oid);
-            }
-            return;
-        }
-        entries.push(ChangedSubmodule {
-            name: path.to_vec(),
-            path: path.to_vec(),
-            super_oid,
-            new_commits: vec![new_oid],
-        });
-    };
+    let mut modules_cache: HashMap<Oid, Option<crate::submodule::Gitmodules>> = HashMap::new();
     let mut visited: HashSet<Oid> = HashSet::new();
     let mut queue: Vec<Oid> = updated_tips.iter().copied().collect();
     while let Some(oid) = queue.pop() {
@@ -1071,16 +1121,17 @@ fn collected_changed_submodules(
         }
         let Some(headers) = odb.commit(&oid).map_err(Error::from)? else { continue };
         let current = gitlinks_of_commit(odb, &oid)?;
+        let modules = commit_gitmodules(odb, &mut modules_cache, &oid)?;
         if headers.parents.is_empty() {
             for (path, new_oid) in &current {
-                add(path, oid, *new_oid, &mut entries);
+                add_changed_submodule(odb, work_tree, modules, oid, path, *new_oid, &mut entries)?;
             }
         } else {
             for parent in &headers.parents {
                 let parent_links = gitlinks_of_commit(odb, parent)?;
                 for (path, new_oid) in &current {
                     if parent_links.get(path) != Some(new_oid) {
-                        add(path, oid, *new_oid, &mut entries);
+                        add_changed_submodule(odb, work_tree, modules, oid, path, *new_oid, &mut entries)?;
                     }
                 }
             }
@@ -1123,10 +1174,47 @@ fn open_submodule_for_fetch(
     }
 }
 
-fn submodule_has_commits(refs: &Refs, odb: &Odb, commits: &[Oid]) -> Result<bool> {
+fn open_changed_submodule_for_fetch(
+    environment: &Environment,
+    repository: &Repository,
+    module: Option<&crate::submodule::Submodule>,
+    path: &[u8],
+) -> Result<Option<Repository>> {
+    let Some(work_tree) = repository.work_tree.as_deref() else { return Ok(None) };
+    if crate::submodule::is_submodule_populated(work_tree, path)
+        && let Some(mut sub) = crate::submodule::open_submodule_at(environment, work_tree, path)?
+    {
+        sub.work_tree = Some(sub.git_dir.clone());
+        return Ok(Some(sub));
+    }
+    let Some(module) = module else { return Ok(None) };
+    let Ok(gitdir) = crate::submodule::submodule_name_to_gitdir(repository, &module.name) else { return Ok(None) };
+    if !crate::submodule::is_git_directory_path(&gitdir) {
+        return Ok(None);
+    }
+    let mut env = crate::submodule::submodule_env(environment);
+    env.set("GIT_DIR", gitdir.as_os_str());
+    match Repository::discover(&env, &gitdir)? {
+        crate::repository::Discovery::Found(mut sub) => {
+            sub.work_tree = Some(sub.git_dir.clone());
+            Ok(Some(sub))
+        }
+        crate::repository::Discovery::NotFound(_) => Ok(None),
+    }
+}
+
+fn submodule_has_commits(environment: &Environment, repository: &Repository, path: &[u8], commits: &[Oid]) -> Result<bool> {
     if commits.is_empty() {
         return Ok(true);
     }
+    let Some(work_tree) = repository.work_tree.as_deref() else { return Ok(false) };
+    let Some(sub_repository) = crate::submodule::open_submodule_at(environment, work_tree, path)? else {
+        return Ok(false);
+    };
+    let sub_env = crate::submodule::submodule_env(environment);
+    let sub_directory = sub_repository.work_tree.clone().unwrap_or_else(|| sub_repository.git_dir.clone());
+    let refs = Refs::open(&sub_repository)?;
+    let odb = Odb::open(&sub_repository, &sub_env, &sub_directory, &refs)?;
     let mut reachable: HashSet<Oid> = HashSet::new();
     let mut stack: Vec<Oid> = Vec::new();
     for reference in refs.list(b"refs/")? {
@@ -1155,6 +1243,7 @@ fn fetch_recurse_mode(
     command_line: RecurseSubmodules,
     default_option: RecurseSubmodules,
     module: Option<&crate::submodule::Submodule>,
+    name: &[u8],
     config: &Config,
 ) -> Result<RecurseSubmodules> {
     if command_line != RecurseSubmodules::Default {
@@ -1167,9 +1256,7 @@ fn fetch_recurse_mode(
         crate::submodule::FetchRecurse::Error => RecurseSubmodules::Error,
         crate::submodule::FetchRecurse::None => RecurseSubmodules::Default,
     });
-    if let Some(module) = module
-        && let Some(value) = crate::submodule::config_value(config, &module.name, b"fetchRecurseSubmodules")
-    {
+    if let Some(value) = crate::submodule::config_value(config, name, b"fetchRecurseSubmodules") {
         fetch_recurse = Some(parse_fetch_recurse_submodules_arg(
             "submodule.fetchRecurseSubmodules",
             value,
@@ -1186,12 +1273,14 @@ fn child_fetch_args(
     settings: &Settings,
     prefix: &[u8],
     default_argv: &[u8],
+    prune: bool,
+    prune_tags: bool,
 ) -> Result<Args> {
     let mut args = Args::default();
     args.verbosity = parent.verbosity;
     args.dry_run = parent.dry_run;
-    args.prune = parent.prune;
-    args.prune_tags = parent.prune_tags;
+    args.prune = Some(prune);
+    args.prune_tags = Some(prune_tags);
     args.update_head_ok = parent.update_head_ok;
     args.force = parent.force;
     args.keep = parent.keep;
@@ -1209,6 +1298,74 @@ fn child_fetch_args(
         parse_fetch_recurse_submodules_arg("--recurse-submodules-default", default_argv)?;
     args.submodule_prefix = prefix.to_vec();
     Ok(args)
+}
+
+fn child_option_words(args: &Args) -> Vec<Vec<u8>> {
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    if args.dry_run {
+        words.push(b"--dry-run".to_vec());
+    }
+    if let Some(prune) = args.prune {
+        words.push(if prune { b"--prune".to_vec() } else { b"--no-prune".to_vec() });
+    }
+    if let Some(prune) = args.prune_tags {
+        words.push(if prune { b"--prune-tags".to_vec() } else { b"--no-prune-tags".to_vec() });
+    }
+    if args.update_head_ok {
+        words.push(b"--update-head-ok".to_vec());
+    }
+    if args.force {
+        words.push(b"--force".to_vec());
+    }
+    if args.keep {
+        words.push(b"--keep".to_vec());
+    }
+    match args.recurse_submodules {
+        RecurseSubmodules::On => words.push(b"--recurse-submodules".to_vec()),
+        RecurseSubmodules::Off => words.push(b"--no-recurse-submodules".to_vec()),
+        RecurseSubmodules::OnDemand => words.push(b"--recurse-submodules=on-demand".to_vec()),
+        _ => {}
+    }
+    match args.tags {
+        TagSetting::Set => words.push(b"--tags".to_vec()),
+        TagSetting::Unset => words.push(b"--no-tags".to_vec()),
+        TagSetting::Default => {}
+    }
+    if args.verbosity >= 2 {
+        words.push(b"-v".to_vec());
+    }
+    if args.verbosity >= 1 {
+        words.push(b"-v".to_vec());
+    } else if args.verbosity < 0 {
+        words.push(b"-q".to_vec());
+    }
+    match args.family {
+        Family::Ipv4 => words.push(b"--ipv4".to_vec()),
+        Family::Ipv6 => words.push(b"--ipv6".to_vec()),
+        Family::Auto => {}
+    }
+    if !args.write_fetch_head {
+        words.push(b"--no-write-fetch-head".to_vec());
+    }
+    if args.porcelain {
+        words.push(b"--porcelain".to_vec());
+    }
+    words
+}
+
+fn trace_child_fetch(args: &Args, prefix: &[u8], default_argv: &[u8], positionals: &[OsString]) {
+    let mut words: Vec<Vec<u8>> = vec![b"fetch".to_vec()];
+    words.extend(child_option_words(args));
+    words.push(b"--recurse-submodules-default".to_vec());
+    words.push(default_argv.to_vec());
+    let mut prefix_word = b"--submodule-prefix=".to_vec();
+    prefix_word.extend_from_slice(prefix);
+    words.push(prefix_word);
+    for word in positionals {
+        words.push(word.as_bytes().to_vec());
+    }
+    let borrowed: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+    crate::trace::builtin_argv(&borrowed);
 }
 
 fn write_fetch_error(error: &Error, err: &mut dyn Write) {
@@ -1244,6 +1401,8 @@ fn fetch_in_submodule(
     settings: &Settings,
     prefix: &[u8],
     default_argv: &[u8],
+    prune: bool,
+    prune_tags: bool,
     changed_commits: Option<&[Oid]>,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -1253,7 +1412,7 @@ fn fetch_in_submodule(
         .work_tree
         .clone()
         .unwrap_or_else(|| sub_repository.git_dir.clone());
-    let sub_args = match child_fetch_args(args, settings, prefix, default_argv) {
+    let sub_args = match child_fetch_args(args, settings, prefix, default_argv, prune, prune_tags) {
         Ok(sub_args) => sub_args,
         Err(error) => {
             write_fetch_error(&error, err);
@@ -1267,6 +1426,7 @@ fn fetch_in_submodule(
             return true;
         }
     };
+    trace_child_fetch(&sub_args, prefix, default_argv, &[]);
     let mut failed = match run(
         &sub_env,
         sub_repository,
@@ -1324,11 +1484,12 @@ fn fetch_in_submodule(
         prefix: args.submodule_prefix.clone(),
         super_prefix: None,
     };
+    crate::trace::builtin_argv(&[b"submodule--helper", b"get-default-remote", path]);
     let remote = match crate::submodule::default_remote_for_submodule(&state, path, err) {
         Ok(remote) => remote,
         Err(_) => b"origin".to_vec(),
     };
-    let oid_args = match child_fetch_args(args, settings, prefix, b"on-demand") {
+    let oid_args = match child_fetch_args(args, settings, prefix, b"on-demand", prune, prune_tags) {
         Ok(oid_args) => oid_args,
         Err(error) => {
             write_fetch_error(&error, err);
@@ -1339,6 +1500,7 @@ fn fetch_in_submodule(
     for oid in missing {
         positionals.push(OsString::from(oid.to_string()));
     }
+    trace_child_fetch(&oid_args, prefix, b"on-demand", &positionals);
     match run(&sub_env, sub_repository, &sub_directory, &oid_args, &[], &positionals, out, err) {
         Ok(0) => {}
         Ok(_) => failed = true,
@@ -1361,6 +1523,8 @@ fn fetch_submodules(
     args: &Args,
     before_tips: &HashSet<Oid>,
     updated_tips: &HashSet<Oid>,
+    prune: bool,
+    prune_tags: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<u8> {
@@ -1371,51 +1535,37 @@ fn fetch_submodules(
     let index_path = crate::index::Index::path(repository, environment, directory);
     let index = crate::index::Index::read(&index_path, odb.hash(), odb.notices())?;
     let gitmodules = crate::submodule::Gitmodules::load(repository, odb, refs, &index)?;
-    let configured_submodule = repository.config.entries().iter().any(|entry| {
-        split_key(&entry.key, "submodule")
-            .is_some_and(|(name, sub)| name.is_some_and(|name| !name.is_empty()) && sub == b"url")
-    });
     let has_absorbed = repository
         .git_dir
         .join("modules")
         .read_dir()
         .is_ok_and(|mut entries| entries.next().is_some());
-    let collected = if gitmodules.modules.is_empty() && !configured_submodule && !has_absorbed {
+    let collected = if gitmodules.modules.is_empty() && !has_absorbed {
         Vec::new()
     } else {
-        collected_changed_submodules(refs, odb, before_tips, updated_tips)?
+        collected_changed_submodules(repository, refs, odb, before_tips, updated_tips)?
     };
     let mut changed: Vec<ChangedSubmodule> = Vec::new();
-    for mut entry in collected {
-        let module = gitmodules.by_path(&entry.path).cloned();
-        if module.is_none() && !crate::submodule::is_submodule_populated(&work_tree, &entry.path) {
+    for entry in collected {
+        let path = match gitmodules.by_name(&entry.name) {
+            Some(module) => module.path.clone(),
+            None => default_name_or_path(&work_tree, &entry.name),
+        };
+        if let Some(path) = path
+            && submodule_has_commits(environment, repository, &path, &entry.new_commits)?
+        {
             continue;
         }
-        if let Some(sub) = open_submodule_for_fetch(environment, repository, module.as_ref(), &entry.path)? {
-            let sub_env = crate::submodule::submodule_env(environment);
-            let sub_directory = sub
-                .work_tree
-                .clone()
-                .unwrap_or_else(|| sub.git_dir.clone());
-            let sub_refs = Refs::open(&sub)?;
-            let sub_odb = Odb::open(&sub, &sub_env, &sub_directory, &sub_refs)?;
-            if submodule_has_commits(&sub_refs, &sub_odb, &entry.new_commits)? {
-                continue;
-            }
-        }
-        if let Some(module) = &module {
-            entry.name = module.name.clone();
-        }
-        if let Some(existing) = changed.iter_mut().find(|existing| existing.name == entry.name) {
-            for commit in entry.new_commits {
-                if !existing.new_commits.contains(&commit) {
-                    existing.new_commits.push(commit);
-                }
-            }
-        } else {
-            changed.push(entry);
-        }
+        changed.push(entry);
     }
+    changed.sort_by(|left, right| left.name.cmp(&right.name));
+    let max_children = match args.max_jobs {
+        Some(jobs) if jobs >= 0 => jobs,
+        None if settings.submodule_fetch_jobs >= 0 => settings.submodule_fetch_jobs,
+        _ => settings.parallel,
+    };
+    crate::trace::TRACE
+        .printf(format!("run_processes_parallel: preparing to run up to {max_children} tasks").as_bytes());
 
     let quiet = args.verbosity < 0;
     let default_option = args.recurse_submodules_default;
@@ -1439,18 +1589,19 @@ fn fetch_submodules(
             settings.recurse_submodules,
             default_option,
             module.as_ref(),
+            &name,
             &repository.config,
         )?;
         let changed_entry = changed.iter().find(|changed| changed.name == name);
         let default_argv: &[u8] = match mode {
             RecurseSubmodules::On => b"yes",
-            RecurseSubmodules::Default | RecurseSubmodules::OnDemand => {
+            RecurseSubmodules::Off => continue,
+            _ => {
                 if changed_entry.is_none() {
                     continue;
                 }
                 b"on-demand"
             }
-            _ => continue,
         };
         let Some(sub_repository) = open_submodule_for_fetch(environment, repository, module.as_ref(), &path)? else {
             if !crate::submodule::is_empty_directory(&work_tree.join(OsStr::from_bytes(&path))) {
@@ -1474,8 +1625,12 @@ fn fetch_submodules(
             let _ = err.write_all(&line);
         }
         seen.insert(name.clone());
+        let display_path = module
+            .as_ref()
+            .and_then(|module| module.path.clone())
+            .unwrap_or_else(|| path.clone());
         let mut prefix = args.submodule_prefix.clone();
-        prefix.extend_from_slice(&path);
+        prefix.extend_from_slice(&display_path);
         prefix.push(b'/');
         if fetch_in_submodule(
             environment,
@@ -1483,12 +1638,14 @@ fn fetch_submodules(
             refs,
             odb,
             &index,
-            &path,
+            &display_path,
             &sub_repository,
             args,
             settings,
             &prefix,
             default_argv,
+            prune,
+            prune_tags,
             changed_entry.map(|changed| changed.new_commits.as_slice()),
             out,
             err,
@@ -1498,46 +1655,36 @@ fn fetch_submodules(
         }
     }
 
+    let mut changed_modules: HashMap<Oid, Option<crate::submodule::Gitmodules>> = HashMap::new();
     for changed_entry in &changed {
         if seen.contains(&changed_entry.name) {
             continue;
         }
-        let state = crate::submodule::RepoState {
-            repository,
-            environment,
-            refs,
-            odb,
-            index: &index,
-            work_tree: work_tree.clone(),
-            prefix: args.submodule_prefix.clone(),
-            super_prefix: None,
+        let modules = commit_gitmodules(odb, &mut changed_modules, &changed_entry.super_oid)?;
+        let Some(module) = modules.and_then(|modules| modules.by_path(&changed_entry.path).cloned()) else {
+            continue;
         };
-        if !state.is_active(&changed_entry.path)? {
+        if !crate::submodule::is_module_active(repository, environment, &module, &changed_entry.path)? {
             continue;
         }
-        let module = gitmodules.by_path(&changed_entry.path).cloned();
-        if module.is_none() && !crate::submodule::is_submodule_populated(&work_tree, &changed_entry.path) {
-            continue;
-        }
-        let name = module
-            .as_ref()
-            .map(|module| module.name.clone())
-            .unwrap_or_else(|| changed_entry.path.clone());
-        if seen.contains(&name) {
+        if seen.contains(&module.name) {
             continue;
         }
         let mode = fetch_recurse_mode(
             settings.recurse_submodules,
             default_option,
-            module.as_ref(),
+            Some(&module),
+            &module.name,
             &repository.config,
         )?;
         let default_argv: &[u8] = match mode {
             RecurseSubmodules::On => b"yes",
-            RecurseSubmodules::Default | RecurseSubmodules::OnDemand => b"on-demand",
-            _ => continue,
+            RecurseSubmodules::Off => continue,
+            _ => b"on-demand",
         };
-        let Some(sub_repository) = open_submodule_for_fetch(environment, repository, module.as_ref(), &changed_entry.path)? else {
+        let Some(sub_repository) =
+            open_changed_submodule_for_fetch(environment, repository, Some(&module), &changed_entry.path)?
+        else {
             let line = message([
                 &"Could not access submodule '" as _,
                 &changed_entry.path as _,
@@ -1548,21 +1695,22 @@ fn fetch_submodules(
             let _ = err.write_all(&line);
             continue;
         };
+        let display_path = module.path.clone().unwrap_or_else(|| changed_entry.path.clone());
         let short = short_oid(odb, &changed_entry.super_oid);
         if !quiet {
             let line = message([
                 &"Fetching submodule " as _,
                 &args.submodule_prefix as _,
-                &changed_entry.path as _,
+                &display_path as _,
                 &" at commit " as _,
                 &short as _,
                 &"\n" as _,
             ]);
             let _ = err.write_all(&line);
         }
-        seen.insert(name.clone());
+        seen.insert(module.name.clone());
         let mut prefix = args.submodule_prefix.clone();
-        prefix.extend_from_slice(&changed_entry.path);
+        prefix.extend_from_slice(&display_path);
         prefix.push(b'/');
         if fetch_in_submodule(
             environment,
@@ -1570,18 +1718,20 @@ fn fetch_submodules(
             refs,
             odb,
             &index,
-            &changed_entry.path,
+            &display_path,
             &sub_repository,
             args,
             settings,
             &prefix,
             default_argv,
+            prune,
+            prune_tags,
             Some(changed_entry.new_commits.as_slice()),
             out,
             err,
         ) {
             result = 1;
-            errors.push(name);
+            errors.push(module.name.clone());
         }
     }
     if !errors.is_empty() {
@@ -1725,6 +1875,8 @@ fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
             one.args,
             &before_tips,
             one.updated_tips,
+            prune,
+            prune_tags,
             out,
             err,
         )?
@@ -1777,6 +1929,7 @@ fn fetch_multiple(
         child_args.append = true;
         child_args.enable_auto_gc = false;
         child_args.write_commit_graph = Some(false);
+        child_args.max_jobs = None;
         let mut child_settings = settings.clone();
         if child_args.recurse_submodules != RecurseSubmodules::Default {
             child_settings.recurse_submodules = child_args.recurse_submodules;

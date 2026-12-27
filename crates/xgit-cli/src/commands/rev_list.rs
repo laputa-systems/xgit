@@ -305,8 +305,15 @@ impl Output<'_> {
 
     fn abbrev_oid(&self, oid: &Oid, length: i64) -> Result<Vec<u8>> {
         let full = oid.to_string();
-        let least = if length <= 0 {
-            self.odb.default_digits().map_err(Error::from)?
+        let least = if length < 0 {
+            let configured = xgit_core::pretty::configured_abbrev(&self.repository.config, None)?;
+            if configured < 0 {
+                self.odb.default_digits().map_err(Error::from)?
+            } else {
+                usize::try_from(configured).unwrap_or(usize::MAX)
+            }
+        } else if length == 0 {
+            oid.kind().hex_len()
         } else {
             usize::try_from(length).unwrap_or(0)
         };

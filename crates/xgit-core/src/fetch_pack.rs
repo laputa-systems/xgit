@@ -6,6 +6,7 @@
 pub mod diag;
 mod client;
 mod link;
+mod object_info;
 mod packgen;
 mod receive;
 mod server;
@@ -24,6 +25,8 @@ use crate::pktline;
 use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::{Error, Result};
+
+pub use object_info::{fetch_object_info, ObjectInfoResults};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchStatus {

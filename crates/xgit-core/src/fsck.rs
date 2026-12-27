@@ -8,7 +8,7 @@ mod pack;
 mod refs;
 mod state;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use crate::environment::Environment;
@@ -67,6 +67,7 @@ pub(super) struct Run<'a> {
     pub pending: VecDeque<Oid>,
     pub stderr: Vec<u8>,
     pub commit_graph_prepared: bool,
+    promised: Option<HashSet<Oid>>,
 }
 
 /// Runs `git fsck`. `arguments` are the object names given after the options.
@@ -109,6 +110,7 @@ pub fn run(
         pending: VecDeque::new(),
         stderr: Vec::new(),
         commit_graph_prepared: false,
+        promised: None,
     };
     let status = run.execute(arguments)?;
     run.notices.write_to(&mut run.stderr).map_err(|error| Error::io("cannot write", Path::new("stderr"), &error))?;
@@ -237,6 +239,17 @@ impl Run<'_> {
         }
     }
 
+    pub(super) fn is_promised(&mut self, oid: &Oid) -> Result<bool> {
+        if self.promised.is_none() {
+            let objects = if crate::promisor::has_remote(self.repository)? {
+                crate::promisor::promisor_objects(&self.odb)?
+            } else {
+                HashSet::new()
+            };
+            self.promised = Some(objects);
+        }
+        Ok(self.promised.as_ref().is_some_and(|objects| objects.contains(oid)))
+    }
 }
 
 pub(super) fn read_object(odb: &Odb, oid: &Oid) -> Result<Option<Object>> {

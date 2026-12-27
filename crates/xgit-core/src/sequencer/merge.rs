@@ -216,7 +216,7 @@ pub(crate) fn do_recursive_merge(
         session.flush_notices()?;
         match error {
             Error::Unsupported(what) => return Err(Failure::Fatal(Error::Unsupported(what))),
-            _ => return Err(Failure::Printed),
+            _ => return Ok(-1),
         }
     }
     record_conflicts(session, &output.conflicted_files)?;

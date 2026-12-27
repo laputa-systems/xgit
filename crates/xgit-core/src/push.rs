@@ -91,6 +91,7 @@ pub struct Args {
     pub force_with_lease: Vec<CasEvent>,
     pub force_if_includes: Option<bool>,
     pub recurse_submodules: Option<RecurseSubmodules>,
+    pub recurse_only_is_on_demand: bool,
     pub thin: bool,
     pub receivepack: Option<Vec<u8>>,
     pub set_upstream: bool,
@@ -119,6 +120,7 @@ impl Default for Args {
             force_with_lease: Vec::new(),
             force_if_includes: None,
             recurse_submodules: None,
+            recurse_only_is_on_demand: false,
             thin: true,
             receivepack: None,
             set_upstream: false,
@@ -520,7 +522,23 @@ pub fn run(
     if args.family.is_some() {
         return Err(Error::unsupported("--ipv4/--ipv6"));
     }
-    let settings = load_settings(&repository.config)?;
+    let mut settings = load_settings(&repository.config)?;
+    let recurse = match args.recurse_submodules {
+        Some(mode) => mode,
+        None if args.recurse_only_is_on_demand => {
+            if settings.recurse_submodules == RecurseSubmodules::Only {
+                send_pack::warning_line(
+                    err,
+                    b"recursing into submodule with push.recurseSubmodules=only; using on-demand instead",
+                )?;
+                RecurseSubmodules::OnDemand
+            } else {
+                settings.recurse_submodules
+            }
+        }
+        None => settings.recurse_submodules,
+    };
+    settings.recurse_submodules = recurse;
     let effective_push_options = if args.push_options.is_empty() {
         &settings.push_options
     } else {
@@ -534,10 +552,6 @@ pub fn run(
     die_incompatible(args.delete, args.tags, args.all, args.mirror)?;
     if args.delete && positionals.len() < 2 {
         return Err(Error::fatal("--delete doesn't make sense without any refs"));
-    }
-    let recurse = args.recurse_submodules.unwrap_or(settings.recurse_submodules);
-    if !matches!(recurse, RecurseSubmodules::Default | RecurseSubmodules::Off) {
-        return Err(Error::unsupported("--recurse-submodules"));
     }
     let hash = repository.format.hash;
     let refs = Refs::open(repository)?;
@@ -1213,6 +1227,12 @@ fn update_one_tracking_ref(
         return Ok(());
     }
     let Some(dst) = query.dst else { return Ok(()) };
+    if !new_oid.is_null()
+        && let Resolution::Found { oid, .. } = refs_handle.resolve(&dst)?
+        && oid == *new_oid
+    {
+        return Ok(());
+    }
     if verbose {
         send_pack::put(
             err,
@@ -1366,6 +1386,10 @@ fn push_url(
         push_options,
         use_ofs_delta: false,
         disable_bitmaps: false,
+        recurse_submodules: settings.recurse_submodules,
+        remote_configured: remote.origin != crate::remote::RemoteOrigin::Unset,
+        negotiation_include: remote.negotiation_include.clone(),
+        negotiation_restrict: remote.negotiation_restrict.clone(),
     };
     let match_flags = MatchFlags {
         all: all_flag,
@@ -1407,6 +1431,7 @@ fn push_url(
         match_flags,
         sender,
         before_send,
+        out,
         err,
     )?;
     if !result.matched || result.hook_failed {
@@ -1466,7 +1491,7 @@ fn push_url(
             err,
         )?;
     }
-    if !args.dry_run {
+    if !args.dry_run && settings.recurse_submodules != RecurseSubmodules::Only {
         update_tracking_refs(
             environment,
             repository,
