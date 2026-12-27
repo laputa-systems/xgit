@@ -746,7 +746,7 @@ fn rebase_conflict_stop_aborts_and_continues() {
 }
 
 #[test]
-fn sigkill_pack_objects_leaves_temp_pack_and_sigterm_cleans_it() {
+fn sigkill_pack_objects_and_stale_temp_pack_are_recoverable() {
     let world = World::new("pack-objects-kill");
     let repo = world.init("repo");
     repo.commit(&[("a.txt", "alpha\n"), ("dir/b.txt", "beta\n")], "initial");
@@ -1666,7 +1666,8 @@ fn concurrent_worktree_add_and_gc_leaves_a_usable_worktree() {
     }
     repo.fsck_clean();
     repo.ok(&["gc", "-q"]);
-    assert!(linked.head() != head || repo.exists("a.txt"));
+    assert!(linked.run(&["rev-parse", "HEAD"]).status.success());
+    assert_eq!(linked.status(), "");
     repo.fsck_clean();
 }
 
