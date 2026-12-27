@@ -46,6 +46,7 @@ pub mod editor;
 pub mod entry;
 pub mod environment;
 pub mod error;
+pub mod fast_export;
 pub mod fast_import;
 pub mod fetch;
 pub mod fetch_pack;
