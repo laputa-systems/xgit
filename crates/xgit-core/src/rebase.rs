@@ -1331,11 +1331,15 @@ pub fn run<'a, 'w>(
         options.onto_name = options.upstream_name.clone();
     }
     let onto_name = options.onto_name.clone().unwrap_or_default();
-    let mut branch_base = Oid::null(hash);
+    let branch_base;
     let onto_oid;
     if let Some(dotdot) = find_dotdot(&onto_name) {
-        let left = &onto_name[..dotdot];
-        let right = &onto_name[dotdot + 3..];
+        let left = if dotdot == 0 { &b"HEAD"[..] } else { &onto_name[..dotdot] };
+        let right = if dotdot + 3 == onto_name.len() {
+            &b"HEAD"[..]
+        } else {
+            &onto_name[dotdot + 3..]
+        };
         let left_oid = resolve_commit(&names, odb, left)?;
         let right_oid = resolve_commit(&names, odb, right)?;
         let bases = match (left_oid, right_oid) {
@@ -1357,6 +1361,7 @@ pub fn run<'a, 'w>(
             return Err(die(text));
         }
         onto_oid = bases[0];
+        branch_base = onto_oid;
         options.onto = Some(onto_oid);
     } else {
         let Some(onto) = resolve_commit(&names, odb, &onto_name)? else {
