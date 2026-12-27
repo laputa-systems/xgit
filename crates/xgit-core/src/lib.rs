@@ -131,6 +131,7 @@ pub mod server_info;
 pub mod shallow;
 pub mod shell;
 pub mod sparse;
+pub mod shortlog;
 pub mod show_branch;
 pub mod stash;
 pub mod stripspace;
