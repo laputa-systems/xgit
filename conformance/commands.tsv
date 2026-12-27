@@ -89,7 +89,7 @@ revert	E	required	cherry-pick	sequencer	4
 rebase	E	required	cherry-pick,stash,merge	sequencer,rebase	8	
 credential	F	required	config	credential	3	
 remote-http	F	required	credential,fetch-pack,send-pack	http,Cargo.toml,crates/xgit-core/Cargo.toml,Cargo.lock,docs/dependencies.md,conformance/commands.tsv	0	the TLS and HTTP/1.1 client
-remote-https	F	required	remote-http	-	0	
+remote-https	F	required	remote-http	crates/xgit-core/src/transport.rs,crates/xgit-core/src/fetch_pack/link.rs,conformance/commands.tsv	0	the HTTPS remote helper
 ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28	
 upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
 fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator,crates/xgit-core/src/http/remote.rs,crates/xgit-core/src/http/client.rs,conformance/commands.tsv	0	
@@ -99,7 +99,7 @@ pull	F	required	fetch,merge,rebase	pull	14
 remote	F	required	config,for-each-ref	remote	26	
 receive-pack	F	required	unpack-objects,index-pack,rev-list	receive-pack,quarantine	1	
 send-pack	F	required	pack-objects,ls-remote	send-pack	0	
-push	F	required	send-pack,remote	push	31	
+push	F	required	send-pack,remote	push,crates/xgit-core/src/send_pack.rs,crates/xgit-core/src/send_pack/status.rs,crates/xgit-core/src/send_pack/wire.rs,crates/xgit-core/src/remote.rs,crates/xgit-core/src/remote/config.rs,crates/xgit-core/src/advice.rs,conformance/commands.tsv,crates/xgit-cli/src/commands/upstream.txt,crates/xgit-cli/tests/workflow.rs	31	
 http-backend	F	required	upload-pack,receive-pack	http-backend	2	
 update-server-info	F	required	for-each-ref	server-info	1	
 upload-archive	F	required	archive	upload-archive	0	
