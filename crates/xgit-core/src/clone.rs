@@ -475,7 +475,7 @@ pub fn run(
         &repo_name,
         source_path.as_deref(),
         is_bundle,
-    );
+    )?;
 
     let mirror = options.mirror;
     let bare = options.bare;
@@ -669,7 +669,10 @@ pub fn run(
     let _ = transport.disconnect();
     let hash = advertisement.hash;
 
-    let initial_branch = initial_branch_hint(&advertisement, source_unborn.as_deref());
+    let initial_branch = initial_branch_hint(
+        &advertisement,
+        advertisement.unborn_head.as_deref().or(source_unborn.as_deref()),
+    );
     let request = crate::repo::Request {
         directory,
         git_dir: &git_dir_path,
@@ -833,7 +836,8 @@ pub fn run(
             let _ = err.write_all(b"warning: You appear to have cloned an empty repository.\n");
             no_checkout = true;
         }
-        let (unborn, default_name) = if let Some(target) = &source_unborn
+        let source_unborn = advertisement.unborn_head.as_ref().or(source_unborn.as_ref());
+        let (unborn, default_name) = if let Some(target) = source_unborn
             && target.starts_with(b"refs/heads/")
             && crate::refname::check_refname_format(target, crate::refname::RefNameOptions::default())
         {
