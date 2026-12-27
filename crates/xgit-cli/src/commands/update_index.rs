@@ -148,7 +148,6 @@ fn update(
     arguments: &[OsString],
 ) -> Result<u8> {
     let mut steps = SYNTAX.steps(&context.environment, arguments)?;
-    refuse_missing_features(SYNTAX.steps(&context.environment, arguments)?, odb.hash())?;
     let worktree = Worktree::open(repository, &context.environment, odb)?;
     // The worktree has already warned about the settings that both read.
     let prefix = repository.prefix(context.directory()?).unwrap_or_default();
@@ -184,6 +183,7 @@ fn update(
         verbose: false,
         mark_valid: None,
         mark_skip_worktree: None,
+        mark_fsmonitor: None,
         executable: None,
         has_errors: false,
         exit_status: None,
@@ -209,26 +209,6 @@ fn update(
         command.index.write(lock, &policy, &worktree, odb.notices(), unwritten)?;
     }
     Ok(u8::from(command.has_errors))
-}
-
-/// Finds an option that xgit does not have before anything is written for the words before it.
-/// Mistakes are left for the real pass to report.
-fn refuse_missing_features(mut steps: Steps<'_, Id>, hash: HashKind) -> Result<()> {
-    while let Ok(Some(step)) = steps.step() {
-        let Step::Option(event) = step else { continue };
-        let what = match event.id {
-            Id::Cacheinfo => {
-                let is_joined = steps.rest().first().is_some_and(|word| joined_cacheinfo(word.as_bytes(), hash).is_some());
-                steps.take(if is_joined { 1 } else { 3 });
-                continue;
-            }
-            Id::Unresolve | Id::Again => break,
-            Id::FsmonitorValid | Id::NoFsmonitorValid => "--fsmonitor-valid",
-            _ => continue,
-        };
-        return Err(Error::unsupported(format!("update-index {what}")));
-    }
-    Ok(())
 }
 
 /// `core.untrackedCache` as a boolean; "keep" and other values are neither true nor false.
@@ -289,6 +269,7 @@ struct Command<'a, 'out> {
     verbose: bool,
     mark_valid: Option<bool>,
     mark_skip_worktree: Option<bool>,
+    mark_fsmonitor: Option<bool>,
     executable: Option<bool>,
     has_errors: bool,
     exit_status: Option<u8>,
@@ -402,7 +383,7 @@ impl Command<'_, '_> {
                         "core.fsmonitor is unset; set it if you really want to enable fsmonitor",
                     );
                 }
-                xgit_core::fsmonitor::add_fsmonitor(&mut self.index, self.repository, &environment, self.odb)?;
+                xgit_core::fsmonitor::add_fsmonitor(&mut self.index);
                 self.report(&[b"fsmonitor enabled"])?;
             }
             Some(false) => {
@@ -488,9 +469,8 @@ impl Command<'_, '_> {
             }
             Id::Fsmonitor => last.fsmonitor = Some(on),
             Id::SplitIndex => last.split_index = Some(on),
-            // Without the negation, `refuse_missing_features` has ended the command; with it,
-            // there is nothing to do because no fsmonitor-valid marks get this far.
-            Id::FsmonitorValid | Id::NoFsmonitorValid => {}
+            Id::FsmonitorValid => self.mark_fsmonitor = Some(true),
+            Id::NoFsmonitorValid => self.mark_fsmonitor = Some(false),
         }
         Ok(())
     }
@@ -563,7 +543,10 @@ impl Command<'_, '_> {
 
     fn update_one(&mut self, path: &[u8]) -> Result<()> {
         self.expand_to_path(path)?;
-        let needs_file = self.mark_valid.is_none() && self.mark_skip_worktree.is_none() && !self.force_remove;
+        let needs_file = self.mark_valid.is_none()
+            && self.mark_skip_worktree.is_none()
+            && self.mark_fsmonitor.is_none()
+            && !self.force_remove;
         let file = needs_file.then(|| self.worktree.lstat(path));
         let mode = match &file {
             Some(Ok(meta)) => meta.permissions().mode(),
@@ -573,10 +556,11 @@ impl Command<'_, '_> {
             self.notices().push(Notice::Plain([b"Ignoring path ", path].concat()));
             return Ok(());
         }
-        let mark = match (self.mark_valid, self.mark_skip_worktree) {
-            (Some(value), _) => Some((Flag::AssumeValid, value)),
-            (None, Some(value)) => Some((Flag::SkipWorktree, value)),
-            (None, None) => None,
+        let mark = match (self.mark_valid, self.mark_skip_worktree, self.mark_fsmonitor) {
+            (Some(value), _, _) => Some((Flag::AssumeValid, value)),
+            (None, Some(value), _) => Some((Flag::SkipWorktree, value)),
+            (None, None, Some(value)) => Some((Flag::FsmonitorValid, value)),
+            (None, None, None) => None,
         };
         if let Some((flag, value)) = mark {
             return match self.index.set_flag(path, flag, value) {
@@ -1074,18 +1058,6 @@ mod tests {
         assert!(matches!(&result, Err(Error::Fatal(text)) if text.starts_with(b"Unable to create '")), "{result:?}");
         assert_eq!(update(&root, &["-q", "--force-write-index"]).0, Err(Error::Status(128)));
         assert_eq!((fs::read(&index).unwrap(), fs::read(&lock).unwrap()), (before, b"held".to_vec()));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn missing_features_are_refused_before_earlier_words_act() {
-        let root = repository("refused");
-        let entry = format!("100644,{EMPTY_BLOB},a");
-        for option in ["--fsmonitor-valid"] {
-            let (result, _) = update(&root, &["--add", "--cacheinfo", &entry, option]);
-            assert!(matches!(result, Err(Error::Unsupported(_))), "{option}: {result:?}");
-            assert!(!root.join(".git/index").exists());
-        }
         fs::remove_dir_all(root).unwrap();
     }
 
