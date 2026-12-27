@@ -272,7 +272,15 @@ crates/xgit-core/tests/interrupt.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/clean.rs	git	builtin/clean.c dir.c setup.c	GPL-2.0-only
 crates/xgit-core/src/clean/interactive.rs	git	builtin/clean.c column.c	GPL-2.0-only
 crates/xgit-core/src/clean/nested.rs	git	dir.c setup.c	GPL-2.0-only
+crates/xgit-cli/src/commands/fast_export.rs	git	builtin/fast-export.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fast_import.rs	git	builtin/fast-import.c	GPL-2.0-only
+crates/xgit-core/src/fast_export.rs	git	builtin/fast-export.c revision.c	GPL-2.0-only
+crates/xgit-core/src/fast_export/arguments.rs	git	builtin/fast-export.c revision.c diff.c	GPL-2.0-only
+crates/xgit-core/src/fast_export/change.rs	git	builtin/fast-export.c quote.c	GPL-2.0-only
+crates/xgit-core/src/fast_export/commit.rs	git	builtin/fast-export.c commit.c utf8.c	GPL-2.0-only
+crates/xgit-core/src/fast_export/marks.rs	git	builtin/fast-export.c	GPL-2.0-only
+crates/xgit-core/src/fast_export/options.rs	git	builtin/fast-export.c gpg-interface.c	GPL-2.0-only
+crates/xgit-core/src/fast_export/tag.rs	git	builtin/fast-export.c gpg-interface.c	GPL-2.0-only
 crates/xgit-core/src/fast_import.rs	git	builtin/fast-import.c	GPL-2.0-only
 crates/xgit-core/src/fast_import/changes.rs	git	builtin/fast-import.c	GPL-2.0-only
 crates/xgit-core/src/fast_import/command.rs	git	builtin/fast-import.c	GPL-2.0-only
@@ -735,6 +743,10 @@ crates/xgit-core/src/repack/midx_incremental.rs	git	repack-midx.c	GPL-2.0-only
 crates/xgit-core/src/repack/run.rs	git	builtin/repack.c	GPL-2.0-only
 crates/xgit-core/src/repack/spawn.rs	git	repack.c	GPL-2.0-only
 crates/xgit-core/src/repack/writers.rs	git	repack-promisor.c repack-cruft.c repack-filtered.c	GPL-2.0-only
+crates/xgit-cli/src/commands/gc.rs	git	builtin/gc.c	GPL-2.0-only
+crates/xgit-core/src/gc.rs	git	builtin/gc.c odb/source-files.c	GPL-2.0-only
+crates/xgit-core/src/gc/odb.rs	git	builtin/gc.c odb/source-files.c	GPL-2.0-only
+crates/xgit-core/src/gc/spawn.rs	git	builtin/gc.c	GPL-2.0-only
 crates/xgit-core/src/am/mod.rs	git	builtin/am.c sequencer.c quote.c	GPL-2.0-only
 crates/xgit-core/src/am/state.rs	git	builtin/am.c sequencer.c quote.c	GPL-2.0-only
 crates/xgit-core/src/am/mail.rs	git	builtin/am.c builtin/mailsplit.c	GPL-2.0-only
@@ -742,3 +754,5 @@ crates/xgit-core/src/am/git.rs	git	builtin/am.c merge-ort-wrappers.c	GPL-2.0-onl
 crates/xgit-core/src/am/flow.rs	git	builtin/am.c	GPL-2.0-only
 crates/xgit-core/src/am/patch.rs	git	builtin/am.c mailinfo.c	GPL-2.0-only
 crates/xgit-cli/src/commands/am.rs	git	builtin/am.c	GPL-2.0-only
+crates/xgit-cli/src/commands/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only
+crates/xgit-core/src/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only
