@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
@@ -276,7 +275,7 @@ fn send_local_file(
     headers.end(out)?;
     let mut buffer = [0u8; 8192];
     loop {
-        let amount = match file.read(&mut buffer) {
+        let amount = match super::read_some(&mut file, &mut buffer) {
             Ok(0) => break,
             Ok(amount) => amount,
             Err(error) => return Err(cannot("Cannot read", &shown, &error)),
