@@ -339,9 +339,6 @@ fn abort_commit(session: &mut Session<'_, '_>, remotes: &[Remote], err_msg: Opti
 }
 
 fn commented_append(out: &mut Vec<u8>, comment_line: &[u8], text: &[u8]) {
-    for piece in text.split(|&byte| byte == b'\n') {
-        let _ = piece;
-    }
     let commented = stripspace::comment(text, comment_line);
     out.extend_from_slice(&commented);
     if !commented.is_empty() && !commented.ends_with(b"\n") {
@@ -442,7 +439,6 @@ pub(crate) fn finish_automerge(
     for remote in remotes {
         parents.push(remote.commit);
     }
-    let _ = write_tree_of_index;
     prepare_to_commit(session, remotes)?;
     let message = session.merge_msg.clone();
     let result_commit = commit_tree(session, result_tree, &parents, &message)?;

@@ -371,7 +371,16 @@ fn execute(
     }
 
     if !has_paths {
-        reset::refuse_pending_autostash(refs)?;
+        let mut err = io::stderr().lock();
+        xgit_core::autostash::save_merge_autostash(
+            repository,
+            &context.environment,
+            refs,
+            odb,
+            &working_directory,
+            context.out,
+            &mut err,
+        )?;
     }
     if reset_type != Mode::Soft {
         let prefix_os = OsString::from_vec(prefix.clone());

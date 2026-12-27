@@ -341,6 +341,7 @@ pub fn run(
     let index_path = Index::path(repository, environment, directory);
     let names = ObjectNames::new(repository, environment, directory, refs, odb);
     let writer = loose::Writer::open(odb, &repository.config, environment)?;
+    let merge_msg = options.merge_msg.clone();
     let mut session = Session {
         repository,
         environment,
@@ -356,7 +357,7 @@ pub fn run(
         ident_settings,
         writer,
         hash: repository.format.hash,
-        merge_msg: Vec::new(),
+        merge_msg,
         out,
         err,
     };

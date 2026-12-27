@@ -13,6 +13,7 @@ pub mod bitmap;
 pub mod blame;
 pub mod bloom;
 pub mod archive;
+pub mod autostash;
 pub mod branch;
 pub mod bundle;
 pub mod attributes;

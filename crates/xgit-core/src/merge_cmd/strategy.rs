@@ -49,6 +49,37 @@ impl StrategyResult {
     }
 }
 
+/// Upstream `repo_refresh_and_write_index(REFRESH_QUIET, SKIP_IF_UNCHANGED)`.
+pub(crate) fn refresh_index_and_write(session: &mut Session<'_, '_>) -> Result<()> {
+    if !session.index_path.exists() {
+        return Ok(());
+    }
+    let mut index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        &session.index_path,
+        FullIndex::NotRequired,
+    )?;
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    let _ = index.refresh(&worktree, RefreshOptions::default())?;
+    if !index.is_changed() {
+        return Ok(());
+    }
+    let policy = WritePolicy::load(
+        session.repository,
+        session.environment,
+        OsStr::from_bytes(b""),
+        session.odb.notices(),
+    )?;
+    let lock = Lock::acquire(&session.index_path, policy.lock_options())?;
+    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    index.write(lock, &policy, &worktree, session.odb.notices(), || {
+        Error::fatal("Unable to write index.")
+    })?;
+    Ok(())
+}
+
 fn tree_entries(odb: &crate::odb::Odb, tree_oid: Option<Oid>) -> Result<BTreeMap<Vec<u8>, (Mode, Oid)>> {
     let mut entries = BTreeMap::new();
     let Some(tree_oid) = tree_oid else { return Ok(entries) };
@@ -423,7 +454,6 @@ fn merge_two_head(
     apply_result_tree(session, &head_tree, &output, &labels)?;
     let unique: BTreeSet<Vec<u8>> = output.conflicted_files.iter().map(|c| c.path.clone()).collect();
     let conflicts = unique.len();
-    let _ = &index;
     if output.clean {
         Ok(StrategyResult::Clean { tree: result_tree, conflicts: 0 })
     } else {
@@ -674,6 +704,7 @@ pub(crate) fn run(
     head_tree: Oid,
     remotes: &[Remote],
 ) -> Result<StrategyResult> {
+    refresh_index_and_write(session)?;
     match name {
         b"ort" | b"recursive" => {
             if remotes.len() != 1 {

@@ -96,125 +96,56 @@ pub(crate) fn read_merge_msg(session: &Session<'_, '_>) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn create_autostash_ref(session: &mut Session<'_, '_>) -> Result<()> {
-    let index_path = session.index_path.clone();
     let directory = session.directory.to_path_buf();
     let repository = session.repository;
     let environment = session.environment;
     let refs = session.refs;
     let odb = session.odb;
-    let mut out_buffer = Vec::new();
-    let mut err_buffer = Vec::new();
-    {
-        let workspace = crate::reffilter::Workspace::open(repository, environment, &directory)?;
-        let mut checkout = crate::checkout::Session {
-            workspace: &workspace,
-            repository,
-            environment,
-            refs,
-            odb,
-            index_path: &index_path,
-            original_directory: &directory,
-            prefix: Vec::new(),
-            out: &mut out_buffer,
-            err: &mut err_buffer,
-        };
-        crate::checkout::autostash::create_ref(&mut checkout, "MERGE_AUTOSTASH", b"autostash", false)?;
-    }
-    if !out_buffer.is_empty() {
-        session.write_out(&out_buffer)?;
-    }
-    if !err_buffer.is_empty() {
-        session.write_err(&err_buffer)?;
-    }
-    Ok(())
+    crate::autostash::create_merge_autostash(
+        repository,
+        environment,
+        refs,
+        odb,
+        &directory,
+        &mut *session.out,
+        &mut *session.err,
+    )
 }
 
 /// Upstream `apply_autostash_ref(MERGE_AUTOSTASH, ...)`.
 pub(crate) fn apply_autostash_ref(session: &mut Session<'_, '_>) -> Result<()> {
-    let index_path = session.index_path.clone();
     let directory = session.directory.to_path_buf();
     let repository = session.repository;
     let environment = session.environment;
     let refs = session.refs;
     let odb = session.odb;
-    let options = crate::checkout::Options::checkout();
-    let labels = crate::checkout::autostash::Labels { base: None, ours: None, theirs: None };
-    let mut out_buffer = Vec::new();
-    let mut err_buffer = Vec::new();
-    let result;
-    {
-        let workspace = crate::reffilter::Workspace::open(repository, environment, &directory)?;
-        let mut checkout = crate::checkout::Session {
-            workspace: &workspace,
-            repository,
-            environment,
-            refs,
-            odb,
-            index_path: &index_path,
-            original_directory: &directory,
-            prefix: Vec::new(),
-            out: &mut out_buffer,
-            err: &mut err_buffer,
-        };
-        result = crate::checkout::autostash::apply_ref(
-            &mut checkout,
-            &options,
-            "MERGE_AUTOSTASH",
-            &labels,
-            b"autostash",
-        );
-    }
-    if !out_buffer.is_empty() {
-        session.write_out(&out_buffer)?;
-    }
-    if !err_buffer.is_empty() {
-        session.write_err(&err_buffer)?;
-    }
-    match result {
-        Ok(_) => Ok(()),
-        Err(Error::Unsupported(what)) => Err(Error::Unsupported(what)),
-        Err(error) => Err(error),
-    }
+    crate::autostash::apply_merge_autostash(
+        repository,
+        environment,
+        refs,
+        odb,
+        &directory,
+        &mut *session.out,
+        &mut *session.err,
+    )
 }
 
 /// Upstream `save_autostash_ref(MERGE_AUTOSTASH)`.
 pub(crate) fn save_autostash_ref(session: &mut Session<'_, '_>) -> Result<()> {
-    let index_path = session.index_path.clone();
     let directory = session.directory.to_path_buf();
     let repository = session.repository;
     let environment = session.environment;
     let refs = session.refs;
     let odb = session.odb;
-    let mut out_buffer = Vec::new();
-    let mut err_buffer = Vec::new();
-    let result;
-    {
-        let workspace = crate::reffilter::Workspace::open(repository, environment, &directory)?;
-        let mut checkout = crate::checkout::Session {
-            workspace: &workspace,
-            repository,
-            environment,
-            refs,
-            odb,
-            index_path: &index_path,
-            original_directory: &directory,
-            prefix: Vec::new(),
-            out: &mut out_buffer,
-            err: &mut err_buffer,
-        };
-        result = crate::checkout::autostash::save_ref(&mut checkout, "MERGE_AUTOSTASH");
-    }
-    if !out_buffer.is_empty() {
-        session.write_out(&out_buffer)?;
-    }
-    if !err_buffer.is_empty() {
-        session.write_err(&err_buffer)?;
-    }
-    match result {
-        Ok(()) => Ok(()),
-        Err(Error::Unsupported(what)) => Err(Error::Unsupported(what)),
-        Err(error) => Err(error),
-    }
+    crate::autostash::save_merge_autostash(
+        repository,
+        environment,
+        refs,
+        odb,
+        &directory,
+        &mut *session.out,
+        &mut *session.err,
+    )
 }
 
 /// Upstream `read_empty`: resets index and worktree from an empty tree to `oid`.

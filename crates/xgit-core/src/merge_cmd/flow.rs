@@ -575,6 +575,7 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
 
     if remotes.len() == 1 && common.len() == 1 && session.options.option_commit != 0 {
         if allow_trivial && session.options.fast_forward != FastForward::Only {
+            strategy::refresh_index_and_write(session)?;
             let changed = strategy::index_changes(session, &head_tree)?;
             if !changed.is_empty() {
                 let mut text =

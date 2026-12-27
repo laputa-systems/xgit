@@ -87,7 +87,7 @@ merge-dir-rename	merge-ort.c	merge_dir_renames.rs	directory rename detection
 merge-strategies	git-merge-octopus.sh git-merge-one-file.sh git-merge-resolve.sh	-	the shell strategies
 fmt-merge-msg	fmt-merge-msg.c	fmt_merge_msg.rs	merge messages
 merge-cmd	builtin/merge.c	merge_cmd.rs merge_cmd/	merge orchestration and state files
-autostash	sequencer.c	checkout.rs	merge and checkout autostash
+autostash	sequencer.c	autostash.rs checkout.rs	merge and checkout autostash
 rerere	rerere.c	rerere.rs merge/rerere.rs	recorded resolutions
 stash	builtin/stash.c	stash/ porcelain/stash.rs	stash
 sequencer	sequencer.c	porcelain/replay_sequence.rs porcelain/cherry_pick.rs porcelain/revert.rs	cherry-pick, revert and rebase steps and state
