@@ -54,6 +54,7 @@ pub mod fmt_merge_msg;
 pub mod fsck;
 pub mod fsmonitor;
 pub mod fsck_object;
+pub mod gc;
 pub mod gpg;
 pub mod http;
 pub mod http_backend;
