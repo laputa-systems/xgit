@@ -702,3 +702,10 @@ crates/xgit-core/src/repack/midx_incremental.rs	git	repack-midx.c	GPL-2.0-only
 crates/xgit-core/src/repack/run.rs	git	builtin/repack.c	GPL-2.0-only
 crates/xgit-core/src/repack/spawn.rs	git	repack.c	GPL-2.0-only
 crates/xgit-core/src/repack/writers.rs	git	repack-promisor.c repack-cruft.c repack-filtered.c	GPL-2.0-only
+crates/xgit-core/src/am/mod.rs	git	builtin/am.c sequencer.c quote.c	GPL-2.0-only
+crates/xgit-core/src/am/state.rs	git	builtin/am.c sequencer.c quote.c	GPL-2.0-only
+crates/xgit-core/src/am/mail.rs	git	builtin/am.c builtin/mailsplit.c	GPL-2.0-only
+crates/xgit-core/src/am/git.rs	git	builtin/am.c merge-ort-wrappers.c	GPL-2.0-only
+crates/xgit-core/src/am/flow.rs	git	builtin/am.c	GPL-2.0-only
+crates/xgit-core/src/am/patch.rs	git	builtin/am.c mailinfo.c	GPL-2.0-only
+crates/xgit-cli/src/commands/am.rs	git	builtin/am.c	GPL-2.0-only

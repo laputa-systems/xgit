@@ -6,6 +6,7 @@
 
 pub mod add;
 pub mod advice;
+pub mod am;
 pub mod apply;
 pub mod bisect;
 pub mod bitmap;
