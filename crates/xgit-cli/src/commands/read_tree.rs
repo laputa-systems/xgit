@@ -111,7 +111,7 @@ struct Options {
     dry_run: bool,
     no_sparse_checkout: bool,
     debug_unpack: bool,
-    recurse_submodules: Option<Option<Vec<u8>>>,
+    recurse_submodules: Option<bool>,
     quiet: bool,
     super_prefix: Option<Vec<u8>>,
 }
@@ -160,9 +160,20 @@ impl Options {
             Id::DebugUnpack => self.debug_unpack = on,
             Id::RecurseSubmodules => {
                 self.recurse_submodules = if on {
-                    Some(event.value.as_deref().map(|value| value.as_bytes().to_vec()))
+                    match event.value.as_deref() {
+                        None => Some(true),
+                        Some(value) => match xgit_core::config::parse_bool(value.as_bytes()) {
+                            Some(enabled) => Some(enabled),
+                            None => {
+                                return Err(Error::fatal(format!(
+                                    "bad recurse-submodules argument: {}",
+                                    String::from_utf8_lossy(value.as_bytes())
+                                )));
+                            }
+                        },
+                    }
                 } else {
-                    None
+                    Some(false)
                 };
             }
             Id::Quiet => self.quiet = on,
@@ -223,18 +234,9 @@ fn read_tree(
     request: Request<'_>,
 ) -> Result<u8> {
     let Request { arguments, options } = request;
-    let recurse_submodules = match &options.recurse_submodules {
+    let recurse_submodules = match options.recurse_submodules {
         None => repository.config.flag("submodule.recurse")?.unwrap_or(false),
-        Some(None) => true,
-        Some(Some(value)) => match xgit_core::config::parse_bool(value) {
-            Some(enabled) => enabled,
-            None => {
-                return Err(Error::fatal(format!(
-                    "bad --recurse-submodules argument: {}",
-                    String::from_utf8_lossy(value)
-                )));
-            }
-        },
+        Some(enabled) => enabled,
     };
 
     let merge_requested = options.merge || options.reset || options.prefix.is_some();

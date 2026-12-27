@@ -21,7 +21,9 @@ use crate::index::{AddOptions, Entry, Index, Settings, Stage, Trust, Worktree, i
 use crate::loose;
 use crate::odb::{Notice, Notices, Odb};
 use crate::oid::Oid;
+use crate::refs::Refs;
 use crate::repository::Repository;
+use crate::submodule::{Gitmodules, worktree};
 use crate::tree::Mode;
 use crate::{Error, Result};
 
@@ -264,6 +266,24 @@ fn unpack_trees_impl(
     if trees.len() > MAX_UNPACK_TREES {
         return Err(Error::fatal(format!("unpack_trees takes at most {MAX_UNPACK_TREES} trees")));
     }
+    let original = repository;
+    let directory = original.work_tree.as_deref().unwrap_or(&original.git_dir);
+    let shadow = if options.recurse_submodules {
+        worktree::without_submodule_recurse(original, environment, directory)?
+    } else {
+        None
+    };
+    let repository = shadow.as_ref().unwrap_or(original);
+    let recurse = options.recurse_submodules && options.update && !options.dry_run;
+    let old_entries = if recurse { index.entries().to_vec() } else { Vec::new() };
+    let refs = if recurse && original.work_tree.is_some() { Some(Refs::open(original)?) } else { None };
+    if let (Some(refs), Some(work_tree), Some(target_tree)) =
+        (refs.as_ref(), original.work_tree.as_deref(), trees.last().copied())
+    {
+        let gitmodules = Gitmodules::load(original, odb, refs, index)?;
+        let ctx = worktree::Ctx { repository: original, environment, refs, odb, work_tree };
+        worktree::remove_before_switch(&ctx, &gitmodules, &old_entries, target_tree)?;
+    }
     let worktree = Worktree::open(repository, environment, odb)?;
     let ignore = if options.preserve_ignored || repository.work_tree.is_none() {
         None
@@ -335,6 +355,17 @@ fn unpack_trees_impl(
     if let Err(error) = outcome {
         unpacker.display_rejects();
         return Err(error);
+    }
+    if let (Some(refs), Some(work_tree)) = (refs.as_ref(), original.work_tree.as_deref()) {
+        let gitmodules = Gitmodules::load(original, odb, refs, index)?;
+        let ctx = worktree::Ctx { repository: original, environment, refs, odb, work_tree };
+        worktree::update_after_switch(
+            &ctx,
+            &gitmodules,
+            &old_entries,
+            index.entries(),
+            options.reset != Reset::None,
+        )?;
     }
     Ok(())
 }
@@ -412,9 +443,6 @@ impl<'a> Unpacker<'a> {
         if !self.skip_sparse_checkout {
             self.sparse_loop2()?;
         }
-        if self.options.recurse_submodules {
-            self.refuse_submodule_updates()?;
-        }
         self.transfer(index)?;
         self.check_updates(index)?;
         if !self.options.skip_cache_tree_update {
@@ -427,26 +455,6 @@ impl<'a> Unpacker<'a> {
 
     fn notices(&self) -> &Notices {
         self.odb.notices()
-    }
-
-    fn refuse_submodule_updates(&self) -> Result<()> {
-        for pending in &self.result {
-            if pending.entry.mode != Mode::GITLINK {
-                continue;
-            }
-            let changes_worktree = pending.update || pending.remove || pending.wt_remove || pending.added;
-            let changed_in_index = !self.src.iter().any(|source| {
-                source.entry.path == pending.entry.path
-                    && source.entry.mode == pending.entry.mode
-                    && source.entry.oid == pending.entry.oid
-            });
-            if changes_worktree || changed_in_index {
-                return Err(Error::unsupported(
-                    "updating submodules with --recurse-submodules",
-                ));
-            }
-        }
-        Ok(())
     }
 
     fn sparse_msg(&self, kind: Reject, path: &[u8]) {
