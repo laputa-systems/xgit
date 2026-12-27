@@ -62,8 +62,21 @@ impl Index {
             }
             match self.refresh_entry(entry, worktree, options)? {
                 Refreshed::Same => {}
-                Refreshed::UpToDate => self.entries[at].uptodate = true,
-                Refreshed::Updated(entry) => {
+                Refreshed::UpToDate => {
+                    self.entries[at].uptodate = true;
+                    let entry = &mut self.entries[at];
+                    if self.fsmonitor_active
+                        && entry.mode != Mode::GITLINK
+                        && !entry.skip_worktree
+                        && !entry.assume_valid
+                        && !entry.fsmonitor_valid
+                    {
+                        entry.fsmonitor_valid = true;
+                        self.changed = true;
+                    }
+                }
+                Refreshed::Updated(mut entry) => {
+                    entry.fsmonitor_valid = false;
                     self.entries[at] = entry;
                     self.changed = true;
                 }

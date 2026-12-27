@@ -769,5 +769,12 @@ crates/xgit-core/src/range_diff/inner.rs	git	range-diff.c diff.c	GPL-2.0-only
 crates/xgit-core/src/range_diff/log.rs	git	range-diff.c	GPL-2.0-only
 crates/xgit-core/src/range_diff/parse.rs	git	range-diff.c apply.c	GPL-2.0-only
 crates/xgit-cli/src/commands/range_diff.rs	git	builtin/range-diff.c	GPL-2.0-only
+crates/xgit-cli/src/commands/fsmonitor_daemon.rs	git	builtin/fsmonitor--daemon.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor.rs	git	fsmonitor.c fsmonitor-settings.c builtin/fsmonitor--daemon.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/client.rs	git	fsmonitor-ipc.c compat/simple-ipc/ipc-unix-socket.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/daemon.rs	git	builtin/fsmonitor--daemon.c compat/fsmonitor/fsm-listen-darwin.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/ipc.rs	git	fsmonitor-ipc.c compat/simple-ipc/ipc-unix-socket.c compat/simple-ipc/ipc-shared.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/unicode.rs	git	compat/precompose_utf8.c	GPL-2.0-only
+crates/xgit-core/src/fsmonitor/watch.rs	git	compat/fsmonitor/fsm-listen-darwin.c builtin/fsmonitor--daemon.c	GPL-2.0-only
 crates/xgit-cli/src/commands/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only
 crates/xgit-core/src/shortlog.rs	git	builtin/shortlog.c	GPL-2.0-only

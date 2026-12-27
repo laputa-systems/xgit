@@ -467,7 +467,7 @@ fn collect_changes_worktree(
         if entry.mode.is_directory() || entry.skip_worktree {
             continue;
         }
-        if status.fsmonitor_valid.contains(&entry.path) {
+        if entry.uptodate || status.fsmonitor_valid.contains(&entry.path) {
             continue;
         }
         let ignore = match arg_ignore {
@@ -666,9 +666,6 @@ fn short_submodule_status(data: &ChangeData) -> u8 {
 
 fn collect_untracked(status: &mut Status<'_>, index: &Index, worktree: &Worktree<'_>) -> Result<()> {
     if status.show_untracked_files == super::ShowUntracked::No {
-        return Ok(());
-    }
-    if status.fsmonitor_suppress_untracked {
         return Ok(());
     }
     let start = std::time::Instant::now();
