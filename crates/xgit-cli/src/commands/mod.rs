@@ -111,6 +111,7 @@ mod show_branch;
 mod show_index;
 mod sparse_checkout;
 mod show_ref;
+mod shortlog;
 mod stash;
 mod status;
 mod stripspace;
@@ -248,6 +249,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("show-index", show_index::run),
     ("sparse-checkout", sparse_checkout::run),
     ("show-ref", show_ref::run),
+    ("shortlog", shortlog::run),
     ("stash", stash::run),
     ("status", status::run),
     ("stripspace", stripspace::run),
