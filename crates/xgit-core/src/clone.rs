@@ -9,6 +9,8 @@ mod refs;
 mod setup;
 mod urls;
 
+pub(crate) mod uri;
+
 /// Upstream `git_url_basename` in `dir.c`: the default directory name of a repository URL.
 pub fn url_basename(repo: &[u8], is_bundle: bool, is_bare: bool) -> Result<Vec<u8>> {
     urls::git_url_basename(repo, is_bundle, is_bare)
@@ -249,6 +251,7 @@ struct Early {
 struct Mid {
     early_url: Vec<u8>,
     repository: Repository,
+    remote_bundles: Option<crate::clone::uri::BundleList>,
     reject_shallow: bool,
     remote_name: Vec<u8>,
     branch_single: bool,
@@ -324,9 +327,6 @@ pub fn run(
     }
     if options.sparse {
         return Err(Error::unsupported("--sparse"));
-    }
-    if options.bundle_uri.is_some() {
-        return Err(Error::unsupported("--bundle-uri"));
     }
     if options.revision.is_some() && options.branch.is_some() {
         return Err(Error::fatal("options '--revision' and '--branch' cannot be used together"));
@@ -475,7 +475,7 @@ pub fn run(
         &repo_name,
         source_path.as_deref(),
         is_bundle,
-    );
+    )?;
 
     let mirror = options.mirror;
     let bare = options.bare;
@@ -666,10 +666,18 @@ pub fn run(
         server_options,
     )?;
     let advertisement = transport.get_remote_refs(&LsRefsOptions { ref_prefixes: prefixes })?;
+    let remote_bundles = if options.bundle_uri.is_none() {
+        transport.get_remote_bundle_uri()
+    } else {
+        None
+    };
     let _ = transport.disconnect();
     let hash = advertisement.hash;
 
-    let initial_branch = initial_branch_hint(&advertisement, source_unborn.as_deref());
+    let initial_branch = initial_branch_hint(
+        &advertisement,
+        advertisement.unborn_head.as_deref().or(source_unborn.as_deref()),
+    );
     let request = crate::repo::Request {
         directory,
         git_dir: &git_dir_path,
@@ -833,7 +841,8 @@ pub fn run(
             let _ = err.write_all(b"warning: You appear to have cloned an empty repository.\n");
             no_checkout = true;
         }
-        let (unborn, default_name) = if let Some(target) = &source_unborn
+        let source_unborn = advertisement.unborn_head.as_ref().or(source_unborn.as_ref());
+        let (unborn, default_name) = if let Some(target) = source_unborn
             && target.starts_with(b"refs/heads/")
             && crate::refname::check_refname_format(target, crate::refname::RefNameOptions::default())
         {
@@ -871,6 +880,7 @@ pub fn run(
         Ok(Box::new(Mid {
             early_url,
             repository,
+            remote_bundles,
             reject_shallow,
             remote_name,
             branch_single,
@@ -947,12 +957,45 @@ pub fn run(
     })()?;
     let lockfiles = (|| -> Result<Vec<Vec<u8>>> {
         let Early { options, filter, deepen, source_path, depth_value, .. } = &*early;
-        let Mid { early_url, repository, reject_shallow, branch_single, mapped_option, .. } = &*mid;
+        let Mid { early_url, repository, remote_bundles, reject_shallow, branch_single, mapped_option, .. } = &*mid;
         let deepen = *deepen;
         let depth_value = *depth_value;
         let reject_shallow = *reject_shallow;
         let branch_single = *branch_single;
         let mut lockfiles = Vec::new();
+    let bundle_directory = repository.work_tree.clone().unwrap_or_else(|| repository.git_dir.clone());
+    if let Some(uri) = &options.bundle_uri {
+        let bytes = uri.as_bytes();
+        let mut has_heuristic = false;
+        let status = crate::clone::uri::fetch_bundle_uri(
+            environment,
+            repository,
+            &bundle_directory,
+            bytes,
+            &mut has_heuristic,
+            err,
+        )?;
+        if status != 0 {
+            let _ = err.write_all(b"warning: failed to fetch objects from bundle URI '");
+            let _ = err.write_all(bytes);
+            let _ = err.write_all(b"'\n");
+        } else if has_heuristic {
+            let _ = setup::set_config(environment, repository, b"fetch.bundleuri", bytes);
+        }
+    } else if let Some(mut bundles) = remote_bundles.clone() {
+        if !bundles.bundles.is_empty() {
+            let status = crate::clone::uri::fetch_bundle_list(
+                environment,
+                repository,
+                &bundle_directory,
+                &mut bundles,
+                err,
+            )?;
+            if status != 0 {
+                let _ = err.write_all(b"warning: failed to fetch advertised bundles\n");
+            }
+        }
+    }
     if is_local {
         if !options.shared {
             let source = source_path.as_ref().unwrap();

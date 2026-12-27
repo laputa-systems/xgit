@@ -130,6 +130,18 @@ impl Config {
         Self::from_named_file(environment, Path::new(""), path, scope)
     }
 
+    /// Reads one file without includes and reports whether reading reached its end.
+    /// A malformed line prints its notice and leaves the status false.
+    pub fn from_file_checked(environment: &Environment, path: &Path, scope: Scope) -> Result<(Self, bool)> {
+        let mut reader = Reader::new(environment, None);
+        reader.directory = Path::new("");
+        reader.source = Source::File { name: path, scope };
+        reader.includes = false;
+        let mut config = Self::default();
+        let outcome = config.collect(&reader)?;
+        Ok((config, matches!(outcome, Outcome::Complete)))
+    }
+
     /// As [`Config::from_file`], for a `name` relative to `directory`.
     pub(crate) fn from_named_file(
         environment: &Environment,
@@ -254,6 +266,100 @@ impl Entry {
     pub fn path(&self, environment: &Environment) -> Result<Option<PathBuf>> {
         paths::setting_path(environment, self.string()?)
     }
+}
+
+pub const AUTO_COMMENT_CHAR_WARNING_ENV: &str = "GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN";
+
+/// Upstream `check_auto_comment_char_config` warning and advice for commands that opt in.
+pub fn auto_comment_char_warning(
+    config: &Config,
+    environment: &crate::environment::Environment,
+) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut last_key_string = false;
+    let mut auto_set = false;
+    let mut auto_set_in_file = false;
+    let mut file_items: Vec<(bool, Scope, Vec<u8>)> = Vec::new();
+    for entry in config.entries() {
+        let key_string = if entry.key == b"core.commentchar" {
+            false
+        } else if entry.key == b"core.commentstring" {
+            true
+        } else {
+            continue;
+        };
+        last_key_string = key_string;
+        auto_set = entry.value.as_deref() == Some(b"auto");
+        if let Origin::File { path, .. } = &entry.origin {
+            file_items.push((key_string, entry.scope, path.as_os_str().as_bytes().to_vec()));
+            auto_set_in_file = auto_set;
+        }
+    }
+    if !auto_set {
+        return None;
+    }
+    if let Some(value) = environment.get(AUTO_COMMENT_CHAR_WARNING_ENV)
+        && parse_bool(value.as_bytes()) == Some(true)
+    {
+        return None;
+    }
+    let key_name: &[u8] = if last_key_string { b"core.commentString" } else { b"core.commentChar" };
+    let mut out = b"warning: Support for '".to_vec();
+    out.extend_from_slice(key_name);
+    out.extend_from_slice(b"=auto' is deprecated and will be removed in Git 3.0\n");
+    if !auto_set_in_file {
+        return Some(out);
+    }
+    let scope_arg = |scope: Scope| -> &'static [u8] {
+        match scope {
+            Scope::System => b"--system ",
+            Scope::Global => b"--global ",
+            Scope::Local | Scope::Command => b"",
+            Scope::Worktree => b"--worktree ",
+        }
+    };
+    let key_of = |string: bool| -> &'static [u8] {
+        if string { b"core.commentString" } else { b"core.commentChar" }
+    };
+    let mut advice = b"\nTo use the default comment string (#) please run\n\n".to_vec();
+    for (index, (string, scope, path)) in file_items.iter().enumerate() {
+        let repeated = file_items[..index]
+            .iter()
+            .any(|(other_string, other_scope, other_path)| {
+                other_string == string && other_scope == scope && other_path == path
+            });
+        advice.extend_from_slice(b"    git config unset ");
+        advice.extend_from_slice(scope_arg(*scope));
+        if repeated {
+            advice.extend_from_slice(b"--all ");
+        }
+        advice.extend_from_slice(key_of(*string));
+        advice.push(b'\n');
+    }
+    let (string, scope) = file_items
+        .last()
+        .map(|(string, scope, _)| (*string, *scope))
+        .unwrap_or((last_key_string, Scope::Local));
+    advice.extend_from_slice(b"\nTo set a custom comment string please run\n\n");
+    advice.extend_from_slice(b"    git config set ");
+    advice.extend_from_slice(scope_arg(scope));
+    advice.extend_from_slice(key_of(string));
+    advice.extend_from_slice(b" <comment string>\n\nwhere '<comment string>' is the string you wish to use.\n");
+    let mut at = 0usize;
+    while at < advice.len() {
+        let end = advice[at..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(advice.len(), |offset| at + offset);
+        out.extend_from_slice(b"hint:");
+        if end > at {
+            out.push(b' ');
+            out.extend_from_slice(&advice[at..end]);
+        }
+        out.push(b'\n');
+        at = if end < advice.len() { end + 1 } else { end };
+    }
+    Some(out)
 }
 
 /// Checks a dotted name and lowercases everything but the subsection. The status of the error

@@ -106,6 +106,7 @@ crates/xgit-core/src/index/read.rs	git	read-cache.c split-index.c varint.c	GPL-2
 crates/xgit-core/src/index/refresh.rs	git	read-cache.c	GPL-2.0-only
 crates/xgit-core/src/index/resolve_undo.rs	git	resolve-undo.c	GPL-2.0-only
 crates/xgit-core/src/index/settings.rs	git	environment.c config.mak.uname	GPL-2.0-only
+crates/xgit-core/src/index/split.rs	git	split-index.c read-cache.c	GPL-2.0-only
 crates/xgit-core/src/index/stat.rs	git	statinfo.c read-cache.c	GPL-2.0-only
 crates/xgit-core/src/index/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/index/verify.rs	git	read-cache.c read-cache.h utf8.c path.c	GPL-2.0-only
@@ -308,7 +309,7 @@ crates/xgit-cli/src/commands/pack_refs.rs	git	builtin/pack-refs.c pack-refs.c re
 crates/xgit-cli/src/commands/ls_remote.rs	git	builtin/ls-remote.c ref-filter.c versioncmp.c	GPL-2.0-only
 crates/xgit-core/src/connect.rs	git	connect.c	GPL-2.0-only
 crates/xgit-core/src/refspec.rs	git	refspec.c	GPL-2.0-only
-crates/xgit-core/src/transport.rs	git	transport.c transport-helper.c connect.c remote.c protocol.c	GPL-2.0-only
+crates/xgit-core/src/transport.rs	git	transport.c transport-helper.c connect.c remote.c protocol.c bundle-uri.c	GPL-2.0-only
 crates/xgit-cli/src/commands/help.rs	git	builtin/help.c help.c	GPL-2.0-only
 crates/xgit-core/src/help.rs	git	help.c builtin/help.c	GPL-2.0-only
 crates/xgit-core/src/help/alias.rs	git	alias.c	GPL-2.0-only
@@ -382,6 +383,7 @@ crates/xgit-core/src/fetch_pack/receive.rs	git	fetch-pack.c pkt-line.c sideband.
 crates/xgit-core/src/fetch_pack/shallow.rs	git	shallow.c fetch-pack.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/link.rs	git	connect.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/packgen.rs	git	pack-objects.c pack-write.c list-objects-filter.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/object_info.rs	git	fetch-object-info.c	GPL-2.0-only
 crates/xgit-core/src/negotiator.rs	git	fetch-negotiator.c negotiator/default.c negotiator/skipping.c negotiator/noop.c	GPL-2.0-only
 crates/xgit-cli/src/commands/replace.rs	git	builtin/replace.c	GPL-2.0-only
 crates/xgit-core/src/replace.rs	git	builtin/replace.c	GPL-2.0-only
@@ -603,7 +605,7 @@ crates/xgit-core/src/checkout/switch.rs	git	builtin/checkout.c checkout.c	GPL-2.
 crates/xgit-core/src/checkout/paths.rs	git	builtin/checkout.c	GPL-2.0-only
 crates/xgit-core/src/checkout/patch.rs	git	add-patch.c builtin/checkout.c	GPL-2.0-only
 crates/xgit-core/src/checkout/tracking.rs	git	checkout.c remote.c	GPL-2.0-only
-crates/xgit-core/src/checkout/submodule.rs	git	submodule.c entry.c unpack-trees.c	GPL-2.0-only
+crates/xgit-core/src/submodule/worktree.rs	git	submodule.c entry.c unpack-trees.c dir.c	GPL-2.0-only
 crates/xgit-cli/src/commands/checkout.rs	git	builtin/checkout.c	GPL-2.0-only
 crates/xgit-cli/src/commands/switch.rs	git	builtin/checkout.c	GPL-2.0-only
 crates/xgit-cli/src/commands/verify_tag.rs	git	builtin/verify-tag.c tag.c	GPL-2.0-only
@@ -655,7 +657,7 @@ crates/xgit-core/src/send_pack/pack.rs	git	send-pack.c	GPL-2.0-only
 crates/xgit-core/src/send_pack/status.rs	git	transport.c builtin/send-pack.c	GPL-2.0-only
 crates/xgit-core/src/send_pack/wire.rs	git	send-pack.c connect.c pkt-line.c sideband.c	GPL-2.0-only
 crates/xgit-cli/src/commands/upload_pack.rs	git	builtin/upload-pack.c	GPL-2.0-only
-crates/xgit-core/src/serve.rs	git	serve.c ls-refs.c protocol-caps.c	GPL-2.0-only
+crates/xgit-core/src/serve.rs	git	serve.c ls-refs.c protocol-caps.c bundle-uri.c	GPL-2.0-only
 crates/xgit-core/src/upload_pack.rs	git	upload-pack.c	GPL-2.0-only
 crates/xgit-core/src/upload_pack/pack.rs	git	upload-pack.c builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/namespace.rs	git	environment.c refs.c	GPL-2.0-only
@@ -698,6 +700,7 @@ crates/xgit-core/src/clone/checkout.rs	git	builtin/clone.c advice.c	GPL-2.0-only
 crates/xgit-core/src/clone/files.rs	git	builtin/clone.c setup.c odb.c dir.c	GPL-2.0-only
 crates/xgit-core/src/clone/refs.rs	git	builtin/clone.c remote.c refs.c	GPL-2.0-only
 crates/xgit-core/src/clone/setup.rs	git	builtin/clone.c list-objects-filter-options.c refspec.c	GPL-2.0-only
+crates/xgit-core/src/clone/uri.rs	git	bundle-uri.c	GPL-2.0-only
 crates/xgit-core/src/clone/urls.rs	git	builtin/clone.c dir.c setup.c transport.c	GPL-2.0-only
 crates/xgit-cli/src/commands/bundle.rs	git	builtin/bundle.c	GPL-2.0-only
 crates/xgit-core/src/bundle.rs	git	bundle.c	GPL-2.0-only
@@ -746,6 +749,7 @@ crates/xgit-core/src/submodule/gitdir.rs	git	submodule.c builtin/submodule--help
 crates/xgit-core/src/submodule/gitmodules.rs	git	submodule-config.c	GPL-2.0-only
 crates/xgit-core/src/submodule/init.rs	git	builtin/submodule--helper.c	GPL-2.0-only
 crates/xgit-core/src/submodule/misc.rs	git	builtin/submodule--helper.c submodule.c	GPL-2.0-only
+crates/xgit-core/src/submodule/push.rs	git	submodule.c transport.c	GPL-2.0-only
 crates/xgit-core/src/submodule/status.rs	git	builtin/submodule--helper.c	GPL-2.0-only
 crates/xgit-core/src/submodule/summary.rs	git	builtin/submodule--helper.c	GPL-2.0-only
 crates/xgit-core/src/submodule/sync.rs	git	builtin/submodule--helper.c	GPL-2.0-only

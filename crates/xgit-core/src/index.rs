@@ -11,6 +11,7 @@ mod refresh;
 mod resolve_undo;
 mod settings;
 pub(crate) mod sparse;
+mod split;
 mod stat;
 mod verify;
 mod worktree;
@@ -119,6 +120,9 @@ pub struct Entry {
     /// The file system monitor knows the worktree file matches this entry. Kept in the `FSMN`
     /// extension. Upstream `CE_FSMONITOR_VALID`.
     pub fsmonitor_valid: bool,
+    /// One plus the position in the shared index, or 0 for an entry added since. Upstream
+    /// `cache_entry.index`.
+    pub(crate) base_index: u32,
 }
 
 impl Entry {
@@ -135,6 +139,7 @@ impl Entry {
             intent_to_add: false,
             uptodate: false,
             fsmonitor_valid: false,
+            base_index: 0,
         }
     }
 }
@@ -176,6 +181,8 @@ pub struct Index {
     /// invalidated when the index is written.
     untracked_added: std::collections::BTreeSet<Vec<u8>>,
     untracked_removed: std::collections::BTreeMap<Vec<u8>, Option<Entry>>,
+    /// The shared base of a split index, when one is active.
+    split: Option<split::Split>,
 }
 
 impl Index {
@@ -204,6 +211,7 @@ impl Index {
             fsmonitor_apply: false,
             untracked_added: std::collections::BTreeSet::new(),
             untracked_removed: std::collections::BTreeMap::new(),
+            split: None,
         }
     }
 

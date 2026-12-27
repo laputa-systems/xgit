@@ -407,7 +407,30 @@ fn object_info(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Resu
     flush(out)
 }
 
-fn bundle_uri(_service: &Service, args: &[Vec<u8>], _out: &mut dyn Write) -> Result<()> {
+pub(crate) fn bundle_uri_response(config: &crate::config::Config, out: &mut dyn Write) -> Result<()> {
+    let mut stderr = std::io::stderr().lock();
+    for entry in config.entries() {
+        if !entry.key.starts_with(b"bundle.") {
+            continue;
+        }
+        match entry.value.as_deref() {
+            Some(value) if !value.is_empty() => {
+                let mut line = entry.key.clone();
+                line.push(b'=');
+                line.extend_from_slice(value);
+                packet_line(out, &line)?;
+            }
+            _ => {
+                let _ = stderr.write_all(b"warning: config '");
+                let _ = stderr.write_all(&entry.key);
+                let _ = stderr.write_all(b"' has no value\n");
+            }
+        }
+    }
+    flush(out)
+}
+
+fn bundle_uri(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
     if let Some(arg) = args.first() {
         return Err(Error::fatal(message([
             &"bundle-uri: unexpected argument: '" as _,
@@ -415,7 +438,7 @@ fn bundle_uri(_service: &Service, args: &[Vec<u8>], _out: &mut dyn Write) -> Res
             &"'" as _,
         ])));
     }
-    Err(Error::unsupported("the bundle-uri protocol v2 command"))
+    bundle_uri_response(&service.repository.config, out)
 }
 
 fn parse_want_ref(
@@ -452,6 +475,7 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
     let mut data = UploadData::new(service);
     data.use_sideband = pktline::MAX_PACKET;
     let mut writer_sideband = false;
+    let mut uri_protocols: Vec<Vec<u8>> = Vec::new();
     let mut seen_done = false;
     let mut seen_wait_for_done = false;
     let mut seen_haves = false;
@@ -576,7 +600,7 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
             }
             continue;
         }
-        if line.starts_with(b"packfile-uris ") {
+        if let Some(rest) = line.strip_prefix(b"packfile-uris ") {
             if !service.policy.allow_packfile_uris {
                 return Err(Error::fatal(message([
                     &"unexpected line: '" as _,
@@ -584,6 +608,13 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
                     &"'" as _,
                 ])));
             }
+            if !uri_protocols.is_empty() {
+                let text = b"multiple packfile-uris lines forbidden";
+                let mut writer = PacketWriter { out, sideband: writer_sideband };
+                writer.error(text)?;
+                return Err(Error::fatal(text));
+            }
+            uri_protocols = rest.split(|&byte| byte == b',').map(<[u8]>::to_vec).collect();
             continue;
         }
         return Err(Error::fatal(message([
@@ -595,6 +626,10 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
     data.done = seen_done;
     data.wait_for_done = seen_wait_for_done;
     data.seen_haves = seen_haves;
+    data.uri_protocols = uri_protocols;
+    if !data.uri_protocols.is_empty() && !writer_sideband {
+        data.uri_protocols.clear();
+    }
     if crate::trace2::enabled() {
         let mut object = crate::trace2::json::Object::new();
         object.member("haves", crate::trace2::json::Value::integer(data.have_obj.len() as i64));
@@ -653,7 +688,9 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
         }
         writer.delim()?;
     }
-    writer.write_line(b"packfile")?;
+    if data.uri_protocols.is_empty() {
+        writer.write_line(b"packfile")?;
+    }
     flush_output(out)?;
     crate::upload_pack::pack::create_pack_file(service, &data, out)
 }

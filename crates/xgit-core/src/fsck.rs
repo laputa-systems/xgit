@@ -8,7 +8,7 @@ mod pack;
 mod refs;
 mod state;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use crate::environment::Environment;
@@ -65,6 +65,9 @@ pub(super) struct Run<'a> {
     pub big_file: u64,
     pub default_refs: usize,
     pub pending: VecDeque<Oid>,
+    pub stderr: Vec<u8>,
+    pub commit_graph_prepared: bool,
+    promised: Option<HashSet<Oid>>,
 }
 
 /// Runs `git fsck`. `arguments` are the object names given after the options.
@@ -105,11 +108,13 @@ pub fn run(
         big_file,
         default_refs: 0,
         pending: VecDeque::new(),
+        stderr: Vec::new(),
+        commit_graph_prepared: false,
+        promised: None,
     };
     let status = run.execute(arguments)?;
-    let mut stderr = Vec::new();
-    run.notices.write_to(&mut stderr).map_err(|error| Error::io("cannot write", Path::new("stderr"), &error))?;
-    Ok(Outcome { status, stdout: run.stdout, stderr })
+    run.notices.write_to(&mut run.stderr).map_err(|error| Error::io("cannot write", Path::new("stderr"), &error))?;
+    Ok(Outcome { status, stdout: run.stdout, stderr: run.stderr })
 }
 
 impl Run<'_> {
@@ -129,7 +134,9 @@ impl Run<'_> {
         } else {
             let loose_errors = self.scan_loose(full)?;
             let pack_errors = self.scan_packs(full)?;
-            if loose_errors || pack_errors {
+            let midx_errors = self.verify_midx(full)?;
+            let graph_errors = self.verify_commit_graphs(full)?;
+            if loose_errors || pack_errors || midx_errors || graph_errors {
                 self.errors |= ERROR_OBJECT;
             }
             let odb = &self.odb;
@@ -232,6 +239,17 @@ impl Run<'_> {
         }
     }
 
+    pub(super) fn is_promised(&mut self, oid: &Oid) -> Result<bool> {
+        if self.promised.is_none() {
+            let objects = if crate::promisor::has_remote(self.repository)? {
+                crate::promisor::promisor_objects(&self.odb)?
+            } else {
+                HashSet::new()
+            };
+            self.promised = Some(objects);
+        }
+        Ok(self.promised.as_ref().is_some_and(|objects| objects.contains(oid)))
+    }
 }
 
 pub(super) fn read_object(odb: &Odb, oid: &Oid) -> Result<Option<Object>> {

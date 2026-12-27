@@ -372,6 +372,54 @@ impl Backend for Files {
         update::prepare(self, settings, changes, names, Purpose::Change, allow_failure)
     }
 
+    /// Upstream `files_transaction_finish_initial`: ordinary refs go to `packed-refs`, while
+    /// root and symbolic refs are left to the loose transaction.
+    fn create_initial(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<Vec<RefUpdate>> {
+        let mut packed_updates = Vec::new();
+        let mut loose_updates = Vec::new();
+        for update in updates {
+            let symbolic = matches!(update.new, Some(NewValue::Symbolic(_)));
+            let root = update.name == b"HEAD"
+                || !update.name.starts_with(b"refs/")
+                || crate::reflog::write::is_root_ref(&update.name);
+            if symbolic || root {
+                loose_updates.push(update);
+            } else {
+                packed_updates.push(update);
+            }
+        }
+        if packed_updates.is_empty() {
+            return Ok(loose_updates);
+        }
+        permit(context)?;
+        let settings = Settings::load(context)?;
+        let names: BTreeSet<Vec<u8>> = packed_updates.iter().map(|update| update.name.clone()).collect();
+        let mut changes = BTreeMap::new();
+        for update in packed_updates {
+            let name = update.name.clone();
+            if self.read(&name)?.is_some() {
+                return Err(Error::fatal(message([
+                    &"cannot lock ref '" as _,
+                    &name as _,
+                    &"': reference already exists" as _,
+                ])));
+            }
+            check_available(self, &name, &names, None).map_err(TransactionFailure::into_error)?;
+            let change = check(update, context).map_err(TransactionFailure::into_error)?;
+            let Some(NewValue::Oid(oid)) = change.new else {
+                return Err(Error::fatal("initial ref transaction without an object id"));
+            };
+            changes.insert(name, Rewrite::Set { oid, peeled: change.peeled });
+        }
+        let (lock, packed) = self.lock_packed(&settings)?;
+        let replacement = settings.replace_packed(&lock, &packed.rewritten(&changes));
+        replacement.and_then(super::packed::Replacement::commit).map_err(|error| {
+            super::transaction::fatal(&[b"unable to write new packed-refs: ", &reason(error)])
+        })?;
+        drop(lock);
+        Ok(loose_updates)
+    }
+
     /// Upstream `files_copy_or_rename_ref`.
     fn duplicate(&self, change: Duplication<'_>, context: &UpdateContext<'_>) -> Result<()> {
         let Duplication { from, to, message, original } = change;

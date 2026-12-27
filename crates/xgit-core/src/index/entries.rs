@@ -119,6 +119,10 @@ impl Index {
         let mut position = match self.position(&entry.path, entry.stage) {
             Ok(at) => {
                 self.invalidate_trees(&entry.path);
+                let mut entry = entry;
+                if entry.base_index == 0 {
+                    entry.base_index = self.entries[at].base_index;
+                }
                 self.entries[at] = entry;
                 self.changed = true;
                 self.refresh_fsmonitor_extension();

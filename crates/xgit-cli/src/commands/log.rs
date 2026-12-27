@@ -21,7 +21,7 @@ use xgit_core::log_tree::{self, DecorationFilter, LogTree, LogTreeOptions};
 use xgit_core::mailmap::Mailmap;
 use xgit_core::notes::{self, DisplayOptions, Notes};
 use xgit_core::object_name::{Answer, ObjectNames};
-use xgit_core::odb::Odb;
+use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
 use xgit_core::repository::Repository;
@@ -35,6 +35,14 @@ use crate::context::Context;
 
 fn fatal(text: impl Into<Vec<u8>>) -> Error {
     Error::Fatal(text.into())
+}
+
+struct FlushNotices(Notices);
+
+impl Drop for FlushNotices {
+    fn drop(&mut self) {
+        let _ = self.0.write_to(&mut std::io::stderr().lock());
+    }
 }
 
 fn output_indicator_field(arg: &[u8]) -> Option<usize> {
@@ -1588,6 +1596,7 @@ fn run_inner(
         let environment: &Environment = environment;
         let out: &mut dyn Write = &mut **out;
         let refs = Refs::open(&repository)?;
+        let _flush_notices = FlushNotices(refs.notices().clone());
         let odb = Odb::open(&repository, environment, &directory, &refs)?;
         let names = ObjectNames::new(&repository, environment, &directory, &refs, &odb);
         let raw_args: Vec<Vec<u8>> = arguments.iter().map(|arg| arg.as_bytes().to_vec()).collect();

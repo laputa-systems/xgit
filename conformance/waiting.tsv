@@ -19,7 +19,6 @@ t5539-fetch-http-shallow	2	coordinator	shallow clone from a shallow repository
 t5549-fetch-push-http	1-3	coordinator	send-pack has no stateless-RPC transport
 t3500-cherry	5	coordinator	upstream cherry prefetches through a spawned `git fetch` child and the test asserts its trace2 child_start event; xgit prefetches in-process
 t5616-partial-clone	15,17,20,23,35-36,45,49	coordinator	lazy fetch of a promised object from the promisor remote (odb)
-t5702-protocol-v2	37-89	coordinator	lazy fetch of a promised object from the promisor remote (odb)
 t6135-pathspec-with-attrs	3,7-20,30-35	coordinator	pathspec :(attr:...) magic is not implemented
 t4216-log-bloom	131	coordinator	pathspec :(attr:...) magic is not implemented
 t7810-grep	265	coordinator	lazy fetch of a promised object from the promisor remote (odb)

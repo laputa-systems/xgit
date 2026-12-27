@@ -104,22 +104,10 @@ fn read_state(session: &Session<'_, '_>, name: &str) -> Option<Vec<u8>> {
     fs::read(rebase_state::state_path(session.repository, name)).ok()
 }
 
-/// Upstream `write_author_script`.
+/// Upstream `write_author_script` for the value of an `author` header.
 pub fn write_author_script(session: &Session<'_, '_>, author_line: &[u8]) -> SResult<()> {
-    let mut rest = author_line;
-    let mut found = false;
-    while !rest.is_empty() && rest[0] != b'\n' {
-        if let Some(after) = rest.strip_prefix(b"author ") {
-            rest = after;
-            found = true;
-            break;
-        }
-        match rest.iter().position(|&byte| byte == b'\n') {
-            Some(at) => rest = &rest[at + 1..],
-            None => break,
-        }
-    }
-    if !found {
+    let rest = author_line;
+    if rest.is_empty() {
         unlink_state(session, "author-script");
         return Ok(());
     }
@@ -715,12 +703,14 @@ pub fn error_with_patch(
         };
         write_state(session, "amend", head.to_string().as_bytes())?;
         let gpg_opt = match &session.options.gpg_sign {
-            Some(sign) if !sign.is_empty() => {
-                let mut text = b" -S".to_vec();
-                text.extend_from_slice(sign);
+            Some(sign) => {
+                let mut text = b" ".to_vec();
+                let mut argument = b"-S".to_vec();
+                argument.extend_from_slice(sign);
+                crate::quote::shell(&argument, &mut text);
                 text
             }
-            _ => Vec::new(),
+            None => Vec::new(),
         };
         let mut text = b"You can amend the commit now, with\n\n  git commit --amend".to_vec();
         text.extend_from_slice(&gpg_opt);
@@ -732,7 +722,7 @@ pub fn error_with_patch(
         let mut text = if let Some(oid) = commit_oid {
             let short = session
                 .names
-                .abbreviate(oid, Some(crate::diff::DEFAULT_ABBREV))
+                .abbreviate(oid, None)
                 .map_err(Failure::Fatal)?;
             let mut text = b"Could not apply ".to_vec();
             text.extend_from_slice(&short);
@@ -985,8 +975,10 @@ pub fn do_rebase_pick(
         && ((parent.is_some_and(|parent| parent == head)) || (parent.is_none() && unborn))
     {
         write_author_script(session, &info.commit.author)?;
-        if !fast_forward_to(session, &commit_oid, &head)? {
-            return Ok(PickOutcome::Error);
+        match fast_forward_to(session, &commit_oid, &head) {
+            Ok(true) => {}
+            Ok(false) | Err(Failure::Printed) => return Ok(PickOutcome::Error),
+            Err(failure) => return Err(failure),
         }
         if command != TodoCommand::Reword {
             return Ok(PickOutcome::Ok);
@@ -1097,6 +1089,9 @@ pub fn do_rebase_pick(
         ) {
             Ok(code) => res = code,
             Err(failure) => return Err(failure),
+        }
+        if res < 0 {
+            return Ok(PickOutcome::Error);
         }
         let message = session.message.clone();
         write_file(&session.repository.git_dir.join("MERGE_MSG"), &message)?;

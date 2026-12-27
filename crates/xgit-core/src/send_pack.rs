@@ -3,7 +3,6 @@
 //! Ported from upstream `send-pack.c`, `builtin/send-pack.c`, `remote.c` (push ref
 //! matching and status rules) and `transport.c` (push status output).
 
-mod pack;
 mod status;
 mod wire;
 
@@ -123,6 +122,10 @@ pub struct Args {
     pub push_options: Vec<Vec<u8>>,
     pub use_ofs_delta: bool,
     pub disable_bitmaps: bool,
+    pub recurse_submodules: crate::push::RecurseSubmodules,
+    pub remote_configured: bool,
+    pub negotiation_include: Vec<Vec<u8>>,
+    pub negotiation_restrict: Vec<Vec<u8>>,
 }
 
 impl Default for Args {
@@ -144,6 +147,10 @@ impl Default for Args {
             push_options: Vec::new(),
             use_ofs_delta: false,
             disable_bitmaps: false,
+            recurse_submodules: crate::push::RecurseSubmodules::Default,
+            remote_configured: false,
+            negotiation_include: Vec::new(),
+            negotiation_restrict: Vec::new(),
         }
     }
 }
@@ -1021,6 +1028,7 @@ pub fn exchange_refs(
     match_flags: MatchFlags,
     cas: Option<&CasOption>,
     before_send: Option<&mut dyn FnMut(&[Ref]) -> Result<bool>>,
+    out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<ExchangeResult> {
     if let Some(remote) = remote
@@ -1154,10 +1162,89 @@ pub fn exchange_refs(
             empty_remote: false,
         });
     }
+    let mut only_submodules = false;
+    if repository.work_tree.is_some()
+        && matches!(
+            args.recurse_submodules,
+            crate::push::RecurseSubmodules::Check
+                | crate::push::RecurseSubmodules::OnDemand
+                | crate::push::RecurseSubmodules::Only
+        )
+    {
+        let commits: Vec<Oid> = remote_refs
+            .iter()
+            .filter(|reference| !reference.new_oid.is_null())
+            .map(|reference| reference.new_oid)
+            .collect();
+        let remote_name: &[u8] = remote.map_or(&[][..], |remote| remote.name.as_slice());
+        let refspecs = refspec_raws(refspec);
+        if matches!(
+            args.recurse_submodules,
+            crate::push::RecurseSubmodules::OnDemand | crate::push::RecurseSubmodules::Only
+        ) {
+            let options = crate::submodule::PushUnpushedOptions {
+                environment,
+                repository,
+                directory,
+                refs: &refs,
+                odb: &odb,
+                commits: &commits,
+                remote_name,
+                remote_configured: args.remote_configured,
+                refspecs: &refspecs,
+                push_options: &args.push_options,
+                dry_run: args.dry_run,
+            };
+            if !crate::submodule::push_unpushed_submodules(&options, out, err)? {
+                return Err(Error::fatal("failed to push all needed submodules"));
+            }
+        }
+        if matches!(args.recurse_submodules, crate::push::RecurseSubmodules::Check)
+            || (matches!(
+                args.recurse_submodules,
+                crate::push::RecurseSubmodules::OnDemand | crate::push::RecurseSubmodules::Only
+            ) && !args.dry_run)
+        {
+            let needs = crate::submodule::find_unpushed_submodules(
+                environment,
+                repository,
+                directory,
+                &refs,
+                &odb,
+                &commits,
+                remote_name,
+            )?;
+            if !needs.is_empty() {
+                crate::submodule::write_unpushed_submodules_error(&needs, err)?;
+                return Err(Error::fatal("Aborting."));
+            }
+        }
+        only_submodules = args.recurse_submodules == crate::push::RecurseSubmodules::Only;
+    }
+    if only_submodules {
+        stream.half_close();
+        let _ = stream.finish();
+        return Ok(ExchangeResult {
+            refs: remote_refs,
+            exchange_status: 0,
+            finish_status: 0,
+            matched: true,
+            hook_failed: false,
+            empty_remote: false,
+        });
+    }
     let shallow_oids =
         shallow_entries(repository, environment, directory, repository.format.hash)?;
     let commons = if config.flag("push.negotiate")?.unwrap_or(false) {
-        get_commons_through_negotiation(environment, repository, destination, &remote_refs, err)?
+        get_commons_through_negotiation(
+            environment,
+            repository,
+            destination,
+            &remote_refs,
+            &args.negotiation_include,
+            &args.negotiation_restrict,
+            err,
+        )?
     } else {
         Vec::new()
     };
@@ -1268,21 +1355,65 @@ fn shallow_entries(
     Ok(oids)
 }
 
+fn refspec_raws(refspec: &Refspec) -> Vec<Vec<u8>> {
+    refspec
+        .items()
+        .iter()
+        .map(|item| {
+            let mut spec = Vec::new();
+            if item.negative {
+                spec.push(b'^');
+            } else if item.force {
+                spec.push(b'+');
+            }
+            if item.matching {
+                spec.push(b':');
+                return spec;
+            }
+            if let Some(src) = &item.src {
+                spec.extend_from_slice(src);
+            }
+            if let Some(dst) = &item.dst {
+                spec.push(b':');
+                spec.extend_from_slice(dst);
+            }
+            spec
+        })
+        .collect()
+}
+
 fn get_commons_through_negotiation(
     environment: &Environment,
     repository: &Repository,
     url: &[u8],
     remote_refs: &[Ref],
+    negotiation_include: &[Vec<u8>],
+    negotiation_restrict: &[Vec<u8>],
     err: &mut dyn Write,
 ) -> Result<Vec<Oid>> {
     let mut arguments: Vec<OsString> = Vec::new();
     let mut count = 0usize;
-    for reference in remote_refs {
-        if reference.new_oid.is_null() {
-            continue;
+    if !negotiation_restrict.is_empty() {
+        for item in negotiation_restrict {
+            let mut argument = b"--negotiation-restrict=".to_vec();
+            argument.extend_from_slice(item);
+            arguments.push(OsString::from_vec(argument));
         }
-        let mut argument = b"--negotiation-restrict=".to_vec();
-        argument.extend_from_slice(reference.new_oid.to_string().as_bytes());
+        count += negotiation_restrict.len();
+    } else {
+        for reference in remote_refs {
+            if reference.new_oid.is_null() {
+                continue;
+            }
+            let mut argument = b"--negotiation-restrict=".to_vec();
+            argument.extend_from_slice(reference.new_oid.to_string().as_bytes());
+            arguments.push(OsString::from_vec(argument));
+            count += 1;
+        }
+    }
+    for item in negotiation_include {
+        let mut argument = b"--negotiation-include=".to_vec();
+        argument.extend_from_slice(item);
         arguments.push(OsString::from_vec(argument));
         count += 1;
     }
@@ -1389,6 +1520,7 @@ pub fn run(
         flags,
         None,
         None,
+        out,
         err,
     )?;
     if !result.matched {

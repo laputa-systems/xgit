@@ -42,10 +42,11 @@ struct Policy {
     advertise_sid: bool,
     session_id: Option<Vec<u8>>,
     lsrefs_unborn: Unborn,
+    pack_objects_hook: Option<Vec<u8>>,
 }
 
 impl Policy {
-    fn read(config: &Config, environment: &Environment) -> Result<Self> {
+    fn read(config: &Config, protected: &Config, environment: &Environment) -> Result<Self> {
         let mut policy = Policy {
             allow_uor: 0,
             allow_filter: false,
@@ -55,7 +56,13 @@ impl Policy {
             advertise_sid: false,
             session_id: None,
             lsrefs_unborn: Unborn::Advertise,
+            pack_objects_hook: None,
         };
+        for entry in protected.entries() {
+            if entry.key.as_slice() == b"uploadpack.packobjectshook" {
+                policy.pack_objects_hook = Some(entry.string()?.to_vec());
+            }
+        }
         for entry in config.entries() {
             let flag = || entry.flag();
             match entry.key.as_slice() {
@@ -163,6 +170,7 @@ impl HiddenRules {
 
 struct Service {
     repository: Repository,
+    environment: Environment,
     hash: HashKind,
     odb: Odb,
     refs: Refs,
@@ -181,9 +189,10 @@ impl Service {
         let hash = repository.format.hash;
         let refs = Refs::open(&repository)?;
         let odb = Odb::open(&repository, &environment, &repository.git_dir, &refs)?;
-        let policy = Policy::read(&repository.config, &environment)?;
+        let protected = Config::load_protected(&environment)?;
+        let policy = Policy::read(&repository.config, &protected, &environment)?;
         let hidden = HiddenRules::read(&repository.config)?;
-        Ok(Self { repository, hash, odb, refs, policy, hidden })
+        Ok(Self { repository, environment, hash, odb, refs, policy, hidden })
     }
 
     fn head_target(&self) -> Result<Option<Vec<u8>>> {
@@ -297,7 +306,8 @@ pub(crate) fn v2_advertisement_lines(
     environment: &Environment,
     hash: HashKind,
 ) -> Result<Vec<Vec<u8>>> {
-    Ok(advertisement_lines(&Policy::read(config, environment)?, hash))
+    let protected = Config::load_protected(environment)?;
+    Ok(advertisement_lines(&Policy::read(config, &protected, environment)?, hash))
 }
 
 fn packet_line(out: &mut Vec<u8>, line: &[u8]) {
@@ -1473,6 +1483,8 @@ struct FetchQuery {
     deepen_not: Vec<Oid>,
     filter: Filter,
     include_tag: bool,
+    thin_pack: bool,
+    ofs_delta: bool,
     no_progress: bool,
     done: bool,
     wait_for_done: bool,
@@ -1493,6 +1505,8 @@ fn parse_fetch_args(service: &Service, args: &[Vec<u8>], out: &mut Vec<u8>) -> R
         let mut deepen_not: Vec<Oid> = Vec::new();
         let mut filter = Filter::None;
         let mut include_tag = false;
+        let mut thin_pack = false;
+        let mut ofs_delta = false;
         let mut no_progress = false;
         let mut done = false;
         let mut wait_for_done = false;
@@ -1580,7 +1594,8 @@ fn parse_fetch_args(service: &Service, args: &[Vec<u8>], out: &mut Vec<u8>) -> R
                 continue;
             }
             match line {
-                b"thin-pack" | b"ofs-delta" => {}
+                b"thin-pack" => thin_pack = true,
+                b"ofs-delta" => ofs_delta = true,
                 b"no-progress" => no_progress = true,
                 b"include-tag" => include_tag = true,
                 b"done" => done = true,
@@ -1651,6 +1666,8 @@ fn parse_fetch_args(service: &Service, args: &[Vec<u8>], out: &mut Vec<u8>) -> R
         deepen_not,
         filter,
         include_tag,
+        thin_pack,
+        ofs_delta,
         no_progress,
         done,
         wait_for_done,
@@ -1666,6 +1683,8 @@ pub struct V2 {
     shallow_file: BTreeSet<Oid>,
     registered_shallows: BTreeSet<Oid>,
     client_hash: Option<HashKind>,
+    thin_pack: bool,
+    ofs_delta: bool,
 }
 
 impl V2 {
@@ -1685,6 +1704,8 @@ impl V2 {
             shallow_file,
             registered_shallows: BTreeSet::new(),
             client_hash: None,
+            thin_pack: false,
+            ofs_delta: false,
         })
     }
 
@@ -1909,11 +1930,15 @@ impl V2 {
             deepen_not,
             filter,
             include_tag,
+            thin_pack,
+            ofs_delta,
             no_progress,
             done,
             wait_for_done,
             seen_haves,
         } = query;
+        self.thin_pack = thin_pack;
+        self.ofs_delta = ofs_delta;
         if wants.is_empty() && !wait_for_done {
             return Ok(false);
         }
@@ -2134,6 +2159,28 @@ impl V2 {
         let mut pack_haves = haves.to_vec();
         pack_haves.extend(extra_haves.iter().copied());
         let tags = if include_tag { self.tag_candidates()? } else { Vec::new() };
+        if let Some(hook) = self.service.policy.pack_objects_hook.clone() {
+            let filter_spec = filter.spec();
+            let boundary = self.shallow_file.clone();
+            let spec = crate::upload_pack::pack::HookSpec {
+                environment: &self.service.environment,
+                git_dir: &self.service.repository.git_dir,
+                hook: &hook,
+                shallow: !cuts.is_empty(),
+                shallow_boundary: &boundary,
+                thin: self.thin_pack,
+                ofs_delta: self.ofs_delta,
+                include_tag,
+                no_progress,
+                filter_spec: filter_spec.as_deref(),
+                uri_protocols: &[],
+                wants,
+                haves,
+                extra_edges: extra_haves.as_slice(),
+            };
+            crate::upload_pack::pack::create_hook_pack_spec(&spec, 65520, out)?;
+            return Ok(());
+        }
         let pack = packgen::build_pack(
             &self.service.odb,
             self.service.hash,

@@ -2,8 +2,9 @@
 //! the status report. Ported from upstream `connect.c` (`discover_version`,
 //! `get_remote_heads`) and `send-pack.c`.
 
-use std::ffi::OsStr;
-use std::io::{Cursor, Read, Write};
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
 use crate::color::{self, ColorBool};
@@ -11,15 +12,135 @@ use crate::config::Config;
 use crate::connect::{ProtocolVersion, Tunnel};
 use crate::transport::{RemoteHelper, StdioStream};
 use crate::environment::Environment;
-use crate::odb::Odb;
+use crate::odb::{Notices, Odb, ReadError};
 use crate::oid::{HashKind, Oid};
 use crate::pktline;
 use crate::repository::Repository;
+use crate::run_command::{ChildProcess, Stream};
 use crate::error::message;
 use crate::{Error, Result};
 
-use super::pack;
 use super::{put, warning_line, Args, PushReport, Ref, RefStatus};
+
+fn object_exists(odb: &Odb, oid: &Oid) -> Result<bool> {
+    match odb.exists(oid) {
+        Ok(exists) => Ok(exists),
+        Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
+        Err(ReadError::Failed(error)) => Err(error),
+    }
+}
+
+fn io_failure(action: &str, error: &io::Error) -> Error {
+    Error::fatal(format!("{action}: {}", crate::error::errno_text(error)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_pack_data(
+    out: &mut dyn Write,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+    refs: &[Ref],
+    extra_have: &[Oid],
+    shallow_oids: &[Oid],
+    use_thin_pack: bool,
+    use_ofs_delta: bool,
+    disable_bitmaps: bool,
+    args: &Args,
+    _err: &mut dyn Write,
+) -> Result<()> {
+    let mut input = Vec::new();
+    let mut wants = HashSet::new();
+    for reference in refs {
+        if !reference.new_oid.is_null() && wants.insert(reference.new_oid) {
+            input.extend_from_slice(reference.new_oid.to_string().as_bytes());
+            input.push(b'\n');
+        }
+    }
+    let mut haves = HashSet::new();
+    let mut append_have = |oid: Oid, input: &mut Vec<u8>| -> Result<()> {
+        if oid.is_null() || !haves.insert(oid) || !object_exists(odb, &oid)? {
+            return Ok(());
+        }
+        input.push(b'^');
+        input.extend_from_slice(oid.to_string().as_bytes());
+        input.push(b'\n');
+        Ok(())
+    };
+    for oid in extra_have {
+        append_have(*oid, &mut input)?;
+    }
+    for reference in refs {
+        append_have(reference.old_oid, &mut input)?;
+    }
+    let mut child_environment = environment.clone();
+    let program = crate::transport::git_program(&mut child_environment);
+    let mut arguments: Vec<OsString> = vec![
+        program,
+        OsString::from("pack-objects"),
+        OsString::from("--revs"),
+        OsString::from("--stdout"),
+    ];
+    if use_thin_pack {
+        arguments.push(OsString::from("--thin"));
+    }
+    if !shallow_oids.is_empty() {
+        arguments.push(OsString::from("--shallow"));
+    }
+    if use_ofs_delta {
+        arguments.push(OsString::from("--delta-base-offset"));
+    }
+    if disable_bitmaps {
+        arguments.push(OsString::from("--no-use-bitmap-index"));
+    }
+    if args.progress {
+        arguments.push(OsString::from("--all-progress"));
+    } else {
+        arguments.push(OsString::from("--quiet"));
+    }
+    let mut process = ChildProcess::new(&child_environment, arguments);
+    process.directory = Some(directory);
+    process.stdin = Stream::Pipe;
+    process.stdout = Stream::Pipe;
+    process.stderr = Stream::Inherit;
+    process.class = Some("pack-objects");
+    let notices = Notices::default();
+    let mut running = process.start(&notices).map_err(|error| {
+        let _ = notices.write_to(&mut io::stderr().lock());
+        io_failure("cannot run pack-objects", &error)
+    })?;
+    let mut child_in = running.stdin.take();
+    let mut child_out = running.stdout.take();
+    let write_result = std::thread::scope(|scope| -> Result<()> {
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+            if let Some(stdin) = &mut child_in {
+                let _ = stdin.write_all(&input);
+            }
+        });
+        let mut buffer = vec![0u8; 65536];
+        if let Some(stdout) = &mut child_out {
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => out
+                        .write_all(&buffer[..count])
+                        .map_err(|error| io_failure("write failure", &error))?,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(io_failure("read error", &error)),
+                }
+            }
+        }
+        let joined = writer.map_err(|error| Error::fatal(format!("pack-objects thread: {error}")));
+        joined?.join().map_err(|_| Error::fatal("pack-objects writer failed"))?;
+        Ok(())
+    });
+    let status = running.finish();
+    write_result?;
+    if status != 0 {
+        return Err(Error::fatal("git pack-objects failed"));
+    }
+    Ok(())
+}
 
 pub trait WireStream: Read + Write {
     fn half_close(&mut self);
@@ -841,7 +962,6 @@ pub fn exchange<S: WireStream>(
             .map_err(|error| Error::fatal(format!("write failure: {}", crate::error::errno_text(&error))))?;
         return Ok(1);
     }
-    let _ = disable_bitmaps;
     let mut request = Vec::new();
     if !args.dry_run {
         for oid in shallow_oids {
@@ -876,9 +996,8 @@ pub fn exchange<S: WireStream>(
         if send_body {
             let mut body = std::mem::take(&mut request);
             if need_pack_data && cmds_sent > 0 {
-                pack::send_pack_data(
+                send_pack_data(
                     &mut body,
-                    repository,
                     environment,
                     directory,
                     odb,
@@ -887,6 +1006,7 @@ pub fn exchange<S: WireStream>(
                     shallow_oids,
                     use_thin_pack,
                     use_ofs_delta,
+                    disable_bitmaps,
                     args,
                     err,
                 )?;
@@ -914,9 +1034,8 @@ pub fn exchange<S: WireStream>(
             Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
         })?;
         if need_pack_data && cmds_sent > 0 {
-            pack::send_pack_data(
+            send_pack_data(
                 tunnel,
-                repository,
                 environment,
                 directory,
                 odb,
@@ -925,6 +1044,7 @@ pub fn exchange<S: WireStream>(
                 shallow_oids,
                 use_thin_pack,
                 use_ofs_delta,
+                disable_bitmaps,
                 args,
                 err,
             )?;

@@ -361,7 +361,7 @@ fn add_url_alias(remote: &mut Remote, url: &[u8], rewrites: &[Rewrite], push_rew
 
 fn parse_transport_option(remote: &mut Remote, value: Option<&[u8]>, key: &str) -> Result<()> {
     let Some(value) = value else {
-        return Err(Error::fatal(message([&"missing value for '" as _, &key as _])));
+        return Err(Error::failed(message([&"missing value for '" as _, &key as _, &"'" as _])));
     };
     if value.is_empty() {
         remote.server_options.clear();
@@ -667,6 +667,7 @@ pub struct RemoteRef {
 pub struct RefsAdvertisement {
     pub hash: HashKind,
     pub refs: Vec<RemoteRef>,
+    pub unborn_head: Option<Vec<u8>>,
 }
 
 fn hide_rules(config: &Config) -> Result<Vec<Vec<u8>>> {
@@ -949,7 +950,7 @@ fn local_refs(
             }
         }
     }
-    let advertisement = RefsAdvertisement { hash: repository.format.hash, refs: advertised };
+    let advertisement = RefsAdvertisement { hash: repository.format.hash, refs: advertised, unborn_head: None };
     if version == ProtocolVersion::V2 {
         trace_local_v2_refs(&advertisement);
     }
@@ -1207,13 +1208,150 @@ impl Transport {
                 refs[index].oid = found.oid;
             }
         }
-        let advertisement = RefsAdvertisement { hash, refs };
+        let advertisement = RefsAdvertisement { hash, refs, unborn_head: None };
         replace_http_session(Some(HttpSession {
             url: self.url.clone(),
             helper,
             streaming: None,
         }));
         Ok(advertisement)
+    }
+
+    /// Asks the server for its advertised bundle list when `transfer.bundleURI` is true.
+    /// Reports failures without stopping the clone, as upstream `transport_get_remote_bundle_uri`.
+    pub(crate) fn get_remote_bundle_uri(&mut self) -> Option<crate::clone::uri::BundleList> {
+        let enabled = self
+            .config
+            .get("transfer.bundleuri")
+            .and_then(|entry| entry.flag().ok())
+            .unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        let mut list = crate::clone::uri::BundleList::new();
+        list.base_uri = Some(self.url.clone());
+        let mut err = std::io::stderr().lock();
+        if self.is_http {
+            let mut session = take_http_session(&self.url)?;
+            let caps_lines = session.streaming.as_ref().map(|streaming| streaming.caps_lines.clone());
+            let Some(caps_lines) = caps_lines else {
+                replace_http_session(Some(session));
+                return None;
+            };
+            let caps = V2Caps { lines: caps_lines };
+            if !caps.supports(b"bundle-uri") {
+                replace_http_session(Some(session));
+                return None;
+            }
+            let hash = match caps.feature_value(b"object-format") {
+                Some(name) => match HashKind::from_name(name) {
+                    Some(kind) => kind,
+                    None => {
+                        let _ = err.write_all(b"error: unknown object format '");
+                        let _ = err.write_all(name);
+                        let _ = err.write_all(b"' specified by server\n");
+                        replace_http_session(Some(session));
+                        return None;
+                    }
+                },
+                None => HashKind::Sha1,
+            };
+            let mut request = Vec::new();
+            if caps.supports(b"agent") {
+                let _ = pktline::write(&mut request, format!("agent=git/{}\n", crate::COMPATIBLE_WITH).as_bytes());
+            }
+            if caps.feature_value(b"object-format").is_some() {
+                let _ = pktline::write(&mut request, format!("object-format={}\n", hash.name()).as_bytes());
+            }
+            let _ = pktline::write(&mut request, b"command=bundle-uri\n");
+            let _ = pktline::write_delim(&mut request);
+            let _ = pktline::write_flush(&mut request);
+            if session.helper.write_all(&request).and_then(|()| session.helper.flush()).is_err() {
+                return None;
+            }
+            let mut failed = false;
+            {
+                let mut reader = pktline::Reader::new(&mut session.helper, hash);
+                reader.die_on_err = true;
+                let mut line_nr = 1u32;
+                let outcome = (|| -> Result<()> {
+                    loop {
+                        match reader.read()? {
+                            pktline::ReadStatus::Normal(line) => {
+                                line_nr += 1;
+                                if !failed
+                                    && crate::clone::uri::parse_line(&mut list, &line, &mut err).is_err()
+                                {
+                                    let _ = err.write_all(b"error: error on bundle-uri response line ");
+                                    let _ = err.write_all(line_nr.to_string().as_bytes());
+                                    let _ = err.write_all(b": ");
+                                    let _ = err.write_all(&line);
+                                    let _ = err.write_all(b"\n");
+                                    failed = true;
+                                }
+                            }
+                            pktline::ReadStatus::Flush => break,
+                            _ => {
+                                let _ = err.write_all(b"error: expected flush after bundle-uri listing\n");
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !failed {
+                        match reader.read()? {
+                            pktline::ReadStatus::ResponseEnd => {}
+                            _ => {
+                                let _ = err
+                                    .write_all(b"error: expected response end packet after ref listing\n");
+                                failed = true;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if outcome.is_err() {
+                    failed = true;
+                }
+            }
+            if failed {
+                let _ = err.write_all(b"error: could not retrieve server-advertised bundle-uri list\n");
+                return None;
+            }
+            replace_http_session(Some(session));
+            return Some(list);
+        }
+        let response = match self.connection.as_ref() {
+            Some(Connection::Local(service)) => {
+                let advertise = service
+                    .repository
+                    .config
+                    .get("uploadpack.advertisebundleuris")
+                    .and_then(|entry| entry.flag().ok())
+                    .unwrap_or(false);
+                if self.version != ProtocolVersion::V2 || !advertise {
+                    return None;
+                }
+                let mut response = Vec::new();
+                crate::serve::bundle_uri_response(&service.repository.config, &mut response).ok()?;
+                response
+            }
+            _ => return None,
+        };
+        let mut cursor = std::io::Cursor::new(response);
+        let mut reader = pktline::Reader::new(&mut cursor, self.hash);
+        loop {
+            match reader.read().ok()? {
+                pktline::ReadStatus::Normal(line) => {
+                    if crate::clone::uri::parse_line(&mut list, &line, &mut err).is_err() {
+                        return None;
+                    }
+                }
+                pktline::ReadStatus::Flush => break,
+                _ => return None,
+            }
+        }
+        Some(list)
     }
 
     /// Upstream `transport_disconnect`: sends the final flush, waits for the child and
@@ -1547,13 +1685,36 @@ fn die_if_server_options(server_options: Option<&[Vec<u8>]>) -> Result<()> {
     Err(Error::fatal("server options require protocol version 2 or later"))
 }
 
-fn process_ref_v2(line: &[u8], hash: HashKind, refs: &mut Vec<RemoteRef>) -> Result<bool> {
+fn process_ref_v2(
+    line: &[u8],
+    hash: HashKind,
+    refs: &mut Vec<RemoteRef>,
+    unborn_head: &mut Option<Vec<u8>>,
+) -> Result<bool> {
     let sections: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
     if sections.len() < 2 {
         return Ok(false);
     }
     let mut at = 0;
     if sections[at] == b"unborn" {
+        at += 1;
+        if sections.get(at).copied() == Some(&b"HEAD"[..]) {
+            at += 1;
+            for argument in &sections[at..] {
+                if let Some(target) = argument.strip_prefix(b"symref-target:") {
+                    if check_refname_format(target, RefNameOptions::default()) {
+                        *unborn_head = Some(target.to_vec());
+                    } else {
+                        warning(&message([
+                            &"remote advertised invalid symref-target '" as _,
+                            &target as _,
+                            &"', ignoring" as _,
+                        ]));
+                    }
+                    break;
+                }
+            }
+        }
         return Ok(true);
     }
     let Some(oid) = Oid::from_hex(hash, sections[at]) else { return Ok(false) };
@@ -1651,10 +1812,11 @@ fn handshake_v2<R: Read + Write>(
     flush_to(reader)?;
 
     let mut refs = Vec::new();
+    let mut unborn_head = None;
     loop {
         match reader.read()? {
             pktline::ReadStatus::Normal(line) => {
-                if !process_ref_v2(&line, reader.hash, &mut refs)? {
+                if !process_ref_v2(&line, reader.hash, &mut refs, &mut unborn_head)? {
                     return Err(Error::fatal(message([
                         &"invalid ls-refs response: " as _,
                         &line as _,
@@ -1671,7 +1833,7 @@ fn handshake_v2<R: Read + Write>(
             _ => return Err(Error::fatal("expected response end packet after ref listing")),
         }
     }
-    Ok(RefsAdvertisement { hash: reader.hash, refs })
+    Ok(RefsAdvertisement { hash: reader.hash, refs, unborn_head })
 }
 
 fn handshake<R: Read + Write>(
@@ -1703,7 +1865,7 @@ fn handshake<R: Read + Write>(
             if let Some(caps) = &captured_caps {
                 annotate_symrefs(caps, &mut refs);
             }
-            Ok(RefsAdvertisement { hash, refs })
+            Ok(RefsAdvertisement { hash, refs, unborn_head: None })
         }
     }
 }
