@@ -665,6 +665,7 @@ pub fn run(
         Some(&options.upload_pack),
         server_options,
     )?;
+    transport.set_family(options.family);
     let advertisement = transport.get_remote_refs(&LsRefsOptions { ref_prefixes: prefixes })?;
     let remote_bundles = if options.bundle_uri.is_none() {
         transport.get_remote_bundle_uri()

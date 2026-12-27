@@ -160,7 +160,7 @@ impl Link {
             helper.write_line(b"stateless-rpc git-upload-pack")?;
             return Ok(Self::Http(Box::new(helper)));
         }
-        match connect::connect(environment, config, url, program, version)? {
+        match connect::connect(environment, config, url, program, version, 0)? {
             Connection::Local(service) => {
                 let server_version = server_version(&service.environment);
                 let server = LocalServer::new(service.repository, service.environment, server_version)?;
