@@ -1,9 +1,9 @@
-# implemented: add am annotate apply archive backfill bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-export fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep hash-object help hook http-backend index-pack init init-db last-modified log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed push range-diff read-tree rebase receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm scalar send-pack sh-i18n--envsubst shell shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version whatchanged worktree write-tree
-# not in a full run yet: add am annotate apply archive backfill bisect blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-export fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects fsmonitor--daemon gc grep help http-backend last-modified log ls-files ls-remote mailinfo maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune push range-diff read-tree rebase receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm scalar send-pack shell shortlog show show-branch show-ref sparse-checkout stage stash status submodule submodule--helper switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag whatchanged worktree
+# implemented: add am annotate apply archive backfill bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-export fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep hash-object help hook http-backend index-pack init init-db last-modified log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed pull push range-diff read-tree rebase receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm scalar send-pack sh-i18n--envsubst shell shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-pack verify-tag version whatchanged worktree write-tree
+# not in a full run yet: add am annotate apply archive backfill bisect blame branch bundle checkout checkout--worker cherry cherry-pick clean clone column commit commit-graph credential-store describe diff diff-files diff-index diff-pairs diff-tree fast-export fast-import fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects fsmonitor--daemon gc grep help http-backend last-modified log ls-files ls-remote mailinfo maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune pull push range-diff read-tree rebase receive-pack reflog refs remote remote-http remote-https repack replace repo rerere reset restore rev-list rev-parse revert rm scalar send-pack shell shortlog show show-branch show-ref sparse-checkout stage stash status submodule submodule--helper switch symbolic-ref tag update-ref update-server-info upload-archive upload-archive--writer upload-pack verify-tag whatchanged worktree
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
-t0012-help	158,161
+t0012-help	128,158,161
 t0020-crlf	27
 t0035-safe-bare-repository	2,4-7,9,11-14
 t0090-cache-tree	22
@@ -17,9 +17,9 @@ t1017-cat-file-remote-object-info	2-14,16-21,23-35
 t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
 t1050-large	4-12,15,18-19,25
-t1507-rev-parse-upstream	16,19,26-27
+t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
-t1517-outside-repo	314-315
+t1517-outside-repo	236-237,314-315
 t1600-index	18
 t1700-split-index	2-3,5-10,13-14,16-21,23-25,27-29
 t1701-racy-split-index	2-31
@@ -86,6 +86,7 @@ t5545-push-options	4
 t5547-push-quarantine	7-8
 t5551-http-fetch-smart	37-38,44-46,48-50,56-57
 t5558-clone-bundle-uri	1-2,4-8,10,12-32,34-40
+t5572-pull-submodule	44,46-48,53-55,59-66,69
 t5601-clone	6,21,50-54,57-66,110-111,113-117,119,121-123
 t5604-clone-reference	27-29,31,33,35
 t5605-clone-local	9-11,13-14,21,23
@@ -98,6 +99,7 @@ t5620-backfill	9-10
 t5700-protocol-v1	20,22-24
 t5702-protocol-v2	37-89
 t5703-upload-pack-ref-in-want	9,11,25,27
+t5802-connect-helper	2-5
 t6020-bundle-misc	14,17,19-23,33
 t6030-bisect-porcelain	70-71
 t6050-replace	37
