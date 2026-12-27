@@ -685,3 +685,10 @@ crates/xgit-cli/src/commands/rm.rs	git	builtin/rm.c	GPL-2.0-only
 crates/xgit-core/src/rm.rs	git	builtin/rm.c dir.c	GPL-2.0-only
 crates/xgit-core/src/rm/submodule.rs	git	submodule.c builtin/submodule--helper.c dir.c worktree.c	GPL-2.0-only
 crates/xgit-core/src/rm/tests.rs	original	-	GPL-2.0-only
+crates/xgit-core/src/am/mod.rs	git	builtin/am.c sequencer.c quote.c	GPL-2.0-only
+crates/xgit-core/src/am/state.rs	git	builtin/am.c sequencer.c quote.c	GPL-2.0-only
+crates/xgit-core/src/am/mail.rs	git	builtin/am.c builtin/mailsplit.c	GPL-2.0-only
+crates/xgit-core/src/am/git.rs	git	builtin/am.c merge-ort-wrappers.c	GPL-2.0-only
+crates/xgit-core/src/am/flow.rs	git	builtin/am.c	GPL-2.0-only
+crates/xgit-core/src/am/patch.rs	git	builtin/am.c mailinfo.c	GPL-2.0-only
+crates/xgit-cli/src/commands/am.rs	git	builtin/am.c	GPL-2.0-only
