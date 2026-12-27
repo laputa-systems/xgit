@@ -302,7 +302,7 @@ fn download_https_uri_to_file(ctx: &mut Context, file: &Path, uri: &[u8]) -> Res
     let mut process = ChildProcess::new(&child_environment, arguments);
     process.stdin = Stream::Pipe;
     process.stdout = Stream::Pipe;
-    process.stderr = Stream::Inherit;
+    process.stderr = Stream::Null;
     let notices = Notices::default();
     let mut running = match process.start(&notices) {
         Ok(running) => running,

@@ -191,7 +191,10 @@ pub fn read_bundle_header(path: &Path) -> Result<(Header, File)> {
 /// Whether `path` looks like a bundle. Reports why not unless `quiet`.
 pub fn is_bundle(path: &Path, quiet: bool) -> bool {
     let Ok(mut file) = File::open(path) else { return false };
-    let report = (!quiet).then(|| path.as_os_str().as_bytes().to_vec());
+    if quiet {
+        return read_header_fd(&mut file, None).is_ok();
+    }
+    let report = Some(path.as_os_str().as_bytes().to_vec());
     match read_header_fd(&mut file, report.as_deref()) {
         Ok(_) => true,
         Err(error) => {
