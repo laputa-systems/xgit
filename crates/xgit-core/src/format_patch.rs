@@ -29,6 +29,7 @@ use crate::oid::Oid;
 use crate::patch_id::{self, Scanner};
 use crate::pathspec::{self, Magic, ParseOptions, Pathspec};
 use crate::pretty::{self, CommitFormat, OwnedIdent, PrettyCommit};
+use crate::range_diff::{self, NoteArg, ShowOptions};
 use crate::refs::{Refs, Target};
 use crate::repository::Repository;
 use crate::revwalk::{self, RevCommit, Revision, BOUNDARY, UNINTERESTING};
@@ -790,6 +791,41 @@ fn diff_title(reroll_count: Option<&[u8]>, generic: &[u8], rerolled: &str) -> Ve
     generic.to_vec()
 }
 
+struct RangeDiffPlan {
+    range1: Vec<u8>,
+    range2: Vec<u8>,
+    creation_factor: i64,
+    notes: Vec<NoteArg>,
+    title: Vec<u8>,
+}
+
+fn render_range_diff(request: &Request<'_>, plan: &RangeDiffPlan) -> Result<Vec<u8>> {
+    let rd_request = range_diff::Request {
+        repository: request.repository,
+        environment: request.environment,
+        directory: request.directory,
+        refs: request.refs,
+        odb: request.odb,
+        names: request.names,
+        config: request.config,
+    };
+    let diff = range_diff::new_format_patch_diff(&rd_request)?;
+    let options = ShowOptions {
+        creation_factor: plan.creation_factor,
+        dual_color: true,
+        left_only: false,
+        right_only: false,
+        max_memory: range_diff::MAX_MEMORY_DEFAULT,
+        use_color: false,
+        diff,
+        notes: &plan.notes,
+        diff_merges: None,
+        paths: &[],
+        extra_revisions: &[],
+    };
+    range_diff::show_range_diff(&rd_request, &plan.range1, &plan.range2, &options)
+}
+
 fn build_extra_headers(cfg: &FormatConfig) -> Vec<u8> {
     let mut extra = Vec::new();
     for header in &cfg.extra_hdr {
@@ -1101,7 +1137,7 @@ struct State<'a> {
     creation_factor: Option<i64>,
     interdiff: Option<Vec<u8>>,
     range_diff: Option<Vec<u8>>,
-    range_diff_notes: Option<Vec<u8>>,
+    range_diff_notes: Option<Vec<Vec<u8>>>,
     max_count_given: bool,
 }
 
@@ -1470,11 +1506,22 @@ impl<'a> State<'a> {
             return Ok(true);
         }
         if arg == b"--range-diff-notes" {
-            self.range_diff_notes = Some(Vec::new());
+            *i += 1;
+            let Some(value) = args.get(*i).cloned() else {
+                return Err(Error::Failed {
+                    message: b"option `range-diff-notes' requires a value".to_vec(),
+                    status: 129,
+                });
+            };
+            self.range_diff_notes.get_or_insert_with(Vec::new).push(value);
             return Ok(true);
         }
         if let Some(value) = arg.strip_prefix(b"--range-diff-notes=") {
-            self.range_diff_notes = Some(value.to_vec());
+            self.range_diff_notes.get_or_insert_with(Vec::new).push(value.to_vec());
+            return Ok(true);
+        }
+        if arg == b"--no-range-diff-notes" {
+            self.range_diff_notes = Some(Vec::new());
             return Ok(true);
         }
         if let Some(value) = long_value(args, i, "creation-factor", arg)? {
@@ -1910,7 +1957,6 @@ impl<'a> State<'a> {
             range_diff_notes,
             max_count_given,
         } = self;
-        let _ = range_diff_notes;
         let _ = max_count_given;
 
         let suffix = cli_suffix.unwrap_or_else(|| cfg.suffix.clone());
@@ -2165,13 +2211,9 @@ impl<'a> State<'a> {
         } else {
             0
         };
-        if let Some(factor) = creation_factor
-            && range_diff.is_none()
-        {
-            let _ = factor;
+        if creation_factor.is_some() && range_diff.is_none() {
             return Err(Error::fatal("the option '--creation-factor' requires '--range-diff'"));
         }
-        let _default_creation_factor: i64 = 999;
         let list_oids: Vec<Oid> = commits.iter().map(|commit| commit.oid).collect();
         let mut idiff_old_tree: Option<Oid> = None;
         let mut idiff_new_tree: Option<Oid> = None;
@@ -2200,13 +2242,71 @@ impl<'a> State<'a> {
                 "Interdiff against v%d:",
             );
         }
-        if range_diff.is_some() {
+        let mut range_diff_plan: Option<RangeDiffPlan> = None;
+        if let Some(spec) = &range_diff {
             if !cover && original_total != 1 {
                 return Err(Error::fatal("--range-diff requires --cover-letter or single patch"));
             }
-            return Err(Error::Unsupported(
-                b"format-patch --range-diff needs the range-diff module".to_vec(),
-            ));
+            let rd_request = range_diff::Request {
+                repository: request.repository,
+                environment: request.environment,
+                directory: request.directory,
+                refs: request.refs,
+                odb: request.odb,
+                names: request.names,
+                config: request.config,
+            };
+            let factor = match creation_factor {
+                Some(value) if value >= 0 => value,
+                _ => 999,
+            };
+            let head = commits[0].oid;
+            let head_text = head.to_string();
+            let prev_is_range = range_diff::is_range_diff_range(&rd_request, spec)?;
+            let range1 = if prev_is_range {
+                spec.clone()
+            } else {
+                let mut range = head_text.clone().into_bytes();
+                range.extend_from_slice(b"..");
+                range.extend_from_slice(spec);
+                range
+            };
+            let range2 = if let Some(origin_oid) = origin {
+                let mut range = origin_oid.to_string().into_bytes();
+                range.extend_from_slice(b"..");
+                range.extend_from_slice(head_text.as_bytes());
+                range
+            } else if prev_is_range {
+                return Err(Error::fatal("failed to infer range-diff origin of current series"));
+            } else {
+                crate::notes::warning(&[
+                    b"using '".as_slice(),
+                    spec,
+                    b"' as range-diff origin of current series",
+                ]
+                .concat());
+                let mut range = spec.clone();
+                range.extend_from_slice(b"..");
+                range.extend_from_slice(head_text.as_bytes());
+                range
+            };
+            let notes: Vec<NoteArg> = match &range_diff_notes {
+                Some(refs) if refs.is_empty() => vec![NoteArg::NoNotes],
+                Some(refs) => refs.iter().map(|reference| NoteArg::Ref(reference.clone())).collect(),
+                None => range_diff::notes_args_from_display(cfg.show_notes, &cfg.notes),
+            };
+            let title = diff_title(
+                reroll_count.as_deref(),
+                b"Range-diff:",
+                "Range-diff against v%d:",
+            );
+            range_diff_plan = Some(RangeDiffPlan {
+                range1,
+                range2,
+                creation_factor: factor,
+                notes,
+                title,
+            });
         }
         let base_commit = get_base_commit(request, &cfg, &list_oids)?;
         let mut bases = BaseInfo {
@@ -2572,6 +2672,11 @@ impl<'a> State<'a> {
                     &mut cover_out,
                 )?;
             }
+            if let Some(plan) = &range_diff_plan {
+                cover_out.extend_from_slice(&plan.title);
+                cover_out.push(b'\n');
+                cover_out.extend_from_slice(&render_range_diff(request, plan)?);
+            }
             bases.print(&mut cover_out);
             print_signature(signature.as_deref(), &mut cover_out);
             if let Some(file) = cover_file.as_mut() {
@@ -2582,6 +2687,7 @@ impl<'a> State<'a> {
             }
             idiff_old_tree = None;
             idiff_new_tree = None;
+            range_diff_plan = None;
         }
 
         let count = commits.len();
@@ -2669,6 +2775,12 @@ impl<'a> State<'a> {
                         2,
                         &mut patch_out,
                     )?;
+                }
+                if let Some(plan) = &range_diff_plan {
+                    patch_out.push(b'\n');
+                    patch_out.extend_from_slice(&plan.title);
+                    patch_out.push(b'\n');
+                    patch_out.extend_from_slice(&render_range_diff(request, plan)?);
                 }
                 bases.print(&mut patch_out);
                 if let Some(boundary) = &mime_boundary {
