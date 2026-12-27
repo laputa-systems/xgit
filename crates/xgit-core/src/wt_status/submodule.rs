@@ -162,7 +162,7 @@ pub(crate) fn open_submodule(
     if fs::symlink_metadata(&dot_git).is_err() {
         return Ok(None);
     }
-    let repository = match Repository::discover(env, &directory)? {
+    let repository = match crate::submodule::discover_submodule(env, &directory)? {
         Discovery::Found(repository) => repository,
         Discovery::NotFound(error) => {
             if dot_git.is_dir() {

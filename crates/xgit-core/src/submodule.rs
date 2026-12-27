@@ -20,7 +20,7 @@ pub use gitdir::{
     check_name, connect_work_tree_and_git_dir, create_default_gitdir_config, gitdir_for_name,
     migrate_gitdir_configs, submodule_name_to_gitdir, submodule_path_config_enabled,
 };
-pub use gitmodules::{FetchRecurse, Gitmodules, Submodule, UpdateStrategy};
+pub use gitmodules::{is_module_active, FetchRecurse, Gitmodules, Submodule, UpdateStrategy};
 pub use init::{module_init, InitOptions};
 pub use status::{module_status, StatusOptions};
 pub use foreach::{module_foreach, ForeachOptions};
@@ -67,7 +67,7 @@ pub fn config_key(name: &[u8], variable: &[u8]) -> Vec<u8> {
     let mut key = b"submodule.".to_vec();
     key.extend_from_slice(name);
     key.push(b'.');
-    key.extend_from_slice(variable);
+    key.extend(variable.iter().map(|byte| byte.to_ascii_lowercase()));
     key
 }
 
@@ -410,15 +410,28 @@ pub fn submodule_env(environment: &Environment) -> Environment {
     env
 }
 
+/// Discovers the repository rooted at `directory` itself; discovery never climbs to the
+/// superproject above a submodule. Upstream `repo_init` on the submodule into `directory`.
+pub fn discover_submodule(environment: &Environment, directory: &Path) -> Result<Discovery> {
+    let mut env = environment.clone();
+    if let Some(parent) = directory.parent() {
+        env.set("GIT_CEILING_DIRECTORIES", parent.as_os_str());
+    }
+    Repository::discover(&env, directory)
+}
+
 /// Opens the repository of a submodule at `path` in the superproject's worktree.
 pub fn open_submodule_at(
     environment: &Environment,
     work_tree: &Path,
     path: &[u8],
 ) -> Result<Option<Repository>> {
+    if !is_submodule_populated(work_tree, path) {
+        return Ok(None);
+    }
     let directory = work_tree.join(OsStr::from_bytes(path));
     let env = submodule_env(environment);
-    match Repository::discover(&env, &directory)? {
+    match discover_submodule(&env, &directory)? {
         Discovery::Found(repository) => Ok(Some(repository)),
         Discovery::NotFound(_) => Ok(None),
     }
