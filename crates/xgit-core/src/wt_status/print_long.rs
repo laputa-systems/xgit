@@ -1114,7 +1114,19 @@ fn print_verbose(status: &mut Status<'_>, out: &mut Vec<u8>) -> Result<()> {
                 if entry.stage != crate::index::Stage::Merged || entry.skip_worktree || entry.mode.is_directory() {
                     continue;
                 }
-                if !status.pathspec.match_pathspec(&entry.path, 0, None, false).is_matched() {
+                let attrs = crate::pathspec::AttrLookup {
+                    attributes: &attributes,
+                    sources: crate::attributes::Sources {
+                        repository: Some(status.repository),
+                        odb: Some(status.odb),
+                        index: Some(&index),
+                    },
+                };
+                if !status
+                    .pathspec
+                    .match_pathspec_with_attrs(&entry.path, 0, None, false, Some(attrs))?
+                    .is_matched()
+                {
                     continue;
                 }
                 let meta = match worktree.lstat(&entry.path) {

@@ -5,8 +5,10 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use crate::attributes::{Attributes, Sources};
 use crate::diff::{self, FilePair, FileSpec, Options as DiffOptions};
 use crate::dir::{self, Dir, Flags};
+use crate::pathspec::{AttrLookup, Pathspec};
 
 use crate::index::{Entry, Index, Stage, Storage, Trust, Worktree, is_missing};
 use crate::object::ObjectKind;
@@ -26,16 +28,38 @@ struct TreeLeaf {
     oid: Oid,
 }
 
+fn attr_lookup<'a>(
+    repository: &'a crate::repository::Repository,
+    odb: &'a crate::odb::Odb,
+    index: &'a Index,
+    attributes: &'a Attributes,
+) -> AttrLookup<'a> {
+    AttrLookup {
+        attributes,
+        sources: Sources { repository: Some(repository), odb: Some(odb), index: Some(index) },
+    }
+}
+
+fn matched(pathspec: &Pathspec, path: &[u8], is_dir: bool, attrs: AttrLookup<'_>) -> Result<bool> {
+    Ok(pathspec.match_pathspec_with_attrs(path, 0, None, is_dir, Some(attrs))?.is_matched())
+}
+
 pub fn collect(status: &mut Status<'_>, index: &Index, worktree: &Worktree<'_>) -> Result<()> {
     status.run_fsmonitor_hook(index)?;
     let entries = expanded_entries(status, index)?;
     status.index = Some(index.clone());
     status.index_entries = entries.clone();
-    collect_changes_worktree(status, index, &entries, worktree)?;
+    let attributes = Attributes::load(
+        status.environment,
+        &status.repository.config,
+        status.repository.work_tree.as_deref(),
+        Some(status.repository.common_dir.as_path()),
+    )?;
+    collect_changes_worktree(status, index, &entries, worktree, &attributes)?;
     if status.is_initial {
-        collect_changes_initial(status, &entries)?;
+        collect_changes_initial(status, index, &entries, &attributes)?;
     } else {
-        collect_changes_index(status, &entries)?;
+        collect_changes_index(status, index, &entries, &attributes)?;
     }
     let region = crate::trace2::Region::new(
         "status",
@@ -43,7 +67,7 @@ pub fn collect(status: &mut Status<'_>, index: &Index, worktree: &Worktree<'_>) 
         Some(crate::trace2::RepositoryId::of(status.repository)),
     );
     crate::trace2::region_enter(&region);
-    let untracked_result = collect_untracked(status, index, worktree);
+    let untracked_result = collect_untracked(status, index, worktree, &attributes);
     crate::trace2::region_leave(&region);
     untracked_result?;
     let get_detached = status.branch.as_deref() == Some(b"HEAD");
@@ -262,13 +286,19 @@ fn apply_updated(status: &mut Status<'_>, pair: &FilePair, entries: &[Entry]) {
     }
 }
 
-fn collect_changes_index(status: &mut Status<'_>, entries: &[Entry]) -> Result<()> {
+fn collect_changes_index(
+    status: &mut Status<'_>,
+    index: &Index,
+    entries: &[Entry],
+    attributes: &Attributes,
+) -> Result<()> {
     let Some(oid) = status.oid_commit else { return Ok(()) };
     let Some(commit) = status.odb.commit(&oid)? else {
         return Err(Error::fatal(format!("Could not read {oid}")));
     };
     let leaves = tree_leaves(status, &commit.tree)?;
     let pathspec = status.pathspec.clone();
+    let attrs = attr_lookup(status.repository, status.odb, index, attributes);
     let mut pairs: Vec<FilePair> = Vec::new();
     let mut unmerged_paths: Vec<(Vec<u8>, Vec<Entry>)> = Vec::new();
     let mut li = 0usize;
@@ -301,14 +331,14 @@ fn collect_changes_index(status: &mut Status<'_>, entries: &[Entry]) -> Result<(
             (None, None) => break,
             (Some(leaf), None) => {
                 let path = leaf.path.clone();
-                if pathspec.match_pathspec(&path, 0, None, false).is_matched() {
+                if matched(&pathspec, &path, false, attrs)? {
                     pairs.push(pair_addremove(status, false, &path, leaf.mode, Some(leaf.oid)));
                 }
                 li += 1;
             }
             (None, Some((entry, slice))) => {
                 let path = entry.path.clone();
-                if pathspec.match_pathspec(&path, 0, None, false).is_matched() {
+                if matched(&pathspec, &path, false, attrs)? {
                     if slice.iter().any(|item| item.stage != Stage::Merged) {
                         unmerged_paths.push((path, slice.to_vec()));
                     } else {
@@ -320,14 +350,14 @@ fn collect_changes_index(status: &mut Status<'_>, entries: &[Entry]) -> Result<(
             (Some(leaf), Some((entry, slice))) => match leaf.path.cmp(&entry.path) {
                 std::cmp::Ordering::Less => {
                     let path = leaf.path.clone();
-                    if pathspec.match_pathspec(&path, 0, None, false).is_matched() {
+                    if matched(&pathspec, &path, false, attrs)? {
                         pairs.push(pair_addremove(status, false, &path, leaf.mode, Some(leaf.oid)));
                     }
                     li += 1;
                 }
                 std::cmp::Ordering::Greater => {
                     let path = entry.path.clone();
-                    if pathspec.match_pathspec(&path, 0, None, false).is_matched() {
+                    if matched(&pathspec, &path, false, attrs)? {
                         if slice.iter().any(|item| item.stage != Stage::Merged) {
                             unmerged_paths.push((path, slice.to_vec()));
                         } else {
@@ -338,7 +368,7 @@ fn collect_changes_index(status: &mut Status<'_>, entries: &[Entry]) -> Result<(
                 }
                 std::cmp::Ordering::Equal => {
                     let path = leaf.path.clone();
-                    if pathspec.match_pathspec(&path, 0, None, false).is_matched() {
+                    if matched(&pathspec, &path, false, attrs)? {
                         if slice.iter().any(|item| item.stage != Stage::Merged) {
                             unmerged_paths.push((path, slice.to_vec()));
                         } else if leaf.mode != entry.mode || leaf.oid != entry.oid {
@@ -376,10 +406,16 @@ fn collect_changes_index(status: &mut Status<'_>, entries: &[Entry]) -> Result<(
     Ok(())
 }
 
-fn collect_changes_initial(status: &mut Status<'_>, entries: &[Entry]) -> Result<()> {
+fn collect_changes_initial(
+    status: &mut Status<'_>,
+    index: &Index,
+    entries: &[Entry],
+    attributes: &Attributes,
+) -> Result<()> {
     let pathspec = status.pathspec.clone();
+    let attrs = attr_lookup(status.repository, status.odb, index, attributes);
     for entry in entries {
-        if !pathspec.match_pathspec(&entry.path, 0, None, false).is_matched() {
+        if !matched(&pathspec, &entry.path, false, attrs)? {
             continue;
         }
         if entry.intent_to_add {
@@ -429,8 +465,10 @@ fn collect_changes_worktree(
     index: &Index,
     entries: &[Entry],
     worktree: &Worktree<'_>,
+    attributes: &Attributes,
 ) -> Result<()> {
     let pathspec = status.pathspec.clone();
+    let attrs = attr_lookup(status.repository, status.odb, index, attributes);
     let arg_ignore = match status.ignore_submodule_arg.as_deref() {
         Some(value) => Some(submodule::parse_ignore(value)?),
         None => None,
@@ -439,7 +477,7 @@ fn collect_changes_worktree(
     let mut i = 0usize;
     while i < entries.len() {
         let entry = &entries[i];
-        if !pathspec.match_pathspec(&entry.path, 0, None, false).is_matched() {
+        if !matched(&pathspec, &entry.path, false, attrs)? {
             i += 1;
             continue;
         }
@@ -664,12 +702,18 @@ fn short_submodule_status(data: &ChangeData) -> u8 {
     }
 }
 
-fn collect_untracked(status: &mut Status<'_>, index: &Index, worktree: &Worktree<'_>) -> Result<()> {
+fn collect_untracked(
+    status: &mut Status<'_>,
+    index: &Index,
+    worktree: &Worktree<'_>,
+    attributes: &Attributes,
+) -> Result<()> {
     if status.show_untracked_files == super::ShowUntracked::No {
         return Ok(());
     }
     let start = std::time::Instant::now();
     let pathspec = status.pathspec.clone();
+    let attrs = attr_lookup(status.repository, status.odb, index, attributes);
     let mut normal_flags = Flags::default();
     if status.show_untracked_files != super::ShowUntracked::All {
         normal_flags.insert(Flags::SHOW_OTHER_DIRECTORIES);
@@ -698,13 +742,13 @@ fn collect_untracked(status: &mut Status<'_>, index: &Index, worktree: &Worktree
             let repo_id = crate::trace2::RepositoryId::of(status.repository);
             let region = crate::trace2::Region::new("dir", "read_directory", Some(repo_id));
             crate::trace2::region_enter(&region);
-            let filled = dir.fill_directory(&pathspec);
+            let filled = dir.fill_directory_with_attrs(&pathspec, Some(attrs));
             crate::trace2::data("read_directory", Some(repo_id), "path", b"");
             crate::trace2::data_integer("read_directory", Some(repo_id), "directories-visited", 1);
             crate::trace2::region_leave(&region);
             filled?;
         } else {
-            dir.fill_directory(&pathspec)?;
+            dir.fill_directory_with_attrs(&pathspec, Some(attrs))?;
         }
         for entry in dir.entries() {
             if dir::index_name_is_other(index, &entry.name)? {
