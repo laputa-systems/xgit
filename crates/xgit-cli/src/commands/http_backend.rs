@@ -21,7 +21,10 @@ fn stdin_file() -> Result<std::fs::File> {
 
 pub fn run(context: &mut Context<'_>, _arguments: &[OsString]) -> Result<u8> {
     let input = stdin_file()?;
-    let program = std::env::current_exe().ok();
+    // A dashed alias such as libexec/git-core/git-http-backend would dispatch back here by name.
+    let program = std::env::current_exe()
+        .ok()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe));
     let mut stderr = io::stderr().lock();
     xgit_core::http_backend::run_with_program(
         &context.environment,

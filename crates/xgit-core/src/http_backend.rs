@@ -145,7 +145,7 @@ pub(super) struct Settings {
 
 impl Settings {
     fn read(config: &Config, environment: &Environment) -> Result<Self> {
-        let mut max_request_buffer = config.size("http.maxrequestbuffer").ok().flatten().unwrap_or(10 * 1024 * 1024);
+        let mut max_request_buffer = config.size("http.maxrequestbuffer")?.unwrap_or(10 * 1024 * 1024);
         if let Some(text) = environment.get("GIT_HTTP_MAX_REQUEST_BUFFER") {
             let bytes = text.as_bytes();
             let parsed = if bytes.contains(&b'-') {
@@ -153,16 +153,16 @@ impl Settings {
             } else {
                 crate::config::parse_integer(bytes).filter(|value| *value >= 0)
             };
-            max_request_buffer = parsed.map(|value| value as u64).ok_or_else(|| {
-                Error::fatal("failed to parse GIT_HTTP_MAX_REQUEST_BUFFER")
-            })?;
+            max_request_buffer = parsed
+                .map(|value| value as u64)
+                .ok_or_else(|| Error::fatal("failed to parse GIT_HTTP_MAX_REQUEST_BUFFER"))?;
         }
         Ok(Self {
-            getanyfile: config.flag("http.getanyfile").ok().flatten().unwrap_or(true),
+            getanyfile: config.flag("http.getanyfile")?.unwrap_or(true),
             max_request_buffer,
-            uploadpack: config.flag("http.uploadpack").ok().flatten(),
-            receivepack: config.flag("http.receivepack").ok().flatten(),
-            uploadarchive: config.flag("http.uploadarchive").ok().flatten(),
+            uploadpack: config.flag("http.uploadpack")?,
+            receivepack: config.flag("http.receivepack")?,
+            uploadarchive: config.flag("http.uploadarchive")?,
         })
     }
 
@@ -357,11 +357,21 @@ pub(super) fn content_length(environment: &Environment) -> Result<i64> {
     })
 }
 
+/// `read` with the retries on `EINTR` that upstream `xread` makes.
+pub(super) fn read_some(input: &mut dyn Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match input.read(buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 /// Upstream `read_in_full`: reads up to `buffer.len()` bytes, stopping early at end of input.
 pub(super) fn read_in_full(input: &mut dyn Read, buffer: &mut [u8]) -> Result<usize> {
     let mut read = 0usize;
     while read < buffer.len() {
-        match input.read(&mut buffer[read..]) {
+        match read_some(input, &mut buffer[read..]) {
             Ok(0) => break,
             Ok(amount) => read += amount,
             Err(error) => return Err(Error::fatal(format!("error reading request body: {}", errno_text(&error)))),
@@ -377,7 +387,7 @@ fn read_request_eof(input: &mut dyn Read, max_request_buffer: u64) -> Result<Vec
     let mut length = 0usize;
     loop {
         while length < alloc {
-            let amount = match input.read(&mut buffer[length..alloc]) {
+            let amount = match read_some(input, &mut buffer[length..alloc]) {
                 Ok(amount) => amount,
                 Err(error) => return Err(Error::fatal(format!("error reading request body: {}", errno_text(&error)))),
             };
@@ -524,6 +534,7 @@ fn serve(
         ),
         Route::Alternates | Route::HttpAlternates => dumb::get_text_file(
             &repository,
+            environment,
             &settings,
             &arg,
             &mut headers,
@@ -536,6 +547,7 @@ fn serve(
         }
         Route::Loose => dumb::get_local_object(
             &repository,
+            environment,
             &settings,
             &arg,
             "application/x-git-loose-object",
@@ -546,6 +558,7 @@ fn serve(
         .map(|()| 0),
         Route::Pack => dumb::get_local_object(
             &repository,
+            environment,
             &settings,
             &arg,
             "application/x-git-packed-objects",
@@ -556,6 +569,7 @@ fn serve(
         .map(|()| 0),
         Route::Index => dumb::get_local_object(
             &repository,
+            environment,
             &settings,
             &arg,
             "application/x-git-packed-objects-toc",

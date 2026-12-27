@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
 use crate::commit_object::Headers as CommitHeaders;
@@ -85,7 +86,7 @@ fn parse_object(odb: &Odb, oid: &Oid) -> Result<Option<ParsedObject>> {
     }
 }
 
-fn deref_tag(odb: &Odb, start: ParsedObject) -> Result<Option<Oid>> {
+fn deref_tag(odb: &Odb, start: ParsedObject, warn_name: &[u8]) -> Result<Option<Oid>> {
     let mut current = start;
     let mut seen = HashSet::new();
     loop {
@@ -96,7 +97,16 @@ fn deref_tag(odb: &Odb, start: ParsedObject) -> Result<Option<Oid>> {
         match parse_object(odb, &target)? {
             Some(parsed) if parsed.kind == ObjectKind::Tag => current = parsed,
             Some(_) => return Ok(Some(target)),
-            None => return Ok(None),
+            None => {
+                if !odb.has_promisor_remote() {
+                    odb.notices().error(crate::error::message([
+                        &"missing object referenced by '" as _,
+                        &warn_name as _,
+                        &"'" as _,
+                    ]));
+                }
+                return Ok(None);
+            }
         }
     }
 }
@@ -131,7 +141,7 @@ pub(super) fn get_info_refs_dumb(
         let name = namespace.strip(&reference.name).to_vec();
         append_ref_line(&mut buffer, &reference.oid, &name, false);
         if object.kind == ObjectKind::Tag
-            && let Some(peeled) = deref_tag(&odb, object)?
+            && let Some(peeled) = deref_tag(&odb, object, &reference.name)?
         {
             append_ref_line(&mut buffer, &peeled, &name, true);
         }
@@ -208,26 +218,54 @@ fn cannot(action: &str, name: &[u8], error: &std::io::Error) -> Error {
     Error::Fatal(text)
 }
 
+/// Where `repo_git_path` resolves a request name: inside the object directory for `objects/...`,
+/// with the name shown as upstream prints it, relative to the repository.
+fn local_path(
+    repository: &Repository,
+    environment: &Environment,
+    name: &[u8],
+) -> Result<(PathBuf, Vec<u8>)> {
+    let Some(rest) = name
+        .strip_prefix(b"objects")
+        .filter(|rest| rest.is_empty() || rest[0] == b'/')
+    else {
+        return Ok((repository.common_dir.join(OsStr::from_bytes(name)), name.to_vec()));
+    };
+    let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+    let refs = Refs::open(repository)?;
+    let odb = open_odb(repository, environment, &refs)?;
+    let (objects, display) = odb.directory();
+    let display = display.as_os_str().as_bytes();
+    let display = display.strip_prefix(b"./").unwrap_or(display);
+    let mut shown = display.to_vec();
+    if !rest.is_empty() {
+        shown.push(b'/');
+        shown.extend_from_slice(rest);
+    }
+    Ok((objects.join(OsStr::from_bytes(rest)), shown))
+}
+
 fn send_local_file(
     repository: &Repository,
+    environment: &Environment,
     name: &[u8],
     content_type: &str,
     headers: &mut Headers,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> Result<()> {
-    let path = repository.common_dir.join(OsStr::from_bytes(name));
+    let (path, shown) = local_path(repository, environment, name)?;
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) => {
             let mut text = b"Cannot open '".to_vec();
-            text.extend_from_slice(name);
+            text.extend_from_slice(&shown);
             text.extend_from_slice(b"': ");
             text.extend_from_slice(errno_text(&error).as_bytes());
             return not_found(headers, out, err, &text);
         }
     };
-    let metadata = file.metadata().map_err(|error| cannot("Cannot stat", name, &error))?;
+    let metadata = file.metadata().map_err(|error| cannot("Cannot stat", &shown, &error))?;
     headers.integer("Content-Length", metadata.len());
     headers.string("Content-Type", content_type.as_bytes());
     let modified = metadata.modified().ok().map(|time| match time.duration_since(UNIX_EPOCH) {
@@ -241,7 +279,7 @@ fn send_local_file(
         let amount = match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(amount) => amount,
-            Err(error) => return Err(cannot("Cannot read", name, &error)),
+            Err(error) => return Err(cannot("Cannot read", &shown, &error)),
         };
         write_out(out, &buffer[..amount])?;
     }
@@ -250,6 +288,7 @@ fn send_local_file(
 
 pub(super) fn get_text_file(
     repository: &Repository,
+    environment: &Environment,
     settings: &Settings,
     name: &[u8],
     headers: &mut Headers,
@@ -260,11 +299,12 @@ pub(super) fn get_text_file(
         return Ok(());
     }
     headers.nocache();
-    send_local_file(repository, name, "text/plain", headers, out, err)
+    send_local_file(repository, environment, name, "text/plain", headers, out, err)
 }
 
 pub(super) fn get_local_object(
     repository: &Repository,
+    environment: &Environment,
     settings: &Settings,
     name: &[u8],
     content_type: &str,
@@ -276,5 +316,5 @@ pub(super) fn get_local_object(
         return Ok(());
     }
     headers.cache_forever()?;
-    send_local_file(repository, name, content_type, headers, out, err)
+    send_local_file(repository, environment, name, content_type, headers, out, err)
 }

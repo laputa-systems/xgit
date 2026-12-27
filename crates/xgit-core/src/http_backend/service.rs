@@ -19,7 +19,8 @@ use crate::url;
 use crate::{Error, Result};
 
 use super::{
-    Headers, Settings, content_length, forbidden, gzip, read_request, write_out, write_service_error,
+    Headers, Settings, content_length, forbidden, gzip, read_request, read_some, write_out,
+    write_service_error,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,7 +208,7 @@ pub(super) fn service_rpc(
         body.extend_from_slice(b"', but received '");
         body.extend_from_slice(actual);
         body.extend_from_slice(b"' instead.\n");
-        if body.len() > 1024 {
+        if body.len() >= 1024 {
             return Err(Error::fatal("protocol error: impossibly long line"));
         }
         headers.status(415, "Unsupported Media Type");
@@ -265,7 +266,7 @@ fn write_to_child(writer: &mut dyn std::io::Write, chunk: &[u8], program: &str) 
 fn feed_eof(input: &mut std::fs::File, writer: &mut dyn std::io::Write, program: &str) -> Result<()> {
     let mut buffer = [0u8; 8192];
     loop {
-        let amount = match input.read(&mut buffer) {
+        let amount = match read_some(input, &mut buffer) {
             Ok(0) => return Ok(()),
             Ok(amount) => amount,
             Err(error) => return Err(Error::fatal(format!("error reading request body: {}", errno_text(&error)))),
@@ -278,7 +279,7 @@ fn feed_fixed(input: &mut std::fs::File, writer: &mut dyn std::io::Write, mut re
     let mut buffer = [0u8; 8192];
     while remaining > 0 {
         let want = remaining.min(buffer.len() as u64) as usize;
-        let amount = match input.read(&mut buffer[..want]) {
+        let amount = match read_some(input, &mut buffer[..want]) {
             Ok(0) => break,
             Ok(amount) => amount,
             Err(error) => return Err(Error::fatal(format!("Reading request failed: {}", errno_text(&error)))),

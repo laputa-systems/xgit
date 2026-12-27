@@ -421,3 +421,53 @@ fn path_info_project_root_is_supported() {
     assert_eq!((status, err.as_slice()), (0, b"".as_slice()));
     assert!(out.starts_with(b"Content-Length: 0\r\n"));
 }
+
+#[test]
+fn invalid_http_config_is_a_fatal_cgi_error() {
+    let fixture = Fixture::new("bad-config");
+    fixture.set_config("\n[http]\n\tgetanyfile = maybe\n");
+    let mut vars = fixture.env("GET", "HEAD");
+    let (status, out, err) = fixture.run(&mut vars, b"", "bad-config");
+    assert_eq!(status, 0);
+    assert!(has(&out, b"Status: 500 Internal Server Error\r\n"));
+    assert_eq!(err, b"fatal: bad boolean config value 'maybe' for 'http.getanyfile'\n");
+}
+
+#[test]
+fn a_tag_to_a_missing_object_reports_the_ref() {
+    let fixture = Fixture::new("missing-tag");
+    let missing = Oid::from_hex(HashKind::Sha1, b"0123456789abcdef0123456789abcdef01234567").unwrap();
+    let tag_data = format!("object {missing}\ntype blob\ntag v1\ntagger A <a@b> 0 +0000\n\nmsg\n");
+    let tag = fixture.write_loose(ObjectKind::Tag, tag_data.as_bytes());
+    fs::write(fixture.repo.join("refs/tags/v1"), format!("{tag}\n")).unwrap();
+    let mut vars = fixture.env("GET", "info/refs");
+    let (status, out, err) = fixture.run(&mut vars, b"", "missing-tag");
+    assert_eq!(status, 0);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains(&format!("{tag}\trefs/tags/v1\n")));
+    assert_eq!(err, b"error: missing object referenced by 'refs/tags/v1'\n");
+}
+
+#[test]
+fn static_files_follow_git_object_directory() {
+    let fixture = Fixture::new("object-dir");
+    let objects = fixture.root.join("separate-objects");
+    let tail = "c".repeat(38);
+    let url = format!("objects/ab/{tail}");
+    fs::create_dir_all(objects.join("ab")).unwrap();
+    fs::write(objects.join("ab").join(&tail), b"loose").unwrap();
+    let mut vars = fixture.env("GET", &url);
+    let (_, out, err) = fixture.run(&mut vars, b"", "default-missing");
+    assert!(out.starts_with(b"Date: "), "{:?}", String::from_utf8_lossy(&out));
+    assert!(has(&out, b"Cache-Control: public, max-age=31536000\r\nStatus: 404 Not Found\r\n"));
+    assert!(
+        err.starts_with(format!("Cannot open 'objects/ab/{tail}': ").as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    vars.set("GIT_OBJECT_DIRECTORY", &objects);
+    let (_, out, err) = fixture.run(&mut vars, b"", "override");
+    assert_eq!(err, b"");
+    assert!(has(&out, b"Content-Length: 5\r\n"));
+    assert!(out.ends_with(b"\r\n\r\nloose"));
+}
