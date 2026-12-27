@@ -1,7 +1,7 @@
 //! Choosing and writing the pack stream of an upload-pack request. Ported from the pack
 //! generation path of upstream `upload-pack.c` and `builtin/pack-objects.c`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::thread;
 
 use crate::environment::Environment;
+use crate::error::message;
 use crate::list_objects::{self, FilterOptions, TraversalSink};
 use crate::object::ObjectKind;
 use crate::odb::{Notices, ReadError};
@@ -208,8 +209,71 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>> {
     writer.finish().map_err(|error| Error::fatal(format!("deflate failed: {error}")))
 }
 
-fn build_pack(service: &Service, data: &UploadData) -> Result<Vec<u8>> {
-    let entries = select_objects(service, data)?;
+struct BuiltPack {
+    pack: Vec<u8>,
+    exclusion_lines: Vec<Vec<u8>>,
+}
+
+fn configured_exclusions(service: &Service, uri_protocols: &[Vec<u8>]) -> Result<HashMap<Oid, Vec<u8>>> {
+    let hash = service.hash;
+    let hex_len = hash.hex_len();
+    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut active: HashMap<Oid, Vec<u8>> = HashMap::new();
+    for raw in &service.policy.blob_packfile_uris {
+        let Some(value) = raw else {
+            return Err(Error::failed(message([
+                &"missing value for 'uploadpack.blobpackfileuri'" as _,
+            ])));
+        };
+        let valid = value.get(hex_len) == Some(&b' ')
+            && value.get(2 * hex_len + 1) == Some(&b' ')
+            && Oid::from_hex(hash, &value[..hex_len]).is_some()
+            && Oid::from_hex(hash, &value[hex_len + 1..2 * hex_len + 1]).is_some();
+        if !valid {
+            return Err(Error::fatal(crate::error::message([
+                &"value of uploadpack.blobpackfileuri must be of the form '<object-hash> <pack-hash> <uri>' (got '" as _,
+                value as _,
+                &"')" as _,
+            ])));
+        }
+        let oid = Oid::from_hex(hash, &value[..hex_len]).ok_or_else(|| Error::fatal("invalid object id"))?;
+        if !seen.insert(oid) {
+            return Err(Error::fatal(crate::error::message([
+                &"object already configured in another uploadpack.blobpackfileuri (got '" as _,
+                value as _,
+                &"')" as _,
+            ])));
+        }
+        let uri = &value[2 * hex_len + 2..];
+        if uri_protocols.iter().any(|protocol| {
+            uri.strip_prefix(protocol.as_slice()).is_some_and(|rest| rest.first() == Some(&b':'))
+        }) {
+            let mut line = value[hex_len + 1..2 * hex_len + 1].to_vec();
+            line.push(b' ');
+            line.extend_from_slice(uri);
+            active.insert(oid, line);
+        }
+    }
+    Ok(active)
+}
+
+fn build_pack(service: &Service, data: &UploadData) -> Result<BuiltPack> {
+    let mut entries = select_objects(service, data)?;
+    let exclusions = if data.uri_protocols.is_empty() {
+        HashMap::new()
+    } else {
+        configured_exclusions(service, &data.uri_protocols)?
+    };
+    let mut exclusion_lines = Vec::new();
+    if !exclusions.is_empty() {
+        entries.retain(|oid| match exclusions.get(oid) {
+            Some(line) => {
+                exclusion_lines.push(line.clone());
+                false
+            }
+            None => true,
+        });
+    }
     let mut pack = Vec::new();
     pack.extend_from_slice(b"PACK");
     pack.extend_from_slice(&2u32.to_be_bytes());
@@ -233,7 +297,7 @@ fn build_pack(service: &Service, data: &UploadData) -> Result<Vec<u8>> {
         .finish()
         .map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))?;
     pack.extend_from_slice(checksum.as_raw());
-    Ok(pack)
+    Ok(BuiltPack { pack, exclusion_lines })
 }
 
 fn report_pack_failure(
@@ -296,51 +360,73 @@ fn expanded_filter_spec(filter: &FilterOptions) -> Vec<u8> {
     }
 }
 
-fn hook_arguments(hook: &[u8], data: &UploadData) -> Vec<OsString> {
-    let mut arguments = vec![OsString::from_vec(hook.to_vec()), OsString::from("git")];
-    if data.shallow_nr > 0 && !data.registered_shallows.is_empty() {
+pub(crate) struct HookSpec<'a> {
+    pub environment: &'a Environment,
+    pub git_dir: &'a std::path::Path,
+    pub hook: &'a [u8],
+    pub shallow: bool,
+    pub shallow_boundary: &'a BTreeSet<Oid>,
+    pub thin: bool,
+    pub ofs_delta: bool,
+    pub include_tag: bool,
+    pub no_progress: bool,
+    pub filter_spec: Option<&'a [u8]>,
+    pub uri_protocols: &'a [Vec<u8>],
+    pub wants: &'a [Oid],
+    pub haves: &'a [Oid],
+    pub extra_edges: &'a [Oid],
+}
+
+fn hook_arguments(spec: &HookSpec<'_>) -> Vec<OsString> {
+    let mut arguments = vec![OsString::from_vec(spec.hook.to_vec()), OsString::from("git")];
+    if spec.shallow && !spec.shallow_boundary.is_empty() {
         arguments.push(OsString::from("--shallow-file"));
         arguments.push(OsString::new());
     }
     for argument in ["pack-objects", "--revs", "--stdout"] {
         arguments.push(OsString::from(argument));
     }
-    if data.use_thin_pack {
+    if spec.thin {
         arguments.push(OsString::from("--thin"));
     }
-    if data.shallow_nr > 0 {
+    if spec.shallow {
         arguments.push(OsString::from("--shallow"));
     }
-    if data.use_ofs_delta {
+    if spec.ofs_delta {
         arguments.push(OsString::from("--delta-base-offset"));
     }
-    if data.use_include_tag {
+    if spec.include_tag {
         arguments.push(OsString::from("--include-tag"));
     }
-    arguments.push(OsString::from(if data.no_progress { "--quiet" } else { "--progress" }));
-    if let Some(filter) = &data.filter {
+    for protocol in spec.uri_protocols {
+        let mut argument = b"--uri-protocol=".to_vec();
+        argument.extend_from_slice(protocol);
+        arguments.push(OsString::from_vec(argument));
+    }
+    arguments.push(OsString::from(if spec.no_progress { "--quiet" } else { "--progress" }));
+    if let Some(filter) = spec.filter_spec {
         let mut argument = b"--filter=".to_vec();
-        argument.extend_from_slice(&expanded_filter_spec(filter));
+        argument.extend_from_slice(filter);
         arguments.push(OsString::from_vec(argument));
     }
     arguments
 }
 
-fn hook_revision_input(data: &UploadData) -> Vec<u8> {
+fn hook_revision_input(spec: &HookSpec<'_>) -> Vec<u8> {
     let mut input = Vec::new();
-    if data.shallow_nr > 0 {
-        for oid in &data.registered_shallows {
+    if spec.shallow {
+        for oid in spec.shallow_boundary {
             input.extend_from_slice(format!("--shallow {oid}\n").as_bytes());
         }
     }
-    for oid in &data.want_obj {
+    for oid in spec.wants {
         input.extend_from_slice(format!("{oid}\n").as_bytes());
     }
     input.extend_from_slice(b"--not\n");
-    for oid in &data.have_obj {
+    for oid in spec.haves {
         input.extend_from_slice(format!("{oid}\n").as_bytes());
     }
-    for oid in &data.extra_edge {
+    for oid in spec.extra_edges {
         input.extend_from_slice(format!("{oid}\n").as_bytes());
     }
     input.push(b'\n');
@@ -360,15 +446,11 @@ fn send_hook_progress(out: &mut dyn std::io::Write, use_sideband: usize, progres
     }
 }
 
-fn create_hook_pack(service: &Service, data: &UploadData, out: &mut dyn std::io::Write) -> Result<()> {
-    let use_sideband = data.use_sideband;
-    let Some(hook) = service.policy.pack_objects_hook.as_deref() else {
-        return Err(Error::fatal("uploadpack.packObjectsHook is not configured"));
-    };
-    let arguments = hook_arguments(hook, data);
-    let mut process = ChildProcess::new(&service.environment, arguments);
+pub(crate) fn create_hook_pack_spec(spec: &HookSpec<'_>, use_sideband: usize, out: &mut dyn std::io::Write) -> Result<()> {
+    let arguments = hook_arguments(spec);
+    let mut process = ChildProcess::new(spec.environment, arguments);
     process.shell = true;
-    process.directory = Some(&service.repository.git_dir);
+    process.directory = Some(spec.git_dir);
     process.stdin = Stream::Pipe;
     process.stdout = Stream::Pipe;
     process.stderr = Stream::Pipe;
@@ -379,7 +461,7 @@ fn create_hook_pack(service: &Service, data: &UploadData, out: &mut dyn std::io:
         let _ = notices.write_to(&mut io::stderr().lock());
         Error::fatal("git upload-pack: unable to generate pack")
     })?;
-    let input = hook_revision_input(data);
+    let input = hook_revision_input(spec);
     let mut stdin = running.stdin.take();
     let mut stdout = running.stdout.take();
     let mut stderr = running.stderr.take();
@@ -434,7 +516,26 @@ fn create_hook_pack(service: &Service, data: &UploadData, out: &mut dyn std::io:
     feed.map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))?;
     send_hook_progress(out, use_sideband, &progress)?;
     if use_sideband != 0 {
-        super::sideband(out, 1, &pack, use_sideband)?;
+        let start = if spec.uri_protocols.is_empty() {
+            0
+        } else {
+            pack.windows(4).position(|window| window == b"PACK").unwrap_or(pack.len())
+        };
+        if !spec.uri_protocols.is_empty() {
+            let prefix = &pack[..start];
+            let lines: Vec<&[u8]> = prefix.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).collect();
+            if !lines.is_empty() {
+                super::sideband(out, 1, b"packfile-uris\n", use_sideband)?;
+                for line in lines {
+                    let mut with_newline = line.to_vec();
+                    with_newline.push(b'\n');
+                    super::sideband(out, 1, &with_newline, use_sideband)?;
+                }
+                super::delim(out)?;
+            }
+            super::sideband(out, 1, b"packfile\n", use_sideband)?;
+        }
+        super::sideband(out, 1, &pack[start..], use_sideband)?;
         super::flush(out)?;
     } else {
         out.write_all(&pack).map_err(|error| {
@@ -448,12 +549,36 @@ fn create_hook_pack(service: &Service, data: &UploadData, out: &mut dyn std::io:
     Ok(())
 }
 
+fn create_hook_pack(service: &Service, data: &UploadData, out: &mut dyn std::io::Write) -> Result<()> {
+    let Some(hook) = service.policy.pack_objects_hook.as_deref() else {
+        return Err(Error::fatal("uploadpack.packObjectsHook is not configured"));
+    };
+    let filter_spec = data.filter.as_ref().map(expanded_filter_spec);
+    let spec = HookSpec {
+        environment: &service.environment,
+        git_dir: &service.repository.git_dir,
+        hook,
+        shallow: data.shallow_nr > 0,
+        shallow_boundary: &data.registered_shallows,
+        thin: data.use_thin_pack,
+        ofs_delta: data.use_ofs_delta,
+        include_tag: data.use_include_tag,
+        no_progress: data.no_progress,
+        filter_spec: filter_spec.as_deref(),
+        uri_protocols: &data.uri_protocols,
+        wants: &data.want_obj,
+        haves: &data.have_obj,
+        extra_edges: &data.extra_edge,
+    };
+    create_hook_pack_spec(&spec, data.use_sideband, out)
+}
+
 pub(crate) fn create_pack_file(service: &Service, data: &UploadData, out: &mut dyn std::io::Write) -> Result<()> {
     if service.policy.pack_objects_hook.is_some() {
         return create_hook_pack(service, data, out);
     }
     let use_sideband = data.use_sideband;
-    let pack = match build_pack(service, data) {
+    let built = match build_pack(service, data) {
         Ok(pack) => pack,
         Err(error @ (Error::Fatal(_) | Error::Failed { .. })) => {
             return report_pack_failure(out, use_sideband, &error);
@@ -461,10 +586,22 @@ pub(crate) fn create_pack_file(service: &Service, data: &UploadData, out: &mut d
         Err(error) => return Err(error),
     };
     if use_sideband != 0 {
-        super::sideband(out, 1, &pack, use_sideband)?;
+        if !data.uri_protocols.is_empty() {
+            if !built.exclusion_lines.is_empty() {
+                super::sideband(out, 1, b"packfile-uris\n", use_sideband)?;
+                for line in &built.exclusion_lines {
+                    let mut with_newline = line.clone();
+                    with_newline.push(b'\n');
+                    super::sideband(out, 1, &with_newline, use_sideband)?;
+                }
+                super::delim(out)?;
+            }
+            super::sideband(out, 1, b"packfile\n", use_sideband)?;
+        }
+        super::sideband(out, 1, &built.pack, use_sideband)?;
         super::flush(out)?;
     } else {
-        out.write_all(&pack).map_err(|error| {
+        out.write_all(&built.pack).map_err(|error| {
             if error.kind() == std::io::ErrorKind::BrokenPipe {
                 Error::ClosedOutput
             } else {

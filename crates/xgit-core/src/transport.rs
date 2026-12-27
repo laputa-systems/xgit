@@ -361,7 +361,7 @@ fn add_url_alias(remote: &mut Remote, url: &[u8], rewrites: &[Rewrite], push_rew
 
 fn parse_transport_option(remote: &mut Remote, value: Option<&[u8]>, key: &str) -> Result<()> {
     let Some(value) = value else {
-        return Err(Error::fatal(message([&"missing value for '" as _, &key as _])));
+        return Err(Error::failed(message([&"missing value for '" as _, &key as _, &"'" as _])));
     };
     if value.is_empty() {
         remote.server_options.clear();
@@ -667,6 +667,7 @@ pub struct RemoteRef {
 pub struct RefsAdvertisement {
     pub hash: HashKind,
     pub refs: Vec<RemoteRef>,
+    pub unborn_head: Option<Vec<u8>>,
 }
 
 fn hide_rules(config: &Config) -> Result<Vec<Vec<u8>>> {
@@ -949,7 +950,7 @@ fn local_refs(
             }
         }
     }
-    let advertisement = RefsAdvertisement { hash: repository.format.hash, refs: advertised };
+    let advertisement = RefsAdvertisement { hash: repository.format.hash, refs: advertised, unborn_head: None };
     if version == ProtocolVersion::V2 {
         trace_local_v2_refs(&advertisement);
     }
@@ -1207,7 +1208,7 @@ impl Transport {
                 refs[index].oid = found.oid;
             }
         }
-        let advertisement = RefsAdvertisement { hash, refs };
+        let advertisement = RefsAdvertisement { hash, refs, unborn_head: None };
         replace_http_session(Some(HttpSession {
             url: self.url.clone(),
             helper,
@@ -1547,13 +1548,36 @@ fn die_if_server_options(server_options: Option<&[Vec<u8>]>) -> Result<()> {
     Err(Error::fatal("server options require protocol version 2 or later"))
 }
 
-fn process_ref_v2(line: &[u8], hash: HashKind, refs: &mut Vec<RemoteRef>) -> Result<bool> {
+fn process_ref_v2(
+    line: &[u8],
+    hash: HashKind,
+    refs: &mut Vec<RemoteRef>,
+    unborn_head: &mut Option<Vec<u8>>,
+) -> Result<bool> {
     let sections: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
     if sections.len() < 2 {
         return Ok(false);
     }
     let mut at = 0;
     if sections[at] == b"unborn" {
+        at += 1;
+        if sections.get(at).copied() == Some(&b"HEAD"[..]) {
+            at += 1;
+            for argument in &sections[at..] {
+                if let Some(target) = argument.strip_prefix(b"symref-target:") {
+                    if check_refname_format(target, RefNameOptions::default()) {
+                        *unborn_head = Some(target.to_vec());
+                    } else {
+                        warning(&message([
+                            &"remote advertised invalid symref-target '" as _,
+                            &target as _,
+                            &"', ignoring" as _,
+                        ]));
+                    }
+                    break;
+                }
+            }
+        }
         return Ok(true);
     }
     let Some(oid) = Oid::from_hex(hash, sections[at]) else { return Ok(false) };
@@ -1651,10 +1675,11 @@ fn handshake_v2<R: Read + Write>(
     flush_to(reader)?;
 
     let mut refs = Vec::new();
+    let mut unborn_head = None;
     loop {
         match reader.read()? {
             pktline::ReadStatus::Normal(line) => {
-                if !process_ref_v2(&line, reader.hash, &mut refs)? {
+                if !process_ref_v2(&line, reader.hash, &mut refs, &mut unborn_head)? {
                     return Err(Error::fatal(message([
                         &"invalid ls-refs response: " as _,
                         &line as _,
@@ -1671,7 +1696,7 @@ fn handshake_v2<R: Read + Write>(
             _ => return Err(Error::fatal("expected response end packet after ref listing")),
         }
     }
-    Ok(RefsAdvertisement { hash: reader.hash, refs })
+    Ok(RefsAdvertisement { hash: reader.hash, refs, unborn_head })
 }
 
 fn handshake<R: Read + Write>(
@@ -1703,7 +1728,7 @@ fn handshake<R: Read + Write>(
             if let Some(caps) = &captured_caps {
                 annotate_symrefs(caps, &mut refs);
             }
-            Ok(RefsAdvertisement { hash, refs })
+            Ok(RefsAdvertisement { hash, refs, unborn_head: None })
         }
     }
 }
