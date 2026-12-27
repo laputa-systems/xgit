@@ -440,4 +440,34 @@ impl Run<'_> {
     pub(super) fn scan_packs(&mut self, full: bool) -> crate::Result<bool> {
         scan_packs(self, full)
     }
+
+    pub(super) fn verify_midx(&mut self, full: bool) -> crate::Result<bool> {
+        if !self.repository.config.flag("core.multipackindex")?.unwrap_or(true) {
+            return Ok(false);
+        }
+        let progress = self
+            .flags
+            .show_progress
+            .unwrap_or_else(|| std::io::IsTerminal::is_terminal(&std::io::stderr()));
+        let directories = object_directories(self);
+        let hash = self.odb.hash();
+        let mut errors = false;
+        for (index, (actual, display)) in directories.into_iter().enumerate() {
+            if index > 0 && !full {
+                break;
+            }
+            let context = crate::midx::Context {
+                repository: self.repository,
+                environment: self.environment,
+                directory: self.directory,
+                hash,
+                objects_dir: actual,
+                notices: &self.notices,
+            };
+            if crate::midx::verify_at(&context, &display, progress, &mut self.stderr)? != 0 {
+                errors = true;
+            }
+        }
+        Ok(errors)
+    }
 }

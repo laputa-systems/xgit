@@ -7,7 +7,7 @@ use crate::packidx::PackIndex;
 use crate::progress::Progress;
 use crate::Result;
 
-use super::file::{Layer, MultiPackIndex, load_multi_pack_index};
+use super::file::{Layer, MultiPackIndex};
 use super::{Context, midx_filename};
 
 fn report(ctx: &Context<'_>, text: String, failed: &mut bool) {
@@ -53,7 +53,23 @@ fn ensure_pack(ctx: &Context<'_>, midx: &MultiPackIndex, global: u32) -> bool {
 }
 
 pub fn verify(ctx: &Context<'_>, progress_enabled: bool, stderr: &mut dyn Write) -> Result<u8> {
-    let loaded = load_multi_pack_index(&ctx.objects_dir, ctx.hash, ctx.notices)?;
+    let display = ctx.objects_dir.clone();
+    verify_at(ctx, &display, progress_enabled, stderr)
+}
+
+/// Verifies the index, naming files relative to `display_dir` in diagnostics.
+pub fn verify_at(
+    ctx: &Context<'_>,
+    display_dir: &std::path::Path,
+    progress_enabled: bool,
+    stderr: &mut dyn Write,
+) -> Result<u8> {
+    let loaded = super::file::load_multi_pack_index_at(
+        &ctx.objects_dir,
+        display_dir,
+        ctx.hash,
+        ctx.notices,
+    )?;
     let Some(midx) = loaded else {
         if midx_filename(&ctx.objects_dir).exists() {
             ctx.notices.error("multi-pack-index file exists, but failed to parse");

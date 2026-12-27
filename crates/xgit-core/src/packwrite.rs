@@ -383,8 +383,8 @@ pub fn run(
     out: Output<'_>,
     stderr: &mut dyn Write,
 ) -> Result<u8> {
-    if options.delta_islands {
-        return Err(Error::unsupported("--delta-islands"));
+    if options.delta_islands && repository.config.get_all("pack.island").next().is_some() {
+        return Err(Error::unsupported("--delta-islands with pack.island"));
     }
     if !options.uri_protocols.is_empty() {
         return Err(Error::unsupported("--uri-protocol"));

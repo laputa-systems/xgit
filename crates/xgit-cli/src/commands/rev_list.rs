@@ -13,6 +13,7 @@ use xgit_core::date::{self, DateMode, DateModeType};
 use xgit_core::environment::Environment;
 use xgit_core::gpg::{self, SignatureCheck, TrustLevel};
 use xgit_core::list_objects::{self, TraversalSink};
+use xgit_core::midx::RevindexState;
 use xgit_core::object::ObjectKind;
 use xgit_core::odb::{Notices, Odb, ReadError};
 use xgit_core::oid::Oid;
@@ -1972,7 +1973,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         && revision.options().max_count < 0
         && !has_paths
         && bitmap_filter_compatible(revision.options().filter.as_ref())
-        && has_bitmap_index(&odb);
+        && bitmap_index_usable(&odb, &repository.config)?;
 
     revision.prepare()?;
     if options.filter_provided_objects {
@@ -2231,19 +2232,49 @@ fn bitmap_filter_compatible(filter: Option<&xgit_core::list_objects::FilterOptio
     compatible(filter)
 }
 
-fn has_bitmap_index(odb: &Odb) -> bool {
+fn bitmap_index_usable(odb: &Odb, config: &Config) -> Result<bool> {
+    let mut pack_bitmap = false;
+    let mut midx_bitmap = false;
     let mut dirs = vec![odb.directory().0.to_path_buf()];
     dirs.extend(odb.alternates());
     for objects in dirs {
         let pack = objects.join("pack");
         let Ok(entries) = std::fs::read_dir(&pack) else { continue };
         for entry in entries.flatten() {
-            if entry.file_name().as_encoded_bytes().ends_with(b".bitmap") {
-                return true;
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if !bytes.ends_with(b".bitmap") {
+                continue;
+            }
+            if bytes.starts_with(b"multi-pack-index-") {
+                midx_bitmap = true;
+            } else {
+                pack_bitmap = true;
             }
         }
     }
-    false
+    if pack_bitmap {
+        return Ok(true);
+    }
+    if !midx_bitmap {
+        return Ok(false);
+    }
+    if !config.flag("core.multipackindex")?.unwrap_or(true) {
+        return Ok(false);
+    }
+    match odb.midx_revindex_state() {
+        Some(RevindexState::Usable) => Ok(true),
+        Some(RevindexState::WrongSize) => {
+            odb.notices().error("multi-pack-index reverse-index chunk is the wrong size");
+            odb.notices().warning("multi-pack bitmap is missing required reverse index");
+            Ok(false)
+        }
+        Some(RevindexState::Missing) => {
+            odb.notices().warning("multi-pack bitmap is missing required reverse index");
+            Ok(false)
+        }
+        None => Ok(false),
+    }
 }
 
 fn split_stdin_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
