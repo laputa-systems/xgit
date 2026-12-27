@@ -526,7 +526,7 @@ fn get_stat_data(
     let mut oid = entry.oid;
     let mut mode = entry.mode;
     let mut dirty_submodule = 0u8;
-    if !cached && !entry.uptodate {
+    if !cached && !entry.uptodate && !entry.fsmonitor_valid {
         let Some(worktree) = worktree else { return Ok(None) };
         let meta = match check_removed(worktree, entry)? {
             Removed::Present(meta) => meta,
@@ -968,7 +968,7 @@ pub fn run_diff_files(
             }
             continue;
         }
-        let (changed, newmode, dirty_submodule) = if entry.assume_valid {
+        let (changed, newmode, dirty_submodule) = if entry.assume_valid || entry.fsmonitor_valid {
             (false, entry.mode, 0u8)
         } else {
             match check_removed(&worktree, entry)? {

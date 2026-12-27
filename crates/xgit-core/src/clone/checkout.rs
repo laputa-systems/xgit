@@ -22,7 +22,6 @@ pub struct CheckoutOptions<'a> {
     pub verbosity: i32,
     pub no_checkout: bool,
     pub recurse_submodules: &'a [Vec<u8>],
-    pub sparse: bool,
 }
 
 pub fn checkout(
@@ -33,9 +32,6 @@ pub fn checkout(
 ) -> Result<u8> {
     if options.no_checkout {
         return Ok(0);
-    }
-    if options.sparse {
-        return Err(Error::unsupported("--sparse"));
     }
     let refs = Refs::open(repository)?;
     let resolution = refs.resolve(b"HEAD")?;

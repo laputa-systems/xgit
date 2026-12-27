@@ -215,7 +215,7 @@ fn run_hook(
 }
 
 fn split_paths(rest: &[u8]) -> (bool, Vec<Vec<u8>>) {
-    if rest.first() == Some(&b'/') && (rest.len() == 1 || rest[1] == 0) {
+    if rest.first() == Some(&b'/') {
         return (true, Vec::new());
     }
     let paths = rest
@@ -297,9 +297,14 @@ fn invalidate_entry(index: &mut Index, at: usize) -> bool {
     true
 }
 
-fn invalidate_untracked(index: &mut Index, path: &[u8], hash_len: usize) {
+fn invalidate_untracked(
+    index: &mut Index,
+    path: &[u8],
+    hash_len: usize,
+    settings: &crate::index::Settings,
+) {
     let trimmed = path.strip_suffix(b"/").unwrap_or(path);
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !crate::index::verify_path(trimmed, 0, settings) {
         return;
     }
     let Some(data) = index.extension(*b"UNTR") else { return };
@@ -334,13 +339,14 @@ fn invalidate_reported(
     pos: i32,
     ignore_case: bool,
     hash_len: usize,
+    settings: &crate::index::Settings,
 ) -> usize {
     if name.is_empty() {
         return 0;
     }
     let pos_text = pos.to_string();
     trace_parts(&[b"fsmonitor_refresh_callback '", name, b"' (pos ", pos_text.as_bytes(), b")"]);
-    invalidate_untracked(index, name, hash_len);
+    invalidate_untracked(index, name, hash_len, settings);
     let mut nr = if name.ends_with(b"/") {
         handle_trailing_slash(index, name, pos)
     } else {
@@ -368,7 +374,7 @@ fn invalidate_reported(
                 &canonical,
                 b"'",
             ]);
-            invalidate_untracked(index, &canonical, hash_len);
+            invalidate_untracked(index, &canonical, hash_len, settings);
             invalidate_entry(index, at);
             nr = 1;
         } else if let Some(canonical) = find_icase_directory(index, name) {
@@ -379,7 +385,7 @@ fn invalidate_reported(
                 &canonical,
                 b"'",
             ]);
-            invalidate_untracked(index, &canonical, hash_len);
+            invalidate_untracked(index, &canonical, hash_len, settings);
             let dir = [canonical.as_slice(), b"/"].concat();
             let dir_pos = index_name_pos(index, &dir);
             nr = handle_trailing_slash(index, &dir, dir_pos);
@@ -425,6 +431,7 @@ pub fn refresh_index(
     let token_before = index.fsmonitor_token().map(<[u8]>::to_vec);
     let valid_before: Vec<bool> = index.entries().iter().map(|entry| entry.fsmonitor_valid).collect();
     let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+    let settings = crate::index::Settings::from_config(&repository.config)?;
     let hash_len = repository.format.hash.raw_len();
 
     match &mode {
@@ -458,7 +465,17 @@ pub fn refresh_index(
                 _ => None,
             };
             let answer = query_hook(repository, environment, odb, path, version, &sent);
-            apply_query(index, answer, token, token_before, Some("fsm_hook"), ignore_case, hash_len, added);
+            apply_query(
+                index,
+                answer,
+                token,
+                token_before,
+                Some("fsm_hook"),
+                ignore_case,
+                hash_len,
+                added,
+                &settings,
+            );
         }
         Mode::Ipc => {
             let mut token = token_before.clone();
@@ -484,6 +501,7 @@ pub fn refresh_index(
                 ignore_case,
                 hash_len,
                 added,
+                &settings,
             );
         }
     }
@@ -508,12 +526,13 @@ fn apply_query(
     ignore_case: bool,
     hash_len: usize,
     added: bool,
+    settings: &crate::index::Settings,
 ) {
     match answer {
         Some(query) if !query.trivial => {
             for path in &query.paths {
                 let pos = index_name_pos(index, path);
-                invalidate_reported(index, path, pos, ignore_case, hash_len);
+                invalidate_reported(index, path, pos, ignore_case, hash_len, settings);
             }
             index.set_fsmonitor_token(Some(query.token));
             index.set_fsmonitor_refresh(true, query.paths, true);
@@ -627,11 +646,16 @@ pub(crate) fn invalidate_stale_untracked(index: &mut Index, work_tree: Option<&P
 }
 
 /// Adds the monitor state to an index that is about to be written, as `update-index --fsmonitor`.
-pub fn add_fsmonitor(
-    index: &mut Index,
-    repository: &Repository,
-    environment: &Environment,
-    odb: &Odb,
-) -> Result<()> {
-    refresh_index(index, repository, environment, odb)
+pub fn add_fsmonitor(index: &mut Index) {
+    if index.fsmonitor_token().is_some() {
+        return;
+    }
+    trace_parts(&[b"add fsmonitor"]);
+    index.set_fsmonitor_token(Some(now_token()));
+    for entry in index.fsmonitor_entries_mut() {
+        entry.fsmonitor_valid = false;
+    }
+    index.set_fsmonitor_refresh(true, Vec::new(), true);
+    index.mark_changed();
+    index.refresh_fsmonitor_extension();
 }

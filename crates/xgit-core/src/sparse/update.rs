@@ -7,7 +7,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -438,6 +438,72 @@ pub fn update_working_directory(
         clean_tracked_sparse_directories(repository, environment, odb, index, settings, patterns)?;
     }
     Ok(UpdateOutcome::Updated)
+}
+
+/// Writes `patterns` to the sparse-checkout file while applying them to the index and worktree.
+/// Upstream `write_patterns_and_update`.
+pub fn write_patterns_and_update(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index_path: &Path,
+    prefix: &OsStr,
+    patterns: &PatternList,
+    settings: SparseSettings,
+) -> Result<u8> {
+    let sparse_file = super::sparse_checkout_file(repository);
+    if let Some(parent) = sparse_file.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|_| Error::fatal("failed to create directory for sparse-checkout file"))?;
+    }
+    let mut lock = crate::lockfile::Lock::acquire(&sparse_file, crate::lockfile::LockOptions::default())?;
+    let mut index = Index::read_with_sparsity(
+        repository,
+        environment,
+        odb,
+        index_path,
+        crate::index::FullIndex::NotRequired,
+    )?;
+    let outcome = update_working_directory(
+        repository,
+        environment,
+        odb,
+        &mut index,
+        index_path,
+        prefix,
+        &UpdateOptions { settings, patterns: Some(patterns), allow_sparse_index: true },
+    )?;
+    if outcome == UpdateOutcome::WorktreeFailed {
+        drop(lock);
+        let mut old = Index::read_with_sparsity(
+            repository,
+            environment,
+            odb,
+            index_path,
+            crate::index::FullIndex::NotRequired,
+        )?;
+        update_working_directory(
+            repository,
+            environment,
+            odb,
+            &mut old,
+            index_path,
+            prefix,
+            &UpdateOptions { settings, patterns: None, allow_sparse_index: true },
+        )?;
+        return Ok(1);
+    }
+    let mut text = Vec::new();
+    if settings.core_sparse_checkout_cone {
+        patterns.write_cone(&mut text);
+    } else {
+        patterns.write_plain(&mut text);
+    }
+    lock.write_all(&text)
+        .map_err(|error| Error::fatal(format!("unable to write {}: {error}", sparse_file.display())))?;
+    lock.commit()
+        .map_err(|error| Error::fatal(format!("unable to write {}: {error}", sparse_file.display())))?;
+    Ok(0)
 }
 
 fn write_index(
