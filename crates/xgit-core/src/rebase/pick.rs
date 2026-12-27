@@ -573,26 +573,37 @@ pub fn sift_rewritten(session: &Session<'_, '_>) {
     if data.is_empty() {
         return;
     }
+    let notes = match crate::notes::Notes::new(
+        session.repository,
+        session.environment,
+        session.refs,
+        session.odb,
+        session.directory,
+    ) {
+        Ok(notes) => notes,
+        Err(_) => return,
+    };
+    if let Ok(Some(mut rewrite)) =
+        crate::notes::init_copy_notes_for_rewrite(&notes, b"rebase")
+    {
+        for line in data.split(|&byte| byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split(|&byte| byte == b' ').filter(|part| !part.is_empty());
+            let from = parts.next().and_then(|text| Oid::from_hex(session.hash, text));
+            let to = parts.next().and_then(|text| Oid::from_hex(session.hash, text));
+            if let (Some(from), Some(to)) = (from, to) {
+                let _ = rewrite.copy_note_for_rewrite(&notes, &from, &to);
+            }
+        }
+        let _ = rewrite.finish_copy_notes_for_rewrite(&notes, b"Notes added by 'git notes copy'");
+    }
     let root = session
         .repository
         .work_tree
         .as_deref()
         .unwrap_or(session.repository.git_dir.as_path());
-    let arguments = vec![
-        OsString::from("notes"),
-        OsString::from("copy"),
-        OsString::from("--for-rewrite=rebase"),
-    ];
-    let mut env = session.environment.clone();
-    env.set("GIT_DIR", session.repository.git_dir.as_os_str());
-    let mut input = fs::File::open(&list).ok();
-    let process = ChildProcess {
-        stdin_file: None::<std::rc::Rc<fs::File>>,
-        ..ChildProcess::new(&env, arguments)
-    };
-    let _ = input.take();
-    let notices = crate::odb::Notices::default();
-    let _ = process.run(&notices);
     run_post_rewrite_hook(session, &list, root);
 }
 
@@ -632,15 +643,54 @@ pub fn write_patch(session: &mut Session<'_, '_>, commit_oid: &Oid) -> SResult<(
         let info = message::load_commit(session, commit_oid)?;
         write_state(session, "message", &info.message_from_subject)?;
     }
-    let patch_path = rebase_state::state_path(session.repository, "patch");
     let info = message::load_commit(session, commit_oid)?;
-    let mut patch = b"From ".to_vec();
-    patch.extend_from_slice(commit_oid.to_string().as_bytes());
-    patch.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
-    patch.extend_from_slice(&info.commit.committer);
-    patch.push(b'\n');
-    patch.extend_from_slice(&info.message_from_subject);
-    crate::sequencer::write_atomic(&patch_path, &patch)
+    let parent_tree = match info.commit.parents.first() {
+        Some(parent) => replay_commit::read_commit(session, parent)?.tree,
+        None => merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)?,
+    };
+    let attributes = crate::attributes::Attributes::load(
+        session.environment,
+        &session.repository.config,
+        session.repository.work_tree.as_deref(),
+        Some(&session.repository.common_dir),
+    )
+    .map_err(Failure::Fatal)?;
+    let quote_path = session
+        .repository
+        .config
+        .flag("core.quotepath")
+        .map_err(Failure::Fatal)?
+        .unwrap_or(true);
+    let diff_env = crate::diff::DiffEnv {
+        odb: session.odb,
+        config: &session.repository.config,
+        attributes: Some(&attributes),
+        sources: crate::attributes::Sources {
+            repository: Some(session.repository),
+            odb: Some(session.odb),
+            index: None,
+        },
+        quote_path,
+        ellipsis: false,
+    };
+    let mut options = crate::diff::Options::new();
+    options.output_format = crate::diff::DIFF_FORMAT_PATCH;
+    options.finalize(session.hash, &session.repository.config).map_err(Failure::Fatal)?;
+    let mut pairs = Vec::new();
+    crate::diff::diff_trees(
+        session.odb,
+        &mut pairs,
+        Some(parent_tree),
+        Some(info.commit.tree),
+        b"",
+        &mut options,
+        2048,
+    )
+    .map_err(Failure::Fatal)?;
+    crate::diffcore::standard(&mut options, &mut pairs, session.odb).map_err(Failure::Fatal)?;
+    let mut patch = Vec::new();
+    crate::diff::flush(&mut options, &pairs, &diff_env, &mut patch).map_err(Failure::Fatal)?;
+    write_state(session, "patch", &patch)
 }
 
 pub fn error_with_patch(
@@ -1075,13 +1125,11 @@ pub fn do_rebase_pick(
             strategies.run(strategy.as_deref().unwrap_or(b""), &arguments, &mut **out, &mut **err)
         };
         res = match status {
-            Ok(0) | Ok(1) if status == Ok(0) => 0,
+            Ok(0) => 0,
             Ok(1) => 1,
-            Ok(_) | Err(_) => -1,
+            Ok(_) => -1,
+            Err(error) => return Err(Failure::Fatal(error)),
         };
-        if res == -1 {
-            let _ = &status;
-        }
         match Index::read_with_sparsity(
             session.repository,
             session.environment,
@@ -1244,8 +1292,9 @@ pub fn do_exec(session: &mut Session<'_, '_>, command_line: &[u8]) -> SResult<i3
         text.push(b'\n');
         session.write_err(&text)?;
     }
+    let _ = session.out.flush();
     let mut environment = session.environment.clone();
-    environment.set("GIT_CHERRY_PICK_HELP", "");
+    environment.remove("GIT_CHERRY_PICK_HELP");
     environment.push_config(b"maintenance.auto", Some(b"false"));
     let process = ChildProcess {
         shell: true,
@@ -1293,4 +1342,57 @@ pub fn do_exec(session: &mut Session<'_, '_>, command_line: &[u8]) -> SResult<i3
         status = 1;
     }
     Ok(status)
+}
+
+/// Renders the diffstat between two trees, as upstream `rebased` verbose output asks.
+pub fn render_diffstat(
+    session: &mut Session<'_, '_>,
+    old: &Oid,
+    new: &Oid,
+) -> SResult<Vec<u8>> {
+    let old_commit = replay_commit::read_commit(session, old)?;
+    let new_commit = replay_commit::read_commit(session, new)?;
+    let attributes = crate::attributes::Attributes::load(
+        session.environment,
+        &session.repository.config,
+        session.repository.work_tree.as_deref(),
+        Some(&session.repository.common_dir),
+    )
+    .map_err(Failure::Fatal)?;
+    let quote_path = session
+        .repository
+        .config
+        .flag("core.quotepath")
+        .map_err(Failure::Fatal)?
+        .unwrap_or(true);
+    let diff_env = crate::diff::DiffEnv {
+        odb: session.odb,
+        config: &session.repository.config,
+        attributes: Some(&attributes),
+        sources: crate::attributes::Sources {
+            repository: Some(session.repository),
+            odb: Some(session.odb),
+            index: None,
+        },
+        quote_path,
+        ellipsis: false,
+    };
+    let mut options = crate::diff::Options::new();
+    options.output_format = crate::diff::DIFF_FORMAT_DIFFSTAT;
+    options.finalize(session.hash, &session.repository.config).map_err(Failure::Fatal)?;
+    let mut pairs = Vec::new();
+    crate::diff::diff_trees(
+        session.odb,
+        &mut pairs,
+        Some(old_commit.tree),
+        Some(new_commit.tree),
+        b"",
+        &mut options,
+        2048,
+    )
+    .map_err(Failure::Fatal)?;
+    crate::diffcore::standard(&mut options, &mut pairs, session.odb).map_err(Failure::Fatal)?;
+    let mut output = Vec::new();
+    crate::diff::flush(&mut options, &pairs, &diff_env, &mut output).map_err(Failure::Fatal)?;
+    Ok(output)
 }

@@ -139,7 +139,12 @@ struct RebaseRun<'a, 'w> {
 }
 
 impl<'a, 'w> RebaseRun<'a, 'w> {
+    fn flush_out(&mut self) {
+        let _ = self.out.flush();
+    }
+
     fn fail(&mut self, text: &[u8]) -> Error {
+        self.flush_out();
         let _ = self.err.write_all(b"error: ");
         let _ = self.err.write_all(&crate::ctype::without_controls(text));
         let _ = self.err.write_all(b"\n");
@@ -151,6 +156,7 @@ impl<'a, 'w> RebaseRun<'a, 'w> {
     }
 
     fn err(&mut self, text: &[u8]) {
+        let _ = self.out.flush();
         let _ = self.err.write_all(text);
     }
 
@@ -332,9 +338,10 @@ fn run_in_progress_action<'a, 'w>(
                 let _ = state::save_autostash(&mut session, &autostash)
                     .map_err(Failure::into_error)?;
             }
-            if options.is_merge() {
+            if state::merge_dir(repository).exists() {
                 let _ = fs::remove_dir_all(state::merge_dir(repository));
-            } else {
+            }
+            if state::apply_dir(repository).is_dir() {
                 let _ = fs::remove_dir_all(state::apply_dir(repository));
             }
             Ok(0)
@@ -477,7 +484,7 @@ fn run_in_progress_action<'a, 'w>(
             let stripped = crate::stripspace::strip(&data, Some(&session.comment_line));
             let mut list = todo::parse_insn_buffer(&mut session, &stripped, true, true)
                 .map_err(Failure::into_error)?;
-            let outcome = todo::edit_todo_list(&mut session, &mut list, None, None, flags)
+            let outcome = todo::edit_todo_list(&mut session, &mut list, None, None, flags, true)
                 .map_err(Failure::into_error)?;
             if outcome == todo::EditOutcome::Ok {
                 todo::todo_list_write_to_file(
@@ -536,11 +543,11 @@ fn run_merge_rebase<'a, 'w>(
             revisions.extend_from_slice(orig_head.to_string().as_bytes());
             let shorthead = session
                 .names
-                .abbreviate(&orig_head, Some(crate::diff::DEFAULT_ABBREV))?;
+                .abbreviate(&orig_head, None)?;
             let shortrevisions: Vec<u8> = if options.upstream.is_some() {
                 let shortrev = session
                     .names
-                    .abbreviate(&base_rev, Some(crate::diff::DEFAULT_ABBREV))?;
+                    .abbreviate(&base_rev, None)?;
                 let mut text = shortrev;
                 text.extend_from_slice(b"..");
                 text.extend_from_slice(&shorthead);
@@ -561,7 +568,15 @@ fn run_merge_rebase<'a, 'w>(
                 .head_name
                 .clone()
                 .unwrap_or_else(|| b"detached HEAD".to_vec());
+            if options.backend == Backend::Apply {
+                fs::create_dir_all(state::apply_dir(repository)).map_err(|error| {
+                    Error::io("could not create", &state::apply_dir(repository), &error)
+                })?;
+            }
             state::init_basic_state(&mut session, &replay, &head_name, &onto, &orig_head).map_err(Failure::into_error)?;
+            if options.backend == Backend::Apply {
+                state::write_state(repository, "apply-backend", b"")?;
+            }
             if options.upstream.is_none()
                 && let Some(squash_onto) = options.squash_onto
             {
@@ -575,7 +590,7 @@ fn run_merge_rebase<'a, 'w>(
             }
             let onto_short = session
                 .names
-                .abbreviate(&onto, Some(crate::diff::DEFAULT_ABBREV))?;
+                .abbreviate(&onto, None)?;
             let mut onto_oid = onto;
             let outcome = complete_action(
                 &mut session,
@@ -669,7 +684,7 @@ fn complete_action(
         });
     }
     if update_refs {
-        return Err(Error::unsupported("--update-refs"));
+        ops::add_update_ref_commands(session, list).map_err(Failure::into_error)?;
     }
     if autosquash {
         todo::rearrange_squash(session, list).map_err(Failure::into_error)?;
@@ -685,12 +700,14 @@ fn complete_action(
         state::remove_merge_state(session).map_err(Failure::into_error)?;
         return Err(Error::Failed { message: b"nothing to do".to_vec(), status: 1 });
     }
+    let interactive = options.flags & options::INTERACTIVE_EXPLICIT != 0;
     let edit = todo::edit_todo_list(
         session,
         list,
         Some(shortrevisions),
         shortonto,
         flags,
+        interactive,
     )
     .map_err(Failure::into_error);
     let edit = match edit {
@@ -754,6 +771,11 @@ fn complete_action(
     )
     .map_err(Failure::into_error)?;
     let onto_oid = *onto;
+    if state::state_path(session.repository, "apply-backend").exists() && !session.options.quiet {
+        session
+            .write_out(b"First, rewinding head to replay your work on top of it...\n")
+            .map_err(Failure::into_error)?;
+    }
     checkout_onto(session, replay, onto_name, &onto_oid, orig_head).map_err(Failure::into_error)?;
     if state::worktree_dirty(session, b"rebase", None, true).map_err(Failure::into_error)? {
         return Ok(1);
@@ -844,6 +866,7 @@ fn checkout_onto(
     )
     .is_err()
     {
+        let _ = ops::report_untracked_overwrite(session, onto);
         let path = state::state_path(session.repository, "autostash");
         if path.exists() {
             let _ = state::apply_autostash(session, &path);
@@ -900,6 +923,9 @@ fn finish_rebase_state(
     }
     if state::merge_dir(run.repository).exists() {
         let _ = fs::remove_dir_all(state::merge_dir(run.repository));
+    }
+    if state::apply_dir(run.repository).is_dir() {
+        let _ = fs::remove_dir_all(state::apply_dir(run.repository));
     }
     Ok(())
 }
@@ -1001,6 +1027,20 @@ pub fn run<'a, 'w>(
     if options.action == Action::EditTodo && !options.is_merge() {
         return Err(die("The --edit-todo action can only be used during interactive rebase."));
     }
+    if options.action == Action::None && in_progress {
+        let dir = repository.git_dir.join(&options.state_dir_name);
+        let name = dir
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "rebase-merge".to_owned());
+        let mut text = format!(
+            "It seems that there is already a {name} directory, and\nI wonder if you are in the middle of another rebase.  If that is the\ncase, please try\n\tgit rebase (--continue | --abort | --skip)\nIf that is not the case, please\n\trm -fr \"{}\"\nand run me again.  I am stopping in case you still have something\nvaluable there.\n",
+            dir.display()
+        )
+        .into_bytes();
+        let _ = &mut text;
+        return Err(die(text));
+    }
     if options.action != Action::None {
         return run_in_progress_action(&mut run, options, strategies);
     }
@@ -1095,11 +1135,11 @@ pub fn run<'a, 'w>(
     } else if options.ignore_whitespace {
         options.strategy_opts.push(b"ignore-space-change".to_vec());
     }
-    if let Some(strategy) = options.strategy.clone() {
-        let _ = strategy;
-        options.imply_merge("--strategy")?;
-    } else if !options.strategy_opts.is_empty() {
+    if options.strategy.is_none() && !options.strategy_opts.is_empty() {
         options.strategy = Some(b"ort".to_vec());
+    }
+    if options.strategy.is_some() {
+        options.imply_merge("--strategy")?;
     }
     if options.root && options.onto_name.is_none() {
         options.imply_merge("--root without --onto")?;
@@ -1233,10 +1273,12 @@ pub fn run<'a, 'w>(
         let full = [b"refs/heads/".as_slice(), &name].concat();
         match refs.resolve(&full)? {
             Resolution::Found { oid, .. } => {
-                if branch_checked_out(refs, &full, repository)? {
-                    let mut text = b"fatal: '".to_vec();
-                    text.extend_from_slice(&name);
-                    text.extend_from_slice(b"' is already checked out");
+                if let Some(path) = branch_checked_out(repository, environment, directory, &full)? {
+                    let mut text = b"'".to_vec();
+                    text.extend_from_slice(name.strip_prefix(b"refs/heads/").unwrap_or(&name));
+                    text.extend_from_slice(b"' is already used by worktree at '");
+                    text.extend_from_slice(&path);
+                    text.push(b'\'');
                     return Err(die(text));
                 }
                 options.head_name = Some(full);
@@ -1383,8 +1425,7 @@ pub fn run<'a, 'w>(
         )
         .map_err(Failure::into_error)?
         {
-            let _ = autostash_path;
-            run.out(b"");
+            let _ = cleanup_autostash(&mut run, options);
             return Err(Error::Status(1));
         }
     }
@@ -1431,6 +1472,7 @@ pub fn run<'a, 'w>(
                 {
                     let mut text = b"could not switch to ".to_vec();
                     text.extend_from_slice(switch_to);
+                    let _ = cleanup_autostash(&mut run, options);
                     return Err(run.fail(&text));
                 }
             }
@@ -1467,51 +1509,60 @@ pub fn run<'a, 'w>(
             arguments.push(std::ffi::OsString::from(std::ffi::OsStr::from_bytes(arg)));
         }
         if run.run_hook("pre-rebase", &arguments)? != 0 {
+            let _ = cleanup_autostash(&mut run, options);
             return Err(run.fail(b"The pre-rebase hook refused to rebase."));
         }
     }
 
-    if options.is_merge() {
-        let status = run_merge_rebase(&mut run, options, strategies)?;
-        if status != 0 {
-            return Err(Error::Status(1));
-        }
-        return Ok(0);
+    let status = run_merge_rebase(&mut run, options, strategies)?;
+    if status != 0 {
+        return Err(Error::Status(1));
     }
-
-    // The apply backend is not implemented; refuse honestly before changing anything.
-    if autostash_path.exists() {
-        let mut no_strategies = NoStrategies;
-        let replay = state::replay_options(options, &repository.config)?;
-        if let Ok(mut session) = sequencer::open(
-            repository,
-            environment,
-            odb,
-            refs,
-            directory,
-            replay,
-            &mut no_strategies,
-            run.out,
-            run.err,
-        ) {
-            let _ = state::apply_autostash(&mut session, &autostash_path);
-        }
-    }
-    Err(Error::unsupported("git rebase --apply"))
+    Ok(0)
 }
 
 fn find_dotdot(text: &[u8]) -> Option<usize> {
     text.windows(3).position(|window| window == b"...")
 }
 
-fn branch_checked_out(refs: &Refs, full: &[u8], _repository: &Repository) -> Result<bool> {
-    let mut name = full.strip_prefix(b"refs/heads/").unwrap_or(full).to_vec();
-    if name == b"HEAD" {
-        return Ok(false);
+fn branch_checked_out(
+    repository: &Repository,
+    environment: &crate::environment::Environment,
+    directory: &Path,
+    full: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let workspace = crate::reffilter::Workspace::open(repository, environment, directory)?;
+    crate::branch::checked_out_path_ignoring_current(&workspace, full)
+}
+
+fn cleanup_autostash(run: &mut RebaseRun<'_, '_>, options: &Options) -> Result<()> {
+    let autostash = state::state_path(run.repository, "autostash");
+    if autostash.exists() {
+        let replay = state::replay_options(options, &run.repository.config)?;
+        let mut none = NoStrategies;
+        {
+            let mut session = sequencer::open(
+                run.repository,
+                run.environment,
+                run.odb,
+                run.refs,
+                run.directory,
+                replay,
+                &mut none,
+                run.out,
+                run.err,
+            )?;
+            let _ = state::apply_autostash(&mut session, &autostash)
+                .map_err(Failure::into_error)?;
+        }
     }
-    let _ = &mut name;
-    let _ = refs;
-    Ok(false)
+    if state::merge_dir(run.repository).exists() {
+        let _ = fs::remove_dir_all(state::merge_dir(run.repository));
+    }
+    if state::apply_dir(run.repository).is_dir() {
+        let _ = fs::remove_dir_all(state::apply_dir(run.repository));
+    }
+    Ok(())
 }
 
 pub use ops::create_fake_root_pub as create_fake_root;

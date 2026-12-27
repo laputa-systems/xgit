@@ -963,8 +963,23 @@ pub(crate) fn do_commit(
         {
             write_rebase_head(session, &oid)?;
         }
+        let mut defmsg: Option<Vec<u8>> = None;
+        if let Some(path) = msg_file {
+            let path = Path::new(OsStr::from_bytes(path));
+            match fs::read(path) {
+                Ok(data) => defmsg = Some(data),
+                Err(error) => {
+                    let mut text = b"unable to read commit message from '".to_vec();
+                    text.extend_from_slice(path.as_os_str().as_bytes());
+                    text.extend_from_slice(b"': ");
+                    text.extend_from_slice(crate::error::errno_text(&error).as_bytes());
+                    session.error_line(&text)?;
+                    return Ok(-1);
+                }
+            }
+        }
         let request = CommitRequest {
-            defmsg: None,
+            defmsg: defmsg.as_deref(),
             reflog_action: Some(reflog_action),
             author: author.map(<[u8]>::to_vec),
             amend: flags & AMEND_MSG != 0,

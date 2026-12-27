@@ -269,21 +269,7 @@ struct UpdateRefRecord {
 }
 
 fn update_refs_path(session: &Session<'_, '_>) -> std::path::PathBuf {
-    // Upstream stores update-refs per worktree; the main worktree uses the common git dir.
-    let git_dir = if session.repository.git_dir.ends_with("worktrees")
-        || session.repository.common_dir != session.repository.git_dir
-    {
-        session
-            .repository
-            .git_dir
-            .parent()
-            .filter(|_| session.repository.git_dir.join("gitdir").exists())
-            .map(|_| session.repository.git_dir.clone())
-            .unwrap_or_else(|| session.repository.common_dir.clone())
-    } else {
-        session.repository.common_dir.clone()
-    };
-    git_dir.join("rebase-merge").join("update-refs")
+    rebase_state::state_path(session.repository, "update-refs")
 }
 
 fn read_update_refs(session: &mut Session<'_, '_>) -> BTreeMap<Vec<u8>, UpdateRefRecord> {
@@ -330,6 +316,108 @@ fn write_update_refs(session: &Session<'_, '_>, map: &BTreeMap<Vec<u8>, UpdateRe
         data.push(b'\n');
     }
     rebase_state::write_file(&path, &data).map_err(Failure::Fatal)
+}
+
+/// Initializes the update-refs state file with every branch the todo list tracks.
+pub fn init_update_refs_state(
+    session: &Session<'_, '_>,
+    entries: &[(Vec<u8>, Oid)],
+) -> SResult<()> {
+    let mut map = BTreeMap::new();
+    for (name, oid) in entries {
+        map.insert(
+            name.clone(),
+            UpdateRefRecord { before: Some(*oid), after: None },
+        );
+    }
+    write_update_refs(session, &map)
+}
+
+/// Adds `update-ref` todo lines after each pick whose commit a local branch points at.
+pub fn add_update_ref_commands(
+    session: &mut Session<'_, '_>,
+    list: &mut TodoList,
+) -> SResult<()> {
+    let current_head = match session.refs.read(b"HEAD").map_err(Failure::Fatal)? {
+        Some(crate::refs::Target::Symbolic(name)) => Some(name),
+        _ => None,
+    };
+    let mut branches = Vec::new();
+    if let Ok(entries) = session.refs.list_all(b"refs/heads/") {
+        for entry in entries {
+            if let Ok(reference) = entry {
+                branches.push((reference.name, reference.oid));
+            }
+        }
+    }
+    branches.reverse();
+    let workspace = crate::reffilter::Workspace::open(
+        session.repository,
+        session.environment,
+        session.directory,
+    )
+    .map_err(Failure::Fatal)?;
+    let mut items = Vec::new();
+    let mut tracked = Vec::new();
+    let mut pending: Vec<(Vec<u8>, Oid)> = Vec::new();
+    let flush_pending = |list: &mut TodoList, items: &mut Vec<TodoItem>, pending: &mut Vec<(Vec<u8>, Oid)>, tracked: &mut Vec<(Vec<u8>, Oid)>| {
+        for (name, oid) in pending.drain(..) {
+            let arg_offset = list.buf.len();
+            list.buf.extend_from_slice(&name);
+            list.buf.push(b'\n');
+            items.push(TodoItem {
+                command: TodoCommand::UpdateRef,
+                commit: None,
+                flags: 0,
+                offset: arg_offset,
+                arg_offset,
+                arg_len: name.len(),
+            });
+            tracked.push((name, oid));
+        }
+    };
+    for item in list.items.clone() {
+        if !item.command.is_fixup() && !pending.is_empty() {
+            flush_pending(list, &mut items, &mut pending, &mut tracked);
+        }
+        items.push(item.clone());
+        let Some(commit) = item.commit else { continue };
+        if matches!(item.command, TodoCommand::Drop) {
+            continue;
+        }
+        for (name, oid) in &branches {
+            if *oid != commit || current_head.as_deref() == Some(name.as_slice()) {
+                continue;
+            }
+            if let Some(path) = crate::branch::checked_out_path_ignoring_current(&workspace, name)
+                .map_err(Failure::Fatal)?
+            {
+                let mut line = session.comment_line.clone();
+                line.extend_from_slice(b" Ref ");
+                line.extend_from_slice(name);
+                line.extend_from_slice(b" checked out at '");
+                line.extend_from_slice(&path);
+                line.push(b'\'');
+                let arg_offset = list.buf.len();
+                list.buf.extend_from_slice(&line);
+                list.buf.push(b'\n');
+                items.push(TodoItem {
+                    command: TodoCommand::Comment,
+                    commit: None,
+                    flags: 0,
+                    offset: arg_offset,
+                    arg_offset,
+                    arg_len: line.len(),
+                });
+                continue;
+            }
+            pending.push((name.clone(), *oid));
+        }
+    }
+    flush_pending(list, &mut items, &mut pending, &mut tracked);
+    list.items = items;
+    init_update_refs_state(session, &tracked)?;
+    Ok(())
 }
 
 pub fn do_update_ref(session: &mut Session<'_, '_>, refname: &[u8]) -> SResult<i32> {
@@ -995,25 +1083,36 @@ pub fn pick_commits(
         session.refs,
         b"REBASE_HEAD",
     );
+    let apply_mode = rebase_state::state_path(session.repository, "apply-backend").exists();
     let mut reschedule = false;
     while list.current < list.items.len() {
         let item = list.items[list.current].clone();
         let arg = list.arg(&item).to_vec();
         let mut check_todo = false;
-        state::read_and_refresh_cache(session)?;
         save_todo_rebase(session, list, reschedule)?;
         if item.command != TodoCommand::Comment {
             list.done_nr += 1;
             let msgnum = format!("{}\n", list.done_nr);
             rebase_state::write_state(session.repository, "msgnum", msgnum.as_bytes())
                 .map_err(Failure::Fatal)?;
-            if !session.options.quiet {
+            if !session.options.quiet && !apply_mode {
                 let mut text = format!("Rebasing ({}/{})", list.done_nr, list.total_nr).into_bytes();
                 if session.options.verbose {
                     text.push(b'\n');
                 } else {
                     text.push(b'\r');
                 }
+                session.write_err(&text)?;
+            }
+            if apply_mode
+                && !session.options.quiet
+                && item.command.is_pick_or_similar()
+                && let Some(oid) = &item.commit
+            {
+                let info = message::load_commit(session, oid)?;
+                let mut text = b"Applying: ".to_vec();
+                text.extend_from_slice(&info.subject);
+                text.push(b'\n');
                 session.write_err(&text)?;
             }
         }
@@ -1174,13 +1273,25 @@ pub fn pick_commits(
             return Err(Failure::Printed);
         }
     }
+    if session.options.verbose {
+        let orig_path = rebase_state::state_path(session.repository, "orig-head");
+        if let Ok(data) = fs::read(&orig_path)
+            && let Some(orig) = Oid::from_hex(session.hash, crate::ctype::trim(&data))
+            && let Some(head) = head_oid(session)?
+        {
+            let stat = pick::render_diffstat(session, &orig, &head)?;
+            if !stat.is_empty() {
+                session.write_err(&stat)?;
+            }
+        }
+    }
     pick::flush_rewritten_pending(session);
     pick::sift_rewritten(session);
     let autostash = rebase_state::state_path(session.repository, "autostash");
     if autostash.exists() {
         let _ = rebase_state::apply_autostash(session, &autostash)?;
     }
-    if !session.options.quiet {
+    if !session.options.quiet && !apply_mode {
         let mut text = b"Successfully rebased and updated ".to_vec();
         text.extend_from_slice(&head_ref);
         text.extend_from_slice(b".\n");
@@ -1371,4 +1482,76 @@ pub fn continue_rebase(
         _ => {}
     }
     pick_commits(session, &mut list, ctx)
+}
+
+
+fn tree_leaf_paths(
+    odb: &crate::odb::Odb,
+    tree_oid: &Oid,
+    hash: crate::oid::HashKind,
+) -> SResult<std::collections::BTreeSet<Vec<u8>>> {
+    let mut leaves = std::collections::BTreeSet::new();
+    let mut visit = |entry: &crate::tree::Entry<'_>, _base: &[u8], path: &[u8]| -> crate::Result<crate::tree::Visit> {
+        if entry.mode.is_directory() {
+            return Ok(crate::tree::Visit::Recurse);
+        }
+        leaves.insert(path.to_vec());
+        Ok(crate::tree::Visit::Skip)
+    };
+    let _ = hash;
+    crate::tree::read_tree(odb, tree_oid, &crate::pathspec::Pathspec::default(), i64::MAX, &mut visit)
+        .map_err(Failure::Fatal)?;
+    Ok(leaves)
+}
+
+/// Reports untracked worktree files that block a checkout to `target`, in upstream's wording.
+pub fn report_untracked_overwrite(session: &mut Session<'_, '_>, target: &Oid) -> SResult<()> {
+    let Some(target_commit) = session.odb.commit(target).map_err(Error::from).map_err(Failure::Fatal)? else {
+        return Ok(());
+    };
+    let head_tree = match state::resolve_head(session).map_err(Failure::Fatal)? {
+        Some(head) => match session.odb.commit(&head).map_err(Error::from).map_err(Failure::Fatal)? {
+            Some(commit) => commit.tree,
+            None => return Ok(()),
+        },
+        None => return Ok(()),
+    };
+    let target_leaves = tree_leaf_paths(session.odb, &target_commit.tree, session.hash)?;
+    let head_leaves = tree_leaf_paths(session.odb, &head_tree, session.hash)?;
+    let index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        &session.index_path,
+        FullIndex::NotRequired,
+    )
+    .map_err(Failure::Fatal)?;
+    let tracked: std::collections::BTreeSet<Vec<u8>> =
+        index.entries().iter().map(|entry| entry.path.clone()).collect();
+    let root = session
+        .repository
+        .work_tree
+        .as_deref()
+        .unwrap_or(session.repository.git_dir.as_path());
+    let mut conflicting = Vec::new();
+    for path in target_leaves {
+        if head_leaves.contains(&path) || tracked.contains(&path) {
+            continue;
+        }
+        if std::fs::symlink_metadata(root.join(std::ffi::OsStr::from_bytes(&path))).is_ok() {
+            conflicting.push(path);
+        }
+    }
+    if conflicting.is_empty() {
+        return Ok(());
+    }
+    let mut text = b"The following untracked working tree files would be overwritten by checkout:\n".to_vec();
+    for path in conflicting {
+        text.push(b'\t');
+        text.extend_from_slice(&path);
+        text.push(b'\n');
+    }
+    text.extend_from_slice(b"Please move or remove them before you switch branches.\nAborting\n");
+    session.error_line(&text)?;
+    Ok(())
 }

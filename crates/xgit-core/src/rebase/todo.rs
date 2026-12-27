@@ -300,13 +300,12 @@ fn parse_insn_line(
     end: usize,
     is_rebase: bool,
 ) -> SResult<ParsedLine> {
-    let line = &buf[start..end];
     let mut trimmed = start;
     while trimmed < end && (buf[trimmed] == b' ' || buf[trimmed] == b'\t') {
         trimmed += 1;
     }
     let rest = &buf[trimmed..end];
-    let command = if line.starts_with(session.comment_line.as_slice()) || rest.is_empty() {
+    let command = if rest.starts_with(session.comment_line.as_slice()) || rest.is_empty() {
         Some((TodoCommand::Comment, rest))
     } else {
         parse_command(rest)
@@ -418,7 +417,7 @@ fn parse_insn_line(
     }
     let token_end = buf[argument_start..end]
         .iter()
-        .position(|&byte| byte == b' ' | b'\t' | b'\n')
+        .position(|&byte| matches!(byte, b' ' | b'\t' | b'\n'))
         .map_or(end, |offset| argument_start + offset);
     let token = &buf[argument_start..token_end];
     let Some(oid) = resolve_commit(session, token) else {
@@ -687,10 +686,7 @@ pub fn todo_list_to_strbuf(
             }
             out.push(b' ');
             let oid = if flags & SHORTEN_IDS != 0 {
-                session
-                    .names
-                    .abbreviate(commit, Some(crate::diff::DEFAULT_ABBREV))
-                    .map_err(Failure::Fatal)?
+                session.names.abbreviate(commit, None).map_err(Failure::Fatal)?
             } else {
                 commit.to_string().into_bytes()
             };
@@ -787,6 +783,7 @@ fn launch_sequence_editor(
                 crate::error::errno_text(&error)
             ))
         })?;
+        let _ = session.out.flush();
         let arguments =
             vec![OsString::from_vec(command.clone()), real.into_os_string()];
         let process = ChildProcess {
@@ -824,6 +821,7 @@ pub fn edit_todo_list(
     shortrevisions: Option<&[u8]>,
     shortonto: Option<&[u8]>,
     flags: u32,
+    use_editor: bool,
 ) -> SResult<EditOutcome> {
     let todo_file = super::state::state_path(session.repository, "git-rebase-todo");
     let backup = super::state::state_path(session.repository, "git-rebase-todo.backup");
@@ -863,10 +861,12 @@ pub fn edit_todo_list(
         session.error_line(b"could not write 'git-rebase-todo.backup'")?;
         return Err(Failure::Printed);
     }
-    if let Err(error) = launch_sequence_editor(session, &todo_file) {
-        match error {
-            crate::Error::Status(_) => return Ok(EditOutcome::EditorFailed),
-            other => return Err(Failure::Fatal(other)),
+    if use_editor {
+        if let Err(error) = launch_sequence_editor(session, &todo_file) {
+            match error {
+                crate::Error::Status(_) => return Ok(EditOutcome::EditorFailed),
+                other => return Err(Failure::Fatal(other)),
+            }
         }
     }
     let mut new_buf = fs::read(&todo_file).map_err(|error| {
@@ -876,7 +876,8 @@ pub fn edit_todo_list(
     if initial && new_buf.is_empty() {
         return Ok(EditOutcome::NothingToDo);
     }
-    let new_list = parse_insn_buffer(session, &new_buf, true, true)?;
+    let done_exists = super::state::state_path(session.repository, "done").exists();
+    let new_list = parse_insn_buffer(session, &new_buf, true, done_exists)?;
     if new_list.had_error {
         session.write_err(EDIT_TODO_ADVICE)?;
         return Ok(EditOutcome::Incorrect);
@@ -945,6 +946,11 @@ pub fn make_script(
     let reapply = flags & REAPPLY_CHERRY_PICKS != 0;
     let insn: &[u8] = if abbreviate { b"p" } else { b"pick" };
     let format = instruction_format(&session.repository.config).map_err(Failure::Fatal)?;
+    if !format.contains(&b'%') {
+        let mut text = b"invalid --pretty format: ".to_vec();
+        text.extend_from_slice(&format);
+        return Err(Failure::Fatal(crate::Error::Fatal(text)));
+    }
     let output_encoding =
         pretty::output_encoding(&session.repository.config, None).map_err(Failure::Fatal)?;
 
@@ -1131,8 +1137,10 @@ pub fn rearrange_squash(session: &mut Session<'_, '_>, list: &mut TodoList) -> S
                 .unwrap_or_default(),
             Some(&output_encoding),
         );
+        let parsed_commit = crate::commit_object::Commit::parse(&converted, session.hash)
+            .map_err(Failure::Fatal)?;
         let subject_full =
-            commit::format_subject(&commit::skip_blank_lines(&converted), b" ");
+            commit::format_subject(&commit::skip_blank_lines(&parsed_commit.message), b" ");
         let subject = subject_full.clone();
         let mut target: Option<usize> = None;
         if let Some(mut rest) = skip_fixupish(&subject) {
@@ -1150,19 +1158,24 @@ pub fn rearrange_squash(session: &mut Session<'_, '_>, list: &mut TodoList) -> S
             }
             if let Some(&found) = subject_to_item.get(rest) {
                 target = Some(found);
-            } else if !rest.contains(&b' ') {
-                if let Some(found) = resolve_commit(session, rest) {
-                    if let Some(&position) = commit_to_item.get(&found) {
-                        target = Some(position);
+            } else {
+                let mut found_by_commit = false;
+                if !rest.contains(&b' ') {
+                    if let Some(found) = resolve_commit(session, rest) {
+                        if let Some(&position) = commit_to_item.get(&found) {
+                            target = Some(position);
+                            found_by_commit = true;
+                        }
                     }
                 }
-            } else {
-                for (earlier, candidate) in subjects.iter().enumerate().take(index) {
-                    if let Some(candidate) = candidate
-                        && candidate.starts_with(rest)
-                    {
-                        target = Some(earlier);
-                        break;
+                if !found_by_commit {
+                    for (earlier, candidate) in subjects.iter().enumerate().take(index) {
+                        if let Some(candidate) = candidate
+                            && candidate.starts_with(rest)
+                        {
+                            target = Some(earlier);
+                            break;
+                        }
                     }
                 }
             }

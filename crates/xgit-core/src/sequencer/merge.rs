@@ -226,10 +226,12 @@ pub(crate) fn do_recursive_merge(
         write_merge_labels(session, &labels);
     }
 
-    let mut display = Vec::new();
-    merge_ort::display_messages(&output, false, &mut display);
-    if !display.is_empty() {
-        session.write_out(&display)?;
+    if !output.clean || !session.options.action.is_rebase() {
+        let mut display = Vec::new();
+        merge_ort::display_messages(&output, false, &mut display);
+        if !display.is_empty() {
+            session.write_out(&display)?;
+        }
     }
 
     let action = session.action_name();

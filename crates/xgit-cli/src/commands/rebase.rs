@@ -456,10 +456,37 @@ impl Strategies for CliStrategies {
             };
             return xgit_core::merge_strategies::resolve(&words, &mut shell);
         }
-        Err(Error::unsupported(format!(
-            "merge strategy '{}'",
-            String::from_utf8_lossy(strategy)
-        )))
+        if strategy == b"recursive" || strategy == b"ort" {
+            return Err(Error::unsupported(format!(
+                "merge strategy '{}'",
+                String::from_utf8_lossy(strategy)
+            )));
+        }
+        let mut program = b"git-merge-".to_vec();
+        program.extend_from_slice(strategy);
+        let mut words: Vec<OsString> = vec![OsString::from(
+            std::ffi::OsStr::from_bytes(&program),
+        )];
+        for argument in arguments {
+            words.push(OsString::from(std::ffi::OsStr::from_bytes(argument)));
+        }
+        let process = xgit_core::run_command::ChildProcess {
+            class: Some("merge"),
+            ..xgit_core::run_command::ChildProcess::new(&self.environment, words)
+        };
+        let notices = xgit_core::odb::Notices::default();
+        let status = process.run(&notices);
+        let mut buffer = Vec::new();
+        let _ = notices.write_to(&mut buffer);
+        if !buffer.is_empty() {
+            let _ = err.write_all(&buffer);
+        }
+        if status < 0 {
+            let mut text = b"cannot run git-merge-".to_vec();
+            text.extend_from_slice(strategy);
+            return Err(Error::Fatal(text));
+        }
+        Ok(status as u8)
     }
 }
 
@@ -473,14 +500,40 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         fold(event, &mut options, &notices, &mut gpg_sign)?;
     }
     let _ = gpg_sign;
-    if options.action != Action::None && !parsed.arguments.is_empty() {
+    if options.action != Action::None
+        && (parsed.events.len() > 1 || !parsed.arguments.is_empty())
+    {
         return Err(SYNTAX.misuse(None));
     }
     if parsed.arguments.len() > 2 {
         return Err(SYNTAX.misuse(None));
     }
     if options.action == Action::ShowCurrentPatch {
-        let words = [OsString::from("REBASE_HEAD"), OsString::from("--")];
+        let merge = repository.git_dir.join("rebase-merge");
+        let apply = repository.git_dir.join("rebase-apply");
+        if !merge.is_dir() && !apply.is_dir() {
+            return Err(Error::fatal("no rebase in progress"));
+        }
+        let applied = apply.is_dir() || merge.join("apply-backend").exists();
+        let revision: OsString = if applied {
+            let oid = std::fs::read_to_string(repository.git_dir.join("REBASE_HEAD"))
+                .or_else(|_| std::fs::read_to_string(apply.join("stopped-sha")))
+                .unwrap_or_else(|_| "REBASE_HEAD".to_owned());
+            OsString::from(oid.trim())
+        } else {
+            OsString::from("REBASE_HEAD")
+        };
+        let trace = context.environment.get("GIT_TRACE").is_some_and(|value| {
+            let text = value.to_string_lossy();
+            !text.is_empty() && text != "0" && !text.eq_ignore_ascii_case("false")
+        });
+        if trace {
+            let mut line = b"trace: built-in: git show ".to_vec();
+            line.extend_from_slice(revision.as_bytes());
+            line.extend_from_slice(b" --\n");
+            let _ = io::stderr().lock().write_all(&line);
+        }
+        let words = [revision, OsString::from("--")];
         return show::run(context, &words);
     }
     context.enter_work_tree(&repository)?;

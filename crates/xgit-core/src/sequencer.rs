@@ -71,7 +71,7 @@ impl Failure {
     pub(crate) fn into_error(self) -> Error {
         match self {
             Self::Fatal(error) => error,
-            Self::Printed => Error::failed("failed"),
+            Self::Printed => Error::Status(1),
         }
     }
 }
@@ -235,6 +235,7 @@ impl<'a, 'w> Session<'a, 'w> {
     }
 
     pub(crate) fn write_err(&mut self, bytes: &[u8]) -> SResult<()> {
+        let _ = self.out.flush();
         self.err.write_all(bytes).map_err(|error| Failure::Fatal(write_error(&error)))
     }
 

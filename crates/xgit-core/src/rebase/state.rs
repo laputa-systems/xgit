@@ -33,8 +33,20 @@ pub fn apply_dir(repository: &Repository) -> PathBuf {
     repository.git_dir.join("rebase-apply")
 }
 
+pub fn active_dir(repository: &Repository) -> PathBuf {
+    let merge = merge_dir(repository);
+    if merge.is_dir() {
+        return merge;
+    }
+    let apply = apply_dir(repository);
+    if apply.is_dir() {
+        return apply;
+    }
+    merge
+}
+
 pub fn state_path(repository: &Repository, name: &str) -> PathBuf {
-    merge_dir(repository).join(name)
+    active_dir(repository).join(name)
 }
 
 pub fn write_state(repository: &Repository, name: &str, data: &[u8]) -> Result<()> {
@@ -71,12 +83,13 @@ pub fn read_oneliner(path: &Path, warn_missing: bool, err: &mut dyn Write) -> Re
         return Ok(None);
     };
     let mut line = data;
-    if let Some(end) = line.iter().position(|&byte| byte == b'\n') {
-        line.truncate(end);
-    }
-    if line.last() == Some(&b'\r') {
+    if line.last() == Some(&b'\n') {
         let length = line.len() - 1;
         line.truncate(length);
+        if line.last() == Some(&b'\r') {
+            let length = line.len() - 1;
+            line.truncate(length);
+        }
     }
     Ok(Some(line))
 }
@@ -448,7 +461,7 @@ pub fn init_basic_state(
     onto: &Oid,
     orig_head: &Oid,
 ) -> SResult<()> {
-    let directory = merge_dir(session.repository);
+    let directory = active_dir(session.repository);
     if !directory.is_dir() {
         fs::create_dir_all(&directory)
             .map_err(|error| Failure::Fatal(Error::io("could not create temporary state", &directory, &error)))?;
@@ -852,22 +865,28 @@ pub fn worktree_dirty(
     hint: Option<&[u8]>,
     ignore_submodules: bool,
 ) -> SResult<bool> {
-    let mut errors = Vec::new();
-    if has_unstaged_changes(session, ignore_submodules)? {
-        errors.extend_from_slice(b"error: cannot ");
-        errors.extend_from_slice(action);
-        errors.extend_from_slice(b": You have unstaged changes.\n");
-    }
-    if has_uncommitted_changes(session, ignore_submodules)? {
-        errors.extend_from_slice(b"error: cannot ");
-        errors.extend_from_slice(action);
-        errors.extend_from_slice(b": Your index contains uncommitted changes.\n");
-    }
-    if errors.is_empty() {
+    let unstaged = has_unstaged_changes(session, ignore_submodules)?;
+    let uncommitted = has_uncommitted_changes(session, ignore_submodules)?;
+    if !unstaged && !uncommitted {
         return Ok(false);
     }
     let mut text = Vec::new();
-    text.extend_from_slice(&errors);
+    if unstaged {
+        text.extend_from_slice(b"error: cannot ");
+        text.extend_from_slice(action);
+        text.extend_from_slice(b": You have unstaged changes.\n");
+    }
+    if uncommitted {
+        if unstaged {
+            text.extend_from_slice(
+                b"error: additionally, your index contains uncommitted changes.\n",
+            );
+        } else {
+            text.extend_from_slice(b"error: cannot ");
+            text.extend_from_slice(action);
+            text.extend_from_slice(b": Your index contains uncommitted changes.\n");
+        }
+    }
     if let Some(hint) = hint {
         text.extend_from_slice(b"error: ");
         text.extend_from_slice(hint);
@@ -879,8 +898,8 @@ pub fn worktree_dirty(
 
 /// Upstream `sequencer_remove_state` for the rebase-merge state directory.
 pub fn remove_merge_state(session: &mut Session<'_, '_>) -> SResult<()> {
-    let dir = merge_dir(session.repository);
-    match fs::remove_dir_all(&dir) {
+    let dir = active_dir(session.repository);
+    let result = match fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => {
@@ -890,7 +909,8 @@ pub fn remove_merge_state(session: &mut Session<'_, '_>) -> SResult<()> {
             session.error_line(&text)?;
             Err(Failure::Printed)
         }
-    }
+    };
+    result
 }
 
 /// Recreates the replay options from the rebase options, as upstream `get_replay_opts`.
