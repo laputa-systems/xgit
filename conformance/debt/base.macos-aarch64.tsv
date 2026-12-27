@@ -71,7 +71,7 @@ t5505-remote	7,9,74-77,91
 t5509-fetch-push-namespaces	2-7,13-14
 t5510-fetch	41,57,207,236
 t5514-fetch-multiple	7
-t5516-fetch-push	14-15,70,125,132-133
+t5516-fetch-push	125,133
 t5523-push-upstream	13
 t5526-fetch-submodules	2-5,8,11-17,20,22-23,25-31,33-45,47,51-56
 t5532-fetch-proxy	4
