@@ -446,6 +446,7 @@ crates/xgit-core/src/xmerge/histogram.rs	git	xdiff/xhistogram.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/compact.rs	git	xdiff/xdiffi.c	GPL-2.0-only
 crates/xgit-core/src/xmerge/raw_engine.rs	git	xdiff/xdiffi.c xdiff/xprepare.c xdiff/xutils.c	GPL-2.0-only
 crates/xgit-cli/src/commands/log.rs	git	builtin/log.c revision.c grep.c diff.c	GPL-2.0-only
+crates/xgit-cli/src/commands/whatchanged.rs	git	builtin/log.c	GPL-2.0-only
 crates/xgit-core/src/graph.rs	git	graph.c	GPL-2.0-only
 crates/xgit-core/src/log_tree.rs	git	log-tree.c	GPL-2.0-only
 crates/xgit-core/src/log_tree/show.rs	git	log-tree.c diff.c	GPL-2.0-only

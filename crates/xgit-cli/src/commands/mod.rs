@@ -137,6 +137,8 @@ mod url_parse;
 mod verify_pack;
 mod verify_tag;
 mod version;
+#[cfg(not(feature = "breaking-changes"))]
+mod whatchanged;
 mod write_tree;
 mod worktree;
 
@@ -279,6 +281,8 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("verify-pack", verify_pack::run),
     ("verify-tag", verify_tag::run),
     ("version", version::run),
+    #[cfg(not(feature = "breaking-changes"))]
+    ("whatchanged", whatchanged::run),
     ("worktree", worktree::run),
     ("write-tree", write_tree::run),
 ];
