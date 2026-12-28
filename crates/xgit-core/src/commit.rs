@@ -5,6 +5,7 @@
 mod author;
 mod message;
 mod notes;
+mod sign;
 mod summary;
 
 pub use author::{
@@ -17,4 +18,5 @@ pub use message::{
     message_is_empty, skip_blank_lines, template_untouched, CUT_LINE, SIGN_OFF_HEADER,
 };
 pub use notes::copy_notes_rewrite;
+pub use sign::sign_commit;
 pub use summary::{SummaryFlags, print_commit_summary};
