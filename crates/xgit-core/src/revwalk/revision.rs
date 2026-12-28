@@ -2010,7 +2010,7 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
                     if self.rev.missing_commit_set.insert(parent) {
                         self.rev.missing_commits.push(parent);
                     }
-                } else if !gently {
+                } else {
                     if let Some(kind) = self.rev.object_kind(&parent)?
                         && kind != ObjectKind::Commit
                     {

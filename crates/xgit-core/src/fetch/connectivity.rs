@@ -44,7 +44,9 @@ fn connectivity_check_mode(repository: &Repository) -> Vec<u8> {
                 let mut line = b"warning: unknown transfer.connectivityCheck algorithm '".to_vec();
                 line.extend_from_slice(&algorithm);
                 line.extend_from_slice(b"', using 'full'\n");
-                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &line);
+                if let Some(mut stderr) = crate::system::stderr_file() {
+                    let _ = std::io::Write::write_all(&mut stderr, &line);
+                }
                 b"full".to_vec()
             }
         },

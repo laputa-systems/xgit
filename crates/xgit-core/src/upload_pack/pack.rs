@@ -327,10 +327,10 @@ pub(crate) fn create_hook_pack_spec(spec: &HookSpec<'_>, use_sideband: usize, ou
     feed.map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))?;
     send_hook_progress(out, use_sideband, &progress)?;
     if use_sideband != 0 {
-        let start = if spec.uri_protocols.is_empty() {
+        let start = if spec.uri_protocols.is_empty() || pack.starts_with(b"PACK") {
             0
         } else {
-            pack.windows(4).position(|window| window == b"PACK").unwrap_or(pack.len())
+            pack.windows(5).position(|window| window == b"\nPACK").map_or(pack.len(), |at| at + 1)
         };
         if !spec.uri_protocols.is_empty() {
             let prefix = &pack[..start];

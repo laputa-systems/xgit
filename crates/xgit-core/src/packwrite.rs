@@ -442,6 +442,13 @@ fn configured_exclusions(
     Ok(active)
 }
 
+/// Writes a pack from the object list, revisions or pack names on standard input, as
+/// `git pack-objects` does, and returns the command status.
+///
+/// # Errors
+///
+/// Fails when an option is unsupported or conflicts with another, or a pack cannot be
+/// written.
 pub fn run(
     options: &Options,
     repository: &Repository,

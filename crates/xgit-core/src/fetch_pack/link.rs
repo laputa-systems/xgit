@@ -82,15 +82,46 @@ impl LocalLink {
             _ => Some(Error::fatal("local upload-pack failed")),
         }
     }
-}
 
-impl Drop for LocalLink {
-    fn drop(&mut self) {
+    /// Closes both ends, waits for the service, and reports a recorded failure where the
+    /// spawned `git-upload-pack` would have printed it.
+    fn terminate(&mut self) -> i32 {
         // Closing both ends unblocks the server whether it waits for input or writes into a
         // full pipe, so the join cannot hang.
         self.output.take();
         self.input.take();
-        self.join();
+        let panicked = self.join();
+        match self.take_outcome(panicked) {
+            Some(error) => {
+                report_service_error(&error);
+                128
+            }
+            None => 0,
+        }
+    }
+}
+
+/// Prints an error the in-process service returned, in the form the command prints it.
+fn report_service_error(error: &Error) {
+    let (prefix, text): (&[u8], &[u8]) = match error {
+        Error::Fatal(text) => (b"fatal: ", text),
+        Error::Failed { message, .. } => (b"error: ", message),
+        Error::Unsupported(what) => (b"xgit: unsupported: ", what),
+        Error::Usage { text, requested: false } => (b"", text),
+        Error::Usage { requested: true, .. } | Error::Status(_) | Error::ClosedOutput => return,
+    };
+    let Some(mut stderr) = crate::system::stderr_file() else { return };
+    let mut line = prefix.to_vec();
+    line.extend_from_slice(&crate::ctype::without_controls(text));
+    line.push(b'\n');
+    let _ = stderr.write_all(&line);
+}
+
+impl Drop for LocalLink {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.terminate();
+        }
     }
 }
 
@@ -224,12 +255,7 @@ impl Link {
     /// as a failure when nonzero.
     pub fn finish(self) -> i32 {
         match self {
-            Self::Local(mut local) => {
-                local.output.take();
-                local.input.take();
-                let panicked = local.join();
-                if local.take_outcome(panicked).is_some() { 128 } else { 0 }
-            }
+            Self::Local(mut local) => local.terminate(),
             Self::Tunnel(tunnel) => tunnel.finish(),
             Self::Http(helper) => helper.finish(),
             Self::Stdio(_) => 0,
