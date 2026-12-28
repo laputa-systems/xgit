@@ -8,6 +8,7 @@ mod levenshtein;
 mod lists;
 mod table;
 mod unknown;
+mod usage;
 mod width;
 
 use std::path::Path;
@@ -30,6 +31,8 @@ pub use lists::{
 };
 #[doc(inline)]
 pub use unknown::{Unknown, unknown_command};
+#[doc(inline)]
+pub use usage::unimplemented_usage;
 
 /// Upstream `git_usage_string`.
 pub const USAGE: &str = "\

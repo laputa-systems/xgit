@@ -412,6 +412,11 @@ fn usage_error(subcommand: &str) -> xgit_core::Error {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    if matches!(arguments, [word] if word == "-h" || word == "--help-all") {
+        let mut text = usage_text("");
+        text.push('\n');
+        return Err(xgit_core::Error::Usage { text: text.into_bytes(), requested: true });
+    }
     let Some(first) = arguments.first() else {
         return Err(usage_error(""));
     };

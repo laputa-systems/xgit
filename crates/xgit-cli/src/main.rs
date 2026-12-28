@@ -163,7 +163,8 @@ fn run(context: &mut Context<'_>, words: &[OsString]) -> Result<u8> {
     let Some(rest) = global_options(context, words)? else { return Ok(0) };
     setup_path(context)?;
     let Some((command, arguments)) = rest.split_first() else {
-        return Err(Error::unsupported("the command overview printed by a bare `git`"));
+        context.write(&help::common_help())?;
+        return Ok(1);
     };
     let command = match command.as_bytes() {
         b"--version" | b"-v" => OsStr::new("version"),
@@ -204,6 +205,24 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
         argv.extend(arguments.iter().map(|word| word.as_bytes()));
         xgit_core::trace::builtin_argv(&argv);
         return run(context, arguments);
+    }
+    let requested_help = matches!(arguments, [word] if word == "-h");
+    if requested_help {
+        if let Some(usage) = help::unimplemented_usage(name.as_bytes()) {
+            return Err(Error::Usage { text: usage.to_vec(), requested: true });
+        }
+        if name == "pickaxe" {
+            // Upstream's undocumented alias of blame, whose usage `-h` prints.
+            let run = COMMANDS.iter().find(|(command, _)| *command == "blame").map(|(_, run)| *run);
+            if let Some(run) = run {
+                trace_command(context, name, arguments);
+                let mut argv: Vec<&[u8]> = Vec::with_capacity(2);
+                argv.push(name.as_bytes());
+                argv.push(b"-h");
+                xgit_core::trace::builtin_argv(&argv);
+                return run(context, arguments);
+            }
+        }
     }
     if UPSTREAM.lines().any(|command| name == command) {
         return Err(Error::Unsupported(message([&"command " as _, &name as _])));
