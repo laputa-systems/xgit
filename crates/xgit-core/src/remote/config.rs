@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt as _;
 
-use super::{FollowRemoteHead, Remote, RemoteOrigin, State};
+use super::{Branch, FollowRemoteHead, Remote, RemoteOrigin, State};
 use crate::config::{Config, Scope, parse_bool, split_key};
 use crate::environment::Environment;
 use crate::error::message;
@@ -572,6 +572,68 @@ fn load_remote(
     remote.configured = remote.origin != RemoteOrigin::Unset;
     validate_remote_url(&repository.config, &remote, err)?;
     Ok(Some(remote))
+}
+
+fn tracking_for_push_dest(state: &State, remote: &Remote, refname: &[u8]) -> Result<Option<Vec<u8>>> {
+    let remote = super::remote_for_push_tracking(remote, &state.configured);
+    remote.fetch.apply(refname)
+}
+
+/// Upstream `branch_get_push`: the tracking ref that a push from `branch` updates.
+pub(super) fn branch_get_push(
+    state: &mut State,
+    branch: &Branch,
+    environment: &Environment,
+    repository: &Repository,
+    err: &mut dyn Write,
+) -> Result<Option<Vec<u8>>> {
+    let (remote_name, name_given) = if let Some(name) = branch.pushremote_name.as_ref() {
+        (name.clone(), true)
+    } else if let Some(name) = state.pushremote_name.as_ref() {
+        (name.clone(), true)
+    } else if let Some(name) = branch.remote_name.as_ref() {
+        (name.clone(), true)
+    } else if state.configured.len() == 1 {
+        (state.configured[0].name.clone(), false)
+    } else {
+        (b"origin".to_vec(), false)
+    };
+    let hash = repository.format.hash;
+    let Some(remote) = load_remote(state, environment, repository, hash, remote_name, name_given, err)? else {
+        return Ok(None);
+    };
+    let refname = [b"refs/heads/".as_slice(), &branch.name].concat();
+    if !remote.push.is_empty() {
+        let Some(dst) = remote.push.apply(&refname)? else { return Ok(None) };
+        return tracking_for_push_dest(state, &remote, &dst);
+    }
+    if remote.mirror {
+        return tracking_for_push_dest(state, &remote, &refname);
+    }
+    let mode = repository.config.string("push.default")?.unwrap_or(b"simple");
+    match mode {
+        b"nothing" => Ok(None),
+        b"matching" | b"current" => tracking_for_push_dest(state, &remote, &refname),
+        b"upstream" | b"tracking" => Ok(branch.merge.first().and_then(|item| item.dst.clone())),
+        _ => {
+            let mut up = None;
+            if remote.name == state.remote_for_branch_name(Some(&branch.name)) {
+                let Some(found) = branch.merge.first().and_then(|item| item.dst.clone()) else {
+                    return Ok(None);
+                };
+                up = Some(found);
+            }
+            let Some(current) = tracking_for_push_dest(state, &remote, &refname)? else {
+                return Ok(None);
+            };
+            if let Some(up) = up
+                && current != up
+            {
+                return Ok(None);
+            }
+            Ok(Some(current))
+        }
+    }
 }
 
 /// How `branch.<name>.rebase` reads. Upstream `enum rebase_type`.

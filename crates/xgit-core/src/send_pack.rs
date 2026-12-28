@@ -12,6 +12,7 @@ use std::io::{Read as _, Write};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::Path;
 
+use crate::advice::{Advice, Topic};
 use crate::config::Config;
 use crate::connect::{self, Connection, ProtocolVersion};
 use crate::environment::Environment;
@@ -440,13 +441,67 @@ fn guess_ref(dst: &[u8], matched_src: &Ref, refs: &Refs) -> Result<Option<Vec<u8
     Ok(Some([prefix, dst].concat()))
 }
 
-fn show_unqualified_error(dst_value: &[u8], matched_src_name: &[u8], err: &mut dyn Write) -> Result<()> {
+fn show_unqualified_error(
+    dst_value: &[u8],
+    matched_src: &Ref,
+    environment: &Environment,
+    repository: &Repository,
+    odb: &Odb,
+    err: &mut dyn Write,
+) -> Result<()> {
     let mut line = b"The destination you provided is not a full refname (i.e.,\nstarting with \"refs/\"). We tried to guess what you meant by:\n\n- Looking for a ref that matches '".to_vec();
     line.extend_from_slice(dst_value);
     line.extend_from_slice(b"' on the remote side.\n- Checking if the <src> being pushed ('");
-    line.extend_from_slice(matched_src_name);
+    line.extend_from_slice(&matched_src.name);
     line.extend_from_slice(b"')\n  is a ref in \"refs/{heads,tags}/\". If so we add a corresponding\n  refs/{heads,tags}/ prefix on the remote side.\n\nNeither worked, so we gave up. You must fully qualify the ref.");
-    error_line(err, &line)
+    error_line(err, &line)?;
+    let advice = Advice::load(environment, &repository.config)?;
+    if !advice.is_enabled(Topic::PushUnqualifiedRefName) {
+        return Ok(());
+    }
+    let kind = match odb.info(&matched_src.new_oid) {
+        Ok(info) => info.map(|info| info.kind),
+        Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+        Err(ReadError::Failed(error)) => return Err(error),
+    };
+    let hint = match kind {
+        Some(ObjectKind::Commit) => message([
+            &"The <src> part of the refspec is a commit object.\nDid you mean to create a new branch by pushing to\n'" as _,
+            &matched_src.name as _,
+            &":refs/heads/" as _,
+            &dst_value as _,
+            &"'?" as _,
+        ]),
+        Some(ObjectKind::Tag) => message([
+            &"The <src> part of the refspec is a tag object.\nDid you mean to create a new tag by pushing to\n'" as _,
+            &matched_src.name as _,
+            &":refs/tags/" as _,
+            &dst_value as _,
+            &"'?" as _,
+        ]),
+        Some(ObjectKind::Tree) => message([
+            &"The <src> part of the refspec is a tree object.\nDid you mean to tag a new tree by pushing to\n'" as _,
+            &matched_src.name as _,
+            &":refs/tags/" as _,
+            &dst_value as _,
+            &"'?" as _,
+        ]),
+        Some(ObjectKind::Blob) => message([
+            &"The <src> part of the refspec is a blob object.\nDid you mean to tag a new blob by pushing to\n'" as _,
+            &matched_src.name as _,
+            &":refs/tags/" as _,
+            &dst_value as _,
+            &"'?" as _,
+        ]),
+        _ => message([
+            &"The <src> part of the refspec ('" as _,
+            &matched_src.name as _,
+            &"') is an object ID that doesn't exist." as _,
+        ]),
+    };
+    let notices = Notices::default();
+    advice.advise(&hint, &notices);
+    notices.write_to(err).map_err(|error| Error::fatal(format!("write failure: {}", errno_text(&error))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,7 +565,7 @@ fn match_explicit(
             } else if let Some(guessed) = guess_ref(&dst_value, &matched_src, refs)? {
                 guessed
             } else {
-                show_unqualified_error(&dst_value, &matched_src.name, err)?;
+                show_unqualified_error(&dst_value, &matched_src, environment, repository, odb, err)?;
                 return Ok(false);
             };
             let mut linked = Ref::fresh(odb.hash(), new_name);

@@ -135,10 +135,8 @@ fn print_tracking(status: &Status<'_>, out: &mut Vec<u8>) -> Result<()> {
         return Ok(());
     };
     let header = status.color(HEADER);
-    for line in text.split(|&b| b == b'\n') {
-        if line.is_empty() && text.ends_with(b"\n") {
-            continue;
-        }
+    let body = text.strip_suffix(b"\n").unwrap_or(&text);
+    for line in body.split(|&b| b == b'\n') {
         let mut full = Vec::new();
         if status.display_comment_prefix {
             full.extend_from_slice(&status.comment_line);
