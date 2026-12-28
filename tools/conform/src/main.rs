@@ -243,11 +243,11 @@ pub fn implemented(layout: &Layout, profile: Profile) -> Result<Vec<String>, Str
     let git = layout.subject_bin(profile).join("git");
     layout::require(&git, if profile == Profile::Next { "make prefix-next" } else { "make prefix" })?;
     let output = Command::new(&git)
-        .arg("--list-cmds=builtins")
+        .arg("--list-cmds=implemented")
         .output()
         .map_err(|e| format!("{}: {e}", git.display()))?;
     if !output.status.success() {
-        return Err(format!("{} --list-cmds=builtins failed", git.display()));
+        return Err(format!("{} --list-cmds=implemented failed", git.display()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect())
 }

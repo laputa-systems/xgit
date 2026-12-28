@@ -41,7 +41,7 @@ done
 for name in git-receive-pack git-upload-archive git-upload-pack scalar; do
 	ln -s git "$prefix/bin/$name"
 done
-commands=$("$prefix/bin/git" --list-cmds=builtins)
+commands=$("$prefix/bin/git" --list-cmds=implemented)
 for command in $commands; do
 	case $command in
 	http-backend | merge-octopus | merge-one-file | merge-resolve | remote-http | remote-https | shell | submodule | submodule--helper)

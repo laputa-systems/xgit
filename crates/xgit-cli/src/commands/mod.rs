@@ -154,8 +154,9 @@ mod worktree;
 /// Runs a command on the words after its name and returns the exit status.
 pub type Run = fn(&mut Context<'_>, &[OsString]) -> Result<u8>;
 
-/// Only finished behavior belongs here: `--list-cmds=builtins` prints this table, and the
-/// test harness grades every command in it.
+/// Only finished behavior belongs here: `--list-cmds=implemented` prints this table, and the
+/// router and the debt file grade every command in it; `--list-cmds=builtins` prints upstream's
+/// compiled table instead.
 pub const COMMANDS: &[(&str, Run)] = &[
     ("add", add::run),
     ("am", am::run),
