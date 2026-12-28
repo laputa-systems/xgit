@@ -76,31 +76,43 @@ impl Engine<'_> {
         let _ = final_oid;
 
         let message_position = find_subslice(&buffer, b"\n\n");
-        let (message_start, mut message_size) = match message_position {
+        let (message_start, initial_size) = match message_position {
             Some(at) => (Some(at + 2), buffer.len() - (at + 2)),
             None => (None, 0),
         };
+        let mut message: Option<Vec<u8>> =
+            message_start.map(|start| buffer[start..start + initial_size].to_vec());
+        let mut message_size = initial_size;
         let header_end = message_start.map_or(buffer.len(), |start| start - 2);
         let tagger = find_subslice(&buffer[..header_end], b"\ntagger ");
-        let (tagger_start, tagger_end) = match tagger {
+        let fake_tagger = b"tagger Unspecified Tagger <unspecified-tagger> 0 +0000";
+        let tagger_bytes: Vec<u8> = match tagger {
             Some(at) => {
                 let start = at + 1;
-                (start, line_end(&buffer, start))
+                let end = line_end(&buffer, start);
+                let raw = &buffer[start..end];
+                if self.options.anonymize {
+                    self.anonymizer.ident_line(raw)
+                } else {
+                    raw.to_vec()
+                }
             }
-            None => (0, 0),
+            None if self.options.fake_missing_tagger => fake_tagger.to_vec(),
+            None => Vec::new(),
         };
-        let fake_tagger = b"tagger Unspecified Tagger <unspecified-tagger> 0 +0000";
-        let tagger_bytes: &[u8] = if tagger.is_some() {
-            &buffer[tagger_start..tagger_end]
-        } else if self.options.fake_missing_tagger {
-            fake_tagger
+        let name = if self.options.anonymize {
+            self.anonymizer.refname(name)
         } else {
-            b""
+            name.to_vec()
         };
+        if self.options.anonymize && let Some(current) = message.take() {
+            let mapped = self.anonymizer.tag_message(&current);
+            message_size = mapped.len();
+            message = Some(mapped);
+        }
 
-        if let Some(start) = message_start {
-            let message = &buffer[start..start + message_size];
-            let sig_offset = gpg::parse_signed_buffer(message);
+        if let Some(current) = message.as_deref() {
+            let sig_offset = gpg::parse_signed_buffer(current);
             if sig_offset < message_size {
                 match self.options.signed_tag_mode {
                     SignMode::WarnVerbatim => {
@@ -144,7 +156,7 @@ impl Engine<'_> {
                             }
                             None => {
                                 let mut line = b"reset ".to_vec();
-                                line.extend_from_slice(name);
+                                line.extend_from_slice(&name);
                                 line.extend_from_slice(b"\nfrom ");
                                 line.extend_from_slice(Oid::null(self.hash).to_string().as_bytes());
                                 line.extend_from_slice(b"\n\n");
@@ -161,13 +173,13 @@ impl Engine<'_> {
 
         if outer.kind == ObjectKind::Tag {
             let mut line = b"reset ".to_vec();
-            line.extend_from_slice(name);
+            line.extend_from_slice(&name);
             line.extend_from_slice(b"\nfrom ");
             line.extend_from_slice(Oid::null(self.hash).to_string().as_bytes());
             line.extend_from_slice(b"\n\n");
             self.write(&line)?;
         }
-        let short_name = name.strip_prefix(b"refs/tags/").unwrap_or(name);
+        let short_name = name.strip_prefix(b"refs/tags/").unwrap_or(&name);
         let mut out = b"tag ".to_vec();
         out.extend_from_slice(short_name);
         out.push(b'\n');
@@ -188,15 +200,15 @@ impl Engine<'_> {
             line.push(b'\n');
             self.write(&line)?;
         }
-        let mut tail = tagger_bytes.to_vec();
-        if !tagger_bytes.is_empty() {
+        let mut tail = tagger_bytes;
+        if !tail.is_empty() {
             tail.push(b'\n');
         }
         tail.extend_from_slice(b"data ");
         tail.extend_from_slice(message_size.to_string().as_bytes());
         tail.push(b'\n');
-        if let Some(start) = message_start {
-            tail.extend_from_slice(&buffer[start..start + message_size]);
+        if let Some(current) = message.as_deref() {
+            tail.extend_from_slice(&current[..message_size]);
         }
         tail.push(b'\n');
         self.write(&tail)
@@ -293,10 +305,15 @@ impl Engine<'_> {
     pub(super) fn handle_extra_refs(&mut self, revision: &Revision<'_>) -> Result<()> {
         let extra = self.extra_refs.clone();
         for entry in extra.iter().rev() {
+            let name = if self.options.anonymize {
+                self.anonymizer.refname(&entry.name)
+            } else {
+                entry.name.clone()
+            };
             let rewritten = self.rewrite_commit(&entry.oid, revision);
             let Some(commit) = rewritten else {
                 let mut line = b"reset ".to_vec();
-                line.extend_from_slice(&entry.name);
+                line.extend_from_slice(&name);
                 line.extend_from_slice(b"\nfrom ");
                 line.extend_from_slice(Oid::null(self.hash).to_string().as_bytes());
                 line.extend_from_slice(b"\n\n");
@@ -305,7 +322,7 @@ impl Engine<'_> {
             };
             let mark = self.marks.get(&commit).copied().unwrap_or(0);
             let mut line = b"reset ".to_vec();
-            line.extend_from_slice(&entry.name);
+            line.extend_from_slice(&name);
             line.extend_from_slice(b"\nfrom ");
             if mark != 0 {
                 line.push(b':');

@@ -193,12 +193,31 @@ impl Engine<'_> {
 
         let refname = self.sources.get(&commit.oid).cloned().unwrap_or_default();
         self.extra_refs.retain(|entry| entry.name != refname);
+        let refname = if self.options.anonymize {
+            self.anonymizer.refname(&refname)
+        } else {
+            refname
+        };
+        let (author_line, committer_line) = if self.options.anonymize {
+            let committer = self.anonymizer.ident_line(&buffer[committer_start..committer_end]);
+            let author = self.anonymizer.ident_line(&buffer[author_start..author_end]);
+            (author, committer)
+        } else {
+            (
+                buffer[author_start..author_end].to_vec(),
+                buffer[committer_start..committer_end].to_vec(),
+            )
+        };
 
         let mark = self.mark_next_object(commit.oid);
         self.commit_marks.insert(mark, commit.oid);
 
-        let mut reencoded: Option<Vec<u8>> = None;
-        if let Some((start, len)) = encoding {
+        let mut reencoded: Option<Vec<u8>> = if self.options.anonymize {
+            Some(self.anonymizer.commit_message())
+        } else {
+            None
+        };
+        if !self.options.anonymize && let Some((start, len)) = encoding {
             let encoding_bytes = &buffer[start..start + len];
             match self.options.reencode_mode {
                 ReencodeMode::Yes => {
@@ -231,9 +250,9 @@ impl Engine<'_> {
             out.extend_from_slice(commit.oid.to_string().as_bytes());
             out.push(b'\n');
         }
-        out.extend_from_slice(&buffer[author_start..author_end]);
+        out.extend_from_slice(&author_line);
         out.push(b'\n');
-        out.extend_from_slice(&buffer[committer_start..committer_end]);
+        out.extend_from_slice(&committer_line);
         out.push(b'\n');
         self.write(&out)?;
 
@@ -287,12 +306,14 @@ impl Engine<'_> {
                 continue;
             }
             let label: &[u8] = if parent_index == 0 { b"from " } else { b"merge " };
-            let value = if parent_mark != 0 {
-                format!(":{parent_mark}")
+            let value: Vec<u8> = if parent_mark != 0 {
+                format!(":{parent_mark}").into_bytes()
+            } else if self.options.anonymize {
+                self.anonymizer.oid(parent)
             } else {
-                parent.to_string()
+                parent.to_string().into_bytes()
             };
-            self.write_commit_line(label, value.as_bytes())?;
+            self.write_commit_line(label, &value)?;
             parent_index += 1;
         }
         if self.options.full_tree {

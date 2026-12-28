@@ -1,6 +1,7 @@
 //! `git fast-export`: write a fast-import stream for a range of history.
 //! Ported from upstream `builtin/fast-export.c`.
 
+mod anonymize;
 mod arguments;
 mod change;
 mod commit;
@@ -28,6 +29,7 @@ use crate::revwalk::{Revision, SHOWN, UNINTERESTING};
 use crate::{Error, Result};
 
 pub use options::{Options, ReencodeMode, SignMode, TagOfFilteredMode};
+use anonymize::Anonymizer;
 use tag::{ExtraRef, PendingEntry, TagRef};
 
 const GITLINK_MASK: u16 = 0o170_000;
@@ -48,6 +50,7 @@ pub(super) struct Engine<'a> {
     pub(super) odb: &'a Odb,
     pub(super) hash: HashKind,
     pub(super) options: Options,
+    pub(super) anonymizer: Anonymizer,
     pub(super) out: &'a mut dyn Write,
     pub(super) err: &'a mut dyn Write,
     pub(super) names: ObjectNames<'a>,
@@ -200,16 +203,21 @@ pub fn run(context: FastExportContext<'_>, options: Options, arguments: &[Vec<u8
         names: &names,
     };
     let setup = arguments::setup(&setup_context, &mut revision, &mut diff_options, arguments)?;
+    if !options.anonymize && !options.anonymize_map.is_empty() {
+        return Err(Error::fatal("the option '--anonymize-map' requires '--anonymize'"));
+    }
     diff_options.finalize(hash, &repository.config)?;
     let mut refspecs = Refspec::new_fetch(hash);
     for spec in &options.refspecs {
         refspecs.append(spec)?;
     }
     let quote_path = repository.config.flag("core.quotepath")?.unwrap_or(true);
+    let anonymizer = Anonymizer::new(hash, &options.anonymize_map);
     let mut engine = Engine {
         odb,
         hash,
         options,
+        anonymizer,
         out: output,
         err: error_output,
         names,
