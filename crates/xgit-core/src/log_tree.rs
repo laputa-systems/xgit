@@ -5,6 +5,10 @@
 
 mod show;
 
+// line_log is a crate-root module; lib.rs is outside this unit's owned paths, so declare it here.
+#[path = "line_log.rs"]
+pub mod line_log;
+
 pub use show::{
     fmt_output_commit, fmt_output_subject, LogTree, LogTreeOptions, PatchMailOptions, PatchNaming,
 };

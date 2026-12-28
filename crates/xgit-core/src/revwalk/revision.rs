@@ -586,6 +586,45 @@ impl<'a> Revision<'a> {
         }
     }
 
+    /// Upstream `check_single_commit`: the one positive commit a line-level log starts from.
+    pub fn single_positive_commit(&self) -> Result<Oid> {
+        let mut found: Option<(Oid, Vec<u8>)> = None;
+        for entry in &self.pending {
+            if self.flags(entry.oid) & UNINTERESTING != 0 {
+                continue;
+            }
+            let peeled = match self.odb.peel_tags(&entry.oid) {
+                Ok(Some((peeled, _))) => peeled,
+                Ok(None) => entry.oid,
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            let kind = self.object_kind(&peeled)?;
+            if kind != Some(ObjectKind::Commit) {
+                return Err(Error::Fatal(
+                    [b"Non commit ".as_slice(), &entry.name, b"?"].concat(),
+                ));
+            }
+            if let Some((_, first)) = &found {
+                return Err(Error::Fatal(
+                    [
+                        b"More than one commit to dig from: ".as_slice(),
+                        first,
+                        b" and ",
+                        &entry.name,
+                        b"?",
+                    ]
+                    .concat(),
+                ));
+            }
+            found = Some((peeled, entry.name.clone()));
+        }
+        match found {
+            Some((oid, _)) => Ok(oid),
+            None => Err(Error::Fatal(b"No commit specified?".to_vec())),
+        }
+    }
+
     fn peel_to_commit(&mut self, oid: Oid) -> Result<Option<Oid>> {
         let Some(kind) = self.object_kind(&oid)? else { return Ok(None) };
         if kind == ObjectKind::Commit {

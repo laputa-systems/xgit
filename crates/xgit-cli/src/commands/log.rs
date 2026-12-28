@@ -316,6 +316,7 @@ struct Cli<'a> {
     show_merge: bool,
     read_stdin_done: bool,
     i_still_use_this: bool,
+    line_log_args: Vec<Vec<u8>>,
 }
 
 impl<'a> Cli<'a> {
@@ -1544,7 +1545,17 @@ impl<'a> Cli<'a> {
                     break;
                 }
                 'L' => {
-                    return Err(Error::Unsupported(b"log -L needs the line-log module".to_vec()));
+                    let value = if rest.is_empty() {
+                        *i += 1;
+                        argv.get(*i).cloned().ok_or_else(|| Error::Failed {
+                            message: b"error: switch `L' requires a value".to_vec(),
+                            status: 129,
+                        })?
+                    } else {
+                        rest.to_vec()
+                    };
+                    self.line_log_args.push(value);
+                    break;
                 }
                 'v' => {
                     self.verbose_header = true;
@@ -1709,6 +1720,7 @@ fn run_inner(
             show_merge: false,
             read_stdin_done: false,
             i_still_use_this: false,
+            line_log_args: Vec::new(),
         };
         if whatchanged {
             cli.revision.options_mut().simplify_history = false;
@@ -1756,6 +1768,7 @@ fn run_inner(
             }
             break;
         }
+        let line_log_active = !cli.line_log_args.is_empty();
         if cli.use_reflog_filter && !cli.walk_reflogs {
             return Err(fatal("the option '--grep-reflog' requires '--walk-reflogs'"));
         }
@@ -1790,6 +1803,9 @@ fn run_inner(
         };
         pathspec.recursive = true;
         let has_paths = !pathspec.items.is_empty();
+        if line_log_active && has_paths {
+            return Err(fatal("-L<range>:<file> cannot be used with pathspec"));
+        }
         // Follow defaults and validation.
         cli.follow = if cli.follow_disabled {
             FollowMode::None
@@ -1838,6 +1854,12 @@ fn run_inner(
         if cli.quiet {
             cli.diff.output_format |= diff::DIFF_FORMAT_NO_OUTPUT;
         }
+        if line_log_active {
+            if cli.diff.output_format == 0 {
+                cli.diff.output_format = diff::DIFF_FORMAT_PATCH;
+            }
+            cli.revision.options_mut().topo_order = true;
+        }
         if cli.revision.options().first_parent_only && !cli.explicit_diff_merges {
             cli.separate_merges = true;
         }
@@ -1871,6 +1893,17 @@ fn run_inner(
                 cli.diff.output_format = diff::DIFF_FORMAT_RAW;
             }
             cli.diff_enabled = true;
+        }
+        if line_log_active {
+            let allowed = diff::DIFF_FORMAT_PATCH
+                | diff::DIFF_FORMAT_NO_OUTPUT
+                | diff::DIFF_FORMAT_RAW
+                | diff::DIFF_FORMAT_NAME
+                | diff::DIFF_FORMAT_NAME_STATUS
+                | diff::DIFF_FORMAT_SUMMARY;
+            if cli.full_diff || cli.diff.output_format & !allowed != 0 {
+                return Err(fatal("-L does not yet support the requested diff format"));
+            }
         }
         if cli.saw_g && cli.saw_s {
             return Err(fatal("options '-G', '-S', and '--find-object' cannot be used together"));
@@ -1959,6 +1992,7 @@ fn run_inner(
                 diff.unwrap_or(ui).wants_color(environment, std::io::stdout().is_terminal())?
             }
         };
+        cli.diff.color = use_color;
         let mailmap = if cli.use_mailmap {
             Some(Mailmap::load(&repository, environment, &directory, &odb, &names)?)
         } else {
@@ -2064,6 +2098,47 @@ fn run_inner(
             odb.hash(),
             odb.notices(),
         )?;
+        let deferred_age = (
+            cli.revision.options().min_age,
+            cli.revision.options().max_age_as_filter,
+        );
+        let mut line_log_initial = None;
+        if line_log_active {
+            let tip = cli.revision.single_positive_commit()?;
+            let userdiff = xgit_core::userdiff::UserDiff::load(&config)?;
+            let utf8 = xgit_core::regex::uses_utf8(environment);
+            let prefix_bytes: Vec<u8> = prefix
+                .as_ref()
+                .map(|prefix| prefix.as_bytes().to_vec())
+                .unwrap_or_default();
+            let mut funcname_for = |path: &[u8]| -> Result<Option<xgit_core::userdiff::Funcname>> {
+                let sources = xgit_core::attributes::Sources {
+                    repository: Some(&repository),
+                    odb: Some(&odb),
+                    index: Some(&index),
+                };
+                match userdiff.find_by_path(&attributes, sources, path)? {
+                    Some(driver) => match driver.funcname {
+                        Some(spec) => Ok(Some(xgit_core::userdiff::Funcname::compile(&spec)?)),
+                        None => Ok(None),
+                    },
+                    None => Ok(None),
+                }
+            };
+            let initial = xgit_core::log_tree::line_log::parse_lines(
+                &odb,
+                &repository,
+                tip,
+                &prefix_bytes,
+                &cli.line_log_args,
+                &mut funcname_for,
+                utf8,
+            )?;
+            line_log_initial = Some((tip, initial));
+            cli.revision.options_mut().min_age = -1;
+            cli.revision.options_mut().max_age_as_filter = -1;
+            cli.revision.options_mut().topo_order = true;
+        }
         let notes = if cli.show_notes {
             Some(Notes::new(&repository, environment, &refs, &odb, &directory)?)
         } else {
@@ -2205,6 +2280,30 @@ fn run_inner(
             while let Some(commit) = cli.revision.next_commit()? {
                 commits.push(commit);
             }
+            if let Some((tip, initial)) = line_log_initial {
+                let want_ancestry = cli.revision.options().rewrite_parents
+                    || cli.revision.options().children;
+                let first_parent_only = cli.revision.options().first_parent_only;
+                let max_depth = tree.max_depth;
+                let processed = xgit_core::log_tree::line_log::process(
+                    &odb,
+                    commits,
+                    tip,
+                    initial,
+                    &cli.diff,
+                    max_depth,
+                    first_parent_only,
+                    want_ancestry,
+                )?;
+                commits = processed.commits;
+                tree.line_log_pairs = Some(processed.displays);
+                if deferred_age.0 != -1 {
+                    commits.retain(|commit| commit.date <= deferred_age.0);
+                }
+                if deferred_age.1 != -1 {
+                    commits.retain(|commit| commit.date >= deferred_age.1);
+                }
+            }
             if !cli.grep.patterns.is_empty() || !cli.grep.header_patterns.is_empty() {
                 let mut kept = Vec::new();
                 for commit in commits {
@@ -2323,7 +2422,15 @@ fn run_inner(
                 }
             }
         }
-        out.write_all(&out_bytes).map_err(|error| crate::context::write_error(&error))?;
+        if let Some(path) = &cli.diff.output_file {
+            let path = Path::new(std::ffi::OsStr::from_bytes(path));
+            let mut file = std::fs::File::create(path)
+                .map_err(|error| Error::io("cannot open", path, &error))?;
+            file.write_all(&out_bytes)
+                .map_err(|error| Error::io("cannot write", path, &error))?;
+        } else {
+            out.write_all(&out_bytes).map_err(|error| crate::context::write_error(&error))?;
+        }
         let _ = refs.notices().write_to(&mut std::io::stderr().lock());
         if tree.options.diff.output_format & diff::DIFF_FORMAT_CHECKDIFF != 0
             && tree.options.diff.check_failed
