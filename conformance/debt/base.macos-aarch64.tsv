@@ -48,8 +48,7 @@ t5400-send-pack	13
 t5401-update-hooks	12
 t5403-post-checkout-hook	6
 t5409-colorize-remote-messages	15
-t5505-remote	7,9,74-77,91
-t5510-fetch	41,57,236
+t5510-fetch	41,236
 t5514-fetch-multiple	7
 t5516-fetch-push	125,133
 t5523-push-upstream	13
