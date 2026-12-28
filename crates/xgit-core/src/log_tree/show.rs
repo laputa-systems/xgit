@@ -250,6 +250,7 @@ pub struct LogTree<'a> {
     pub follow_paths: HashMap<Oid, Vec<u8>>,
     pub abbrev_value: i32,
     pub mail: Option<PatchMailOptions>,
+    pub line_log_pairs: Option<super::line_log::Displays>,
 }
 
 impl<'a> LogTree<'a> {
@@ -305,6 +306,7 @@ impl<'a> LogTree<'a> {
             follow_paths: HashMap::new(),
             abbrev_value,
             mail: None,
+            line_log_pairs: None,
         })
     }
 
@@ -1132,6 +1134,185 @@ impl<'a> LogTree<'a> {
         Ok(true)
     }
 
+    /// Upstream `log_tree_diff`'s `line_level_traverse` branch: queue the pairs recorded
+    /// by the line-log walk, let diffcore apply the user's filters, then show the commit
+    /// and its line-filtered patch.
+    fn log_tree_diff_line_log(&mut self, commit: &PrettyCommit, out: &mut Vec<u8>) -> Result<bool> {
+        let entries: Vec<super::line_log::LineLogPair> = self
+            .line_log_pairs
+            .as_ref()
+            .and_then(|map| map.get(&commit.oid))
+            .cloned()
+            .unwrap_or_default();
+        if entries.is_empty() {
+            if !self.options.always_show_header {
+                return Ok(false);
+            }
+            let mut single = commit.clone();
+            single.parent_label = None;
+            self.show_log(&single, out)?;
+            return Ok(true);
+        }
+        let mut pairs: Vec<diff::FilePair> = entries.iter().map(|entry| entry.pair.clone()).collect();
+        diffcore::standard(&mut self.options.diff, &mut pairs, self.odb)?;
+        if pairs.is_empty() {
+            if !self.options.always_show_header {
+                return Ok(false);
+            }
+            let mut single = commit.clone();
+            single.parent_label = None;
+            self.show_log(&single, out)?;
+            return Ok(true);
+        }
+        let ranged: Vec<(diff::FilePair, Vec<(i64, i64)>)> = pairs
+            .into_iter()
+            .map(|pair| {
+                let ranges = entries
+                    .iter()
+                    .find(|entry| {
+                        entry.pair.one.path == pair.one.path && entry.pair.two.path == pair.two.path
+                    })
+                    .or_else(|| entries.iter().find(|entry| entry.pair.two.path == pair.two.path))
+                    .map(|entry| entry.ranges.clone())
+                    .unwrap_or_default();
+                (pair, ranges)
+            })
+            .collect();
+        self.show_log(commit, out)?;
+        if self.options.verbose_header
+            && self.options.format != CommitFormat::Oneline
+            && self.options.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0
+            && !(self.options.format == CommitFormat::UserFormat
+                && self.options.user_format.is_empty())
+        {
+            if self.options.graph {
+                out.extend_from_slice(&self.options.diff.line_prefix);
+                let mut padding = Vec::new();
+                if let Some(graph) = self.graph.as_mut() {
+                    graph.padding_line(&mut padding);
+                }
+                out.extend_from_slice(&padding);
+            } else {
+                out.extend_from_slice(&self.options.diff.line_prefix);
+            }
+            out.push(b'\n');
+        }
+        self.flush_line_log_pairs(&ranged, out)?;
+        Ok(true)
+    }
+
+    fn flush_line_log_pairs(
+        &mut self,
+        entries: &[(diff::FilePair, Vec<(i64, i64)>)],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let sources = crate::attributes::Sources {
+            repository: Some(self.repository),
+            odb: Some(self.odb),
+            index: self.index,
+        };
+        let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
+        let env = diff::DiffEnv {
+            odb: self.odb,
+            config: self.config,
+            attributes: Some(self.attributes),
+            sources,
+            quote_path,
+            ellipsis: self.sha1_ellipsis(),
+        };
+        let saved_stat_width = self.options.diff.stat_width;
+        if self.options.graph {
+            let saved_prefix = std::mem::take(&mut self.options.diff.line_prefix);
+            let mut padding = Vec::new();
+            if let Some(graph) = self.graph.as_mut() {
+                graph.padding_line(&mut padding);
+            }
+            let mut scratch = Vec::new();
+            self.flush_line_log_formatted(&env, entries, &mut scratch)?;
+            self.options.diff.stat_width = saved_stat_width;
+            self.options.diff.line_prefix = saved_prefix.clone();
+            let mut combined = saved_prefix;
+            combined.extend_from_slice(&padding);
+            for line in scratch.split_inclusive(|&byte| byte == b'\n') {
+                out.extend_from_slice(&combined);
+                out.extend_from_slice(line);
+            }
+        } else {
+            self.flush_line_log_formatted(&env, entries, out)?;
+            self.options.diff.stat_width = saved_stat_width;
+        }
+        Ok(())
+    }
+
+    fn flush_line_log_formatted(
+        &mut self,
+        env: &diff::DiffEnv<'_>,
+        entries: &[(diff::FilePair, Vec<(i64, i64)>)],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let format = self.options.diff.output_format;
+        let patch = format & diff::DIFF_FORMAT_PATCH != 0;
+        let other = format & !diff::DIFF_FORMAT_PATCH;
+        let mut separator = false;
+        if other != 0 {
+            let pairs: Vec<diff::FilePair> = entries.iter().map(|(pair, _)| pair.clone()).collect();
+            let saved = self.options.diff.output_format;
+            self.options.diff.output_format = other;
+            let result = diff::flush(&mut self.options.diff, &pairs, env, out);
+            self.options.diff.output_format = saved;
+            result?;
+            if other
+                & (diff::DIFF_FORMAT_RAW
+                    | diff::DIFF_FORMAT_NAME
+                    | diff::DIFF_FORMAT_NAME_STATUS
+                    | diff::DIFF_FORMAT_SUMMARY)
+                != 0
+            {
+                separator = true;
+            }
+        }
+        if patch {
+            if separator {
+                out.extend_from_slice(&self.options.diff.line_prefix);
+                out.push(self.options.diff.line_termination);
+            }
+            self.options.diff.diff_path_total = entries.len();
+            let tracked = self.options.diff.color_moved != diff::ColorMoved::No
+                && self.options.diff.want_color();
+            if tracked {
+                diff::patch::begin_color_moved(&mut self.options.diff);
+            }
+            let mut any = false;
+            let mut outcome: Result<()> = Ok(());
+            for (pair, ranges) in entries {
+                if tracked {
+                    diff::patch::color_moved_other(&self.options.diff);
+                }
+                match diff::patch::process_pair_ranged(
+                    &mut self.options.diff,
+                    pair,
+                    env,
+                    out,
+                    ranges,
+                ) {
+                    Ok(changed) => any = any || changed,
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
+            if tracked {
+                diff::patch::finish_color_moved(&mut self.options.diff, out);
+            }
+            outcome?;
+            if any {
+                self.options.diff.found_changes = true;
+            }
+        }
+        Ok(())
+    }
+
     fn log_tree_diff(
         &mut self,
         commit: &PrettyCommit,
@@ -1211,7 +1392,11 @@ impl<'a> LogTree<'a> {
             out.extend_from_slice(&self.options.break_bar);
             out.extend_from_slice(b"\n");
         }
-        let shown = self.log_tree_diff(&commit, out)?;
+        let shown = if self.line_log_pairs.is_some() {
+            self.log_tree_diff_line_log(&commit, out)?
+        } else {
+            self.log_tree_diff(&commit, out)?
+        };
         let mut shown = shown;
         if !shown && self.options.always_show_header {
             let mut single = commit.clone();

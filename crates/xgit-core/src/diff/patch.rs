@@ -23,6 +23,25 @@ use super::{
     WSEH_OLD,
 };
 
+/// Start collecting moved-line records for a `--color-moved` patch flush.
+pub(crate) fn begin_color_moved(options: &mut Options) {
+    options.moved_state = Some(super::MovedCollector(std::rc::Rc::new(
+        std::cell::RefCell::new(super::moved::MovedState::default()),
+    )));
+}
+
+/// Recolor the moved lines collected since [`begin_color_moved`].
+pub(crate) fn finish_color_moved(options: &mut Options, out: &mut Vec<u8>) {
+    if let Some(state) = options.moved_state.take() {
+        let borrowed = state.0.borrow();
+        super::moved::apply(options, &borrowed, out);
+    }
+}
+
+pub(crate) fn color_moved_other(options: &Options) {
+    record_other(options);
+}
+
 pub const S_IFMT: u16 = 0o170_000;
 pub const GITLINK: u16 = 0o160_000;
 pub const DIRECTORY: u16 = 0o040_000;
@@ -516,19 +535,24 @@ fn emit_filepair_lines(
     }
 }
 
-fn hunk_header_text(options: &Options, hunk: &xdiff::Hunk, out: &mut Vec<u8>) {
+fn hunk_header_text(
+    options: &Options,
+    hunk: &xdiff::Hunk,
+    out: &mut Vec<u8>,
+    always_counts: bool,
+) {
     let frag = options.slot(SLOT_FRAGINFO);
     let reset = options.reset();
     out.extend_from_slice(&options.line_prefix);
     out.extend_from_slice(frag);
     out.extend_from_slice(b"@@ -");
     out.extend_from_slice(hunk.old_start.to_string().as_bytes());
-    if hunk.old_count != 1 {
+    if always_counts || hunk.old_count != 1 {
         out.extend_from_slice(format!(",{}", hunk.old_count).as_bytes());
     }
     out.extend_from_slice(b" +");
     out.extend_from_slice(hunk.new_start.to_string().as_bytes());
-    if hunk.new_count != 1 {
+    if always_counts || hunk.new_count != 1 {
         out.extend_from_slice(format!(",{}", hunk.new_count).as_bytes());
     }
     out.extend_from_slice(b" @@");
@@ -921,6 +945,155 @@ fn blank_at_eof_thresholds(data1: &[u8], data2: &[u8]) -> Option<(i64, i64)> {
     Some((pre, post))
 }
 
+/// Upstream `line_range_line_fn` and `line_range_hunk_fn`: clip xdiff hunks to the
+/// tracked line ranges of the post-image. `hunks` were produced with an inflated context
+/// length so all changes inside a range are grouped together.
+fn clip_hunks(hunks: Vec<xdiff::Hunk>, ranges: &[(i64, i64)]) -> Vec<xdiff::Hunk> {
+    struct Clipper<'a> {
+        ranges: &'a [(i64, i64)],
+        cur_range: usize,
+        lno_pre: i64,
+        lno_post: i64,
+        func: Vec<u8>,
+        rhunk_active: bool,
+        rhunk_has_changes: bool,
+        rhunk_old_begin: i64,
+        rhunk_old_count: i64,
+        rhunk_new_begin: i64,
+        rhunk_new_count: i64,
+        rhunk_lines: Vec<xdiff::HunkLine>,
+        pending_rm: Vec<xdiff::HunkLine>,
+        pending_rm_count: i64,
+        pending_rm_pre_begin: i64,
+        out: Vec<xdiff::Hunk>,
+    }
+
+    impl Clipper<'_> {
+        fn discard_pending(&mut self) {
+            self.pending_rm.clear();
+            self.pending_rm_count = 0;
+        }
+
+        fn flush_rhunk(&mut self) {
+            if !self.rhunk_active {
+                return;
+            }
+            if self.pending_rm_count > 0 {
+                self.rhunk_lines.append(&mut self.pending_rm);
+                self.rhunk_old_count += self.pending_rm_count;
+                self.rhunk_has_changes = true;
+                self.pending_rm_count = 0;
+            }
+            if !self.rhunk_has_changes {
+                self.rhunk_active = false;
+                self.rhunk_lines.clear();
+                return;
+            }
+            self.out.push(xdiff::Hunk {
+                old_start: self.rhunk_old_begin as usize,
+                old_count: self.rhunk_old_count as usize,
+                new_start: self.rhunk_new_begin as usize,
+                new_count: self.rhunk_new_count as usize,
+                func: self.func.clone(),
+                lines: std::mem::take(&mut self.rhunk_lines),
+            });
+            self.rhunk_active = false;
+            self.rhunk_lines.clear();
+        }
+    }
+
+    let mut clipper = Clipper {
+        ranges,
+        cur_range: 0,
+        lno_pre: 0,
+        lno_post: 0,
+        func: Vec::new(),
+        rhunk_active: false,
+        rhunk_has_changes: false,
+        rhunk_old_begin: 0,
+        rhunk_old_count: 0,
+        rhunk_new_begin: 0,
+        rhunk_new_count: 0,
+        rhunk_lines: Vec::new(),
+        pending_rm: Vec::new(),
+        pending_rm_count: 0,
+        pending_rm_pre_begin: 0,
+        out: Vec::new(),
+    };
+    for hunk in hunks {
+        clipper.lno_post = hunk.new_start as i64;
+        clipper.lno_pre = hunk.old_start as i64;
+        clipper.func = hunk.func.clone();
+        for line in hunk.lines {
+            match line.kind {
+                xdiff::LineKind::Delete => {
+                    if clipper.pending_rm_count == 0 {
+                        clipper.pending_rm_pre_begin = clipper.lno_pre;
+                    }
+                    clipper.lno_pre += 1;
+                    clipper.pending_rm.push(line);
+                    clipper.pending_rm_count += 1;
+                }
+                xdiff::LineKind::Context | xdiff::LineKind::Insert => {
+                    let lno_0 = clipper.lno_post - 1;
+                    let cur_pre = clipper.lno_pre;
+                    clipper.lno_post += 1;
+                    if line.kind == xdiff::LineKind::Context {
+                        clipper.lno_pre += 1;
+                    }
+                    while clipper.cur_range < clipper.ranges.len()
+                        && lno_0 >= clipper.ranges[clipper.cur_range].1
+                    {
+                        if clipper.rhunk_active {
+                            clipper.flush_rhunk();
+                        }
+                        clipper.discard_pending();
+                        clipper.cur_range += 1;
+                    }
+                    if clipper.cur_range >= clipper.ranges.len() {
+                        clipper.discard_pending();
+                        continue;
+                    }
+                    let (start, _end) = clipper.ranges[clipper.cur_range];
+                    if lno_0 < start {
+                        clipper.discard_pending();
+                        continue;
+                    }
+                    if !clipper.rhunk_active {
+                        clipper.rhunk_active = true;
+                        clipper.rhunk_has_changes = false;
+                        clipper.rhunk_new_begin = lno_0 + 1;
+                        clipper.rhunk_old_begin = if clipper.pending_rm_count > 0 {
+                            clipper.pending_rm_pre_begin
+                        } else {
+                            cur_pre
+                        };
+                        clipper.rhunk_old_count = 0;
+                        clipper.rhunk_new_count = 0;
+                        clipper.rhunk_lines.clear();
+                    }
+                    if clipper.pending_rm_count > 0 {
+                        clipper.rhunk_lines.append(&mut clipper.pending_rm);
+                        clipper.rhunk_old_count += clipper.pending_rm_count;
+                        clipper.rhunk_has_changes = true;
+                        clipper.pending_rm_count = 0;
+                    }
+                    let is_insert = line.kind == xdiff::LineKind::Insert;
+                    clipper.rhunk_lines.push(line);
+                    clipper.rhunk_new_count += 1;
+                    if is_insert {
+                        clipper.rhunk_has_changes = true;
+                    } else {
+                        clipper.rhunk_old_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    clipper.flush_rhunk();
+    clipper.out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_text_diff(
     options: &Options,
@@ -934,16 +1107,28 @@ fn emit_text_diff(
     lbl1: &[u8],
     base: usize,
     out: &mut Vec<u8>,
+    line_ranges: Option<&[(i64, i64)]>,
 ) -> Result<bool> {
     let find = |line: &[u8]| funcname.and_then(|funcname| funcname.find(line));
+    let mut ctxlen = env_context(options).unwrap_or(options.context);
+    if let Some(ranges) = line_ranges {
+        let max_span = ranges
+            .iter()
+            .map(|&(start, end)| (end - start).max(0) as usize)
+            .max()
+            .unwrap_or(0);
+        if max_span > ctxlen {
+            ctxlen = max_span;
+        }
+    }
     let emit_options = xdiff::EmitOptions {
-        ctxlen: env_context(options).unwrap_or(options.context),
+        ctxlen,
         interhunkctxlen: options.interhunkcontext,
         funcnames: true,
         funccontext: options.funccontext,
         find_func: funcname.map(|_| &find as &dyn Fn(&[u8]) -> Option<Vec<u8>>),
     };
-    let hunks = xdiff::diff_ignoring(
+    let mut hunks = xdiff::diff_ignoring(
         data1,
         data2,
         xdl_flags,
@@ -951,6 +1136,9 @@ fn emit_text_diff(
         &options.ignore_regex,
         &options.anchors,
     );
+    if let Some(ranges) = line_ranges {
+        hunks = clip_hunks(hunks, ranges);
+    }
     if hunks.is_empty() {
         return Ok(false);
     }
@@ -968,7 +1156,7 @@ fn emit_text_diff(
             state.show(out);
         }
         record_other(options);
-        hunk_header_text(options, hunk, out);
+        hunk_header_text(options, hunk, out, line_ranges.is_some());
         let mut lno_pre = hunk.old_start as i64;
         let mut lno_post = hunk.new_start as i64;
         for line in &hunk.lines {
@@ -1377,6 +1565,28 @@ pub fn process_pair(
     env: &DiffEnv<'_>,
     out: &mut Vec<u8>,
 ) -> Result<bool> {
+    process_pair_impl(options, pair, env, out, None)
+}
+
+/// Like [`process_pair`], emitting only hunks that touch the given 0-based half-open
+/// line ranges of the post-image, as upstream `line_ranges` does for `-L`.
+pub(crate) fn process_pair_ranged(
+    options: &mut Options,
+    pair: &FilePair,
+    env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+    line_ranges: &[(i64, i64)],
+) -> Result<bool> {
+    process_pair_impl(options, pair, env, out, Some(line_ranges))
+}
+
+fn process_pair_impl(
+    options: &mut Options,
+    pair: &FilePair,
+    env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+    line_ranges: Option<&[(i64, i64)]>,
+) -> Result<bool> {
     let original = pair;
     let mut filled;
     let pair = if pair.one.is_valid() && !pair.one.oid_valid
@@ -1453,8 +1663,8 @@ pub fn process_pair(
         add.status = super::STATUS_ADDED;
         add.score = 0;
         add.renamed_pair = false;
-        let first = process_pair(options, &delete, env, out)?;
-        let second = process_pair(options, &add, env, out)?;
+        let first = process_pair_impl(options, &delete, env, out, line_ranges)?;
+        let second = process_pair_impl(options, &add, env, out, line_ranges)?;
         return Ok(first || second);
     }
     if (options.submodule_log || options.submodule_diff)
@@ -1604,6 +1814,7 @@ pub fn process_pair(
             &lbl1,
             out.len() + header.len(),
             &mut body,
+            line_ranges,
         )?;
         if result {
             pending.extend_from_slice(&body);
@@ -1660,6 +1871,7 @@ mod tests {
             b"b/f",
             0,
             &mut out,
+            None,
         )
         .unwrap();
         assert!(emitted);
