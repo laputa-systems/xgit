@@ -57,7 +57,6 @@ t5514-fetch-multiple	7
 t5516-fetch-push	125,133
 t5523-push-upstream	13
 t5532-fetch-proxy	4
-t5534-push-signed	8,12
 t5537-fetch-shallow	16
 t5538-push-shallow	2-8
 t5539-fetch-http-shallow	3

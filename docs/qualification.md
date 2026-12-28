@@ -68,9 +68,18 @@ Every abnormal line of a pure run is classified before it enters a score:
   t0012 and t9003). This is a product gap and counts as failing cases.
 - `TIMEOUT`: the script exceeded its limit, usually host load; rerun it alone before counting it.
 
-Required totals differ between platforms because the oracle itself passes different cases on each
-(SSH/GPG and platform-only scripts); each cell is reported over its own oracle-measured
-denominator.
+Required totals differ between platforms because the oracle itself passes different cases on each;
+each cell is reported over its own oracle-measured denominator. The current difference is a host
+prerequisite: the Linux image installs `gnupg` (`tools/linux/Dockerfile`) and its oracle runs the
+GPG and SSH-signature tests, while this macOS host has no `gpg` in the confined `PATH`
+(`/usr/bin:/bin:/usr/sbin:/sbin`), so the macOS oracle skips those families (458 required cases in
+`base`). Reaching macOS parity means installing gnupg into a directory in that `PATH` and
+re-recording the three macOS baselines with `conform baseline`, then re-running the pure sweeps.
+The baseline files were also brought to the same 891 required scripts: rows of scripts that became
+excluded were dropped from `base.macos-aarch64.tsv`, `alt.macos-aarch64.tsv`,
+`base.linux-aarch64.tsv` and the `t5534-push-signed` debt row. `base.linux-aarch64.tsv` is missing
+the native `x5584-http-retry-after-zero` row that the other baselines have; re-recording that
+baseline on linux-aarch64 adds it.
 
 ## Excluded commands
 
