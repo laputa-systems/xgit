@@ -218,6 +218,7 @@ fn diffstat_output_format(session: &Session<'_, '_>) -> u32 {
 fn print_diffstat(session: &mut Session<'_, '_>, old_tree: Oid, new_tree: Oid) -> Result<()> {
     let mut options = DiffOptions::new();
     options.read_basic_config(&session.repository.config)?;
+    options.init_stat_widths(&session.repository.config, session.environment)?;
     options.output_format = diffstat_output_format(session);
     options.compact_summary = session.options.show_diffstat == 2;
     options.detect_rename = 1;

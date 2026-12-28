@@ -220,21 +220,6 @@ impl Default for LogTreeOptions {
     }
 }
 
-fn terminal_columns(environment: &Environment) -> usize {
-    if let Some(value) = environment.get("COLUMNS")
-        && let Ok(text) = std::str::from_utf8(value.as_encoded_bytes())
-        && let Ok(columns) = text.trim().parse::<i64>()
-        && columns > 0
-    {
-        return columns as usize;
-    }
-    rustix::termios::tcgetwinsize(std::io::stdout())
-        .ok()
-        .map(|size| usize::from(size.ws_col))
-        .filter(|columns| *columns > 0)
-        .unwrap_or(80)
-}
-
 pub struct LogTree<'a> {
     pub options: LogTreeOptions,
     pub repository: &'a Repository,
@@ -992,7 +977,7 @@ impl<'a> LogTree<'a> {
             if saved_stat_width.is_none() {
                 let prefix_width = pretty::utf8_strnwidth(&saved_prefix, true)
                     + pretty::utf8_strnwidth(&padding, true);
-                let width = terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
+                let width = diff::terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
                 self.options.diff.stat_width = Some(width);
             }
             let mut scratch = Vec::new();
@@ -1008,7 +993,7 @@ impl<'a> LogTree<'a> {
         } else {
             if saved_stat_width.is_none() {
                 let prefix_width = pretty::utf8_strnwidth(&self.options.diff.line_prefix, true);
-                let width = terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
+                let width = diff::terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
                 self.options.diff.stat_width = Some(width);
             }
             diff::flush(&mut self.options.diff, pairs, &env, out)?;

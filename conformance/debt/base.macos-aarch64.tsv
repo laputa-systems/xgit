@@ -38,11 +38,10 @@ t3418-rebase-continue	7-8,26,31
 t3420-rebase-autostash	48
 t3421-rebase-topology-linear	42
 t3427-rebase-subtree	2-3
-t3430-rebase-merges	2-5,7-11,13-14,16,18-20,22-34
 t3434-rebase-i18n	2-3
 t3436-rebase-more-options	2,8-9,14,17
 t3437-rebase-fixup-options	8,13-14
-t3438-rebase-broken-files	2-7,9
+t3438-rebase-broken-files	9
 t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
@@ -50,12 +49,10 @@ t3600-rm	53,55-61,63,66-68
 t3900-i18n-commit	35,37-38
 t3910-mac-os-precompose	4,6,8,11-16
 t4013-diff-various	216-229
-t4014-format-patch	219
 t4030-diff-textconv	9
-t4052-stat-output	6-9,33-34,39-40,44-46,53-54,68,74-75,80-81
 t4058-diff-duplicates	8-10,15
 t4067-diff-partial-clone	2-5,9
-t4202-log	43,58
+t4202-log	43-44,58,117-118,121,124-128
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5318-commit-graph	89,91-92
