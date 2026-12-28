@@ -369,6 +369,7 @@ fn update(
         &arguments,
         None,
         state.environment,
+        diag,
     )?;
     if hook.status != 0 {
         diag.rp_error(&wire::concat(&[b"hook declined to update ", &name]))?;
@@ -424,7 +425,9 @@ fn update(
 }
 
 fn should_process(command: &Command) -> bool {
-    command.error_string.is_none() && !command.skip_update
+    command.error_string.is_none()
+        && !command.skip_update
+        && command.proc_receive == super::ProcReceiveState::Unmatched
 }
 
 pub(super) fn execute_non_atomic(

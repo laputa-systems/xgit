@@ -204,6 +204,8 @@ fn parse_command(content: &[u8], hash: HashKind) -> Result<Command> {
         error_string: None,
         skip_update: false,
         did_not_exist: false,
+        proc_receive: Default::default(),
+        report: Vec::new(),
     })
 }
 

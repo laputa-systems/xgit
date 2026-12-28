@@ -41,7 +41,28 @@ fn generate(
                 put(&mut buffer, &wire::concat(&[b"ok ", &command.ref_name, b"\n"]))?;
             }
         }
-        let _ = version;
+        if version != ReportVersion::V2 || command.error_string.is_some() {
+            continue;
+        }
+        for (index, report) in command.report.iter().enumerate() {
+            if index > 0 {
+                put(&mut buffer, &wire::concat(&[b"ok ", &command.ref_name, b"\n"]))?;
+            }
+            if let Some(name) = &report.ref_name {
+                put(&mut buffer, &wire::concat(&[b"option refname ", name, b"\n"]))?;
+            }
+            if let Some(oid) = &report.old_oid {
+                let line = format!("option old-oid {oid}\n");
+                put(&mut buffer, line.as_bytes())?;
+            }
+            if let Some(oid) = &report.new_oid {
+                let line = format!("option new-oid {oid}\n");
+                put(&mut buffer, line.as_bytes())?;
+            }
+            if report.forced_update {
+                put(&mut buffer, b"option forced-update\n")?;
+            }
+        }
     }
     pktline::write_flush(&mut buffer).map_err(wire::write_failure)?;
     Ok(buffer)

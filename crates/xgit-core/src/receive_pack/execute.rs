@@ -127,13 +127,25 @@ fn connectivity(
 
 fn hook_stdin(commands: &[&Command]) -> Vec<u8> {
     let mut text = Vec::new();
-    for command in commands {
-        text.extend_from_slice(command.old_oid.to_string().as_bytes());
+    let mut push = |old: Oid, new: Oid, name: &[u8]| {
+        text.extend_from_slice(old.to_string().as_bytes());
         text.push(b' ');
-        text.extend_from_slice(command.new_oid.to_string().as_bytes());
+        text.extend_from_slice(new.to_string().as_bytes());
         text.push(b' ');
-        text.extend_from_slice(&command.ref_name);
+        text.extend_from_slice(name);
         text.push(b'\n');
+    };
+    for command in commands {
+        if command.report.is_empty() {
+            push(command.old_oid, command.new_oid, &command.ref_name);
+            continue;
+        }
+        for report in &command.report {
+            let old = report.old_oid.unwrap_or(command.old_oid);
+            let new = report.new_oid.unwrap_or(command.new_oid);
+            let name = report.ref_name.as_deref().unwrap_or(&command.ref_name);
+            push(old, new, name);
+        }
     }
     text
 }
@@ -216,6 +228,22 @@ pub(super) fn execute_commands(
             });
         }
     }
+    let mut run_proc_receive = false;
+    if !settings.proc_receive_refs.is_empty() {
+        for command in commands.iter_mut() {
+            if command.error_string.is_some() || command.skip_update {
+                continue;
+            }
+            if settings
+                .proc_receive_refs
+                .iter()
+                .any(|pattern| pattern.matches(&command.old_oid, &command.new_oid, &command.ref_name))
+            {
+                command.proc_receive = super::ProcReceiveState::Scheduled;
+                run_proc_receive = true;
+            }
+        }
+    }
     let hook_base = match quarantine.as_deref() {
         Some(quarantine) => quarantine.environment().clone(),
         None => environment.clone(),
@@ -231,6 +259,7 @@ pub(super) fn execute_commands(
         &[],
         Some(&pre_stdin),
         &pre_environment,
+        diag,
     )?;
     if hook.status != 0 {
         for command in commands.iter_mut() {
@@ -264,6 +293,29 @@ pub(super) fn execute_commands(
     }
     updates::check_aliased_updates(refs, odb, namespace, commands, diag)?;
     let head_name = updates::head_name(refs)?;
+    if run_proc_receive {
+        let succeeded = super::proc_receive::run(
+            repository,
+            environment,
+            directory,
+            config,
+            commands,
+            push_options,
+            client,
+            diag,
+        )?;
+        if !succeeded {
+            for command in commands.iter_mut() {
+                if command.error_string.is_none()
+                    && command.proc_receive != super::ProcReceiveState::Returned
+                    && (command.proc_receive != super::ProcReceiveState::Unmatched
+                        || client.use_atomic)
+                {
+                    command.error_string = Some(b"fail to run proc-receive hook".to_vec());
+                }
+            }
+        }
+    }
     let worktrees = updates::worktrees(repository, config)?;
     let state = State {
         repository,
@@ -292,6 +344,7 @@ pub(super) fn post_hooks(
     config: &Config,
     commands: &[Command],
     push_options: &[Vec<u8>],
+    diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
     let valid: Vec<&Command> = commands
         .iter()
@@ -310,6 +363,7 @@ pub(super) fn post_hooks(
         &[],
         Some(&stdin),
         &post_environment,
+        diag,
     )?;
     let arguments: Vec<OsString> = valid
         .iter()
@@ -323,6 +377,7 @@ pub(super) fn post_hooks(
         &arguments,
         None,
         environment,
+        diag,
     )?;
     Ok(())
 }

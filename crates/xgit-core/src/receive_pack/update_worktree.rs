@@ -60,6 +60,7 @@ pub(super) fn update_worktree(
         &arguments,
         None,
         &hook_environment,
+        diag,
     )?;
     if outcome.invoked {
         if outcome.status != 0 {
