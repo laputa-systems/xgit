@@ -2518,7 +2518,7 @@ fn handle_pseudo(
         }
         let options_mut = revision.options_mut();
         let mut existing = options_mut.filter.take();
-        list_objects::parse_filter(&mut existing, value)?;
+        xgit_core::list_filter::parse_filter(&mut existing, value)?;
         options_mut.filter = existing;
         options_mut.filter_given = true;
         return Ok(Some(true));

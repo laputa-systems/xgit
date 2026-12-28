@@ -2569,7 +2569,11 @@ fn partial_clone_register(
     if promisor && existing.is_some() {
         return Ok(());
     }
-    if repository.config.integer("core.repositoryformatversion")?.unwrap_or(0) < 1 {
+    let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(-1);
+    if version < 1 {
+        if version == 0 && crate::repository::unknown_extension(&repository.config)?.is_some() {
+            return Err(Error::fatal("unable to upgrade repository format to support partial clone"));
+        }
         remote::set_config(
             environment,
             repository,

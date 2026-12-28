@@ -462,7 +462,6 @@ pub fn run(
 /// # Errors
 ///
 /// Fails as [`run`] does, when an option is unsupported or a pack cannot be written.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_input(
     options: &Options,
     repository: &Repository,
@@ -476,7 +475,10 @@ pub(crate) fn run_with_input(
         return Err(Error::unsupported("--delta-islands with pack.island"));
     }
     let refs = Refs::open(repository)?;
-    let odb = Odb::open(repository, environment, directory, &refs)?.without_replacements();
+    let mut odb = Odb::open(repository, environment, directory, &refs)?.without_replacements();
+    if options.exclude_promisor_objects {
+        odb = odb.without_lazy_fetch();
+    }
     let packs = Packs::load(&odb)?;
     let mut exclusions = Exclusions::default();
     if !options.uri_protocols.is_empty() {

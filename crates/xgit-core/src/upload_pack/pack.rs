@@ -87,10 +87,21 @@ fn generate_pack(service: &Service, data: &UploadData) -> Result<BuiltPack> {
     }
 
     let child = crate::fetch_pack::trace_git_child(&arguments);
-    let mut bytes = Vec::new();
+    let mut pack = Vec::new();
+    let mut exclusion_lines: Vec<Vec<u8>> = Vec::new();
     let outcome = {
+        let mut in_pack = false;
         let mut out = |written: &[u8]| -> Result<()> {
-            bytes.extend_from_slice(written);
+            if !in_pack && written.starts_with(b"PACK") {
+                in_pack = true;
+            }
+            if in_pack {
+                pack.extend_from_slice(written);
+            } else {
+                exclusion_lines.extend(
+                    written.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).map(<[u8]>::to_vec),
+                );
+            }
             Ok(())
         };
         let mut reader: &[u8] = &input;
@@ -115,18 +126,7 @@ fn generate_pack(service: &Service, data: &UploadData) -> Result<BuiltPack> {
         }
     };
     result?;
-
-    let split = if data.uri_protocols.is_empty() {
-        0
-    } else {
-        bytes.windows(4).position(|window| window == b"PACK").unwrap_or(bytes.len())
-    };
-    let exclusion_lines = bytes[..split]
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect();
-    Ok(BuiltPack { pack: bytes[split..].to_vec(), exclusion_lines, progress: stderr })
+    Ok(BuiltPack { pack, exclusion_lines, progress: stderr })
 }
 
 fn report_pack_failure(

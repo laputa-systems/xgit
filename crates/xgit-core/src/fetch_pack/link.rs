@@ -3,7 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 
 use crate::config::Config;
@@ -20,7 +20,7 @@ pub struct LocalLink {
     input: Option<io::PipeReader>,
     output: Option<io::PipeWriter>,
     thread: Option<JoinHandle<()>>,
-    error: Arc<Mutex<Option<Error>>>,
+    outcome: Receiver<Result<(), Error>>,
 }
 
 impl LocalLink {
@@ -32,15 +32,14 @@ impl LocalLink {
         let environment = service.environment;
         let directory = service.repository.git_dir.clone();
         let path = service.repository.git_dir.as_os_str().as_bytes().to_vec();
-        let error = Arc::new(Mutex::new(None));
-        let reporting = Arc::clone(&error);
+        let (sender, outcome) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("upload-pack".into())
             .spawn(move || {
+                let mut input = server_read;
+                let mut out = server_write;
                 let result = (|| -> Result<()> {
                     let repository = connect::open_local_repository(&environment, &path)?;
-                    let mut input = server_read;
-                    let mut out = server_write;
                     crate::upload_pack::run(
                         repository,
                         &environment,
@@ -50,24 +49,37 @@ impl LocalLink {
                         &crate::upload_pack::Options::default(),
                     )
                 })();
-                if let Err(error) = result
-                    && !matches!(error, Error::ClosedOutput)
-                {
-                    *reporting.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-                }
+                let result = match result {
+                    Err(Error::ClosedOutput) => Ok(()),
+                    other => other,
+                };
+                // Publish the failure before the pipe closes, so a reader woken by EOF
+                // still finds it.
+                let _ = sender.send(result);
+                drop(out);
+                drop(input);
             })
             .map_err(|error| Error::fatal(format!("cannot start local upload-pack: {error}")))?;
         Ok(Self {
             input: Some(client_read),
             output: Some(client_write),
             thread: Some(thread),
-            error,
+            outcome,
         })
     }
 
-    fn join(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+    fn join(&mut self) -> bool {
+        match self.thread.take() {
+            Some(thread) => thread.join().is_err(),
+            None => false,
+        }
+    }
+
+    fn take_outcome(&mut self, panicked: bool) -> Option<Error> {
+        match self.outcome.try_recv() {
+            Ok(Ok(())) | Err(TryRecvError::Empty) if !panicked => None,
+            Ok(Err(error)) => Some(error),
+            _ => Some(Error::fatal("local upload-pack failed")),
         }
     }
 }
@@ -215,13 +227,8 @@ impl Link {
             Self::Local(mut local) => {
                 local.output.take();
                 local.input.take();
-                local.join();
-                let failed = local
-                    .error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_some();
-                if failed { 128 } else { 0 }
+                let panicked = local.join();
+                if local.take_outcome(panicked).is_some() { 128 } else { 0 }
             }
             Self::Tunnel(tunnel) => tunnel.finish(),
             Self::Http(helper) => helper.finish(),
@@ -232,7 +239,7 @@ impl Link {
     /// The service's own error when a read or write failed because of it.
     pub fn take_error(&mut self) -> Option<Error> {
         match self {
-            Self::Local(local) => local.error.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            Self::Local(local) => local.take_outcome(false),
             Self::Tunnel(_) | Self::Http(_) | Self::Stdio(_) => None,
         }
     }

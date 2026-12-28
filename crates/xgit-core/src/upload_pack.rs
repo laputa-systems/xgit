@@ -45,7 +45,6 @@ pub(crate) struct Policy {
     pub allow_ref_in_want: bool,
     pub allow_sideband_all: bool,
     pub allow_packfile_uris: bool,
-    pub blob_packfile_uris: Vec<Option<Vec<u8>>>,
     pub advertise_sid: bool,
     pub session_id: Option<Vec<u8>>,
     pub lsrefs_unborn: Unborn,
@@ -69,7 +68,6 @@ impl Policy {
             allow_ref_in_want: false,
             allow_sideband_all: false,
             allow_packfile_uris: false,
-            blob_packfile_uris: Vec::new(),
             advertise_sid: false,
             session_id: None,
             lsrefs_unborn: Unborn::Advertise,
@@ -96,7 +94,6 @@ impl Policy {
                     if entry.value.is_some() {
                         policy.allow_packfile_uris = true;
                     }
-                    policy.blob_packfile_uris.push(entry.value.clone());
                 }
                 b"uploadpack.keepalive" => {
                     let value = entry.small_integer()?;
@@ -315,6 +312,25 @@ impl Namespace {
     }
 }
 
+/// Writes one packet without recording it in the client's packet trace, as upstream
+/// `send_sideband` does for sideband data.
+pub(crate) fn raw_packet(out: &mut dyn Write, data: &[u8]) -> Result<()> {
+    let length = data.len() + 4;
+    if length > pktline::MAX_PACKET {
+        return Err(Error::fatal(format!("protocol error: bad line length {length}")));
+    }
+    let header = format!("{length:04x}");
+    out.write_all(header.as_bytes())
+        .and_then(|()| out.write_all(data))
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                Error::ClosedOutput
+            } else {
+                Error::fatal(format!("write failure: {}", errno_text(&error)))
+            }
+        })
+}
+
 pub(crate) fn packet(out: &mut dyn Write, data: &[u8]) -> Result<()> {
     let mut handle = out;
     pktline::write(&mut handle, data).map_err(|error| match error {
@@ -367,7 +383,7 @@ pub(crate) fn sideband(out: &mut dyn Write, band: u8, data: &[u8], packet_max: u
         let mut line = Vec::with_capacity(part.len() + 1);
         line.push(band);
         line.extend_from_slice(part);
-        packet(out, &line)?;
+        raw_packet(out, &line)?;
     }
     Ok(())
 }
@@ -383,7 +399,7 @@ impl PacketWriter<'_> {
             let mut data = Vec::with_capacity(line.len() + 1);
             data.push(1);
             data.extend_from_slice(line);
-            packet(self.out, &data)
+            raw_packet(self.out, &data)
         } else {
             packet(self.out, line)
         }
@@ -398,7 +414,11 @@ impl PacketWriter<'_> {
     pub fn error(&mut self, text: &[u8]) -> Result<()> {
         let mut data = if self.sideband { vec![3] } else { b"ERR ".to_vec() };
         data.extend_from_slice(text);
-        packet(self.out, &data)
+        if self.sideband {
+            raw_packet(self.out, &data)
+        } else {
+            packet(self.out, &data)
+        }
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -768,7 +788,7 @@ pub(crate) fn parse_filter_option(existing: &mut Option<FilterOptions>, raw: &[u
     if existing.is_some() {
         return Err(Error::fatal("multiple filter-specs cannot be combined"));
     }
-    crate::list_objects::parse_filter(existing, raw)
+    crate::list_filter::parse_filter(existing, raw)
 }
 
 fn commit_headers(service: &Service, oid: &Oid) -> Result<crate::commit_object::Headers> {

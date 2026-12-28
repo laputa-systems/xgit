@@ -33,8 +33,6 @@ pub enum FilterOptions {
     Combine(Vec<FilterOptions>),
 }
 
-pub use crate::list_filter::parse_filter;
-
 #[derive(Default)]
 struct OmitSet {
     order: Vec<Oid>,
@@ -635,6 +633,17 @@ impl Traversal<'_, '_> {
         if flags & (UNINTERESTING | SEEN) != 0 {
             return Ok(());
         }
+        if self.revision.options().exclude_promisor_objects {
+            let odb = self.revision.odb();
+            let exists = match odb.exists(&oid) {
+                Ok(exists) => exists,
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            if !exists && crate::promisor::is_promisor_object(odb, &oid)? {
+                return Ok(());
+            }
+        }
         let path_len = base.len();
         base.extend_from_slice(name);
         let path = base.clone();
@@ -668,6 +677,11 @@ impl Traversal<'_, '_> {
         let parsed = object.as_ref().is_some_and(|object| object.kind == ObjectKind::Tree);
         if !parsed {
             if self.revision.options().ignore_missing_links {
+                return Ok(());
+            }
+            if self.revision.options().exclude_promisor_objects
+                && crate::promisor::is_promisor_object(self.revision.odb(), &oid)?
+            {
                 return Ok(());
             }
             if !self.revision.options().do_not_die_on_missing_objects {

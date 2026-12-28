@@ -135,20 +135,6 @@ impl PackWrite<'_> {
         if self.options.rev_list_index {
             revision.add_indexed_objects(0)?;
         }
-        if exclude_promisor {
-            let promises: Vec<Vec<crate::oid::Oid>> = self
-                .packs
-                .list
-                .iter()
-                .filter(|pack| pack.promisor)
-                .map(|pack| (0..pack.index.len()).filter_map(|at| pack.index.oid(at)).collect())
-                .collect();
-            for oids in promises {
-                for oid in oids {
-                    revision.set_flags(oid, UNINTERESTING);
-                }
-            }
-        }
         let mut flags = 0u32;
         let mut uninteresting_roots: Vec<Oid> = Vec::new();
         for line in &lines {

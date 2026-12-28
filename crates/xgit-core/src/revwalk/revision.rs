@@ -743,6 +743,15 @@ impl<'a> Revision<'a> {
         };
         actual_flags &= !0;
         let Some(oid) = self.resolve_committish(name)? else { return Ok(false) };
+        if self.options.exclude_promisor_objects
+            && self.object_kind(&oid)?.is_none()
+            && crate::promisor::is_promisor_object(self.odb, &oid)?
+        {
+            if self.options.ignore_missing || self.options.do_not_die_on_missing_objects {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
         let Some(commit) = self.peel_to_commit(oid)? else { return Ok(false) };
         let Some(data) = self.commit_info_with_graph(commit)? else { return Ok(false) };
         if exclude_parent != 0 && exclude_parent > data.parents.len() as i64 {
@@ -1463,6 +1472,12 @@ impl<'a> Revision<'a> {
         for entry in pending {
             self.handle_pending(entry)?;
         }
+        if self.options.exclude_promisor_objects {
+            let promised = self.odb.promisor_pack_objects().map_err(Error::from)?;
+            for oid in promised {
+                self.set_flag(oid, UNINTERESTING | SEEN);
+            }
+        }
         self.prepare_bloom_filters()?;
         if !self.options.unsorted_input {
             self.sort_commits_by_date();
@@ -1983,6 +1998,14 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
                 || self.rev.options.do_not_die_on_missing_objects;
             let present = self.rev.load_node(parent, gently)?;
             if !present {
+                if self.rev.options.exclude_promisor_objects
+                    && crate::promisor::is_promisor_object(self.rev.odb, &parent)?
+                {
+                    if self.rev.options.first_parent_only {
+                        break;
+                    }
+                    continue;
+                }
                 if self.rev.options.do_not_die_on_missing_objects {
                     if self.rev.missing_commit_set.insert(parent) {
                         self.rev.missing_commits.push(parent);
