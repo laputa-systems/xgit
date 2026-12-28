@@ -45,7 +45,6 @@ t4067-diff-partial-clone	2-5,9
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5319-multi-pack-index	60
-t5327-multi-pack-bitmaps-rev	4-5,46,48-50,91,113,115-116,157,161-162,203,205-207,248,270,272-273,314
 t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
 t5401-update-hooks	12
@@ -65,7 +64,6 @@ t5539-fetch-http-shallow	3
 t5541-http-push-smart	41
 t5545-push-options	4
 t5547-push-quarantine	7-8
-t5551-http-fetch-smart	37-38,44-46,48-50,56-57
 t5604-clone-reference	27-29,31,33,35
 t5605-clone-local	9-11,13-14,21,23
 t5607-clone-bundle	3,5-6,8,12-13,17
@@ -115,6 +113,5 @@ t7705-repack-incremental-midx	1-3,11
 t7810-grep	265
 t7814-grep-recurse-submodules	33
 t9350-fast-export	36-37
-t9351-fast-export-anonymize	2,4,6,11-15,17
 t9903-bash-prompt	16
 x5584-http-retry-after-zero	2
