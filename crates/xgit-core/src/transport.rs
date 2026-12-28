@@ -973,6 +973,7 @@ pub struct Transport {
     hash: HashKind,
     advertisement: Option<RefsAdvertisement>,
     family: connect::Family,
+    bundle: bool,
 }
 
 fn is_urlschemechar(first: bool, byte: u8) -> bool {
@@ -1018,8 +1019,9 @@ impl Transport {
         if url.starts_with(b"rsync:") {
             return Err(Error::fatal("git-over-rsync is no longer supported"));
         }
-        if url::url_is_local_not_ssh(&url) && is_bundle_file(&url) {
-            return Err(Error::unsupported("the bundle transport"));
+        let bundle = url::url_is_local_not_ssh(&url) && is_bundle_file(&url);
+        if bundle {
+            connect::check_transport_allowed(environment, config, "file")?;
         }
         let builtin = is_http.is_some()
             || !url::is_url(&url)
@@ -1056,11 +1058,16 @@ impl Transport {
             hash: HashKind::Sha1,
             advertisement: None,
             family: connect::Family::Auto,
+            bundle,
         })
     }
 
     pub fn hash(&self) -> HashKind {
         self.hash
+    }
+
+    pub fn is_bundle(&self) -> bool {
+        self.bundle
     }
 
     /// The address family option passed to `git_connect`.
@@ -1073,6 +1080,26 @@ impl Transport {
     pub fn get_remote_refs(&mut self, options: &LsRefsOptions) -> Result<RefsAdvertisement> {
         if let Some(advertisement) = &self.advertisement {
             return Ok(advertisement.clone());
+        }
+        if self.bundle {
+            let path = std::path::Path::new(OsStr::from_bytes(&self.url));
+            let (header, _file) = crate::bundle::read_bundle_header(path).map_err(|_| {
+                Error::fatal(message([&"could not read bundle '" as _, &self.url as _, &"'" as _]))
+            })?;
+            let refs = header
+                .references
+                .iter()
+                .rev()
+                .map(|(oid, name)| RemoteRef {
+                    name: name.clone(),
+                    oid: *oid,
+                    symref: None,
+                })
+                .collect();
+            let advertisement = RefsAdvertisement { hash: header.hash, refs, unborn_head: None };
+            self.hash = advertisement.hash;
+            self.advertisement = Some(advertisement.clone());
+            return Ok(advertisement);
         }
         let version = connect::client_protocol_version(&self.environment, &self.config)?;
         self.version = version;
@@ -1235,6 +1262,9 @@ impl Transport {
     /// Asks the server for its advertised bundle list when `transfer.bundleURI` is true.
     /// Reports failures without stopping the clone, as upstream `transport_get_remote_bundle_uri`.
     pub(crate) fn get_remote_bundle_uri(&mut self) -> Option<crate::clone::uri::BundleList> {
+        if self.bundle {
+            return None;
+        }
         let enabled = self
             .config
             .get("transfer.bundleuri")

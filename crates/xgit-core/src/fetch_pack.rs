@@ -27,6 +27,7 @@ use crate::repository::Repository;
 use crate::{Error, Result};
 
 pub use object_info::{fetch_object_info, ObjectInfoResults};
+pub(crate) use receive::{fetch_fsck_msg_types, fsck_objects as fetch_fsck_objects};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchStatus {
@@ -55,6 +56,7 @@ pub enum Filter {
     None,
     BlobNone,
     BlobLimit(u64),
+    TreeDepth(u64),
 }
 
 impl Filter {
@@ -68,8 +70,13 @@ impl Filter {
             }
             return Err(Error::fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _])));
         }
+        if let Some(value) = spec.strip_prefix(b"tree:") {
+            return match parse_ulong(value) {
+                Some(depth) => Ok(Self::TreeDepth(depth)),
+                None => Err(Error::fatal(b"expected 'tree:<depth>'".to_vec())),
+            };
+        }
         if spec == b"auto"
-            || spec.starts_with(b"tree:")
             || spec.starts_with(b"sparse:oid=")
             || spec.starts_with(b"object:type=")
             || spec.starts_with(b"combine:")
@@ -84,6 +91,7 @@ impl Filter {
             Self::None => None,
             Self::BlobNone => Some(b"blob:none".to_vec()),
             Self::BlobLimit(limit) => Some(format!("blob:limit={limit}").into_bytes()),
+            Self::TreeDepth(depth) => Some(format!("tree:{depth}").into_bytes()),
         }
     }
 
@@ -92,12 +100,13 @@ impl Filter {
             Self::None => None,
             Self::BlobNone => Some("blob:none"),
             Self::BlobLimit(_) => Some("blob:limit"),
+            Self::TreeDepth(_) => Some("tree"),
         }
     }
 
     pub fn omits_blob(&self, size: u64) -> bool {
         match self {
-            Self::None => false,
+            Self::None | Self::TreeDepth(_) => false,
             Self::BlobNone => true,
             Self::BlobLimit(limit) => size >= *limit,
         }

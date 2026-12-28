@@ -4,7 +4,7 @@
 //! the wants, except what is reachable from the haves, cut at shallow grafts, after the
 //! object filter.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 
 use crate::commit_object::Headers;
@@ -78,6 +78,9 @@ fn collect_wanted(
     excluded: &HashSet<Oid>,
     filter: &Filter,
 ) -> Result<Vec<Oid>> {
+    if let Filter::TreeDepth(limit) = filter {
+        return collect_wanted_depth(walker, wants, excluded, *limit);
+    }
     let direct: HashSet<Oid> = wants.iter().copied().collect();
     let mut seen: HashSet<Oid> = HashSet::new();
     let mut included = Vec::new();
@@ -114,6 +117,107 @@ fn collect_wanted(
                     continue;
                 }
                 included.push(oid);
+            }
+        }
+    }
+    Ok(included)
+}
+
+enum DepthTask {
+    Object(Oid, bool),
+    Tree(Oid, u64),
+    Blob(Oid, u64),
+}
+
+fn collect_wanted_depth(
+    walker: &Walker<'_>,
+    wants: &[Oid],
+    excluded: &HashSet<Oid>,
+    limit: u64,
+) -> Result<Vec<Oid>> {
+    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut tree_min: HashMap<Oid, u64> = HashMap::new();
+    let mut blobs: HashSet<Oid> = HashSet::new();
+    let mut included = Vec::new();
+    let mut stack: Vec<DepthTask> = wants.iter().rev().map(|oid| DepthTask::Object(*oid, true)).collect();
+    while let Some(task) = stack.pop() {
+        match task {
+            DepthTask::Object(oid, direct) => {
+                if excluded.contains(&oid) {
+                    continue;
+                }
+                let Some(object) = walker.odb.read(&oid)? else { continue };
+                match object.kind {
+                    ObjectKind::Commit => {
+                        if !seen.insert(oid) {
+                            continue;
+                        }
+                        included.push(oid);
+                        let (tree_oid, parents) = walker.commit(&oid, &object.data)?;
+                        stack.push(DepthTask::Tree(tree_oid, 0));
+                        for parent in parents {
+                            stack.push(DepthTask::Object(parent, false));
+                        }
+                    }
+                    ObjectKind::Tag => {
+                        if !seen.insert(oid) {
+                            continue;
+                        }
+                        included.push(oid);
+                        if let Some(target) = walker.tag_target(&oid, &object.data)? {
+                            stack.push(DepthTask::Object(target, false));
+                        }
+                    }
+                    ObjectKind::Tree => {
+                        if direct {
+                            included.push(oid);
+                        }
+                        stack.push(DepthTask::Tree(oid, 0));
+                    }
+                    ObjectKind::Blob => {
+                        if direct {
+                            included.push(oid);
+                        } else {
+                            stack.push(DepthTask::Blob(oid, 0));
+                        }
+                    }
+                }
+            }
+            DepthTask::Tree(oid, depth) => {
+                if excluded.contains(&oid) {
+                    continue;
+                }
+                if tree_min.get(&oid).is_some_and(|seen| depth >= *seen) {
+                    continue;
+                }
+                tree_min.insert(oid, depth);
+                if depth >= limit {
+                    continue;
+                }
+                included.push(oid);
+                let Some(object) = walker.odb.read(&oid)? else { continue };
+                if object.kind != ObjectKind::Tree {
+                    continue;
+                }
+                for entry in tree::entries(&object.data, walker.hash) {
+                    let entry = entry?;
+                    if entry.mode == tree::Mode::GITLINK {
+                        continue;
+                    }
+                    if entry.mode == tree::Mode::DIRECTORY {
+                        stack.push(DepthTask::Tree(entry.oid, depth + 1));
+                    } else {
+                        stack.push(DepthTask::Blob(entry.oid, depth + 1));
+                    }
+                }
+            }
+            DepthTask::Blob(oid, depth) => {
+                if excluded.contains(&oid) || depth >= limit {
+                    continue;
+                }
+                if blobs.insert(oid) {
+                    included.push(oid);
+                }
             }
         }
     }
@@ -197,5 +301,18 @@ mod tests {
         assert!(Filter::BlobLimit(0).omits_blob(0));
         assert!(!Filter::BlobLimit(5).omits_blob(4));
         assert!(Filter::BlobLimit(5).omits_blob(5));
+        assert!(!Filter::TreeDepth(0).omits_blob(0));
+    }
+
+    #[test]
+    fn tree_depth_filter_parses_and_prints() {
+        assert_eq!(Filter::parse(b"tree:0").unwrap(), Filter::TreeDepth(0));
+        assert_eq!(Filter::parse(b"tree:1").unwrap(), Filter::TreeDepth(1));
+        assert_eq!(Filter::TreeDepth(2).spec().as_deref(), Some(b"tree:2".as_slice()));
+        assert_eq!(Filter::TreeDepth(2).config_name(), Some("tree"));
+        assert_eq!(
+            Filter::parse(b"tree:x").unwrap_err(),
+            Error::Fatal(b"expected 'tree:<depth>'".to_vec())
+        );
     }
 }

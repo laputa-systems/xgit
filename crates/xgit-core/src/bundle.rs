@@ -341,6 +341,37 @@ pub fn verify_bundle(
     Ok(0)
 }
 
+/// Takes a bundle named by a transport URL into the object database, as the bundle transport
+/// does when fetching. Returns 1 when verification failed after printing its messages.
+///
+/// # Errors
+///
+/// Fails when the bundle cannot be read or `index-pack` could not be run or failed.
+pub fn fetch_from_bundle(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    path: &Path,
+    progress: bool,
+    out: Output<'_>,
+    stderr: &mut dyn Write,
+) -> Result<u8> {
+    let (header, input) = read_bundle_header(path)?;
+    let fsck = crate::fetch_pack::fetch_fsck_objects(&repository.config)?;
+    let msg_types = crate::fetch_pack::fetch_fsck_msg_types(&repository.config, environment)?;
+    let mut options = UnbundleOptions { flags: 0, fsck_msg_types: None };
+    if fsck {
+        options.flags |= VERIFY_BUNDLE_FSCK;
+        if !msg_types.is_empty() {
+            let mut types = b"=".to_vec();
+            types.extend_from_slice(&msg_types);
+            options.fsck_msg_types = Some(types);
+        }
+    }
+    let extra: Vec<Vec<u8>> = if progress { vec![b"-v".to_vec()] } else { Vec::new() };
+    unbundle(repository, environment, directory, &header, input, &extra, &options, out, stderr)
+}
+
 /// Takes the pack of a bundle into the object database after checking its prerequisites.
 /// Returns 1 when verification failed after printing its messages.
 ///
