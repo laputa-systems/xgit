@@ -6,7 +6,7 @@ mod options;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -19,7 +19,9 @@ use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::help;
 use xgit_core::interrupt::remove_temporaries;
-use xgit_core::run_command::kill_children;
+use xgit_core::odb::Notices;
+use xgit_core::quote;
+use xgit_core::run_command::{ChildProcess, kill_children};
 use xgit_core::{Error, Result, trace2};
 
 use crate::commands::{COMMANDS, Setup, UPSTREAM, setup};
@@ -147,7 +149,7 @@ fn run(context: &mut Context<'_>, words: &[OsString]) -> Result<u8> {
     let name = Path::new(program).file_name().unwrap_or_default();
     if let Some(command) = name.as_bytes().strip_prefix(b"git-") {
         setup_path(context)?;
-        return dispatch(context, OsStr::from_bytes(command), words);
+        return dispatch_dashed(context, OsStr::from_bytes(command), words);
     }
     if name == "scalar" {
         setup_path(context)?;
@@ -194,47 +196,171 @@ fn trace_command(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]
     }
 }
 
+/// A `git-<name>` invocation runs the compiled command of that name and nothing else: upstream
+/// dies here instead of starting another program or expanding an alias.
+fn dispatch_dashed(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<u8> {
+    let found = COMMANDS.iter().find(|(command, _)| name == *command).map(|(_, run)| *run);
+    match found {
+        Some(run) => run_builtin(context, name, arguments, run),
+        None => {
+            let text = message([&"cannot handle " as _, &name.as_bytes() as _, &" as a builtin" as _]);
+            Err(Error::fatal(text))
+        }
+    }
+}
+
+fn run_builtin(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString], run: commands::Run) -> Result<u8> {
+    trace_command(context, name, arguments);
+    let mut argv: Vec<&[u8]> = Vec::with_capacity(arguments.len() + 1);
+    argv.push(name.as_bytes());
+    argv.extend(arguments.iter().map(|word| word.as_bytes()));
+    xgit_core::trace::builtin_argv(&argv);
+    run(context, arguments)
+}
+
 fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<u8> {
     if name != "help" && arguments.first().is_some_and(|word| word == "--help") {
         return dispatch(context, OsStr::new("help"), &["--exclude-guides".into(), name.to_owned()]);
     }
-    if let Some((_, run)) = COMMANDS.iter().find(|(command, _)| name == *command) {
-        trace_command(context, name, arguments);
-        let mut argv: Vec<&[u8]> = Vec::with_capacity(arguments.len() + 1);
-        argv.push(name.as_bytes());
-        argv.extend(arguments.iter().map(|word| word.as_bytes()));
-        xgit_core::trace::builtin_argv(&argv);
-        return run(context, arguments);
-    }
-    let requested_help = matches!(arguments, [word] if word == "-h");
-    if requested_help {
-        if let Some(usage) = help::unimplemented_usage(name.as_bytes()) {
-            return Err(Error::Usage { text: usage.to_vec(), requested: true });
+    let mut words = Vec::with_capacity(arguments.len() + 1);
+    words.push(name.to_os_string());
+    words.extend_from_slice(arguments);
+    let mut expanded: Vec<Vec<u8>> = Vec::new();
+    let mut helped = false;
+    loop {
+        let command = words[0].clone();
+        let arguments = words[1..].to_vec();
+        let deprecated = help::deprecated_commands().iter().any(|builtin| builtin == command.as_bytes());
+        if deprecated && expand_alias(context, &mut words, &mut expanded)? {
+            continue;
         }
-        if name == "pickaxe" {
-            // Upstream's undocumented alias of blame, whose usage `-h` prints.
-            let run = COMMANDS.iter().find(|(command, _)| *command == "blame").map(|(_, run)| *run);
-            if let Some(run) = run {
-                trace_command(context, name, arguments);
-                let mut argv: Vec<&[u8]> = Vec::with_capacity(2);
-                argv.push(name.as_bytes());
-                argv.push(b"-h");
-                xgit_core::trace::builtin_argv(&argv);
-                return run(context, arguments);
+        if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| command == *candidate) {
+            return run_builtin(context, &command, &arguments, *run);
+        }
+        if matches!(arguments.as_slice(), [word] if word == "-h") {
+            if let Some(usage) = help::unimplemented_usage(command.as_bytes()) {
+                return Err(Error::Usage { text: usage.to_vec(), requested: true });
+            }
+            if command == "pickaxe" {
+                // Upstream's undocumented alias of blame, whose usage `-h` prints.
+                if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| *candidate == "blame") {
+                    return run_builtin(context, &command, &arguments, *run);
+                }
             }
         }
+        if UPSTREAM.lines().any(|candidate| command == candidate) {
+            return Err(Error::Unsupported(message([&"command " as _, &command.as_bytes() as _])));
+        }
+        if let Some(status) = run_dashed(context, &command, &arguments)? {
+            return Ok(status);
+        }
+        if expand_alias(context, &mut words, &mut expanded)? {
+            continue;
+        }
+        if !helped {
+            helped = true;
+            let directory = context.directory()?.to_owned();
+            let exec = exec_path(&context.environment)?;
+            let answer = help::unknown_command(
+                &context.environment,
+                &directory,
+                Some(Path::new(&exec)),
+                command.as_bytes(),
+            )?;
+            match answer {
+                help::Unknown::Exit { stderr } => {
+                    let _ = io::stderr().lock().write_all(&stderr);
+                    return Ok(1);
+                }
+                help::Unknown::Assumed { stderr, command: assumed } => {
+                    let _ = io::stderr().lock().write_all(&stderr);
+                    words[0] = OsString::from_vec(assumed);
+                    continue;
+                }
+            }
+        }
+        let text = message([
+            &"failed to run command '" as _,
+            &command.as_bytes() as _,
+            &"': No such file or directory\n" as _,
+        ]);
+        let _ = io::stderr().lock().write_all(&text);
+        return Ok(1);
     }
-    if UPSTREAM.lines().any(|command| name == command) {
-        return Err(Error::Unsupported(message([&"command " as _, &name as _])));
+}
+
+/// Upstream `handle_alias`: replaces the command with the alias words, keeping the arguments
+/// the user gave. Shell aliases and aliases with global options are refused.
+fn expand_alias(context: &mut Context<'_>, words: &mut Vec<OsString>, expanded: &mut Vec<Vec<u8>>) -> Result<bool> {
+    let name = words[0].as_bytes().to_vec();
+    let directory = context.directory()?.to_owned();
+    let config = Config::load_early(&context.environment, &directory)?;
+    let Some(alias) = help::alias_lookup(&config, &name)? else { return Ok(false) };
+    if words.len() == 2 && words[1] == "-h" {
+        let line = message([&"'" as _, &name as _, &"' is aliased to '" as _, &alias as _, &"'\n" as _]);
+        let _ = io::stderr().lock().write_all(&line);
     }
-    let config = Config::load_early(&context.environment, context.directory()?)?;
-    let alias = [b"alias.", name.as_bytes()].concat();
-    if config.entries().iter().any(|entry| entry.key.eq_ignore_ascii_case(&alias)) {
-        return Err(Error::Unsupported(message([&"alias " as _, &name as _])));
+    if alias.starts_with(b"!") {
+        return Err(Error::Unsupported(message([&"shell alias " as _, &name as _])));
     }
-    let text = message([&"git: '" as _, &name as _, &"' is not a git command. See 'git --help'.\n" as _]);
-    let _ = io::stderr().lock().write_all(&text);
-    Err(Error::Status(1))
+    let split = quote::split_cmdline(&alias).map_err(|reason| {
+        let text = message([&"bad alias." as _, &name as _, &" string: " as _, &reason.as_bytes() as _]);
+        Error::fatal(text)
+    })?;
+    let Some(first) = split.first() else {
+        return Err(Error::fatal(message([&"empty alias for " as _, &name as _])));
+    };
+    if first.starts_with(b"-") {
+        return Err(Error::Unsupported(message([&"options in alias " as _, &name as _])));
+    }
+    if *first == name {
+        return Err(Error::fatal(message([&"recursive alias: " as _, &name as _])));
+    }
+    expanded.push(name);
+    if let Some(seen) = expanded.iter().position(|item| item == first) {
+        let mut text = message([
+            &"alias loop detected: expansion of '" as _,
+            &expanded[0] as _,
+            &"' does not terminate:" as _,
+        ]);
+        for (index, item) in expanded.iter().enumerate() {
+            text.extend_from_slice(b"\n  ");
+            text.extend_from_slice(item);
+            if index == seen {
+                text.extend_from_slice(b" <==");
+            } else if index + 1 == expanded.len() {
+                text.extend_from_slice(b" ==>");
+            }
+        }
+        return Err(Error::fatal(text));
+    }
+    let tail: Vec<OsString> = words[1..].to_vec();
+    *words = split.into_iter().map(OsString::from_vec).collect();
+    words.extend(tail);
+    Ok(true)
+}
+
+/// Upstream `execv_dashed_external`: runs the installed `git-<name>` program on `PATH`, or
+/// reports that there is none.
+fn run_dashed(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<Option<u8>> {
+    let program = [b"git-".as_slice(), name.as_bytes()].concat();
+    if help::find_in_path(&context.environment, &program).is_none() {
+        return Ok(None);
+    }
+    let notices = Notices::default();
+    let mut child_words = Vec::with_capacity(arguments.len() + 1);
+    child_words.push(OsString::from_vec(program));
+    child_words.extend_from_slice(arguments);
+    let mut child = ChildProcess::new(&context.environment, child_words);
+    child.clean_on_exit = true;
+    child.class = Some("dashed");
+    let status = child.run(&notices);
+    if status < 0 {
+        let mut err = io::stderr().lock();
+        let _ = notices.write_to(&mut err);
+        return Ok(Some(128));
+    }
+    Ok(Some(status as u8))
 }
 
 fn misuse(text: &str) -> Error {

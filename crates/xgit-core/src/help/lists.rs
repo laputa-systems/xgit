@@ -113,6 +113,21 @@ fn list_commands_in_dir(names: &mut Vec<Vec<u8>>, directory: &Path, prefix: &[u8
     }
 }
 
+/// The first executable file named `name` on `PATH`; an empty entry means the current
+/// directory, as upstream `locate_in_PATH`. Dispatch uses it for the `git-<name>` programs.
+pub fn find_in_path(environment: &Environment, name: &[u8]) -> Option<PathBuf> {
+    let path = environment.get("PATH")?;
+    path.as_bytes().split(|&byte| byte == b':').find_map(|directory| {
+        let directory = if directory.is_empty() {
+            Path::new(".")
+        } else {
+            Path::new(std::ffi::OsStr::from_bytes(directory))
+        };
+        let file = directory.join(std::ffi::OsStr::from_bytes(name));
+        is_executable(&file).then_some(file)
+    })
+}
+
 fn sort_unique(names: &mut Vec<Vec<u8>>) {
     names.sort();
     names.dedup();
