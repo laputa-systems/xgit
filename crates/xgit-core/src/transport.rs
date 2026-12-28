@@ -1186,6 +1186,7 @@ impl Transport {
                 connection: None,
                 is_http: false,
                 ext,
+                bundle: false,
                 hash: HashKind::Sha1,
                 advertisement: None,
                 family: connect::Family::Auto,
