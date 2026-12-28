@@ -777,3 +777,77 @@ pub(crate) fn run(
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::super::{Options, Settings};
+    use super::*;
+    use crate::ident::IdentSettings;
+    use crate::loose;
+    use crate::object::ObjectKind;
+    use crate::object_name::ObjectNames;
+    use crate::odb::tests::Fixture;
+    use crate::stripspace;
+
+    #[test]
+    fn directory_to_symlink_result_is_not_blocked_as_dirty() {
+        let fixture = Fixture::new("merge-dir-to-symlink", crate::oid::HashKind::Sha1);
+        let empty = fixture.put(ObjectKind::Blob, b"");
+        let link = fixture.put(ObjectKind::Blob, b"b-2");
+        let c = fixture.tree(&[("100644", "d", empty)]);
+        let ab = fixture.tree(&[("40000", "c", c)]);
+        let ab2 = fixture.tree(&[("40000", "c", c)]);
+        let old_a = fixture.tree(&[("40000", "b-2", ab2), ("40000", "b", ab)]);
+        let new_a = fixture.tree(&[("40000", "b-2", ab2), ("120000", "b", link)]);
+        let head_tree = fixture.tree(&[("40000", "a", old_a)]);
+        let result_tree = fixture.tree(&[("40000", "a", new_a)]);
+
+        let root = fixture.root();
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        fs::create_dir_all(root.join("a/b-2/c")).unwrap();
+        fs::write(root.join("a/b/c/d"), b"").unwrap();
+        fs::write(root.join("a/b-2/c/d"), b"").unwrap();
+
+        let mut index = Index::empty(fixture.hash());
+        index.replace_entries(vec![
+            Entry::new(b"a/b-2/c/d".to_vec(), Stage::Merged, Mode::FILE, empty),
+            Entry::new(b"a/b/c/d".to_vec(), Stage::Merged, Mode::FILE, empty),
+        ]);
+
+        let refs = fixture.refs();
+        let odb = fixture.odb();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let repository = &fixture.repository;
+        let environment = &fixture.environment;
+        let directory = fixture.root();
+        let session = Session {
+            repository,
+            environment,
+            child_environment: environment.clone(),
+            directory,
+            refs: &refs,
+            odb: &odb,
+            names: ObjectNames::new(repository, environment, directory, &refs, &odb),
+            index_path: Index::path(repository, environment, directory),
+            options: Options::default(),
+            settings: Settings::load(&repository.config, None).unwrap(),
+            comment_line: stripspace::comment_marker(&repository.config).unwrap(),
+            ident_settings: IdentSettings::from_config(&repository.config).unwrap(),
+            writer: loose::Writer::open(&odb, &repository.config, environment).unwrap(),
+            hash: fixture.hash(),
+            merge_msg: Vec::new(),
+            out: &mut out,
+            err: &mut err,
+        };
+
+        let dirty = dirty_worktree_paths(&session, &index, &head_tree, &result_tree).unwrap();
+        assert!(dirty.is_empty(), "a/b is a new path outside the index: {dirty:?}");
+
+        fs::write(root.join("a/b/c/d"), b"modified").unwrap();
+        let dirty = dirty_worktree_paths(&session, &index, &head_tree, &result_tree).unwrap();
+        assert_eq!(dirty, vec![b"a/b/c/d".to_vec()]);
+    }
+}
