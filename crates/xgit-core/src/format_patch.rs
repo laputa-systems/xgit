@@ -16,6 +16,7 @@ use crate::diff::{self, DiffEnv, Options as DiffOptions};
 use crate::diffcore;
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
+use crate::graph::{Graph, GraphCommit, GraphOptions};
 use crate::grep::{self, GrepOptions, HeaderField, PatternToken};
 use crate::ident::{self, IdentFlags, IdentSettings};
 use crate::index::Index;
@@ -1139,6 +1140,7 @@ struct State<'a> {
     range_diff: Option<Vec<u8>>,
     range_diff_notes: Option<Vec<Vec<u8>>>,
     max_count_given: bool,
+    graph: bool,
 }
 
 impl<'a> State<'a> {
@@ -1155,18 +1157,6 @@ impl<'a> State<'a> {
         }
         if cfg.no_prefix == Some(true) {
             diff.set_no_prefix();
-        }
-        if diff.stat_name_width.is_none()
-            && let Some(value) = request.config.integer("diff.statnamewidth")?
-            && value > 0
-        {
-            diff.stat_name_width = Some(value as usize);
-        }
-        if diff.stat_graph_width.is_none()
-            && let Some(value) = request.config.integer("diff.statgraphwidth")?
-            && value > 0
-        {
-            diff.stat_graph_width = Some(value as usize);
         }
         diff.recursive = true;
         diff.allow_textconv = true;
@@ -1227,6 +1217,7 @@ impl<'a> State<'a> {
             range_diff: None,
             range_diff_notes: None,
             max_count_given: false,
+            graph: false,
         })
     }
 
@@ -1601,6 +1592,14 @@ impl<'a> State<'a> {
             self.root_given = true;
             return Ok(true);
         }
+        if arg == b"--graph" {
+            self.graph = true;
+            return Ok(true);
+        }
+        if arg == b"--no-graph" {
+            self.graph = false;
+            return Ok(true);
+        }
         if arg == b"--all" {
             self.revision.add_all_refs(0)?;
             self.rev_input_given = true;
@@ -1956,6 +1955,7 @@ impl<'a> State<'a> {
             range_diff,
             range_diff_notes,
             max_count_given,
+            graph,
         } = self;
         let _ = max_count_given;
 
@@ -2161,9 +2161,19 @@ impl<'a> State<'a> {
         revision.options_mut().boundary = 1;
         revision.prepare()?;
         let mut commits: Vec<RevCommit> = Vec::new();
+        let mut walk: Vec<GraphCommit> = Vec::new();
         let mut origin: Option<Oid> = None;
         let mut boundary_count = 0usize;
         while let Some(commit) = revision.next_commit()? {
+            if graph {
+                walk.push(GraphCommit {
+                    oid: commit.oid,
+                    date: commit.date,
+                    author_date: 0,
+                    flags: commit.flags,
+                    parents: commit.parents.clone(),
+                });
+            }
             if commit.flags & BOUNDARY != 0 {
                 boundary_count += 1;
                 if boundary_count == 1 {
@@ -2410,6 +2420,7 @@ impl<'a> State<'a> {
             patch_name_max: cfg.fmt_patch_name_max,
             reroll_count: reroll_count.clone(),
         };
+        let graph_indent = request.config.flag("log.graphindent")?.unwrap_or(true);
         let log_options = LogTreeOptions {
             format: if use_stdout && cfg.mboxrd { CommitFormat::Mboxrd } else { format },
             verbose_header: true,
@@ -2424,6 +2435,8 @@ impl<'a> State<'a> {
             expand_tabs_in_log: 0,
             use_color: false,
             date_mode: DateMode::default(),
+            graph,
+            graph_indent,
             ..LogTreeOptions::default()
         };
         let mut tree = LogTree::new(
@@ -2445,6 +2458,43 @@ impl<'a> State<'a> {
             Some(&index),
             now,
         )?;
+        if graph {
+            let mut interesting: HashSet<Oid> = walk.iter().map(|commit| commit.oid).collect();
+            for commit in &walk {
+                for parent in &commit.parents {
+                    if revision.node_flags(parent) & UNINTERESTING == 0 {
+                        interesting.insert(*parent);
+                    }
+                }
+            }
+            let mut child_shown = HashSet::new();
+            if revision.options().boundary != 0 {
+                for commit in &commits {
+                    if commit.flags & BOUNDARY != 0 {
+                        continue;
+                    }
+                    for parent in &commit.parents {
+                        child_shown.insert(*parent);
+                    }
+                }
+            }
+            let graph_options = GraphOptions::from_config(
+                request.config,
+                false,
+                revision.options().left_right,
+                revision.options().cherry_mark,
+                revision.options().boundary != 0,
+                revision.options().first_parent_only,
+                0,
+                graph_indent,
+            );
+            let mut graph_state = Graph::new(graph_options, interesting, child_shown);
+            for index in 0..walk.len() {
+                let lookahead = walk[index + 1..walk.len().min(index + 3)].to_vec();
+                graph_state.update(&walk[index], &lookahead);
+            }
+            tree.graph = Some(graph_state);
+        }
         let settings = IdentSettings::from_config(request.config)?;
         let (signoff_ident, signoff_needs_8bit) = if cfg.do_signoff {
             let ident = crate::commit::committer_name(request.environment, &settings)?;

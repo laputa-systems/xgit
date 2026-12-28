@@ -1608,18 +1608,7 @@ fn run_inner(
         if config.string("diff.renames")?.is_none() {
             diff.detect_rename = 1;
         }
-        if diff.stat_name_width.is_none()
-            && let Some(value) = config.integer("diff.statnamewidth")?
-            && value > 0
-        {
-            diff.stat_name_width = Some(value as usize);
-        }
-        if diff.stat_graph_width.is_none()
-            && let Some(value) = config.integer("diff.statgraphwidth")?
-            && value > 0
-        {
-            diff.stat_graph_width = Some(value as usize);
-        }
+        diff.apply_stat_config(&config)?;
         diff.recursive = true;
         diff.allow_textconv = true;
         diff.set_runtime(environment, &repository, odb.notices())?;

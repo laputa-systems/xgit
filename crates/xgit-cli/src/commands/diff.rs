@@ -1567,6 +1567,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         cli.diff.report_pending(odb.notices());
         read?;
         cli.diff.set_runtime(&environment, &repository, odb.notices())?;
+        cli.diff.init_stat_widths(&repository.config, &environment)?;
         cli.diff.allow_external = true;
         cli.diff.allow_textconv = true;
         let default_abbrev = core_abbrev(&repository.config, hash)?;
@@ -1649,6 +1650,7 @@ fn run_in_repository(
     cli.diff.report_pending(odb.notices());
     read?;
     cli.diff.set_runtime(environment, &repository, odb.notices())?;
+    cli.diff.init_stat_widths(&repository.config, environment)?;
     cli.diff.allow_external = true;
     cli.diff.allow_textconv = true;
     let hash = repository.format.hash;
