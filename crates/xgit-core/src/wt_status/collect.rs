@@ -564,7 +564,8 @@ fn collect_changes_worktree(
             let mut dirty = 0u8;
             if ignore != submodule::Ignore::Dirty {
                 let ignore_untracked = ignore == submodule::Ignore::Untracked
-                    || status.show_untracked_files == super::ShowUntracked::No;
+                    || (arg_ignore.is_none()
+                        && status.show_untracked_files == super::ShowUntracked::No);
                 dirty = submodule::is_modified(status, &entry.path, ignore_untracked)?;
             }
             if !changed && dirty == 0 {
