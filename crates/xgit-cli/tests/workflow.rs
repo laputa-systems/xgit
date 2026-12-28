@@ -668,6 +668,23 @@ fn packing_and_pack_transfer_run_natively() {
     assert!(mirror_fsck.status.success(), "{}", String::from_utf8_lossy(&mirror_fsck.stderr));
 }
 
+/// A repository with compatObjectFormat maps a nested tree to the other hash in the same
+/// transaction that wrote its subtrees.
+#[test]
+fn compat_object_format_writes_nested_trees_in_one_transaction() {
+    let workspace = Workspace::new("compat-tree");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "core.repositoryformatversion", "1"]);
+    repo.ok(&["config", "extensions.objectformat", "sha1"]);
+    repo.ok(&["config", "extensions.compatobjectformat", "sha256"]);
+    repo.write("dir/file.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "dir/file.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    assert_eq!(tree.len(), 40);
+    let compat = repo.ok(&["rev-parse", "--output-object-format=sha256", &tree]).trim().to_owned();
+    assert_eq!(compat.len(), 64);
+}
+
 /// switch creates and moves between branches and restore rewrites the index and worktree from a
 /// source tree, all natively on one repository.
 #[test]
