@@ -8,6 +8,7 @@ mod levenshtein;
 mod lists;
 mod table;
 mod unknown;
+mod usage;
 mod width;
 
 use std::path::Path;
@@ -26,10 +27,12 @@ pub use config::Listing;
 pub use lists::{
     CommandNames, is_builtin, is_git_command, list_all_main_cmds, list_all_other_cmds,
     list_cmds_by_category, list_cmds_by_config, load_command_list, parseopt_commands,
-    deprecated_commands, builtin_commands,
+    deprecated_commands, builtin_commands, find_in_path,
 };
 #[doc(inline)]
 pub use unknown::{Unknown, unknown_command};
+#[doc(inline)]
+pub use usage::unimplemented_usage;
 
 /// Upstream `git_usage_string`.
 pub const USAGE: &str = "\
