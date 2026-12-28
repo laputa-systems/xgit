@@ -17,6 +17,7 @@ use crate::oid::{HashKind, Oid};
 use crate::pktline;
 use crate::refs::{Peeled, Reference, Refs, Target};
 use crate::trace;
+use crate::upload_pack::Namespace;
 use crate::refname::{RefNameOptions, check_refname_format};
 use crate::refspec::Refspec;
 use crate::repository::Repository;
@@ -195,6 +196,151 @@ pub(crate) fn http_scheme(url: &[u8]) -> Option<&'static str> {
 
 pub(crate) fn is_http_url(url: &[u8]) -> bool {
     http_scheme(url).is_some()
+}
+
+/// Splits a `<name>::<command>` remote-helper address into the helper's name and the
+/// command after `::`, as upstream `transport_get` splits one. `None` when the URL has no
+/// `<name>::` prefix.
+pub(crate) fn helper_scheme(url: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut at = 0;
+    while at < url.len() && is_urlschemechar(at == 0, url[at]) {
+        at += 1;
+    }
+    let command = url.get(at..)?.strip_prefix(b"::")?;
+    Some((&url[..at], command))
+}
+
+/// The service names of a remote helper: upstream `connect_service_cmd` gives `git-` prefixed
+/// names, and `%s` strips it.
+fn service_names(service: &[u8]) -> (&[u8], &[u8]) {
+    (service, service.strip_prefix(b"git-").unwrap_or(service))
+}
+
+/// What an `ext::` command expands to: the program's arguments and, from `%G` and `%V`, the
+/// repository and virtual host of a git://-style request.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExtCommand {
+    arguments: Vec<Vec<u8>>,
+    git_req: Option<Vec<u8>>,
+    git_req_vhost: Option<Vec<u8>>,
+}
+
+/// Upstream `strip_escapes` of `builtin/remote-ext.c`: expands the placeholders of one
+/// argument of an `ext::` command at the start of `text` and returns it with the bytes it
+/// took, or `None` for the `%G` and `%V` arguments that name a git://-style request instead.
+fn ext_argument(text: &[u8], service: &[u8], request: &mut ExtCommand) -> Result<(Option<Vec<u8>>, usize)> {
+    let mut at = 0;
+    let mut escape = false;
+    let mut special = None;
+    while at < text.len() && (escape || text[at] != b' ') {
+        if escape {
+            match text[at] {
+                b' ' | b'%' | b's' | b'S' => {}
+                byte @ (b'G' | b'V') if at == 1 => special = Some(byte),
+                byte => {
+                    let mut shown = b"Bad remote-ext placeholder '%".to_vec();
+                    shown.push(byte);
+                    shown.extend_from_slice(b"'.");
+                    return Err(Error::fatal(shown));
+                }
+            }
+            escape = false;
+        } else {
+            escape = text[at] == b'%';
+        }
+        at += 1;
+    }
+    if escape {
+        return Err(Error::fatal("remote-ext command has incomplete placeholder"));
+    }
+    let argument = &text[..at];
+    let (full, short) = service_names(service);
+    let mut expanded = Vec::new();
+    let mut at = if special.is_some() { 2 } else { 0 };
+    let mut escape = false;
+    while at < argument.len() && (escape || argument[at] != b' ') {
+        if escape {
+            match argument[at] {
+                b' ' | b'%' => expanded.push(argument[at]),
+                b's' => expanded.extend_from_slice(short),
+                b'S' => expanded.extend_from_slice(full),
+                _ => {}
+            }
+            escape = false;
+        } else if argument[at] == b'%' {
+            escape = true;
+        } else {
+            expanded.push(argument[at]);
+        }
+        at += 1;
+    }
+    let consumed = at + usize::from(text.get(at) == Some(&b' '));
+    match special {
+        Some(b'G') => {
+            request.git_req = Some(expanded);
+            Ok((None, consumed))
+        }
+        Some(b'V') => {
+            request.git_req_vhost = Some(expanded);
+            Ok((None, consumed))
+        }
+        _ => Ok((Some(expanded), consumed)),
+    }
+}
+
+/// Expands the command of an `ext::` URL into its arguments, as upstream `parse_argv` of
+/// `builtin/remote-ext.c` does. The `%G` and `%V` arguments become a git://-style request.
+fn ext_arguments(command: &[u8], service: &[u8]) -> Result<ExtCommand> {
+    let mut rest = command;
+    let mut expanded = ExtCommand::default();
+    while !rest.is_empty() {
+        let (argument, consumed) = ext_argument(rest, service, &mut expanded)?;
+        rest = &rest[consumed..];
+        if let Some(argument) = argument {
+            expanded.arguments.push(argument);
+        }
+    }
+    Ok(expanded)
+}
+
+/// Spawns an `ext::` URL's upload-pack for listing and fetching. A custom upload-pack program
+/// has no place in the helper's own command, which names its service with `%s`.
+fn spawn_ext_upload(environment: &Environment, command: &[u8], program: &[u8]) -> Result<connect::Tunnel> {
+    if program != b"git-upload-pack" {
+        return Err(Error::unsupported(message([
+            &"an upload-pack program with the ext transport: " as _,
+            &program as _,
+        ])));
+    }
+    spawn_ext(environment, command, b"git-upload-pack")
+}
+
+/// Starts the command of an `ext::` URL, which carries the connection to the service in
+/// place of a remote helper, as upstream `builtin/remote-ext.c` does for `connect`.
+pub(crate) fn spawn_ext(environment: &Environment, command: &[u8], service: &[u8]) -> Result<connect::Tunnel> {
+    let ExtCommand { arguments, git_req, git_req_vhost } = ext_arguments(command, service)?;
+    if arguments.is_empty() {
+        return Err(Error::fatal("Can't run specified command"));
+    }
+    let (full, short) = service_names(service);
+    let mut child_environment = environment.clone();
+    child_environment.set("GIT_EXT_SERVICE", OsStr::from_bytes(full));
+    child_environment.set("GIT_EXT_SERVICE_NOPREFIX", OsStr::from_bytes(short));
+    let mut tunnel = connect::spawn_ext(&child_environment, arguments)?;
+    if let Some(repo) = git_req {
+        let mut request = Vec::new();
+        request.extend_from_slice(full);
+        request.push(b' ');
+        request.extend_from_slice(&repo);
+        request.push(0);
+        if let Some(vhost) = git_req_vhost {
+            request.extend_from_slice(b"host=");
+            request.extend_from_slice(&vhost);
+            request.push(0);
+        }
+        pktline::write(&mut tunnel, &request).map_err(|error| Error::fatal(error.message()))?;
+    }
+    Ok(tunnel)
 }
 
 #[derive(Debug)]
@@ -712,17 +858,28 @@ struct HeadInfo {
     symref: Option<Vec<u8>>,
 }
 
-fn resolve_head(refs: &Refs) -> Result<Option<HeadInfo>> {
-    match refs.read(b"HEAD")? {
+fn resolve_head(refs: &Refs, namespace: &Namespace) -> Result<Option<HeadInfo>> {
+    let full = namespace.full(b"HEAD");
+    match refs.read(&full)? {
         Some(Target::Oid(oid)) if !oid.is_null() => Ok(Some(HeadInfo { oid, symref: None })),
-        Some(Target::Symbolic(_)) => match refs.resolve(b"HEAD")? {
-            crate::refs::Resolution::Found { name, oid } if !oid.is_null() => {
-                Ok(Some(HeadInfo { oid, symref: Some(name) }))
-            }
+        Some(Target::Symbolic(_)) => match refs.resolve(&full)? {
+            crate::refs::Resolution::Found { name, oid } if !oid.is_null() => Ok(Some(HeadInfo {
+                oid,
+                symref: stripped_namespaced(namespace, &name).map(<[u8]>::to_vec),
+            })),
             _ => Ok(None),
         },
         _ => Ok(None),
     }
+}
+
+/// Upstream `strip_namespace`: the name a client sees for a ref stored under `namespace`, or
+/// `None` when the ref is outside it.
+fn stripped_namespaced<'a>(namespace: &Namespace, name: &'a [u8]) -> Option<&'a [u8]> {
+    if namespace.prefix().is_empty() {
+        return Some(name);
+    }
+    name.strip_prefix(namespace.prefix())
 }
 
 fn follow_ref_name(refs: &Refs, name: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -853,12 +1010,14 @@ fn local_refs(
     odb_environment.set("GIT_NO_REPLACE_OBJECTS", "1");
     let odb = Odb::open(repository, &odb_environment, &repository.git_dir, &refs)?;
     let rules = hide_rules(&repository.config)?;
-    let head = resolve_head(&refs)?;
+    let namespace = Namespace::read(&service.environment)?;
+    let head = resolve_head(&refs, &namespace)?;
+    let head_full = namespace.full(b"HEAD");
     let mut advertised = Vec::new();
 
     if version == ProtocolVersion::V2 {
         if let Some(head) = &head
-            && !ref_is_hidden(b"HEAD", b"HEAD", &rules)
+            && !ref_is_hidden(b"HEAD", &head_full, &rules)
             && ref_matches(&options.ref_prefixes, b"HEAD")
         {
             advertised.push(RemoteRef {
@@ -867,7 +1026,7 @@ fn local_refs(
                 symref: head.symref.clone(),
             });
             let reference = Reference {
-                name: b"HEAD".to_vec(),
+                name: head_full.clone(),
                 oid: head.oid,
                 is_symbolic: head.symref.is_some(),
                 peeled: Peeled::Unknown,
@@ -885,25 +1044,23 @@ fn local_refs(
             prefixes.push(Vec::new());
         }
         let prefixes = longest_prefixes(&prefixes);
-        let all = refs.list(b"refs/")?;
+        let all = refs.list(&namespace.list_prefix())?;
         for prefix in &prefixes {
-            for reference in all.iter().filter(|reference| reference.name.starts_with(prefix)) {
-                if ref_is_hidden(&reference.name, &reference.name, &rules) {
+            for reference in &all {
+                let Some(name) = stripped_namespaced(&namespace, &reference.name) else { continue };
+                if !name.starts_with(prefix) || ref_is_hidden(name, &reference.name, &rules) {
                     continue;
                 }
                 let symref = if reference.is_symbolic {
                     follow_ref_name(&refs, &reference.name)?
+                        .and_then(|target| stripped_namespaced(&namespace, &target).map(<[u8]>::to_vec))
                 } else {
                     None
                 };
-                advertised.push(RemoteRef {
-                    name: reference.name.clone(),
-                    oid: reference.oid,
-                    symref,
-                });
+                advertised.push(RemoteRef { name: name.to_vec(), oid: reference.oid, symref });
                 if let Some(peeled) = peeled_oid(&refs, &odb, reference) {
                     advertised.push(RemoteRef {
-                        name: [reference.name.as_slice(), b"^{}"].concat(),
+                        name: [name, b"^{}" as &[u8]].concat(),
                         oid: peeled,
                         symref: None,
                     });
@@ -912,7 +1069,7 @@ fn local_refs(
         }
     } else {
         if let Some(head) = &head
-            && !ref_is_hidden(b"HEAD", b"HEAD", &rules)
+            && !ref_is_hidden(b"HEAD", &head_full, &rules)
         {
             advertised.push(RemoteRef {
                 name: b"HEAD".to_vec(),
@@ -920,7 +1077,7 @@ fn local_refs(
                 symref: head.symref.clone(),
             });
             let reference = Reference {
-                name: b"HEAD".to_vec(),
+                name: head_full.clone(),
                 oid: head.oid,
                 is_symbolic: head.symref.is_some(),
                 peeled: Peeled::Unknown,
@@ -933,18 +1090,15 @@ fn local_refs(
                 });
             }
         }
-        for reference in refs.list(b"refs/")? {
-            if ref_is_hidden(&reference.name, &reference.name, &rules) {
+        for reference in refs.list(&namespace.list_prefix())? {
+            let Some(name) = stripped_namespaced(&namespace, &reference.name) else { continue };
+            if ref_is_hidden(name, &reference.name, &rules) {
                 continue;
             }
-            advertised.push(RemoteRef {
-                name: reference.name.clone(),
-                oid: reference.oid,
-                symref: None,
-            });
+            advertised.push(RemoteRef { name: name.to_vec(), oid: reference.oid, symref: None });
             if let Some(peeled) = peeled_oid(&refs, &odb, &reference) {
                 advertised.push(RemoteRef {
-                    name: [reference.name.as_slice(), b"^{}"].concat(),
+                    name: [name, b"^{}" as &[u8]].concat(),
                     oid: peeled,
                     symref: None,
                 });
@@ -970,6 +1124,8 @@ pub struct Transport {
     version: ProtocolVersion,
     connection: Option<Connection>,
     is_http: bool,
+    /// The command of an `ext::` URL, whose program carries the connection.
+    ext: Option<Vec<u8>>,
     hash: HashKind,
     advertisement: Option<RefsAdvertisement>,
     family: connect::Family,
@@ -1004,16 +1160,35 @@ impl Transport {
         if let Some(scheme) = is_http {
             connect::check_transport_allowed(environment, config, scheme)?;
         }
-        let mut p = 0;
-        while p < url.len() && is_urlschemechar(p == 0, url[p]) {
-            p += 1;
-        }
-        if url[p..].starts_with(b"::") {
-            return Err(Error::unsupported(message([
-                &"remote helper '" as _,
-                &&url[..p] as _,
-                &"'" as _,
-            ])));
+        let program = match uploadpack {
+            Some(program) => program.to_vec(),
+            None => remote.uploadpack.clone().unwrap_or_else(|| b"git-upload-pack".to_vec()),
+        };
+        if let Some((helper, command)) = helper_scheme(&url) {
+            if helper != b"ext" {
+                return Err(Error::unsupported(message([
+                    &"remote helper '" as _,
+                    &helper as _,
+                    &"'" as _,
+                ])));
+            }
+            connect::check_transport_allowed(environment, config, "ext")?;
+            let ext = Some(command.to_vec());
+            return Ok(Self {
+                environment: environment.clone(),
+                config: config.clone(),
+                url,
+                program,
+                cli_server_options: server_options,
+                remote_server_options: remote.server_options.clone(),
+                version: ProtocolVersion::V0,
+                connection: None,
+                is_http: false,
+                ext,
+                hash: HashKind::Sha1,
+                advertisement: None,
+                family: connect::Family::Auto,
+            });
         }
         if url.starts_with(b"rsync:") {
             return Err(Error::fatal("git-over-rsync is no longer supported"));
@@ -1039,10 +1214,6 @@ impl Transport {
                 &" transport" as _,
             ])));
         }
-        let program = match uploadpack {
-            Some(program) => program.to_vec(),
-            None => remote.uploadpack.clone().unwrap_or_else(|| b"git-upload-pack".to_vec()),
-        };
         Ok(Self {
             environment: environment.clone(),
             config: config.clone(),
@@ -1053,6 +1224,7 @@ impl Transport {
             version: ProtocolVersion::V0,
             connection: None,
             is_http: is_http.is_some(),
+            ext: None,
             hash: HashKind::Sha1,
             advertisement: None,
             family: connect::Family::Auto,
@@ -1080,17 +1252,24 @@ impl Transport {
             self.http_refs(options)?
         } else {
             if self.connection.is_none() {
-                let connection =
-                    connect::connect(&self.environment, &self.config, &self.url, &self.program, version, self.family.flags())?;
+                let connection = if let Some(command) = &self.ext {
+                    Connection::Tunnel(spawn_ext_upload(&self.environment, command, &self.program)?)
+                } else {
+                    connect::connect(
+                        &self.environment,
+                        &self.config,
+                        &self.url,
+                        &self.program,
+                        version,
+                        self.family.flags(),
+                    )?
+                };
                 self.connection = Some(connection);
             }
             match self.connection.as_mut() {
                 Some(Connection::Local(service)) => {
                     if version != ProtocolVersion::V2 {
                         die_if_server_options(self.cli_server_options.as_deref())?;
-                    }
-                    if service.environment.get("GIT_NAMESPACE").is_some_and(|namespace| !namespace.as_bytes().is_empty()) {
-                        return Err(Error::unsupported("namespaced refs in the local transport"));
                     }
                     let server_options = match self.cli_server_options.as_deref().filter(|options| !options.is_empty()) {
                         Some(options) => Some(options),
@@ -1945,5 +2124,69 @@ mod tests {
             Some(b"refs/remotes/o/HEAD:refs/remotes/o/main".as_slice())
         );
         assert_eq!(next_feature_value(caps, b"symref", &mut offset), None);
+    }
+
+    #[test]
+    fn helper_scheme_splits_a_remote_helpers_name() {
+        assert_eq!(helper_scheme(b"ext::sh -c %S% ."), Some((b"ext".as_slice(), b"sh -c %S% .".as_slice())));
+        assert_eq!(helper_scheme(b"ssh://host/repo"), None);
+        assert_eq!(helper_scheme(b"user@host:repo"), None);
+        assert_eq!(helper_scheme(b"file:///repo"), None);
+        assert_eq!(helper_scheme(b"::nothing"), Some((b"".as_slice(), b"nothing".as_slice())));
+    }
+
+    #[test]
+    fn ext_arguments_expand_the_service_and_escapes() {
+        let command = ext_arguments(b"git --namespace=namespace %s ../pushee", b"git-upload-pack").unwrap();
+        assert_eq!(command.arguments, vec![
+            b"git".to_vec(),
+            b"--namespace=namespace".to_vec(),
+            b"upload-pack".to_vec(),
+            b"../pushee".to_vec(),
+        ]);
+        assert_eq!(command.git_req, None);
+        assert_eq!(command.git_req_vhost, None);
+
+        let command = ext_arguments(b"sh -c %S% .", b"git-upload-pack").unwrap();
+        assert_eq!(command.arguments, vec![b"sh".to_vec(), b"-c".to_vec(), b"git-upload-pack .".to_vec()]);
+
+        let command = ext_arguments(b"cmd 100%%% x% y", b"git-receive-pack").unwrap();
+        assert_eq!(command.arguments, vec![b"cmd".to_vec(), b"100% x y".to_vec()]);
+
+        let command = ext_arguments(b"daemon %G/two.git %Vhost", b"git-upload-pack").unwrap();
+        assert_eq!(command.arguments, vec![b"daemon".to_vec()]);
+        assert_eq!(command.git_req, Some(b"/two.git".to_vec()));
+        assert_eq!(command.git_req_vhost, Some(b"host".to_vec()));
+    }
+
+    #[test]
+    fn ext_arguments_refuse_unknown_and_incomplete_placeholders() {
+        assert_eq!(
+            ext_arguments(b"cmd %z", b"git-upload-pack").unwrap_err(),
+            Error::Fatal(b"Bad remote-ext placeholder '%z'.".to_vec())
+        );
+        assert_eq!(
+            ext_arguments(b"cmd abc%", b"git-upload-pack").unwrap_err(),
+            Error::Fatal(b"remote-ext command has incomplete placeholder".to_vec())
+        );
+        assert!(ext_arguments(b"cmd x%G", b"git-upload-pack").is_err());
+        assert_eq!(ext_arguments(b"", b"git-upload-pack").unwrap().arguments, Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn namespaced_names_strip_only_inside_the_namespace() {
+        let environment = Environment::new([(OsString::from("GIT_NAMESPACE"), OsString::from("ns/deep"))]);
+        let namespace = Namespace::read(&environment).unwrap();
+        assert_eq!(namespace.prefix(), b"refs/namespaces/ns/refs/namespaces/deep/");
+        assert_eq!(
+            stripped_namespaced(
+                &namespace,
+                b"refs/namespaces/ns/refs/namespaces/deep/refs/heads/main"
+            ),
+            Some(b"refs/heads/main".as_slice())
+        );
+        assert_eq!(stripped_namespaced(&namespace, b"refs/heads/main"), None);
+        let plain = Namespace::read(&Environment::new(Vec::new())).unwrap();
+        assert_eq!(stripped_namespaced(&plain, b"refs/heads/main"), Some(b"refs/heads/main".as_slice()));
     }
 }

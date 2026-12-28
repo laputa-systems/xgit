@@ -161,6 +161,23 @@ impl Link {
             helper.write_line(b"stateless-rpc git-upload-pack")?;
             return Ok(Self::Http(Box::new(helper)));
         }
+        if let Some((helper, command)) = crate::transport::helper_scheme(url) {
+            if helper != b"ext" {
+                return Err(Error::unsupported(message([
+                    &"remote helper '" as _,
+                    &helper as _,
+                    &"'" as _,
+                ])));
+            }
+            connect::check_transport_allowed(environment, config, "ext")?;
+            if program != b"git-upload-pack" {
+                return Err(Error::unsupported(message([
+                    &"an upload-pack program with the ext transport: " as _,
+                    &program as _,
+                ])));
+            }
+            return Ok(Self::Tunnel(crate::transport::spawn_ext(environment, command, b"git-upload-pack")?));
+        }
         match connect::connect(environment, config, url, program, version, flags)? {
             Connection::Local(service) => {
                 let server_version = server_version(&service.environment);
