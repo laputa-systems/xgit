@@ -43,6 +43,7 @@ t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
 t5403-post-checkout-hook	6
 t5409-colorize-remote-messages	15
+t5500-fetch-pack	43-44,46
 t5510-fetch	41,236
 t5514-fetch-multiple	7
 t5516-fetch-push	125,133
@@ -51,7 +52,7 @@ t5532-fetch-proxy	4
 t5537-fetch-shallow	16
 t5538-push-shallow	2-8
 t5539-fetch-http-shallow	3
-t5541-http-push-smart	41
+t5544-pack-objects-hook	5
 t5545-push-options	4
 t5547-push-quarantine	7-8
 t5604-clone-reference	27-29,31,33,35
