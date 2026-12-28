@@ -337,9 +337,10 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
     Ok(Some(rest))
 }
 
-/// The groups `--list-cmds=<groups>` accepts, matching upstream `list_cmds`.
+/// The groups `--list-cmds=<groups>` accepts, matching upstream `list_cmds`, plus `implemented`.
 enum ListingGroup {
     Builtins,
+    Implemented,
     Main,
     Others,
     NoHelpers,
@@ -353,6 +354,7 @@ impl ListingGroup {
     fn parse(token: &[u8]) -> Option<Self> {
         Some(match token {
             b"builtins" => Self::Builtins,
+            b"implemented" => Self::Implemented,
             b"main" => Self::Main,
             b"others" => Self::Others,
             b"nohelpers" => Self::NoHelpers,
@@ -368,8 +370,8 @@ impl ListingGroup {
 }
 
 /// Upstream `list_cmds`: each comma-separated group appends to the list that is printed at
-/// the end. `builtins` is xgit's finished commands, which the router consults; `main` and
-/// the rest describe the commands an upstream installation provides.
+/// the end. All groups but `implemented` describe what upstream prints; `implemented` is
+/// xgit's finished commands, which the router, the prefix script and the debt file consult.
 fn list_cmds(context: &mut Context<'_>, spec: &[u8]) -> Result<()> {
     let mut list: Vec<Vec<u8>> = Vec::new();
     let mut rest = spec;
@@ -387,7 +389,8 @@ fn list_cmds(context: &mut Context<'_>, spec: &[u8]) -> Result<()> {
             return Err(Error::fatal(text));
         };
         match group {
-            ListingGroup::Builtins => {
+            ListingGroup::Builtins => list.extend(help::builtin_commands()),
+            ListingGroup::Implemented => {
                 list.extend(COMMANDS.iter().map(|(command, _)| command.as_bytes().to_vec()));
             }
             ListingGroup::Main | ListingGroup::Others => {
