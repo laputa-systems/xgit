@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use xgit_core::add::{self, Options};
+use xgit_core::convert::Precompose;
 use xgit_core::environment::Environment;
 use xgit_core::index::{FullIndex, Index, Worktree, WritePolicy};
 use xgit_core::lockfile::Lock;
@@ -364,8 +365,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return answer;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
     let default_ignore = default_ignore_errors(&repository.config)?;
-    let parsed_options = SYNTAX.parse(&context.environment, arguments)?;
+    let parsed_options = SYNTAX.parse(&context.environment, &arguments)?;
     let mut parsed = ParsedAdd::new(default_ignore);
     for event in parsed_options.events {
         parsed.apply(event)?;
@@ -436,7 +439,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     };
     let prefix = context.enter_work_tree(&repository)?;
-    let prefix_bytes = prefix.as_bytes().to_vec();
+    let prefix_bytes = precompose.bytes(prefix.as_bytes());
     let directory = context.directory()?.to_owned();
     let parse_options = pathspec_options(&repository, &context.environment, &prefix_bytes)?;
     let path_arguments: Vec<&[u8]> = parsed_options

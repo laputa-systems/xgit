@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use xgit_core::convert::Precompose;
 use xgit_core::index::{FullIndex, Index, Worktree, WritePolicy};
 use xgit_core::lockfile::Lock;
 use xgit_core::mv as core_mv;
@@ -68,9 +69,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(SYNTAX.misuse(None));
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
     let original_directory = context.directory()?.to_owned();
     let index_path = Index::path(&repository, &context.environment, &original_directory);
-    let prefix = context.enter_work_tree(&repository)?.as_bytes().to_vec();
+    let prefix = precompose.os_str(&context.enter_work_tree(&repository)?).as_bytes().to_vec();
+    let arguments = precompose.arguments(&parsed.arguments);
     let directory = context.directory()?.to_owned();
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
@@ -80,7 +83,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &odb,
         &index_path,
         &prefix,
-        &parsed.arguments,
+        &arguments,
         options,
     );
     let _ = odb.notices().write_to(&mut io::stderr().lock());

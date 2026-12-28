@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::branch::Track;
 use xgit_core::checkout::Options;
+use xgit_core::convert::Precompose;
 use xgit_core::index::Index;
 use xgit_core::reffilter::Workspace;
 use xgit_core::xmerge::ConflictStyle;
@@ -233,9 +234,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         apply(&mut options, event)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
     let original_directory = context.directory()?.to_owned();
     let index_path = Index::path(&repository, &context.environment, &original_directory);
-    let prefix = context.enter_work_tree(&repository)?.as_bytes().to_vec();
+    let prefix = precompose.os_str(&context.enter_work_tree(&repository)?).as_bytes().to_vec();
+    let arguments = precompose.arguments(&parsed.arguments);
+    options.pathspec_from_file = options.pathspec_from_file.map(|path| precompose.bytes(&path));
     let directory = context.directory()?.to_owned();
     let workspace = Workspace::open(&repository, &context.environment, &directory)?;
     let mut err = io::stderr().lock();
@@ -245,7 +249,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &original_directory,
         &prefix,
         options,
-        &parsed.arguments,
+        &arguments,
         context.out,
         &mut err,
     );

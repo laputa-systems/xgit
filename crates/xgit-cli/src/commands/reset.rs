@@ -8,6 +8,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::Path;
 
 use xgit_core::config;
+use xgit_core::convert::Precompose;
 use xgit_core::error::message;
 use xgit_core::index::{FullIndex, Index, Stage, Worktree, WritePolicy};
 use xgit_core::lockfile::Lock;
@@ -204,6 +205,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         options.apply(event)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let mut options = options;
+    options.pathspec_from_file = options.pathspec_from_file.map(|path| precompose.bytes(&path));
+    let arguments = precompose.arguments(&parsed.arguments);
     let refs = Refs::open(&repository)?;
     let original_directory = context.directory()?.to_owned();
     let odb = Odb::open(&repository, &context.environment, &original_directory, &refs)?;
@@ -213,7 +218,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &refs,
         &odb,
         &original_directory,
-        &parsed.arguments,
+        &arguments,
         options,
     );
     let _ = odb.notices().write_to(&mut io::stderr().lock());
@@ -230,7 +235,9 @@ fn execute(
     arguments: &[OsString],
     options: Options,
 ) -> Result<u8> {
-    let prefix = context.follow_setup(repository)?.as_bytes().to_vec();
+    let precompose = Precompose::from_config(&repository.config)?;
+    let prefix = precompose.bytes(context.follow_setup(repository)?.as_bytes());
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let working_directory = context.directory()?.to_owned();
     let names = ObjectNames::new(repository, &context.environment, original_directory, refs, odb);
     let (rev, path_arguments) = parse_args(repository, &names, &prefix, arguments)?;
@@ -238,7 +245,7 @@ fn execute(
         flags: ParseFlags { prefer_full: true, ..ParseFlags::default() },
         globals: Global::from_environment(&context.environment)?,
         prefix: (!prefix.is_empty()).then_some(prefix.as_slice()),
-        work_tree: repository.work_tree.as_deref(),
+        work_tree: work_tree.as_deref(),
         git_dir: Some(&repository.git_dir),
     };
     let byte_arguments: Vec<&[u8]> = path_arguments.iter().map(|word| word.as_bytes()).collect();

@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::config::parse_bool;
+use crate::convert::Precompose;
 use crate::ignore::{Dtype, Excludes};
 use crate::index::{Entry, Index, Stage};
 use crate::object::{hash_object, ObjectKind};
@@ -646,6 +647,7 @@ struct Walker<'a> {
     work_tree: PathBuf,
     git_dir: PathBuf,
     ignore_case: bool,
+    precompose: Precompose,
     excludes: Excludes<'a>,
     flags: u32,
     fsmonitor_use: bool,
@@ -865,7 +867,7 @@ impl<'a> Walker<'a> {
         let mut items: Vec<(Vec<u8>, Dtype)> = Vec::new();
         for entry in listing {
             let Ok(entry) = entry else { continue };
-            let name = entry.file_name().as_bytes().to_vec();
+            let name = self.precompose.bytes(entry.file_name().as_bytes());
             if name == b"." || name == b".." {
                 continue;
             }
@@ -1142,6 +1144,7 @@ pub fn collect(status: &mut Status<'_>, index: &Index) -> Result<Option<Vec<Vec<
             .ok_or_else(|| crate::Error::fatal("this operation must be run in a work tree"))?,
         git_dir: repository.git_dir.clone(),
         ignore_case: repository.config.flag("core.ignorecase")?.unwrap_or(false),
+        precompose: Precompose::from_config(&repository.config)?,
         excludes: Excludes::new(status.environment, repository, Some(index), Some(status.odb), status.odb.notices())?,
         flags: requested_flags,
         fsmonitor_use: status.fsmonitor_trusted && status.fsmonitor_active,
