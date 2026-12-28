@@ -3,7 +3,7 @@
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
-t0012-help	128,158,161
+t0012-help	161
 t0020-crlf	27
 t0090-cache-tree	22
 t0210-trace2-normal	14
@@ -14,7 +14,6 @@ t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
 t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
-t1517-outside-repo	236-237,314-315
 t1600-index	18
 t1800-hook	50-52,54-55
 t1901-repo-structure	2
