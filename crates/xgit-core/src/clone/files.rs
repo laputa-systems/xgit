@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{Config, Scope};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
+use crate::permissions::Sharing;
 use crate::repository::{Format, Repository, RepositoryView, SetupPaths, Verdict};
 use crate::{Error, Result};
 
@@ -141,8 +142,28 @@ fn check_source_ownership(environment: &Environment, src_repo: &Path) -> Result<
     ])))
 }
 
-fn copy_file_with_time(dest: &Path, src: &Path) -> std::io::Result<()> {
-    fs::copy(src, dest).map(|_| ())
+/// Upstream `copy_file_with_time`: a new file with the mode `0666` (or `0777` when the
+/// source is executable) under the umask, widened by `core.sharedRepository`, with the
+/// source's timestamps.
+fn copy_file_with_time(dest: &Path, src: &Path, sharing: Sharing) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let times = fs::metadata(src)?;
+    let mode = if times.mode() & 0o111 != 0 { 0o777 } else { 0o666 };
+    let mut input = fs::File::open(src)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(mode);
+    let mut output = options.open(dest)?;
+    std::io::copy(&mut input, &mut output)?;
+    drop(output);
+    sharing.apply(dest)?;
+    let file = fs::OpenOptions::new().write(true).open(dest)?;
+    let mut file_times = fs::FileTimes::new();
+    if let Ok(accessed) = times.accessed() {
+        file_times = file_times.set_accessed(accessed);
+    }
+    file_times = file_times.set_modified(times.modified()?);
+    file.set_times(file_times)?;
+    Ok(())
 }
 
 fn copy_directory(
@@ -151,6 +172,7 @@ fn copy_directory(
     root: &Path,
     no_hardlinks: &mut bool,
     option_local: Option<bool>,
+    sharing: Sharing,
 ) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(src)
         .map_err(|error| Error::fatal(message([
@@ -188,7 +210,7 @@ fn copy_directory(
         let dest_path = dest.join(&name);
         if metadata.is_dir() {
             mkdir_if_missing(&dest_path)?;
-            copy_directory(&src_path, &dest_path, root, no_hardlinks, option_local)?;
+            copy_directory(&src_path, &dest_path, root, no_hardlinks, option_local, sharing)?;
             continue;
         }
         if relative.as_slice() == b"info/alternates" {
@@ -242,7 +264,7 @@ fn copy_directory(
                 }
             }
         }
-        copy_file_with_time(&dest_path, &src_path).map_err(|error| {
+        copy_file_with_time(&dest_path, &src_path, sharing).map_err(|error| {
             Error::fatal(message([
                 &"failed to copy file to '" as _,
                 &dest_path.as_path() as _,
@@ -262,6 +284,7 @@ pub fn copy_or_link_directory(
     dest: &Path,
     no_hardlinks: &mut bool,
     option_local: Option<bool>,
+    sharing: Sharing,
 ) -> Result<()> {
     check_source_ownership(environment, src_repo)?;
     if let Ok(metadata) = fs::symlink_metadata(src)
@@ -274,7 +297,7 @@ pub fn copy_or_link_directory(
         ])));
     }
     mkdir_if_missing(dest)?;
-    copy_directory(src, dest, src, no_hardlinks, option_local)?;
+    copy_directory(src, dest, src, no_hardlinks, option_local, sharing)?;
     Ok(())
 }
 
