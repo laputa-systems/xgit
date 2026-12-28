@@ -1504,7 +1504,12 @@ pub fn commit_staged_changes(
             return Ok(0);
         }
     }
-    let reflog_action = reflog_message(session, Some(b"continue"), None);
+    let sub_action: &[u8] = if rebase_state::state_path(session.repository, "apply-backend").exists() {
+        b"pick"
+    } else {
+        b"continue"
+    };
+    let reflog_action = reflog_message(session, Some(sub_action), None);
     let msg_path = if final_fixup {
         None
     } else {

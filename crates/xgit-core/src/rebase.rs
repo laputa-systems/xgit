@@ -512,6 +512,8 @@ fn run_merge_rebase<'a, 'w>(
     run: &mut RebaseRun<'a, 'w>,
     options: &mut Options,
     strategies: &'w mut dyn sequencer::Strategies,
+    branch_base: Oid,
+    branch_name: &[u8],
 ) -> Result<i32> {
     let repository = run.repository;
     let environment = run.environment;
@@ -537,6 +539,49 @@ fn run_merge_rebase<'a, 'w>(
             let (Some(onto), Some(orig_head)) = (options.onto, options.orig_head) else {
                 return Err(die("a base commit must be provided with --upstream or --onto"));
             };
+            if options.flags & options::DIFFSTAT != 0 {
+                let mut output = Vec::new();
+                if options.flags & options::VERBOSE != 0 {
+                    if branch_base.is_null() {
+                        output.extend_from_slice(b"Changes to ");
+                        output.extend_from_slice(onto.to_string().as_bytes());
+                        output.extend_from_slice(b":\n");
+                    } else {
+                        output.extend_from_slice(b"Changes from ");
+                        output.extend_from_slice(branch_base.to_string().as_bytes());
+                        output.extend_from_slice(b" to ");
+                        output.extend_from_slice(onto.to_string().as_bytes());
+                        output.extend_from_slice(b":\n");
+                    }
+                }
+                let old = (!branch_base.is_null()).then_some(&branch_base);
+                let stat = pick::render_rebase_diffstat(&mut session, old, &onto)
+                    .map_err(Failure::into_error)?;
+                output.extend_from_slice(&stat);
+                if !output.is_empty() {
+                    session.write_out(&output).map_err(Failure::into_error)?;
+                }
+            }
+            if options.backend == Backend::Apply && branch_base == orig_head {
+                if options.flags & options::NO_QUIET != 0 {
+                    session
+                        .write_out(b"First, rewinding head to replay your work on top of it...\n")
+                        .map_err(Failure::into_error)?;
+                }
+                let onto_name = options.onto_name.clone().unwrap_or_default();
+                checkout_onto(&mut session, &replay, &onto_name, &onto, &orig_head)
+                    .map_err(Failure::into_error)?;
+                let mut text = b"Fast-forwarded ".to_vec();
+                text.extend_from_slice(branch_name);
+                text.extend_from_slice(b" to ");
+                text.extend_from_slice(&onto_name);
+                text.extend_from_slice(b".\n");
+                session.write_out(&text).map_err(Failure::into_error)?;
+                move_to_original_branch(&mut session, options, &onto)?;
+                drop(session);
+                finish_rebase_state(run, options)?;
+                return Ok(0);
+            }
             let base_rev = options.upstream.unwrap_or(onto);
             let mut revisions = base_rev.to_string().into_bytes();
             revisions.extend_from_slice(b"...");
@@ -1527,11 +1572,57 @@ pub fn run<'a, 'w>(
         }
     }
 
-    let status = run_merge_rebase(&mut run, options, strategies)?;
+    let status = run_merge_rebase(
+        &mut run,
+        options,
+        strategies,
+        branch_base,
+        &branch_name,
+    )?;
     if status != 0 {
         return Err(Error::Status(1));
     }
     Ok(0)
+}
+
+/// Upstream `move_to_original_branch`: points the original branch at the new history.
+fn move_to_original_branch(
+    session: &mut Session<'_, '_>,
+    options: &Options,
+    onto: &Oid,
+) -> Result<()> {
+    let Some(head_name) = options.head_name.clone() else {
+        return Ok(());
+    };
+    let mut branch_text = head_name.clone();
+    branch_text.extend_from_slice(b" onto ");
+    branch_text.extend_from_slice(onto.to_string().as_bytes());
+    let branch_msg = pick::reflog_message(session, Some(b"finish"), Some(&branch_text));
+    let mut return_text = b"returning to ".to_vec();
+    return_text.extend_from_slice(&head_name);
+    let head_msg = pick::reflog_message(session, Some(b"finish"), Some(&return_text));
+    let action = pick::reflog_base(session);
+    let reset_options = crate::reset::WorkingTreeOptions {
+        branch: Some(&head_name),
+        branch_msg: Some(&branch_msg),
+        head_msg: Some(&head_msg),
+        default_reflog_action: Some(&action),
+        flags: crate::reset::WorkingTreeFlags {
+            refs_only: true,
+            update_head: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    crate::reset::reset_working_tree(
+        session.repository,
+        session.environment,
+        session.odb,
+        session.refs,
+        session.directory,
+        &reset_options,
+    )?;
+    Ok(())
 }
 
 fn find_dotdot(text: &[u8]) -> Option<usize> {

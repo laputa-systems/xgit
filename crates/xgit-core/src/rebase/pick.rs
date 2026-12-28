@@ -1339,14 +1339,12 @@ pub fn do_exec(session: &mut Session<'_, '_>, command_line: &[u8]) -> SResult<i3
     Ok(status)
 }
 
-/// Renders the diffstat between two trees, as upstream `rebased` verbose output asks.
-pub fn render_diffstat(
+fn render_tree_diffstat(
     session: &mut Session<'_, '_>,
-    old: &Oid,
-    new: &Oid,
+    old_tree: Option<Oid>,
+    new_tree: Oid,
+    summary: bool,
 ) -> SResult<Vec<u8>> {
-    let old_commit = replay_commit::read_commit(session, old)?;
-    let new_commit = replay_commit::read_commit(session, new)?;
     let attributes = crate::attributes::Attributes::load(
         session.environment,
         &session.repository.config,
@@ -1374,13 +1372,20 @@ pub fn render_diffstat(
     };
     let mut options = crate::diff::Options::new();
     options.output_format = crate::diff::DIFF_FORMAT_DIFFSTAT;
+    if summary {
+        options.output_format |= crate::diff::DIFF_FORMAT_SUMMARY;
+        options.detect_rename = 1;
+        options
+            .init_stat_widths(&session.repository.config, session.environment)
+            .map_err(Failure::Fatal)?;
+    }
     options.finalize(session.hash, &session.repository.config).map_err(Failure::Fatal)?;
     let mut pairs = Vec::new();
     crate::diff::diff_trees(
         session.odb,
         &mut pairs,
-        Some(old_commit.tree),
-        Some(new_commit.tree),
+        old_tree,
+        Some(new_tree),
         b"",
         &mut options,
         2048,
@@ -1390,4 +1395,29 @@ pub fn render_diffstat(
     let mut output = Vec::new();
     crate::diff::flush(&mut options, &pairs, &diff_env, &mut output).map_err(Failure::Fatal)?;
     Ok(output)
+}
+
+/// Renders the diffstat between two trees, as upstream `rebased` verbose output asks.
+pub fn render_diffstat(
+    session: &mut Session<'_, '_>,
+    old: &Oid,
+    new: &Oid,
+) -> SResult<Vec<u8>> {
+    let old_commit = replay_commit::read_commit(session, old)?;
+    let new_commit = replay_commit::read_commit(session, new)?;
+    render_tree_diffstat(session, Some(old_commit.tree), new_commit.tree, false)
+}
+
+/// Upstream `builtin/rebase.c` diffstat from the branch base (or the empty tree) to `onto`.
+pub fn render_rebase_diffstat(
+    session: &mut Session<'_, '_>,
+    old: Option<&Oid>,
+    new: &Oid,
+) -> SResult<Vec<u8>> {
+    let old_tree = match old {
+        Some(oid) => Some(replay_commit::read_commit(session, oid)?.tree),
+        None => None,
+    };
+    let new_commit = replay_commit::read_commit(session, new)?;
+    render_tree_diffstat(session, old_tree, new_commit.tree, true)
 }
