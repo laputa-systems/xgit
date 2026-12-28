@@ -783,8 +783,12 @@ fn write_promisor_file(lockfile: &[u8], sought: &[Sought]) -> Result<()> {
     let mut lock = crate::lockfile::Lock::acquire(&path, crate::lockfile::LockOptions::default())?;
     lock.write_all(&contents)
         .and_then(|()| lock.commit())
-        .map_err(|_| {
-            Error::fatal(format!("could not write '{}' promisor file", path.display()))
+        .map_err(|error| {
+            Error::fatal(format!(
+                "could not write '{}' promisor file: {}",
+                path.display(),
+                crate::error::errno_text(&error)
+            ))
         })
 }
 

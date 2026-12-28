@@ -412,17 +412,18 @@ fn configured_exclusions(
         let Some(value) = entry.value.as_deref() else {
             return Err(Error::failed(b"missing value for 'uploadpack.blobpackfileuri'".to_vec()));
         };
-        let valid = value.get(hex_len) == Some(&b' ')
-            && value.get(2 * hex_len + 1) == Some(&b' ')
-            && Oid::from_hex(hash, &value[..hex_len]).is_some()
-            && Oid::from_hex(hash, &value[hex_len + 1..2 * hex_len + 1]).is_some();
-        if !valid {
+        let malformed = || {
             let mut text = b"value of uploadpack.blobpackfileuri must be of the form '<object-hash> <pack-hash> <uri>' (got '".to_vec();
             text.extend_from_slice(value);
             text.extend_from_slice(b"')");
-            return Err(Error::fatal(text));
+            Error::fatal(text)
+        };
+        let object = Oid::from_hex(hash, value.get(..hex_len).unwrap_or_default());
+        let packed = Oid::from_hex(hash, value.get(hex_len + 1..2 * hex_len + 1).unwrap_or_default());
+        let (Some(oid), Some(_pack)) = (object, packed) else { return Err(malformed()) };
+        if value.get(hex_len) != Some(&b' ') || value.get(2 * hex_len + 1) != Some(&b' ') {
+            return Err(malformed());
         }
-        let oid = Oid::from_hex(hash, &value[..hex_len]).ok_or_else(|| Error::fatal("invalid object id"))?;
         if !seen.insert(oid) {
             let mut text = b"object already configured in another uploadpack.blobpackfileuri (got '".to_vec();
             text.extend_from_slice(value);

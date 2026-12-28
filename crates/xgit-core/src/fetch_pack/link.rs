@@ -26,9 +26,9 @@ pub struct LocalLink {
 impl LocalLink {
     fn new(service: LocalService) -> Result<Self> {
         let (client_read, server_write) = io::pipe()
-            .map_err(|error| Error::fatal(format!("cannot create local upload-pack pipe: {error}")))?;
+            .map_err(|error| Error::fatal(format!("cannot create local upload-pack pipe: {}", crate::error::errno_text(&error))))?;
         let (server_read, client_write) = io::pipe()
-            .map_err(|error| Error::fatal(format!("cannot create local upload-pack pipe: {error}")))?;
+            .map_err(|error| Error::fatal(format!("cannot create local upload-pack pipe: {}", crate::error::errno_text(&error))))?;
         let environment = service.environment;
         let directory = service.repository.git_dir.clone();
         let path = service.repository.git_dir.as_os_str().as_bytes().to_vec();
@@ -59,7 +59,7 @@ impl LocalLink {
                 drop(out);
                 drop(input);
             })
-            .map_err(|error| Error::fatal(format!("cannot start local upload-pack: {error}")))?;
+            .map_err(|error| Error::fatal(format!("cannot start local upload-pack: {}", crate::error::errno_text(&error))))?;
         Ok(Self {
             input: Some(client_read),
             output: Some(client_write),
@@ -79,7 +79,8 @@ impl LocalLink {
         match self.outcome.try_recv() {
             Ok(Ok(())) | Err(TryRecvError::Empty) if !panicked => None,
             Ok(Err(error)) => Some(error),
-            _ => Some(Error::fatal("local upload-pack failed")),
+            _ if panicked => Some(Error::fatal("local upload-pack thread panicked")),
+            _ => Some(Error::fatal("local upload-pack ended without reporting")),
         }
     }
 
@@ -94,7 +95,7 @@ impl LocalLink {
         match self.take_outcome(panicked) {
             Some(error) => {
                 report_service_error(&error);
-                128
+                i32::from(error.status())
             }
             None => 0,
         }
