@@ -1,6 +1,7 @@
 //! Committing, finishing and reporting a merge.
 
 use std::ffi::{OsStr, OsString};
+use std::num::NonZeroU32;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use crate::attributes::Sources;
@@ -41,6 +42,7 @@ pub(crate) fn run_hook(
     editor_used: bool,
     event: &str,
     arguments: &[OsString],
+    jobs: Option<NonZeroU32>,
 ) -> Result<i32> {
     let mut hook_env = session.child_environment.clone();
     hook_env.set("GIT_INDEX_FILE", session.index_path.as_os_str().to_owned());
@@ -60,7 +62,7 @@ pub(crate) fn run_hook(
     let advises = hooks::advises(&session.repository.config)?;
     let status = {
         let loaded = Hooks::load(place, &session.repository.config, &hook_env, advises, &notices)?;
-        let options = RunOptions { arguments, ..RunOptions::default() };
+        let options = RunOptions { arguments, jobs, ..RunOptions::default() };
         loaded.run(OsStr::new(event), &options)?
     };
     let mut buffer = Vec::new();
@@ -216,7 +218,7 @@ pub(crate) fn finish(
     } else {
         OsString::from("0")
     };
-    let _ = run_hook(session, false, "post-merge", std::slice::from_ref(&hook_arg));
+    let _ = run_hook(session, false, "post-merge", std::slice::from_ref(&hook_arg), None);
     if new_head.is_some() {
         state::apply_autostash_ref(session)?;
     }
@@ -371,7 +373,13 @@ pub(crate) fn cleanup_mode(session: &Session<'_, '_>) -> Result<CleanupMode> {
 pub(crate) fn prepare_to_commit(session: &mut Session<'_, '_>, remotes: &[Remote]) -> Result<()> {
     let cleanup = cleanup_mode(session)?;
     if !session.options.no_verify {
-        let status = run_hook(session, session.options.option_edit > 0, "pre-merge-commit", &[])?;
+        let status = run_hook(
+            session,
+            session.options.option_edit > 0,
+            "pre-merge-commit",
+            &[],
+            hooks::FORCE_SERIAL,
+        )?;
         if status != 0 {
             return abort_commit(session, remotes, None);
         }
@@ -415,7 +423,14 @@ pub(crate) fn prepare_to_commit(session: &mut Session<'_, '_>, remotes: &[Remote
     let merge_msg_path = session.repository.git_dir.join("MERGE_MSG");
     state::write_file(&merge_msg_path, &msg)?;
     let hook_args = vec![OsString::from_vec(merge_msg_path.as_os_str().as_bytes().to_vec()), OsString::from("merge")];
-    if run_hook(session, session.options.option_edit > 0, "prepare-commit-msg", &hook_args)? != 0 {
+    if run_hook(
+        session,
+        session.options.option_edit > 0,
+        "prepare-commit-msg",
+        &hook_args,
+        hooks::FORCE_SERIAL,
+    )? != 0
+    {
         return abort_commit(session, remotes, None);
     }
     if session.options.option_edit > 0 {
@@ -427,7 +442,14 @@ pub(crate) fn prepare_to_commit(session: &mut Session<'_, '_>, remotes: &[Remote
     }
     if !session.options.no_verify {
         let args = vec![OsString::from_vec(merge_msg_path.as_os_str().as_bytes().to_vec())];
-        if run_hook(session, session.options.option_edit > 0, "commit-msg", &args)? != 0 {
+        if run_hook(
+            session,
+            session.options.option_edit > 0,
+            "commit-msg",
+            &args,
+            hooks::FORCE_SERIAL,
+        )? != 0
+        {
             return abort_commit(session, remotes, None);
         }
     }

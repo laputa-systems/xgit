@@ -109,14 +109,16 @@ pub(crate) trait Backend {
 
     /// Checks and locks all `changes`, or on an error before the first is stored none. Each has
     /// its own name, and `names` holds them all. Rejectable failures are recorded in the
-    /// returned list when `allow_failure` is set; the rest of the transaction goes on.
+    /// returned list when `allow_failure` is set; the rest of the transaction goes on. The
+    /// returned changes are those that the reference-transaction hook sees once prepared: what
+    /// was split off symbolic refs, without updates that only write a reflog.
     fn prepare<'a>(
         &'a self,
         changes: Vec<Change>,
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
-    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure>;
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure>;
     /// Creates the refs of a new repository, packing ordinary refs into `packed-refs` as
     /// upstream's initial ref transaction does. Returns the updates that must be loose.
     fn create_initial(

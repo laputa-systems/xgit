@@ -551,7 +551,7 @@ pub fn post_checkout_hook(session: &mut Session<'_, '_>, old: Option<Oid>, new: 
         advises,
         session.odb.notices(),
     )?;
-    let options = RunOptions { arguments: &arguments, stdin: None, jobs: None, is_required: false };
+    let options = RunOptions { arguments: &arguments, stdin: None, jobs: hooks::FORCE_SERIAL, is_required: false };
     hooks.run(OsStr::new("post-checkout"), &options)
 }
 

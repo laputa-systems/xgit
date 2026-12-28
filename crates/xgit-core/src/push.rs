@@ -1115,7 +1115,7 @@ fn run_pre_push_hook(
             jobs: None,
             is_required: false,
         };
-        let status = loaded.run(OsStr::new("pre-push"), &options)?;
+        let status = loaded.run_keeping_streams_apart(OsStr::new("pre-push"), &options)?;
         let _ = notices.write_to(&mut std::io::stderr().lock());
         Ok(status == 0)
     })();

@@ -240,15 +240,21 @@ pub(super) fn prepare<'a>(
     names: BTreeSet<Vec<u8>>,
     purpose: Purpose,
     allow_failure: bool,
-) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure> {
     let mut transaction = make(files, settings, changes, names, purpose, allow_failure)
         .map_err(TransactionFailure::generic)?;
     if let Err(failure) = transaction.prepare() {
         transaction.release();
         return Err(failure);
     }
+    let hook_changes = transaction
+        .steps
+        .iter()
+        .filter(|step| !step.pending.log_only)
+        .map(|step| step.pending.change.clone())
+        .collect();
     let rejections = std::mem::take(&mut transaction.rejections);
-    Ok((Box::new(PreparedFiles { transaction: Some(transaction) }), rejections))
+    Ok((Box::new(PreparedFiles { transaction: Some(transaction) }), rejections, hook_changes))
 }
 
 struct PreparedFiles<'a> {

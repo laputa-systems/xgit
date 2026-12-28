@@ -339,7 +339,7 @@ impl Transaction<'_> {
 
     /// Checks one change against what the ref is now, and splits it when it goes through a
     /// symbolic ref. Upstream `prepare_single_update`.
-    fn prepare_pending(&mut self, mut pending: Pending) -> std::result::Result<(), TransactionFailure> {
+    fn prepare_pending(&mut self, mut pending: Pending) -> std::result::Result<Option<Change>, TransactionFailure> {
         let Pending { change, origin, .. } = &pending;
         let (name, origin) = (change.name.clone(), origin.clone());
         let refuse = |refusal: Refusal, reason: &[u8]| {
@@ -364,10 +364,11 @@ impl Transaction<'_> {
             Some(Target::Broken) => return Err(refuse(Refusal::Generic, b"error reading reference")),
             None if matches!(change.old, None | Some(OldValue::Missing)) => {
                 self.fresh.push(change.clone());
+                let effective = (!pending.log_only).then(|| pending.change.clone());
                 if !matches!(change.new, None | Some(NewValue::Deleted)) {
                     self.queue(pending, current, false).map_err(TransactionFailure::generic)?;
                 }
-                return Ok(());
+                return Ok(effective);
             }
             None => {
                 return Err(refuse(
@@ -406,10 +407,11 @@ impl Transaction<'_> {
             Some(NewValue::Oid(oid)) => *oid != current,
             Some(NewValue::Symbolic(_)) => true,
         };
+        let effective = (!pending.log_only).then(|| pending.change.clone());
         if changes || pending.log_only || referent.is_some() {
             self.queue(pending, current, referent.is_some()).map_err(TransactionFailure::generic)?;
         }
-        Ok(())
+        Ok(effective)
     }
 
     /// Records that a batch skips this change and drops what it queued.
@@ -628,7 +630,7 @@ impl Backend for Reftable {
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
-    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure> {
         let settings = Settings::load(context).map_err(TransactionFailure::generic)?;
         let pending = changes.into_iter().map(Pending::from).collect();
         let mut transaction = Transaction {
@@ -650,12 +652,16 @@ impl Backend for Reftable {
         if let Some(Target::Symbolic(target)) = self.read(b"HEAD").map_err(TransactionFailure::generic)? {
             transaction.head = Some(target);
         }
+        let mut hook_changes = Vec::new();
         while let Some(pending) = transaction.pending.pop_front() {
-            let candidate = pending.change.clone();
+            let candidate = pending.clone();
             match transaction.prepare_pending(pending) {
-                Ok(()) => {}
+                Ok(effective) => hook_changes.extend(effective),
                 Err(failure) if transaction.allow_failure && failure.rejectable() => {
-                    transaction.reject(&candidate, failure);
+                    if !candidate.log_only {
+                        hook_changes.push(candidate.change.clone());
+                    }
+                    transaction.reject(&candidate.change, failure);
                 }
                 Err(failure) => return Err(failure),
             }
@@ -674,7 +680,7 @@ impl Backend for Reftable {
             }
         }
         let rejections = std::mem::take(&mut transaction.rejections);
-        Ok((Box::new(PreparedReftable { transaction: Some(transaction) }), rejections))
+        Ok((Box::new(PreparedReftable { transaction: Some(transaction) }), rejections, hook_changes))
     }
 
     /// Upstream `write_copy_table`.

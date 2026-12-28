@@ -1892,7 +1892,7 @@ fn hook_status(
     };
     let advises = hooks::advises(&repository.config)?;
     let loaded = Hooks::load(place, &repository.config, &hook_env, advises, &notices)?;
-    let run_options = RunOptions { arguments, ..RunOptions::default() };
+    let run_options = RunOptions { arguments, jobs: hooks::FORCE_SERIAL, ..RunOptions::default() };
     let status = loaded.run(OsStr::new(event), &run_options)?;
     let _ = notices.write_to(&mut io::stderr().lock());
     Ok(status)
@@ -2385,8 +2385,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let writer = loose::Writer::open(&odb, &repository.config, &environment)?;
     let worktree = Worktree::open(&repository, &environment, &odb)?;
     let index_path = Index::path(&repository, &environment, &directory);
-
-    hooks::refuse(&repository, &environment, "reference-transaction")?;
 
     let advice = Advice::load(&environment, &repository.config)?;
     let mut status = Status::new(&repository, &environment, &odb, &refs, &prefix)?;

@@ -27,7 +27,7 @@ use super::name::{self, Owner};
 use super::packed::{PackedRefs, Rewrite};
 use super::transaction::{
     Change, LogPolicy, NewValue, OldValue, PreparedTransaction, RefUpdate, Rejected, SymbolicPolicy,
-    TransactionFailure, UpdateContext, check, check_available, permit,
+    TransactionFailure, UpdateContext, check, check_available, permit, refuse_hook,
 };
 use super::{Backend, Duplication, Effort, OptimizeOptions, Original, Peeled, ReflogExpiry, Stored, Target};
 use update::{Purpose, Settings, reason};
@@ -367,7 +367,7 @@ impl Backend for Files {
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
-    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure> {
         let settings = Settings::load(context).map_err(TransactionFailure::generic)?;
         update::prepare(self, settings, changes, names, Purpose::Change, allow_failure)
     }
@@ -392,6 +392,7 @@ impl Backend for Files {
             return Ok(loose_updates);
         }
         permit(context)?;
+        refuse_hook(context)?;
         let settings = Settings::load(context)?;
         let names: BTreeSet<Vec<u8>> = packed_updates.iter().map(|update| update.name.clone()).collect();
         let mut changes = BTreeMap::new();
@@ -429,6 +430,7 @@ impl Backend for Files {
         let verb = if copies { "copy" } else { "rename" };
         if !copies {
             permit(context)?;
+            refuse_hook(context)?;
         }
         let oid = match self.read(from)? {
             Some(Target::Oid(oid)) => oid,
@@ -506,6 +508,7 @@ impl Backend for Files {
             return Ok(());
         }
         permit(context)?;
+        refuse_hook(context)?;
         let settings = Settings::load(context)?;
         let (lock, packed) = self.lock_packed(&settings)?;
         let refs = self.packable(options, context)?;

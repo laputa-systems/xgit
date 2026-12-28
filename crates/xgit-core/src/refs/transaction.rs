@@ -2,10 +2,12 @@
 //! names can exist together.
 
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 
 use crate::config::Entry;
 use crate::environment::Environment;
+use crate::error::message;
 use crate::hooks;
 use crate::object::ObjectKind;
 use crate::odb::{Odb, Tag};
@@ -279,11 +281,17 @@ impl LogRefs {
     }
 }
 
-/// Fails where upstream would not start a transaction, or where a hook has a say in it.
+/// Fails where upstream would not start a transaction.
 pub(super) fn permit(context: &UpdateContext<'_>) -> Result<()> {
     if context.environment.get("GIT_QUARANTINE_PATH").is_some() {
         return Err(Error::fatal("ref updates forbidden inside quarantine environment"));
     }
+    Ok(())
+}
+
+/// Refuses a ref change that upstream reports through the reference-transaction hook but that
+/// does not go through a [`Transaction`].
+pub(super) fn refuse_hook(context: &UpdateContext<'_>) -> Result<()> {
     hooks::refuse(context.repository, context.environment, "reference-transaction")
 }
 
@@ -594,6 +602,9 @@ pub struct Transaction<'a> {
     allow_failure: bool,
     state: TransactionState,
     changes: Vec<Change>,
+    /// What the reference-transaction hook gets on its standard input, kept after `changes` goes
+    /// to the backend so that the hook can still see it.
+    feed: Vec<u8>,
     rejections: Vec<Rejected>,
     prepared: Option<Box<dyn PreparedTransaction + 'a>>,
 }
@@ -616,6 +627,7 @@ impl<'a> Transaction<'a> {
             allow_failure,
             state: TransactionState::Open,
             changes: Vec::new(),
+            feed: Vec::new(),
             rejections: Vec::new(),
             prepared: None,
         }
@@ -653,11 +665,26 @@ impl<'a> Transaction<'a> {
         }
         permit(self.context)?;
         let names = distinct_names(&self.changes).map_err(TransactionFailure::into_error)?;
+        self.feed = updates_input(&self.changes, self.refs.hash);
+        if self.run_hook("preparing")? != 0 {
+            let _ = self.run_hook("aborted");
+            self.state = TransactionState::Closed;
+            return Err(aborted_by_hook("preparing"));
+        }
         let changes = std::mem::take(&mut self.changes);
         match self.refs.backend.prepare(changes, names, self.context, self.allow_failure) {
-            Ok((prepared, rejections)) => {
+            Ok((prepared, rejections, hook_changes)) => {
+                self.feed = updates_input(&hook_changes, self.refs.hash);
                 self.prepared = Some(prepared);
                 self.rejections = rejections;
+                if self.run_hook("prepared")? != 0 {
+                    if let Some(mut prepared) = self.prepared.take() {
+                        prepared.abort();
+                    }
+                    let _ = self.run_hook("aborted");
+                    self.state = TransactionState::Closed;
+                    return Err(aborted_by_hook("prepared"));
+                }
                 self.state = TransactionState::Prepared;
                 Ok(())
             }
@@ -666,6 +693,29 @@ impl<'a> Transaction<'a> {
                 Err(failure.into_error())
             }
         }
+    }
+
+    /// Runs the reference-transaction hook in one state. Upstream `run_transaction_hook`.
+    fn run_hook(&self, state: &str) -> Result<i32> {
+        let repository = self.context.repository;
+        let environment = self.context.environment;
+        let directory = repository.setup.directory.as_path();
+        let place = hooks::Place {
+            repository: Some(repository),
+            directory,
+            prefix: repository.prefix(directory).unwrap_or_default(),
+        };
+        let arguments = [OsString::from(state)];
+        let options = hooks::RunOptions { arguments: &arguments, ..hooks::RunOptions::default() };
+        let advises = hooks::advises(&repository.config)?;
+        let hooks = hooks::Hooks::load(
+            place,
+            &repository.config,
+            environment,
+            advises,
+            self.context.odb.notices(),
+        )?;
+        hooks.run_with_input(OsStr::new("reference-transaction"), &options, Some(&self.feed))
     }
 
     /// Upstream `ref_transaction_commit`.
@@ -682,7 +732,9 @@ impl<'a> Transaction<'a> {
             None => Ok(()),
         };
         self.state = TransactionState::Closed;
-        result
+        result?;
+        let _ = self.run_hook("committed");
+        Ok(())
     }
 
     /// Upstream `ref_transaction_abort`.
@@ -690,26 +742,28 @@ impl<'a> Transaction<'a> {
         match self.state {
             TransactionState::Open => {
                 permit(self.context)?;
+                self.feed = updates_input(&self.changes, self.refs.hash);
                 self.state = TransactionState::Closed;
-                Ok(())
             }
             TransactionState::Prepared => {
                 if let Some(mut prepared) = self.prepared.take() {
                     prepared.abort();
                 }
                 self.state = TransactionState::Closed;
-                Ok(())
             }
             TransactionState::Closed => {
-                Err(Error::fatal("BUG: abort called on a closed reference transaction"))
+                return Err(Error::fatal("BUG: abort called on a closed reference transaction"));
             }
         }
+        let _ = self.run_hook("aborted");
+        Ok(())
     }
 
     /// Begins a fresh transaction once one has been committed or aborted.
     pub fn restart(&mut self) {
         self.state = TransactionState::Open;
         self.changes.clear();
+        self.feed.clear();
         self.rejections.clear();
         self.prepared = None;
     }
@@ -718,6 +772,35 @@ impl<'a> Transaction<'a> {
     pub fn rejections(&self) -> &[Rejected] {
         &self.rejections
     }
+}
+
+/// The input of the reference-transaction hook for `changes`. Upstream `transaction_hook_feed_stdin`.
+fn updates_input(changes: &[Change], hash: HashKind) -> Vec<u8> {
+    let null = Oid::null(hash).to_string().into_bytes();
+    let mut input = Vec::new();
+    for change in changes {
+        let old = match &change.old {
+            Some(OldValue::Oid(oid)) => oid.to_string().into_bytes(),
+            Some(OldValue::Symbolic(target)) => [b"ref:".as_slice(), target.as_slice()].concat(),
+            None | Some(OldValue::Missing) => null.clone(),
+        };
+        let new = match &change.new {
+            Some(NewValue::Oid(oid)) => oid.to_string().into_bytes(),
+            Some(NewValue::Symbolic(target)) => [b"ref:".as_slice(), target.as_slice()].concat(),
+            None | Some(NewValue::Deleted) => null.clone(),
+        };
+        input.extend_from_slice(&old);
+        input.push(b' ');
+        input.extend_from_slice(&new);
+        input.push(b' ');
+        input.extend_from_slice(&change.name);
+        input.push(b'\n');
+    }
+    input
+}
+
+fn aborted_by_hook(state: &str) -> Error {
+    Error::Fatal(message([&"in '" as _, &state.as_bytes() as _, &"' phase, update aborted by the reference-transaction hook" as _]))
 }
 
 #[cfg(test)]
