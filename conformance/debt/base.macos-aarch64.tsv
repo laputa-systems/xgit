@@ -23,7 +23,6 @@ t2080-parallel-checkout-basics	8
 t2106-update-index-assume-unchanged	2
 t2201-add-update-typechange	6
 t2407-worktree-heads	4
-t3403-rebase-skip	12,14-15
 t3404-rebase-interactive	126
 t3406-rebase-message	6-8,22,27,32
 t3417-rebase-whitespace-fix	1-4

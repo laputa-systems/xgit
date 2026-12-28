@@ -550,11 +550,6 @@ fn commit_merge_commit(
     reflog_action: &[u8],
     edit_message: bool,
 ) -> SResult<i32> {
-    if session.options.gpg_sign.is_some() {
-        return Err(Failure::Fatal(crate::Error::unsupported(
-            "signing a commit with -S/--gpg-sign",
-        )));
-    }
     let tree = match crate::cache_tree::write_tree(
         &mut session.index,
         session.odb,
@@ -605,7 +600,8 @@ fn commit_merge_commit(
         extra_headers: Vec::new(),
         message: session.message.clone(),
     };
-    let data = commit.to_bytes();
+    let mut data = commit.to_bytes();
+    replay_commit::sign_commit_data(session, &mut data)?;
     let oid = session
         .writer
         .write(ObjectKind::Commit, &data, || crate::Error::failed("failed to write commit object"))

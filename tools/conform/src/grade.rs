@@ -8,9 +8,11 @@ use crate::runner::{Job, Outcome, Runner, Subject};
 use crate::tables::{self, Baseline, Baselines, Debt, Passing};
 use crate::{Args, Tables, audit, diagnose, implemented, plan, subject};
 
-/// Every script gets this long relative to the oracle before it counts as hung.
+/// Every script gets this long relative to the oracle before it counts as hung. The floor
+/// covers debug builds of the bitmap scripts (t5310, t5326, t5327), which run for minutes
+/// where the oracle runs for seconds and time out at 60 s on Linux.
 const TIMEOUT_FACTOR: u64 = 6;
-const TIMEOUT_FLOOR_SECS: u64 = 60;
+const TIMEOUT_FLOOR_SECS: u64 = 600;
 /// Before the oracle has been timed.
 const TIMEOUT_UNKNOWN_SECS: u64 = 3600;
 /// Acceptance runs at most this much of the oracle's time, spread over all slots. Some
@@ -66,7 +68,8 @@ pub fn pure_matrix(layout: &Layout, tables: &Tables, args: &Args) -> Result<Exit
             limit: args.limit,
             selectors: Vec::new(),
         };
-        if run(layout, tables, &one)? != ExitCode::SUCCESS {
+        // Each profile is graded against its own committed baseline, not the default's.
+        if run(layout, &Tables::load(layout, profile)?, &one)? != ExitCode::SUCCESS {
             status = ExitCode::FAILURE;
         }
     }
