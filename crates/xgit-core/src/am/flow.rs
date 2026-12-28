@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use crate::advice::Topic;
+use crate::hooks;
 use crate::oid::Oid;
 
 use super::mail::{self, PatchFormat};
@@ -291,7 +292,7 @@ pub fn run(session: &mut Session<'_>, mut resume: bool) -> Result<u8> {
         if !session.no_verify {
             let final_commit = session.state_path("final-commit");
             let arguments = [OsString::from_vec(path_bytes(&final_commit).to_vec())];
-            let status = patch::run_hook(session, "applypatch-msg", &arguments, None)?;
+            let status = patch::run_hook(session, "applypatch-msg", &arguments, None, hooks::FORCE_SERIAL)?;
             if status != 0 {
                 return Ok(1);
             }

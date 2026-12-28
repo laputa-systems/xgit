@@ -1,6 +1,7 @@
 //! Parsing one patch mail, applying it and committing the result for `git am`.
 
 use std::ffi::{OsStr, OsString};
+use std::num::NonZeroU32;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::Path;
 
@@ -28,6 +29,7 @@ pub fn run_hook(
     event: &str,
     arguments: &[OsString],
     stdin: Option<&Path>,
+    jobs: Option<NonZeroU32>,
 ) -> Result<i32> {
     let place = Place {
         repository: Some(session.repository),
@@ -44,7 +46,7 @@ pub fn run_hook(
             advises,
             session.odb.notices(),
         )?;
-        let options = RunOptions { arguments, stdin, jobs: None, is_required: false };
+        let options = RunOptions { arguments, stdin, jobs, is_required: false };
         hooks.run(OsStr::new(event), &options)?
     };
     session.flush_notices();
@@ -291,7 +293,7 @@ pub fn rerere_resolved(session: &mut Session<'_>) -> Result<()> {
 
 pub fn do_commit(session: &mut Session<'_>) -> Result<()> {
     if !session.no_verify {
-        let status = run_hook(session, "pre-applypatch", &[], None)?;
+        let status = run_hook(session, "pre-applypatch", &[], None, None)?;
         if status != 0 {
             return Err(Error::Status(1));
         }
@@ -345,7 +347,7 @@ pub fn do_commit(session: &mut Session<'_>) -> Result<()> {
     reflog.extend_from_slice(first_line(&msg));
     reflog.push(b'\n');
     session.git.update_head(commit, parent, &reflog)?;
-    let _ = run_hook(session, "post-applypatch", &[], None)?;
+    let _ = run_hook(session, "post-applypatch", &[], None, None)?;
     Ok(())
 }
 

@@ -753,7 +753,7 @@ fn check_competing_updates(format: RefFormat) {
 }
 
 #[test]
-fn an_update_that_a_hook_could_forbid_is_refused() {
+fn a_reference_transaction_hook_decides_whether_an_update_goes_through() {
     FORMATS.into_iter().for_each(check_hooks);
 }
 
@@ -764,12 +764,22 @@ fn check_hooks(format: RefFormat) {
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     let update = [set("refs/heads/a", oid)];
-    let is_refused = |world: &World| matches!(world.open().update(&update), Err(Error::Unsupported(_)));
-    assert!(!is_refused(&world));
+    let fails = |world: &World| match world.open().update(&update) {
+        Ok(()) => None,
+        Err(Error::Fatal(text)) => Some(String::from_utf8(text).unwrap()),
+        Err(other) => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(fails(&world), None);
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(is_refused(&world));
+    assert!(
+        fails(&world)
+            .unwrap()
+            .contains("in 'preparing' phase, update aborted by the reference-transaction hook")
+    );
     world.git(&["config", "core.hooksPath", "elsewhere"]);
-    assert!(!is_refused(&world));
+    assert_eq!(fails(&world), None);
     world.git(&["config", "hook.mine.event", "reference-transaction"]);
-    assert!(is_refused(&world));
+    assert!(fails(&world).unwrap().contains("'hook.mine.command' must be configured"));
+    world.git(&["config", "hook.mine.command", ": true"]);
+    assert_eq!(fails(&world), None);
 }

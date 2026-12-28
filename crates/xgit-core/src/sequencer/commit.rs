@@ -349,7 +349,7 @@ fn run_hook(
         let advises = hooks::advises(&session.repository.config).map_err(Failure::Fatal)?;
         let loaded = Hooks::load(place, &session.repository.config, &environment, advises, &notices)
             .map_err(Failure::Fatal)?;
-        let options = RunOptions { arguments, ..RunOptions::default() };
+        let options = RunOptions { arguments, jobs: crate::hooks::FORCE_SERIAL, ..RunOptions::default() };
         loaded.run(OsStr::new(event), &options).map_err(Failure::Fatal)?
     };
     let mut buffer = Vec::new();
