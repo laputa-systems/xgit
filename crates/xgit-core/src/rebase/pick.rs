@@ -1339,11 +1339,17 @@ pub fn do_exec(session: &mut Session<'_, '_>, command_line: &[u8]) -> SResult<i3
     Ok(status)
 }
 
+#[derive(Clone, Copy)]
+enum DiffstatSummary {
+    Omitted,
+    Included,
+}
+
 fn render_tree_diffstat(
     session: &mut Session<'_, '_>,
     old_tree: Option<Oid>,
     new_tree: Oid,
-    summary: bool,
+    summary: DiffstatSummary,
 ) -> SResult<Vec<u8>> {
     let attributes = crate::attributes::Attributes::load(
         session.environment,
@@ -1372,7 +1378,7 @@ fn render_tree_diffstat(
     };
     let mut options = crate::diff::Options::new();
     options.output_format = crate::diff::DIFF_FORMAT_DIFFSTAT;
-    if summary {
+    if matches!(summary, DiffstatSummary::Included) {
         options.output_format |= crate::diff::DIFF_FORMAT_SUMMARY;
         options.detect_rename = 1;
         options
@@ -1405,7 +1411,12 @@ pub fn render_diffstat(
 ) -> SResult<Vec<u8>> {
     let old_commit = replay_commit::read_commit(session, old)?;
     let new_commit = replay_commit::read_commit(session, new)?;
-    render_tree_diffstat(session, Some(old_commit.tree), new_commit.tree, false)
+    render_tree_diffstat(
+        session,
+        Some(old_commit.tree),
+        new_commit.tree,
+        DiffstatSummary::Omitted,
+    )
 }
 
 /// Upstream `builtin/rebase.c` diffstat from the branch base (or the empty tree) to `onto`.
@@ -1419,5 +1430,10 @@ pub fn render_rebase_diffstat(
         None => None,
     };
     let new_commit = replay_commit::read_commit(session, new)?;
-    render_tree_diffstat(session, old_tree, new_commit.tree, true)
+    render_tree_diffstat(
+        session,
+        old_tree,
+        new_commit.tree,
+        DiffstatSummary::Included,
+    )
 }
