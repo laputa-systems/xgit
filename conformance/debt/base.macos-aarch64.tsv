@@ -82,7 +82,6 @@ t5541-http-push-smart	41
 t5545-push-options	4
 t5547-push-quarantine	7-8
 t5551-http-fetch-smart	37-38,44-46,48-50,56-57
-t5601-clone	6,21,50-54,57-66,110-111,113-117,119,121-123
 t5604-clone-reference	27-29,31,33,35
 t5605-clone-local	9-11,13-14,21,23
 t5607-clone-bundle	3,5-6,8,12-13,17
