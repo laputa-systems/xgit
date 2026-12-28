@@ -51,7 +51,7 @@ static SYNTAX: Syntax<Id> = Syntax {
             .may_take("mode"),
         Opt::new(Id::IgnoreSubmodules, "", "ignore-submodules", "ignore changes to submodules, optional when: all, dirty, untracked. (Default: all)")
             .may_take("when"),
-        Opt::new(Id::Column, "", "column", "list untracked files in columns").may_take("options"),
+        Opt::new(Id::Column, "", "column", "list untracked files in columns").may_take("style"),
         Opt::new(Id::NoRenames, "", "no-renames", "do not detect renames"),
         Opt::new(Id::FindRenames, "M", "find-renames", "detect renames, optionally set similarity index")
             .may_take("n")
