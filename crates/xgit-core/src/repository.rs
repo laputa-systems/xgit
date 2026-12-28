@@ -150,7 +150,9 @@ impl Repository {
                 let name = setup.git_dir.as_path();
                 let notices = Notices::default();
                 notices.warning(message([&"ignoring git dir '" as _, &name as _, &"': " as _, &reason as _]));
-                let _ = notices.write_to(&mut std::io::stderr().lock());
+                if let Some(mut stderr) = crate::system::stderr_file() {
+                    let _ = notices.write_to(&mut stderr);
+                }
                 Ok(None)
             }
             Verdict::Unsupported { reason, .. } => Err(reason),
@@ -372,7 +374,9 @@ impl Inspection {
         if worktree_config_is_bogus {
             let notices = Notices::default();
             notices.warning("core.bare and core.worktree do not make sense");
-            let _ = notices.write_to(&mut std::io::stderr().lock());
+            if let Some(mut stderr) = crate::system::stderr_file() {
+                let _ = notices.write_to(&mut stderr);
+            }
         }
         let work_tree = if let Some(named) = named {
             if named.is_empty() {
@@ -625,6 +629,19 @@ impl Format {
         }
         Ok(Extension::Applied)
     }
+}
+
+/// The first extension the repository names that no format version knows, which upstream
+/// `upgrade_repository_format` refuses to carry from version 0 into version 1.
+pub(crate) fn unknown_extension(config: &Config) -> Result<Option<Vec<u8>>> {
+    let mut format = Format::UNVERSIONED;
+    for entry in config.entries() {
+        let Some(name) = entry.key.strip_prefix(b"extensions.") else { continue };
+        if matches!(format.apply_extension(name, entry)?, Extension::Unknown) {
+            return Ok(Some(name.to_vec()));
+        }
+    }
+    Ok(None)
 }
 
 /// The error for a setting that upstream refuses while it reads the file.
@@ -907,7 +924,9 @@ fn ownership_refusal(
             },
         };
     }
-    let _ = notices.write_to(&mut std::io::stderr().lock());
+    if let Some(mut stderr) = crate::system::stderr_file() {
+        let _ = notices.write_to(&mut stderr);
+    }
     if allowed {
         return Ok(None);
     }

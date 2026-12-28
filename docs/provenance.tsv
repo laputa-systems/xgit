@@ -377,14 +377,12 @@ crates/xgit-core/src/remote/config.rs	git	remote.c config.c branch.c transport.c
 crates/xgit-core/src/remote/builtin.rs	git	builtin/remote.c remote.c commit-reach.c send-pack.c refs.c	GPL-2.0-only
 crates/xgit-cli/src/commands/remote.rs	git	builtin/remote.c parse-options.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fetch.rs	git	builtin/fetch.c	GPL-2.0-only
-crates/xgit-core/src/fetch_pack.rs	git	fetch-pack.c connected.c upload-pack.c connect.c	GPL-2.0-only
-crates/xgit-core/src/fetch_pack/client.rs	git	fetch-pack.c connect.c remote.c	GPL-2.0-only
-crates/xgit-core/src/fetch_pack/server.rs	git	upload-pack.c serve.c ls-refs.c connect.c shallow.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack.rs	git	fetch-pack.c connected.c upload-pack.c connect.c trace.c run-command.c	GPL-2.0-only
+crates/xgit-core/src/fetch_pack/client.rs	git	fetch-pack.c connect.c remote.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/diag.rs	git	connect.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/receive.rs	git	fetch-pack.c pkt-line.c sideband.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/shallow.rs	git	shallow.c fetch-pack.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/link.rs	git	connect.c	GPL-2.0-only
-crates/xgit-core/src/fetch_pack/packgen.rs	git	pack-objects.c pack-write.c list-objects-filter.c	GPL-2.0-only
 crates/xgit-core/src/fetch_pack/object_info.rs	git	fetch-object-info.c	GPL-2.0-only
 crates/xgit-core/src/negotiator.rs	git	fetch-negotiator.c negotiator/default.c negotiator/skipping.c negotiator/noop.c	GPL-2.0-only
 crates/xgit-cli/src/commands/replace.rs	git	builtin/replace.c	GPL-2.0-only

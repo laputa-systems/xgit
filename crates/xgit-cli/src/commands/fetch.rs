@@ -237,11 +237,13 @@ fn fold(args: &mut Args, events: &[Event<Id>]) -> Result<()> {
             Id::NegotiateOnly => args.negotiate_only = set,
             Id::Filter => {
                 if event.negated {
-                    args.filter = None;
+                    args.filter.clear();
                     args.no_filter = true;
                 } else {
                     args.no_filter = false;
-                    args.filter = bytes();
+                    if let Some(spec) = bytes() {
+                        args.filter.push(spec);
+                    }
                 }
             }
             Id::AutoMaintenance | Id::AutoGc => args.enable_auto_gc = set,

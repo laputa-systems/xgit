@@ -7,16 +7,14 @@ pub mod diag;
 mod client;
 mod link;
 mod object_info;
-mod packgen;
 mod receive;
-mod server;
 mod shallow;
 
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::config::Config;
-use crate::error::message;
 use crate::connect::{self, ProtocolVersion};
 use crate::environment::Environment;
 use crate::odb::Odb;
@@ -28,6 +26,86 @@ use crate::{Error, Result};
 
 pub use object_info::{fetch_object_info, ObjectInfoResults};
 pub(crate) use receive::{fetch_fsck_msg_types, fsck_objects as fetch_fsck_objects};
+
+/// Records a git plumbing command that runs in this process as the child upstream starts:
+/// the `trace: run_command:` line when `GIT_TRACE` names a destination, and the trace2 child
+/// events of `git <arguments>`. Returns the child to report how it ended.
+pub(crate) fn trace_git_child(arguments: &[Vec<u8>]) -> crate::trace2::Child {
+    static TRACE: crate::trace::TraceKey = crate::trace::TraceKey::new("GIT_TRACE");
+    if TRACE.want() {
+        let mut line = b"trace: run_command: git".to_vec();
+        for argument in arguments {
+            line.push(b' ');
+            quote_pretty(argument, &mut line);
+        }
+        TRACE.printf(&line);
+    }
+    let words: Vec<std::ffi::OsString> = arguments
+        .iter()
+        .map(|argument| std::ffi::OsStr::from_bytes(argument).to_os_string())
+        .collect();
+    crate::trace2::child_start(&crate::trace2::ChildCommand {
+        class: None,
+        hook: None,
+        directory: None,
+        git: true,
+        shell: false,
+        arguments: &words,
+    })
+}
+
+/// Reports the `git fetch` subprocess upstream spawns for a lazy fetch, with the arguments
+/// it carries, since this implementation fetches in-process.
+fn trace_promisor_fetch(args: &Args, dest: &[u8]) -> crate::trace2::Child {
+    let mut arguments: Vec<Vec<u8>> = vec![
+        b"-c".to_vec(),
+        b"fetch.negotiationAlgorithm=noop".to_vec(),
+        b"fetch".to_vec(),
+        dest.to_vec(),
+        b"--no-tags".to_vec(),
+        b"--no-write-fetch-head".to_vec(),
+        b"--recurse-submodules=no".to_vec(),
+        b"--filter=blob:none".to_vec(),
+        b"--stdin".to_vec(),
+    ];
+    if args.quiet {
+        arguments.push(b"--quiet".to_vec());
+    }
+    trace_git_child(&arguments)
+}
+
+/// Ends the traced lazy fetch with its exit status, or 128 when the fetch failed.
+struct TracedPromisorFetch(Option<crate::trace2::Child>);
+
+impl TracedPromisorFetch {
+    fn finish(&mut self, code: i32) {
+        if let Some(child) = self.0.take() {
+            child.exit(None, code);
+        }
+    }
+}
+
+impl Drop for TracedPromisorFetch {
+    fn drop(&mut self) {
+        self.finish(128);
+    }
+}
+
+/// Upstream `sq_quote_buf_pretty`: quotes a word only when it has bytes outside letters,
+/// digits and `+,-./:=@_^`; the empty word becomes `''`.
+fn quote_pretty(word: &[u8], out: &mut Vec<u8>) {
+    const OK: &[u8] = b"+,-./:=@_^";
+    if word.is_empty() {
+        out.extend_from_slice(b"''");
+        return;
+    }
+    let plain = word.iter().all(|&byte| byte.is_ascii_alphanumeric() || OK.contains(&byte));
+    if plain {
+        out.extend_from_slice(word);
+    } else {
+        crate::quote::shell(word, out);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchStatus {
@@ -56,34 +134,43 @@ pub enum Filter {
     None,
     BlobNone,
     BlobLimit(u64),
-    TreeDepth(u64),
+    /// Any other parsed filter, such as a tree depth, a sparse pattern or a combination.
+    Spec(crate::list_objects::FilterOptions),
 }
 
 impl Filter {
+    fn from_options(options: Option<crate::list_objects::FilterOptions>) -> Self {
+        match options {
+            None => Self::None,
+            Some(crate::list_objects::FilterOptions::BlobNone) => Self::BlobNone,
+            Some(crate::list_objects::FilterOptions::BlobLimit(limit)) => Self::BlobLimit(limit),
+            Some(other) => Self::Spec(other),
+        }
+    }
+
+    /// Parses one `--filter` specification.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the message upstream prints for an invalid filter specification.
     pub fn parse(spec: &[u8]) -> Result<Self> {
-        if spec == b"blob:none" {
-            return Ok(Self::BlobNone);
+        let mut parsed = None;
+        crate::list_filter::parse_filter(&mut parsed, spec)?;
+        Ok(Self::from_options(parsed))
+    }
+
+    /// Parses every `--filter` specification in order, combining repeated ones as upstream
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the message upstream prints for an invalid filter specification.
+    pub fn parse_all(specs: &[Vec<u8>]) -> Result<Self> {
+        let mut parsed = None;
+        for spec in specs {
+            crate::list_filter::parse_filter(&mut parsed, spec)?;
         }
-        if let Some(value) = spec.strip_prefix(b"blob:limit=") {
-            if let Some(limit) = parse_ulong(value) {
-                return Ok(Self::BlobLimit(limit));
-            }
-            return Err(Error::fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _])));
-        }
-        if let Some(value) = spec.strip_prefix(b"tree:") {
-            return match parse_ulong(value) {
-                Some(depth) => Ok(Self::TreeDepth(depth)),
-                None => Err(Error::fatal(b"expected 'tree:<depth>'".to_vec())),
-            };
-        }
-        if spec == b"auto"
-            || spec.starts_with(b"sparse:oid=")
-            || spec.starts_with(b"object:type=")
-            || spec.starts_with(b"combine:")
-        {
-            return Err(Error::unsupported(message([&"filter '" as _, &spec as _, &"'" as _])));
-        }
-        Err(Error::fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _])))
+        Ok(Self::from_options(parsed))
     }
 
     pub fn spec(&self) -> Option<Vec<u8>> {
@@ -91,7 +178,7 @@ impl Filter {
             Self::None => None,
             Self::BlobNone => Some(b"blob:none".to_vec()),
             Self::BlobLimit(limit) => Some(format!("blob:limit={limit}").into_bytes()),
-            Self::TreeDepth(depth) => Some(format!("tree:{depth}").into_bytes()),
+            Self::Spec(options) => Some(crate::list_filter::expand_filter(options)),
         }
     }
 
@@ -100,42 +187,9 @@ impl Filter {
             Self::None => None,
             Self::BlobNone => Some("blob:none"),
             Self::BlobLimit(_) => Some("blob:limit"),
-            Self::TreeDepth(_) => Some("tree"),
+            Self::Spec(options) => Some(crate::list_filter::config_name(options)),
         }
     }
-
-    pub fn omits_blob(&self, size: u64) -> bool {
-        match self {
-            Self::None | Self::TreeDepth(_) => false,
-            Self::BlobNone => true,
-            Self::BlobLimit(limit) => size >= *limit,
-        }
-    }
-}
-
-fn parse_ulong(text: &[u8]) -> Option<u64> {
-    let mut value: u64 = 0;
-    let mut at = 0;
-    while at < text.len() && text[at].is_ascii_digit() {
-        value = value.checked_mul(10)?.checked_add(u64::from(text[at] - b'0'))?;
-        at += 1;
-    }
-    if at == 0 {
-        return None;
-    }
-    let rest = &text[at..];
-    if rest.is_empty() {
-        return Some(value);
-    }
-    if rest.len() == 1 {
-        match rest[0].to_ascii_lowercase() {
-            b'k' => return value.checked_mul(1024),
-            b'm' => return value.checked_mul(1024 * 1024),
-            b'g' => return value.checked_mul(1024 * 1024 * 1024),
-            _ => return None,
-        }
-    }
-    None
 }
 
 #[derive(Clone, Debug)]
@@ -357,6 +411,8 @@ pub fn run_sought(
     out: &mut dyn FnMut(&[u8]) -> Result<()>,
     err: &mut dyn Write,
 ) -> Result<u8> {
+    let lazy = args.from_promisor && environment.get(crate::promisor::LAZY_FETCH_DEPTH).is_some();
+    let mut traced = TracedPromisorFetch(lazy.then(|| trace_promisor_fetch(args, dest)));
     let config: &Config = &repository.config;
     let mut held_session = crate::transport::take_http_session(dest);
     if let Some(session) = &held_session {
@@ -391,6 +447,7 @@ pub fn run_sought(
                     entry.status = MatchStatus::Matched;
                 }
             }
+            traced.finish(0);
             return Ok(0);
         }
     }
@@ -489,7 +546,13 @@ pub fn run_sought(
         })()
     };
     let link = session.link.take().ok_or_else(|| Error::fatal("fetch link missing"))?;
-    finish_sought(link, &session.effective_args, outcome, sought, out, err)
+    let result = finish_sought(link, &session.effective_args, outcome, sought, out, err);
+    let code = match &result {
+        Ok(code) => i32::from(*code),
+        Err(_) => 128,
+    };
+    traced.finish(code);
+    result
 }
 
 struct FetchSession {
@@ -547,12 +610,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blob_limits_follow_upstream() {
-        assert!(!Filter::None.omits_blob(0));
-        assert!(Filter::BlobNone.omits_blob(0));
-        assert!(Filter::BlobLimit(0).omits_blob(0));
-        assert!(!Filter::BlobLimit(5).omits_blob(4));
-        assert!(Filter::BlobLimit(5).omits_blob(5));
+    fn filter_specs_parse_and_expand() {
+        assert_eq!(Filter::parse(b"blob:none").unwrap(), Filter::BlobNone);
+        assert_eq!(Filter::parse(b"blob:limit=5").unwrap(), Filter::BlobLimit(5));
+        assert_eq!(Filter::parse(b"tree:1").unwrap().spec().unwrap(), b"tree:1");
+        assert_eq!(Filter::parse(b"tree:1").unwrap().config_name(), Some("tree"));
+        let combined = Filter::parse_all(&[b"blob:none".to_vec(), b"tree:1".to_vec()]).unwrap();
+        assert_eq!(combined.spec().unwrap(), b"combine:blob:none+tree:1");
+        assert_eq!(combined.config_name(), Some("combine"));
     }
 
     #[test]

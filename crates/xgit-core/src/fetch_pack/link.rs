@@ -1,84 +1,153 @@
 //! The byte stream between fetch-pack and upload-pack: a spawned tunnel or the in-process
 //! local service.
 
-use std::cell::RefCell;
 use std::io::{self, Read, Write};
-use std::rc::Rc;
+use std::os::unix::ffi::OsStrExt as _;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
 
 use crate::config::Config;
-use crate::connect::{self, Connection, ProtocolVersion, Tunnel};
+use crate::connect::{self, Connection, LocalService, ProtocolVersion, Tunnel};
 use crate::environment::Environment;
 use crate::error::message;
 use crate::repository::Repository;
 use crate::transport::{HttpSession, RefsAdvertisement, RemoteHelper, StdioStream};
 use crate::{Error, Result};
 
-use super::server::LocalServer;
-
-fn server_version(environment: &Environment) -> ProtocolVersion {
-    match environment.get("GIT_PROTOCOL").map(|value| value.as_encoded_bytes()) {
-        Some(b"version=2") => ProtocolVersion::V2,
-        Some(b"version=1") => ProtocolVersion::V1,
-        _ => ProtocolVersion::V0,
-    }
-}
-
+/// A local upload-pack served by this process on a thread, the way a spawned
+/// `git-upload-pack` would be, so its protocol behavior is the same as the command's.
 pub struct LocalLink {
-    server: LocalServer,
-    error: Rc<RefCell<Option<Error>>>,
+    input: Option<io::PipeReader>,
+    output: Option<io::PipeWriter>,
+    thread: Option<JoinHandle<()>>,
+    outcome: Receiver<Result<(), Error>>,
 }
 
 impl LocalLink {
-    fn read_failed(&self) -> io::Error {
-        io::Error::other("local upload-pack failed")
+    fn new(service: LocalService) -> Result<Self> {
+        let (client_read, server_write) = io::pipe()
+            .map_err(|error| Error::fatal(format!("cannot create local upload-pack pipe: {}", crate::error::errno_text(&error))))?;
+        let (server_read, client_write) = io::pipe()
+            .map_err(|error| Error::fatal(format!("cannot create local upload-pack pipe: {}", crate::error::errno_text(&error))))?;
+        let environment = service.environment;
+        let directory = service.repository.git_dir.clone();
+        let path = service.repository.git_dir.as_os_str().as_bytes().to_vec();
+        let (sender, outcome) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("upload-pack".into())
+            .spawn(move || {
+                let mut input = server_read;
+                let mut out = server_write;
+                let result = (|| -> Result<()> {
+                    let repository = connect::open_local_repository(&environment, &path)?;
+                    crate::upload_pack::run(
+                        repository,
+                        &environment,
+                        &directory,
+                        &mut input,
+                        &mut out,
+                        &crate::upload_pack::Options::default(),
+                    )
+                })();
+                let result = match result {
+                    Err(Error::ClosedOutput) => Ok(()),
+                    other => other,
+                };
+                // Publish the failure before the pipe closes, so a reader woken by EOF
+                // still finds it.
+                let _ = sender.send(result);
+                drop(out);
+                drop(input);
+            })
+            .map_err(|error| Error::fatal(format!("cannot start local upload-pack: {}", crate::error::errno_text(&error))))?;
+        Ok(Self {
+            input: Some(client_read),
+            output: Some(client_write),
+            thread: Some(thread),
+            outcome,
+        })
+    }
+
+    fn join(&mut self) -> bool {
+        match self.thread.take() {
+            Some(thread) => thread.join().is_err(),
+            None => false,
+        }
+    }
+
+    fn take_outcome(&mut self, panicked: bool) -> Option<Error> {
+        match self.outcome.try_recv() {
+            Ok(Ok(())) | Err(TryRecvError::Empty) if !panicked => None,
+            Ok(Err(error)) => Some(error),
+            _ if panicked => Some(Error::fatal("local upload-pack thread panicked")),
+            _ => Some(Error::fatal("local upload-pack ended without reporting")),
+        }
+    }
+
+    /// Closes both ends, waits for the service, and reports a recorded failure where the
+    /// spawned `git-upload-pack` would have printed it.
+    fn terminate(&mut self) -> i32 {
+        // Closing both ends unblocks the server whether it waits for input or writes into a
+        // full pipe, so the join cannot hang.
+        self.output.take();
+        self.input.take();
+        let panicked = self.join();
+        match self.take_outcome(panicked) {
+            Some(error) => {
+                report_service_error(&error);
+                i32::from(error.status())
+            }
+            None => 0,
+        }
+    }
+}
+
+/// Prints an error the in-process service returned, in the form the command prints it.
+fn report_service_error(error: &Error) {
+    let (prefix, text): (&[u8], &[u8]) = match error {
+        Error::Fatal(text) => (b"fatal: ", text),
+        Error::Failed { message, .. } => (b"error: ", message),
+        Error::Unsupported(what) => (b"xgit: unsupported: ", what),
+        Error::Usage { text, requested: false } => (b"", text),
+        Error::Usage { requested: true, .. } | Error::Status(_) | Error::ClosedOutput => return,
+    };
+    let Some(mut stderr) = crate::system::stderr_file() else { return };
+    let mut line = prefix.to_vec();
+    line.extend_from_slice(&crate::ctype::without_controls(text));
+    line.push(b'\n');
+    let _ = stderr.write_all(&line);
+}
+
+impl Drop for LocalLink {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.terminate();
+        }
     }
 }
 
 impl Read for LocalLink {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.server.has_output() {
-                let count = self.server.take_output(buffer);
-                if count > 0 {
-                    return Ok(count);
-                }
-            }
-            if self.server.is_finished() {
-                return Ok(0);
-            }
-            let progressed = match self.server.pump() {
-                Ok(progressed) => progressed,
-                Err(error) => {
-                    *self.error.borrow_mut() = Some(error);
-                    return Err(self.read_failed());
-                }
-            };
-            if self.server.has_output() || self.server.is_finished() {
-                continue;
-            }
-            if !progressed {
-                *self.error.borrow_mut() = Some(Error::fatal("local upload-pack: waiting for client input"));
-                return Err(self.read_failed());
-            }
+        match self.input.as_mut() {
+            Some(input) => input.read(buffer),
+            None => Ok(0),
         }
     }
 }
 
 impl Write for LocalLink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.server.feed(bytes);
-        if let Err(error) = self.server.pump() {
-            *self.error.borrow_mut() = Some(error);
-            return Err(io::Error::other("local upload-pack failed"));
-        }
-        Ok(bytes.len())
+        let Some(output) = self.output.as_mut() else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed"));
+        };
+        output.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        match self.output.as_mut() {
+            Some(output) => output.flush(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -179,11 +248,7 @@ impl Link {
             return Ok(Self::Tunnel(crate::transport::spawn_ext(environment, command, b"git-upload-pack")?));
         }
         match connect::connect(environment, config, url, program, version, flags)? {
-            Connection::Local(service) => {
-                let server_version = server_version(&service.environment);
-                let server = LocalServer::new(service.repository, service.environment, server_version)?;
-                Ok(Self::Local(Box::new(LocalLink { server, error: Rc::new(RefCell::new(None)) })))
-            }
+            Connection::Local(service) => Ok(Self::Local(Box::new(LocalLink::new(service)?))),
             Connection::Tunnel(tunnel) => Ok(Self::Tunnel(tunnel)),
         }
     }
@@ -195,7 +260,9 @@ impl Link {
     /// Closes our writing end, as upstream does before reading a protocol v2 pack.
     pub fn close_write(&mut self) {
         match self {
-            Self::Local(local) => local.server.close_input(),
+            Self::Local(local) => {
+                local.output.take();
+            }
             Self::Tunnel(tunnel) => tunnel.close_write(),
             Self::Http(helper) => helper.close_write(),
             Self::Stdio(_) => {}
@@ -206,7 +273,7 @@ impl Link {
     /// as a failure when nonzero.
     pub fn finish(self) -> i32 {
         match self {
-            Self::Local(_) => 0,
+            Self::Local(mut local) => local.terminate(),
             Self::Tunnel(tunnel) => tunnel.finish(),
             Self::Http(helper) => helper.finish(),
             Self::Stdio(_) => 0,
@@ -216,7 +283,7 @@ impl Link {
     /// The service's own error when a read or write failed because of it.
     pub fn take_error(&mut self) -> Option<Error> {
         match self {
-            Self::Local(local) => local.error.borrow_mut().take(),
+            Self::Local(local) => local.take_outcome(false),
             Self::Tunnel(_) | Self::Http(_) | Self::Stdio(_) => None,
         }
     }

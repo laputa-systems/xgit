@@ -40,9 +40,7 @@ pub(super) fn read_line(input: &mut dyn BufRead) -> Result<Option<Vec<u8>>> {
 
 impl PackWrite<'_> {
     pub(super) fn read_object_list(&mut self) -> Result<()> {
-        let stdin = std::io::stdin();
-        let mut input = stdin.lock();
-        while let Some(line) = read_line(&mut input)? {
+        while let Some(line) = read_line(&mut *self.input)? {
             if line.starts_with(b"-") {
                 let Some(oid) = parse_oid(&line[1..], self.hash) else {
                     let text = format!("expected edge object ID, got garbage:\n {}\n", String::from_utf8_lossy(&line));
@@ -73,10 +71,8 @@ impl PackWrite<'_> {
         let missing = self.options.missing;
         let exclude_promisor = self.options.exclude_promisor_objects;
         let best_effort = self.options.exclude_promisor_best_effort;
-        let stdin = std::io::stdin();
-        let mut input = stdin.lock();
         let mut lines: Vec<Vec<u8>> = Vec::new();
-        while let Some(line) = read_line(&mut input)? {
+        while let Some(line) = read_line(&mut *self.input)? {
             if line.is_empty() {
                 break;
             }
@@ -139,20 +135,6 @@ impl PackWrite<'_> {
         if self.options.rev_list_index {
             revision.add_indexed_objects(0)?;
         }
-        if exclude_promisor {
-            let promises: Vec<Vec<crate::oid::Oid>> = self
-                .packs
-                .list
-                .iter()
-                .filter(|pack| pack.promisor)
-                .map(|pack| (0..pack.index.len()).filter_map(|at| pack.index.oid(at)).collect())
-                .collect();
-            for oids in promises {
-                for oid in oids {
-                    revision.set_flags(oid, UNINTERESTING);
-                }
-            }
-        }
         let mut flags = 0u32;
         let mut uninteresting_roots: Vec<Oid> = Vec::new();
         for line in &lines {
@@ -205,9 +187,6 @@ impl PackWrite<'_> {
                 self.add_preferred_base(oid);
             }
         }
-        if sparse_mode {
-            sparse::mark_edges_sparse(&mut revision, self.odb, self.hash, &uninteresting_roots)?;
-        }
         if thin && shallow {
             for commit in revision.prepared_commits().to_vec() {
                 if revision.flags_of(&commit) & UNINTERESTING != 0 {
@@ -215,8 +194,11 @@ impl PackWrite<'_> {
                 }
             }
         }
+        let (odb, hash) = (self.odb, self.hash);
         let mut sink = RevisionSink { packer: self, missing, exclude_promisor, best_effort };
-        if !sparse_mode {
+        if sparse_mode {
+            sparse::mark_edges_sparse(&mut revision, &mut sink, odb, hash, &uninteresting_roots)?;
+        } else {
             list_objects::mark_edges_uninteresting(&mut revision, &mut sink)?;
         }
         list_objects::traverse_commit_list_filtered(&mut revision, &mut sink, false)?;

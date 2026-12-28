@@ -24,13 +24,37 @@ pub struct Options {
     pub shallow_file: Option<std::path::PathBuf>,
 }
 
-/// Upstream `check_connected` runs `git rev-list` for this check; the walk here is in
-/// process, and this trace records the equivalent command for `GIT_TRACE`.
-pub(crate) fn trace_rev_list(repository: &Repository, options: &Options) {
-    static TRACE: crate::trace::TraceKey = crate::trace::TraceKey::new("GIT_TRACE");
-    if !TRACE.want() {
-        return;
+/// Upstream `connectivity_check_mode`: the mode the check runs in, warning about an
+/// algorithm it does not know.
+fn connectivity_check_mode(repository: &Repository) -> Vec<u8> {
+    let algorithm = repository
+        .config
+        .get("transfer.connectivitycheck")
+        .and_then(|entry| entry.value.clone())
+        .unwrap_or_else(|| b"full".to_vec());
+    match algorithm.to_ascii_lowercase().as_slice() {
+        b"full" => b"full".to_vec(),
+        b"incremental" => b"incremental".to_vec(),
+        b"auto" => b"auto".to_vec(),
+        other => match other.strip_prefix(b"auto=").and_then(|cutoff| {
+            std::str::from_utf8(cutoff).ok().and_then(|text| text.parse::<u64>().ok())
+        }) {
+            Some(limit) => format!("auto={limit}").into_bytes(),
+            None => {
+                let mut line = b"warning: unknown transfer.connectivityCheck algorithm '".to_vec();
+                line.extend_from_slice(&algorithm);
+                line.extend_from_slice(b"', using 'full'\n");
+                if let Some(mut stderr) = crate::system::stderr_file() {
+                    let _ = std::io::Write::write_all(&mut stderr, &line);
+                }
+                b"full".to_vec()
+            }
+        },
     }
+}
+
+/// The arguments upstream `check_connected` gives `git rev-list`, without the leading `git`.
+fn rev_list_arguments(repository: &Repository, options: &Options, has_promisor: bool) -> Vec<Vec<u8>> {
     let mut argv: Vec<Vec<u8>> = Vec::new();
     if let Some(shallow) = &options.shallow_file {
         argv.push(b"--shallow-file".to_vec());
@@ -39,6 +63,9 @@ pub(crate) fn trace_rev_list(repository: &Repository, options: &Options) {
     argv.push(b"rev-list".to_vec());
     argv.push(b"--objects".to_vec());
     argv.push(b"--stdin".to_vec());
+    if has_promisor {
+        argv.push(b"--exclude-promisor-objects".to_vec());
+    }
     argv.push(b"--not".to_vec());
     if !options.is_deepening_fetch {
         argv.push(b"--exclude-hidden=fetch".to_vec());
@@ -48,55 +75,29 @@ pub(crate) fn trace_rev_list(repository: &Repository, options: &Options) {
     if options.quiet {
         argv.push(b"--quiet".to_vec());
     }
-    let algorithm = repository
-        .config
-        .get("transfer.connectivitycheck")
-        .and_then(|entry| entry.value.clone())
-        .unwrap_or_else(|| b"full".to_vec());
-    let mode = match algorithm.to_ascii_lowercase().as_slice() {
-        b"full" => "full".to_string(),
-        b"incremental" => "incremental".to_string(),
-        b"auto" => "auto".to_string(),
-        other => match other.strip_prefix(b"auto=").and_then(|cutoff| {
-            std::str::from_utf8(cutoff).ok().and_then(|text| text.parse::<u64>().ok())
-        }) {
-            Some(limit) => format!("auto={limit}"),
-            None => {
-                let mut line = b"warning: unknown transfer.connectivityCheck algorithm '".to_vec();
-                line.extend_from_slice(&algorithm);
-                line.extend_from_slice(b"', using 'full'\n");
-                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &line);
-                "full".to_string()
-            }
-        },
-    };
-    argv.push(format!("--connectivity-check={mode}").into_bytes());
-    let mut line = b"trace: run_command: git".to_vec();
-    for arg in &argv {
-        line.push(b' ');
-        line.extend_from_slice(&quote(arg));
-    }
-    TRACE.printf(&line);
+    let mut mode = b"--connectivity-check=".to_vec();
+    mode.extend_from_slice(&connectivity_check_mode(repository));
+    argv.push(mode);
+    argv
 }
 
-fn quote(arg: &[u8]) -> Vec<u8> {
-    let safe = !arg.is_empty()
-        && arg.iter().all(|&byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'=' | b'@' | b'+' | b',')
-        });
-    if safe {
-        return arg.to_vec();
-    }
-    let mut quoted = vec![b'\''];
-    for &byte in arg {
-        if byte == b'\'' {
-            quoted.extend_from_slice(b"'\\''");
-        } else {
-            quoted.push(byte);
-        }
-    }
-    quoted.push(b'\'');
-    quoted
+/// Upstream `check_connected` starts `git rev-list` for this check; the walk here is in
+/// process, so the command is recorded in the traces as the child it stands for.
+pub(crate) fn trace_check(
+    repository: &Repository,
+    options: &Options,
+    has_promisor: bool,
+) -> crate::trace2::Child {
+    let arguments = rev_list_arguments(repository, options, has_promisor);
+    crate::fetch_pack::trace_git_child(&arguments)
+}
+
+/// Upstream `check_connected_promisor`: whether every root is held by a promisor pack, which
+/// makes the check a no-op in a partial clone.
+pub(crate) fn all_in_promisor_packs(odb: &Odb, roots: &[Oid]) -> Result<bool> {
+    odb.look_for_new_packs().map_err(Error::from)?;
+    let promised: HashSet<Oid> = odb.promisor_pack_objects().map_err(Error::from)?.into_iter().collect();
+    Ok(roots.iter().all(|oid| promised.contains(oid)))
 }
 
 fn walk_reachable(
@@ -171,16 +172,22 @@ pub fn check_connected(
     if roots.is_empty() {
         return Ok(true);
     }
-    trace_rev_list(repository, options);
-    let allow_promisor = options.allow_promisor || odb.has_promisor_remote();
+    let has_promisor = odb.has_promisor_remote();
+    if has_promisor && all_in_promisor_packs(odb, roots)? {
+        return Ok(true);
+    }
+    let child = trace_check(repository, options, has_promisor);
+    let allow_promisor = options.allow_promisor || has_promisor;
     let grafts = Grafts::new(repository, environment, directory);
-    walk_reachable(
+    let outcome = walk_reachable(
         odb,
         &grafts,
         repository.format.hash,
         roots,
         &Options { is_deepening_fetch: options.is_deepening_fetch, allow_promisor, ..Options::default() },
-    )
+    );
+    child.exit(None, if matches!(outcome, Ok(true)) { 0 } else { 128 });
+    outcome
 }
 
 /// All advertised ids that a fetch still needs checked, skipping shallow-rejected refs.

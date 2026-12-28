@@ -8,7 +8,7 @@ use crate::environment::Environment;
 use crate::url::UrlScheme;
 use crate::Result;
 
-pub(crate) use super::server::v2_advertisement_lines;
+pub(crate) use crate::serve::v2_advertisement_lines;
 
 fn scheme_name(scheme: UrlScheme) -> &'static str {
     match scheme {

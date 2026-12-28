@@ -78,7 +78,7 @@ impl PackWrite<'_> {
     }
 
     /// Upstream `want_object_in_pack_mtime` with the keep, local and incremental flags.
-    pub(super) fn want_object(&self, oid: &Oid, exclude: bool, mtime: u32) -> Result<bool> {
+    pub(super) fn want_object(&mut self, oid: &Oid, exclude: bool, mtime: u32) -> Result<bool> {
         if exclude {
             return Ok(true);
         }
@@ -120,6 +120,10 @@ impl PackWrite<'_> {
                     }
                 }
             }
+        }
+        if self.exclusions.by_oid.contains_key(oid) {
+            self.exclusions.excluded.push(*oid);
+            return Ok(false);
         }
         Ok(true)
     }
@@ -393,6 +397,7 @@ impl PackWrite<'_> {
             }
         });
         let writer = crate::loose::Writer::open(self.odb, &self.repository.config, self.environment)?;
+        let mut loosened = 0u64;
         let count = self.packs.list.len();
         for at in 0..count {
             if !self.packs.list[at].local
@@ -423,6 +428,7 @@ impl PackWrite<'_> {
                 writer.write_unpacked(object.kind, &object.data, || {
                     Error::fatal(format!("unable to force loose object {oid}"))
                 })?;
+                loosened += 1;
                 loose.insert(oid);
                 let hex = oid.to_string();
                 let (shard, rest) = hex.split_at(2);
@@ -432,6 +438,12 @@ impl PackWrite<'_> {
                 let _ = rustix::fs::utimensat(rustix::fs::CWD, &path, &timestamps, rustix::fs::AtFlags::empty());
             }
         }
+        crate::trace2::data_integer(
+            "pack-objects",
+            Some(crate::trace2::RepositoryId::of(self.repository)),
+            "loosen_unused_packed_objects/loosened",
+            i64::try_from(loosened).unwrap_or(i64::MAX),
+        );
         Ok(())
     }
 

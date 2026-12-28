@@ -2,7 +2,7 @@
 //! upstream `builtin/rev-list.c` and `revision.c`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -293,6 +293,8 @@ struct Output<'a> {
     output_encoding: Vec<u8>,
     decorations: Option<HashMap<Oid, Vec<Decoration>>>,
     bitmap_lines: Vec<(ObjectKind, Oid)>,
+    /// The objects a promisor remote promised, built on first use by `--missing=allow-promisor`.
+    promised: Option<HashSet<Oid>>,
 }
 
 impl Output<'_> {
@@ -411,13 +413,22 @@ impl Output<'_> {
                 Ok(false)
             }
             MissingAction::AllowPromisor => {
-                if self.repository.format.partial_clone.is_some() {
+                if self.is_promised(&oid)? {
                     Ok(false)
                 } else {
                     Err(fatal(format!("unexpected missing {} object '{oid}'", kind.name())))
                 }
             }
         }
+    }
+
+    /// Upstream `is_promisor_object`: whether a promisor remote promised `oid`, so that it
+    /// may be absent on purpose.
+    fn is_promised(&mut self, oid: &Oid) -> Result<bool> {
+        if self.promised.is_none() {
+            self.promised = Some(xgit_core::promisor::promisor_objects(self.odb)?);
+        }
+        Ok(self.promised.as_ref().is_some_and(|promised| promised.contains(oid)))
     }
 
     fn show_commit(&mut self, commit: &RevCommit) -> Result<()> {
@@ -1592,10 +1603,14 @@ impl TraversalSink for Sink<'_, '_> {
         if !commit.present {
             match self.output.options.missing_action {
                 MissingAction::AllowAny => return Ok(()),
-                MissingAction::AllowPromisor
-                    if self.output.repository.format.partial_clone.is_some() =>
-                {
-                    return Ok(())
+                MissingAction::AllowPromisor => {
+                    if !self.output.is_promised(&commit.oid)? {
+                        return Err(fatal(format!(
+                            "unexpected missing commit object '{}'",
+                            commit.oid
+                        )));
+                    }
+                    return Ok(());
                 }
                 MissingAction::Print | MissingAction::PrintInfo => {
                     self.output.missing.add(commit.oid, None, Some(xgit_core::object::ObjectKind::Commit));
@@ -1938,7 +1953,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     }
 
-    let legacy = !revision.rev_input_given() && !revision.has_pending() && !read_from_stdin;
+    let legacy = {
+        let opts = revision.options();
+        let objects = opts.tag_objects || opts.tree_objects || opts.blob_objects;
+        !revision.rev_input_given() && !revision.has_pending() && !read_from_stdin && !objects
+    };
     if legacy {
         return Err(usage());
     }
@@ -2024,6 +2043,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         output_encoding,
         decorations: None,
         bitmap_lines: Vec::new(),
+        promised: None,
     };
     if output.options.missing_action.collects() {
         for oid in missing_from_prepare {
@@ -2498,7 +2518,7 @@ fn handle_pseudo(
         }
         let options_mut = revision.options_mut();
         let mut existing = options_mut.filter.take();
-        list_objects::parse_filter(&mut existing, value)?;
+        xgit_core::list_filter::parse_filter(&mut existing, value)?;
         options_mut.filter = existing;
         options_mut.filter_given = true;
         return Ok(Some(true));

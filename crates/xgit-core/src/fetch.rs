@@ -112,7 +112,7 @@ pub struct Args {
     pub negotiation_restrict: Vec<Vec<u8>>,
     pub negotiation_include: Vec<Vec<u8>>,
     pub negotiate_only: bool,
-    pub filter: Option<Vec<u8>>,
+    pub filter: Vec<Vec<u8>>,
     pub no_filter: bool,
     pub enable_auto_gc: bool,
     pub show_forced_updates: Option<bool>,
@@ -160,7 +160,7 @@ impl Default for Args {
             negotiation_restrict: Vec::new(),
             negotiation_include: Vec::new(),
             negotiate_only: false,
-            filter: None,
+            filter: Vec::new(),
             no_filter: false,
             enable_auto_gc: true,
             show_forced_updates: None,
@@ -547,10 +547,7 @@ pub fn run(
         || (args.write_commit_graph.is_none()
             && config.get("fetch.writecommitgraph").map(crate::config::Entry::flag).transpose()?.unwrap_or(false));
 
-    let mut filter = match &args.filter {
-        Some(spec) => Filter::parse(spec)?,
-        None => Filter::None,
-    };
+    let mut filter = Filter::parse_all(&args.filter)?;
     if args.no_filter {
         filter = Filter::None;
     }
@@ -2574,7 +2571,11 @@ fn partial_clone_register(
     if promisor && existing.is_some() {
         return Ok(());
     }
-    if repository.config.integer("core.repositoryformatversion")?.unwrap_or(0) < 1 {
+    let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(-1);
+    if version < 1 {
+        if version == 0 && crate::repository::unknown_extension(&repository.config)?.is_some() {
+            return Err(Error::fatal("unable to upgrade repository format to support partial clone"));
+        }
         remote::set_config(
             environment,
             repository,

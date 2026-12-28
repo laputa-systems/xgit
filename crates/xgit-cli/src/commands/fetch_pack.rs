@@ -50,6 +50,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let repository = context.repository()?;
     let hash = repository.format.hash;
     let mut args = Args::default();
+    let mut filter_specs: Vec<Vec<u8>> = Vec::new();
     let mut i = 0;
     while i < arguments.len() {
         let word = arguments[i].as_bytes();
@@ -137,7 +138,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 continue;
             }
             b"--no-filter" => {
-                args.filter = Filter::None;
+                filter_specs.clear();
                 continue;
             }
             _ => {}
@@ -155,14 +156,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             continue;
         }
         if let Some(value) = word.strip_prefix(b"--filter=") {
-            if args.filter != Filter::None {
-                return Err(Error::unsupported("combining filter specifications"));
-            }
-            args.filter = Filter::parse(value)?;
+            filter_specs.push(value.to_vec());
             continue;
         }
         return Err(usage(USAGE));
     }
+    args.filter = Filter::parse_all(&filter_specs)?;
     let Some(dest) = arguments.get(i) else { return Err(usage(USAGE)) };
     let dest_bytes = dest.as_bytes().to_vec();
     i += 1;

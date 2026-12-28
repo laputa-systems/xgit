@@ -11,12 +11,22 @@ use crate::refs::Resolution;
 use crate::{Error, Result};
 
 use crate::upload_pack::{
-    check_filter, flush, flush_output, packet_line, parse_filter_option, PacketWriter, Service,
+    check_filter, flush, flush_output, packet_line, parse_filter_option, PacketWriter, Policy, Service,
     UploadData, Unborn, INFINITE_DEPTH,
 };
 
-fn capability_lines(service: &Service) -> Vec<Vec<u8>> {
-    let policy = &service.policy;
+/// The lines a protocol v2 server advertises for `policy` in a repository of `hash`.
+pub(crate) fn v2_advertisement_lines(
+    config: &crate::config::Config,
+    environment: &crate::environment::Environment,
+    hash: HashKind,
+) -> Result<Vec<Vec<u8>>> {
+    let protected = crate::config::Config::load_protected(environment)?;
+    let policy = Policy::read(config, &protected, environment, std::path::Path::new(""))?;
+    Ok(capability_lines(&policy, hash))
+}
+
+fn capability_lines(policy: &Policy, service_hash: HashKind) -> Vec<Vec<u8>> {
     let mut lines = Vec::new();
     lines.push(b"version 2".to_vec());
     let mut agent = b"agent=".to_vec();
@@ -43,7 +53,7 @@ fn capability_lines(service: &Service) -> Vec<Vec<u8>> {
     lines.push(fetch);
     lines.push(b"server-option".to_vec());
     let mut object_format = b"object-format=".to_vec();
-    object_format.extend_from_slice(service.hash.name().as_bytes());
+    object_format.extend_from_slice(service_hash.name().as_bytes());
     lines.push(object_format);
     if let Some(session) = &policy.session_id {
         let mut line = b"session-id=".to_vec();
@@ -63,7 +73,7 @@ fn capability_lines(service: &Service) -> Vec<Vec<u8>> {
 }
 
 pub(crate) fn advertise_capabilities(service: &Service, out: &mut dyn Write) -> Result<()> {
-    for line in capability_lines(service) {
+    for line in capability_lines(&service.policy, service.hash) {
         packet_line(out, &line)?;
     }
     flush(out)
@@ -408,7 +418,7 @@ fn object_info(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Resu
 }
 
 pub(crate) fn bundle_uri_response(config: &crate::config::Config, out: &mut dyn Write) -> Result<()> {
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = crate::system::stderr_file();
     for entry in config.entries() {
         if !entry.key.starts_with(b"bundle.") {
             continue;
@@ -421,9 +431,11 @@ pub(crate) fn bundle_uri_response(config: &crate::config::Config, out: &mut dyn 
                 packet_line(out, &line)?;
             }
             _ => {
-                let _ = stderr.write_all(b"warning: config '");
-                let _ = stderr.write_all(&entry.key);
-                let _ = stderr.write_all(b"' has no value\n");
+                if let Some(stderr) = stderr.as_mut() {
+                    let _ = stderr.write_all(b"warning: config '");
+                    let _ = stderr.write_all(&entry.key);
+                    let _ = stderr.write_all(b"' has no value\n");
+                }
             }
         }
     }
