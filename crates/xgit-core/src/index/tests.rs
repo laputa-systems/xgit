@@ -161,21 +161,23 @@ fn hostile_content_is_refused() {
     let hash = HashKind::Sha1;
     let id = id(hash);
     let failure = |builder: Builder| parse(&builder.build(), hash).unwrap_err();
+    let order = |builder: Builder| parse(&builder.build(), hash).unwrap().verify_order().unwrap_err();
     let new = |version| Builder::new(version, hash);
     let file = Mode::FILE;
     assert_eq!(failure(new(5)), Error::fatal("index file corrupt"));
     assert_eq!(
-        failure(new(2).add("b", 0, file, id).add("a", 0, file, id)),
+        order(new(2).add("b", 0, file, id).add("a", 0, file, id)),
         Error::fatal("unordered stage entries in index")
     );
     assert_eq!(
-        failure(new(2).add("a", 0, file, id).add("a", 1, file, id)),
+        order(new(2).add("a", 0, file, id).add("a", 1, file, id)),
         Error::fatal("multiple stage entries for merged file 'a'")
     );
     assert_eq!(
-        failure(new(2).add("a", 2, file, id).add("a", 1, file, id)),
+        order(new(2).add("a", 2, file, id).add("a", 1, file, id)),
         Error::fatal("unordered stage entries for 'a'")
     );
+    parse(&new(2).add("a", 0, file, id).add("a", 1, file, id).build(), hash).unwrap();
     let with = |extensions: &[u8]| Builder { extensions: extensions.to_vec(), ..new(2) };
     assert_eq!(failure(with(b"zzzz\0\0\0\0")), Error::fatal("index file corrupt"));
     assert_eq!(failure(with(b"TREE\xff\xff\xff\xff")), Error::fatal("index file corrupt"));
