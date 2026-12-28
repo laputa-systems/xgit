@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use crate::oid::{HashKind, Oid};
 use crate::pack::{self, HashFile, Trailer};
 use crate::packidx::{Contents, Packed};
 use crate::permissions::Sharing;
+use crate::progress::Progress as Meter;
 use crate::tempfile::random_suffix;
 use crate::zlib;
 use crate::{Error, Result};
@@ -44,7 +45,11 @@ struct PackWritten {
     mtime: u32,
 }
 
-pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> Result<Outcome> {
+pub(super) fn write_pack(
+    packer: &mut PackWrite<'_>,
+    out: super::Output<'_>,
+    stderr: &mut dyn Write,
+) -> Result<Outcome> {
     let reuse = packer.reuse.take();
     let options = packer.options;
     if packer.options.non_empty && packer.entries.nr_result == 0 && reuse.is_none() {
@@ -53,6 +58,13 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
     super::delta_search::prepare(packer)?;
     let order = compute_write_order(packer)?;
     let total = packer.entries.nr_result;
+    let reuse_total = reuse.as_ref().map_or(0, |plan| plan.objects as usize);
+    let mut writing = match options.progress {
+        super::Progress::None => None,
+        super::Progress::Normal if options.stdout => None,
+        _ => Some(Meter::start(packer.environment, "Writing objects", Some((total + reuse_total) as u64))),
+    };
+    let mut progressed = 0u64;
     let mut states: Vec<OffsetState> = vec![OffsetState::default(); packer.entries.entries.len()];
     let mut outcome = Outcome {
         written: 0,
@@ -87,6 +99,12 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
             writer.buf.extend_from_slice(&0u32.to_be_bytes());
             if first_pack && let Some(plan) = &reuse {
                 plan.append_to(&mut writer.buf, options, hash)?;
+                if reused_this > 0 {
+                    progressed += reused_this as u64;
+                    if let Some(meter) = writing.as_mut() {
+                        meter.update(stderr, progressed);
+                    }
+                }
             }
             while next < order.len() {
                 let at = order[next];
@@ -96,7 +114,14 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
                 }
                 match writer.write_one(at)? {
                     Status::Break => break,
-                    Status::Skip | Status::Written => next += 1,
+                    Status::Skip => next += 1,
+                    Status::Written => {
+                        next += 1;
+                        progressed += 1;
+                        if let Some(meter) = writing.as_mut() {
+                            meter.update(stderr, progressed);
+                        }
+                    }
                 }
             }
             let written_count = writer.written.len();
@@ -144,6 +169,9 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
         if remaining == 0 || written_count == 0 || packer.options.stdout {
             break;
         }
+    }
+    if let Some(meter) = writing {
+        meter.stop(stderr);
     }
     Ok(outcome)
 }

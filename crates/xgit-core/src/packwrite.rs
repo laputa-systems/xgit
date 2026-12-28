@@ -542,7 +542,7 @@ pub(crate) fn run_with_input(
             out(&bytes)?;
         }
     }
-    let outcome = write::write_pack(&mut packer, out)?;
+    let outcome = write::write_pack(&mut packer, out, &mut *stderr)?;
     if options.progress != Progress::None && !empty {
         let _ = writeln!(
             stderr,
