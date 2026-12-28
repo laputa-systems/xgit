@@ -50,7 +50,6 @@ t3900-i18n-commit	35,37-38
 t3910-mac-os-precompose	4,6,8,11-16
 t4013-diff-various	216-229
 t4030-diff-textconv	9
-t4052-stat-output	6-9,33-34,39-40,44-46,53-54,68,74-75,80-81
 t4058-diff-duplicates	8-10,15
 t4067-diff-partial-clone	2-5,9
 t4202-log	43-44,58,117-118,121,124-128
