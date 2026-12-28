@@ -66,7 +66,8 @@ pub fn pure_matrix(layout: &Layout, tables: &Tables, args: &Args) -> Result<Exit
             limit: args.limit,
             selectors: Vec::new(),
         };
-        if run(layout, tables, &one)? != ExitCode::SUCCESS {
+        // Each profile is graded against its own committed baseline, not the default's.
+        if run(layout, &Tables::load(layout, profile)?, &one)? != ExitCode::SUCCESS {
             status = ExitCode::FAILURE;
         }
     }

@@ -77,7 +77,7 @@ pub struct Tables {
 }
 
 impl Tables {
-    fn load(layout: &Layout, profile: Profile) -> Result<Self, String> {
+    pub(crate) fn load(layout: &Layout, profile: Profile) -> Result<Self, String> {
         let mut tables = Self {
             suites: tables::load_suites(&layout.suites())?,
             commands: tables::load_commands(&layout.commands())?,
