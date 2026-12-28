@@ -366,6 +366,13 @@ impl Driver for CliDriver<'_> {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    // Upstream demotes the setup requirement for a lone help word, so `git pull -h` works
+    // outside a repository.
+    if matches!(arguments, [word] if matches!(word.as_bytes(), b"-h" | b"--help-all"))
+        && let Err(error) = SYNTAX.parse(&context.environment, arguments)
+    {
+        return Err(error);
+    }
     let repository = context.repository()?;
     if context.environment.get("GIT_REFLOG_ACTION").is_none() {
         let mut action = b"pull".to_vec();

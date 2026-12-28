@@ -252,6 +252,11 @@ static CREATE_SYNTAX: Syntax<()> = Syntax {
 };
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    // Upstream demotes the setup requirement for a lone help word, so `git stash -h` works
+    // outside a repository.
+    if matches!(arguments, [word] if matches!(word.as_bytes(), b"-h" | b"--help-all")) {
+        return Err(main_usage_requested());
+    }
     let repository = context.repository()?;
     let original_directory = context.directory()?.to_owned();
     let refs = Refs::open(&repository)?;
