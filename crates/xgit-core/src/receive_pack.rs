@@ -5,6 +5,7 @@ mod advertise;
 mod config;
 mod execute;
 mod namespace;
+mod proc_receive;
 mod report;
 mod run_hooks;
 mod update_worktree;
@@ -51,6 +52,22 @@ enum ReportVersion {
     V2,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProcReceiveState {
+    #[default]
+    Unmatched,
+    Scheduled,
+    Returned,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PushReport {
+    ref_name: Option<Vec<u8>>,
+    old_oid: Option<Oid>,
+    new_oid: Option<Oid>,
+    forced_update: bool,
+}
+
 struct Command {
     old_oid: Oid,
     new_oid: Oid,
@@ -58,6 +75,8 @@ struct Command {
     error_string: Option<Vec<u8>>,
     skip_update: bool,
     did_not_exist: bool,
+    proc_receive: ProcReceiveState,
+    report: Vec<PushReport>,
 }
 
 struct Client {
@@ -409,6 +428,7 @@ pub fn run(
         &repository.config,
         &commands,
         &push_options,
+        &mut diag,
     )?;
     if settings.auto_gc {
         let _ = crate::maintenance::run_auto_maintenance(repository, environment, directory, true, true)?;
