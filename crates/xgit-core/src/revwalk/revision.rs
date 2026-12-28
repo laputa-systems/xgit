@@ -348,6 +348,10 @@ impl<'a> Revision<'a> {
         !self.pending.is_empty()
     }
 
+    pub fn pending_oids(&self) -> Vec<Oid> {
+        self.pending.iter().map(|entry| entry.oid).collect()
+    }
+
     pub fn missing_commits(&self) -> &[Oid] {
         &self.missing_commits
     }

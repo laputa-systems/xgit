@@ -1044,6 +1044,7 @@ pub fn run(
                 &dest_objects,
                 &mut no_hardlinks,
                 options.local,
+                crate::permissions::Sharing::from_config(&repository.config)?,
             )?;
         }
         if options.verbosity >= 0 {

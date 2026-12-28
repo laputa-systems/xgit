@@ -17,12 +17,32 @@ use crate::Error;
 
 pub use file::{
     Layer, MultiPackIndex, layer_for_object, load_from_chain_file, load_multi_pack_index,
-    load_multi_pack_index_at, load_root_or_chain, open_layer, parse_layer, read_chain_hashes,
+    load_multi_pack_index_at, load_multi_pack_index_at_with, load_root_or_chain, open_layer,
+    parse_layer, read_chain_hashes,
 };
 pub use verify::{verify, verify_at, verify_layer};
 pub use write::{
     CompactOptions, ExpireOptions, RepackOptions, WriteOptions, compact, expire, repack, write,
 };
+
+/// Which optional chunks of a multi-pack-index to read.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadFlags {
+    /// Read the `RIDX` reverse-index chunk. Tests turn this off to exercise `.rev` files.
+    pub revindex: bool,
+    /// Read the `BTMP` bitmapped-packs chunk.
+    pub bitmapped_packs: bool,
+}
+
+impl ReadFlags {
+    pub const ALL: Self = Self { revindex: true, bitmapped_packs: true };
+}
+
+impl Default for ReadFlags {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
 
 /// Whether a multi-pack-index can provide the reverse index its bitmap needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

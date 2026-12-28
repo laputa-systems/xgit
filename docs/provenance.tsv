@@ -468,6 +468,7 @@ crates/xgit-core/src/packwrite/entry.rs	git	builtin/pack-objects.c pack-objects.
 crates/xgit-core/src/packwrite/input.rs	git	builtin/pack-objects.c revision.c list-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/modes.rs	git	builtin/pack-objects.c reachable.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/packs.rs	git	packfile.c pack-mtimes.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/reuse.rs	git	builtin/pack-objects.c pack-bitmap.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/select.rs	git	builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/sparse.rs	git	revision.c list-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/write.rs	git	builtin/pack-objects.c pack-write.c	GPL-2.0-only
@@ -641,6 +642,7 @@ crates/xgit-core/src/midx/verify.rs	git	midx.c	GPL-2.0-only
 crates/xgit-core/src/midx/write.rs	git	midx-write.c midx.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/bitmap.rs	git	pack-bitmap.c pack-bitmap-write.c ewah/	GPL-2.0-only
 crates/xgit-core/src/bitmap/ewah.rs	git	ewah/ewah_bitmap.c ewah/ewok_rlw.h ewah/ewah_io.c	GPL-2.0-only
+crates/xgit-core/src/bitmap/read.rs	git	pack-bitmap.c pack-revindex.c ewah/ewah_io.c	GPL-2.0-only
 crates/xgit-core/src/bitmap/write.rs	git	pack-bitmap.c pack-bitmap-write.c	GPL-2.0-only
 crates/xgit-core/src/cow.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/worktree.rs	git	worktree.c builtin/worktree.c	GPL-2.0-only

@@ -29,6 +29,7 @@ pub(super) struct Store {
     hash: HashKind,
     notices: Notices,
     multi_pack_index: bool,
+    midx_flags: crate::midx::ReadFlags,
     midx: OnceCell<Result<Option<crate::midx::MultiPackIndex>, ReadError>>,
     scanned: Cell<bool>,
     packs: RefCell<Vec<Rc<Slot>>>,
@@ -65,6 +66,7 @@ impl Store {
         hash: HashKind,
         notices: Notices,
         multi_pack_index: bool,
+        midx_flags: crate::midx::ReadFlags,
     ) -> Self {
         Self {
             path,
@@ -72,6 +74,7 @@ impl Store {
             hash,
             notices,
             multi_pack_index,
+            midx_flags,
             midx: OnceCell::new(),
             scanned: Cell::new(false),
             packs: RefCell::default(),
@@ -83,7 +86,7 @@ impl Store {
             return Ok(());
         }
         match self.midx.get_or_init(|| {
-            crate::midx::load_multi_pack_index_at(&self.path, &self.display, self.hash, &self.notices)
+            crate::midx::load_multi_pack_index_at_with(&self.path, &self.display, self.hash, &self.notices, self.midx_flags)
                 .map_err(ReadError::Failed)
         }) {
             Ok(_) => Ok(()),

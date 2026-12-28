@@ -87,7 +87,7 @@ impl Transaction {
                         return Err(odb.failed_to_begin(objects_shown, &error));
                     }
                     let shown = objects_shown.join(&name);
-                    let store = Store::new(path.clone(), shown.clone(), odb.hash(), odb.notices().clone(), false);
+                    let store = Store::new(path.clone(), shown.clone(), odb.hash(), odb.notices().clone(), false, crate::midx::ReadFlags::ALL);
                     return Ok(Self {
                         path,
                         shown,

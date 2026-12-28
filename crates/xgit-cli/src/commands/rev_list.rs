@@ -172,6 +172,7 @@ struct OutputOptions {
     missing_only: bool,
     bisect_mode: Option<BisectMode>,
     use_bitmap_index: bool,
+    test_bitmap: bool,
     bitmap_traversal: bool,
     show_progress: Option<Vec<u8>>,
     exclude_promisor_objects: bool,
@@ -216,6 +217,7 @@ impl Default for OutputOptions {
             missing_only: false,
             bisect_mode: None,
             use_bitmap_index: false,
+            test_bitmap: false,
             bitmap_traversal: false,
             show_progress: None,
             exclude_promisor_objects: false,
@@ -1818,7 +1820,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             continue;
         }
         if arg == b"--test-bitmap" {
-            return Err(Error::unsupported("--test-bitmap"));
+            options.test_bitmap = true;
+            continue;
         }
         if let Some(value) = arg.strip_prefix(b"--progress=") {
             options.show_progress = Some(value.to_vec());
@@ -1964,6 +1967,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         options.left_right_flag = rev_opts.left_right;
         options.cherry_mark_flag = rev_opts.cherry_mark;
         options.count = rev_opts.count;
+    }
+    if options.test_bitmap {
+        return run_test_bitmap(&odb, &repository, &revision, &refs);
     }
     options.bitmap_traversal = options.use_bitmap_index
         && options.commit_format == CommitFormat::Unspecified
@@ -2223,6 +2229,65 @@ fn quote_path(path: &[u8], out: &mut Vec<u8>) {
     } else {
         out.extend_from_slice(&quoted);
     }
+}
+
+fn run_test_bitmap(
+    odb: &Odb,
+    repository: &xgit_core::repository::Repository,
+    revision: &Revision<'_>,
+    refs: &Refs,
+) -> Result<u8> {
+    let pending = revision.pending_oids();
+    if pending.len() != 1 {
+        return Err(fatal("you must specify exactly one commit to test"));
+    }
+    let mut commit = pending[0];
+    loop {
+        match odb.info(&commit) {
+            Ok(Some(info)) if info.kind == ObjectKind::Commit => break,
+            Ok(Some(info)) if info.kind == ObjectKind::Tag => {
+                match odb.peel_tags(&commit) {
+                    Ok(Some((peeled, object))) if object.kind == ObjectKind::Commit => {
+                        commit = peeled;
+                    }
+                    Ok(_) => return Err(fatal(format!("commit '{commit}' doesn't have an indexed bitmap"))),
+                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                    Err(ReadError::Failed(error)) => return Err(error),
+                }
+            }
+            Ok(_) => return Err(fatal(format!("commit '{commit}' doesn't have an indexed bitmap"))),
+            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => return Err(error),
+        }
+    }
+    let Some(bitmap) = xgit_core::bitmap::open_bitmap(odb, repository)? else {
+        let mut err = io::stderr().lock();
+        let _ = refs.notices().write_to(&mut err);
+        return Err(fatal("failed to load bitmap indexes"));
+    };
+    let summary = xgit_core::bitmap::test_bitmap_walk(&bitmap, odb, commit)?;
+    let mut err = io::stderr().lock();
+    let loaded = if summary.table_lookup { "" } else { " loaded" };
+    writeln!(
+        err,
+        "Bitmap v{} test ({} entries{}, {} total)",
+        summary.version, summary.entry_count, loaded, summary.total_entries
+    )
+    .map_err(|error| write_error(&error))?;
+    writeln!(
+        err,
+        "Found bitmap for '{}'. {} bits / {:08x} checksum",
+        summary.commit, summary.bit_size, summary.checksum
+    )
+    .map_err(|error| write_error(&error))?;
+    if let Some(checksum) = summary.located_midx {
+        writeln!(err, "Located via MIDX '{checksum}'.").map_err(|error| write_error(&error))?;
+    } else if let Some(path) = &summary.located_pack {
+        writeln!(err, "Located via pack '{}'.", path.display()).map_err(|error| write_error(&error))?;
+    }
+    writeln!(err, "OK!").map_err(|error| write_error(&error))?;
+    let _ = refs.notices().write_to(&mut err);
+    Ok(0)
 }
 
 fn bitmap_filter_compatible(filter: Option<&xgit_core::list_objects::FilterOptions>) -> bool {

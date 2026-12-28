@@ -13,7 +13,7 @@ use super::{
     MIDX_CHUNKID_REVINDEX, MIDX_CHUNK_ALIGNMENT, MIDX_CHUNK_FANOUT_SIZE,
     MIDX_CHUNK_LARGE_OFFSET_WIDTH, MIDX_CHUNK_OFFSET_WIDTH, MIDX_HEADER_SIZE,
     MIDX_LARGE_OFFSET_NEEDED, MIDX_SIGNATURE, MIDX_VERSION_V1, MIDX_VERSION_V2, cmp_idx_or_pack_name,
-    midx_chain_filename, midx_filename, oid_version, split_midx_filename_ext,
+    midx_chain_filename, midx_filename, oid_version, split_midx_filename_ext, ReadFlags,
 };
 
 #[derive(Clone, Debug)]
@@ -324,7 +324,7 @@ pub fn parse_layer(
     notices: &Notices,
     from_chain: bool,
 ) -> Result<Option<Layer>> {
-    parse_layer_at(data, path.clone(), path, hash, notices, from_chain)
+    parse_layer_at(data, path.clone(), path, hash, notices, from_chain, ReadFlags::ALL)
 }
 
 fn parse_layer_at(
@@ -334,6 +334,7 @@ fn parse_layer_at(
     hash: HashKind,
     notices: &Notices,
     from_chain: bool,
+    flags: ReadFlags,
 ) -> Result<Option<Layer>> {
     let raw = hash.raw_len();
     if data.len() < MIDX_HEADER_SIZE + raw {
@@ -459,8 +460,8 @@ fn parse_layer_at(
         oid_lookup,
         object_offsets,
         large_offsets,
-        revindex: chunk_range(&chunks, MIDX_CHUNKID_REVINDEX),
-        btmp: chunk_range(&chunks, MIDX_CHUNKID_BITMAPPEDPACKS),
+        revindex: flags.revindex.then(|| chunk_range(&chunks, MIDX_CHUNKID_REVINDEX)).flatten(),
+        btmp: flags.bitmapped_packs.then(|| chunk_range(&chunks, MIDX_CHUNKID_BITMAPPEDPACKS)).flatten(),
         num_objects_in_base: 0,
         num_packs_in_base: 0,
         path,
@@ -474,7 +475,7 @@ pub fn open_layer(
     notices: &Notices,
     from_chain: bool,
 ) -> Result<Option<Layer>> {
-    open_layer_at(path, path, hash, notices, from_chain)
+    open_layer_at(path, path, hash, notices, from_chain, ReadFlags::ALL)
 }
 
 fn open_layer_at(
@@ -483,6 +484,7 @@ fn open_layer_at(
     hash: HashKind,
     notices: &Notices,
     from_chain: bool,
+    flags: ReadFlags,
 ) -> Result<Option<Layer>> {
     let data = match fs::read(path) {
         Ok(data) => data,
@@ -496,7 +498,7 @@ fn open_layer_at(
             return Ok(None);
         }
     };
-    parse_layer_at(data, path.to_path_buf(), display.to_path_buf(), hash, notices, from_chain)
+    parse_layer_at(data, path.to_path_buf(), display.to_path_buf(), hash, notices, from_chain, flags)
 }
 
 pub fn read_chain_hashes(objects_dir: &Path, hash: HashKind) -> Result<Vec<Oid>> {
@@ -528,7 +530,7 @@ pub fn load_from_chain_file(
     hash: HashKind,
     notices: &Notices,
 ) -> Result<Option<MultiPackIndex>> {
-    load_from_chain_file_at(objects_dir, objects_dir, hash, notices)
+    load_from_chain_file_at(objects_dir, objects_dir, hash, notices, ReadFlags::ALL)
 }
 
 fn load_from_chain_file_at(
@@ -536,6 +538,7 @@ fn load_from_chain_file_at(
     display_dir: &Path,
     hash: HashKind,
     notices: &Notices,
+    flags: ReadFlags,
 ) -> Result<Option<MultiPackIndex>> {
     let chain_path = midx_chain_filename(objects_dir);
     let display_chain = midx_chain_filename(display_dir);
@@ -573,7 +576,7 @@ fn load_from_chain_file_at(
         };
         let path = split_midx_filename_ext(objects_dir, &oid, "midx");
         let display = split_midx_filename_ext(display_dir, &oid, "midx");
-        let mut layer = match open_layer_at(&path, &display, hash, notices, true)? {
+        let mut layer = match open_layer_at(&path, &display, hash, notices, true, flags)? {
             Some(layer) => layer,
             None => {
                 valid = false;
@@ -621,12 +624,22 @@ pub fn load_multi_pack_index_at(
     hash: HashKind,
     notices: &Notices,
 ) -> Result<Option<MultiPackIndex>> {
+    load_multi_pack_index_at_with(objects_dir, display_dir, hash, notices, ReadFlags::ALL)
+}
+
+pub fn load_multi_pack_index_at_with(
+    objects_dir: &Path,
+    display_dir: &Path,
+    hash: HashKind,
+    notices: &Notices,
+    flags: ReadFlags,
+) -> Result<Option<MultiPackIndex>> {
     let root = midx_filename(objects_dir);
     let display_root = midx_filename(display_dir);
-    if let Some(layer) = open_layer_at(&root, &display_root, hash, notices, false)? {
+    if let Some(layer) = open_layer_at(&root, &display_root, hash, notices, false, flags)? {
         return Ok(Some(MultiPackIndex { layers: vec![layer], hash, has_chain: false }));
     }
-    load_from_chain_file_at(objects_dir, display_dir, hash, notices)
+    load_from_chain_file_at(objects_dir, display_dir, hash, notices, flags)
 }
 
 pub fn load_root_or_chain(
