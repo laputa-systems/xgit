@@ -461,6 +461,13 @@ fn spawn_upload_pack(environment: &Environment, program: &[u8], path: &[u8], ver
     start_child(&clean, vec![OsString::from_vec(command)], true, "transport/file")
 }
 
+/// Starts the command of an `ext::` URL, as upstream `builtin/remote-ext.c` runs the program
+/// a remote names for itself, with pipes on its standard input and output.
+pub(crate) fn spawn_ext(environment: &Environment, arguments: Vec<Vec<u8>>) -> Result<Tunnel> {
+    let arguments: Vec<OsString> = arguments.into_iter().map(OsString::from_vec).collect();
+    start_child(environment, arguments, false, "remote-ext")
+}
+
 fn split_port(host: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     if let Some(colon) = host.iter().position(|&byte| byte == b':') {
         let after = &host[colon + 1..];
