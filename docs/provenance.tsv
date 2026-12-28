@@ -162,7 +162,7 @@ crates/xgit-core/src/odb/notices.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/odb/peel.rs	git	odb.c object.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/odb/replace.rs	git	replace-object.c	GPL-2.0-only
 crates/xgit-core/src/odb/stores.rs	git	packfile.c odb/source-files.c odb/source-packed.c	GPL-2.0-only
-crates/xgit-core/src/odb/transaction.rs	git	tmp-objdir.c odb/transaction.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/odb/transaction.rs	git	tmp-objdir.c odb/transaction.c object-file.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/odb/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/oid.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only
