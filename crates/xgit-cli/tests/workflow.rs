@@ -74,6 +74,22 @@ impl Repo {
         self.command_in(&self.path, arguments).output().unwrap()
     }
 
+    fn run_in(&self, directory: &Path, arguments: &[&str]) -> Output {
+        self.command_in(directory, arguments).output().unwrap()
+    }
+
+    fn ok_in(&self, directory: &Path, arguments: &[&str]) -> String {
+        let output = self.run_in(directory, arguments);
+        assert!(
+            output.status.success(),
+            "xgit {arguments:?} failed in {}: {}\n{}",
+            directory.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     fn ok(&self, arguments: &[&str]) -> String {
         let output = self.run(arguments);
         assert!(
@@ -1163,4 +1179,56 @@ fn parse_local(bytes: &[u8], entry: &CentralEntry) -> LocalEntry {
         compressed: le32(bytes, at + 18),
         uncompressed: le32(bytes, at + 22),
     }
+}
+
+/// A submodule initialized in a linked worktree lives under that worktree's own git directory,
+/// and switching the superproject with --recurse-submodules clears only the linked core.worktree.
+#[test]
+fn linked_worktree_submodule_uses_its_own_git_dir() {
+    let workspace = Workspace::new("linked-submodule");
+    fs::write(workspace.home.join("gitconfig"), "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    fs::create_dir_all(workspace.root.join("origin")).unwrap();
+    let sub = workspace.init("origin/sub");
+    sub.write("file1", "base\n");
+    sub.ok(&["add", "file1"]);
+    sub.ok(&["commit", "-m", "file1"]);
+    let origin_main = workspace.init("origin/main");
+    origin_main.write("first", "first\n");
+    origin_main.ok(&["add", "first"]);
+    origin_main.ok(&["commit", "-m", "first"]);
+    let first = origin_main.head();
+    origin_main.ok(&["submodule", "add", "../sub"]);
+    origin_main.ok(&["commit", "-m", "add sub"]);
+
+    let root = workspace.repo("");
+    root.ok(&["clone", "--recursive", "origin/main", "main"]);
+    let main = workspace.repo("main");
+    let linked_path = workspace.root.join("linked");
+    main.ok(&["worktree", "add", "--detach", linked_path.to_str().unwrap(), "HEAD"]);
+    let linked = workspace.repo("linked");
+    linked.ok(&["submodule", "update", "--init"]);
+
+    let linked_sub_gitdir = main.path.join(".git/worktrees/linked/modules/sub");
+    assert_eq!(
+        fs::read_to_string(linked.path.join("sub/.git")).unwrap(),
+        "gitdir: ../../main/.git/worktrees/linked/modules/sub\n"
+    );
+    assert_eq!(
+        linked.ok_in(&linked.path.join("sub"), &["config", "--get", "core.worktree"]).trim(),
+        "../../../../../../linked/sub"
+    );
+    assert_eq!(
+        main.ok_in(&main.path.join("sub"), &["config", "--get", "core.worktree"]).trim(),
+        "../../../sub"
+    );
+
+    linked.ok(&["checkout", "--recurse-submodules", &first]);
+    let unset = main.run_in(&linked_sub_gitdir, &["config", "--get", "core.worktree"]);
+    assert_eq!(unset.status.code(), Some(1));
+    assert!(unset.stdout.is_empty());
+    assert_eq!(
+        main.ok_in(&main.path.join("sub"), &["config", "--get", "core.worktree"]).trim(),
+        "../../../sub"
+    );
+    assert!(main.ok_in(&linked_sub_gitdir, &["log", "--format=%s"]).contains("file1"));
 }
