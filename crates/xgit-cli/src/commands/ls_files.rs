@@ -26,6 +26,7 @@ use xgit_core::pathspec::{AttrLookup, Global, Magic, Match, ParseFlags, ParseOpt
 use xgit_core::quote;
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
+use xgit_core::submodule;
 use xgit_core::tree::{self, Mode, Visit};
 use xgit_core::{Error, Result};
 
@@ -141,6 +142,7 @@ enum AbbrevChoice {
     Numeric(i64),
 }
 
+#[derive(Clone)]
 struct Options {
     line_terminator: u8,
     show_tag: bool,
@@ -269,6 +271,7 @@ fn abbrev_choice(event: &Event<Id>) -> Result<AbbrevChoice> {
     Ok(AbbrevChoice::Numeric(if number != 0 && number < 4 { 4 } else { number }))
 }
 
+#[derive(Clone, Copy)]
 struct Tags {
     cached: &'static [u8],
     unmerged: &'static [u8],
@@ -330,6 +333,7 @@ struct Files<'a> {
     prefix: Vec<u8>,
     max_prefix: Option<Vec<u8>>,
     max_prefix_len: usize,
+    submodule_prefix: Vec<u8>,
     abbrev: i64,
     quote_path: bool,
     environment: &'a Environment,
@@ -462,6 +466,12 @@ impl Files<'_> {
     fn show_ce(&mut self, out: &mut dyn Write, entry: &Entry, fullname: &[u8], tag: &'static [u8]) -> Result<()> {
         if self.max_prefix_len > fullname.len() {
             return Err(Error::fatal("git ls-files: internal error - cache entry not superset of prefix"));
+        }
+        if self.options.recurse_submodules
+            && entry.mode == Mode::GITLINK
+            && submodule::is_active(self.repository, self.environment, self.odb, self.refs, self.index, &entry.path)?
+        {
+            return self.show_submodule(out, &entry.path);
         }
         let is_dir = entry.mode.is_directory() || entry.mode == Mode::GITLINK;
         if !self.match_path(fullname, self.max_prefix_len, is_dir)?.is_matched() {
@@ -777,7 +787,9 @@ impl Files<'_> {
         let mut i = 0usize;
         while i < entries.len() {
             let entry = &entries[i].entry;
-            let fullname = entry.path.clone();
+            let mut fullname = Vec::with_capacity(self.submodule_prefix.len() + entry.path.len());
+            fullname.extend_from_slice(&self.submodule_prefix);
+            fullname.extend_from_slice(&entry.path);
             if self.options.show_ignored {
                 let dtype = Dtype::from_mode(entry.mode);
                 if !self.dir.is_excluded(&fullname, dtype)? {
@@ -928,6 +940,95 @@ impl Files<'_> {
         }
         Ok(())
     }
+
+    fn show_submodule(&mut self, out: &mut dyn Write, path: &[u8]) -> Result<()> {
+        let fallback = match submodule::submodule_from_path(
+            self.repository,
+            self.odb,
+            self.refs,
+            self.index,
+            path,
+        )? {
+            Some(module) => Some(submodule::submodule_name_to_gitdir(self.repository, &module.name)?),
+            None => None,
+        };
+        let Some(repository) = submodule::open_submodule_repository(
+            self.environment,
+            self.repository.work_tree.as_deref(),
+            path,
+            fallback.as_deref(),
+        )? else {
+            return Ok(());
+        };
+        let environment = submodule::submodule_env(self.environment);
+        let directory = repository.work_tree.clone().unwrap_or_else(|| repository.git_dir.clone());
+        let refs = Refs::open(&repository)?;
+        let odb = Odb::open(&repository, &environment, &directory, &refs)?;
+        let index_path = Index::path(&repository, &environment, &directory);
+        let index = Index::read_with_sparsity(
+            &repository,
+            &environment,
+            &odb,
+            &index_path,
+            FullIndex::NotRequired,
+        )?;
+        let worktree = Worktree::open(&repository, &environment, &odb)?;
+        let converter = Converter::load(&environment, &repository.config, Some(&repository), odb.notices())?;
+        let dir = make_dir(&environment, &repository, &index, &odb, &self.options)?;
+        let mut submodule_prefix = self.submodule_prefix.clone();
+        submodule_prefix.extend_from_slice(path);
+        submodule_prefix.push(b'/');
+        let fsmonitor_valid = if self.options.show_fsmonitor_bit {
+            xgit_core::wt_status::fsmonitor_valid_positions(&repository, &environment, &odb, &index)?
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut child = Files {
+            repository: &repository,
+            odb: &odb,
+            index: &index,
+            worktree: &worktree,
+            converter: &converter,
+            dir,
+            pathspec: self.pathspec.clone(),
+            ps_matched: None,
+            options: self.options.clone(),
+            tags: self.tags,
+            fsmonitor_valid,
+            prefix: self.prefix.clone(),
+            max_prefix: None,
+            max_prefix_len: 0,
+            submodule_prefix,
+            abbrev: self.abbrev,
+            quote_path: self.quote_path,
+            environment: &environment,
+            directory: &directory,
+            refs: &refs,
+        };
+        child.show_files(out)
+    }
+}
+
+fn make_dir<'a>(
+    environment: &Environment,
+    repository: &Repository,
+    index: &'a Index,
+    odb: &'a Odb,
+    options: &Options,
+) -> Result<Dir<'a>> {
+    let mut dir = Dir::new(environment, repository, index, Some(odb), odb.notices())?;
+    for action in &options.exclude_actions {
+        match action {
+            ExcludeAction::Pattern(pattern) => dir.add_command_line_pattern(pattern),
+            ExcludeAction::File(fname) => dir.add_exclude_file(fname)?,
+            ExcludeAction::Standard => dir.setup_standard_excludes()?,
+            ExcludeAction::PerDirectory(name) => dir.set_exclude_per_directory(name.clone()),
+        }
+    }
+    dir.flags.set(Flags::SHOW_IGNORED, options.show_ignored);
+    dir.flags.set(Flags::SHOW_OTHER_DIRECTORIES, options.show_other_directories);
+    dir.flags.set(Flags::HIDE_EMPTY_DIRECTORIES, options.hide_empty_directories);
+    Ok(dir)
 }
 
 fn configured_default_abbrev(config: &Config) -> Result<i64> {
@@ -1144,7 +1245,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         git_dir: Some(repository.git_dir.as_path()),
     };
     let pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &byte_arguments)?;
-    let max_prefix = pathspec.common_prefix().map(<[u8]>::to_vec);
+    let max_prefix = if options.recurse_submodules {
+        None
+    } else {
+        pathspec.common_prefix().map(<[u8]>::to_vec)
+    };
     let max_prefix_len = max_prefix.as_ref().map_or(0, |prefix| {
         let len = prefix.len();
         if prefix.last() == Some(&b'/') { len - 1 } else { len }
@@ -1189,9 +1294,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             "ls-files --recurse-submodules does not support --error-unmatch",
         ));
     }
-    if options.recurse_submodules {
-        return Err(Error::unsupported("ls-files --recurse-submodules"));
-    }
 
     let ps_matched = if !pathspec.items.is_empty() && options.error_unmatch {
         Some(vec![Match::NONE; pathspec.items.len()])
@@ -1234,18 +1336,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     {
         expand_index(&mut index, &repository, &context.environment, &odb, None)?;
     }
-    let mut dir = Dir::new(&context.environment, &repository, &index, Some(&odb), odb.notices())?;
-    for action in &options.exclude_actions {
-        match action {
-            ExcludeAction::Pattern(pattern) => dir.add_command_line_pattern(pattern),
-            ExcludeAction::File(fname) => dir.add_exclude_file(fname)?,
-            ExcludeAction::Standard => dir.setup_standard_excludes()?,
-            ExcludeAction::PerDirectory(name) => dir.set_exclude_per_directory(name.clone()),
-        }
-    }
-    dir.flags.set(Flags::SHOW_IGNORED, options.show_ignored);
-    dir.flags.set(Flags::SHOW_OTHER_DIRECTORIES, options.show_other_directories);
-    dir.flags.set(Flags::HIDE_EMPTY_DIRECTORIES, options.hide_empty_directories);
+    let dir = make_dir(&context.environment, &repository, &index, &odb, &options)?;
     if dir.exclude_per_directory().is_some() {
         options.exc_given = true;
     }
@@ -1275,6 +1366,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         prefix,
         max_prefix,
         max_prefix_len,
+        submodule_prefix: Vec::new(),
         abbrev,
         quote_path,
         environment: &context.environment,

@@ -23,6 +23,8 @@ pub use gitdir::{
     migrate_gitdir_configs, submodule_name_to_gitdir, submodule_path_config_enabled,
 };
 pub use gitmodules::{FetchRecurse, Gitmodules, Submodule, UpdateStrategy};
+#[doc(inline)]
+pub use gitmodules::is_active;
 pub(crate) use gitmodules::is_module_active;
 pub use init::{module_init, InitOptions};
 pub use status::{module_status, StatusOptions};
@@ -897,17 +899,27 @@ fn default_remote_repository(repository: &Repository, refs: &crate::refs::Refs) 
     Ok(b"origin".to_vec())
 }
 
-fn open_submodule_repository(
+/// Opens the submodule repository at `path`.
+///
+/// As upstream `repo_submodule_init`, tries the populated worktree first and then
+/// `gitdir_fallback` without a worktree.
+///
+/// # Errors
+///
+/// Returns an error when the repository cannot be discovered or its configuration is invalid.
+pub fn open_submodule_repository(
     environment: &Environment,
-    work_tree: &Path,
+    work_tree: Option<&Path>,
     path: &[u8],
     gitdir_fallback: Option<&Path>,
 ) -> Result<Option<Repository>> {
-    let work = work_tree.join(OsStr::from_bytes(path));
     let env = submodule_env(environment);
-    if fs::symlink_metadata(work.join(".git")).is_ok() {
-        if let Discovery::Found(repository) = Repository::discover(&env, &work)? {
-            return Ok(Some(repository));
+    if let Some(work_tree) = work_tree {
+        let work = work_tree.join(OsStr::from_bytes(path));
+        if fs::symlink_metadata(work.join(".git")).is_ok() {
+            if let Discovery::Found(repository) = discover_submodule(&env, &work)? {
+                return Ok(Some(repository));
+            }
         }
     }
     if let Some(gitdir) = gitdir_fallback
@@ -915,6 +927,7 @@ fn open_submodule_repository(
     {
         let mut env = env;
         env.set("GIT_DIR", gitdir.as_os_str());
+        env.set("GIT_IMPLICIT_WORK_TREE", "0");
         if let Discovery::Found(repository) = Repository::discover(&env, gitdir)? {
             return Ok(Some(repository));
         }
@@ -950,7 +963,7 @@ pub fn default_remote_for_submodule(
     };
     let Some(repository) = open_submodule_repository(
         state.environment,
-        &state.work_tree,
+        Some(&state.work_tree),
         path,
         gitdir_fallback.as_deref(),
     )? else {

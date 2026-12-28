@@ -67,7 +67,7 @@ fn open_submodule(
         Some(module) => super::submodule_name_to_gitdir(repository, &module.name).ok(),
         None => None,
     };
-    let Some(sub) = open_submodule_repository(environment, work_tree, path, gitdir.as_deref())?
+    let Some(sub) = open_submodule_repository(environment, Some(work_tree), path, gitdir.as_deref())?
     else {
         return Ok(None);
     };
