@@ -898,6 +898,12 @@ pub struct DiffEnv<'a> {
     pub ellipsis: bool,
 }
 
+/// Whether a side counts as binary by its size or content. Upstream
+/// `diff_filespec_is_binary` after the driver's own setting.
+pub(crate) fn is_binary_data(env: &DiffEnv<'_>, data: &[u8]) -> Result<bool> {
+    Ok(data.len() as u64 > env.config.big_file_threshold()? || crate::xdiff::is_binary(data))
+}
+
 /// Whether the patch of a pair is nonempty, the way `diff_from_contents` asks for raw output.
 fn content_differs(options: &Options, pair: &FilePair, env: &DiffEnv<'_>) -> Result<bool> {
     if pair.status == STATUS_UNKNOWN {

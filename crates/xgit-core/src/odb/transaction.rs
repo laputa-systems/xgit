@@ -4,17 +4,22 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::compat_object::Publishing;
-use crate::durability::{self, Durability};
+use crate::durability::{self, Component, Durability};
 use crate::error::{errno_text, message};
 use crate::interrupt::{create_temporary, create_temporary_directory, finish_temporary, finish_temporary_directory};
 use crate::loose::{Existing, Named, Placement};
-use crate::oid::Oid;
+use crate::object::ObjectKind;
+use crate::oid::{HashKind, Hasher, Oid};
+use crate::pack::{self, HashFile, Trailer};
+use crate::packidx::{Contents, IndexOptions, Packed};
 use crate::tempfile::random_suffix;
+use crate::zlib;
 use crate::{Error, Result};
 
 use super::Odb;
@@ -28,6 +33,39 @@ pub(super) struct Transaction {
     placement: Placement,
     mappings: BTreeMap<Oid, (Oid, Publishing)>,
     store: Store,
+    pack: Option<PackFile>,
+}
+
+struct PackFile {
+    temp: PathBuf,
+    file: fs::File,
+    offset: u64,
+    entries: Vec<Packed>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamMark {
+    offset: u64,
+    entries: usize,
+}
+
+struct CheckedWriter<'a> {
+    file: &'a mut fs::File,
+    crc: u32,
+    len: u64,
+}
+
+impl io::Write for CheckedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.crc = pack::crc32(self.crc, &bytes[..written]);
+        self.len += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 impl Transaction {
@@ -50,7 +88,14 @@ impl Transaction {
                     }
                     let shown = objects_shown.join(&name);
                     let store = Store::new(path.clone(), shown.clone(), odb.hash(), odb.notices().clone(), false);
-                    return Ok(Self { path, shown, placement, mappings: BTreeMap::new(), store });
+                    return Ok(Self {
+                        path,
+                        shown,
+                        placement,
+                        mappings: BTreeMap::new(),
+                        store,
+                        pack: None,
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = Some(error),
                 Err(error) => return Err(odb.failed_to_begin(objects_shown, &error)),
@@ -103,8 +148,12 @@ impl Odb {
     /// Moves the objects written during the transaction into the object database and records
     /// their other ids. The temporary directory goes away on success and failure.
     pub(crate) fn commit_transaction(&self, durability: Durability) -> Result<()> {
-        let Some(transaction) = self.transaction.borrow_mut().take() else { return Ok(()) };
-        let placed = self.flush_batched_fsync(durability).and_then(|()| self.place_transaction(&transaction));
+        let Some(mut transaction) = self.transaction.borrow_mut().take() else { return Ok(()) };
+        let placed = self
+            .flush_batched_fsync(durability)
+            .and_then(|()| transaction.flush_pack(self.hash))
+            .and_then(|()| self.sync_pack_files(&transaction, durability))
+            .and_then(|()| self.place_transaction(&transaction));
         if let Some(mapping) = self.mapping() {
             mapping.clear_pending();
         }
@@ -115,6 +164,69 @@ impl Odb {
                 Err(Error::fatal("failed to commit object transaction"))
             }
         }
+    }
+
+    fn sync_pack_files(&self, transaction: &Transaction, durability: Durability) -> Result<()> {
+        let directory = transaction.path.join("pack");
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(Error::io("unable to read", &directory, &error)),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| Error::io("unable to read", &directory, &error))?;
+            let path = entry.path();
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let extension = path.extension().map(OsStr::as_bytes);
+            if matches!(extension, Some(b"pack" | b"idx" | b"rev")) {
+                files.push(path);
+            }
+        }
+        files.sort_by_key(|path| path.extension().map(OsStr::as_bytes) != Some(b"pack"));
+        for path in files {
+            let component = if path.extension().map(OsStr::as_bytes) == Some(b"pack") {
+                Component::Pack
+            } else {
+                Component::PackMetadata
+            };
+            let file = fs::File::open(&path).map_err(|error| Error::io("could not open", &path, &error))?;
+            durability.sync(component, &file).map_err(|error| Error::io("fsync error on", &path, &error))?;
+        }
+        Ok(())
+    }
+
+    /// Streams a blob into the transaction's packfile, as upstream `index_fd` does above
+    /// `core.bigFileThreshold`. Returns the object ids, the mark to roll back to, and whether
+    /// the object was already in this packfile.
+    pub(crate) fn stream_object(
+        &self,
+        kind: ObjectKind,
+        source: &mut fs::File,
+        size: u64,
+        level: i32,
+        size_limit: u64,
+        compat: Option<HashKind>,
+    ) -> Result<(Oid, Option<Oid>)> {
+        let (oid, compat_oid, mark, duplicate) = {
+            let mut slot = self.transaction.borrow_mut();
+            let Some(transaction) = slot.as_mut() else {
+                return Err(Error::fatal("object database transaction not started"));
+            };
+            transaction.write_stream(self.hash, kind, source, size, level, size_limit, compat)?
+        };
+        if duplicate {
+            return Ok((oid, compat_oid));
+        }
+        if self.exists(&oid)? {
+            let mut slot = self.transaction.borrow_mut();
+            if let Some(transaction) = slot.as_mut() {
+                transaction.rollback_stream(mark)?;
+            }
+        }
+        Ok((oid, compat_oid))
     }
 
     fn notice_failure(&self, error: &Error) {
@@ -194,6 +306,224 @@ impl Odb {
             None => false,
         }
     }
+}
+
+impl Transaction {
+    fn create_pack(&self) -> Result<PackFile> {
+        let directory = self.path.join("pack");
+        let (temp, mut file) = create_temp_file(&directory, "pack")?;
+        let mut header = [0u8; 12];
+        header[..4].copy_from_slice(b"PACK");
+        header[4..8].copy_from_slice(&2u32.to_be_bytes());
+        header[8..12].copy_from_slice(&1u32.to_be_bytes());
+        if let Err(error) = file.write_all(&header) {
+            drop(file);
+            let _ = finish_temporary(&temp, || fs::remove_file(&temp));
+            return Err(Error::io("unable to write", &temp, &error));
+        }
+        Ok(PackFile { temp, file, offset: 12, entries: Vec::new() })
+    }
+
+    fn write_stream(
+        &mut self,
+        hash: HashKind,
+        kind: ObjectKind,
+        source: &mut fs::File,
+        size: u64,
+        level: i32,
+        size_limit: u64,
+        compat: Option<HashKind>,
+    ) -> Result<(Oid, Option<Oid>, StreamMark, bool)> {
+        if let Some(pack) = &self.pack
+            && !pack.entries.is_empty()
+            && size_limit != 0
+            && size_limit < pack.offset.saturating_add(size)
+        {
+            self.flush_pack(hash)?;
+        }
+        if self.pack.is_none() {
+            self.pack = Some(self.create_pack()?);
+        }
+        let Some(pack) = self.pack.as_mut() else {
+            return Err(Error::fatal("unable to create transaction packfile"));
+        };
+        let mark = StreamMark { offset: pack.offset, entries: pack.entries.len() };
+        let temp = pack.temp.clone();
+        pack.file
+            .seek(SeekFrom::Start(mark.offset))
+            .map_err(|error| Error::io("unable to seek in", &temp, &error))?;
+
+        let header = format!("{} {}\0", kind.name(), size);
+        let mut hasher = hash.hasher();
+        hasher.update(header.as_bytes());
+        let mut compat_hasher = compat.map(|other| {
+            let mut hasher = other.hasher();
+            hasher.update(header.as_bytes());
+            hasher
+        });
+        let entry_header = pack::object_header(kind, size);
+        let mut checked = CheckedWriter { file: &mut pack.file, crc: 0, len: 0 };
+        checked
+            .write_all(&entry_header)
+            .map_err(|error| Error::io("unable to write", &temp, &error))?;
+        let mut deflater = zlib::Writer::new(checked, level);
+        let mut buffer = [0u8; 16 * 1024];
+        let mut bytes_read = 0u64;
+        loop {
+            let read = source
+                .read(&mut buffer)
+                .map_err(|error| Error::io("unable to read", &temp, &error))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            if let Some(compat_hasher) = compat_hasher.as_mut() {
+                compat_hasher.update(&buffer[..read]);
+            }
+            deflater
+                .write_all(&buffer[..read])
+                .map_err(|error| Error::io("unable to write", &temp, &error))?;
+            bytes_read += read as u64;
+        }
+        if bytes_read != size {
+            return Err(Error::fatal(format!(
+                "read {bytes_read} bytes of object data, but expected {size}"
+            )));
+        }
+        let checked = deflater
+            .finish()
+            .map_err(|error| Error::io("unable to write", &temp, &error))?;
+        let crc = checked.crc;
+        let entry_len = checked.len;
+        let oid = finish_hash(hasher)?;
+        let compat_oid = match compat_hasher {
+            Some(hasher) => Some(finish_hash(hasher)?),
+            None => None,
+        };
+        if pack.entries.iter().any(|entry| entry.oid == oid) {
+            pack.file
+                .set_len(mark.offset)
+                .map_err(|error| Error::io("unable to truncate", &temp, &error))?;
+            pack.file
+                .seek(SeekFrom::Start(mark.offset))
+                .map_err(|error| Error::io("unable to seek in", &temp, &error))?;
+            pack.offset = mark.offset;
+            return Ok((oid, compat_oid, mark, true));
+        }
+        pack.entries.push(Packed { oid, offset: mark.offset, crc32: crc });
+        pack.offset = mark.offset + entry_len;
+        Ok((oid, compat_oid, mark, false))
+    }
+
+    fn rollback_stream(&mut self, mark: StreamMark) -> Result<()> {
+        let Some(pack) = self.pack.as_mut() else { return Ok(()) };
+        let temp = pack.temp.clone();
+        pack.entries.truncate(mark.entries);
+        pack.file
+            .set_len(mark.offset)
+            .map_err(|error| Error::io("unable to truncate", &temp, &error))?;
+        pack.file
+            .seek(SeekFrom::Start(mark.offset))
+            .map_err(|error| Error::io("unable to seek in", &temp, &error))?;
+        pack.offset = mark.offset;
+        Ok(())
+    }
+
+    fn flush_pack(&mut self, hash: HashKind) -> Result<()> {
+        let Some(mut pack) = self.pack.take() else { return Ok(()) };
+        if pack.entries.is_empty() {
+            drop(pack.file);
+            let _ = finish_temporary(&pack.temp, || match fs::remove_file(&pack.temp) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            });
+            return Ok(());
+        }
+        let temp = pack.temp.clone();
+        let count = u32::try_from(pack.entries.len())
+            .map_err(|_| Error::fatal("too many objects for a pack"))?;
+        let mut header = [0u8; 12];
+        header[..4].copy_from_slice(b"PACK");
+        header[4..8].copy_from_slice(&2u32.to_be_bytes());
+        header[8..12].copy_from_slice(&count.to_be_bytes());
+        pack.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| Error::io("unable to seek in", &temp, &error))?;
+        pack.file
+            .write_all(&header)
+            .map_err(|error| Error::io("unable to write", &temp, &error))?;
+        pack.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| Error::io("unable to seek in", &temp, &error))?;
+        let mut hasher = hash.hasher();
+        let mut remaining = pack.offset;
+        let mut buffer = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let read = pack
+                .file
+                .read(&mut buffer[..want])
+                .map_err(|error| Error::io("unable to read", &temp, &error))?;
+            if read == 0 {
+                return Err(Error::Fatal(message([
+                    &"unable to checksum '" as _,
+                    &temp.as_path() as _,
+                    &"': unexpected end of pack" as _,
+                ])));
+            }
+            hasher.update(&buffer[..read]);
+            remaining -= read as u64;
+        }
+        let checksum = finish_hash(hasher)?;
+        pack.file
+            .seek(SeekFrom::Start(pack.offset))
+            .map_err(|error| Error::io("unable to seek in", &temp, &error))?;
+        pack.file
+            .write_all(checksum.as_raw())
+            .map_err(|error| Error::io("unable to write", &temp, &error))?;
+        let PackFile { temp, file, offset: _, entries } = pack;
+        drop(file);
+        let directory = self.path.join("pack");
+        let hex = checksum.to_string();
+        let final_pack = directory.join(format!("pack-{hex}.pack"));
+        self.placement.finalize(
+            Named { path: &temp, shown: &temp },
+            Named { path: &final_pack, shown: &final_pack },
+            Existing::Trust,
+        )?;
+        let contents = Contents::new(entries, checksum)?;
+        let (idx_temp, idx_file) = create_temp_file(&directory, "idx")?;
+        let mut hashed = HashFile::write(idx_file, &idx_temp, hash);
+        contents.write_index(&mut hashed, &IndexOptions::default())?;
+        let (_, idx_file) = hashed.finish(Trailer::Append)?;
+        drop(idx_file);
+        let final_idx = directory.join(format!("pack-{hex}.idx"));
+        self.placement.finalize(
+            Named { path: &idx_temp, shown: &idx_temp },
+            Named { path: &final_idx, shown: &final_idx },
+            Existing::Trust,
+        )?;
+        Ok(())
+    }
+}
+
+fn finish_hash(hasher: Hasher) -> Result<Oid> {
+    hasher.finish().map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))
+}
+
+fn create_temp_file(directory: &Path, tag: &str) -> Result<(PathBuf, fs::File)> {
+    let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
+    for _ in 0..ATTEMPTS {
+        let path = directory.join(format!(".tmp_{tag}_{}", random_suffix()));
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true).mode(0o600);
+        match create_temporary(&path, || options.open(&path)) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = error,
+            Err(error) => return Err(Error::io("unable to create", &path, &error)),
+        }
+    }
+    Err(Error::io("unable to create temporary file in", directory, &last))
 }
 
 fn migrate(placement: Placement, source: &Path, target: &Path, trust: bool) -> Result<()> {
@@ -483,6 +813,61 @@ mod tests {
         writer.commit_transaction().unwrap();
         assert!(odb.notices().take().is_empty());
         assert_eq!(fs::read(&target).unwrap(), b"conflicting");
+        assert!(temporary_directories(&fixture).is_empty());
+    }
+
+    #[test]
+    fn streamed_blobs_are_written_as_one_pack_and_duplicates_are_skipped() {
+        let mut fixture = Fixture::new("transaction-stream-pack", HashKind::Sha1);
+        fixture.configure("[core]\n\tcompression = 0\n");
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        let content: Vec<u8> = (0..2048u32).map(|value| (value * 37 + 11) as u8).collect();
+        let source = fixture.root().join("blob");
+        fs::write(&source, &content).unwrap();
+        writer.begin_transaction().unwrap();
+        let mut file = fs::File::open(&source).unwrap();
+        let oid = writer.write_blob_file(&mut file, content.len() as u64, unexpected).unwrap();
+        let mut again = fs::File::open(&source).unwrap();
+        assert_eq!(writer.write_blob_file(&mut again, content.len() as u64, unexpected).unwrap(), oid);
+        writer.commit_transaction().unwrap();
+        assert!(!loose_path(&fixture, oid).exists());
+        assert!(temporary_directories(&fixture).is_empty());
+        let packs: Vec<PathBuf> = fs::read_dir(fixture.objects().join("pack"))
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "pack"))
+            .collect();
+        assert_eq!(packs.len(), 1);
+        let bytes = fs::read(&packs[0]).unwrap();
+        assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), 1);
+        let object = odb.read_verified(&oid).unwrap().unwrap();
+        assert_eq!((object.kind, object.data), (ObjectKind::Blob, content));
+    }
+
+    #[test]
+    fn a_pack_size_limit_flushes_the_transaction_pack() {
+        let mut fixture = Fixture::new("transaction-stream-limit", HashKind::Sha1);
+        fixture.configure("[core]\n\tcompression = 0\n[pack]\n\tpacksizelimit = 100\n");
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        let data: Vec<u8> = (0..2048u32).map(|value| (value * 37 + 11) as u8).collect();
+        writer.begin_transaction().unwrap();
+        for (index, byte) in [b'a', b'b'].into_iter().enumerate() {
+            let mut content = data.clone();
+            content[0] = byte;
+            let path = fixture.root().join(format!("blob-{index}"));
+            fs::write(&path, &content).unwrap();
+            let mut file = fs::File::open(&path).unwrap();
+            writer.write_blob_file(&mut file, content.len() as u64, unexpected).unwrap();
+        }
+        writer.commit_transaction().unwrap();
+        let packs = fs::read_dir(fixture.objects().join("pack"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "pack"))
+            .count();
+        assert_eq!(packs, 2);
         assert!(temporary_directories(&fixture).is_empty());
     }
 

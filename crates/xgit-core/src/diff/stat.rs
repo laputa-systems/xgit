@@ -122,7 +122,8 @@ pub fn compute_diffstat(
         let may_differ = !(one.oid_valid && two.oid_valid && one.oid == two.oid);
         let data1 = side_bytes_for(options, odb, one, pair.one_dirty_submodule)?;
         let data2 = side_bytes_for(options, odb, two, pair.two_dirty_submodule)?;
-        let binary = !options.text && (xdiff::is_binary(&data1) || xdiff::is_binary(&data2));
+        let binary = !options.text
+            && (super::is_binary_data(env, &data1)? || super::is_binary_data(env, &data2)?);
         if binary {
             file.is_binary = true;
             if may_differ {

@@ -1,8 +1,8 @@
 //! Comparing entries with the files of a worktree and turning files into objects.
 
 use std::ffi::OsStr;
-use std::fs::{self, Metadata};
-use std::io::{self, ErrorKind};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind, Read as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -158,7 +158,21 @@ impl<'a> Worktree<'a> {
             return Ok(oid);
         }
         let data = if meta.is_file() {
-            self.repository.config.big_file_threshold()?;
+            let threshold = self.repository.config.big_file_threshold()?;
+            if meta.len() > threshold
+                && !self.converter.would_convert_to_git(self.sources(index), path)?
+            {
+                return match storage {
+                    Storage::HashOnly => self.hash_large_file(path, meta.len(), &failed),
+                    Storage::Write => {
+                        let file_path = self.file(path).map_err(|error| failed("open", &error))?;
+                        let mut file = File::open(file_path).map_err(|error| failed("open", &error))?;
+                        self.writer.write_blob_file(&mut file, meta.len(), || {
+                            about(": failed to insert into database")
+                        })
+                    }
+                };
+            }
             let data = self.file(path).and_then(fs::read).map_err(|error| failed("open", &error))?;
             self.converter.convert_to_git(self.sources(index), path, data, storage)?
         } else if meta.is_symlink() {
@@ -173,6 +187,36 @@ impl<'a> Worktree<'a> {
                 self.writer.write(ObjectKind::Blob, &data, || about(": failed to insert into database"))
             }
         }
+    }
+
+    fn hash_large_file(
+        &self,
+        path: &[u8],
+        size: u64,
+        failed: &impl Fn(&str, &io::Error) -> Error,
+    ) -> Result<Oid> {
+        let file_path = self.file(path).map_err(|error| failed("open", &error))?;
+        let mut file = File::open(file_path).map_err(|error| failed("open", &error))?;
+        let mut hasher = self.odb.hash().hasher();
+        hasher.update(format!("blob {size}\0").as_bytes());
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = file.read(&mut buffer).map_err(|error| failed("read", &error))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            total += read as u64;
+        }
+        if total != size {
+            return Err(Error::failed(format!(
+                "read {total} bytes of object data, but expected {size}"
+            )));
+        }
+        hasher
+            .finish()
+            .map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))
     }
 
     /// The commit that a submodule has checked out. See [`checked_out_commit`].
