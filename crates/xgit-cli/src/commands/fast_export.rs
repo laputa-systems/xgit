@@ -132,7 +132,7 @@ fn parse_known(
             "reference-excluded-parents" => options.reference_excluded_parents = value,
             "show-original-ids" => options.show_original_ids = value,
             "mark-tags" => options.mark_tags = value,
-            "anonymize" => {}
+            "anonymize" => options.anonymize = value,
             _ => return false,
         }
         true
@@ -179,12 +179,6 @@ fn parse_known(
                 return Err(takes_no_value(long));
             }
             options.refspecs.clear();
-            return Ok(true);
-        }
-        if long == "anonymize" {
-            if attached.is_some() {
-                return Err(takes_no_value(long));
-            }
             return Ok(true);
         }
         if bool_option(options, false) {
@@ -263,13 +257,23 @@ fn parse_known(
             if attached.is_some() {
                 return Err(takes_no_value(long));
             }
-            Err(Error::unsupported("fast-export --anonymize"))
+            options.anonymize = true;
+            Ok(true)
         }
         "anonymize-map" => {
-            if attached.is_none() {
-                *index += 1;
+            let value = value_for(attached, words, index, long)?;
+            let (key, mapped) = match value.iter().position(|&byte| byte == b':') {
+                Some(at) => (&value[..at], &value[at + 1..]),
+                None => (value, value),
+            };
+            if key.is_empty() || mapped.is_empty() {
+                return Err(Error::Usage {
+                    text: b"error: --anonymize-map token cannot be empty\n".to_vec(),
+                    requested: false,
+                });
             }
-            Err(Error::unsupported("fast-export --anonymize"))
+            options.anonymize_map.insert(key.to_vec(), mapped.to_vec());
+            Ok(true)
         }
         _ => {
             if bool_option(options, true) {

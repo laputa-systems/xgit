@@ -89,19 +89,23 @@ impl Engine<'_> {
         if self.options.no_data || oid.is_null() || self.exported_blobs.contains(oid) {
             return Ok(());
         }
-        let object = match self.odb.read_verified(oid) {
-            Ok(Some(object)) => object,
-            Ok(None) => return Err(Error::fatal(format!("could not read blob {oid}"))),
-            Err(ReadError::Corrupt(text)) if text.starts_with(b"hash mismatch") => {
-                return Err(Error::fatal(format!("oid mismatch in blob {oid}")));
+        let data = if self.options.anonymize {
+            self.anonymizer.blob()
+        } else {
+            let object = match self.odb.read_verified(oid) {
+                Ok(Some(object)) => object,
+                Ok(None) => return Err(Error::fatal(format!("could not read blob {oid}"))),
+                Err(ReadError::Corrupt(text)) if text.starts_with(b"hash mismatch") => {
+                    return Err(Error::fatal(format!("oid mismatch in blob {oid}")));
+                }
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            if object.kind != ObjectKind::Blob {
+                return Err(Error::fatal(format!("could not read blob {oid}")));
             }
-            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
-            Err(ReadError::Failed(error)) => return Err(error),
+            object.data
         };
-        if object.kind != ObjectKind::Blob {
-            return Err(Error::fatal(format!("could not read blob {oid}")));
-        }
-        let data = object.data;
         self.exported_blobs.insert(*oid);
         let mark = self.mark_next_object(*oid);
         let mut head = Vec::new();
@@ -122,6 +126,16 @@ impl Engine<'_> {
         self.show_progress()
     }
 
+    fn shown_path(&mut self, path: &[u8]) -> Vec<u8> {
+        let quote_path = self.quote_path;
+        if self.options.anonymize {
+            let shown = self.anonymizer.path(path);
+            path_bytes(&shown, quote_path)
+        } else {
+            path_bytes(path, quote_path)
+        }
+    }
+
     /// Upstream `show_filemodify`, called with the pairs of one commit after diffcore.
     pub(super) fn show_filemodify(&mut self, pairs: &mut [FilePair]) -> Result<()> {
         pairs.sort_by(depth_first);
@@ -137,7 +151,8 @@ impl Engine<'_> {
             match status {
                 STATUS_DELETED => {
                     let mut line = b"D ".to_vec();
-                    line.extend_from_slice(&path_bytes(&two_path, self.quote_path));
+                    let shown = self.shown_path(&two_path);
+                    line.extend_from_slice(&shown);
                     line.push(b'\n');
                     self.write(&line)?;
                     changed.insert(two_path);
@@ -148,9 +163,11 @@ impl Engine<'_> {
                         let mut line = Vec::new();
                         line.push(status);
                         line.push(b' ');
-                        line.extend_from_slice(&path_bytes(&one_path, self.quote_path));
+                        let shown_one = self.shown_path(&one_path);
+                        line.extend_from_slice(&shown_one);
                         line.push(b' ');
-                        line.extend_from_slice(&path_bytes(&two_path, self.quote_path));
+                        let shown_two = self.shown_path(&two_path);
+                        line.extend_from_slice(&shown_two);
                         line.push(b'\n');
                         self.write(&line)?;
                         changed.insert(two_path.clone());
@@ -186,14 +203,20 @@ impl Engine<'_> {
         line.extend_from_slice(format!("{:06o}", u32::from(mode)).as_bytes());
         line.push(b' ');
         if self.options.no_data || mode & GITLINK_MASK == GITLINK_MODE {
-            line.extend_from_slice(oid.to_string().as_bytes());
+            if self.options.anonymize {
+                let shown = self.anonymizer.oid(&oid);
+                line.extend_from_slice(&shown);
+            } else {
+                line.extend_from_slice(oid.to_string().as_bytes());
+            }
         } else {
             let mark = self.marks.get(&oid).copied().unwrap_or(0);
             line.push(b':');
             line.extend_from_slice(mark.to_string().as_bytes());
         }
         line.push(b' ');
-        line.extend_from_slice(&path_bytes(path, self.quote_path));
+        let shown_path = self.shown_path(path);
+        line.extend_from_slice(&shown_path);
         line.push(b'\n');
         self.write(&line)
     }

@@ -1,5 +1,7 @@
 //! Options of `git fast-export`, ported from upstream `builtin/fast-export.c`.
 
+use std::collections::BTreeMap;
+
 /// How signed tags and commits are exported. Upstream `enum sign_mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignMode {
@@ -80,6 +82,8 @@ pub struct Options {
     pub use_done_feature: bool,
     pub no_data: bool,
     pub refspecs: Vec<Vec<u8>>,
+    pub anonymize: bool,
+    pub anonymize_map: BTreeMap<Vec<u8>, Vec<u8>>,
     pub reference_excluded_parents: bool,
     pub show_original_ids: bool,
     pub mark_tags: bool,
@@ -101,6 +105,8 @@ impl Default for Options {
             use_done_feature: false,
             no_data: false,
             refspecs: Vec::new(),
+            anonymize: false,
+            anonymize_map: BTreeMap::new(),
             reference_excluded_parents: false,
             show_original_ids: false,
             mark_tags: false,

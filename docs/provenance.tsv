@@ -280,6 +280,7 @@ crates/xgit-core/src/clean/nested.rs	git	dir.c setup.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fast_export.rs	git	builtin/fast-export.c	GPL-2.0-only
 crates/xgit-cli/src/commands/fast_import.rs	git	builtin/fast-import.c	GPL-2.0-only
 crates/xgit-core/src/fast_export.rs	git	builtin/fast-export.c revision.c	GPL-2.0-only
+crates/xgit-core/src/fast_export/anonymize.rs	git	builtin/fast-export.c ident.c	GPL-2.0-only
 crates/xgit-core/src/fast_export/arguments.rs	git	builtin/fast-export.c revision.c diff.c	GPL-2.0-only
 crates/xgit-core/src/fast_export/change.rs	git	builtin/fast-export.c quote.c	GPL-2.0-only
 crates/xgit-core/src/fast_export/commit.rs	git	builtin/fast-export.c commit.c utf8.c	GPL-2.0-only
