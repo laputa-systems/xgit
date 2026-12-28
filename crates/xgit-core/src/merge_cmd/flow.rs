@@ -619,9 +619,6 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     if session.options.fast_forward == FastForward::Only {
         return Err(Error::fatal("Not possible to fast-forward, aborting."));
     }
-    if session.options.sign_commit.is_some() {
-        return Err(Error::unsupported("signing a merge commit with -S/--gpg-sign"));
-    }
     if session.options.autostash {
         state::create_autostash_ref(session)?;
     }
