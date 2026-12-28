@@ -24,7 +24,7 @@ use xgit_core::object_name::{Answer, ObjectNames, Options as NameOptions};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::pager;
-use xgit_core::pathspec::{Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
+use xgit_core::pathspec::{AttrLookup, Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::refs::{Refs, Resolution};
 use xgit_core::repository::{Discovery, Format, RefFormat, Repository, SetupPaths};
 use xgit_core::run_command::ChildProcess;
@@ -700,6 +700,17 @@ impl Session {
         self.odb.as_ref().map_or(self.repository.format.hash, Odb::hash)
     }
 
+    fn attr_lookup(&self) -> AttrLookup<'_> {
+        AttrLookup {
+            attributes: &self.attributes,
+            sources: Sources {
+                repository: Some(&self.repository),
+                odb: self.odb.as_ref(),
+                index: Some(&self.index),
+            },
+        }
+    }
+
     fn search_environment<'a>(
         &'a self,
         environment: &'a Environment,
@@ -870,15 +881,21 @@ fn within_depth(path: &[u8], depth: i64, max: i64) -> bool {
     depth <= max
 }
 
-fn max_depth_allows(pathspec: &Pathspec, path: &[u8], is_dir: bool, max_depth: i64) -> bool {
+fn max_depth_allows(
+    pathspec: &Pathspec,
+    path: &[u8],
+    is_dir: bool,
+    max_depth: i64,
+    attrs: Option<AttrLookup<'_>>,
+) -> Result<bool> {
     if max_depth < 0 {
-        return true;
+        return Ok(true);
     }
     if pathspec.items.is_empty() {
-        return within_depth(path, 0, max_depth);
+        return Ok(within_depth(path, 0, max_depth));
     }
-    if !pathspec.matches(path, is_dir) {
-        return false;
+    if !pathspec.matches_with_attrs(path, is_dir, attrs)? {
+        return Ok(false);
     }
     let mut positive = false;
     for item in &pathspec.items {
@@ -892,12 +909,12 @@ fn max_depth_allows(pathspec: &Pathspec, path: &[u8], is_dir: bool, max_depth: i
             has_wildcard: item.nowildcard_len < item.pattern.len(),
             recursive: pathspec.recursive,
         };
-        let how = single.match_pathspec(path, 0, None, is_dir);
+        let how = single.match_pathspec_with_attrs(path, 0, None, is_dir, attrs)?;
         if !how.is_matched() {
             continue;
         }
         if how == Match::FNMATCH {
-            return true;
+            return Ok(true);
         }
         let mut len = item.pattern.len();
         if path.get(len) == Some(&b'/') {
@@ -905,13 +922,13 @@ fn max_depth_allows(pathspec: &Pathspec, path: &[u8], is_dir: bool, max_depth: i
         }
         let tail = if len <= path.len() { &path[len..] } else { b"" };
         if within_depth(tail, 0, max_depth) {
-            return true;
+            return Ok(true);
         }
     }
     if !positive {
-        return within_depth(path, 0, max_depth);
+        return Ok(within_depth(path, 0, max_depth));
     }
-    false
+    Ok(false)
 }
 
 fn verify_filename(prefix: &[u8], arg: &[u8]) -> Result<()> {
@@ -1049,6 +1066,7 @@ fn grep_cache(
             .flag("sparse.expectfilesoutsideofpatterns")?
             .unwrap_or(false);
     let entries = session.index.entries();
+    let attrs = Some(session.attr_lookup());
     let mut hit = false;
     let mut nr = 0usize;
     while nr < entries.len() {
@@ -1093,11 +1111,14 @@ fn grep_cache(
         let regular = matches_regular(entry.mode);
         let gitlink = entry.mode == Mode::GITLINK;
         let matched = if regular {
-            pathspec.matches(&full, false) && max_depth_allows(pathspec, &full, false, max_depth)
+            pathspec.matches_with_attrs(&full, false, attrs)?
+                && max_depth_allows(pathspec, &full, false, max_depth, attrs)?
         } else if recurse_submodules && gitlink {
-            let leading = pathspec.match_leading_pathspec(&full, 0, None, true).is_matched()
+            let leading = pathspec
+                .match_leading_pathspec_with_attrs(&full, 0, None, true, attrs)?
+                .is_matched()
                 || gitlink_wildcard_interesting(pathspec, &full);
-            leading && max_depth_allows(pathspec, &full, true, max_depth)
+            leading && max_depth_allows(pathspec, &full, true, max_depth, attrs)?
         } else {
             false
         };
@@ -1254,12 +1275,18 @@ fn grep_tree(
     if object.kind != ObjectKind::Tree {
         return Err(Error::fatal(format!("unable to read tree ({tree_oid})")));
     }
+    let attrs = Some(session.attr_lookup());
     let mut hit = false;
     let mut state = xgit_core::pathspec::Interesting::EntryNotInteresting;
     for entry in tree::entries(&object.data, session.hash()) {
         let entry = entry?;
         if state != xgit_core::pathspec::Interesting::AllEntriesInteresting {
-            state = pathspec.tree_entry_interesting(entry.name, entry.mode, path_base);
+            state = pathspec.tree_entry_interesting_with_attrs(
+                entry.name,
+                entry.mode,
+                path_base,
+                attrs,
+            )?;
             if state == xgit_core::pathspec::Interesting::AllEntriesNotInteresting {
                 break;
             }
@@ -1273,7 +1300,7 @@ fn grep_tree(
         }
         let mut full_super = path_base.to_vec();
         full_super.extend_from_slice(entry.name);
-        if !max_depth_allows(pathspec, &full_super, entry.mode.is_directory(), max_depth) {
+        if !max_depth_allows(pathspec, &full_super, entry.mode.is_directory(), max_depth, attrs)? {
             continue;
         }
         let mut display = display_base.to_vec();
@@ -1470,7 +1497,8 @@ fn grep_directory(
         if exc_std {
             dir.setup_standard_excludes()?;
         }
-        dir.fill_directory(pathspec)?;
+        let attrs = Some(session.attr_lookup());
+        dir.fill_directory_with_attrs(pathspec, attrs)?;
         for entry in dir.entries() {
             if entry.name.ends_with(b"/") {
                 nested.push(entry.name.clone());
@@ -1507,8 +1535,9 @@ fn grep_directory(
     names.dedup();
     let mut hit = false;
     for name in names {
-        if !pathspec.matches(&name, false)
-            || !max_depth_allows(pathspec, &name, false, max_depth)
+        let attrs = Some(session.attr_lookup());
+        if !pathspec.matches_with_attrs(&name, false, attrs)?
+            || !max_depth_allows(pathspec, &name, false, max_depth, attrs)?
         {
             continue;
         }
@@ -1711,7 +1740,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         work_tree: if has_repository { session.repository.work_tree.as_deref() } else { None },
         git_dir: if has_repository { Some(session.repository.git_dir.as_path()) } else { None },
     };
-    let mut pathspec = Pathspec::parse(&parse_options, Magic::NONE, &path_refs)?;
+    let mut pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &path_refs)?;
     pathspec.recursive = true;
 
     if cli.recurse_submodules && cli.untracked {

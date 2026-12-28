@@ -235,6 +235,7 @@ impl<'a> Session<'a> {
                 nowildcard_len: path.len(),
                 prefix_len: 0,
                 onestar: false,
+                attr_match: Vec::new(),
             })
             .collect();
         Pathspec { items, magic: Magic::LITERAL, has_wildcard: false, recursive: false }

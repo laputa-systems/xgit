@@ -28,6 +28,7 @@ pub struct AddOptions {
 pub enum Flag {
     AssumeValid,
     SkipWorktree,
+    FsmonitorValid,
 }
 
 impl Index {
@@ -231,12 +232,19 @@ impl Index {
     /// Changes a mark of the merged entry at `path`. Returns false without such an entry.
     pub fn set_flag(&mut self, path: &[u8], flag: Flag, value: bool) -> bool {
         let Ok(at) = self.position(path, Stage::Merged) else { return false };
+        // Upstream `mark_ce_flags` invalidates the monitor's answer first, whatever mark it sets.
+        self.entries[at].fsmonitor_valid = false;
+        if self.fsmonitor_token.is_some() {
+            self.invalidate_untracked_cache(path);
+        }
         match flag {
             Flag::AssumeValid => self.entries[at].assume_valid = value,
             Flag::SkipWorktree => self.entries[at].skip_worktree = value,
+            Flag::FsmonitorValid => self.entries[at].fsmonitor_valid = value,
         }
         self.invalidate_trees(path);
         self.changed = true;
+        self.refresh_fsmonitor_extension();
         true
     }
 

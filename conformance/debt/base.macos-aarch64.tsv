@@ -100,7 +100,6 @@ t6050-replace	37
 t6111-rev-list-treesame	5-6,15
 t6115-rev-list-du	1,11
 t6120-describe	95
-t6135-pathspec-with-attrs	3,7-20,22,30-37
 t6200-fmt-merge-msg	3-4,8-13,35-37
 t6300-for-each-ref	421,424
 t6401-merge-criss-cross	2-4
@@ -122,7 +121,6 @@ t6501-freshen-objects	30
 t6700-tree-depth	8,10,12
 t7425-submodule-gitdir-path-extension	7,9
 t7512-status-help	5-6,30
-t7519-status-fsmonitor	1-2,6,8-10,12-13,29-34,36
 t7528-signed-commit-ssh	1,4
 t7606-merge-custom	3-4
 t7700-repack	2-3,15,22,26,32,35

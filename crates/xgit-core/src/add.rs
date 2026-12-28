@@ -23,7 +23,7 @@ use crate::loose;
 use crate::number;
 use crate::odb::{Notice, Notices, Odb};
 use crate::object::ObjectKind;
-use crate::pathspec::{Item as PathspecItem, Magic, Match, Pathspec};
+use crate::pathspec::{AttrLookup, Item as PathspecItem, Magic, Match, Pathspec};
 use crate::repository::Repository;
 use crate::sparse::{PatternList, SparseSettings};
 use crate::tree::Mode;
@@ -105,7 +105,22 @@ fn is_dir_mode(mode: Mode) -> bool {
     mode == Mode::DIRECTORY || mode == Mode::GITLINK
 }
 
+fn attr_lookup<'a>(
+    repository: &'a Repository,
+    odb: &'a Odb,
+    index: &'a Index,
+    attributes: &'a Attributes,
+) -> AttrLookup<'a> {
+    AttrLookup {
+        attributes,
+        sources: Sources { repository: Some(repository), odb: Some(odb), index: Some(index) },
+    }
+}
+
 fn mark_index_matches(
+    repository: &Repository,
+    odb: &Odb,
+    attributes: &Attributes,
     pathspec: &Pathspec,
     index: &Index,
     sparse: &SparsePaths,
@@ -115,32 +130,60 @@ fn mark_index_matches(
     if pathspec.items.is_empty() {
         return Ok(());
     }
+    let attrs = Some(attr_lookup(repository, odb, index, attributes));
     for entry in index.entries() {
         if ignore_skip_worktree && (entry.skip_worktree || !sparse.contains(&entry.path)) {
             continue;
         }
-        pathspec.match_pathspec(&entry.path, 0, Some(seen), is_dir_mode(entry.mode));
+        pathspec.match_pathspec_with_attrs(
+            &entry.path,
+            0,
+            Some(seen),
+            is_dir_mode(entry.mode),
+            attrs,
+        )?;
     }
     Ok(())
 }
 
-fn find_matching_index(pathspec: &Pathspec, index: &Index, sparse: &SparsePaths) -> Result<Vec<Match>> {
+fn find_matching_index(
+    repository: &Repository,
+    odb: &Odb,
+    attributes: &Attributes,
+    pathspec: &Pathspec,
+    index: &Index,
+    sparse: &SparsePaths,
+) -> Result<Vec<Match>> {
     let mut seen = vec![Match::NONE; pathspec.items.len()];
-    mark_index_matches(pathspec, index, sparse, &mut seen, true)?;
+    mark_index_matches(repository, odb, attributes, pathspec, index, sparse, &mut seen, true)?;
     Ok(seen)
 }
 
-fn find_matching_skip_worktree(pathspec: &Pathspec, index: &Index, sparse: &SparsePaths) -> Vec<Match> {
+fn find_matching_skip_worktree(
+    repository: &Repository,
+    odb: &Odb,
+    attributes: &Attributes,
+    pathspec: &Pathspec,
+    index: &Index,
+    sparse: &SparsePaths,
+) -> Result<Vec<Match>> {
     let mut seen = vec![Match::NONE; pathspec.items.len()];
     if pathspec.items.is_empty() {
-        return seen;
+        return Ok(seen);
     }
+    let attrs = Some(attr_lookup(repository, odb, index, attributes));
     for entry in index.entries() {
         if entry.skip_worktree || !sparse.contains(&entry.path) {
-            pathspec.match_pathspec(&entry.path, 0, Some(&mut seen), is_dir_mode(entry.mode));
+            pathspec.match_pathspec_with_attrs(
+                &entry.path,
+                0,
+                Some(&mut seen),
+                is_dir_mode(entry.mode),
+                attrs,
+            )?;
         }
     }
-    seen
+    Ok(seen)
 }
 
 fn same_prefix(item: &PathspecItem, left: &[u8], right: &[u8]) -> bool {
@@ -288,6 +331,7 @@ fn add_files_to_cache(
     worktree: &Worktree<'_>,
     pathspec: &Pathspec,
     sparse: &SparsePaths,
+    attributes: &Attributes,
     options: &Options,
     flags: StageFlags,
     ignore_removal: bool,
@@ -312,7 +356,13 @@ fn add_files_to_cache(
             true
         } else {
             pathspec
-                .match_pathspec(&first.path, 0, Some(ps_seen), is_dir_mode(first.mode))
+                .match_pathspec_with_attrs(
+                    &first.path,
+                    0,
+                    Some(ps_seen),
+                    is_dir_mode(first.mode),
+                    Some(attr_lookup(repository, odb, index, attributes)),
+                )?
                 .is_matched()
         };
         if !selected || !options.include_sparse && !sparse.contains(&first.path) {
@@ -514,7 +564,13 @@ fn add_resolved_files(
         }
         if !pathspec.items.is_empty()
             && !pathspec
-                .match_pathspec(&entry.path, 0, None, is_dir_mode(entry.mode))
+                .match_pathspec_with_attrs(
+                    &entry.path,
+                    0,
+                    None,
+                    is_dir_mode(entry.mode),
+                    Some(attr_lookup(repository, odb, index, attributes)),
+                )?
                 .is_matched()
         {
             continue;
@@ -607,6 +663,7 @@ fn renormalize_tracked_files(
     worktree: &Worktree<'_>,
     pathspec: &Pathspec,
     sparse: &SparsePaths,
+    attributes: &Attributes,
     options: &Options,
     flags: StageFlags,
     writer: &loose::Writer<'_>,
@@ -626,7 +683,13 @@ fn renormalize_tracked_files(
         }
         if !pathspec.items.is_empty()
             && !pathspec
-                .match_pathspec(&entry.path, 0, None, is_dir_mode(entry.mode))
+                .match_pathspec_with_attrs(
+                    &entry.path,
+                    0,
+                    None,
+                    is_dir_mode(entry.mode),
+                    Some(attr_lookup(repository, odb, index, attributes)),
+                )?
                 .is_matched()
         {
             continue;
@@ -655,6 +718,9 @@ fn renormalize_tracked_files(
 
 #[allow(clippy::too_many_arguments)]
 fn chmod_pathspec(
+    repository: &Repository,
+    odb: &Odb,
+    attributes: &Attributes,
     index: &mut Index,
     pathspec: &Pathspec,
     sparse: &SparsePaths,
@@ -662,22 +728,29 @@ fn chmod_pathspec(
     show_only: bool,
     include_sparse: bool,
     notices: &Notices,
-) -> bool {
+) -> Result<bool> {
     let flip = if executable { '+' } else { '-' };
-    let candidates: Vec<(Vec<u8>, Mode)> = index
-        .entries()
-        .iter()
-        .filter(|entry| {
-            include_sparse || !(entry.skip_worktree || !sparse.contains(&entry.path))
-        })
-        .filter(|entry| {
-            pathspec.items.is_empty()
-                || pathspec
-                    .match_pathspec(&entry.path, 0, None, is_dir_mode(entry.mode))
-                    .is_matched()
-        })
-        .map(|entry| (entry.path.clone(), entry.mode))
-        .collect();
+    let attrs = Some(attr_lookup(repository, odb, index, attributes));
+    let mut candidates: Vec<(Vec<u8>, Mode)> = Vec::new();
+    for entry in index.entries() {
+        if !include_sparse && (entry.skip_worktree || !sparse.contains(&entry.path)) {
+            continue;
+        }
+        if !pathspec.items.is_empty()
+            && !pathspec
+                .match_pathspec_with_attrs(
+                    &entry.path,
+                    0,
+                    None,
+                    is_dir_mode(entry.mode),
+                    attrs,
+                )?
+                .is_matched()
+        {
+            continue;
+        }
+        candidates.push((entry.path.clone(), entry.mode));
+    }
     let mut failed = false;
     for (path, mode) in candidates {
         let regular = matches!(mode, Mode::FILE | Mode::EXECUTABLE);
@@ -696,7 +769,7 @@ fn chmod_pathspec(
             failed = true;
         }
     }
-    failed
+    Ok(failed)
 }
 
 type CollectedFiles = (Vec<Vec<u8>>, Vec<Vec<u8>>, Option<Vec<Match>>);
@@ -709,14 +782,16 @@ fn collect_new_files(
     index: &Index,
     pathspec: &Pathspec,
     sparse: &SparsePaths,
+    attributes: &Attributes,
     ignored_too: bool,
     notices: &Notices,
 ) -> Result<CollectedFiles> {
+    let attrs = Some(attr_lookup(repository, odb, index, attributes));
     let mut dir = Dir::new(environment, repository, index, Some(odb), notices)?;
     if !ignored_too {
         dir.setup_standard_excludes()?;
     }
-    dir.fill_directory(pathspec)?;
+    dir.fill_directory_with_attrs(pathspec, attrs)?;
     let mut seen = if pathspec.items.is_empty() {
         None
     } else {
@@ -727,14 +802,16 @@ fn collect_new_files(
         let has_slash = entry.name.last() == Some(&b'/');
         let path = if has_slash { &entry.name[..entry.name.len() - 1] } else { &entry.name };
         if let Some(seen) = seen.as_mut()
-            && !pathspec.match_pathspec(path, 0, Some(seen), has_slash).is_matched()
+            && !pathspec
+                .match_pathspec_with_attrs(path, 0, Some(seen), has_slash, attrs)?
+                .is_matched()
         {
             continue;
         }
         untracked.push(entry.name.clone());
     }
     if let Some(seen) = seen.as_mut() {
-        mark_index_matches(pathspec, index, sparse, seen, true)?;
+        mark_index_matches(repository, odb, attributes, pathspec, index, sparse, seen, true)?;
     }
     let mut ignored = Vec::new();
     if !ignored_too {
@@ -742,7 +819,7 @@ fn collect_new_files(
         ignored_dir.flags.insert(Flags::SHOW_IGNORED);
         ignored_dir.flags.insert(Flags::SHOW_OTHER_DIRECTORIES);
         ignored_dir.setup_standard_excludes()?;
-        ignored_dir.fill_directory(pathspec)?;
+        ignored_dir.fill_directory_with_attrs(pathspec, attrs)?;
         for entry in ignored_dir.entries() {
             let path = if entry.name.last() == Some(&b'/') {
                 &entry.name[..entry.name.len() - 1]
@@ -861,6 +938,9 @@ fn add_files(
 
 #[allow(clippy::too_many_arguments)]
 fn refresh_index_subset(
+    repository: &Repository,
+    odb: &Odb,
+    attributes: &Attributes,
     index: &mut Index,
     worktree: &Worktree<'_>,
     pathspec: &Pathspec,
@@ -873,11 +953,18 @@ fn refresh_index_subset(
     let items = pathspec.items.len();
     let mut seen = vec![Match::NONE; items];
     if items != 0 {
+        let attrs = Some(attr_lookup(repository, odb, index, attributes));
         for entry in index.entries() {
             if entry.skip_worktree || entry.mode.is_directory() {
                 continue;
             }
-            pathspec.match_pathspec(&entry.path, 0, Some(&mut seen), is_dir_mode(entry.mode));
+            pathspec.match_pathspec_with_attrs(
+                &entry.path,
+                0,
+                Some(&mut seen),
+                is_dir_mode(entry.mode),
+                attrs,
+            )?;
         }
     }
     let mut probe = index.clone();
@@ -889,7 +976,13 @@ fn refresh_index_subset(
         }
         if items != 0
             && !pathspec
-                .match_pathspec(&entry.path, 0, None, is_dir_mode(entry.mode))
+                .match_pathspec_with_attrs(
+                    &entry.path,
+                    0,
+                    None,
+                    is_dir_mode(entry.mode),
+                    Some(attr_lookup(repository, odb, index, attributes)),
+                )?
                 .is_matched()
         {
             continue;
@@ -903,7 +996,13 @@ fn refresh_index_subset(
         for item in &stale {
             if items != 0
                 && !pathspec
-                    .match_pathspec(&item.path, 0, None, false)
+                    .match_pathspec_with_attrs(
+                        &item.path,
+                        0,
+                        None,
+                        false,
+                        Some(attr_lookup(repository, odb, index, attributes)),
+                    )?
                     .is_matched()
             {
                 continue;
@@ -926,7 +1025,8 @@ fn refresh_index_subset(
     }
     let mut only_skip = Vec::new();
     if items != 0 {
-        let skip_seen = find_matching_skip_worktree(pathspec, index, sparse);
+        let skip_seen =
+            find_matching_skip_worktree(repository, odb, attributes, pathspec, index, sparse)?;
         for (i, item) in pathspec.items.iter().enumerate() {
             if item.magic.contains(Magic::EXCLUDE) || seen[i].is_matched() {
                 continue;
@@ -1039,16 +1139,12 @@ pub fn run(
     let sparse = SparsePaths::load(repository, environment, notices)?;
     let gitmodules = Gitmodules::load(repository, odb, index)?;
     let writer = loose::Writer::open(odb, &repository.config, environment)?;
-    let attributes = if options.add_resolved {
-        Some(Attributes::load(
-            environment,
-            &repository.config,
-            repository.work_tree.as_deref(),
-            Some(repository.common_dir.as_path()),
-        )?)
-    } else {
-        None
-    };
+    let attributes = Attributes::load(
+        environment,
+        &repository.config,
+        repository.work_tree.as_deref(),
+        Some(repository.common_dir.as_path()),
+    )?;
     let add_new_files = !options.take_worktree_changes
         && !options.refresh_only
         && !options.add_renormalize
@@ -1072,6 +1168,7 @@ pub fn run(
             index,
             pathspec,
             &sparse,
+            &attributes,
             options.ignored_too,
             notices,
         )?
@@ -1081,6 +1178,9 @@ pub fn run(
 
     if options.refresh_only {
         return refresh_index_subset(
+            repository,
+            odb,
+            &attributes,
             index,
             worktree,
             pathspec,
@@ -1095,7 +1195,14 @@ pub fn run(
     let mut exit_status = 0u8;
     if !pathspec.items.is_empty() {
         if seen.is_none() {
-            seen = Some(find_matching_index(pathspec, index, &sparse)?);
+            seen = Some(find_matching_index(
+                repository,
+                odb,
+                &attributes,
+                pathspec,
+                index,
+                &sparse,
+            )?);
         }
         let seen = seen.as_deref().unwrap_or(&[]);
         let unseen_any = pathspec
@@ -1104,7 +1211,14 @@ pub fn run(
             .enumerate()
             .any(|(i, item)| !item.magic.contains(Magic::EXCLUDE) && !seen[i].is_matched());
         let skip_seen = if !options.include_sparse && unseen_any {
-            Some(find_matching_skip_worktree(pathspec, index, &sparse))
+            Some(find_matching_skip_worktree(
+                repository,
+                odb,
+                &attributes,
+                pathspec,
+                index,
+                &sparse,
+            )?)
         } else {
             None
         };
@@ -1159,7 +1273,7 @@ pub fn run(
             worktree,
             pathspec,
             &sparse,
-            attributes.as_ref().ok_or_else(|| Error::fatal("attributes unavailable"))?,
+            &attributes,
             options,
             flags,
             &writer,
@@ -1176,6 +1290,7 @@ pub fn run(
             worktree,
             pathspec,
             &sparse,
+            &attributes,
             options,
             flags,
             &writer,
@@ -1193,6 +1308,7 @@ pub fn run(
             worktree,
             pathspec,
             &sparse,
+            &attributes,
             options,
             flags,
             ignore_removal,
@@ -1246,6 +1362,9 @@ pub fn run(
     if let Some(executable) = options.chmod
         && !pathspec.items.is_empty()
         && chmod_pathspec(
+            repository,
+            odb,
+            &attributes,
             index,
             pathspec,
             &sparse,
@@ -1253,7 +1372,7 @@ pub fn run(
             options.dry_run,
             options.include_sparse,
             notices,
-        )
+        )?
     {
         exit_status |= 1;
     }
