@@ -9,7 +9,7 @@ export RUSTUP_TOOLCHAIN
 MAKEFLAGS='CC=clang NO_REGEX=NeedsStartEnd ICONV_OMITS_BOM=Yes' flock /work/oracle.lock sh scripts/oracle.sh
 sh scripts/prefix.sh
 case " $* " in
-*" next "* | *"=next "*) sh scripts/prefix.sh next ;;
+*" next "* | *"=next "* | *" pure-matrix "*) sh scripts/prefix.sh next ;;
 esac
 
 status=0

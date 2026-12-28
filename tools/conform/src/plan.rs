@@ -404,6 +404,55 @@ fn pure_score(layout: &Layout, tables: &Tables, profile: Profile) -> Result<(), 
     Ok(())
 }
 
+/// The nine-cell pure matrix: every platform and profile's pure passing cases over the
+/// required cases of its committed baseline. The matrix is the authoritative correctness
+/// ratchet; a missing cell is a failure.
+pub fn matrix(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
+    const PLATFORMS: [&str; 3] = ["macos-aarch64", "linux-x86_64", "linux-aarch64"];
+    let mut complete = true;
+    println!(
+        "{:<15} {:<5} {:>8} {:>8} {:>8}  {:>7}",
+        "platform", "prof", "passing", "required", "percent", "green"
+    );
+    for platform in PLATFORMS {
+        for profile in Profile::ALL {
+            let name = profile.name();
+            let baseline_path = layout.worktree.join(format!("conformance/baseline/{name}.{platform}.tsv"));
+            let passing_path = layout.worktree.join(format!("conformance/passing/{name}.{platform}.tsv"));
+            if !baseline_path.exists() {
+                println!("{platform:<15} {name:<5} {:>8} {:>8} {:>8}  (no baseline)", "-", "-", "-");
+                complete = false;
+                continue;
+            }
+            let mut baselines = tables::load_baseline(&baseline_path)?;
+            for row in &tables.excluded_cases {
+                row.excuse(&tables.commands, &tables.suites, &mut baselines);
+            }
+            let passing = tables::load_passing(&passing_path)?;
+            let (mut done, mut required, mut green, mut scripts) = (0usize, 0usize, 0usize, 0usize);
+            for (script, baseline) in &baselines {
+                let Some(suite) = tables.suites.get(script) else { continue };
+                if suite.disposition != Disposition::Required || baseline.required.is_empty() {
+                    continue;
+                }
+                let got = crate::grade::count_done(passing.get(script), &baseline.required);
+                done += got;
+                required += baseline.required.len();
+                green += usize::from(got == baseline.required.len());
+                scripts += 1;
+            }
+            if passing_path.exists() {
+                let percent = 100.0 * done as f64 / required.max(1) as f64;
+                println!("{platform:<15} {name:<5} {done:>8}/{required:<8} {percent:>7.2}%  {green:>3}/{scripts}");
+            } else {
+                println!("{platform:<15} {name:<5} {:>8}/{required:<8} {:>8}  (no passing file)", "-", "-");
+                complete = false;
+            }
+        }
+    }
+    Ok(if complete { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
 pub fn lint(layout: &Layout, tables: &Tables) -> Result<ExitCode, String> {
     let mut present = BTreeSet::new();
     for directory in [layout.oracle_tree(Profile::Base).join("t"), layout.native_tests()] {

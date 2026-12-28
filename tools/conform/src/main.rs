@@ -30,6 +30,8 @@ usage: conform COMMAND [OPTIONS] [SELECTOR...]
   show       SCRIPT CASE: replay up to CASE and print its body and output
   blockers   rank the error messages behind the failures of the last run
   status     print the committed score
+  matrix     print the nine-cell pure matrix from the committed baselines and passing files
+  pure-matrix run the pure sweep for base, alt and next on this platform, then print the matrix
   self-check delegate to other Gits on purpose and prove that a pure run stops it
   lint       check the tables against the pinned suite
   baseline   record what the oracle passes (coordinator only)
@@ -151,6 +153,8 @@ fn main() -> ExitCode {
             "brief" => plan::brief(&layout, &tables, &args),
             "scope" => plan::scope(&layout, &tables, &args),
             "status" => plan::status(&layout, &tables),
+            "matrix" => plan::matrix(&layout, &tables),
+            "pure-matrix" => grade::pure_matrix(&layout, &tables, &args),
             "lint" => plan::lint(&layout, &tables),
             "run" => grade::run(&layout, &tables, &args),
             "unit" => grade::unit(&layout, &tables, &mut args),

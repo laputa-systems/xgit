@@ -1,7 +1,7 @@
 CONFORM = target/debug/conform
 
 .PHONY: all sources oracle oracle-reset build prefix prefix-next test lint audit conform next status brief \
-	claim unit land sweep pure verify linux
+	claim unit land sweep pure pure-matrix matrix verify linux
 
 all: prefix
 
@@ -63,6 +63,13 @@ sweep: prefix prefix-next
 
 pure: prefix
 	$(CONFORM) run --pure --accept
+
+# The nine-cell pure matrix: every platform and profile's score, and this platform's sweep.
+matrix: build
+	@$(CONFORM) matrix
+
+pure-matrix: prefix prefix-next
+	$(CONFORM) pure-matrix
 
 # Any conform command on Linux, in a container: make linux LINUX_RUN="self-check".
 LINUX_RUN = run --pure

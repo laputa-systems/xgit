@@ -34,6 +34,44 @@ Limits: `test-tool` contains upstream code and stays reachable on both. macOS do
 nor a Git under another name. Linux finds Gits in system directories by name (`git`, `git-*`,
 `scalar`, `libgit2*`, `git-core/`), so a renamed one there would be missed; the pinned image has none.
 
+## Nine-cell pure matrix
+
+The authoritative correctness ratchet is the pure score of every platform and profile: three
+platforms (`macos-aarch64`, `linux-x86_64`, `linux-aarch64`) times three profiles (`base`, `alt`,
+`next`). Each cell is two committed files in `conformance/`:
+
+| file | meaning |
+|---|---|
+| `baseline/<profile>.<platform>.tsv` | what the pinned oracle passes: the required cases, measured by `conform baseline` on that platform |
+| `passing/<profile>.<platform>.tsv` | what xgit passes with no oracle in reach: the pure ratchet, written by `conform run --pure --accept` |
+
+The denominator of a cell is the required cases of the required scripts of its baseline after
+`conformance/excluded-cases.tsv`; excluded scripts never enter one. `conform matrix` (or
+`make matrix`) prints the nine cells and exits 1 when a cell is missing.
+
+One reproducible entrypoint runs the three pure sweeps of the current platform in order (base, then
+alt, then next) and prints the matrix:
+
+```sh
+make pure-matrix                    # macOS
+LINUX_RUN=pure-matrix make linux    # Linux, in the pinned image; LINUX_ARCH=amd64 or arm64
+```
+
+Every abnormal line of a pure run is classified before it enters a score:
+
+- `DIED`: the script did not finish a plan. An environment cause (a missing program in the prefix or
+  the image) is fixed in `scripts/prefix.sh` or `tools/linux/Dockerfile`; it is not a product defect.
+  `scripts/prefix.sh` stages the shell libraries the suite sources through `$(git --exec-path)`
+  (`git-sh-i18n`, `git-sh-setup`, `git-mergetool--lib`).
+- `SHAPE(plan N, oracle M)`: the subject ran a different number of cases than the oracle because a
+  command or option is refused (for example the shorter `--list-cmds`/help surface behind t1517,
+  t0012 and t9003). This is a product gap and counts as failing cases.
+- `TIMEOUT`: the script exceeded its limit, usually host load; rerun it alone before counting it.
+
+Required totals differ between platforms because the oracle itself passes different cases on each
+(SSH/GPG and platform-only scripts); each cell is reported over its own oracle-measured
+denominator.
+
 ## Excluded commands
 
 The owner excluded some commands (`excluded` in `conformance/commands.tsv`), and required upstream

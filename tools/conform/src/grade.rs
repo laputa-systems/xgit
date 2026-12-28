@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::layout::Layout;
+use crate::layout::{Layout, Profile};
 use crate::ranges::{self, Cases};
 use crate::runner::{Job, Outcome, Runner, Subject};
 use crate::tables::{self, Baseline, Baselines, Debt, Passing};
@@ -46,6 +46,34 @@ pub fn credited(outcome: &Outcome, baseline: &Baseline) -> Cases {
 
 pub fn run(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
     grade(layout, tables, args).map(|(verdict, _)| verdict)
+}
+
+/// Runs the pure sweep for each profile on this platform and then prints the nine-cell
+/// matrix. One entrypoint for the authoritative correctness ratchet.
+pub fn pure_matrix(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
+    let mut status = ExitCode::SUCCESS;
+    for profile in Profile::ALL {
+        let one = Args {
+            profile,
+            subject: None,
+            pure: true,
+            unconfined: false,
+            commands: Vec::new(),
+            lane: None,
+            allow_debt: false,
+            accept: true,
+            jobs: args.jobs,
+            limit: args.limit,
+            selectors: Vec::new(),
+        };
+        if run(layout, tables, &one)? != ExitCode::SUCCESS {
+            status = ExitCode::FAILURE;
+        }
+    }
+    if plan::matrix(layout, tables)? != ExitCode::SUCCESS {
+        status = ExitCode::FAILURE;
+    }
+    Ok(status)
 }
 
 /// The scripts that judge a unit: all that specify it, then as many callers of what it
