@@ -45,14 +45,14 @@ impl PackWrite<'_> {
         while let Some(line) = read_line(&mut input)? {
             if line.starts_with(b"-") {
                 let Some(oid) = parse_oid(&line[1..], self.hash) else {
-                    let text = format!("expected edge object ID, got garbage:\n {}", String::from_utf8_lossy(&line));
+                    let text = format!("expected edge object ID, got garbage:\n {}\n", String::from_utf8_lossy(&line));
                     return Err(Error::fatal(text));
                 };
                 self.add_preferred_base(&oid);
                 continue;
             }
             let Some(oid) = parse_oid(&line, self.hash) else {
-                let text = format!("expected object ID, got garbage:\n {}", String::from_utf8_lossy(&line));
+                let text = format!("expected object ID, got garbage:\n {}\n", String::from_utf8_lossy(&line));
                 return Err(Error::fatal(text));
             };
             let path = if line.len() > self.hash.hex_len() && line[self.hash.hex_len()] == b' ' {
