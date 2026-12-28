@@ -67,6 +67,8 @@ pub struct Options {
     pub depth: i64,
     pub window_memory: u64,
     pub pack_size_limit: u64,
+    /// Whether `--max-pack-size` gave the limit, rather than configuration.
+    pub pack_size_limit_given: bool,
     pub compression: i32,
     pub reuse_delta: bool,
     pub reuse_object: bool,
@@ -211,6 +213,7 @@ impl Options {
             depth,
             window_memory,
             pack_size_limit,
+            pack_size_limit_given: false,
             compression,
             reuse_delta: true,
             reuse_object: true,
@@ -276,12 +279,15 @@ impl Options {
         } else if !(0..=9).contains(&self.compression) {
             return Err(Error::fatal(format!("bad pack compression level {}", self.compression)));
         }
-        if self.pack_size_limit != 0 && self.pack_size_limit < 1024 * 1024 {
-            let _ = writeln!(stderr, "warning: minimum pack size limit is 1 MiB");
-            self.pack_size_limit = 1024 * 1024;
+        if self.stdout && !self.pack_size_limit_given {
+            self.pack_size_limit = 0;
         }
         if self.stdout && self.pack_size_limit != 0 {
             return Err(Error::fatal("--max-pack-size cannot be used to build a pack for transfer"));
+        }
+        if self.pack_size_limit != 0 && self.pack_size_limit < 1024 * 1024 {
+            let _ = writeln!(stderr, "warning: minimum pack size limit is 1 MiB");
+            self.pack_size_limit = 1024 * 1024;
         }
         if !self.stdout && self.thin {
             return Err(Error::fatal("--thin cannot be used to build an indexable pack"));
@@ -410,6 +416,7 @@ pub fn run(
         recent_hook_oids: None,
         recent_oids: std::collections::HashSet::new(),
         warnings: Vec::new(),
+        bitmap_commits: Vec::new(),
         write_bitmap_index: options.write_bitmap_index,
     };
     let mut enumerating = (options.progress != Progress::None && !options.cruft)
@@ -423,10 +430,6 @@ pub fn run(
     }
     if let Some(progress) = enumerating {
         progress.stop(stderr);
-    }
-    // Bitmap writing depends on the bitmap module; quiet mode writes the pack without one.
-    if packer.write_bitmap_index == BitmapWrite::Yes {
-        return Err(Error::unsupported("--write-bitmap-index"));
     }
     let empty = options.non_empty && packer.entries.nr_result == 0;
     let outcome = write::write_pack(&mut packer, out)?;
@@ -477,6 +480,7 @@ pub(super) struct PackWrite<'a> {
     pub recent_hook_oids: Option<std::collections::HashSet<Oid>>,
     pub recent_oids: std::collections::HashSet<Oid>,
     pub warnings: Vec<Vec<u8>>,
+    pub bitmap_commits: Vec<Oid>,
     pub write_bitmap_index: BitmapWrite,
 }
 
@@ -582,5 +586,35 @@ mod tests {
         });
         assert_eq!(options.name_hash_version, 2);
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn config_pack_size_limit_is_ignored_when_writing_to_stdout() {
+        let (ignored, stderr) = validated(|options| {
+            options.stdout = true;
+            options.pack_size_limit = 1;
+        });
+        assert_eq!(ignored.pack_size_limit, 0);
+        assert!(stderr.is_empty());
+
+        let mut explicit = options();
+        explicit.revs = true;
+        explicit.stdout = true;
+        explicit.pack_size_limit = 1;
+        explicit.pack_size_limit_given = true;
+        let mut stderr = Vec::new();
+        let error = explicit.validate(&mut stderr).unwrap_err();
+        assert_eq!(
+            error,
+            Error::fatal("--max-pack-size cannot be used to build a pack for transfer")
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn config_pack_size_limit_below_one_mebibyte_is_raised_to_it() {
+        let (options, stderr) = validated(|options| options.pack_size_limit = 1);
+        assert_eq!(options.pack_size_limit, 1024 * 1024);
+        assert_eq!(stderr, b"warning: minimum pack size limit is 1 MiB\n");
     }
 }

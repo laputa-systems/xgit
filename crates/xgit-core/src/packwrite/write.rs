@@ -21,7 +21,7 @@ use crate::zlib;
 use crate::{Error, Result};
 
 use super::entry::Entry;
-use super::{PackWrite, index_options};
+use super::{BitmapWrite, PackWrite, index_options};
 
 pub(super) struct Outcome {
     pub written: usize,
@@ -85,6 +85,12 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
             (writer.buf, writer.written, writer.deltas)
         };
         let written_count = written.len();
+        if packer.write_bitmap_index != BitmapWrite::No && written_count != remaining {
+            if packer.write_bitmap_index != BitmapWrite::Quiet {
+                packer.warn("disabling bitmap writing, packs are split due to pack.packSizeLimit");
+            }
+            packer.write_bitmap_index = BitmapWrite::No;
+        }
         let mut hasher = hash.hasher();
         hasher.update(&buf);
         let checksum = hasher
@@ -459,6 +465,11 @@ fn publish_pack(
         contents.write_index(file, &format)
     })?;
     temps.push((idx_tmp, idx_path_final));
+    if packer.write_bitmap_index != BitmapWrite::No {
+        let path = final_path("bitmap");
+        let temp = write_bitmap(packer, checksum, written, &path, durability, sharing)?;
+        temps.push((temp, path));
+    }
     let (pack_temp, pack_final) = temps.remove(0);
     publish_one(&pack_temp, &pack_final, sharing)?;
     for (temp, final_name) in temps {
@@ -468,6 +479,45 @@ fn publish_pack(
     line.push(b'\n');
     out(&line)?;
     Ok(mtime)
+}
+
+fn write_bitmap(
+    packer: &PackWrite<'_>,
+    checksum: &Oid,
+    written: &[PackWritten],
+    path: &Path,
+    durability: Durability,
+    sharing: Sharing,
+) -> Result<PathBuf> {
+    let mut order: Vec<usize> = (0..written.len()).collect();
+    order.sort_by(|&a, &b| written[a].oid.as_raw().cmp(written[b].oid.as_raw()));
+    let mut pack_order = vec![0u32; written.len()];
+    for (lex_pos, &rank) in order.iter().enumerate() {
+        pack_order[rank] = lex_pos as u32;
+    }
+    let entries: Vec<(Oid, u32, u64)> =
+        order.iter().map(|&rank| (written[rank].oid, 0, written[rank].offset)).collect();
+    let hash_cache = packer.repository.config.flag("pack.writebitmaphashcache")?.unwrap_or(true);
+    let lookup_table = packer.repository.config.flag("pack.writebitmaplookuptable")?.unwrap_or(false);
+    let input = crate::bitmap::BitmapInput {
+        repository: packer.repository,
+        environment: packer.environment,
+        directory: packer.directory,
+        hash: packer.hash,
+        notices: packer.odb.notices(),
+        target: path.to_path_buf(),
+        checksum: *checksum,
+        entries,
+        pack_order,
+        base_objects: 0,
+        base: None,
+        refs_snapshot: None,
+        commits: Some(packer.bitmap_commits.clone()),
+        hash_cache,
+        lookup_table,
+    };
+    let bytes = crate::bitmap::bitmap_bytes(&input)?;
+    write_metadata(path, &bytes, durability, sharing)
 }
 
 fn create_temp(final_path: &Path, tag: &str) -> Result<(PathBuf, File)> {

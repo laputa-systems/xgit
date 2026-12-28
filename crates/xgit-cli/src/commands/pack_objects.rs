@@ -192,7 +192,10 @@ fn apply_event(options: &mut Options, event: &Event<Id>, now: i64) -> Result<()>
                 )));
             }
         }
-        Id::MaxPackSize => options.pack_size_limit = unsigned("max-pack-size", text.as_deref())?,
+        Id::MaxPackSize => {
+            options.pack_size_limit = unsigned("max-pack-size", text.as_deref())?;
+            options.pack_size_limit_given = true;
+        }
         Id::Local => options.local = on,
         Id::Incremental => options.incremental = on,
         Id::Window => {
