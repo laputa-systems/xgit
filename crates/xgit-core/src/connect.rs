@@ -390,6 +390,9 @@ fn repository_at(environment: &Environment, candidate: &Path) -> Result<Option<R
     if let Some(parent) = canonical.parent() {
         scoped.set("GIT_CEILING_DIRECTORIES", parent.as_os_str());
     }
+    // `enter_repo` names the repository it opens; upstream applies safe.bareRepository
+    // only when it discovers a repository that no argument names.
+    scoped.push_config(b"safe.bareRepository", Some(b"all"));
     match Repository::discover(&scoped, &canonical)? {
         Discovery::Found(repository) if repository.git_dir == canonical => Ok(Some(repository)),
         _ => Ok(None),
@@ -832,5 +835,46 @@ mod tests {
         assert_eq!(split_port(b"host:abc"), (b"host:abc".to_vec(), None));
         assert_eq!(strip_brackets(b"[::1]:22"), (b"::1".to_vec(), Some(b"22".to_vec())));
         assert_eq!(strip_brackets(b"user@host"), (b"user@host".to_vec(), None));
+    }
+
+    fn bare_fixture(name: &str) -> (PathBuf, Environment) {
+        let root = std::env::temp_dir().join(format!("xgit-connect-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo.git");
+        fs::create_dir_all(repo.join("objects")).unwrap();
+        fs::create_dir_all(repo.join("refs/heads")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::write(repo.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(repo.join("config"), b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n").unwrap();
+        let mut vars = vec![
+            (OsString::from("HOME"), root.join("home").into_os_string()),
+            (OsString::from("XDG_CONFIG_HOME"), root.join("xdg").into_os_string()),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            (OsString::from("GIT_CONFIG_GLOBAL"), root.join("home/gitconfig").into_os_string()),
+        ];
+        vars.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+        (root, Environment::new(vars))
+    }
+
+    #[test]
+    fn a_named_bare_repository_is_opened_despite_explicit_bare_policy() {
+        let (root, environment) = bare_fixture("bare");
+        fs::write(root.join("home/gitconfig"), b"[safe]\n\tbareRepository = explicit\n").unwrap();
+        let repo = root.join("repo.git");
+        let opened = open_local_repository(&environment, repo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(opened.git_dir, fs::canonicalize(&repo).unwrap());
+        assert!(opened.is_bare());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_named_repository_still_checks_dubious_ownership() {
+        let (root, mut environment) = bare_fixture("owner");
+        environment.set("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        let repo = root.join("repo.git");
+        assert!(open_local_repository(&environment, repo.as_os_str().as_bytes()).is_err());
+        environment.push_config(b"safe.directory", Some(b"*"));
+        assert!(open_local_repository(&environment, repo.as_os_str().as_bytes()).is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 }
