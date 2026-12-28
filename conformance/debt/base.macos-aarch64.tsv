@@ -12,7 +12,6 @@ t0411-clone-from-partial	5-7
 t0611-reftable-httpd	1
 t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
-t1050-large	4-12,15,18-19,25
 t1461-refs-list	420,423
 t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
@@ -23,7 +22,6 @@ t1901-repo-structure	2
 t2080-parallel-checkout-basics	8
 t2106-update-index-assume-unchanged	2
 t2201-add-update-typechange	6
-t2405-worktree-submodule	2-3,5-11
 t2407-worktree-heads	4
 t3403-rebase-skip	12,14-15
 t3404-rebase-interactive	126
@@ -41,11 +39,9 @@ t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
 t3900-i18n-commit	35,37-38
-t3910-mac-os-precompose	4,6,8,11-16
 t4030-diff-textconv	9
 t4058-diff-duplicates	8-10,15
 t4067-diff-partial-clone	2-5,9
-t4202-log	43-44,58,117-118,121,124-128
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5319-multi-pack-index	60
@@ -88,7 +84,6 @@ t6050-replace	37
 t6111-rev-list-treesame	5-6,15
 t6115-rev-list-du	1,11
 t6120-describe	95
-t6300-for-each-ref	421,424
 t6401-merge-criss-cross	2-4
 t6402-merge-rename	23,28
 t6406-merge-attr	7-9,11,13
