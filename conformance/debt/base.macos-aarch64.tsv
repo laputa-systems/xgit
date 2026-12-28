@@ -14,7 +14,7 @@ t1022-read-tree-partial-clone	1
 t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
 t1600-index	18
-t1800-hook	50-52,54-55
+t1800-hook	49-55,71
 t1901-repo-structure	2
 t2080-parallel-checkout-basics	8
 t2106-update-index-assume-unchanged	2
@@ -42,7 +42,6 @@ t5000-tar-tree	89-91,93
 t5319-multi-pack-index	60
 t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
-t5401-update-hooks	12
 t5403-post-checkout-hook	6
 t5409-colorize-remote-messages	15
 t5510-fetch	41,236
@@ -66,6 +65,7 @@ t5620-backfill	9-10
 t5700-protocol-v1	20,22-24
 t5703-upload-pack-ref-in-want	9,11,25,27
 t5802-connect-helper	2-5
+t5810-proto-disable-local	53
 t5815-submodule-protos	3-4,6,8
 t6030-bisect-porcelain	70-71
 t6050-replace	37
