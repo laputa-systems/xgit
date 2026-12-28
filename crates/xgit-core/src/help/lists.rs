@@ -6,9 +6,10 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::config::Config;
 use crate::environment::Environment;
 use crate::error::message;
-use crate::help::builtins::{BUILTINS, DEPRECATED_BUILTINS};
+use crate::help::builtins::{BUILTINS, DEPRECATED_BUILTINS, HELPERS, NO_PARSEOPT_BUILTINS};
 use crate::help::table::{CATEGORY_NAMES, COMMANDS, Entry};
 use crate::{Error, Result};
 
@@ -29,6 +30,66 @@ pub fn is_builtin(name: &[u8]) -> bool {
 fn builtin_names() -> impl Iterator<Item = &'static str> {
     let deprecated = DEPRECATED_BUILTINS.iter().filter(move |_| !crate::BREAKING_CHANGES);
     BUILTINS.iter().copied().chain(deprecated.copied())
+}
+
+/// Every builtin upstream compiles into the profile, in the table order of `git.c`.
+fn builtin_commands() -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = builtin_names().map(|name| name.as_bytes().to_vec()).collect();
+    names.sort();
+    names
+}
+
+/// The builtins upstream marks `DEPRECATED`, which the Git 3.0 build drops.
+pub fn deprecated_commands() -> Vec<Vec<u8>> {
+    if crate::BREAKING_CHANGES {
+        return Vec::new();
+    }
+    DEPRECATED_BUILTINS.iter().map(|name| name.as_bytes().to_vec()).collect()
+}
+
+/// Builtins without parse-options, which `--list-cmds=parseopt` leaves out.
+pub fn parseopt_commands() -> Vec<Vec<u8>> {
+    builtin_commands()
+        .into_iter()
+        .filter(|name| !NO_PARSEOPT_BUILTINS.iter().any(|excluded| excluded.as_bytes() == name.as_slice()))
+        .collect()
+}
+
+/// Upstream `list_cmds_by_config`: `completion.commands` edits the command list.
+///
+/// The list is sorted and deduplicated first; each word inserts one name or removes one with
+/// a leading `-`. A missing setting leaves the list untouched.
+///
+/// # Errors
+///
+/// Returns a failed result when the setting has no value.
+pub fn list_cmds_by_config(list: &mut Vec<Vec<u8>>, config: &Config) -> Result<()> {
+    let entry = config.entries().iter().rev().find(|entry| entry.key == b"completion.commands");
+    let Some(entry) = entry else { return Ok(()) };
+    let value = entry.value.as_deref().ok_or_else(|| {
+        Error::failed(message([&"missing value for 'completion.commands'" as _]))
+    })?;
+    list.sort();
+    list.dedup();
+    let mut at = 0;
+    while at < value.len() {
+        let start = at;
+        while at < value.len() && value[at] != b' ' {
+            at += 1;
+        }
+        let word = &value[start..at];
+        if let Some(name) = word.strip_prefix(b"-") {
+            if let Ok(index) = list.binary_search_by(|item| item.as_slice().cmp(name)) {
+                list.remove(index);
+            }
+        } else if let Err(index) = list.binary_search_by(|item| item.as_slice().cmp(word)) {
+            list.insert(index, word.to_vec());
+        }
+        while at < value.len() && value[at] == b' ' {
+            at += 1;
+        }
+    }
+    Ok(())
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -71,10 +132,13 @@ pub fn load_command_list(
     let mut main: Vec<Vec<u8>> = builtin_names()
         .filter_map(|name| name.as_bytes().strip_prefix(builtin_prefix).map(|rest| rest.to_vec()))
         .collect();
+    if prefix == b"git-" {
+        main.extend(HELPERS.iter().map(|name| name.as_bytes().to_vec()));
+    }
     if let Some(exec_path) = exec_path {
         list_commands_in_dir(&mut main, exec_path, prefix);
-        sort_unique(&mut main);
     }
+    sort_unique(&mut main);
     let mut other = Vec::new();
     if let Some(path) = environment.get("PATH") {
         for directory in path.as_bytes().split(|&byte| byte == b':') {

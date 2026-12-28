@@ -125,7 +125,7 @@ scalar	G	required	clone,maintenance	scalar,crates/xgit-cli/src/main.rs,scripts/p
 submodule--helper	I	required	clone,status	submodule,crates/xgit-cli/src/commands/submodule.rs,crates/xgit-cli/src/commands/diff.rs,crates/xgit-cli/src/commands/grep.rs,crates/xgit-core/src/repository.rs,crates/xgit-core/src/repo.rs,crates/xgit-core/src/repo/tests.rs,crates/xgit-core/src/clone.rs,crates/xgit-core/src/clone/urls.rs,crates/xgit-core/src/odb/tests.rs,crates/xgit-cli/tests/config.rs,crates/xgit-core/src/fetch.rs,crates/xgit-core/src/checkout/switch.rs,conformance/commands.tsv	0	
 submodule	I	required	submodule--helper	submodule	15	shell helper upstream
 sh-i18n--envsubst	I	required	-	-	0	
-help	I	required	config	help	1	
+help	I	required	config	help,crates/xgit-cli/src/main.rs	1	
 column	I	required	config	column	0	
 for-each-repo	G	required	config	-	0	
 repo	B	required	rev-parse,for-each-ref	repo-info	14	

@@ -25,7 +25,8 @@ pub use config::Listing;
 #[doc(inline)]
 pub use lists::{
     CommandNames, is_builtin, is_git_command, list_all_main_cmds, list_all_other_cmds,
-    list_cmds_by_category, load_command_list,
+    list_cmds_by_category, list_cmds_by_config, load_command_list, parseopt_commands,
+    deprecated_commands,
 };
 #[doc(inline)]
 pub use unknown::{Unknown, unknown_command};
@@ -443,6 +444,51 @@ mod tests {
             aliases_for_completion(&config).unwrap(),
             b"lgf\nlog --format=%s\0simple.listed\n!echo test\0".to_vec()
         );
+    }
+
+    #[test]
+    fn builtin_lists_follow_upstream_tables() {
+        let deprecated: Vec<String> = deprecated_commands().into_iter().map(text).collect();
+        if crate::BREAKING_CHANGES {
+            assert!(deprecated.is_empty());
+        } else {
+            assert_eq!(deprecated, ["pack-redundant", "whatchanged"]);
+        }
+        let parseopt: Vec<String> = parseopt_commands().into_iter().map(text).collect();
+        assert!(parseopt.contains(&"add".to_owned()));
+        assert!(!parseopt.contains(&"diff".to_owned()));
+        assert!(!parseopt.contains(&"check-ref-format".to_owned()));
+        assert!(!parseopt.contains(&"rev-parse".to_owned()));
+        assert_eq!(parseopt.len(), if crate::BREAKING_CHANGES { 123 } else { 124 });
+    }
+
+    #[test]
+    fn main_commands_include_installed_helpers_sorted() {
+        let environment = Environment::default();
+        let main = list_all_main_cmds(&environment, None);
+        let names: Vec<String> = main.into_iter().map(text).collect();
+        assert_eq!(names.len(), if crate::BREAKING_CHANGES { 176 } else { 178 });
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(names.contains(&"filter-branch".to_owned()));
+        assert!(names.contains(&"status".to_owned()));
+        assert!(!names.contains(&"scalar".to_owned()));
+    }
+
+    #[test]
+    fn completion_commands_edits_sorted_list_like_upstream() {
+        let mut environment = Environment::default();
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
+        let config = Config::load(&environment, None).unwrap();
+        let mut list = vec![b"b".to_vec(), b"a".to_vec(), b"a".to_vec()];
+        list_cmds_by_config(&mut list, &config).unwrap();
+        assert_eq!(list, vec![b"b".to_vec(), b"a".to_vec(), b"a".to_vec()]);
+        environment.push_config(b"completion.commands", Some(b"c -a"));
+        let config = Config::load(&environment, None).unwrap();
+        let mut list = vec![b"b".to_vec(), b"a".to_vec(), b"a".to_vec(), b"c".to_vec()];
+        list_cmds_by_config(&mut list, &config).unwrap();
+        let names: Vec<&[u8]> = list.iter().map(Vec::as_slice).collect();
+        assert_eq!(names, vec![&b"b"[..], &b"c"[..]]);
     }
 
     #[test]

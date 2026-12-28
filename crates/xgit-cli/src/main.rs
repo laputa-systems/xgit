@@ -17,6 +17,7 @@ use xgit_core::ctype;
 use xgit_core::config::Config;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
+use xgit_core::help;
 use xgit_core::interrupt::remove_temporaries;
 use xgit_core::run_command::kill_children;
 use xgit_core::{Error, Result, trace2};
@@ -309,15 +310,22 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 context.trace_command(b"_query_");
                 return Ok(None);
             }
-            ("--list-cmds", true) if attached == Some(OsStr::new("builtins")) => {
+            ("--list-cmds", true) => {
                 context.trace_command(b"_query_");
-                for (command, _) in COMMANDS {
-                    context.write(format!("{command}\n").as_bytes())?;
+                let spec = attached.map(OsStr::as_bytes).unwrap_or_default();
+                if spec == b"parseopt" {
+                    let mut out = Vec::new();
+                    for command in help::parseopt_commands() {
+                        out.extend_from_slice(&command);
+                        out.push(b' ');
+                    }
+                    context.write(&out)?;
+                } else {
+                    list_cmds(context, spec)?;
                 }
                 return Ok(None);
             }
-            ("-p" | "--paginate" | "--html-path" | "--man-path" | "--info-path", false)
-            | ("--list-cmds", _) => {
+            ("-p" | "--paginate" | "--html-path" | "--man-path" | "--info-path", false) => {
                 return Err(Error::Unsupported(message([&"global option " as _, &word.as_os_str() as _])));
             }
             _ => {
@@ -327,6 +335,99 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
         }
     }
     Ok(Some(rest))
+}
+
+/// The groups `--list-cmds=<groups>` accepts, matching upstream `list_cmds`.
+enum ListingGroup {
+    Builtins,
+    Main,
+    Others,
+    NoHelpers,
+    Alias,
+    Config,
+    Deprecated,
+    Category(Vec<u8>),
+}
+
+impl ListingGroup {
+    fn parse(token: &[u8]) -> Option<Self> {
+        Some(match token {
+            b"builtins" => Self::Builtins,
+            b"main" => Self::Main,
+            b"others" => Self::Others,
+            b"nohelpers" => Self::NoHelpers,
+            b"alias" => Self::Alias,
+            b"config" => Self::Config,
+            b"deprecated" => Self::Deprecated,
+            _ => match token.strip_prefix(b"list-") {
+                Some(category) if !category.is_empty() => Self::Category(category.to_vec()),
+                _ => return None,
+            },
+        })
+    }
+}
+
+/// Upstream `list_cmds`: each comma-separated group appends to the list that is printed at
+/// the end. `builtins` is xgit's finished commands, which the router consults; `main` and
+/// the rest describe the commands an upstream installation provides.
+fn list_cmds(context: &mut Context<'_>, spec: &[u8]) -> Result<()> {
+    let mut list: Vec<Vec<u8>> = Vec::new();
+    let mut rest = spec;
+    while !rest.is_empty() {
+        let (token, tail) = match rest.iter().position(|&byte| byte == b',') {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+            None => (rest, None),
+        };
+        let Some(group) = ListingGroup::parse(token) else {
+            let text = message([
+                &"unsupported command listing type '" as _,
+                &rest as _,
+                &"'" as _,
+            ]);
+            return Err(Error::fatal(text));
+        };
+        match group {
+            ListingGroup::Builtins => {
+                list.extend(COMMANDS.iter().map(|(command, _)| command.as_bytes().to_vec()));
+            }
+            ListingGroup::Main | ListingGroup::Others => {
+                let exec = exec_path(&context.environment)?;
+                let exec = Path::new(&exec);
+                let names = if matches!(group, ListingGroup::Main) {
+                    help::list_all_main_cmds(&context.environment, Some(exec))
+                } else {
+                    help::list_all_other_cmds(&context.environment, Some(exec))
+                };
+                list.extend(names);
+            }
+            ListingGroup::NoHelpers => {
+                list.retain(|name| !name.windows(2).any(|window| window == b"--"));
+            }
+            ListingGroup::Alias => {
+                let directory = context.directory()?.to_owned();
+                let config = Config::load_early(&context.environment, &directory)?;
+                list.extend(help::list_aliases(&config)?.into_iter().map(|alias| alias.name));
+            }
+            ListingGroup::Config => {
+                let config = context.config()?;
+                help::list_cmds_by_config(&mut list, &config)?;
+            }
+            ListingGroup::Deprecated => list.extend(help::deprecated_commands()),
+            ListingGroup::Category(category) => {
+                list.extend(help::list_cmds_by_category(&category)?);
+            }
+        }
+        match tail {
+            Some(tail) => rest = tail,
+            None => break,
+        }
+    }
+    let mut out = Vec::new();
+    for name in list {
+        out.extend_from_slice(&name);
+        out.push(b'\n');
+    }
+    context.write(&out)
 }
 
 /// `--config-env=<name>=<envvar>` keeps the value out of the process list.
