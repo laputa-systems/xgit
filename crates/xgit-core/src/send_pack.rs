@@ -1062,6 +1062,22 @@ pub fn exchange_refs(
         helper.write_line(b"stateless-rpc git-receive-pack")?;
         effective_args.stateless_rpc = true;
         SendStream::Helper(helper)
+    } else if let Some((helper, command)) = crate::transport::helper_scheme(destination) {
+        if helper != b"ext" {
+            return Err(Error::unsupported(message([
+                &"remote helper '" as _,
+                &helper as _,
+                &"'" as _,
+            ])));
+        }
+        connect::check_transport_allowed(environment, config, "ext")?;
+        if args.receivepack != b"git-receive-pack" {
+            return Err(Error::unsupported(message([
+                &"a receive-pack program with the ext transport: " as _,
+                &args.receivepack as _,
+            ])));
+        }
+        SendStream::Tunnel(crate::transport::spawn_ext(environment, command, b"git-receive-pack")?)
     } else {
         let program = receive_program(&args.receivepack, destination)?;
         let connection =

@@ -135,6 +135,17 @@ remove it after changing how the oracle is built. Scores named `*.linux-*` are w
 `conformance/`. `LINUX_CPUS` (default 6) bounds the container, whose script slots are its own and not
 the pool that macOS runs share.
 
+`XGIT_LIBC=crabc` links the Linux build with the pinned Crabc static libc product instead of musl
+(`tools/linux/crabc.lock`, `tools/linux/crabc-linker.sh`, `tools/linux/crabc-cc.sh`, copied from
+xsh). `scripts/linux.sh` installs the pinned archive under `~/.cache/laputa-tools/crabc/SHA256`
+(shared with xsh), verifies its size and digest, and mounts it read-only at `/opt/crabc`;
+`tools/linux/conform.sh` then points Cargo at the Crabc linker, C compiler and rustflags. arm64
+only; the default stays musl. A musl-built oracle is still used for the suite.
+
+```sh
+XGIT_LIBC=crabc LINUX_ARCH=arm64 make linux LINUX_RUN='run -j 2 t0000-basic'
+```
+
 ## Correctness gate (G6)
 
 100% of admitted feature ledger cases and selected upstream tests must pass on applicable targets, including every required product and fleet caller workflow, 2.98/3.0-preview profile, and actual 3.0 if released. No unimplemented required cases, unexpected skips, incorrect output or state, data loss, resource-safety violations, known correctness blockers, or performance-motivated semantic approximations. Explicit out-of-scope dispositions are not failures but require census evidence. Do not benchmark, profile for optimization, tune concurrency or choose donors by performance before G6 closes. Native CoW sharing and integrity, format read/write, bounded processing and concurrency safety remain required correctness properties, not performance optimization. Donor-reported test passes do not count.

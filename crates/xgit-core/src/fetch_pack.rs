@@ -25,6 +25,7 @@ use crate::repository::Repository;
 use crate::{Error, Result};
 
 pub use object_info::{fetch_object_info, ObjectInfoResults};
+pub(crate) use receive::{fetch_fsck_msg_types, fsck_objects as fetch_fsck_objects};
 
 /// Records a git plumbing command that runs in this process as the child upstream starts:
 /// the `trace: run_command:` line when `GIT_TRACE` names a destination, and the trace2 child

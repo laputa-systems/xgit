@@ -137,7 +137,7 @@ fn unpack_limit(config: &Config) -> Result<i64> {
     }
 }
 
-fn fsck_objects(config: &Config) -> Result<bool> {
+pub(crate) fn fsck_objects(config: &Config) -> Result<bool> {
     if let Some(value) = config.flag("fetch.fsckobjects")? {
         return Ok(value);
     }
@@ -200,10 +200,10 @@ struct FsckConfig {
     suffix: Vec<u8>,
 }
 
-/// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*`, warning about and ignoring an
-/// unknown message id instead of refusing the configuration.
-fn fetch_fsck_config(config: &Config, environment: &Environment, hash: HashKind) -> Result<FsckConfig> {
-    let mut options = fsck_object::Options::new(hash, true);
+/// The comma-separated `fetch.fsck.*` message types, without the leading `=` an
+/// `index-pack` option value carries. Warns about and ignores an unknown message id instead
+/// of refusing the configuration.
+pub(crate) fn fetch_fsck_msg_types(config: &Config, environment: &Environment) -> Result<Vec<u8>> {
     let mut list: Vec<u8> = Vec::new();
     let mut separate = false;
     for entry in config.entries() {
@@ -236,6 +236,14 @@ fn fetch_fsck_config(config: &Config, environment: &Environment, hash: HashKind)
         list.push(b'=');
         list.extend_from_slice(value);
     }
+    Ok(list)
+}
+
+/// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*` into the checks and the text
+/// upstream appends to `--strict` for them.
+fn fetch_fsck_config(config: &Config, environment: &Environment, hash: HashKind) -> Result<FsckConfig> {
+    let mut options = fsck_object::Options::new(hash, true);
+    let list = fetch_fsck_msg_types(config, environment)?;
     if !list.is_empty() {
         options.set_msg_types(&list)?;
     }

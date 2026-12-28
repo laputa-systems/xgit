@@ -930,6 +930,7 @@ struct TransferOptions {
     no_progress: bool,
     negotiation_restrict_tips: Vec<Oid>,
     negotiation_include_tips: Vec<Oid>,
+    bundle: bool,
 }
 
 struct Fetching<'a> {
@@ -2406,6 +2407,7 @@ fn do_fetch(
         no_progress: !fx.progress,
         negotiation_restrict_tips: restrict_tips,
         negotiation_include_tips: include_tips,
+        bundle: transport.is_bundle(),
     };
 
     let mut retcode: u8 = 0;
@@ -2940,6 +2942,20 @@ fn transfer_refs(
     ref_map: &mut [FetchRef],
     options: &TransferOptions,
 ) -> Result<(u8, Vec<Vec<u8>>)> {
+    if options.bundle {
+        let path = Path::new(OsStr::from_bytes(url));
+        let mut sink = |_: &[u8]| -> Result<()> { Ok(()) };
+        let status = crate::bundle::fetch_from_bundle(
+            fx.repository,
+            fx.environment,
+            fx.directory,
+            path,
+            !options.no_progress,
+            &mut sink,
+            fx.err,
+        )?;
+        return Ok((status, Vec::new()));
+    }
     let mut indices: Vec<usize> = ref_map
         .iter()
         .enumerate()
