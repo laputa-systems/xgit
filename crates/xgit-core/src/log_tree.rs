@@ -8,6 +8,7 @@ mod show;
 pub use show::{
     fmt_output_commit, fmt_output_subject, LogTree, LogTreeOptions, PatchMailOptions, PatchNaming,
 };
+pub(crate) use show::commit_matches;
 
 use std::collections::HashMap;
 
