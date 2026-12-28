@@ -11,7 +11,7 @@ use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
-use crate::{BREAKING_CHANGES, Error, Result, quote};
+use crate::{BREAKING_CHANGES, Error, Result, quote, trace2};
 
 /// The longest `.git` file upstream accepts.
 const MAX_GITFILE_LEN: u64 = 1 << 20;
@@ -201,6 +201,12 @@ impl Repository {
                 }));
             }
             if is_git_directory(environment, candidate)? {
+                trace2::data(
+                    "setup",
+                    None,
+                    "implicit-bare-repository",
+                    candidate.as_os_str().as_bytes(),
+                );
                 let refusal = match bare_refusal(environment, candidate)? {
                     None => ownership_refusal(environment, None, None, candidate)?,
                     refusal => refusal,
