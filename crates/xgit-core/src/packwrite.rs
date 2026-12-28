@@ -7,6 +7,7 @@ mod entry;
 mod input;
 mod packs;
 mod modes;
+mod reuse;
 mod select;
 mod sparse;
 mod write;
@@ -29,6 +30,7 @@ use crate::{Error, Result};
 
 use entry::EntrySet;
 use packs::Packs;
+use reuse::ReusePlan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missing {
@@ -48,6 +50,13 @@ pub enum Progress {
     None,
     Normal,
     All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackReuse {
+    None,
+    Single,
+    Multi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +120,7 @@ pub struct Options {
     pub progress: Progress,
     pub all_progress_implied: bool,
     pub use_bitmap_index: Option<bool>,
+    pub pack_reuse: PackReuse,
     pub threads: usize,
     /// Whether config set `pack.useSparse`, before `--sparse`/`--no-sparse`.
     pub sparse_from_config: bool,
@@ -194,12 +204,20 @@ impl Options {
                 return Err(Error::fatal(format!("invalid number of threads specified ({threads})")));
             }
         }
+        let mut pack_reuse = if config.flag("feature.experimental")?.unwrap_or(false) {
+            PackReuse::Multi
+        } else {
+            PackReuse::Single
+        };
         if let Some(entry) = config.get("pack.allowpackreuse") {
             let value = entry.string()?;
-            if parse_bool(value).is_none()
-                && !value.eq_ignore_ascii_case(b"single")
-                && !value.eq_ignore_ascii_case(b"multi")
-            {
+            if let Some(flag) = parse_bool(value) {
+                pack_reuse = if flag { PackReuse::Single } else { PackReuse::None };
+            } else if value.eq_ignore_ascii_case(b"single") {
+                pack_reuse = PackReuse::Single;
+            } else if value.eq_ignore_ascii_case(b"multi") {
+                pack_reuse = PackReuse::Multi;
+            } else {
                 let mut text = b"invalid pack.allowPackReuse value: '".to_vec();
                 text.extend_from_slice(value);
                 text.push(b'\'');
@@ -256,6 +274,7 @@ impl Options {
             progress: Progress::None,
             all_progress_implied: false,
             use_bitmap_index: None,
+            pack_reuse,
             threads: 1,
             sparse_from_config,
             path_walk_from_config,
@@ -418,13 +437,17 @@ pub fn run(
         warnings: Vec::new(),
         bitmap_commits: Vec::new(),
         write_bitmap_index: options.write_bitmap_index,
+        reuse: None,
     };
     let mut enumerating = (options.progress != Progress::None && !options.cruft)
         .then(|| Meter::start(environment, "Enumerating objects", None));
     packer.select()?;
+    packer.plan_reuse()?;
+    let reuse_count = packer.reuse.as_ref().map_or(0usize, |plan| plan.objects as usize);
     if let Some(progress) = enumerating.as_mut() {
-        if packer.entries.nr_result > 0 {
-            let count = u64::try_from(packer.entries.nr_result).unwrap_or(u64::MAX);
+        let total = packer.entries.nr_result + reuse_count;
+        if total > 0 {
+            let count = u64::try_from(total).unwrap_or(u64::MAX);
             progress.update(stderr, count);
         }
     }
@@ -436,8 +459,8 @@ pub fn run(
     if options.progress != Progress::None && !empty {
         let _ = writeln!(
             stderr,
-            "Total {} (delta {}), reused 0 (delta 0), pack-reused 0 (from 0)",
-            outcome.written, outcome.deltas
+            "Total {} (delta {}), reused 0 (delta 0), pack-reused {} (from {})",
+            outcome.written, outcome.deltas, outcome.pack_reused, outcome.packs_reused
         );
     }
     for line in &packer.warnings {
@@ -447,6 +470,10 @@ pub fn run(
     let events = [
         ("written", outcome.written),
         ("written/delta", outcome.deltas),
+        ("reused", 0usize),
+        ("reused/delta", 0usize),
+        ("pack-reused", outcome.pack_reused as usize),
+        ("packs-reused", outcome.packs_reused as usize),
         ("write_pack_file/wrote", outcome.written),
         ("write_pack_file/wrote_bytes", outcome.bytes),
     ];
@@ -482,6 +509,7 @@ pub(super) struct PackWrite<'a> {
     pub warnings: Vec<Vec<u8>>,
     pub bitmap_commits: Vec<Oid>,
     pub write_bitmap_index: BitmapWrite,
+    pub(super) reuse: Option<ReusePlan>,
 }
 
 impl PackWrite<'_> {

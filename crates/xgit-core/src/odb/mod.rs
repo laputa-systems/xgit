@@ -158,6 +158,7 @@ pub struct Odb {
     /// `fetch_if_missing`.
     lazy_fetch: bool,
     multi_pack_index: bool,
+    midx_flags: crate::midx::ReadFlags,
     /// What a lazy fetch needs, when a promisor remote is configured.
     promisor: Option<crate::promisor::Promisor>,
     transaction: RefCell<Option<transaction::Transaction>>,
@@ -194,12 +195,16 @@ impl Odb {
         };
         let multi_pack_index =
             repository.config.flag("core.multipackindex")?.unwrap_or(true);
+        let midx_flags = crate::midx::ReadFlags {
+            revindex: environment.flag("GIT_TEST_MIDX_READ_RIDX", true)?,
+            bitmapped_packs: environment.flag("GIT_TEST_MIDX_READ_BTMP", true)?,
+        };
         let stores: Vec<Store> = alternates::directories(&objects, repository, environment, start, &notices)?
             .into_iter()
             .enumerate()
             .map(|(index, path)| {
                 let shown = if index == 0 { primary_display.clone() } else { path.clone() };
-                Store::new(path, shown, repository.format.hash, notices.clone(), multi_pack_index)
+                Store::new(path, shown, repository.format.hash, notices.clone(), multi_pack_index, midx_flags)
             })
             .collect();
         let directories = stores.iter().map(|store| (store.path.as_path(), store.display.as_path()));
@@ -228,6 +233,7 @@ impl Odb {
             promised,
             lazy_fetch: promised && !no_lazy_fetch,
             multi_pack_index,
+            midx_flags,
             promisor,
             transaction,
         })
@@ -295,6 +301,11 @@ impl Odb {
 
     pub fn notices(&self) -> &Notices {
         &self.notices
+    }
+
+    /// Which optional chunks the multi-pack-index loader reads, from the test environment.
+    pub fn midx_read_flags(&self) -> crate::midx::ReadFlags {
+        self.midx_flags
     }
 
     /// The reverse-index state of the first loaded multi-pack-index, if any.
@@ -672,6 +683,7 @@ impl Odb {
                 self.hash,
                 self.notices.clone(),
                 self.multi_pack_index,
+                self.midx_flags,
             ));
             stores.push(store.clone());
             pushed.push(store);

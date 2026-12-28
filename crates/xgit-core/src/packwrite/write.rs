@@ -27,6 +27,8 @@ pub(super) struct Outcome {
     pub written: usize,
     pub deltas: usize,
     pub bytes: usize,
+    pub pack_reused: u32,
+    pub packs_reused: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -43,20 +45,34 @@ struct PackWritten {
 }
 
 pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> Result<Outcome> {
-    if packer.options.non_empty && packer.entries.nr_result == 0 {
-        return Ok(Outcome { written: 0, deltas: 0, bytes: 0 });
+    let reuse = packer.reuse.take();
+    let options = packer.options;
+    if packer.options.non_empty && packer.entries.nr_result == 0 && reuse.is_none() {
+        return Ok(Outcome { written: 0, deltas: 0, bytes: 0, pack_reused: 0, packs_reused: 0 });
     }
     super::delta_search::prepare(packer)?;
     let order = compute_write_order(packer)?;
     let total = packer.entries.nr_result;
     let mut states: Vec<OffsetState> = vec![OffsetState::default(); packer.entries.entries.len()];
-    let mut outcome = Outcome { written: 0, deltas: 0, bytes: 0 };
+    let mut outcome = Outcome {
+        written: 0,
+        deltas: 0,
+        bytes: 0,
+        pack_reused: reuse.as_ref().map_or(0, |plan| plan.objects),
+        packs_reused: u32::from(reuse.is_some()),
+    };
     let mut next = 0usize;
     let mut last_mtime: Option<SystemTime> = None;
     let mut remaining = total;
+    let mut first_pack = true;
     loop {
         let entry_count = packer.entries.entries.len();
         let hash = packer.hash;
+        let reused_this = if first_pack {
+            reuse.as_ref().map_or(0, |plan| plan.objects as usize)
+        } else {
+            0
+        };
         let (mut buf, written, deltas) = {
             let mut writer = PackWriter {
                 packer,
@@ -69,6 +85,9 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
             writer.buf.extend_from_slice(b"PACK");
             writer.buf.extend_from_slice(&2u32.to_be_bytes());
             writer.buf.extend_from_slice(&0u32.to_be_bytes());
+            if first_pack && let Some(plan) = &reuse {
+                plan.append_to(&mut writer.buf, options, hash)?;
+            }
             while next < order.len() {
                 let at = order[next];
                 if writer.packer.entries.entries[at].preferred_base {
@@ -81,9 +100,11 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
                 }
             }
             let written_count = writer.written.len();
-            writer.buf[8..12].copy_from_slice(&(written_count as u32).to_be_bytes());
+            let header_count = written_count + reused_this;
+            writer.buf[8..12].copy_from_slice(&(header_count as u32).to_be_bytes());
             (writer.buf, writer.written, writer.deltas)
         };
+        first_pack = false;
         let written_count = written.len();
         if packer.write_bitmap_index != BitmapWrite::No && written_count != remaining {
             if packer.write_bitmap_index != BitmapWrite::Quiet {
@@ -99,7 +120,7 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
         buf.extend_from_slice(checksum.as_raw());
         let bytes = buf.len();
         outcome.bytes += bytes;
-        outcome.written += written_count;
+        outcome.written += written_count + reused_this;
         outcome.deltas += deltas;
         if packer.options.stdout {
             out(&buf)?;
@@ -261,7 +282,7 @@ fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
     writer.finish().map_err(|error| Error::fatal(format!("deflate failed: {error}")))
 }
 
-fn encode_header(code: u8, size: u64) -> Vec<u8> {
+pub(super) fn encode_header(code: u8, size: u64) -> Vec<u8> {
     let mut header = Vec::new();
     let mut byte = code << 4 | (size & 15) as u8;
     let mut rest = size >> 4;

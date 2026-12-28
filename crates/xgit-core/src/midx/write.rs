@@ -582,6 +582,12 @@ fn build_layer(
         let raw_checksum = crate::oid::Oid::from_hex(hash, checksum_hex.as_bytes())
             .ok_or_else(|| Error::fatal("multi-pack-index checksum is not hex"))?;
         revindex_bytes.extend_from_slice(raw_checksum.as_raw());
+        let mut hasher = hash.hasher();
+        hasher.update(&revindex_bytes);
+        let rev_checksum = hasher
+            .finish()
+            .map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))?;
+        revindex_bytes.extend_from_slice(rev_checksum.as_raw());
     }
     Ok(BuiltLayer { bytes, checksum_hex, pack_order, revindex_bytes })
 }
