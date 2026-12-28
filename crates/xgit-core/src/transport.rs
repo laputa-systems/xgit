@@ -1066,6 +1066,7 @@ impl Transport {
         self.hash
     }
 
+    /// Whether this transport reads a bundle file rather than a server, as upstream `bundle_vtable`.
     pub fn is_bundle(&self) -> bool {
         self.bundle
     }

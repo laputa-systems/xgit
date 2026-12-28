@@ -1060,8 +1060,7 @@ pub fn run(
         }
     } else if let Some(mapped_refs) = &mapped_option {
         if !mapped_refs.is_empty() {
-            if is_bundle {
-                let path = source_path.as_ref().unwrap();
+            if let Some(path) = source_path.as_ref().filter(|_| is_bundle) {
                 let mut sink = |_: &[u8]| -> Result<()> { Ok(()) };
                 let status = crate::bundle::fetch_from_bundle(
                     repository,

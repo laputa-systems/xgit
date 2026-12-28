@@ -413,7 +413,9 @@ pub fn unbundle(
     for extra in extra_index_pack_args {
         arguments.push(OsString::from_vec(extra.clone()));
     }
-    let mut process = ChildProcess::new(environment, arguments);
+    let mut child_environment = environment.clone();
+    child_environment.set("GIT_DIR", repository.git_dir.as_os_str());
+    let mut process = ChildProcess::new(&child_environment, arguments);
     process.directory = Some(directory);
     process.stdin_file = Some(Rc::new(input));
     process.stdout = Stream::Null;
