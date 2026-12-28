@@ -94,6 +94,8 @@ pub struct ChildProcess<'a> {
     pub stderr: Stream,
     /// Whether a signal that ends this process also goes to the child.
     pub clean_on_exit: bool,
+    /// Whether a missing program is reported as an error, as `git-<name>` probing is not.
+    pub silent_exec_failure: bool,
     /// What traces call the purpose of the child, such as `editor`.
     pub class: Option<&'a str>,
     /// The hook that the child runs, for traces.
@@ -114,6 +116,7 @@ impl<'a> ChildProcess<'a> {
             stdout_to_stderr: false,
             stderr: Stream::default(),
             clean_on_exit: false,
+            silent_exec_failure: false,
             class: None,
             hook: None,
         }
@@ -134,12 +137,23 @@ impl<'a> ChildProcess<'a> {
             shell: self.shell,
             arguments: &self.arguments,
         });
+        self.trace_run_command();
         let name = self.arguments.first().map_or_else(Vec::new, |name| name.as_bytes().to_vec());
+        let silent = |error: &io::Error| {
+            self.silent_exec_failure && error.raw_os_error() == Some(libc::ENOENT)
+        };
         let started = self.program().inspect_err(|error| {
-            notices.error(message([&"cannot run " as _, &name as _, &": " as _, &errno_text(error) as _]));
+            if !silent(error) {
+                notices.error(message([&"cannot run " as _, &name as _, &": " as _, &errno_text(error) as _]));
+            }
         });
         let started = started.and_then(|words| {
-            self.spawn(&words).inspect_err(|error| notices.push(self.spawn_failure(&name, error)))
+            trace_argv(b"trace: start_command:", &words);
+            self.spawn(&words).inspect_err(|error| {
+                if !silent(error) {
+                    notices.push(self.spawn_failure(&name, error));
+                }
+            })
         });
         let mut child = match started {
             Ok(child) => child,
@@ -164,6 +178,24 @@ impl<'a> ChildProcess<'a> {
     /// `run_command`. Do not use it with a [`Stream::Pipe`], which nobody would read or write.
     pub fn run(&self, notices: &Notices) -> i32 {
         self.start(notices).map_or(-1, Running::finish)
+    }
+
+    /// Upstream `trace_run_command`: the words before the shell or the path are prepared.
+    fn trace_run_command(&self) {
+        if !crate::trace::TRACE.want() {
+            return;
+        }
+        let mut line = b"trace: run_command:".to_vec();
+        if let Some(directory) = self.directory {
+            line.extend_from_slice(b" cd ");
+            crate::quote::shell_if_needed(directory.as_os_str().as_bytes(), &mut line);
+            line.push(b';');
+        }
+        for argument in &self.arguments {
+            line.push(b' ');
+            crate::quote::shell_if_needed(argument.as_bytes(), &mut line);
+        }
+        crate::trace::TRACE.printf(&line);
     }
 
     /// The words to execute, the first being the path of a file. Upstream `prepare_cmd`.
@@ -271,6 +303,20 @@ fn spawn_registered(command: &mut Command) -> io::Result<Child> {
     let child = command.spawn()?;
     children.push(Pid::from_child(&child));
     Ok(child)
+}
+
+/// Upstream `trace_argv_printf`: `prefix` then the words, quoted as upstream
+/// `sq_quote_argv_pretty` does, written when `GIT_TRACE` names a destination.
+pub fn trace_argv(prefix: &[u8], arguments: &[OsString]) {
+    if !crate::trace::TRACE.want() {
+        return;
+    }
+    let mut line = prefix.to_vec();
+    for argument in arguments {
+        line.push(b' ');
+        crate::quote::shell_if_needed(argument.as_bytes(), &mut line);
+    }
+    crate::trace::TRACE.printf(&line);
 }
 
 fn is_executable(path: &Path) -> bool {
