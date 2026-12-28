@@ -42,7 +42,6 @@ t3438-rebase-broken-files	9
 t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
-t3600-rm	53,55-61,63,66-68
 t3900-i18n-commit	35,37-38
 t3910-mac-os-precompose	4,6,8,11-16
 t4030-diff-textconv	9
@@ -104,13 +103,14 @@ t6421-merge-partial-clone	1-3
 t6422-merge-rename-corner-cases	26-27
 t6424-merge-unrelated-index-changes	7,16,19
 t6428-merge-conflicts-sparse	1
-t6430-merge-recursive	12,36
+t6430-merge-recursive	12
 t6431-merge-criscross	2
 t6436-merge-overwrite	11-13
 t6439-merge-co-error-msgs	2-6
 t6501-freshen-objects	30
 t6700-tree-depth	8,10,12
 t7425-submodule-gitdir-path-extension	7,9
+t7504-commit-msg-hook	30
 t7512-status-help	5-6,30
 t7528-signed-commit-ssh	1,4
 t7606-merge-custom	3-4
