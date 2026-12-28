@@ -267,7 +267,7 @@ fn execute(
         work_tree: repository.work_tree.as_deref(),
         git_dir: Some(repository.git_dir.as_path()),
     };
-    status.pathspec = Pathspec::parse(&parse_options, Magic::NONE, &byte_arguments)?;
+    status.pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &byte_arguments)?;
     if !status.relative_paths || matches!(status.status_format, Format::Porcelain | Format::PorcelainV2) {
         status.prefix = None;
     }

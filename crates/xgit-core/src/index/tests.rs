@@ -629,6 +629,17 @@ fn an_fsmonitor_extension_marks_entries_valid_and_is_rewritten_on_change() {
     let (token, dirty) = parse_fsmonitor_extension(stored).unwrap();
     assert_eq!(token, b"tok");
     assert_eq!(dirty, vec![1]);
+    let dirty_positions = |index: &Index| {
+        parse_fsmonitor_extension(index.extension(FSMONITOR).unwrap()).unwrap().1
+    };
+    assert!(index.set_flag(b"dirty", Flag::FsmonitorValid, true));
+    assert!(dirty_positions(&index).is_empty());
+    assert!(index.set_flag(b"dirty", Flag::AssumeValid, true));
+    assert_eq!(dirty_positions(&index), vec![1]);
+    assert!(index.set_flag(b"dirty", Flag::FsmonitorValid, true));
+    assert!(dirty_positions(&index).is_empty());
+    assert!(index.set_flag(b"dirty", Flag::FsmonitorValid, false));
+    assert_eq!(dirty_positions(&index), vec![1]);
 }
 
 #[test]

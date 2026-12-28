@@ -183,7 +183,7 @@ impl<'a> Worktree<'a> {
     /// Whether the file differs from the entry, as far as its status can tell; the content is
     /// read only when the status cannot be trusted. Upstream `ie_match_stat`.
     pub(super) fn compare(&self, index: &Index, entry: &Entry, meta: &Metadata, trust: Trust) -> Result<Changes> {
-        if entry.skip_worktree || entry.assume_valid && trust == Trust::Marks {
+        if entry.skip_worktree || entry.assume_valid && trust == Trust::Marks || entry.fsmonitor_valid {
             return Ok(Changes::NONE);
         }
         if entry.intent_to_add {

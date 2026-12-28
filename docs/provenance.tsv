@@ -183,7 +183,7 @@ crates/xgit-core/src/path.rs	git	path.c setup.c abspath.c	GPL-2.0-only
 crates/xgit-core/src/pathspec.rs	git	pathspec.c dir.c tree-walk.c	GPL-2.0-only
 crates/xgit-core/src/packidx.rs	git	builtin/show-index.c packfile.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/permissions.rs	git	path.c setup.c	GPL-2.0-only
-crates/xgit-core/src/quote.rs	git	quote.c	GPL-2.0-only
+crates/xgit-core/src/quote.rs	git	alias.c quote.c	GPL-2.0-only
 crates/xgit-core/src/revwalk.rs	git	commit-reach.c commit.c prio-queue.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/fork_point.rs	git	commit.c commit-reach.c	GPL-2.0-only
 crates/xgit-core/src/revwalk/merge_base.rs	git	commit-reach.c	GPL-2.0-only
@@ -688,7 +688,6 @@ crates/xgit-cli/src/commands/remote_https.rs	git	remote-curl.c	GPL-2.0-only
 crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
 crates/xgit-cli/src/commands/shell.rs	git	shell.c	GPL-2.0-only
 crates/xgit-core/src/shell.rs	git	shell.c alias.c	GPL-2.0-only
-crates/xgit-core/src/shell/split.rs	git	alias.c	GPL-2.0-only
 crates/xgit-cli/src/commands/mv.rs	git	builtin/mv.c	GPL-2.0-only
 crates/xgit-core/src/mv.rs	git	builtin/mv.c	GPL-2.0-only
 crates/xgit-core/src/mv/plan.rs	git	builtin/mv.c	GPL-2.0-only

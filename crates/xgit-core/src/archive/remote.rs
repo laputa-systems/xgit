@@ -204,7 +204,7 @@ pub fn write_remote(
         return serve_local(environment, &remote_repository, server_request, sink);
     }
     let program = exec.unwrap_or(b"git-upload-archive").to_vec();
-    let mut connection = connect::connect(environment, config, &url, &program, ProtocolVersion::V0)?;
+    let mut connection = connect::connect(environment, config, &url, &program, ProtocolVersion::V0, 0)?;
     let body = argument_body(&inferred, &arguments);
     let stream_failed;
     {

@@ -20,7 +20,7 @@ use crate::ignore::{Dtype, Excludes};
 use crate::index::{Entry, Index, Stage};
 use crate::odb::{Notices, Odb};
 use crate::oid::{HashKind, Oid};
-use crate::pathspec::{Item as PathspecItem, Magic, Match, Pathspec};
+use crate::pathspec::{AttrLookup, Item as PathspecItem, Magic, Match, Pathspec};
 use crate::repository::Repository;
 use crate::tree::Mode;
 use crate::{Error, Result};
@@ -222,8 +222,8 @@ impl<'a> Dir<'a> {
         false
     }
 
-    fn dir_match(&self, pathspec: &Pathspec, dirname: &[u8]) -> Match {
-        pathspec.match_leading_pathspec(dirname, 0, None, false)
+    fn dir_match(&self, pathspec: &Pathspec, dirname: &[u8], attrs: Option<AttrLookup<'_>>) -> Result<Match> {
+        pathspec.match_leading_pathspec_with_attrs(dirname, 0, None, false, attrs)
     }
 
     fn only_directories(&self, pathspec: Option<&Pathspec>, path: &[u8]) -> bool {
@@ -243,10 +243,19 @@ impl<'a> Dir<'a> {
     /// Upstream `fill_directory`: walks from the pathspec's common prefix and returns that
     /// prefix's length.
     pub fn fill_directory(&mut self, pathspec: &Pathspec) -> Result<usize> {
+        self.fill_directory_with_attrs(pathspec, None)
+    }
+
+    /// Like [`Self::fill_directory`], testing `:(attr:...)` pathspec conditions against `attrs`.
+    pub fn fill_directory_with_attrs(
+        &mut self,
+        pathspec: &Pathspec,
+        attrs: Option<AttrLookup<'_>>,
+    ) -> Result<usize> {
         let prefix = pathspec.common_prefix();
         let prefix_len = prefix.map_or(0, <[u8]>::len);
         let path = prefix.unwrap_or(&[]).to_vec();
-        self.read_directory(&path, prefix_len, Some(pathspec))?;
+        self.read_directory(&path, prefix_len, Some(pathspec), attrs)?;
         Ok(prefix_len)
     }
 
@@ -256,13 +265,14 @@ impl<'a> Dir<'a> {
         path: &[u8],
         len: usize,
         pathspec: Option<&Pathspec>,
+        attrs: Option<AttrLookup<'_>>,
     ) -> Result<usize> {
         let path = &path[..len];
         if self.has_symlink_leading_path(path) {
             return Ok(self.entries.len());
         }
-        if len == 0 || self.treat_leading_path(path, pathspec)? {
-            self.read_directory_recursive(path, len, false, false, pathspec)?;
+        if len == 0 || self.treat_leading_path(path, pathspec, attrs)? {
+            self.read_directory_recursive(path, len, false, false, pathspec, attrs)?;
         }
         self.entries.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(self.entries.len())
@@ -275,6 +285,7 @@ impl<'a> Dir<'a> {
         check_only: bool,
         stop_at_first_file: bool,
         pathspec: Option<&Pathspec>,
+        attrs: Option<AttrLookup<'_>>,
     ) -> Result<PathTreatment> {
         let mut dir_state = PathTreatment::None;
         let base_path = base[..baselen].to_vec();
@@ -305,18 +316,26 @@ impl<'a> Dir<'a> {
                 _ => Dtype::Unknown,
             };
             let (mut state, path) =
-                self.treat_path(&name, raw_dtype, &base_path, baselen, pathspec)?;
+                self.treat_path(&name, raw_dtype, &base_path, baselen, pathspec, attrs)?;
             if state > dir_state {
                 dir_state = state;
             }
             if state == PathTreatment::Recurse {
-                let subdir_state =
-                    self.read_directory_recursive(&path, path.len(), check_only, stop_at_first_file, pathspec)?;
+                let subdir_state = self.read_directory_recursive(
+                    &path,
+                    path.len(),
+                    check_only,
+                    stop_at_first_file,
+                    pathspec,
+                    attrs,
+                )?;
                 if subdir_state > dir_state {
                     dir_state = subdir_state;
                 }
                 if let Some(pathspec) = pathspec
-                    && !pathspec.match_pathspec(&path, 0, None, false).is_matched()
+                    && !pathspec
+                        .match_pathspec_with_attrs(&path, 0, None, false, attrs)?
+                        .is_matched()
                 {
                     state = PathTreatment::None;
                 }
@@ -392,7 +411,12 @@ fn ps_prefix_equal(item: &PathspecItem, left: &[u8], right: &[u8], count: usize)
 impl<'a> Dir<'a> {
     /// Upstream `treat_leading_path`: checks each directory component of a common prefix and
     /// says whether the traversal may start recursively below it.
-    fn treat_leading_path(&mut self, path: &[u8], pathspec: Option<&Pathspec>) -> Result<bool> {
+    fn treat_leading_path(
+        &mut self,
+        path: &[u8],
+        pathspec: Option<&Pathspec>,
+        attrs: Option<AttrLookup<'_>>,
+    ) -> Result<bool> {
         let mut len = path.len();
         while len > 0 && path[len - 1] == b'/' {
             len -= 1;
@@ -418,7 +442,14 @@ impl<'a> Dir<'a> {
             }
             let subdir_start = prevlen.min(baselen);
             let subdir = path[subdir_start..baselen].to_vec();
-            let (tstate, tpath) = self.treat_path(&subdir, Dtype::Dir, &path[..prevlen.min(len)], prevlen.min(len), pathspec)?;
+            let (tstate, tpath) = self.treat_path(
+                &subdir,
+                Dtype::Dir,
+                &path[..prevlen.min(len)],
+                prevlen.min(len),
+                pathspec,
+                attrs,
+            )?;
             state = tstate;
             current = tpath;
             if state != PathTreatment::Recurse {
@@ -440,6 +471,7 @@ impl<'a> Dir<'a> {
         base: &[u8],
         baselen: usize,
         pathspec: Option<&Pathspec>,
+        attrs: Option<AttrLookup<'_>>,
     ) -> Result<(PathTreatment, Vec<u8>)> {
         let mut path = base[..baselen].to_vec();
         if name == b"." || name == b".." || fspathcmp(name, b".git", self.ignore_case) {
@@ -473,12 +505,14 @@ impl<'a> Dir<'a> {
         match dtype {
             Dtype::Dir => {
                 path.push(b'/');
-                let state = self.treat_directory(&path, excluded, pathspec)?;
+                let state = self.treat_directory(&path, excluded, pathspec, attrs)?;
                 Ok((state, path))
             }
             Dtype::File | Dtype::Symlink => {
                 if let Some(pathspec) = pathspec
-                    && !pathspec.match_pathspec(&path, 0, None, false).is_matched()
+                    && !pathspec
+                        .match_pathspec_with_attrs(&path, 0, None, false, attrs)?
+                        .is_matched()
                 {
                     return Ok((PathTreatment::None, path));
                 }
@@ -498,6 +532,7 @@ impl<'a> Dir<'a> {
         dirname: &[u8],
         excluded: bool,
         pathspec: Option<&Pathspec>,
+        attrs: Option<AttrLookup<'_>>,
     ) -> Result<PathTreatment> {
         let status = self.directory_exists_in_index(&dirname[..dirname.len() - 1]);
         if status == ExistStatus::Directory {
@@ -510,7 +545,7 @@ impl<'a> Dir<'a> {
         if let Some(pathspec) = pathspec
             && !excluded
         {
-            matches_how = self.dir_match(pathspec, dirname);
+            matches_how = self.dir_match(pathspec, dirname, attrs)?;
             if !matches_how.is_matched() {
                 return Ok(PathTreatment::None);
             }
@@ -527,7 +562,7 @@ impl<'a> Dir<'a> {
                 if let Some(pathspec) = pathspec
                     && !matches_how.is_matched()
                 {
-                    matches_how = self.dir_match(pathspec, dirname);
+                    matches_how = self.dir_match(pathspec, dirname, attrs)?;
                     if !matches_how.is_matched() {
                         return Ok(PathTreatment::None);
                     }
@@ -561,8 +596,14 @@ impl<'a> Dir<'a> {
         }
         let check_only = self.flags.contains(Flags::HIDE_EMPTY_DIRECTORIES);
         let stop_early = check_only && excluded;
-        let mut state =
-            self.read_directory_recursive(dirname, dirname.len(), check_only, stop_early, pathspec)?;
+        let mut state = self.read_directory_recursive(
+            dirname,
+            dirname.len(),
+            check_only,
+            stop_early,
+            pathspec,
+            attrs,
+        )?;
         if state == PathTreatment::None && !self.flags.contains(Flags::HIDE_EMPTY_DIRECTORIES) {
             state = if excluded {
                 PathTreatment::Excluded

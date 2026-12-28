@@ -31,6 +31,7 @@ use crate::oid::HashKind;
 use crate::refs::Refs;
 use crate::remote::FetchRef;
 use crate::repository::Repository;
+use crate::sparse::{self, PatternList, SparseSettings};
 use crate::transport::{LsRefsOptions, Transport};
 use crate::{Error, Result};
 
@@ -220,6 +221,41 @@ fn config_keys_for_clone(configs: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
     parsed
 }
 
+/// Upstream `git_sparse_checkout_init`: runs `sparse-checkout set` with no patterns before the
+/// first checkout, so only files at the root are checked out.
+fn sparse_checkout_init(repository: &mut Repository, environment: &Environment, odb: &Odb) -> Result<()> {
+    let Some(work_tree) = repository.work_tree.clone() else {
+        return Err(Error::fatal("this operation must be run in a work tree"));
+    };
+    let notices = odb.notices();
+    let mut settings = SparseSettings::from_config(repository, environment)?;
+    let had_worktree_config = repository.format.worktree_config;
+    let record_mode = !settings.apply_sparse_checkout;
+    sparse::update_modes(repository, environment, notices, None, None, &mut settings)?;
+    if record_mode && !had_worktree_config {
+        repository.format.worktree_config = true;
+    }
+    let patterns = if settings.core_sparse_checkout_cone {
+        PatternList::new(true)
+    } else {
+        let mut patterns = PatternList::new(false);
+        patterns.add_plain_line(b"/*", notices);
+        patterns.add_plain_line(b"!/*/", notices);
+        patterns
+    };
+    let index_path = crate::index::Index::path(repository, environment, &work_tree);
+    sparse::write_patterns_and_update(
+        repository,
+        environment,
+        odb,
+        &index_path,
+        OsStr::new(""),
+        &patterns,
+        settings,
+    )?;
+    Ok(())
+}
+
 struct Early {
     options: Options,
     repo_name: Vec<u8>,
@@ -324,9 +360,6 @@ pub fn run(
     }
     if options.dissociate {
         return Err(Error::unsupported("--dissociate"));
-    }
-    if options.sparse {
-        return Err(Error::unsupported("--sparse"));
     }
     if options.revision.is_some() && options.branch.is_some() {
         return Err(Error::fatal("options '--revision' and '--branch' cannot be used together"));
@@ -665,6 +698,7 @@ pub fn run(
         Some(&options.upload_pack),
         server_options,
     )?;
+    transport.set_family(options.family);
     let advertisement = transport.get_remote_refs(&LsRefsOptions { ref_prefixes: prefixes })?;
     let remote_bundles = if options.bundle_uri.is_none() {
         transport.get_remote_bundle_uri()
@@ -1024,6 +1058,7 @@ pub fn run(
             let filter_for_fetch = filter.clone().unwrap_or(Filter::None);
             let settings = setup::FetchSettings {
                 upload_pack: &options.upload_pack,
+                family: options.family,
                 verbosity: options.verbosity,
                 progress,
                 include_tag: branch_single,
@@ -1091,12 +1126,14 @@ pub fn run(
     )?;
     setup::unlock_pack(&lockfiles);
 
+    if options.sparse {
+        sparse_checkout_init(&mut repository, environment, &odb)?;
+    }
     setup::reload(&mut repository, environment)?;
     let checkout_options = checkout::CheckoutOptions {
         verbosity: options.verbosity,
         no_checkout,
         recurse_submodules: &[],
-        sparse: false,
     };
     let status = checkout::checkout(environment, &repository, err, &checkout_options)?;
     if status == 0

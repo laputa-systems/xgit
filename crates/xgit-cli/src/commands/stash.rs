@@ -19,7 +19,8 @@ use xgit_core::index::{
 use xgit_core::lockfile::Lock;
 use xgit_core::odb::Odb;
 use xgit_core::oid::Oid;
-use xgit_core::pathspec::{Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
+use xgit_core::attributes::{Attributes, Sources};
+use xgit_core::pathspec::{AttrLookup, Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::quote;
 use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
@@ -311,7 +312,7 @@ fn parse_pathspec(
         git_dir: Some(&repository.git_dir),
     };
     let items: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
-    Pathspec::parse(&parse_options, Magic::NONE, &items)
+    Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &items)
 }
 
 fn parse_pathspec_file(
@@ -642,17 +643,23 @@ impl create::PatchSelect for PatchSelector<'_> {
 }
 
 fn report_unmatched_pathspec(
+    repository: &Repository,
     odb: &Odb,
+    attributes: &Attributes,
     index: &Index,
     pathspec: &Pathspec,
-) -> bool {
+) -> Result<bool> {
     if pathspec.items.is_empty() {
-        return false;
+        return Ok(false);
     }
+    let attrs = Some(AttrLookup {
+        attributes,
+        sources: Sources { repository: Some(repository), odb: Some(odb), index: Some(index) },
+    });
     let mut seen = vec![Match::NONE; pathspec.items.len()];
     for entry in index.entries() {
         let is_dir = entry.mode == Mode::DIRECTORY || entry.mode == Mode::GITLINK;
-        pathspec.match_pathspec(&entry.path, 0, Some(&mut seen), is_dir);
+        pathspec.match_pathspec_with_attrs(&entry.path, 0, Some(&mut seen), is_dir, attrs)?;
     }
     let mut failed_any = false;
     for (at, item) in pathspec.items.iter().enumerate() {
@@ -668,7 +675,7 @@ fn report_unmatched_pathspec(
     if failed_any {
         odb.notices().push(xgit_core::odb::Notice::Plain(b"Did you forget to 'git add'?".to_vec()));
     }
-    failed_any
+    Ok(failed_any)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -686,7 +693,13 @@ fn do_push_with_pathspec(
     let index_path = Index::path(repository, &environment, original_directory);
     if !options.include_untracked.is_some() && !pathspec.items.is_empty() {
         let index = Index::read_with_sparsity(repository, &environment, odb, &index_path, FullIndex::NotRequired)?;
-        if report_unmatched_pathspec(odb, &index, pathspec) {
+        let attributes = Attributes::load(
+            &environment,
+            &repository.config,
+            repository.work_tree.as_deref(),
+            Some(repository.common_dir.as_path()),
+        )?;
+        if report_unmatched_pathspec(repository, odb, &attributes, &index, pathspec)? {
             return Ok(1);
         }
     }
@@ -898,26 +911,48 @@ fn apply_tree_to_paths(
     )?;
     policy.prepare(&mut index)?;
     let settings = IndexSettings::from_config(&repository.config)?;
-    let selected = |path: &[u8]| -> bool {
-        pathspec.items.is_empty()
-            || pathspec.match_pathspec(path, 0, None, false).is_matched()
+    let attributes = Attributes::load(
+        &environment,
+        &repository.config,
+        repository.work_tree.as_deref(),
+        Some(repository.common_dir.as_path()),
+    )?;
+    let candidates: std::collections::BTreeSet<Vec<u8>> = {
+        let attrs = Some(AttrLookup {
+            attributes: &attributes,
+            sources: Sources {
+                repository: Some(repository),
+                odb: Some(odb),
+                index: Some(&index),
+            },
+        });
+        let selected = |path: &[u8]| -> Result<bool> {
+            if pathspec.items.is_empty() {
+                return Ok(true);
+            }
+            Ok(pathspec
+                .match_pathspec_with_attrs(path, 0, None, false, attrs)?
+                .is_matched())
+        };
+        let mut candidates: std::collections::BTreeSet<Vec<u8>> =
+            std::collections::BTreeSet::new();
+        for path in entries.keys() {
+            if selected(path)? {
+                candidates.insert(path.clone());
+            }
+        }
+        for entry in index.entries() {
+            if selected(&entry.path)? {
+                candidates.insert(entry.path.clone());
+            }
+        }
+        for path in extra.keys() {
+            if selected(path)? {
+                candidates.insert(path.clone());
+            }
+        }
+        candidates
     };
-    let mut candidates: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
-    for path in entries.keys() {
-        if selected(path) {
-            candidates.insert(path.clone());
-        }
-    }
-    for entry in index.entries() {
-        if selected(&entry.path) {
-            candidates.insert(entry.path.clone());
-        }
-    }
-    for path in extra.keys() {
-        if selected(path) {
-            candidates.insert(path.clone());
-        }
-    }
     let root = repository
         .work_tree
         .as_deref()

@@ -302,6 +302,7 @@ pub fn partial_clone_register(
 
 pub struct FetchSettings<'a> {
     pub upload_pack: &'a [u8],
+    pub family: crate::connect::Family,
     pub verbosity: i32,
     pub progress: bool,
     pub include_tag: bool,
@@ -354,6 +355,7 @@ pub fn fetch_mapped_refs(
         }
         let mut args = fetch_pack::Args {
             uploadpack: settings.upload_pack.to_vec(),
+            family: settings.family,
             ..fetch_pack::Args::default()
         };
         args.quiet = settings.verbosity < 0;

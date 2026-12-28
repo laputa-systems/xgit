@@ -12,7 +12,6 @@ t0410-partial-clone	11,13-17,34,41
 t0411-clone-from-partial	5-7
 t0611-reftable-httpd	1
 t1006-cat-file	356-375,400,411,413,415
-t1013-read-tree-submodule	1-7,10-13,15,19-27,30-36,38-40
 t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
 t1050-large	4-12,15,18-19,25
@@ -82,7 +81,6 @@ t5541-http-push-smart	41
 t5545-push-options	4
 t5547-push-quarantine	7-8
 t5551-http-fetch-smart	37-38,44-46,48-50,56-57
-t5601-clone	6,21,50-54,57-66,110-111,113-117,119,121-123
 t5604-clone-reference	27-29,31,33,35
 t5605-clone-local	9-11,13-14,21,23
 t5607-clone-bundle	3,5-6,8,12-13,17
@@ -100,7 +98,6 @@ t6050-replace	37
 t6111-rev-list-treesame	5-6,15
 t6115-rev-list-du	1,11
 t6120-describe	95
-t6135-pathspec-with-attrs	3,7-20,22,30-37
 t6200-fmt-merge-msg	3-4,8-13,35-37
 t6300-for-each-ref	421,424
 t6401-merge-criss-cross	2-4
@@ -122,7 +119,6 @@ t6501-freshen-objects	30
 t6700-tree-depth	8,10,12
 t7425-submodule-gitdir-path-extension	7,9
 t7512-status-help	5-6,30
-t7519-status-fsmonitor	1-2,6,8-10,12-13,29-34,36
 t7528-signed-commit-ssh	1,4
 t7606-merge-custom	3-4
 t7700-repack	2-3,15,22,26,32,35

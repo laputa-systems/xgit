@@ -22,7 +22,6 @@ pub struct CheckoutOptions<'a> {
     pub verbosity: i32,
     pub no_checkout: bool,
     pub recurse_submodules: &'a [Vec<u8>],
-    pub sparse: bool,
 }
 
 pub fn checkout(
@@ -33,9 +32,6 @@ pub fn checkout(
 ) -> Result<u8> {
     if options.no_checkout {
         return Ok(0);
-    }
-    if options.sparse {
-        return Err(Error::unsupported("--sparse"));
     }
     let refs = Refs::open(repository)?;
     let resolution = refs.resolve(b"HEAD")?;
@@ -93,6 +89,7 @@ pub fn checkout(
         &unpack_options,
         &settings,
     );
+    let _ = odb.notices().write_to(&mut *err);
     if let Err(error) = unpacked {
         return match error {
             Error::Status(_) => Err(Error::fatal("unable to checkout working tree")),
@@ -101,6 +98,7 @@ pub fn checkout(
     }
     let worktree = Worktree::open(repository, environment, &odb)?;
     index.write(lock, &policy, &worktree, odb.notices(), || Error::fatal("unable to write new index file"))?;
+    let _ = odb.notices().write_to(&mut *err);
     if options
         .recurse_submodules
         .iter()

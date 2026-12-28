@@ -138,6 +138,7 @@ impl Link {
         url: &[u8],
         program: &[u8],
         version: ProtocolVersion,
+        flags: u8,
     ) -> Result<Self> {
         if let Some(scheme) = crate::transport::http_scheme(url) {
             connect::check_transport_allowed(environment, config, scheme)?;
@@ -160,7 +161,7 @@ impl Link {
             helper.write_line(b"stateless-rpc git-upload-pack")?;
             return Ok(Self::Http(Box::new(helper)));
         }
-        match connect::connect(environment, config, url, program, version)? {
+        match connect::connect(environment, config, url, program, version, flags)? {
             Connection::Local(service) => {
                 let server_version = server_version(&service.environment);
                 let server = LocalServer::new(service.repository, service.environment, server_version)?;

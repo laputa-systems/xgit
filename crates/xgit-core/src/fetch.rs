@@ -120,13 +120,7 @@ pub struct Args {
     pub stdin_refspecs: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Family {
-    #[default]
-    Auto,
-    Ipv4,
-    Ipv6,
-}
+pub use crate::connect::Family;
 
 impl Default for Args {
     fn default() -> Self {
@@ -914,12 +908,15 @@ fn prepare_transport(
     } else {
         Some(args.server_options.clone())
     };
-    Transport::get(environment, config, &base, args.upload_pack.as_deref(), server_options)
+    let mut transport = Transport::get(environment, config, &base, args.upload_pack.as_deref(), server_options)?;
+    transport.set_family(args.family);
+    Ok(transport)
 }
 
 #[derive(Clone)]
 struct TransferOptions {
     uploadpack: Vec<u8>,
+    family: Family,
     ref_prefixes: Vec<Vec<u8>>,
     include_tag: bool,
     from_promisor: bool,
@@ -2395,6 +2392,7 @@ fn do_fetch(
         .unwrap_or_else(|| b"git-upload-pack".to_vec());
     let transfer = TransferOptions {
         uploadpack,
+        family: fx.args.family,
         ref_prefixes: ref_prefixes.clone(),
         include_tag: tags == TagSetting::Default && autotags,
         from_promisor: *filter != Filter::None,
@@ -2965,7 +2963,7 @@ fn transfer_refs(
         });
         sought_index.push(index);
     }
-    let mut args = fetch_pack::Args { uploadpack: options.uploadpack.clone(), ..fetch_pack::Args::default() };
+    let mut args = fetch_pack::Args { uploadpack: options.uploadpack.clone(), family: options.family, ..fetch_pack::Args::default() };
     args.quiet = options.quiet;
     args.lock_pack = true;
     args.pack_lockfiles = true;

@@ -331,7 +331,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
     let directory = context.directory()?.to_owned();
     let index_path = Index::path(&repository, &context.environment, &directory);
-    let index = Index::read(&index_path, repository.format.hash, odb.notices())?;
+    let index = Index::read_with_sparsity(
+        &repository,
+        &context.environment,
+        &odb,
+        &index_path,
+        xgit_core::index::FullIndex::NotRequired,
+    )?;
     let quote_path = repository.config.flag("core.quotepath")?.unwrap_or(true);
     let ellipsis = context
         .environment
