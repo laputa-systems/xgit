@@ -26,7 +26,7 @@ pub use config::Listing;
 pub use lists::{
     CommandNames, is_builtin, is_git_command, list_all_main_cmds, list_all_other_cmds,
     list_cmds_by_category, list_cmds_by_config, load_command_list, parseopt_commands,
-    deprecated_commands,
+    deprecated_commands, builtin_commands,
 };
 #[doc(inline)]
 pub use unknown::{Unknown, unknown_command};
@@ -454,6 +454,12 @@ mod tests {
         } else {
             assert_eq!(deprecated, ["pack-redundant", "whatchanged"]);
         }
+        let builtins: Vec<String> = builtin_commands().into_iter().map(text).collect();
+        assert_eq!(builtins.len(), if crate::BREAKING_CHANGES { 147 } else { 149 });
+        assert!(builtins.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(builtins.contains(&"help".to_owned()));
+        assert!(builtins.contains(&"pickaxe".to_owned()));
+        assert_eq!(builtins.contains(&"pack-redundant".to_owned()), !crate::BREAKING_CHANGES);
         let parseopt: Vec<String> = parseopt_commands().into_iter().map(text).collect();
         assert!(parseopt.contains(&"add".to_owned()));
         assert!(!parseopt.contains(&"diff".to_owned()));

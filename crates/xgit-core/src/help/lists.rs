@@ -32,8 +32,8 @@ fn builtin_names() -> impl Iterator<Item = &'static str> {
     BUILTINS.iter().copied().chain(deprecated.copied())
 }
 
-/// Every builtin upstream compiles into the profile, in the table order of `git.c`.
-fn builtin_commands() -> Vec<Vec<u8>> {
+/// Every builtin upstream compiles into the profile, sorted.
+pub fn builtin_commands() -> Vec<Vec<u8>> {
     let mut names: Vec<Vec<u8>> = builtin_names().map(|name| name.as_bytes().to_vec()).collect();
     names.sort();
     names
