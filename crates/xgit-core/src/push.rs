@@ -745,7 +745,7 @@ fn push_single(
         }
     }
     let urls = remote::push_url_of_remote(&remote).to_vec();
-    let tracking_remote = tracking_remote_for(state, &remote);
+    let tracking_remote = remote::remote_for_push_tracking(&remote, state.configured_remotes()).clone();
     let mut errors = 0usize;
     for url in &urls {
         let region = Region::new("push", "transport_push", Some(RepositoryId::of(repository)));
@@ -1021,32 +1021,6 @@ fn setup_default_push_refspecs(
     spec.extend_from_slice(&dst);
     rs.append(&spec)?;
     Ok(())
-}
-
-fn tracking_remote_for(state: &State, remote: &Remote) -> Remote {
-    if remote.origin != RemoteOrigin::Unset {
-        return remote.clone();
-    }
-    let urls = remote::push_url_of_remote(remote);
-    if urls.len() != 1 {
-        return remote.clone();
-    }
-    let check_url = &urls[0];
-    let mut found: Option<&Remote> = None;
-    for candidate in state.configured_remotes() {
-        if candidate.name == remote.name || candidate.origin == RemoteOrigin::Unset {
-            continue;
-        }
-        let push_urls = remote::push_url_of_remote(candidate);
-        if !push_urls.iter().any(|url| url == check_url) {
-            continue;
-        }
-        if found.is_some() {
-            return remote.clone();
-        }
-        found = Some(candidate);
-    }
-    found.cloned().unwrap_or_else(|| remote.clone())
 }
 
 const ADVICE_PULL_BEFORE_PUSH: &[u8] = b"Updates were rejected because the tip of your current branch is behind\nits remote counterpart. If you want to integrate the remote changes,\nuse 'git pull' before pushing again.\nSee the 'Note about fast-forwards' in 'git push --help' for details.";
