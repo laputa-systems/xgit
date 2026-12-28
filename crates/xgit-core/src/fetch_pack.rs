@@ -349,6 +349,42 @@ pub fn run_sought(
     err: &mut dyn Write,
 ) -> Result<u8> {
     let config: &Config = &repository.config;
+    let mut held_session = crate::transport::take_http_session(dest);
+    if let Some(session) = &held_session {
+        if session.dumb {
+            if args.depth > 0 || args.deepen_since.is_some() {
+                return Err(Error::fatal("dumb http transport does not support shallow capabilities"));
+            }
+            let targets: Vec<Oid> = sought
+                .iter()
+                .filter(|entry| !entry.oid.is_null())
+                .map(|entry| entry.oid)
+                .collect();
+            let verbosity = if args.verbose {
+                3
+            } else if args.quiet {
+                0
+            } else {
+                1
+            };
+            crate::http::dumb_fetch(
+                environment,
+                config,
+                repository,
+                directory,
+                dest,
+                verbosity,
+                !args.no_progress,
+                &targets,
+            )?;
+            for entry in sought.iter_mut() {
+                if entry.status == MatchStatus::NotMatched {
+                    entry.status = MatchStatus::Matched;
+                }
+            }
+            return Ok(0);
+        }
+    }
     let (refs, odb) = (|| -> Result<_> {
         let refs = Box::new(Refs::open(repository)?);
         let odb = Box::new(Odb::open(repository, environment, directory, &refs)?);
@@ -360,7 +396,7 @@ pub fn run_sought(
         let mut resume = None;
         let link = if args.stateless_rpc {
             link::Link::stdio()
-        } else if let Some(session) = crate::transport::take_http_session(dest) {
+        } else if let Some(session) = held_session.take() {
             effective_args.stateless_rpc = true;
             let (link, handoff) = link::Link::resume_http(session)?;
             resume = handoff;

@@ -251,6 +251,7 @@ pub(crate) struct HttpSession {
     pub(crate) url: Vec<u8>,
     pub(crate) helper: RemoteHelper,
     pub(crate) streaming: Option<HttpStreaming>,
+    pub(crate) dumb: bool,
 }
 
 thread_local! {
@@ -1149,6 +1150,7 @@ impl Transport {
                         caps_lines,
                         advertisement: advertisement.clone(),
                     }),
+                    dumb: false,
                 }));
                 return Ok(advertisement);
             }
@@ -1161,6 +1163,7 @@ impl Transport {
         }
         helper.write_line(b"list")?;
         let mut hash = HashKind::Sha1;
+        let mut dumb = false;
         let mut refs: Vec<RemoteRef> = Vec::new();
         loop {
             let Some(line) = helper.read_line()? else {
@@ -1168,6 +1171,10 @@ impl Transport {
             };
             if line.is_empty() {
                 break;
+            }
+            if line == b":dumb" {
+                dumb = true;
+                continue;
             }
             if let Some(value) = line.strip_prefix(b":object-format ") {
                 let Some(kind) = HashKind::from_name(value) else {
@@ -1220,6 +1227,7 @@ impl Transport {
             url: self.url.clone(),
             helper,
             streaming: None,
+            dumb,
         }));
         Ok(advertisement)
     }

@@ -684,6 +684,7 @@ crates/xgit-core/src/http/cookies.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/remote.rs	git	remote-curl.c	GPL-2.0-only
 crates/xgit-core/src/http/trace.rs	git	http.c	GPL-2.0-only
 crates/xgit-core/src/http/url.rs	git	http.c	GPL-2.0-only
+crates/xgit-core/src/http/walker.rs	git	http-walker.c walker.c remote-curl.c	GPL-2.0-only
 crates/xgit-cli/src/commands/remote_http.rs	git	remote-curl.c	GPL-2.0-only
 crates/xgit-cli/src/commands/remote_https.rs	git	remote-curl.c	GPL-2.0-only
 crates/xgit-core/src/http.rs	original	-	GPL-2.0-only
