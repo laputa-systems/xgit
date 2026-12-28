@@ -289,20 +289,17 @@ fn finish_parse(
                 .collect();
             index.entries = entries;
             index.split = Some(Split { base_oid: Some(link.base_oid), base: base_snapshot, ordered: false });
-            record_order(&index.entries)?;
         }
         Some(_) => {
             if index.entries.iter().any(|entry| entry.path.is_empty()) {
                 return Err(corrupt());
             }
             index.split = Some(Split { base_oid: None, base: Vec::new(), ordered: false });
-            record_order(&index.entries)?;
         }
         None => {
             if index.entries.iter().any(|entry| entry.path.is_empty()) {
                 return Err(corrupt());
             }
-            record_order(&index.entries)?;
         }
     }
     if let Some((token, dirty)) = fsmonitor {
@@ -351,11 +348,14 @@ fn merge_sorted(base: Vec<Entry>, additions: &[Entry]) -> Vec<Entry> {
     out
 }
 
-fn record_order(entries: &[Entry]) -> Result<()> {
-    for pair in entries.windows(2) {
-        check_order(&pair[0], &pair[1])?;
+impl Index {
+    /// Upstream `check_ce_order`: only `fsck` asks for this check.
+    pub fn verify_order(&self) -> Result<()> {
+        for pair in self.entries.windows(2) {
+            check_order(&pair[0], &pair[1])?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The token and dirty entries of the `FSMN` extension. Upstream
