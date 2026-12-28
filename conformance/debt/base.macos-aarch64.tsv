@@ -3,7 +3,6 @@
 # script	failing
 t0001-init	44-47
 t0002-gitfile	14
-t0012-help	161
 t0020-crlf	27
 t0090-cache-tree	22
 t0210-trace2-normal	14
