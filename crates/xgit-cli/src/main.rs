@@ -21,7 +21,7 @@ use xgit_core::help;
 use xgit_core::interrupt::remove_temporaries;
 use xgit_core::odb::Notices;
 use xgit_core::quote;
-use xgit_core::run_command::{ChildProcess, kill_children};
+use xgit_core::run_command::{ChildProcess, kill_children, trace_argv};
 use xgit_core::{Error, Result, trace2};
 
 use crate::commands::{COMMANDS, Setup, UPSTREAM, setup};
@@ -162,8 +162,12 @@ fn run(context: &mut Context<'_>, words: &[OsString]) -> Result<u8> {
             return run(context, words);
         }
     }
-    let Some(rest) = global_options(context, words)? else { return Ok(0) };
+    let options = global_options(context, words)?;
+    if options.exited {
+        return Ok(0);
+    }
     setup_path(context)?;
+    let rest = options.rest;
     let Some((command, arguments)) = rest.split_first() else {
         context.write(&help::common_help())?;
         return Ok(1);
@@ -219,43 +223,75 @@ fn run_builtin(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString], 
 }
 
 fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<u8> {
-    if name != "help" && arguments.first().is_some_and(|word| word == "--help") {
-        return dispatch(context, OsStr::new("help"), &["--exclude-guides".into(), name.to_owned()]);
-    }
     let mut words = Vec::with_capacity(arguments.len() + 1);
     words.push(name.to_os_string());
     words.extend_from_slice(arguments);
+    let mut display = name.to_os_string();
     let mut expanded: Vec<Vec<u8>> = Vec::new();
+    let mut done_alias = false;
     let mut helped = false;
     loop {
         let command = words[0].clone();
         let arguments = words[1..].to_vec();
-        let deprecated = help::deprecated_commands().iter().any(|builtin| builtin == command.as_bytes());
-        if deprecated && expand_alias(context, &mut words, &mut expanded)? {
-            continue;
-        }
-        if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| command == *candidate) {
-            return run_builtin(context, &command, &arguments, *run);
-        }
-        if matches!(arguments.as_slice(), [word] if word == "-h") {
-            if let Some(usage) = help::unimplemented_usage(command.as_bytes()) {
-                return Err(Error::Usage { text: usage.to_vec(), requested: true });
+        /*
+         * Deprecated commands may be overridden before their builtin runs, the one case where
+         * the alias is tried before the builtin.
+         */
+        if is_deprecated(&command) {
+            match handle_alias(context, &mut words, &mut expanded)? {
+                AliasOutcome::Expanded => {
+                    done_alias = true;
+                    continue;
+                }
+                AliasOutcome::Ran(status) => return Ok(status),
+                AliasOutcome::None => {}
             }
-            if command == "pickaxe" {
-                // Upstream's undocumented alias of blame, whose usage `-h` prints.
-                if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| *candidate == "blame") {
-                    return run_builtin(context, &command, &arguments, *run);
+        }
+        if !done_alias {
+            if command != "help" && arguments.first().is_some_and(|word| word == "--help") {
+                return dispatch(context, OsStr::new("help"), &["--exclude-guides".into(), command]);
+            }
+            if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| command == *candidate) {
+                return run_builtin(context, &command, &arguments, *run);
+            }
+            if matches!(arguments.as_slice(), [word] if word == "-h") {
+                if let Some(usage) = help::unimplemented_usage(command.as_bytes()) {
+                    return Err(Error::Usage { text: usage.to_vec(), requested: true });
+                }
+                if command == "pickaxe" {
+                    // Upstream's undocumented alias of blame, whose usage `-h` prints.
+                    if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| *candidate == "blame") {
+                        return run_builtin(context, &command, &arguments, *run);
+                    }
                 }
             }
-        }
-        if UPSTREAM.lines().any(|candidate| command == candidate) {
-            return Err(Error::Unsupported(message([&"command " as _, &command.as_bytes() as _])));
+            if UPSTREAM.lines().any(|candidate| command == candidate) {
+                return Err(Error::Unsupported(message([&"command " as _, &command.as_bytes() as _])));
+            }
+        } else if help::is_builtin(command.as_bytes()) {
+            return run_git_child(context, &command, &words);
         }
         if let Some(status) = run_dashed(context, &command, &arguments)? {
             return Ok(status);
         }
-        if expand_alias(context, &mut words, &mut expanded)? {
-            continue;
+        match handle_alias(context, &mut words, &mut expanded)? {
+            AliasOutcome::Expanded => {
+                done_alias = true;
+                continue;
+            }
+            AliasOutcome::Ran(status) => return Ok(status),
+            AliasOutcome::None => {}
+        }
+        if done_alias {
+            let text = message([
+                &"expansion of alias '" as _,
+                &display.as_os_str().as_bytes() as _,
+                &"' failed; '" as _,
+                &command.as_bytes() as _,
+                &"' is not a git command\n" as _,
+            ]);
+            let _ = io::stderr().lock().write_all(&text);
+            return Ok(1);
         }
         if !helped {
             helped = true;
@@ -274,6 +310,7 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
                 }
                 help::Unknown::Assumed { stderr, command: assumed } => {
                     let _ = io::stderr().lock().write_all(&stderr);
+                    display = OsString::from_vec(assumed.clone());
                     words[0] = OsString::from_vec(assumed);
                     continue;
                 }
@@ -289,35 +326,57 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
     }
 }
 
-/// Upstream `handle_alias`: replaces the command with the alias words, keeping the arguments
-/// the user gave. Shell aliases and aliases with global options are refused.
-fn expand_alias(context: &mut Context<'_>, words: &mut Vec<OsString>, expanded: &mut Vec<Vec<u8>>) -> Result<bool> {
+fn is_deprecated(command: &OsStr) -> bool {
+    help::deprecated_commands().iter().any(|builtin| builtin.as_slice() == command.as_bytes())
+}
+
+enum AliasOutcome {
+    None,
+    Expanded,
+    Ran(u8),
+}
+
+/// Upstream `handle_alias`: runs a shell alias, or replaces the command with the alias words.
+fn handle_alias(context: &mut Context<'_>, words: &mut Vec<OsString>, expanded: &mut Vec<Vec<u8>>) -> Result<AliasOutcome> {
     let name = words[0].as_bytes().to_vec();
     let directory = context.directory()?.to_owned();
     let config = Config::load_early(&context.environment, &directory)?;
-    let Some(alias) = help::alias_lookup(&config, &name)? else { return Ok(false) };
+    let Some(alias) = help::alias_lookup(&config, &name)? else { return Ok(AliasOutcome::None) };
     if words.len() == 2 && words[1] == "-h" {
         let line = message([&"'" as _, &name as _, &"' is aliased to '" as _, &alias as _, &"'\n" as _]);
         let _ = io::stderr().lock().write_all(&line);
     }
-    if alias.starts_with(b"!") {
-        return Err(Error::Unsupported(message([&"shell alias " as _, &name as _])));
+    if let Some(script) = alias.strip_prefix(b"!") {
+        let status = run_shell_alias(context, &name, script, &words[1..])?;
+        return Ok(AliasOutcome::Ran(status));
     }
     let split = quote::split_cmdline(&alias).map_err(|reason| {
         let text = message([&"bad alias." as _, &name as _, &" string: " as _, &reason.as_bytes() as _]);
         Error::fatal(text)
     })?;
-    let Some(first) = split.first() else {
+    let split: Vec<OsString> = split.into_iter().map(OsString::from_vec).collect();
+    let options = global_options(context, &split)?;
+    if options.exited {
+        return Ok(AliasOutcome::Ran(0));
+    }
+    if options.envchanged {
+        let text = message([
+            &"alias '" as _,
+            &name as _,
+            &"' changes environment variables.\n" as _,
+            &"You can use '!git' in the alias to do this" as _,
+        ]);
+        return Err(Error::fatal(text));
+    }
+    let remaining = options.rest.to_vec();
+    let Some(first) = remaining.first() else {
         return Err(Error::fatal(message([&"empty alias for " as _, &name as _])));
     };
-    if first.starts_with(b"-") {
-        return Err(Error::Unsupported(message([&"options in alias " as _, &name as _])));
-    }
-    if *first == name {
+    if first.as_bytes() == name.as_slice() {
         return Err(Error::fatal(message([&"recursive alias: " as _, &name as _])));
     }
-    expanded.push(name);
-    if let Some(seen) = expanded.iter().position(|item| item == first) {
+    expanded.push(name.clone());
+    if let Some(seen) = expanded.iter().position(|item| item.as_slice() == first.as_bytes()) {
         let mut text = message([
             &"alias loop detected: expansion of '" as _,
             &expanded[0] as _,
@@ -334,43 +393,165 @@ fn expand_alias(context: &mut Context<'_>, words: &mut Vec<OsString>, expanded: 
         }
         return Err(Error::fatal(text));
     }
+    let prefix = message([&"trace: alias expansion: " as _, &name as _, &" =>" as _]);
+    trace_argv(&prefix, &remaining);
+    trace2::alias(&name, &remaining);
     let tail: Vec<OsString> = words[1..].to_vec();
-    *words = split.into_iter().map(OsString::from_vec).collect();
+    *words = remaining;
     words.extend(tail);
-    Ok(true)
+    Ok(AliasOutcome::Expanded)
+}
+
+/// Upstream `handle_alias`'s shell branch: the shell is a child process, with the repository
+/// variables that `setup_git_directory_gently` exports.
+fn run_shell_alias(context: &mut Context<'_>, name: &[u8], script: &[u8], arguments: &[OsString]) -> Result<u8> {
+    let mut child_arguments = Vec::with_capacity(arguments.len() + 1);
+    child_arguments.push(OsString::from_vec(script.to_vec()));
+    child_arguments.extend_from_slice(arguments);
+    let (mut environment, directory) = alias_environment(context)?;
+    if let Some(directory) = directory {
+        context.change_directory(&directory)?;
+    }
+    trace2::alias(name, &child_arguments);
+    context.trace_command(b"_run_shell_alias_");
+    if let Some(parent) = context.environment.get("GIT_TRACE2_PARENT_NAME") {
+        environment.set("GIT_TRACE2_PARENT_NAME", parent.to_owned());
+    }
+    let notices = Notices::default();
+    let mut child = ChildProcess::new(&environment, child_arguments);
+    child.shell = true;
+    child.clean_on_exit = true;
+    child.class = Some("shell_alias");
+    match child.start(&notices) {
+        Ok(running) => {
+            let status = running.finish();
+            if status >= 0 {
+                return Ok(status as u8);
+            }
+            let mut err = io::stderr().lock();
+            let _ = notices.write_to(&mut err);
+            drop(err);
+            Err(Error::fatal(message([
+                &"while expanding alias '" as _,
+                &name as _,
+                &"': '" as _,
+                &script as _,
+                &"'" as _,
+            ])))
+        }
+        Err(error) => {
+            let mut err = io::stderr().lock();
+            let _ = notices.write_to(&mut err);
+            drop(err);
+            let reason = errno_text(&error);
+            Err(Error::fatal(message([
+                &"while expanding alias '" as _,
+                &name as _,
+                &"': '" as _,
+                &script as _,
+                &"': " as _,
+                &reason.as_bytes() as _,
+            ])))
+        }
+    }
+}
+
+/// What a shell alias runs with: upstream `setup_git_directory_gently` exports `GIT_PREFIX`,
+/// `GIT_DIR` where repository discovery names it, and moves to the directory it sets up.
+fn alias_environment(context: &Context<'_>) -> Result<(Environment, Option<PathBuf>)> {
+    let mut environment = context.environment.clone();
+    let directory = context.directory()?.to_owned();
+    let Some(repository) = context.repository_if_any()? else {
+        environment.set("GIT_PREFIX", "");
+        return Ok((environment, None));
+    };
+    let prefix = repository.prefix(&directory).unwrap_or_default();
+    environment.set("GIT_PREFIX", &prefix);
+    let was_searched = context.environment.get("GIT_DIR").is_none();
+    if was_searched && repository.setup.directory.join(&prefix).starts_with(&repository.git_dir) {
+        environment.set("GIT_IMPLICIT_WORK_TREE", "0");
+    }
+    let has_named_work_tree = context.environment.get("GIT_WORK_TREE").is_some()
+        || repository.config.get("core.worktree").is_some();
+    let name = repository.setup.git_dir.as_path();
+    if !was_searched || has_named_work_tree || repository.is_bare() || name != Path::new(".git") {
+        environment.set("GIT_DIR", name);
+    }
+    Ok((environment, Some(repository.setup.directory.clone())))
+}
+
+/// Upstream `run_argv`'s `git` re-execution after an alias reached a builtin.
+fn run_git_child(context: &mut Context<'_>, name: &OsStr, words: &[OsString]) -> Result<u8> {
+    context.trace_command(b"_run_git_alias_");
+    let mut child_words = Vec::with_capacity(words.len() + 1);
+    child_words.push(OsString::from("git"));
+    child_words.extend_from_slice(words);
+    trace_argv(b"trace: exec:", &child_words);
+    let notices = Notices::default();
+    let mut child = ChildProcess::new(&context.environment, child_words);
+    child.clean_on_exit = true;
+    child.silent_exec_failure = true;
+    child.class = Some("git_alias");
+    match child.start(&notices) {
+        Ok(running) => Ok(running.finish() as u8),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(Error::fatal(message([&"could not execute builtin " as _, &name.as_bytes() as _])))
+        }
+        Err(_) => {
+            let mut err = io::stderr().lock();
+            let _ = notices.write_to(&mut err);
+            Ok(255)
+        }
+    }
 }
 
 /// Upstream `execv_dashed_external`: runs the installed `git-<name>` program on `PATH`, or
 /// reports that there is none.
 fn run_dashed(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<Option<u8>> {
     let program = [b"git-".as_slice(), name.as_bytes()].concat();
-    if help::find_in_path(&context.environment, &program).is_none() {
-        return Ok(None);
-    }
-    let notices = Notices::default();
     let mut child_words = Vec::with_capacity(arguments.len() + 1);
     child_words.push(OsString::from_vec(program));
     child_words.extend_from_slice(arguments);
+    context.trace_command(b"_run_dashed_");
+    trace_argv(b"trace: exec:", &child_words);
+    let notices = Notices::default();
     let mut child = ChildProcess::new(&context.environment, child_words);
     child.clean_on_exit = true;
+    child.silent_exec_failure = true;
     child.class = Some("dashed");
-    let status = child.run(&notices);
-    if status < 0 {
-        let mut err = io::stderr().lock();
-        let _ = notices.write_to(&mut err);
-        return Ok(Some(128));
+    match child.start(&notices) {
+        Ok(running) => Ok(Some(running.finish() as u8)),
+        Err(error) => {
+            let mut err = io::stderr().lock();
+            let _ = notices.write_to(&mut err);
+            drop(err);
+            if error.kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Ok(Some(128))
+            }
+        }
     }
-    Ok(Some(status as u8))
 }
 
 fn misuse(text: &str) -> Error {
     Error::Usage { text: format!("{text}\n{USAGE}").into_bytes(), requested: false }
 }
 
-/// Applies the options before the command name and returns what follows them, or `None`
-/// when an option such as `--exec-path` was itself the request.
-fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Result<Option<&'w [OsString]>> {
+/// Upstream `handle_options`: applies the options before the command name and returns what
+/// follows them.
+struct ParsedOptions<'w> {
+    rest: &'w [OsString],
+    /// An option such as `--exec-path` was itself the request and printed its answer.
+    exited: bool,
+    /// An option set an environment variable, which an alias may not do.
+    envchanged: bool,
+}
+
+fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Result<ParsedOptions<'w>> {
     let mut rest = words;
+    let mut envchanged = false;
+    let mut exited = false;
     while let Some((word, tail)) = rest.split_first() {
         let bytes = word.as_bytes();
         if !bytes.starts_with(b"-") || matches!(bytes, b"--help" | b"-h" | b"--version" | b"-v") {
@@ -394,14 +575,17 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
             ("--git-dir", _) => {
                 let path = value("no directory given for '--git-dir' option")?;
                 context.environment.set("GIT_DIR", path);
+                envchanged = true;
             }
             ("--work-tree", _) => {
                 let path = value("no directory given for '--work-tree' option")?;
                 context.environment.set("GIT_WORK_TREE", path);
+                envchanged = true;
             }
             ("--namespace", _) => {
                 let namespace = value("no namespace given for --namespace")?;
                 context.environment.set("GIT_NAMESPACE", namespace);
+                envchanged = true;
             }
             ("--config-env", _) => {
                 let spec = value("no config key given for --config-env")?;
@@ -410,10 +594,12 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
             ("--shallow-file", false) => {
                 let path = value("no file given for '--shallow-file' option")?;
                 context.environment.set("GIT_SHALLOW_FILE", path);
+                envchanged = true;
             }
             ("--attr-source", _) => {
                 let tree = value("no attribute source given for --attr-source")?;
                 context.environment.set("GIT_ATTR_SOURCE", tree);
+                envchanged = true;
             }
             ("-c", _) => {
                 let setting = value("-c expects a configuration string")?.as_bytes();
@@ -426,6 +612,7 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 let path = value("no directory given for '-C' option")?;
                 if !path.is_empty() {
                     context.change_directory(Path::new(path))?;
+                    envchanged = true;
                 }
             }
             ("--bare", false) => {
@@ -435,17 +622,45 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                     context.environment.set("GIT_DIR", directory);
                 }
                 context.environment.set("GIT_IMPLICIT_WORK_TREE", "0");
+                envchanged = true;
             }
-            ("--no-lazy-fetch", false) => context.environment.set("GIT_NO_LAZY_FETCH", "1"),
-            ("--no-replace-objects", false) => context.environment.set("GIT_NO_REPLACE_OBJECTS", "1"),
-            ("--no-optional-locks", false) => context.environment.set("GIT_OPTIONAL_LOCKS", "0"),
-            ("--no-advice", false) => context.environment.set("GIT_ADVICE", "0"),
-            ("--literal-pathspecs", false) => context.environment.set("GIT_LITERAL_PATHSPECS", "1"),
-            ("--no-literal-pathspecs", false) => context.environment.set("GIT_LITERAL_PATHSPECS", "0"),
-            ("--glob-pathspecs", false) => context.environment.set("GIT_GLOB_PATHSPECS", "1"),
-            ("--noglob-pathspecs", false) => context.environment.set("GIT_NOGLOB_PATHSPECS", "1"),
-            ("--icase-pathspecs", false) => context.environment.set("GIT_ICASE_PATHSPECS", "1"),
-            ("-P" | "--no-pager", false) => {}
+            ("--no-lazy-fetch", false) => {
+                context.environment.set("GIT_NO_LAZY_FETCH", "1");
+                envchanged = true;
+            }
+            ("--no-replace-objects", false) => {
+                context.environment.set("GIT_NO_REPLACE_OBJECTS", "1");
+                envchanged = true;
+            }
+            ("--no-optional-locks", false) => {
+                context.environment.set("GIT_OPTIONAL_LOCKS", "0");
+                envchanged = true;
+            }
+            ("--no-advice", false) => {
+                context.environment.set("GIT_ADVICE", "0");
+                envchanged = true;
+            }
+            ("--literal-pathspecs", false) => {
+                context.environment.set("GIT_LITERAL_PATHSPECS", "1");
+                envchanged = true;
+            }
+            ("--no-literal-pathspecs", false) => {
+                context.environment.set("GIT_LITERAL_PATHSPECS", "0");
+                envchanged = true;
+            }
+            ("--glob-pathspecs", false) => {
+                context.environment.set("GIT_GLOB_PATHSPECS", "1");
+                envchanged = true;
+            }
+            ("--noglob-pathspecs", false) => {
+                context.environment.set("GIT_NOGLOB_PATHSPECS", "1");
+                envchanged = true;
+            }
+            ("--icase-pathspecs", false) => {
+                context.environment.set("GIT_ICASE_PATHSPECS", "1");
+                envchanged = true;
+            }
+            ("-P" | "--no-pager", false) => envchanged = true,
             ("--exec-path", true) => {
                 context.environment.set("GIT_EXEC_PATH", attached.unwrap_or_default());
             }
@@ -453,7 +668,8 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 let path = exec_path(&context.environment)?;
                 context.write(&[path.as_bytes(), b"\n"].concat())?;
                 context.trace_command(b"_query_");
-                return Ok(None);
+                exited = true;
+                break;
             }
             ("--list-cmds", true) => {
                 context.trace_command(b"_query_");
@@ -468,7 +684,8 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 } else {
                     list_cmds(context, spec)?;
                 }
-                return Ok(None);
+                exited = true;
+                break;
             }
             ("-p" | "--paginate" | "--html-path" | "--man-path" | "--info-path", false) => {
                 return Err(Error::Unsupported(message([&"global option " as _, &word.as_os_str() as _])));
@@ -479,7 +696,7 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
             }
         }
     }
-    Ok(Some(rest))
+    Ok(ParsedOptions { rest, exited, envchanged })
 }
 
 /// The groups `--list-cmds=<groups>` accepts, matching upstream `list_cmds`, plus `implemented`.
