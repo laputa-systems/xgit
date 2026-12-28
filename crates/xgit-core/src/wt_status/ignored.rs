@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::attributes::{Attributes, Sources};
+use crate::convert::Precompose;
 use crate::dir::Dir;
 use crate::error::{errno_text, message};
 use crate::ignore::Dtype;
@@ -34,6 +35,7 @@ struct Walker<'a, 'b> {
     ignored: Vec<Vec<u8>>,
     work_tree: std::path::PathBuf,
     git_dir: std::path::PathBuf,
+    precompose: Precompose,
 }
 
 pub fn collect(status: &Status<'_>, index: &Index) -> Result<Vec<Vec<u8>>> {
@@ -59,6 +61,7 @@ pub fn collect(status: &Status<'_>, index: &Index) -> Result<Vec<Vec<u8>>> {
         ignored: Vec::new(),
         work_tree,
         git_dir: status.repository.git_dir.clone(),
+        precompose: Precompose::from_config(&status.repository.config)?,
     };
     // The common prefix speeds up the walk without changing its result.
     let prefix = walker.pathspec.common_prefix().map(<[u8]>::to_vec);
@@ -152,7 +155,7 @@ impl Walker<'_, '_> {
         let mut entries = Vec::new();
         for entry in listing {
             let Ok(entry) = entry else { continue };
-            let name = entry.file_name().as_bytes().to_vec();
+            let name = self.precompose.bytes(entry.file_name().as_bytes());
             if name == b"." || name == b".." || name == b".git" {
                 continue;
             }

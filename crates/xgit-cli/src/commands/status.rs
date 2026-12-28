@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
 
+use xgit_core::convert::Precompose;
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::index::{FullIndex, Index, RefreshOptions, Worktree, WritePolicy};
 use xgit_core::lockfile::Lock;
@@ -183,8 +184,9 @@ fn writer(value: &Option<OsString>, format: &mut Option<Format>) -> Result<()> {
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let parsed = SYNTAX.parse(&context.environment, arguments)?;
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
     let prefix = context.enter_work_tree(&repository)?;
-    let prefix_bytes = prefix.as_bytes().to_vec();
+    let prefix_bytes = precompose.bytes(prefix.as_bytes());
     let directory = context.directory()?.to_owned();
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
@@ -257,14 +259,20 @@ fn execute(
         }
     }
     let globals = Global::from_environment(&context.environment)?;
-    let byte_arguments: Vec<&[u8]> =
-        parsed.arguments.iter().map(|argument| argument.as_bytes()).collect();
+    let precompose = Precompose::from_config(&repository.config)?;
+    let precomposed_arguments: Vec<Vec<u8>> = parsed
+        .arguments
+        .iter()
+        .map(|argument| precompose.bytes(argument.as_bytes()))
+        .collect();
+    let byte_arguments: Vec<&[u8]> = precomposed_arguments.iter().map(Vec::as_slice).collect();
     let prefix_option = if prefix.is_empty() { None } else { Some(prefix) };
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let parse_options = ParseOptions {
         flags: ParseFlags { prefer_full: true, ..ParseFlags::default() },
         globals,
         prefix: prefix_option,
-        work_tree: repository.work_tree.as_deref(),
+        work_tree: work_tree.as_deref(),
         git_dir: Some(repository.git_dir.as_path()),
     };
     status.pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &byte_arguments)?;

@@ -20,6 +20,7 @@ use xgit_core::commit::{
 };
 use xgit_core::commit_object::{self, Commit};
 use xgit_core::config::{Config, Origin, Scope};
+use xgit_core::convert::Precompose;
 use xgit_core::editor;
 use xgit_core::environment::Environment;
 use xgit_core::error::errno_text;
@@ -2371,8 +2372,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         cli.fold(event)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(&parsed.arguments);
     let prefix_os = context.enter_work_tree(&repository)?;
-    let prefix = prefix_os.as_bytes().to_vec();
+    let prefix = precompose.bytes(prefix_os.as_bytes());
     cli.logfile = cli_filename(&prefix, cli.logfile.take());
     cli.template = cli_filename(&prefix, cli.template.take());
     cli.pathspec_from_file = cli_filename(&prefix, cli.pathspec_from_file.take());
@@ -2418,7 +2421,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &directory,
         current_head.as_ref(),
         whence,
-        &parsed.arguments,
+        &arguments,
         &mut status,
     )?;
     validated.cleanup_mode = cleanup_mode(validated.cleanup_arg.as_deref(), validated.use_editor)?;
@@ -2440,7 +2443,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let (mut prepared, _pathspec) = prepare_index(
         &prepare_context,
         &cli,
-        &parsed.arguments,
+        &arguments,
         current_head.as_ref(),
         whence,
         is_status,

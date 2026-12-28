@@ -6,6 +6,7 @@ use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
+use xgit_core::convert::Precompose;
 use xgit_core::number;
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::{
@@ -133,9 +134,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         SYNTAX.parse(&context.environment, arguments)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, context.directory()?, &refs)?;
-    let result = update(context, &repository, &refs, &odb, arguments);
+    let result = update(context, &repository, &refs, &odb, &arguments);
     flush(odb.notices());
     result
 }
@@ -149,8 +152,9 @@ fn update(
 ) -> Result<u8> {
     let mut steps = SYNTAX.steps(&context.environment, arguments)?;
     let worktree = Worktree::open(repository, &context.environment, odb)?;
+    let precompose = Precompose::from_config(&repository.config)?;
     // The worktree has already warned about the settings that both read.
-    let prefix = repository.prefix(context.directory()?).unwrap_or_default();
+    let prefix = precompose.os_str(&repository.prefix(context.directory()?).unwrap_or_default());
     let policy = WritePolicy::load(repository, &context.environment, &prefix, &Notices::default())?;
     let path = Index::path(repository, &context.environment, context.directory()?);
     // A held lock matters only if there is something to write, but then the index that was read

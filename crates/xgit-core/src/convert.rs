@@ -9,6 +9,7 @@ mod encoding;
 mod filter;
 mod ident;
 mod line_endings;
+mod precompose;
 mod process;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ use filter::{Direction, Filters, Outcome};
 #[doc(inline)]
 pub use filter::CheckoutMetadata;
 use line_endings::Staged;
+pub use precompose::Precompose;
 
 /// Converts the files of one worktree. Long-running filters keep running until this is dropped.
 ///

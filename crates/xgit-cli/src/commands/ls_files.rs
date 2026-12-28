@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::config::Config;
-use xgit_core::convert::{Converter, cached_convert_stats_ascii, worktree_convert_stats_ascii};
+use xgit_core::convert::{Converter, Precompose, cached_convert_stats_ascii, worktree_convert_stats_ascii};
 use xgit_core::dir::{Dir, DirEntry, Flags, index_name_is_other};
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
@@ -1205,6 +1205,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         || options.show_ignored
         || options.show_killed;
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
     let original_directory = context.directory()?.to_owned();
     let inside_work_tree = repository
         .work_tree
@@ -1215,7 +1216,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         && let Some(root) = repository.work_tree.as_ref()
     {
         let relative = repository.prefix(&original_directory).unwrap_or_default();
-        prefix_bytes = relative.as_os_str().as_bytes().to_vec();
+        prefix_bytes = precompose.bytes(relative.as_os_str().as_bytes());
         context.change_directory(root)?;
     }
     let directory = context.directory()?.to_owned();
@@ -1236,12 +1237,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let converter = Converter::load(&context.environment, &repository.config, Some(&repository), odb.notices())?;
     let prefix_opt: Option<&[u8]> = if prefix_bytes.is_empty() { None } else { Some(&prefix_bytes) };
     let globals = Global::from_environment(&context.environment)?;
-    let byte_arguments: Vec<&[u8]> = parsed.arguments.iter().map(|argument| argument.as_bytes()).collect();
+    let precomposed_arguments: Vec<Vec<u8>> = parsed
+        .arguments
+        .iter()
+        .map(|argument| precompose.bytes(argument.as_bytes()))
+        .collect();
+    let byte_arguments: Vec<&[u8]> = precomposed_arguments.iter().map(Vec::as_slice).collect();
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let parse_options = ParseOptions {
         flags: ParseFlags { prefer_cwd: true, ..ParseFlags::default() },
         globals,
         prefix: prefix_opt,
-        work_tree: repository.work_tree.as_deref(),
+        work_tree: work_tree.as_deref(),
         git_dir: Some(repository.git_dir.as_path()),
     };
     let pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &byte_arguments)?;

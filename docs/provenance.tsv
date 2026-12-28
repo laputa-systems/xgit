@@ -87,6 +87,7 @@ crates/xgit-core/src/convert/encoding.rs	git	convert.c utf8.c	GPL-2.0-only
 crates/xgit-core/src/convert/filter.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/convert/ident.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/convert/line_endings.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/precompose.rs	git	compat/precompose_utf8.c	GPL-2.0-only
 crates/xgit-core/src/convert/process.rs	git	convert.c sub-process.c	GPL-2.0-only
 crates/xgit-core/src/convert/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c strbuf.c	GPL-2.0-only
