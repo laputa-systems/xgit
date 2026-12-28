@@ -896,8 +896,41 @@ pub fn worktree_dirty(
     Ok(true)
 }
 
+/// Upstream `sequencer_remove_state` deleting the rewritten refs recorded by `label`.
+pub fn delete_rewritten_refs(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    refs: &Refs,
+) -> Result<()> {
+    let path = state_path(repository, "refs-to-delete");
+    let Ok(data) = fs::read(&path) else { return Ok(()) };
+    let context = crate::refs::UpdateContext { repository, environment, odb };
+    for name in data.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+        if !matches!(refs.resolve(name), Ok(Resolution::Found { .. })) {
+            continue;
+        }
+        let update = RefUpdate {
+            name: name.to_vec(),
+            new: Some(NewValue::Deleted),
+            old: None,
+            symbolic: SymbolicPolicy::Replace,
+            log: LogPolicy::Configured,
+            message: b"(rebase) cleanup".to_vec(),
+        };
+        refs.update(vec![update], &context)?;
+    }
+    Ok(())
+}
+
 /// Upstream `sequencer_remove_state` for the rebase-merge state directory.
 pub fn remove_merge_state(session: &mut Session<'_, '_>) -> SResult<()> {
+    let _ = delete_rewritten_refs(
+        session.repository,
+        session.environment,
+        session.odb,
+        session.refs,
+    );
     let dir = active_dir(session.repository);
     let result = match fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),

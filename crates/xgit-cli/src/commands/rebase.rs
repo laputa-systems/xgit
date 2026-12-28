@@ -456,6 +456,18 @@ impl Strategies for CliStrategies {
             };
             return xgit_core::merge_strategies::resolve(&words, &mut shell);
         }
+        if strategy == b"octopus" {
+            let words: Vec<OsString> = arguments
+                .iter()
+                .map(|argument| OsString::from(std::ffi::OsStr::from_bytes(argument)))
+                .collect();
+            let mut inner = Context::new(self.environment.clone(), out);
+            inner.is_forced_bare = self.is_forced_bare;
+            let _ = &mut *err;
+            let status = super::merge_octopus::run(&mut inner, &words)?;
+            let _ = inner.out.flush();
+            return Ok(status);
+        }
         if strategy == b"recursive" || strategy == b"ort" {
             return Err(Error::unsupported(format!(
                 "merge strategy '{}'",

@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 
 use crate::advice::Topic;
-use crate::commit::{self, CleanupMode};
+use crate::commit;
 use crate::commit_object::Commit;
 use crate::environment::Environment;
 use crate::ident::{self, IdentFlags, IdentSettings};
@@ -100,6 +100,18 @@ fn lookup_label(session: &mut Session<'_, '_>, label: &[u8]) -> SResult<Option<O
         },
     ) {
         Ok(crate::object_name::Answer::Found(named)) => {
+            if let Ok(Some((peeled, object))) = session.odb.peel_tags(&named.oid) {
+                if object.kind != ObjectKind::Commit {
+                    let text = format!(
+                        "object {} is a {}, not a commit",
+                        named.oid,
+                        object.kind.name()
+                    );
+                    session.error_line(text.as_bytes())?;
+                    return Ok(None);
+                }
+                return Ok(Some(peeled));
+            }
             Ok(session.odb.read_peeled(&named.oid, ObjectKind::Commit).ok().flatten().map(|(oid, _)| oid))
         }
         _ => Ok(None),
@@ -531,14 +543,6 @@ pub fn do_update_refs(session: &mut Session<'_, '_>, quiet: bool) -> SResult<i32
     Ok(result)
 }
 
-fn editor_launch(session: &mut Session<'_, '_>, path: &std::path::Path) -> SResult<()> {
-    match crate::editor::launch(session.environment, &session.repository.config, path, &[]) {
-        Ok(()) => Ok(()),
-        Err(crate::Error::Status(_)) => Err(Failure::Printed),
-        Err(other) => Err(Failure::Fatal(other)),
-    }
-}
-
 fn commit_merge_commit(
     session: &mut Session<'_, '_>,
     parents: Vec<Oid>,
@@ -636,27 +640,16 @@ fn commit_merge_commit(
         session.error_line(&text)?;
         return Ok(1);
     }
+    for name in ["MERGE_MSG", "MERGE_LABELS", "MERGE_MODE", "MERGE_HEAD"] {
+        let _ = fs::remove_file(session.repository.git_dir.join(name));
+    }
     if edit_message {
-        let edit_path = session.repository.git_dir.join("COMMIT_EDITMSG");
-        let message = session.message.clone();
-        rebase_state::write_file(&edit_path, &message).map_err(Failure::Fatal)?;
-        editor_launch(session, &edit_path)?;
-        if let Ok(edited) = fs::read(&edit_path) {
-            let mut cleaned = edited;
-            crate::commit::cleanup_message(
-                &mut cleaned,
-                CleanupMode::All,
-                0,
-                &session.comment_line,
-            );
-            session.message = cleaned;
-        }
         let status = replay_commit::do_commit(
             session,
             None,
             None,
             reflog_action,
-            AMEND_MSG | EDIT_MSG | VERIFY_MSG | ALLOW_EMPTY,
+            AMEND_MSG | EDIT_MSG | VERIFY_MSG,
             None,
         )?;
         return Ok(if status == 0 { 0 } else { 1 });
@@ -722,46 +715,34 @@ pub fn do_merge(
         session.error_line(&text)?;
         return Ok(-1);
     }
-    if heads.len() > 1 {
-        return Err(Failure::Fatal(crate::Error::unsupported(
-            "octopus merge in a rebase todo list",
-        )));
-    }
     let (merge_oid, merge_label) = heads[0].clone();
     let Some(head_commit) = head_oid(session)? else {
         session.error_line(b"cannot merge without a current revision")?;
         return Ok(-1);
     };
     if session.options.squash_onto == Some(head_commit) {
-        let managed_flags = AMEND_MSG;
-        let _ = managed_flags;
-        let status = merge_fast_forward(session, merge_oid, head_commit)?;
-        if status != 0 {
-            return Ok(status);
+        if heads.len() > 1 {
+            session.error_line(b"octopus merge cannot be executed on top of a [new root]")?;
+            return Ok(-1);
         }
-        if flags & EDIT_MERGE_MSG != 0 {
-            *check_todo = true;
-            let reflog = reflog_message(session, Some(b"merge"), None);
-            let status = replay_commit::do_commit(
-                session,
-                None,
-                None,
-                &reflog,
-                AMEND_MSG | EDIT_MSG | VERIFY_MSG | ALLOW_EMPTY,
-                item.commit,
-            )?;
-            return Ok(if status == 0 { 0 } else { 1 });
-        }
-        return Ok(0);
+        return merge_fast_forward(session, merge_oid, head_commit);
     }
     let reflog_action = reflog_message(session, Some(b"merge"), None);
-    if session.options.allow_ff
-        && let Some(commit_oid) = item.commit
-        && let Ok(Some(original)) = session.odb.commit(&commit_oid)
-        && original.parents.len() == 2
-        && original.parents[0] == head_commit
-        && original.parents[1] == merge_oid
-    {
+    let can_fast_forward = session.options.allow_ff
+        && item.commit.is_some_and(|commit_oid| {
+            matches!(
+                session.odb.commit(&commit_oid),
+                Ok(Some(original))
+                    if original.parents.first() == Some(&head_commit)
+                        && original.parents.len() == heads.len() + 1
+                        && original.parents[1..]
+                            .iter()
+                            .zip(heads.iter())
+                            .all(|(parent, (oid, _))| parent == oid)
+            )
+        });
+    if can_fast_forward {
+        let commit_oid = item.commit.unwrap_or(merge_oid);
         let status = merge_fast_forward(session, commit_oid, head_commit)?;
         if status != 0 {
             return Ok(status);
@@ -773,7 +754,7 @@ pub fn do_merge(
                 None,
                 None,
                 &reflog_action,
-                AMEND_MSG | EDIT_MSG | VERIFY_MSG | ALLOW_EMPTY,
+                AMEND_MSG | EDIT_MSG | VERIFY_MSG,
                 Some(commit_oid),
             )?;
             return Ok(if status == 0 { 0 } else { 1 });
@@ -817,12 +798,78 @@ pub fn do_merge(
         session.directory,
     );
     let bases = walk.merge_bases(head_commit, merge_oid).map_err(Failure::Fatal)?;
+    let strategy = if heads.len() > 1 {
+        Some(session.options.strategy.clone().unwrap_or_else(|| b"octopus".to_vec()))
+    } else if matches!(session.options.strategy.as_deref(), None | Some(b"recursive") | Some(b"ort")) {
+        None
+    } else {
+        session.options.strategy.clone()
+    };
+    if let Some(strategy) = strategy {
+        let mut arguments = Vec::new();
+        for xopt in &session.options.xopts {
+            let mut word = b"--".to_vec();
+            word.extend_from_slice(xopt);
+            arguments.push(word);
+        }
+        for base in &bases {
+            arguments.push(base.to_string().into_bytes());
+        }
+        arguments.push(b"--".to_vec());
+        arguments.push(b"HEAD".to_vec());
+        for (oid, _) in &heads {
+            arguments.push(oid.to_string().into_bytes());
+        }
+        let status = {
+            let Session { strategies, out, err, .. } = session;
+            strategies.run(&strategy, &arguments, &mut **out, &mut **err)
+        };
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => return Err(Failure::Fatal(error)),
+        };
+        match Index::read_with_sparsity(
+            session.repository,
+            session.environment,
+            session.odb,
+            &session.index_path,
+            FullIndex::NotRequired,
+        ) {
+            Ok(index) => session.index = index,
+            Err(error) => return Err(Failure::Fatal(error)),
+        }
+        if status >= 2 {
+            return Ok(-1);
+        }
+        if status > 0 {
+            pick::print_advice(session)?;
+            return Ok(1);
+        }
+        let mut parents = vec![head_commit];
+        parents.extend(heads.iter().map(|(oid, _)| *oid));
+        let status = commit_merge_commit(
+            session,
+            parents,
+            author,
+            &reflog_action,
+            flags & EDIT_MERGE_MSG != 0,
+        )?;
+        if status == 0 && flags & EDIT_MERGE_MSG != 0 {
+            *check_todo = true;
+        }
+        return Ok(status);
+    }
     if bases.len() == 1 && bases[0] == merge_oid {
         return Ok(0);
     }
     let base = bases.first().copied();
     let base_label = merge_label.clone();
     let branch2 = merge_label.clone();
+    let merge_head = format!("{merge_oid}\n").into_bytes();
+    rebase_state::write_file(&session.repository.git_dir.join("MERGE_HEAD"), &merge_head)
+        .map_err(Failure::Fatal)?;
+    rebase_state::write_file(&session.repository.git_dir.join("MERGE_MODE"), b"no-ff")
+        .map_err(Failure::Fatal)?;
     let res = match merge::do_recursive_merge(
         session,
         base.as_ref(),
@@ -837,13 +884,19 @@ pub fn do_merge(
     let message = session.message.clone();
     rebase_state::write_file(&session.repository.git_dir.join("MERGE_MSG"), &message)
         .map_err(Failure::Fatal)?;
-    if res != 0 {
+    if res < 0 {
+        let _ = fs::remove_file(session.repository.git_dir.join("MERGE_MSG"));
+        return Ok(-1);
+    }
+    if res > 0 {
         pick::print_advice(session)?;
         return Ok(1);
     }
+    let mut parents = vec![head_commit];
+    parents.extend(heads.iter().map(|(oid, _)| *oid));
     let status = commit_merge_commit(
         session,
-        vec![head_commit, merge_oid],
+        parents,
         author,
         &reflog_action,
         flags & EDIT_MERGE_MSG != 0,

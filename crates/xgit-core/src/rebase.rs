@@ -338,6 +338,7 @@ fn run_in_progress_action<'a, 'w>(
                 let _ = state::save_autostash(&mut session, &autostash)
                     .map_err(Failure::into_error)?;
             }
+            let _ = state::delete_rewritten_refs(repository, run.environment, run.odb, run.refs);
             if state::merge_dir(repository).exists() {
                 let _ = fs::remove_dir_all(state::merge_dir(repository));
             }
@@ -554,11 +555,14 @@ fn run_merge_rebase<'a, 'w>(
             } else {
                 shorthead.clone()
             };
+            let onto_label = merge_base(odb, repository, environment, directory, base_rev, orig_head)?
+                .first()
+                .copied();
             let mut script = todo::make_script(
                 &mut session,
                 &revisions,
                 options.restrict_revision,
-                options.onto,
+                onto_label,
                 flags,
             ).map_err(Failure::into_error)?;
             if script.is_empty() {
@@ -906,6 +910,7 @@ fn finish_rebase_state(
         run.refs,
         b"AUTO_MERGE",
     );
+    let _ = state::delete_rewritten_refs(run.repository, run.environment, run.odb, run.refs);
     let autostash = state::state_path(run.repository, "autostash");
     if autostash.exists() {
         let mut strategies = NoStrategies;

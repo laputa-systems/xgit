@@ -1365,7 +1365,7 @@ fn make_script_with_merges(
                 if !interesting.contains(&parent) {
                     continue;
                 }
-                if child_seen.insert(parent) {
+                if !child_seen.insert(parent) {
                     label_oid(&mut state, session, &parent, Some(b"branch-point"))?;
                 }
             }
