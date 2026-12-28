@@ -20,7 +20,7 @@ mod write;
 use std::path::{Path, PathBuf};
 
 use crate::environment::Environment;
-use crate::Result;
+use crate::{Error, Result};
 use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::tree::Mode;
@@ -183,6 +183,8 @@ pub struct Index {
     untracked_removed: std::collections::BTreeMap<Vec<u8>, Option<Entry>>,
     /// The shared base of a split index, when one is active.
     split: Option<split::Split>,
+    /// The next write drops the `TREE` extension, as a null object id in a base entry asks.
+    pub(super) drop_cache_tree: bool,
 }
 
 impl Index {
@@ -212,6 +214,7 @@ impl Index {
             untracked_added: std::collections::BTreeSet::new(),
             untracked_removed: std::collections::BTreeMap::new(),
             split: None,
+            drop_cache_tree: false,
         }
     }
 
@@ -299,7 +302,17 @@ impl Index {
             std::fs::metadata(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         );
-        let mut index = Self::read(path, odb.hash(), odb.notices())?;
+        let mut index = Self::read_located(path, Some(&repository.git_dir), odb.hash(), odb.notices())?;
+        match policy::configured_split(&repository.config) {
+            policy::SplitSetting::Keep => {}
+            policy::SplitSetting::Enable => {
+                if index.is_sparse() {
+                    return Err(Error::fatal("cannot use split index with a sparse index"));
+                }
+                index.add_split_index();
+            }
+            policy::SplitSetting::Disable => index.remove_split_index(),
+        }
         sparse::after_read(&mut index, repository, environment, odb, full, fresh)?;
         crate::fsmonitor::refresh_index(&mut index, repository, environment, odb)?;
         Ok(index)
