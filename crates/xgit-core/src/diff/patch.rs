@@ -198,11 +198,12 @@ fn metainfo(
             abbrev = hex_len;
         }
         if options.binary {
+            let threshold = env.config.big_file_threshold()?;
             let one_binary = side_bytes(options, odb, &pair.one)
-                .map(|data| xdiff::is_binary(&data))
+                .map(|data| data.len() as u64 > threshold || xdiff::is_binary(&data))
                 .unwrap_or(false);
             let two_binary = side_bytes(options, odb, &pair.two)
-                .map(|data| xdiff::is_binary(&data))
+                .map(|data| data.len() as u64 > threshold || xdiff::is_binary(&data))
                 .unwrap_or(false);
             if one_binary || two_binary {
                 abbrev = hex_len;
@@ -1137,7 +1138,7 @@ fn filespec_is_binary(
     let driver = driver_for(userdiff, env, spec)?;
     match driver.binary {
         Some(binary) => Ok(binary),
-        None => Ok(xdiff::is_binary(data)),
+        None => super::is_binary_data(env, data),
     }
 }
 

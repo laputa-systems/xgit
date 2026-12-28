@@ -2158,6 +2158,94 @@ impl<'a> State<'a> {
         }
 
         grep::compile_patterns(&mut grep)?;
+        let now = date::now(request.environment);
+        let mut attributes = Attributes::load(
+            request.environment,
+            request.config,
+            request.repository.work_tree.as_deref(),
+            Some(&request.repository.common_dir),
+        )?;
+        if request.repository.work_tree.is_none()
+            && !request.config.flag("core.bare")?.unwrap_or(false)
+        {
+            attributes.set_direction(Direction::Index);
+        }
+        let index = Index::read(
+            &Index::path(request.repository, request.environment, request.directory),
+            request.odb.hash(),
+            request.odb.notices(),
+        )?;
+        let mailmap = if cfg.use_mailmap {
+            Some(Mailmap::load(
+                request.repository,
+                request.environment,
+                request.directory,
+                request.odb,
+                request.names,
+            )?)
+        } else {
+            None
+        };
+        let notes = if cfg.show_notes {
+            Some(Notes::new(
+                request.repository,
+                request.environment,
+                request.refs,
+                request.odb,
+                request.directory,
+            )?)
+        } else {
+            None
+        };
+        let display_notes = match notes.as_ref() {
+            Some(notes) => Some(notes::load_display_notes(notes, Some(&cfg.notes))?),
+            None => None,
+        };
+        let output_encoding = pretty::output_encoding(request.config, None)?;
+        let naming = PatchNaming {
+            suffix: suffix.clone(),
+            patch_name_max: cfg.fmt_patch_name_max,
+            reroll_count: reroll_count.clone(),
+        };
+        let graph_indent = request.config.flag("log.graphindent")?.unwrap_or(true);
+        let log_options = LogTreeOptions {
+            format: if use_stdout && cfg.mboxrd { CommitFormat::Mboxrd } else { format },
+            verbose_header: true,
+            diff: diff.clone(),
+            diff_enabled: true,
+            always_show_header: true,
+            show_root_diff: true,
+            show_notes: cfg.show_notes,
+            output_encoding: output_encoding.clone(),
+            subject_prefix: cfg.sprefix.clone(),
+            line_termination: diff.line_termination,
+            expand_tabs_in_log: 0,
+            use_color: false,
+            date_mode: DateMode::default(),
+            graph,
+            graph_indent,
+            ..LogTreeOptions::default()
+        };
+        let mut tree = LogTree::new(
+            log_options,
+            request.repository,
+            request.environment,
+            request.directory,
+            request.refs,
+            request.odb,
+            request.names,
+            request.config,
+            mailmap.as_ref(),
+            None,
+            None,
+            Some(&grep),
+            notes.as_ref(),
+            display_notes,
+            &attributes,
+            Some(&index),
+            now,
+        )?;
+        let grep_active = !grep.patterns.is_empty() || !grep.header_patterns.is_empty();
         revision.options_mut().boundary = 1;
         revision.prepare()?;
         let mut commits: Vec<RevCommit> = Vec::new();
@@ -2165,6 +2253,12 @@ impl<'a> State<'a> {
         let mut origin: Option<Oid> = None;
         let mut boundary_count = 0usize;
         while let Some(commit) = revision.next_commit()? {
+            if commit.flags & BOUNDARY == 0
+                && grep_active
+                && !tree.commit_matches(&commit.oid, None, &output_encoding)?
+            {
+                continue;
+            }
             if graph {
                 walk.push(GraphCommit {
                     oid: commit.oid,
@@ -2334,7 +2428,6 @@ impl<'a> State<'a> {
             }
         }
         let mut message_id: Option<Vec<u8>> = None;
-        let now = date::now(request.environment);
 
         let output_files_mode = !use_stdout && output_file_spec.is_none();
         let mut outdir: Option<Vec<u8>> = None;
@@ -2372,92 +2465,6 @@ impl<'a> State<'a> {
             }
         }
 
-        let mut attributes = Attributes::load(
-            request.environment,
-            request.config,
-            request.repository.work_tree.as_deref(),
-            Some(&request.repository.common_dir),
-        )?;
-        if request.repository.work_tree.is_none()
-            && !request.config.flag("core.bare")?.unwrap_or(false)
-        {
-            attributes.set_direction(Direction::Index);
-        }
-        let index = Index::read(
-            &Index::path(request.repository, request.environment, request.directory),
-            request.odb.hash(),
-            request.odb.notices(),
-        )?;
-        let mailmap = if cfg.use_mailmap {
-            Some(Mailmap::load(
-                request.repository,
-                request.environment,
-                request.directory,
-                request.odb,
-                request.names,
-            )?)
-        } else {
-            None
-        };
-        let notes = if cfg.show_notes {
-            Some(Notes::new(
-                request.repository,
-                request.environment,
-                request.refs,
-                request.odb,
-                request.directory,
-            )?)
-        } else {
-            None
-        };
-        let display_notes = match notes.as_ref() {
-            Some(notes) => Some(notes::load_display_notes(notes, Some(&cfg.notes))?),
-            None => None,
-        };
-        let output_encoding = pretty::output_encoding(request.config, None)?;
-        let naming = PatchNaming {
-            suffix: suffix.clone(),
-            patch_name_max: cfg.fmt_patch_name_max,
-            reroll_count: reroll_count.clone(),
-        };
-        let graph_indent = request.config.flag("log.graphindent")?.unwrap_or(true);
-        let log_options = LogTreeOptions {
-            format: if use_stdout && cfg.mboxrd { CommitFormat::Mboxrd } else { format },
-            verbose_header: true,
-            diff: diff.clone(),
-            diff_enabled: true,
-            always_show_header: true,
-            show_root_diff: true,
-            show_notes: cfg.show_notes,
-            output_encoding: output_encoding.clone(),
-            subject_prefix: cfg.sprefix.clone(),
-            line_termination: diff.line_termination,
-            expand_tabs_in_log: 0,
-            use_color: false,
-            date_mode: DateMode::default(),
-            graph,
-            graph_indent,
-            ..LogTreeOptions::default()
-        };
-        let mut tree = LogTree::new(
-            log_options,
-            request.repository,
-            request.environment,
-            request.directory,
-            request.refs,
-            request.odb,
-            request.names,
-            request.config,
-            mailmap.as_ref(),
-            None,
-            None,
-            Some(&grep),
-            notes.as_ref(),
-            display_notes,
-            &attributes,
-            Some(&index),
-            now,
-        )?;
         if graph {
             let mut interesting: HashSet<Oid> = walk.iter().map(|commit| commit.oid).collect();
             for commit in &walk {

@@ -87,6 +87,7 @@ crates/xgit-core/src/convert/encoding.rs	git	convert.c utf8.c	GPL-2.0-only
 crates/xgit-core/src/convert/filter.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/convert/ident.rs	git	convert.c	GPL-2.0-only
 crates/xgit-core/src/convert/line_endings.rs	git	convert.c	GPL-2.0-only
+crates/xgit-core/src/convert/precompose.rs	git	compat/precompose_utf8.c	GPL-2.0-only
 crates/xgit-core/src/convert/process.rs	git	convert.c sub-process.c	GPL-2.0-only
 crates/xgit-core/src/convert/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/date.rs	git	date.c path.c strbuf.c	GPL-2.0-only
@@ -162,7 +163,7 @@ crates/xgit-core/src/odb/notices.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/odb/peel.rs	git	odb.c object.c commit.c tag.c	GPL-2.0-only
 crates/xgit-core/src/odb/replace.rs	git	replace-object.c	GPL-2.0-only
 crates/xgit-core/src/odb/stores.rs	git	packfile.c odb/source-files.c odb/source-packed.c	GPL-2.0-only
-crates/xgit-core/src/odb/transaction.rs	git	tmp-objdir.c odb/transaction.c object-file.c	GPL-2.0-only
+crates/xgit-core/src/odb/transaction.rs	git	tmp-objdir.c odb/transaction.c object-file.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/odb/tests.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/oid.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/pack.rs	git	packfile.c	GPL-2.0-only
@@ -583,6 +584,7 @@ crates/xgit-core/src/commit.rs	git	builtin/commit.c sequencer.c commit.c	GPL-2.0
 crates/xgit-core/src/commit/author.rs	git	builtin/commit.c ident.c date.c sequencer.c	GPL-2.0-only
 crates/xgit-core/src/commit/message.rs	git	builtin/commit.c sequencer.c pretty.c wt-status.c	GPL-2.0-only
 crates/xgit-core/src/commit/summary.rs	git	sequencer.c log-tree.c	GPL-2.0-only
+crates/xgit-core/src/commit/sign.rs	git	commit.c	GPL-2.0-only
 crates/xgit-core/src/trailer.rs	git	trailer.c sequencer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/config.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/trailer/parse.rs	git	trailer.c	GPL-2.0-only

@@ -10,6 +10,7 @@ use std::path::Path;
 use xgit_core::attributes::{Attributes, Direction};
 use xgit_core::color::ColorBool;
 use xgit_core::config::Config;
+use xgit_core::convert::Precompose;
 use xgit_core::date::{self, DateMode, DateModeType};
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::environment::Environment;
@@ -1586,8 +1587,11 @@ fn run_inner(
 ) -> Result<u8> {
     usage_if_asked(arguments)?;
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let directory = context.directory()?.to_owned();
-    let prefix = repository.prefix(&directory);
+    let prefix = repository.prefix(&directory).map(|prefix| precompose.os_str(&prefix));
     let interactive = std::io::stdout().is_terminal()
         || context.environment.flag("GIT_PAGER_IN_USE", false)?;
     let config = repository.config.clone();
@@ -1775,7 +1779,7 @@ fn run_inner(
             flags: pathspec::ParseFlags::default(),
             globals: pathspec::Global::from_environment(environment)?,
             prefix: prefix.as_ref().map(|prefix| prefix.as_bytes()),
-            work_tree: repository.work_tree.as_deref(),
+            work_tree: work_tree.as_deref(),
             git_dir: Some(repository.git_dir.as_path()),
         };
         let path_refs: Vec<&[u8]> = cli.path_arguments.iter().map(Vec::as_slice).collect();

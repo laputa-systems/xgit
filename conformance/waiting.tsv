@@ -3,8 +3,6 @@
 # when the reason is gone.
 # script	cases	waits for: a command, coordinator or owner	reason
 t0410-partial-clone	11,13-17,34,40-41	coordinator	lazy fetch of a promised object from the promisor remote (odb)
-t4202-log	43	coordinator	reflog show --grep is refused in reflog.rs; grep has landed
-t4202-log	58	coordinator	diff-tree --graph is not implemented
 t5000-tar-tree	89	coordinator	pathspec :(attr:...) magic is not implemented
 t5000-tar-tree	91	coordinator	streaming odb reads for blobs above bigFileThreshold
 t5509-fetch-push-namespaces	2-7	coordinator	ext:: transport is not implemented

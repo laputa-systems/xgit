@@ -26,6 +26,8 @@ const BEST_SPEED: i32 = 1;
 pub struct Writer<'a> {
     odb: &'a Odb,
     level: i32,
+    pack_level: i32,
+    pack_size_limit: u64,
     durability: Durability,
     placement: Placement,
     publishing: Publishing,
@@ -37,6 +39,8 @@ impl<'a> Writer<'a> {
         Ok(Self {
             odb,
             level: compression_level(config)?,
+            pack_level: pack_compression_level(config)?,
+            pack_size_limit: config.size("pack.packsizelimit")?.unwrap_or(0),
             durability,
             placement: Placement::from_config(config)?,
             publishing: Publishing::from_config(config, durability)?,
@@ -88,6 +92,63 @@ impl<'a> Writer<'a> {
                 Err(failure())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Stores a blob read from a file, streaming it into the transaction's packfile as
+    /// upstream `index_fd` does above `core.bigFileThreshold`. A transaction is started and
+    /// committed around the write unless one is already pending.
+    pub fn write_blob_file(
+        &self,
+        source: &mut File,
+        size: u64,
+        failure: impl FnOnce() -> Error,
+    ) -> Result<Oid> {
+        let started = !self.odb.transaction_pending();
+        if started {
+            self.begin_transaction()?;
+        }
+        let mapping = self.odb.mapping();
+        let outcome = (|| -> Result<Oid> {
+            if let Some(mapping) = mapping {
+                mapping.check()?;
+            }
+            let compat = mapping.map(|mapping| mapping.compat());
+            let (oid, compat_oid) = match self.odb.stream_object(
+                ObjectKind::Blob,
+                source,
+                size,
+                self.pack_level,
+                self.pack_size_limit,
+                compat,
+            ) {
+                Ok(found) => found,
+                Err(Error::Failed { message, .. }) => {
+                    self.odb.notices().error(message);
+                    return Err(failure());
+                }
+                Err(error) => return Err(error),
+            };
+            if let (Some(mapping), Some(compat_oid)) = (mapping, compat_oid)
+                && !self.odb.stage_mapping(oid, compat_oid, self.publishing)
+            {
+                mapping.add(oid, compat_oid, self.publishing)?;
+            }
+            Ok(oid)
+        })();
+        if started {
+            match outcome {
+                Ok(oid) => {
+                    self.commit_transaction()?;
+                    Ok(oid)
+                }
+                Err(error) => {
+                    self.abort_transaction();
+                    Err(error)
+                }
+            }
+        } else {
+            outcome
         }
     }
 
@@ -326,6 +387,35 @@ fn parse_level(entry: &Entry) -> Result<i32> {
     }
 }
 
+/// `pack.compression`, else `core.compression`, else the library default.
+pub(crate) fn pack_compression_level(config: &Config) -> Result<i32> {
+    let mut level = -1_i32;
+    let mut pack_seen = false;
+    for entry in config.entries() {
+        match entry.key.as_slice() {
+            b"core.compression" => {
+                let value = entry.integer()?;
+                if !(-1..=9).contains(&value) {
+                    return Err(Error::fatal(format!("bad zlib compression level {value}")));
+                }
+                if !pack_seen {
+                    level = value as i32;
+                }
+            }
+            b"pack.compression" => {
+                let value = entry.integer()?;
+                if !(-1..=9).contains(&value) {
+                    return Err(Error::fatal(format!("bad pack compression level {value}")));
+                }
+                level = value as i32;
+                pack_seen = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(level)
+}
+
 fn creates_by_rename(config: &Config) -> Result<bool> {
     let mut rename = false;
     for entry in config.get_all("core.createobject") {
@@ -499,6 +589,28 @@ mod tests {
         let error = placement.finalize(named(&temporary), named(&target), Existing::Compare).unwrap_err();
         assert_eq!(error, Error::failed("unable to write file none/final: No such file or directory"));
         assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn pack_compression_follows_pack_then_core() {
+        let level = |text: &str| {
+            let mut fixture = Fixture::new("loose-pack-level", HashKind::Sha1);
+            fixture.configure(text);
+            pack_compression_level(&fixture.repository.config)
+        };
+        assert_eq!(level(""), Ok(-1));
+        assert_eq!(level("[core]\n\tcompression = 5\n"), Ok(5));
+        assert_eq!(level("[pack]\n\tcompression = 7\n"), Ok(7));
+        assert_eq!(level("[pack]\n\tcompression = 7\n[core]\n\tcompression = 5\n"), Ok(7));
+        assert_eq!(level("[pack]\n\tcompression = -1\n"), Ok(-1));
+        assert_eq!(
+            level("[pack]\n\tcompression = 10\n"),
+            Err(Error::fatal("bad pack compression level 10"))
+        );
+        assert_eq!(
+            level("[core]\n\tcompression = 10\n"),
+            Err(Error::fatal("bad zlib compression level 10"))
+        );
     }
 
     #[test]

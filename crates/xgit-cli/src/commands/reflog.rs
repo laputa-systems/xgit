@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::date;
 use xgit_core::error::message;
+use xgit_core::grep::{self, GrepOptions, HeaderField, PatternToken};
+use xgit_core::mailmap::Mailmap;
 use xgit_core::object_name::ObjectNames;
 use xgit_core::odb::Odb;
 use xgit_core::oid::Oid;
@@ -271,6 +273,9 @@ fn parse_usize(option: &str, value: &[u8]) -> Result<usize> {
 
 fn show_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let mut options = ShowOptions::new(date::now(&context.environment));
+    let config = context.config()?;
+    let mut grep = GrepOptions::new(&context.environment)?;
+    grep.apply_config(&config)?;
     let mut argument: Option<Vec<u8>> = None;
     let mut pathspec_mode = false;
     let mut at = 0;
@@ -331,6 +336,36 @@ fn show_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8>
                 }
                 b"--walk-reflogs" => {}
                 b"--all" => options.all_refs = true,
+                b"--grep" => {
+                    let text = value(&mut at)?;
+                    grep::append_pattern(
+                        &mut grep,
+                        &text,
+                        Some(b"command line"),
+                        0,
+                        PatternToken::PatternBody,
+                    );
+                }
+                b"--grep-reflog" => {
+                    let text = value(&mut at)?;
+                    options.use_reflog_filter = true;
+                    grep::append_header_pattern(&mut grep, HeaderField::Reflog, &text);
+                }
+                b"--author" => {
+                    let text = value(&mut at)?;
+                    grep::append_header_pattern(&mut grep, HeaderField::Author, &text);
+                }
+                b"--committer" => {
+                    let text = value(&mut at)?;
+                    grep::append_header_pattern(&mut grep, HeaderField::Committer, &text);
+                }
+                b"--regexp-ignore-case" => grep.ignore_case = true,
+                b"--extended-regexp" => grep.pattern_type = grep::PatternType::Ere,
+                b"--fixed-strings" => grep.pattern_type = grep::PatternType::Fixed,
+                b"--perl-regexp" => grep.pattern_type = grep::PatternType::Pcre,
+                b"--basic-regexp" => grep.pattern_type = grep::PatternType::Bre,
+                b"--all-match" => grep.all_match = true,
+                b"--invert-grep" => grep.no_body_match = true,
                 other => {
                     return Err(Error::unsupported(format!(
                         "reflog show option {}",
@@ -365,6 +400,26 @@ fn show_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8>
             at += 1;
             continue;
         }
+        if word == b"-i" {
+            grep.ignore_case = true;
+            at += 1;
+            continue;
+        }
+        if word == b"-E" {
+            grep.pattern_type = grep::PatternType::Ere;
+            at += 1;
+            continue;
+        }
+        if word == b"-F" {
+            grep.pattern_type = grep::PatternType::Fixed;
+            at += 1;
+            continue;
+        }
+        if word == b"-P" {
+            grep.pattern_type = grep::PatternType::Pcre;
+            at += 1;
+            continue;
+        }
         if word.len() > 1 && word[0] == b'-' {
             return Err(Error::unsupported(format!(
                 "reflog show option {}",
@@ -377,6 +432,7 @@ fn show_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8>
         argument = Some(word.to_vec());
         at += 1;
     }
+    grep::compile_patterns(&mut grep)?;
     let repository = context.repository()?;
     options.prefix = repository
         .prefix(context.directory()?)
@@ -387,13 +443,22 @@ fn show_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8>
         let directory = context.directory()?.to_owned();
         let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
         let names = ObjectNames::new(&repository, &context.environment, &directory, &refs, &odb);
+        let mailmap = if !grep.header_patterns.is_empty()
+            && config.flag("log.mailmap")?.unwrap_or(true)
+        {
+            Some(Mailmap::load(&repository, &context.environment, &directory, &odb, &names)?)
+        } else {
+            None
+        };
         let show_context = ShowContext {
             repository: &repository,
             environment: &context.environment,
             refs: &refs,
             odb: &odb,
+            config: &config,
+            mailmap: mailmap.as_ref(),
         };
-        let result = show::show(&show_context, &names, &options, argument.as_deref());
+        let result = show::show(&show_context, &names, &options, argument.as_deref(), &grep);
         let mut stderr = std::io::stderr().lock();
         let _ = refs.notices().write_to(&mut stderr);
         let _ = odb.notices().write_to(&mut stderr);

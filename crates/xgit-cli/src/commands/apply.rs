@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::apply::{self, Options, Run};
 use xgit_core::config;
+use xgit_core::convert::Precompose;
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::repository::RepositoryForConfig;
 use xgit_core::refs::Refs;
@@ -445,10 +446,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if let Some(fake) = options.fake_ancestor.as_mut() {
         *fake = prefix_filename(&prefix, fake);
     }
+    let precompose = Precompose::from_config(&config)?;
     let patch_arguments: Vec<Vec<u8>> = parsed
         .arguments
         .iter()
-        .map(|argument| argument.as_bytes().to_vec())
+        .map(|argument| precompose.bytes(argument.as_bytes()))
         .collect();
     let directory = context.directory()?.to_owned();
     let mut stdin = io::stdin();

@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::attributes::{Attributes, Sources};
+use xgit_core::convert::Precompose;
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::diff_lib::{self, DiffIndexOptions};
 use xgit_core::environment::Environment;
@@ -289,8 +290,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(usage_requested());
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let directory = context.directory()?.to_owned();
-    let prefix = repository.prefix(&directory);
+    let prefix = repository.prefix(&directory).map(|prefix| precompose.os_str(&prefix));
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
     let result = (|| -> Result<u8> {
@@ -300,7 +304,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if let Some(prefix) = &prefix {
         cli.diff.prefix = Some(prefix.as_bytes().to_vec());
     }
-    parse_args(&mut cli, arguments)?;
+    parse_args(&mut cli, &arguments)?;
     let Some(revision) = cli.revision.clone() else { return Err(usage()) };
     if cli.diff.output_format == 0 {
         cli.diff.output_format = diff::DIFF_FORMAT_RAW;
@@ -319,7 +323,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             flags: ParseFlags::default(),
             globals,
             prefix: prefix_bytes.as_deref(),
-            work_tree: repository.work_tree.as_deref(),
+            work_tree: work_tree.as_deref(),
             git_dir: Some(repository.git_dir.as_path()),
         };
         cli.diff.pathspec = pathspec::Pathspec::parse(&parse_options, Magic::NONE, &byte_args)?;

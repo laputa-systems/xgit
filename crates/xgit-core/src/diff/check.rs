@@ -40,7 +40,7 @@ pub fn check_pair(
     }
     let data1 = if pair.one.is_valid() { side_bytes(options, env.odb, &pair.one)? } else { Vec::new() };
     let data2 = if pair.two.is_valid() { side_bytes(options, env.odb, &pair.two)? } else { Vec::new() };
-    if xdiff::is_binary(&data2) {
+    if super::is_binary_data(env, &data2)? {
         return Ok(false);
     }
     let filename = if pair.one.path != pair.two.path {

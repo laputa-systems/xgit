@@ -161,13 +161,7 @@ fn parse_size(text: &[u8]) -> Option<u64> {
 
 impl Options {
     pub fn from_config(config: &Config, environment: &Environment) -> Result<Self> {
-        let compression = match config.get("pack.compression") {
-            Some(entry) => entry.integer()? as i32,
-            None => match config_integer(config, "core.compression")? {
-                Some(level) => level as i32,
-                None => -1,
-            },
-        };
+        let compression = crate::loose::pack_compression_level(config)?;
         let window = config_integer(config, "pack.window")?.unwrap_or(10);
         let depth = config_integer(config, "pack.depth")?.unwrap_or(50);
         let window_memory = config

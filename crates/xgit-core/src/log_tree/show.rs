@@ -336,37 +336,18 @@ impl<'a> LogTree<'a> {
         reflog_message: Option<&[u8]>,
         output_encoding: &[u8],
     ) -> Result<bool> {
-        let Some(grep) = self.grep else { return Ok(true) };
-        if grep.patterns.is_empty() && grep.header_patterns.is_empty() {
-            return Ok(true);
-        }
-        let Some(object) = self.odb.read(oid)? else { return Ok(false) };
-        let (message, _) = pretty::logmsg_reencode(&object.data, Some(output_encoding));
-        let mut buffer: Option<Vec<u8>> = None;
-        if let Some(reflog_message) = reflog_message {
-            let mut text = b"reflog ".to_vec();
-            text.extend_from_slice(reflog_message);
-            text.push(b'\n');
-            text.extend_from_slice(&message);
-            buffer = Some(text);
-        }
-        if !grep.header_patterns.is_empty()
-            && let Some(mailmap) = self.mailmap
-        {
-            let base = buffer.as_deref().unwrap_or(&message);
-            buffer = Some(mailmap.rewrite_headers(base, &[b"author ", b"committer "]));
-        }
-        if self.options.show_notes {
-            let mut text = buffer.take().unwrap_or_else(|| message.clone());
-            if let (Some(display), Some(notes)) = (self.display_notes.as_mut(), self.notes) {
-                display.format(notes, oid, &mut text, Some(output_encoding), true)?;
-            }
-            buffer = Some(text);
-        }
-        let data = buffer.as_deref().unwrap_or(&message);
-        let mut options = rebuild_grep(grep, self.environment)?;
-        let mut out = Vec::new();
-        grep::grep_buffer(&mut options, data, &mut out)
+        commit_matches(
+            self.grep,
+            self.odb,
+            self.mailmap,
+            self.options.show_notes,
+            self.notes,
+            self.display_notes.as_mut(),
+            self.environment,
+            oid,
+            reflog_message,
+            output_encoding,
+        )
     }
 
     fn pretty_context(&self) -> PrettyContext<'_> {
@@ -1243,6 +1224,58 @@ impl<'a> LogTree<'a> {
         }
         Ok(shown)
     }
+}
+
+/// Upstream `commit_match`: searches a commit's message, rewritten headers, reflog line
+/// and raw notes with `grep`, failing when the object cannot be read.
+///
+/// # Errors
+///
+/// Fails when the commit cannot be read, notes cannot be formatted, or the grep patterns
+/// cannot be compiled or matched.
+pub(crate) fn commit_matches(
+    grep: Option<&GrepOptions>,
+    odb: &Odb,
+    mailmap: Option<&Mailmap>,
+    show_notes: bool,
+    notes: Option<&crate::notes::Notes<'_>>,
+    display_notes: Option<&mut crate::notes::DisplayNotes>,
+    environment: &Environment,
+    oid: &Oid,
+    reflog_message: Option<&[u8]>,
+    output_encoding: &[u8],
+) -> Result<bool> {
+    let Some(grep) = grep else { return Ok(true) };
+    if grep.patterns.is_empty() && grep.header_patterns.is_empty() {
+        return Ok(true);
+    }
+    let Some(object) = odb.read(oid)? else { return Ok(false) };
+    let (message, _) = pretty::logmsg_reencode(&object.data, Some(output_encoding));
+    let mut buffer: Option<Vec<u8>> = None;
+    if let Some(reflog_message) = reflog_message {
+        let mut text = b"reflog ".to_vec();
+        text.extend_from_slice(reflog_message);
+        text.push(b'\n');
+        text.extend_from_slice(&message);
+        buffer = Some(text);
+    }
+    if !grep.header_patterns.is_empty()
+        && let Some(mailmap) = mailmap
+    {
+        let base = buffer.as_deref().unwrap_or(&message);
+        buffer = Some(mailmap.rewrite_headers(base, &[b"author ", b"committer "]));
+    }
+    if show_notes {
+        let mut text = buffer.take().unwrap_or_else(|| message.clone());
+        if let (Some(display), Some(notes)) = (display_notes, notes) {
+            display.format(notes, oid, &mut text, Some(output_encoding), true)?;
+        }
+        buffer = Some(text);
+    }
+    let data = buffer.as_deref().unwrap_or(&message);
+    let mut options = rebuild_grep(grep, environment)?;
+    let mut out = Vec::new();
+    grep::grep_buffer(&mut options, data, &mut out)
 }
 
 fn rebuild_grep(source: &GrepOptions, environment: &Environment) -> Result<GrepOptions> {

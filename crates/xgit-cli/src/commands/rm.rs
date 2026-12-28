@@ -6,6 +6,7 @@ use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use xgit_core::convert::Precompose;
 use xgit_core::environment::Environment;
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::Index;
@@ -101,12 +102,13 @@ fn parse_pathspec_options<'a>(
     repository: &'a Repository,
     environment: &Environment,
     prefix: &'a [u8],
+    work_tree: Option<&'a Path>,
 ) -> Result<ParseOptions<'a>> {
     Ok(ParseOptions {
         flags: ParseFlags { prefer_cwd: true, ..ParseFlags::default() },
         globals: Global::from_environment(environment)?,
         prefix: (!prefix.is_empty()).then_some(prefix),
-        work_tree: repository.work_tree.as_deref(),
+        work_tree,
         git_dir: Some(repository.git_dir.as_path()),
     })
 }
@@ -159,10 +161,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         cli.apply(event)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
     let prefix = repository.prefix(context.directory()?).unwrap_or_default();
-    let prefix_bytes = prefix.as_bytes().to_vec();
-    let parse_options = parse_pathspec_options(&repository, &context.environment, &prefix_bytes)?;
-    let arguments: Vec<&[u8]> = parsed.arguments.iter().map(|word| word.as_bytes()).collect();
+    let prefix_bytes = precompose.bytes(prefix.as_bytes());
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
+    let parse_options =
+        parse_pathspec_options(&repository, &context.environment, &prefix_bytes, work_tree.as_deref())?;
+    let precomposed: Vec<Vec<u8>> = parsed
+        .arguments
+        .iter()
+        .map(|word| precompose.bytes(word.as_bytes()))
+        .collect();
+    let arguments: Vec<&[u8]> = precomposed.iter().map(Vec::as_slice).collect();
     let mut pathspec = Pathspec::parse(&parse_options, Magic::NONE, &arguments)?;
     if let Some(file) = &cli.pathspec_from_file {
         if !pathspec.items.is_empty() {
@@ -170,7 +180,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 "'--pathspec-from-file' and pathspec arguments cannot be used together",
             ));
         }
-        let lines = pathspec_file_lines(file, cli.pathspec_file_nul)?;
+        let file = precompose.os_str(file);
+        let lines = pathspec_file_lines(&file, cli.pathspec_file_nul)?;
         let borrowed: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
         pathspec = Pathspec::parse(&parse_options, Magic::NONE, &borrowed)?;
     } else if cli.pathspec_file_nul {

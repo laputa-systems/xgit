@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::Access;
 
+use crate::convert::Precompose;
 use crate::ctype;
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
@@ -81,6 +82,7 @@ pub struct Dir<'a> {
     work_tree: Option<PathBuf>,
     git_dir: PathBuf,
     ignore_case: bool,
+    precompose: Precompose,
     notices: Notices,
 }
 
@@ -117,6 +119,7 @@ impl<'a> Dir<'a> {
             work_tree: repository.work_tree.clone(),
             git_dir: repository.git_dir.clone(),
             ignore_case,
+            precompose: Precompose::from_config(&repository.config)?,
             notices: notices.clone(),
         })
     }
@@ -305,7 +308,7 @@ impl<'a> Dir<'a> {
         };
         for entry in listing {
             let Ok(entry) = entry else { continue };
-            let name = entry.file_name().as_bytes().to_vec();
+            let name = self.precompose.bytes(entry.file_name().as_bytes());
             if name == b"." || name == b".." {
                 continue;
             }
