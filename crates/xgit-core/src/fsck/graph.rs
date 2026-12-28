@@ -685,6 +685,15 @@ impl Run<'_> {
                 }
                 Err(error) => return Err(error),
             };
+            if let Err(error) = index.verify_order() {
+                let text = match error {
+                    Error::Fatal(text) | Error::Failed { message: text, .. } => text,
+                    other => return Err(other),
+                };
+                self.error(text);
+                self.errors |= ERROR_OBJECT;
+                continue;
+            }
             for entry in index.entries() {
                 if entry.mode.bits() & 0o170000 == 0o160000 {
                     continue;

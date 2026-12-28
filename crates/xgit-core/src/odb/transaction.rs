@@ -138,19 +138,26 @@ impl Odb {
     }
 
     pub(crate) fn abort_transaction(&self) {
-        self.transaction.borrow_mut().take();
+        if self.transaction.borrow_mut().take().is_some()
+            && let Some(mapping) = self.mapping()
+        {
+            mapping.clear_pending();
+        }
     }
 
     /// Moves the objects written during the transaction into the object database and records
     /// their other ids. The temporary directory goes away on success and failure.
     pub(crate) fn commit_transaction(&self, durability: Durability) -> Result<()> {
         let Some(mut transaction) = self.transaction.borrow_mut().take() else { return Ok(()) };
-        let outcome = self
+        let placed = self
             .flush_batched_fsync(durability)
             .and_then(|()| transaction.flush_pack(self.hash))
             .and_then(|()| self.sync_pack_files(&transaction, durability))
             .and_then(|()| self.place_transaction(&transaction));
-        match outcome {
+        if let Some(mapping) = self.mapping() {
+            mapping.clear_pending();
+        }
+        match placed {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.notice_failure(&error);
@@ -288,7 +295,12 @@ impl Odb {
     pub(crate) fn stage_mapping(&self, native: Oid, compat: Oid, how: Publishing) -> bool {
         match self.transaction.borrow_mut().as_mut() {
             Some(transaction) => {
-                transaction.mappings.entry(native).or_insert((compat, how));
+                if let std::collections::btree_map::Entry::Vacant(slot) = transaction.mappings.entry(native) {
+                    slot.insert((compat, how));
+                    if let Some(mapping) = self.mapping() {
+                        mapping.stage(native, compat);
+                    }
+                }
                 true
             }
             None => false,
@@ -690,12 +702,52 @@ mod tests {
         writer.begin_transaction().unwrap();
         let oid = writer.write(ObjectKind::Blob, b"dual hash", unexpected).unwrap();
         let compat = crate::object::hash_object(HashKind::Sha256, ObjectKind::Blob, b"dual hash").unwrap();
-        assert_eq!(odb.translate(&oid, HashKind::Sha256), None);
+        assert_eq!(odb.translate(&oid, HashKind::Sha256), Some(compat));
+        let map = fs::read_to_string(fixture.objects().join("loose-object-idx")).unwrap_or_default();
+        assert!(!map.contains(&format!("{oid} {compat}")));
         writer.commit_transaction().unwrap();
         assert_eq!(odb.translate(&oid, HashKind::Sha256), Some(compat));
         assert_eq!(odb.translate(&compat, HashKind::Sha1), Some(oid));
         let map = fs::read_to_string(fixture.objects().join("loose-object-idx")).unwrap();
         assert!(map.contains(&format!("{oid} {compat}")));
+    }
+
+    #[test]
+    fn a_tree_written_in_a_transaction_names_a_pair_written_in_it() {
+        let mut fixture = Fixture::new("transaction-compat-tree", HashKind::Sha1);
+        fixture.repository.format.compat = Some(HashKind::Sha256);
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        writer.begin_transaction().unwrap();
+        let blob = writer.write(ObjectKind::Blob, b"leaf", unexpected).unwrap();
+        let mut tree = b"100644 leaf\0".to_vec();
+        tree.extend_from_slice(blob.as_raw());
+        let subtree = writer.write(ObjectKind::Tree, &tree, unexpected).unwrap();
+        let compat_subtree = odb.translate(&subtree, HashKind::Sha256).unwrap();
+        let mut nested = b"40000 sub\0".to_vec();
+        nested.extend_from_slice(subtree.as_raw());
+        let root = writer.write(ObjectKind::Tree, &nested, unexpected).unwrap();
+        let mut compat_nested = b"40000 sub\0".to_vec();
+        compat_nested.extend_from_slice(compat_subtree.as_raw());
+        let compat_root = crate::object::hash_object(HashKind::Sha256, ObjectKind::Tree, &compat_nested).unwrap();
+        assert_eq!(odb.translate(&root, HashKind::Sha256), Some(compat_root));
+        writer.commit_transaction().unwrap();
+        assert_eq!(odb.translate(&subtree, HashKind::Sha256), Some(compat_subtree));
+    }
+
+    #[test]
+    fn aborting_a_transaction_drops_the_other_ids_it_staged() {
+        let mut fixture = Fixture::new("transaction-compat-abort", HashKind::Sha1);
+        fixture.repository.format.compat = Some(HashKind::Sha256);
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        writer.begin_transaction().unwrap();
+        let oid = writer.write(ObjectKind::Blob, b"dropped map", unexpected).unwrap();
+        let compat = crate::object::hash_object(HashKind::Sha256, ObjectKind::Blob, b"dropped map").unwrap();
+        assert_eq!(odb.translate(&oid, HashKind::Sha256), Some(compat));
+        writer.abort_transaction();
+        assert_eq!(odb.translate(&oid, HashKind::Sha256), None);
+        assert_eq!(odb.translate(&compat, HashKind::Sha1), None);
     }
 
     #[test]

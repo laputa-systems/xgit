@@ -1,6 +1,6 @@
 //! Object selection from packs (`--stdin-packs`) and for cruft packs (`--cruft`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::OsStringExt as _;
@@ -87,7 +87,8 @@ impl PackWrite<'_> {
     pub(super) fn read_stdin_packs(&mut self, mode: StdinPacks) -> Result<()> {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
-        let mut kinds: HashMap<Vec<u8>, u8> = HashMap::new();
+        // Ordered so a failure names missing packs deterministically.
+        let mut kinds: BTreeMap<Vec<u8>, u8> = BTreeMap::new();
         while let Some(line) = read_line(&mut input)? {
             if line.is_empty() {
                 continue;

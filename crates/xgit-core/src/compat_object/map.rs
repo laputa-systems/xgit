@@ -30,6 +30,9 @@ pub(crate) struct Mapping {
     native: HashKind,
     compat: HashKind,
     built_in: Pairs,
+    /// Pairs written in an uncommitted object transaction, visible before commit as upstream's
+    /// in-memory object map is, so a new tree can name a new subtree.
+    pending: RefCell<Pairs>,
     /// The repository's own file first, then those of its alternates.
     files: RefCell<Vec<RefCell<MapFile>>>,
     notices: Notices,
@@ -73,7 +76,14 @@ impl Mapping {
         let files = directories
             .map(|(path, shown)| RefCell::new(MapFile::new(path.join(FILE), shown.join(FILE))))
             .collect();
-        Ok(Self { native, compat, built_in, files: RefCell::new(files), notices })
+        Ok(Self {
+            native,
+            compat,
+            built_in,
+            pending: RefCell::new(Pairs::default()),
+            files: RefCell::new(files),
+            notices,
+        })
     }
 
     pub fn compat(&self) -> HashKind {
@@ -96,6 +106,17 @@ impl Mapping {
                 known(file)
             })
         })
+        .or_else(|| self.pending.borrow().get(oid))
+    }
+
+    /// Makes a pair from an uncommitted transaction visible, until it is committed or the
+    /// transaction is dropped.
+    pub fn stage(&self, native: Oid, compat: Oid) {
+        self.pending.borrow_mut().insert(native, compat);
+    }
+
+    pub fn clear_pending(&self) {
+        *self.pending.borrow_mut() = Pairs::default();
     }
 
     /// Every id in the compatibility hash that starts with `prefix`, sorted, each once.
@@ -110,6 +131,7 @@ impl Mapping {
             self.refresh(file);
             found.extend(matching(&file.pairs));
         }
+        found.extend(matching(&self.pending.borrow()));
         found.sort_unstable();
         found.dedup();
         found

@@ -16,7 +16,7 @@ use xgit_core::commit::{
     self, CleanupMode, SummaryFlags, append_cut_line, body, cleanup_message, cleanup_mode,
     committer_ident_sufficiently_given, committer_name, commit_subject_length, determine_author_info,
     first_subject_line, format_subject, ident_cmp, ignored_log_message_bytes, message_is_empty,
-    show_ident_date, template_untouched,
+    show_ident_date, sign_commit, template_untouched,
 };
 use xgit_core::commit_object::{self, Commit};
 use xgit_core::config::{Config, Origin, Scope};
@@ -2423,9 +2423,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     )?;
     validated.cleanup_mode = cleanup_mode(validated.cleanup_arg.as_deref(), validated.use_editor)?;
     validated.auto_comment_line = auto_comment_line;
-    if validated.sign_commit.is_some() {
-        return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
-    }
 
     let prepare_context = PrepareContext {
         repository: &repository,
@@ -2619,6 +2616,14 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let mut data = commit.to_bytes();
         if encoding_is_utf8 && !commit_object::ensure_utf8(&mut data) {
             write_stderr(UTF8_COMMIT_WARNING);
+        }
+        if let Some(key) = validated.sign_commit.as_deref() {
+            let notices = Notices::default();
+            let signed = sign_commit(&mut data, key, &repository, &odb, &environment, &notices);
+            let _ = notices.write_to(&mut io::stderr().lock());
+            if !signed? {
+                return Err(Error::fatal("failed to write commit object"));
+            }
         }
         let new_oid = match writer.write(ObjectKind::Commit, &data, || Error::Status(1)) {
             Ok(oid) => oid,

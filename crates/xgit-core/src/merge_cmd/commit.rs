@@ -106,9 +106,6 @@ pub(crate) fn commit_tree(
     parents: &[Oid],
     message: &[u8],
 ) -> Result<Oid> {
-    if session.options.sign_commit.is_some() {
-        return Err(Error::unsupported("signing a merge commit with -S/--gpg-sign"));
-    }
     let author = ident::author_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
         .map_err(ident::report_failure)?;
     let committer = ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
@@ -133,6 +130,25 @@ pub(crate) fn commit_tree(
     let mut data = commit.to_bytes();
     if encoding_is_utf8 && !commit_object::ensure_utf8(&mut data) {
         session.write_err(UTF8_COMMIT_WARNING)?;
+    }
+    if let Some(key) = session.options.sign_commit.clone() {
+        let notices = Notices::default();
+        let signed = commit::sign_commit(
+            &mut data,
+            &key,
+            session.repository,
+            session.odb,
+            session.environment,
+            &notices,
+        );
+        let mut buffer = Vec::new();
+        let _ = notices.write_to(&mut buffer);
+        if !buffer.is_empty() {
+            session.write_err(&buffer)?;
+        }
+        if !signed? {
+            return Err(Error::fatal("failed to write commit object"));
+        }
     }
     match session.writer.write(ObjectKind::Commit, &data, || Error::failed("failed to write commit object")) {
         Ok(oid) => Ok(oid),
