@@ -32,6 +32,7 @@ pub struct Checkout<'a> {
     pub clone: bool,
     /// Update the stat information of written entries in the index.
     pub refresh_cache: bool,
+    collided: Vec<Vec<u8>>,
     worktree: Worktree<'a>,
     converter: Converter,
     repository: &'a Repository,
@@ -54,6 +55,7 @@ impl<'a> Checkout<'a> {
             not_new: false,
             clone: false,
             refresh_cache: false,
+            collided: Vec::new(),
             worktree,
             converter,
             repository,
@@ -95,6 +97,9 @@ impl<'a> Checkout<'a> {
                     }
                     return Ok(false);
                 }
+                if self.clone {
+                    self.mark_colliding_entries(index, entry);
+                }
                 if meta.is_dir() {
                     if entry.mode == Mode::GITLINK {
                         return Ok(true);
@@ -124,6 +129,41 @@ impl<'a> Checkout<'a> {
 
         create_directories(&path, self.base_dir.len(), self.force, &self.notices)?;
         self.write_entry(index, entry, &mut path, false)
+    }
+
+    /// Marks `entry` and every entry of `index` whose path collides with it. Upstream
+    /// `mark_colliding_entries`.
+    fn mark_colliding_entries(&mut self, index: &Index, entry: &Entry) {
+        let ignore_case = self.repository.config.flag("core.ignorecase").ok().flatten().unwrap_or(false);
+        self.collided.push(entry.path.clone());
+        for dup in index.entries() {
+            if self.collided.iter().any(|path| path == &dup.path) {
+                continue;
+            }
+            if dup.assume_valid || dup.skip_worktree {
+                continue;
+            }
+            if paths_collide(&entry.path, &dup.path, ignore_case) {
+                self.collided.push(dup.path.clone());
+            }
+        }
+    }
+
+    /// Warns about the paths that collided during a clone checkout. Upstream
+    /// `report_collided_checkout`.
+    pub(crate) fn report_collided_checkout(&mut self) {
+        if self.collided.is_empty() {
+            return;
+        }
+        self.collided.sort();
+        self.collided.dedup();
+        let mut text = b"the following paths have collided (e.g. case-sensitive paths\non a case-insensitive filesystem) and only one from the same\ncolliding group is in the working tree:\n".to_vec();
+        for path in &self.collided {
+            text.extend_from_slice(b"\n  '");
+            text.extend_from_slice(path);
+            text.extend_from_slice(b"'");
+        }
+        self.notices.warning(text);
     }
 
     /// Upstream `ie_match_stat` with `CE_MATCH_IGNORE_VALID` and
@@ -414,4 +454,23 @@ mod tests {
         let absent = b"/nonexistent-for-xgit-check";
         assert!(!has_dirs_only_path(absent, absent.len(), 0));
     }
+}
+
+/// Upstream `paths_collide`: whether two paths name the same or a leading directory of one another.
+fn paths_collide(a: &[u8], b: &[u8], ignore_case: bool) -> bool {
+    let eq = |x: &[u8], y: &[u8]| {
+        if ignore_case {
+            x.eq_ignore_ascii_case(y)
+        } else {
+            x == y
+        }
+    };
+    let sep = |byte: u8| byte == b'/';
+    if a.len() == b.len() {
+        return eq(a, b);
+    }
+    if a.len() < b.len() {
+        return sep(b[a.len()]) && eq(a, &b[..a.len()]);
+    }
+    sep(a[b.len()]) && eq(a, &b[..b.len()])
 }

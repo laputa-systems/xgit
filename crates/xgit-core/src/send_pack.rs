@@ -1065,7 +1065,7 @@ pub fn exchange_refs(
     } else {
         let program = receive_program(&args.receivepack, destination)?;
         let connection =
-            connect::connect(environment, config, destination, &program, ProtocolVersion::V0)?;
+            connect::connect(environment, config, destination, &program, ProtocolVersion::V0, 0)?;
         match connection {
             Connection::Tunnel(tunnel) => SendStream::Tunnel(tunnel),
             Connection::Local(_) => {

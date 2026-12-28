@@ -698,6 +698,7 @@ pub fn run(
         Some(&options.upload_pack),
         server_options,
     )?;
+    transport.set_family(options.family);
     let advertisement = transport.get_remote_refs(&LsRefsOptions { ref_prefixes: prefixes })?;
     let remote_bundles = if options.bundle_uri.is_none() {
         transport.get_remote_bundle_uri()
@@ -1057,6 +1058,7 @@ pub fn run(
             let filter_for_fetch = filter.clone().unwrap_or(Filter::None);
             let settings = setup::FetchSettings {
                 upload_pack: &options.upload_pack,
+                family: options.family,
                 verbosity: options.verbosity,
                 progress,
                 include_tag: branch_single,

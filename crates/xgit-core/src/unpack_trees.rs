@@ -916,6 +916,7 @@ impl<'a> Unpacker<'a> {
         checkout.force = true;
         checkout.quiet = true;
         checkout.refresh_cache = true;
+        checkout.clone = self.options.clone;
         let mut failed = false;
         let mut verified = 0usize;
         let mut clone_rejected = 0usize;
@@ -969,6 +970,9 @@ impl<'a> Unpacker<'a> {
                 );
                 crate::trace2::data_integer("worktree-cow", Some(id), "filter_fallback", count(filter_fallback));
             }
+        }
+        if self.options.clone {
+            checkout.report_collided_checkout();
         }
         if failed {
             return Err(Error::Status(128));

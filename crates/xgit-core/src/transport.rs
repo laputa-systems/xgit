@@ -971,6 +971,7 @@ pub struct Transport {
     is_http: bool,
     hash: HashKind,
     advertisement: Option<RefsAdvertisement>,
+    family: connect::Family,
 }
 
 fn is_urlschemechar(first: bool, byte: u8) -> bool {
@@ -1053,11 +1054,17 @@ impl Transport {
             is_http: is_http.is_some(),
             hash: HashKind::Sha1,
             advertisement: None,
+            family: connect::Family::Auto,
         })
     }
 
     pub fn hash(&self) -> HashKind {
         self.hash
+    }
+
+    /// The address family option passed to `git_connect`.
+    pub fn set_family(&mut self, family: connect::Family) {
+        self.family = family;
     }
 
     /// Lists the remote's refs, connecting on first use. Upstream
@@ -1073,7 +1080,7 @@ impl Transport {
         } else {
             if self.connection.is_none() {
                 let connection =
-                    connect::connect(&self.environment, &self.config, &self.url, &self.program, version)?;
+                    connect::connect(&self.environment, &self.config, &self.url, &self.program, version, self.family.flags())?;
                 self.connection = Some(connection);
             }
             match self.connection.as_mut() {

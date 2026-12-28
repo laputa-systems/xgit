@@ -1,7 +1,5 @@
 //! `git shell`: the restricted login shell. Ported from upstream `shell.c`.
 
-mod split;
-
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -89,7 +87,7 @@ fn command(environment: &Environment, original: &[u8]) -> Result<Action> {
         return result;
     }
     cd_to_homedir(environment)?;
-    match split::split_cmdline(&program) {
+    match quote::split_cmdline(&program) {
         Ok(words) => {
             if is_valid_cmd_name(&words[0]) {
                 let mut path = format!("{COMMAND_DIR}/").into_bytes();
@@ -181,7 +179,7 @@ fn run_shell(
                 raw = &raw[..raw.len() - 1];
             }
         }
-        let words = match split::split_cmdline(raw) {
+        let words = match quote::split_cmdline(raw) {
             Ok(words) => words,
             Err(reason) => {
                 write_error_line(errors, b"invalid command format '", raw, b"': ");

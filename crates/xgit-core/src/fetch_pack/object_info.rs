@@ -270,7 +270,7 @@ fn fetch_local(
     wants_size: bool,
     wants_type: bool,
 ) -> Result<ObjectInfoResults> {
-    let Connection::Local(service) = connect::connect(environment, config, url, b"git-upload-pack", version_requested)?
+    let Connection::Local(service) = connect::connect(environment, config, url, b"git-upload-pack", version_requested, 0)?
     else {
         return Err(Error::fatal("local transport did not open a repository"));
     };
@@ -286,7 +286,7 @@ fn fetch_local(
         &mut advertisement,
         &advertised,
     )?;
-    let Connection::Local(service) = connect::connect(environment, config, url, b"git-upload-pack", version_requested)?
+    let Connection::Local(service) = connect::connect(environment, config, url, b"git-upload-pack", version_requested, 0)?
     else {
         return Err(Error::fatal("local transport did not open a repository"));
     };
@@ -381,7 +381,7 @@ pub fn fetch_object_info(
             wants_type,
         );
     }
-    let mut link = Link::connect(environment, config, repository, &url, &program, version_requested)?;
+    let mut link = Link::connect(environment, config, repository, &url, &program, version_requested, 0)?;
     let outcome = fetch_on_link(
         &mut link,
         environment,

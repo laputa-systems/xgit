@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
@@ -47,6 +47,30 @@ fn parse_protocol_version(value: &[u8]) -> Option<ProtocolVersion> {
         b"1" => Some(ProtocolVersion::V1),
         b"2" => Some(ProtocolVersion::V2),
         _ => None,
+    }
+}
+
+/// Upstream `CONNECT_IPV4` / `CONNECT_IPV6` bits for `git_connect`.
+pub const CONNECT_IPV4: u8 = 1 << 0;
+pub const CONNECT_IPV6: u8 = 1 << 1;
+
+/// An address family option for a transport connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Family {
+    #[default]
+    Auto,
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    /// The `git_connect` flags that ask for this family.
+    pub fn flags(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Ipv4 => CONNECT_IPV4,
+            Self::Ipv6 => CONNECT_IPV6,
+        }
     }
 }
 
@@ -507,13 +531,10 @@ fn override_ssh_variant(environment: &Environment, config: &Config) -> Result<Ss
 }
 
 fn first_command_word(command: &[u8]) -> Vec<u8> {
-    let command = command.iter().copied().skip_while(|byte| byte.is_ascii_whitespace()).collect::<Vec<_>>();
-    if command.first() == Some(&b'\'')
-        && let Some((word, _)) = quote::shell_unquote(&command)
-    {
-        return word;
+    match quote::split_cmdline(command) {
+        Ok(words) => words.into_iter().next().unwrap_or_default(),
+        Err(_) => Vec::new(),
     }
-    command.into_iter().take_while(|byte| !byte.is_ascii_whitespace()).collect()
 }
 
 fn determine_ssh_variant(environment: &Environment, config: &Config, ssh: &[u8], is_cmdline: bool) -> Result<SshVariant> {
@@ -537,11 +558,27 @@ fn push_ssh_options(
     variant: SshVariant,
     port: Option<&[u8]>,
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<()> {
     if variant == SshVariant::Ssh && version.number() > 0 {
         arguments.push("-o".into());
         arguments.push("SendEnv=GIT_PROTOCOL".into());
         environment.set("GIT_PROTOCOL", format!("version={}", version.number()));
+    }
+    if flags & (CONNECT_IPV4 | CONNECT_IPV6) != 0 {
+        let option = if flags & CONNECT_IPV4 != 0 { "-4" } else { "-6" };
+        match variant {
+            SshVariant::Auto => return Err(Error::fatal("ssh variant 'auto' cannot set the address family")),
+            SshVariant::Simple => {
+                return Err(Error::fatal(message([
+                    &"ssh variant 'simple' does not support " as _,
+                    &option as _,
+                ])));
+            }
+            SshVariant::Ssh | SshVariant::Plink | SshVariant::Putty | SshVariant::TortoisePlink => {
+                arguments.push(option.into());
+            }
+        }
     }
     if variant == SshVariant::TortoisePlink {
         arguments.push("-batch".into());
@@ -569,10 +606,11 @@ fn detect_ssh_variant(
     version: ProtocolVersion,
     host: &[u8],
     use_shell: bool,
+    flags: u8,
 ) -> SshVariant {
     let mut arguments = vec![OsString::from_vec(ssh.to_vec()), "-G".into()];
     let mut probe_environment = environment.clone();
-    let _ = push_ssh_options(&mut arguments, &mut probe_environment, SshVariant::Ssh, port, version);
+    let _ = push_ssh_options(&mut arguments, &mut probe_environment, SshVariant::Ssh, port, version, flags);
     arguments.push(OsString::from_vec(host.to_vec()));
     let mut child = ChildProcess::new(&probe_environment, arguments);
     child.shell = use_shell;
@@ -590,10 +628,13 @@ fn spawn_ssh(
     path: &[u8],
     program: &[u8],
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<Tunnel> {
-    let (host, mut port) = strip_brackets(host);
+    let (mut host, mut port) = strip_brackets(host);
     if port.is_none() {
-        port = split_port(&host).1;
+        let (stripped, split) = split_port(&host);
+        host = stripped;
+        port = split;
     }
     let mut clean = environment.clone();
     for name in LOCAL_REPO_ENV {
@@ -613,7 +654,7 @@ fn spawn_ssh(
     };
     let mut variant = determine_ssh_variant(environment, config, &ssh, ssh_is_command)?;
     if variant == SshVariant::Auto {
-        variant = detect_ssh_variant(&clean, &ssh, port.as_deref(), version, &host, use_shell);
+        variant = detect_ssh_variant(&clean, &ssh, port.as_deref(), version, &host, use_shell, flags);
     }
     if looks_like_option(&host) {
         return Err(Error::fatal(message([
@@ -623,7 +664,7 @@ fn spawn_ssh(
         ])));
     }
     let mut arguments = vec![OsString::from_vec(ssh)];
-    push_ssh_options(&mut arguments, &mut clean, variant, port.as_deref(), version)?;
+    push_ssh_options(&mut arguments, &mut clean, variant, port.as_deref(), version, flags)?;
     arguments.push(OsString::from_vec(host));
     let mut command = program.to_vec();
     command.push(b' ');
@@ -639,6 +680,7 @@ fn spawn_git_daemon(
     path: &[u8],
     program: &[u8],
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<Tunnel> {
     if environment.get("GIT_PROXY_COMMAND").is_some()
         || config.string("core.gitproxy")?.is_some_and(|value| !value.is_empty())
@@ -658,9 +700,20 @@ fn spawn_git_daemon(
         Error::fatal(message([&"unable to look up " as _, &host as _]))
     })?;
     let address = format!("{name}:{port}");
-    let socket = TcpStream::connect(&address).map_err(|_| {
-        Error::fatal(message([&"unable to connect to " as _, &host as _]))
-    })?;
+    let unable = || Error::fatal(message([&"unable to connect to " as _, &host as _]));
+    let addresses = address.to_socket_addrs().map_err(|_| unable())?;
+    let socket = addresses
+        .filter(|address| {
+            if flags & CONNECT_IPV4 != 0 {
+                address.is_ipv4()
+            } else if flags & CONNECT_IPV6 != 0 {
+                address.is_ipv6()
+            } else {
+                true
+            }
+        })
+        .find_map(|address| TcpStream::connect(address).ok())
+        .ok_or_else(unable)?;
     let writer = socket.try_clone().map_err(|_| Error::fatal("unable to connect"))?;
     let mut request = Vec::new();
     request.extend_from_slice(program);
@@ -693,6 +746,7 @@ pub fn connect(
     url: &[u8],
     program: &[u8],
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<Connection> {
     let parsed = parse_connect_url(url)?;
     match parsed.scheme {
@@ -715,11 +769,15 @@ pub fn connect(
                     &"' blocked" as _,
                 ])));
             }
-            Ok(Connection::Tunnel(spawn_ssh(environment, config, &parsed.host, &parsed.path, program, version)?))
+            Ok(Connection::Tunnel(spawn_ssh(
+                environment, config, &parsed.host, &parsed.path, program, version, flags,
+            )?))
         }
         UrlScheme::Git => {
             check_transport_allowed(environment, config, "git")?;
-            Ok(Connection::Tunnel(spawn_git_daemon(environment, config, &parsed.host, &parsed.path, program, version)?))
+            Ok(Connection::Tunnel(spawn_git_daemon(
+                environment, config, &parsed.host, &parsed.path, program, version, flags,
+            )?))
         }
         UrlScheme::Unknown => Err(Error::fatal(message([
             &"protocol '" as _,
