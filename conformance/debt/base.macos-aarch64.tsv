@@ -14,7 +14,6 @@ t1022-read-tree-partial-clone	1
 t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
 t1600-index	18
-t1800-hook	49-55,71
 t1901-repo-structure	2
 t2080-parallel-checkout-basics	8
 t2106-update-index-assume-unchanged	2
