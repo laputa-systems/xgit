@@ -17,7 +17,7 @@ use crate::index::Stage;
 use crate::object::ObjectKind;
 use crate::odb::Notices;
 use crate::oid::Oid;
-use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, SymbolicPolicy};
+use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Resolution, SymbolicPolicy};
 use crate::stripspace;
 use crate::tree::{self, Mode};
 use crate::{Error, Result};
@@ -118,6 +118,10 @@ pub(crate) fn committer_with_author_date(
 
 const EMPTY_CHERRY_PICK_ADVICE: &[u8] = b"The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
 If you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n";
+const EMPTY_AMEND_ADVICE: &[u8] = b"You asked to amend the most recent commit, but doing so would make\n\
+it empty. You can repeat your command with --allow-empty, or you can\n\
+remove the commit entirely with \"git reset HEAD^\".\n";
+const EMPTY_REBASE_PICK_ADVICE: &[u8] = b"Otherwise, please use 'git rebase --skip'\n";
 const EMPTY_CHERRY_PICK_SINGLE: &[u8] = b"Otherwise, please use 'git cherry-pick --skip'\n";
 const EMPTY_CHERRY_PICK_MULTI: &[u8] = b"and then use:\n\n    git cherry-pick --continue\n\n\
 to resume cherry-picking the remaining commits.\nIf you wish to skip this commit, use:\n\n    git cherry-pick --skip\n\n";
@@ -464,11 +468,6 @@ pub(crate) fn try_to_commit(
     flags: u32,
     oid_out: &mut Option<Oid>,
 ) -> SResult<i32> {
-    if session.options.gpg_sign.is_some() {
-        return Err(Failure::Fatal(Error::unsupported(
-            "signing a commit with -S/--gpg-sign",
-        )));
-    }
     let current = head_commit(session)?;
     let amend = flags & AMEND_MSG != 0;
     let mut amended_author: Option<Vec<u8>> = None;
@@ -603,6 +602,34 @@ pub(crate) fn try_to_commit(
     Ok(0)
 }
 
+/// Signs a serialized commit object with the replay signing key, reporting a signing failure as
+/// upstream `commit_tree_extended` does.
+pub(crate) fn sign_commit_data(session: &mut Session<'_, '_>, data: &mut Vec<u8>) -> SResult<()> {
+    let Some(key) = session.options.gpg_sign.as_deref() else { return Ok(()) };
+    let notices = Notices::default();
+    let signed = commit::sign_commit(
+        data,
+        key,
+        session.repository,
+        session.odb,
+        session.environment,
+        &notices,
+    );
+    let mut buffer = Vec::new();
+    let _ = notices.write_to(&mut buffer);
+    if !buffer.is_empty() {
+        session.write_err(&buffer)?;
+    }
+    match signed {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            session.error_line(b"failed to write commit object")?;
+            Err(Failure::Printed)
+        }
+        Err(error) => Err(Failure::Fatal(error)),
+    }
+}
+
 fn write_commit_object(
     session: &mut Session<'_, '_>,
     tree: Oid,
@@ -640,6 +667,7 @@ fn write_commit_object(
     if encoding_is_utf8 && !commit_object::ensure_utf8(&mut data) {
         session.write_err(UTF8_COMMIT_WARNING)?;
     }
+    sign_commit_data(session, &mut data)?;
     match session.writer.write(ObjectKind::Commit, &data, || Error::failed("failed to write commit object")) {
         Ok(oid) => Ok(oid),
         Err(error @ Error::Unsupported(_)) => Err(Failure::Fatal(error)),
@@ -675,13 +703,31 @@ fn config_cleanup(session: &mut Session<'_, '_>, use_editor: bool) -> SResult<Cl
 }
 
 fn empty_commit_advice(session: &mut Session<'_, '_>) -> SResult<()> {
-    if ref_exists(session.refs, b"CHERRY_PICK_HEAD") {
-        session.write_err(EMPTY_CHERRY_PICK_ADVICE)?;
-        if super::is_directory(&seq_dir(session.repository)) {
-            session.write_err(EMPTY_CHERRY_PICK_MULTI)?;
-        } else {
-            session.write_err(EMPTY_CHERRY_PICK_SINGLE)?;
+    if !ref_exists(session.refs, b"CHERRY_PICK_HEAD") {
+        return Ok(());
+    }
+    let mut rebase_pick = false;
+    if !super::is_directory(&seq_dir(session.repository))
+        && session.repository.git_dir.join("rebase-merge").exists()
+    {
+        let rebase_head = session.refs.resolve(b"REBASE_HEAD").map_err(Failure::Fatal)?;
+        let pick_head = session.refs.resolve(b"CHERRY_PICK_HEAD").map_err(Failure::Fatal)?;
+        if let (
+            Resolution::Found { oid: rebase, .. },
+            Resolution::Found { oid: pick, .. },
+        ) = (rebase_head, pick_head)
+            && rebase == pick
+        {
+            rebase_pick = true;
         }
+    }
+    session.write_err(EMPTY_CHERRY_PICK_ADVICE)?;
+    if rebase_pick {
+        session.write_err(EMPTY_REBASE_PICK_ADVICE)?;
+    } else if super::is_directory(&seq_dir(session.repository)) {
+        session.write_err(EMPTY_CHERRY_PICK_MULTI)?;
+    } else {
+        session.write_err(EMPTY_CHERRY_PICK_SINGLE)?;
     }
     Ok(())
 }
@@ -701,11 +747,6 @@ fn current_author_header(session: &mut Session<'_, '_>) -> SResult<Vec<u8>> {
 
 /// The commit rules `run_git_commit` and `continue_single_pick` ask upstream's `git commit` for.
 pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &CommitRequest<'_>) -> SResult<i32> {
-    if session.options.gpg_sign.is_some() {
-        return Err(Failure::Fatal(Error::unsupported(
-            "signing a commit with -S/--gpg-sign",
-        )));
-    }
     if session.index.entries().iter().any(|entry| entry.stage != Stage::Merged) {
         session.error_line(b"Committing is not possible because you have unmerged files.")?;
         if session.advice.is_enabled(crate::advice::Topic::ResolveConflict) {
@@ -746,9 +787,23 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
     let has_merge_msg = session.repository.git_dir.join("MERGE_MSG").exists();
     let has_squash_msg = session.repository.git_dir.join("SQUASH_MSG").exists();
 
-    let committable = index_differs_from_head(session)?;
-    if !amend && !committable && !request.allow_empty {
-        empty_commit_advice(session)?;
+    let committable = if amend {
+        let parent_tree = match current.as_ref().and_then(|(_, commit)| commit.parents.first().copied()) {
+            Some(parent) => read_commit(session, &parent)?.tree,
+            None => super::merge::ensure_empty_tree(session)?,
+        };
+        index_differs_from_tree(session, &parent_tree)?
+    } else {
+        index_differs_from_head(session)?
+    };
+    let is_amend_merge = amend && current.as_ref().is_some_and(|(_, commit)| commit.parents.len() > 1);
+    let from_merge = session.repository.git_dir.join("MERGE_HEAD").exists();
+    if !committable && !from_merge && !request.allow_empty && !is_amend_merge {
+        if amend {
+            session.write_err(EMPTY_AMEND_ADVICE)?;
+        } else {
+            empty_commit_advice(session)?;
+        }
         return Ok(1);
     }
 
