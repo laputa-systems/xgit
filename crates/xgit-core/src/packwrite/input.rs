@@ -293,6 +293,9 @@ impl TraversalSink for RevisionSink<'_, '_> {
             return Ok(());
         }
         self.packer.add_object_entry(commit.oid, Some(ObjectKind::Commit), b"", false)?;
+        if self.packer.write_bitmap_index != BitmapWrite::No {
+            self.packer.bitmap_commits.push(commit.oid);
+        }
         Ok(())
     }
 

@@ -2,15 +2,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use crate::durability::{Component, Durability};
+use crate::environment::Environment;
 use crate::lockfile::{Lock, LockOptions};
 use crate::permissions::Sharing;
-use crate::midx::{Context as MidxContext, midx_sidecar_path};
 use crate::object::ObjectKind;
-use crate::odb::{Odb, ReadError};
+use crate::odb::{Notices, Odb, ReadError};
 use crate::oid::{HashKind, Oid};
 use crate::refs::Refs;
+use crate::repository::Repository;
 use crate::tree;
 use crate::{Error, Result};
 
@@ -28,17 +30,24 @@ const MIN_COMMITS: usize = 100;
 const MAX_COMMITS: usize = 5000;
 const MIN_REGION: usize = 20000;
 
-pub struct MidxBitmapInput<'a> {
-    pub ctx: &'a MidxContext<'a>,
+/// The objects a bitmap index covers, their bitmap order, and where the index is written.
+pub struct BitmapInput<'a> {
+    pub repository: &'a Repository,
+    pub environment: &'a Environment,
+    pub directory: &'a Path,
+    pub hash: HashKind,
+    pub notices: &'a Notices,
+    pub target: PathBuf,
     pub checksum: Oid,
-    pub incremental: bool,
-    /// Objects in lexicographic MIDX order: oid, pack id, offset.
+    /// Objects in lexicographic order: oid, pack id, offset.
     pub entries: Vec<(Oid, u32, u64)>,
-    /// Pseudo-pack order: rank to index in `entries`.
+    /// Bitmap order: rank to index in `entries`.
     pub pack_order: Vec<u32>,
     pub base_objects: u32,
     pub base: Option<&'a crate::midx::MultiPackIndex>,
     pub refs_snapshot: Option<&'a [u8]>,
+    /// Commits to index instead of deriving them from refs and `pack.preferBitmapTips`.
+    pub commits: Option<Vec<Oid>>,
     pub hash_cache: bool,
     pub lookup_table: bool,
 }
@@ -52,7 +61,7 @@ struct CommitInfo {
 }
 
 struct Builder<'a> {
-    input: &'a MidxBitmapInput<'a>,
+    input: &'a BitmapInput<'a>,
     odb: Odb,
     hash: HashKind,
     oid_to_pos: HashMap<Oid, u32>,
@@ -89,9 +98,9 @@ fn base_position(base: &crate::midx::MultiPackIndex, oid: &Oid) -> Option<u32> {
 }
 
 impl<'a> Builder<'a> {
-    fn open(input: &'a MidxBitmapInput<'a>) -> Result<Self> {
-        let refs = Refs::open(input.ctx.repository)?;
-        let odb = Odb::open(input.ctx.repository, input.ctx.environment, input.ctx.directory, &refs)?
+    fn open(input: &'a BitmapInput<'a>) -> Result<Self> {
+        let refs = Refs::open(input.repository)?;
+        let odb = Odb::open(input.repository, input.environment, input.directory, &refs)?
             .without_replacements()
             .without_lazy_fetch();
         let mut oid_to_pos = HashMap::new();
@@ -99,7 +108,7 @@ impl<'a> Builder<'a> {
             let oid = input.entries[entry_index as usize].0;
             oid_to_pos.insert(oid, input.base_objects + rank as u32);
         }
-        Ok(Self { input, odb, hash: input.ctx.hash, oid_to_pos })
+        Ok(Self { input, odb, hash: input.hash, oid_to_pos })
     }
 
     fn bitmap_pos(&self, oid: &Oid) -> Option<u32> {
@@ -161,7 +170,7 @@ impl<'a> Builder<'a> {
             let snapshot = if std::path::Path::new(snapshot).is_absolute() {
                 std::path::PathBuf::from(snapshot)
             } else {
-                self.input.ctx.directory.join(snapshot)
+                self.input.directory.join(snapshot)
             };
             let bytes = fs::read(&snapshot)
                 .map_err(|error| Error::io("could not open", &snapshot, &error))?;
@@ -391,17 +400,17 @@ fn hash_bytes(hash: HashKind, data: &[u8]) -> Result<Oid> {
 }
 
 fn write_sidecar(
-    ctx: &MidxContext<'_>,
-    path: &std::path::Path,
+    input: &BitmapInput<'_>,
+    path: &Path,
     bytes: &[u8],
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| Error::io("unable to create leading directories of", parent, &error))?;
     }
-    let sharing = Sharing::from_config(&ctx.repository.config)?;
+    let sharing = Sharing::from_config(&input.repository.config)?;
     let durability =
-        Durability::from_config(&ctx.repository.config, ctx.environment, ctx.notices)?;
+        Durability::from_config(&input.repository.config, input.environment, input.notices)?;
     let lock = Lock::acquire(path, LockOptions { sharing, ..LockOptions::default() })?;
     let mut lock = lock;
     lock.write_all(bytes).map_err(|error| Error::io("unable to write", path, &error))?;
@@ -411,11 +420,16 @@ fn write_sidecar(
     lock.commit().map_err(|error| Error::io("unable to write", path, &error))
 }
 
-pub fn write_midx_bitmap(input: MidxBitmapInput<'_>) -> Result<()> {
-    let builder = Builder::open(&input)?;
-    let refs = Refs::open(input.ctx.repository)?;
-    let config = &input.ctx.repository.config;
-    let (roots, preferred) = builder.collect_roots(&refs, config)?;
+/// The serialized bitmap index for `input`, without writing it.
+pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
+    let builder = Builder::open(input)?;
+    let (roots, preferred) = match &input.commits {
+        Some(commits) => (commits.clone(), HashSet::new()),
+        None => {
+            let refs = Refs::open(input.repository)?;
+            builder.collect_roots(&refs, &input.repository.config)?
+        }
+    };
     let lex: HashMap<Oid, u32> =
         input.entries.iter().enumerate().map(|(index, (oid, _, _))| (*oid, index as u32)).collect();
     let selected = builder.select_commits(&roots, &preferred, &lex)?;
@@ -525,13 +539,13 @@ pub fn write_midx_bitmap(input: MidxBitmapInput<'_>) -> Result<()> {
     }
     let checksum = hash_bytes(builder.hash, &out)?;
     out.extend_from_slice(checksum.as_raw());
-    let path = midx_sidecar_path(
-        &input.ctx.objects_dir,
-        &input.checksum,
-        input.incremental,
-        "bitmap",
-    );
-    write_sidecar(input.ctx, &path, &out)
+    Ok(out)
+}
+
+pub fn write_midx_bitmap(input: BitmapInput<'_>) -> Result<()> {
+    let out = bitmap_bytes(&input)?;
+    let target = input.target.clone();
+    write_sidecar(&input, &target, &out)
 }
 
 fn compress_words(ewah: &Ewah, out: &mut Vec<u8>) {

@@ -424,10 +424,6 @@ pub fn run(
     if let Some(progress) = enumerating {
         progress.stop(stderr);
     }
-    // Bitmap writing depends on the bitmap module; quiet mode writes the pack without one.
-    if packer.write_bitmap_index == BitmapWrite::Yes {
-        return Err(Error::unsupported("--write-bitmap-index"));
-    }
     let empty = options.non_empty && packer.entries.nr_result == 0;
     let outcome = write::write_pack(&mut packer, out)?;
     if options.progress != Progress::None && !empty {

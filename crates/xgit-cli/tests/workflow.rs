@@ -668,6 +668,49 @@ fn packing_and_pack_transfer_run_natively() {
     assert!(mirror_fsck.status.success(), "{}", String::from_utf8_lossy(&mirror_fsck.stderr));
 }
 
+/// repack -Adb writes a single-pack bitmap index whose header names the pack and whose
+/// trailer checksum closes the file.
+#[test]
+fn repack_with_bitmaps_writes_a_single_pack_bitmap() {
+    let workspace = Workspace::new("repack-bitmap");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let commit = repo.ok(&["commit-tree", &tree, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &commit]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.ok(&["repack", "-Adb"]);
+    let pack_dir = repo.path.join(".git/objects/pack");
+    let pack = fs::read_dir(&pack_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .expect("a pack after repack");
+    let bytes = fs::read(pack.with_extension("bitmap")).unwrap();
+    assert_eq!(&bytes[..4], b"BITM");
+    assert_eq!(&bytes[4..6], &[0, 1]);
+    let options = u16::from_be_bytes([bytes[6], bytes[7]]);
+    assert_eq!(options & 1, 1);
+    assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), 1);
+    let pack_bytes = fs::read(&pack).unwrap();
+    assert_eq!(&bytes[12..32], &pack_bytes[pack_bytes.len() - 20..]);
+    assert!(bytes.len() >= 32 + 20);
+
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "b.txt"]);
+    let second_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &second_tree, "-p", &commit, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/other", &second]);
+    let input = format!("{commit}\n");
+    let only = repo.ok_stdin(&["pack-objects", "--revs", "--write-bitmap-index", "only"], input.as_bytes());
+    let only = only.trim();
+    assert!(!repo.exists(&format!("only-{only}.bitmap")));
+}
+
 /// A repository with compatObjectFormat maps a nested tree to the other hash in the same
 /// transaction that wrote its subtrees.
 #[test]

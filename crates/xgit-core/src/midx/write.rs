@@ -23,7 +23,7 @@ use super::{
     MIDX_CHUNK_OFFSET_WIDTH, MIDX_HEADER_SIZE,
     MIDX_LARGE_OFFSET_NEEDED, MIDX_SIGNATURE, MIDX_VERSION_V1, MIDX_VERSION_V2,
     cmp_idx_or_pack_name, midx_chain_dirname, midx_chain_filename, midx_filename,
-    midx_filename_ext, oid_version, split_midx_filename_ext,
+    midx_filename_ext, midx_sidecar_path, oid_version, split_midx_filename_ext,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -777,10 +777,15 @@ fn write_sidecars(
     let hash_cache = ctx.repository.config.flag("pack.writebitmaphashcache")?.unwrap_or(true);
     let lookup_table = ctx.repository.config.flag("pack.writebitmaplookuptable")?.unwrap_or(false);
     let _ = (checksum_hex, infos);
-    crate::bitmap::write_midx_bitmap(crate::bitmap::MidxBitmapInput {
-        ctx,
+    let target = midx_sidecar_path(&ctx.objects_dir, &checksum, incremental, "bitmap");
+    crate::bitmap::write_midx_bitmap(crate::bitmap::BitmapInput {
+        repository: ctx.repository,
+        environment: ctx.environment,
+        directory: ctx.directory,
+        hash: ctx.hash,
+        notices: ctx.notices,
+        target,
         checksum,
-        incremental,
         entries: entries
             .iter()
             .map(|entry| (entry.oid, perm[entry.pack_int_id as usize], entry.offset))
@@ -789,6 +794,7 @@ fn write_sidecars(
         base_objects,
         base: base.as_ref(),
         refs_snapshot: options.refs_snapshot.as_deref(),
+        commits: None,
         hash_cache,
         lookup_table,
     })
