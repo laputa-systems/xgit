@@ -394,6 +394,54 @@ impl Options {
 
 pub type Output<'a> = &'a mut dyn FnMut(&[u8]) -> Result<()>;
 
+/// Upstream `configured_exclusions`: the `uploadpack.blobpackfileuri` entries whose URI
+/// matches one of the protocols the client accepts, keyed by the object they move out of
+/// the pack, with the line that names the pack and URI.
+fn configured_exclusions(
+    config: &Config,
+    hash: HashKind,
+    uri_protocols: &[Vec<u8>],
+) -> Result<std::collections::HashMap<Oid, Vec<u8>>> {
+    let hex_len = hash.hex_len();
+    let mut seen: std::collections::HashSet<Oid> = std::collections::HashSet::new();
+    let mut active = std::collections::HashMap::new();
+    for entry in config.entries() {
+        if entry.key.as_slice() != b"uploadpack.blobpackfileuri" {
+            continue;
+        }
+        let Some(value) = entry.value.as_deref() else {
+            return Err(Error::failed(b"missing value for 'uploadpack.blobpackfileuri'".to_vec()));
+        };
+        let valid = value.get(hex_len) == Some(&b' ')
+            && value.get(2 * hex_len + 1) == Some(&b' ')
+            && Oid::from_hex(hash, &value[..hex_len]).is_some()
+            && Oid::from_hex(hash, &value[hex_len + 1..2 * hex_len + 1]).is_some();
+        if !valid {
+            let mut text = b"value of uploadpack.blobpackfileuri must be of the form '<object-hash> <pack-hash> <uri>' (got '".to_vec();
+            text.extend_from_slice(value);
+            text.extend_from_slice(b"')");
+            return Err(Error::fatal(text));
+        }
+        let oid = Oid::from_hex(hash, &value[..hex_len]).ok_or_else(|| Error::fatal("invalid object id"))?;
+        if !seen.insert(oid) {
+            let mut text = b"object already configured in another uploadpack.blobpackfileuri (got '".to_vec();
+            text.extend_from_slice(value);
+            text.extend_from_slice(b"')");
+            return Err(Error::fatal(text));
+        }
+        let uri = &value[2 * hex_len + 2..];
+        if uri_protocols.iter().any(|protocol| {
+            uri.strip_prefix(protocol.as_slice()).is_some_and(|rest| rest.first() == Some(&b':'))
+        }) {
+            let mut line = value[hex_len + 1..2 * hex_len + 1].to_vec();
+            line.push(b' ');
+            line.extend_from_slice(uri);
+            active.insert(oid, line);
+        }
+    }
+    Ok(active)
+}
+
 pub fn run(
     options: &Options,
     repository: &Repository,
@@ -402,15 +450,38 @@ pub fn run(
     out: Output<'_>,
     stderr: &mut dyn Write,
 ) -> Result<u8> {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    run_with_input(options, repository, environment, directory, &mut input, out, stderr)
+}
+
+/// As [`run`], reading the object list, revisions or pack names from `input` rather than
+/// standard input. Used where the caller is itself the one a child `pack-objects` would
+/// otherwise have served.
+///
+/// # Errors
+///
+/// Fails as [`run`] does, when an option is unsupported or a pack cannot be written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_input(
+    options: &Options,
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    input: &mut dyn std::io::BufRead,
+    out: Output<'_>,
+    stderr: &mut dyn Write,
+) -> Result<u8> {
     if options.delta_islands && repository.config.get_all("pack.island").next().is_some() {
         return Err(Error::unsupported("--delta-islands with pack.island"));
-    }
-    if !options.uri_protocols.is_empty() {
-        return Err(Error::unsupported("--uri-protocol"));
     }
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?.without_replacements();
     let packs = Packs::load(&odb)?;
+    let mut exclusions = Exclusions::default();
+    if !options.uri_protocols.is_empty() {
+        exclusions.by_oid = configured_exclusions(&repository.config, repository.format.hash, &options.uri_protocols)?;
+    }
     let mut packer = PackWrite {
         options,
         repository,
@@ -432,6 +503,8 @@ pub fn run(
         bitmap_commits: Vec::new(),
         write_bitmap_index: options.write_bitmap_index,
         reuse: None,
+        input,
+        exclusions,
     };
     let mut enumerating = (options.progress != Progress::None && !options.cruft)
         .then(|| Meter::start(environment, "Enumerating objects", None));
@@ -449,6 +522,16 @@ pub fn run(
         progress.stop(stderr);
     }
     let empty = options.non_empty && packer.entries.nr_result == 0;
+    let mut excluded = packer.exclusions.excluded.clone();
+    excluded.sort_unstable();
+    excluded.dedup();
+    for oid in excluded {
+        if let Some(line) = packer.exclusions.by_oid.get(&oid) {
+            let mut bytes = line.clone();
+            bytes.push(b'\n');
+            out(&bytes)?;
+        }
+    }
     let outcome = write::write_pack(&mut packer, out)?;
     if options.progress != Progress::None && !empty {
         let _ = writeln!(
@@ -504,6 +587,16 @@ pub(super) struct PackWrite<'a> {
     pub bitmap_commits: Vec<Oid>,
     pub write_bitmap_index: BitmapWrite,
     pub(super) reuse: Option<ReusePlan>,
+    pub input: &'a mut dyn std::io::BufRead,
+    /// `uploadpack.blobpackfileuri` exclusions this run applies, and the objects they took out.
+    pub exclusions: Exclusions,
+}
+
+/// Objects a `packfile-uris` response moves out of the pack, and the lines describing them.
+#[derive(Default, Debug)]
+pub(crate) struct Exclusions {
+    pub by_oid: std::collections::HashMap<Oid, Vec<u8>>,
+    pub excluded: Vec<Oid>,
 }
 
 impl PackWrite<'_> {

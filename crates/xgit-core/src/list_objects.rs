@@ -33,139 +33,7 @@ pub enum FilterOptions {
     Combine(Vec<FilterOptions>),
 }
 
-const RESERVED_NON_WS: &[u8] = b"~`!@#$^&*()[]{}\\;'\",<>?";
-
-fn parse_ulong(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value: u64 = 0;
-    let mut position = 0usize;
-    while position < bytes.len() && bytes[position].is_ascii_digit() {
-        value = value.checked_mul(10)?.checked_add(u64::from(bytes[position] - b'0'))?;
-        position += 1;
-    }
-    if position == 0 {
-        return None;
-    }
-    if position < bytes.len() {
-        let suffix = bytes[position].to_ascii_lowercase();
-        let multiplier = match suffix {
-            b'k' => 1024u64,
-            b'm' => 1024 * 1024,
-            b'g' => 1024 * 1024 * 1024,
-            _ => return None,
-        };
-        position += 1;
-        if position != bytes.len() {
-            return None;
-        }
-        value = value.checked_mul(multiplier)?;
-    }
-    Some(value)
-}
-
-fn percent_decode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut at = 0usize;
-    while at < input.len() {
-        if input[at] == b'%' && at + 2 < input.len() {
-            let high = (input[at + 1] as char).to_digit(16);
-            let low = (input[at + 2] as char).to_digit(16);
-            if let (Some(high), Some(low)) = (high, low) {
-                out.push((high * 16 + low) as u8);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(input[at]);
-        at += 1;
-    }
-    out
-}
-
-fn has_reserved_character(spec: &[u8]) -> Option<u8> {
-    spec.iter()
-        .copied()
-        .find(|byte| *byte <= b' ' || RESERVED_NON_WS.contains(byte))
-}
-
-fn parse_gently(raw: &[u8]) -> std::result::Result<FilterOptions, Vec<u8>> {
-    let invalid = || [b"invalid filter-spec '".as_slice(), raw, b"'"].concat();
-    if raw == b"auto" {
-        return Err(b"'auto' filter not supported by this command".to_vec());
-    }
-    if raw == b"blob:none" {
-        return Ok(FilterOptions::BlobNone);
-    }
-    if let Some(value) = raw.strip_prefix(b"blob:limit=") {
-        if let Some(limit) = parse_ulong(value) {
-            return Ok(FilterOptions::BlobLimit(limit));
-        }
-    } else if let Some(value) = raw.strip_prefix(b"tree:") {
-        return match parse_ulong(value) {
-            Some(depth) => Ok(FilterOptions::TreeDepth(depth)),
-            None => Err(b"expected 'tree:<depth>'".to_vec()),
-        };
-    } else if let Some(value) = raw.strip_prefix(b"sparse:oid=") {
-        return Ok(FilterOptions::SparseOid(value.to_vec()));
-    } else if raw.starts_with(b"sparse:path=") {
-        return Err(b"sparse:path filters support has been dropped".to_vec());
-    } else if let Some(value) = raw.strip_prefix(b"object:type=") {
-        return match ObjectKind::from_name(value) {
-            Some(kind) => Ok(FilterOptions::ObjectType(kind)),
-            None => Err([
-                b"'".as_slice(),
-                value,
-                b"' for 'object:type=<type>' is not a valid object type",
-            ]
-            .concat()),
-        };
-    } else if let Some(rest) = raw.strip_prefix(b"combine:") {
-        if rest.is_empty() {
-            return Err(b"expected something after combine:".to_vec());
-        }
-        let mut subs = Vec::new();
-        for part in rest.split(|&byte| byte == b'+') {
-            if part.is_empty() {
-                continue;
-            }
-            if let Some(bad) = has_reserved_character(part) {
-                return Err(format!("must escape char in sub-filter-spec: '{}'", bad as char).into_bytes());
-            }
-            let decoded = percent_decode(part);
-            subs.push(parse_gently(&decoded)?);
-        }
-        return Ok(FilterOptions::Combine(subs));
-    }
-    Err(invalid())
-}
-
-pub fn parse_filter(existing: &mut Option<FilterOptions>, raw: &[u8]) -> Result<()> {
-    let parsed = parse_gently(raw).map_err(Error::Fatal)?;
-    *existing = Some(match existing.take() {
-        None => parsed,
-        Some(FilterOptions::Combine(mut parts)) => match parsed {
-            FilterOptions::Combine(more) => {
-                parts.extend(more);
-                FilterOptions::Combine(parts)
-            }
-            other => {
-                parts.push(other);
-                FilterOptions::Combine(parts)
-            }
-        },
-        Some(old) => match parsed {
-            FilterOptions::Combine(mut more) => {
-                let mut parts = vec![old];
-                parts.append(&mut more);
-                FilterOptions::Combine(parts)
-            }
-            other => FilterOptions::Combine(vec![old, other]),
-        },
-    });
-    Ok(())
-}
+pub use crate::list_filter::parse_filter;
 
 #[derive(Default)]
 struct OmitSet {
@@ -330,9 +198,9 @@ impl FilterInstance {
                     Err(ReadError::Failed(error)) => return Err(error),
                 };
                 if object.kind != ObjectKind::Blob {
-                    return Err(Error::Fatal(
-                        b"unable to parse sparse filter data".to_vec(),
-                    ));
+                    let mut text = b"unable to parse sparse filter data in ".to_vec();
+                    text.extend_from_slice(oid.to_string().as_bytes());
+                    return Err(Error::Fatal(text));
                 }
                 let patterns = parse_sparse_patterns(&object.data);
                 NodeState::Sparse(SparseState {

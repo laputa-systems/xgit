@@ -193,9 +193,16 @@ fn read_header(stream: &mut dyn Read) -> Result<Vec<u8>> {
     Ok(header.to_vec())
 }
 
+/// The `fetch.fsck.*` checks, and the text upstream appends to `--strict` for them.
+struct FsckConfig {
+    options: fsck_object::Options,
+    /// `=<msg>=<value>,...`, empty when no message type is configured.
+    suffix: Vec<u8>,
+}
+
 /// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*`, warning about and ignoring an
 /// unknown message id instead of refusing the configuration.
-fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind) -> Result<fsck_object::Options> {
+fn fetch_fsck_config(config: &Config, environment: &Environment, hash: HashKind) -> Result<FsckConfig> {
     let mut options = fsck_object::Options::new(hash, true);
     let mut list: Vec<u8> = Vec::new();
     let mut separate = false;
@@ -232,7 +239,61 @@ fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind
     if !list.is_empty() {
         options.set_msg_types(&list)?;
     }
-    Ok(options)
+    let mut suffix = Vec::new();
+    if !list.is_empty() {
+        suffix.push(b'=');
+        suffix.extend_from_slice(&list);
+    }
+    Ok(FsckConfig { options, suffix })
+}
+
+/// Upstream `--pack_header=%u,%u`, from the header bytes a stream reported.
+fn pack_header_argument(header: &[u8]) -> Vec<u8> {
+    let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let entries = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    format!("--pack_header={version},{entries}").into_bytes()
+}
+
+/// The arguments upstream `fetch-pack` gives its `git index-pack` child, without the program.
+fn index_pack_arguments(
+    args: &Args,
+    fsck: Option<&FsckConfig>,
+    keep: Option<&[u8]>,
+    check_self: bool,
+    pass_header: bool,
+    header: &[u8],
+) -> Vec<Vec<u8>> {
+    let mut arguments = vec![b"index-pack".to_vec(), b"--stdin".to_vec()];
+    if !args.quiet && !args.no_progress {
+        arguments.push(b"-v".to_vec());
+    }
+    if args.use_thin_pack {
+        arguments.push(b"--fix-thin".to_vec());
+    }
+    if let Some(message) = keep {
+        let mut option = b"--keep=".to_vec();
+        option.extend_from_slice(message);
+        arguments.push(option);
+    }
+    if check_self {
+        arguments.push(b"--check-self-contained-and-connected".to_vec());
+    }
+    if args.from_promisor {
+        arguments.push(b"--promisor".to_vec());
+    }
+    if pass_header {
+        arguments.push(pack_header_argument(header));
+    }
+    if let Some(fsck) = fsck {
+        if args.from_promisor {
+            arguments.push(b"--fsck-objects".to_vec());
+        } else {
+            let mut option = b"--strict".to_vec();
+            option.extend_from_slice(&fsck.suffix);
+            arguments.push(option);
+        }
+    }
+    arguments
 }
 
 fn parse_lockfile(output: &[u8], objects_display: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -397,6 +458,11 @@ fn index_pack_receive(
     let temp_path = PathBuf::from(std::ffi::OsStr::from_bytes(&temp_name));
     let check_self = args.check_self_contained_and_connected && !uri_mode;
     let capture = args.pack_lockfiles || fsck || uri_mode;
+    let fsck_config = if fsck {
+        Some(fetch_fsck_config(intake.config, pack_environment, hash)?)
+    } else {
+        None
+    };
     let outcome = (|| -> Result<(bool, Vec<Oid>)> {
         let (options, settings) = (|| -> Result<_> {
             copy_to_file(stream, &mut temp_file)?;
@@ -405,14 +471,8 @@ fn index_pack_receive(
                 .map_err(|error| Error::io("cannot open", &temp_path, &error))?;
             let mut connectivity = check_self;
             let self_contained = check_self;
-            let mut content = None;
-            if fsck {
-                if args.from_promisor || uri_mode {
-                    content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
-                } else {
-                    connectivity = true;
-                    content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
-                }
+            if fsck_config.is_some() && !(args.from_promisor || uri_mode) {
+                connectivity = true;
             }
             let keep = if (do_keep || uri_mode) && (args.lock_pack || unpack_limit(intake.config)? != 0) {
                 Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
@@ -426,6 +486,7 @@ fn index_pack_receive(
                 intake.config.flag("pack.writereverseindex")?.unwrap_or(true)
             };
             let settings = IndexSettings::from_config(intake.config)?;
+            let content = fsck_config.as_ref().map(|fsck| fsck.options.clone());
             let options = Options {
                 source: Source::Stream {
                     input: input_file,
@@ -456,7 +517,16 @@ fn index_pack_receive(
             }
             Ok(())
         };
-        let status = index_pack::run(
+        let arguments = index_pack_arguments(
+            intake.args,
+            fsck_config.as_ref(),
+            options.keep.as_deref(),
+            options.checks.self_contained,
+            pass_header,
+            header,
+        );
+        let trace = crate::fetch_pack::trace_git_child(&arguments);
+        let status = match index_pack::run(
             &options,
             &settings,
             Some(intake.repository),
@@ -464,7 +534,16 @@ fn index_pack_receive(
             intake.directory,
             &mut out,
             &mut *intake.err,
-        )?;
+        ) {
+            Ok(status) => {
+                trace.exit(None, i32::from(status));
+                status
+            }
+            Err(error) => {
+                trace.exit(None, 128);
+                return Err(error);
+            }
+        };
         (|| -> Result<(bool, Vec<Oid>)> {
             if status != 0 && !(check_self && status == 1) {
                 return Err(Error::fatal("index-pack failed"));
@@ -513,7 +592,7 @@ pub fn index_downloaded_pack(
     lock_pack: bool,
 ) -> Result<(Vec<u8>, Vec<Oid>)> {
     let fsck = fsck_objects(config)?;
-    let content = if fsck { Some(fetch_fsck_options(config, environment, hash)?) } else { None };
+    let content = if fsck { Some(fetch_fsck_config(config, environment, hash)?.options) } else { None };
     let keep = if lock_pack || unpack_limit(config)? != 0 {
         Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
     } else {
@@ -575,7 +654,7 @@ pub fn finish_missing_modules(
     if oids.is_empty() {
         return Ok(());
     }
-    let options = fetch_fsck_options(config, environment, hash)?;
+    let options = fetch_fsck_config(config, environment, hash)?.options;
     let notices = Notices::default();
     let mut checker = fsck_object::Checker::new(options, notices.clone());
     let mut failed = false;

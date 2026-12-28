@@ -163,6 +163,13 @@ fn parse_proc_stat(bytes: &[u8]) -> Option<(Vec<u8>, libc::pid_t)> {
     Some((name, ppid))
 }
 
+/// A fresh descriptor for standard error, for a background thread that must report while
+/// another thread holds the standard library's stderr lock.
+pub(crate) fn stderr_file() -> Option<std::fs::File> {
+    let fd = rustix::io::dup(std::io::stderr()).ok()?;
+    Some(std::fs::File::from(fd))
+}
+
 /// The account of the real user, or `None` when the database has no entry for it.
 pub fn account() -> Option<Account> {
     let entry = password_entry(AccountKey::User(rustix::process::getuid().as_raw()))?;

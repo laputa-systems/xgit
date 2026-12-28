@@ -126,7 +126,9 @@ impl<'a> Reader<'a> {
     pub(super) fn read_reporting(&self, visit: Visit<'_>) -> Result<Outcome> {
         let notices = Notices::default();
         let result = self.read(&notices, visit);
-        let _ = notices.write_to(&mut io::stderr().lock());
+        if let Some(mut stderr) = crate::system::stderr_file() {
+            let _ = notices.write_to(&mut stderr);
+        }
         result
     }
 

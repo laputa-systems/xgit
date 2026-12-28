@@ -5,9 +5,10 @@
 //! `get_remote_refs` / `process_ack` paths of protocol v2.
 
 use std::collections::{BinaryHeap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -760,6 +761,33 @@ fn remove_duplicates_in_refs(sought: &mut Vec<Sought>) {
     sought.retain(|entry| seen.insert(entry.name.clone()));
 }
 
+/// Upstream `write_promisor_file`: one `<oid> <name>` line per sought ref, written beside the
+/// pack whose lock file is `lockfile`.
+fn write_promisor_file(lockfile: &[u8], sought: &[Sought]) -> Result<()> {
+    let Some(base) = lockfile.strip_suffix(b".keep") else {
+        return Err(Error::fatal(format!(
+            "name of pack lockfile should end with .keep (was '{}')",
+            String::from_utf8_lossy(lockfile)
+        )));
+    };
+    let mut name = base.to_vec();
+    name.extend_from_slice(b".promisor");
+    let path = PathBuf::from(OsString::from_vec(name));
+    let mut contents = Vec::new();
+    for entry in sought {
+        contents.extend_from_slice(entry.oid.to_string().as_bytes());
+        contents.push(b' ');
+        contents.extend_from_slice(&entry.name);
+        contents.push(b'\n');
+    }
+    let mut lock = crate::lockfile::Lock::acquire(&path, crate::lockfile::LockOptions::default())?;
+    lock.write_all(&contents)
+        .and_then(|()| lock.commit())
+        .map_err(|_| {
+            Error::fatal(format!("could not write '{}' promisor file", path.display()))
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ack {
     Nak,
@@ -1022,6 +1050,7 @@ impl Client<'_> {
             }
             self.setup_shallow_before_pack()?;
             self_contained = self.get_pack(reader, lockfiles, false)?.0;
+            self.write_promisor_note(sought, lockfiles)?;
         }
         Ok((remote_refs, self_contained))
     }
@@ -1487,6 +1516,16 @@ impl Client<'_> {
         Ok(())
     }
 
+    /// Upstream `create_promisor_file`: once the pack of a promisor remote is in place,
+    /// the note beside it names the refs that were sought instead of staying empty.
+    fn write_promisor_note(&self, sought: &[Sought], lockfiles: &[Vec<u8>]) -> Result<()> {
+        if !self.args.from_promisor {
+            return Ok(());
+        }
+        let Some(lockfile) = lockfiles.first() else { return Ok(()) };
+        write_promisor_file(lockfile, sought)
+    }
+
     fn get_pack<R: Read + Write>(
         &mut self,
         reader: &mut pktline::Reader<R>,
@@ -1667,6 +1706,7 @@ impl Client<'_> {
                         for oid in missing {
                             self.gitmodules_found.insert(oid);
                         }
+                        self.write_promisor_note(sought, lockfiles)?;
                         self.check_stateless_delimiter(reader)?;
                         Ok(self_contained)
                     })()?;
@@ -2056,47 +2096,59 @@ impl Client<'_> {
     }
 
     fn check_connected(&self, fetched: &[Ref]) -> Result<bool> {
-        crate::fetch::connectivity::trace_rev_list(
+        let roots: Vec<Oid> = fetched.iter().map(|reference| reference.oid).collect();
+        let has_promisor = self.odb.has_promisor_remote();
+        if has_promisor
+            && crate::fetch::connectivity::all_in_promisor_packs(self.odb, &roots)?
+        {
+            return Ok(true);
+        }
+        let child = crate::fetch::connectivity::trace_check(
             self.repository,
             &crate::fetch::connectivity::Options {
                 is_deepening_fetch: true,
                 shallow_file: self.shallow.alternate_path().map(<std::path::Path>::to_path_buf),
                 ..crate::fetch::connectivity::Options::default()
             },
+            has_promisor,
         );
-        let mut stack: Vec<Oid> = fetched.iter().map(|reference| reference.oid).collect();
-        let mut seen = HashSet::new();
-        while let Some(oid) = stack.pop() {
-            if !seen.insert(oid) {
-                continue;
-            }
-            let Some(object) = self.odb.read(&oid).map_err(Error::from)? else { return Ok(false) };
-            match object.kind {
-                ObjectKind::Commit => {
-                    let Ok(headers) = crate::commit_object::Headers::parse(&oid, &object.data) else {
-                        return Ok(false);
-                    };
-                    stack.push(headers.tree);
-                    if !self.shallow.contains(&oid) {
-                        stack.extend(headers.parents);
-                    }
+        let outcome = (|| -> Result<bool> {
+            let mut stack: Vec<Oid> = roots;
+            let mut seen = HashSet::new();
+            while let Some(oid) = stack.pop() {
+                if !seen.insert(oid) {
+                    continue;
                 }
-                ObjectKind::Tree => {
-                    for entry in tree::entries(&object.data, self.client_hash) {
-                        let Ok(entry) = entry else { return Ok(false) };
-                        if entry.mode != tree::Mode::GITLINK {
-                            stack.push(entry.oid);
+                let Some(object) = self.odb.read(&oid).map_err(Error::from)? else { return Ok(false) };
+                match object.kind {
+                    ObjectKind::Commit => {
+                        let Ok(headers) = crate::commit_object::Headers::parse(&oid, &object.data) else {
+                            return Ok(false);
+                        };
+                        stack.push(headers.tree);
+                        if !self.shallow.contains(&oid) {
+                            stack.extend(headers.parents);
                         }
                     }
+                    ObjectKind::Tree => {
+                        for entry in tree::entries(&object.data, self.client_hash) {
+                            let Ok(entry) = entry else { return Ok(false) };
+                            if entry.mode != tree::Mode::GITLINK {
+                                stack.push(entry.oid);
+                            }
+                        }
+                    }
+                    ObjectKind::Tag => {
+                        let Ok(Some(tag)) = Tag::parse(&oid, &object.data) else { return Ok(false) };
+                        stack.push(tag.target);
+                    }
+                    ObjectKind::Blob => {}
                 }
-                ObjectKind::Tag => {
-                    let Ok(Some(tag)) = Tag::parse(&oid, &object.data) else { return Ok(false) };
-                    stack.push(tag.target);
-                }
-                ObjectKind::Blob => {}
             }
-        }
-        Ok(true)
+            Ok(true)
+        })();
+        child.exit(None, if matches!(outcome, Ok(true)) { 0 } else { 128 });
+        outcome
     }
 }
 

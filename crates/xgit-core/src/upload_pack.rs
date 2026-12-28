@@ -730,14 +730,7 @@ fn parse_deepen_since(text: &[u8]) -> Option<u64> {
 }
 
 pub(crate) fn filter_config_name(filter: &FilterOptions) -> &'static str {
-    match filter {
-        FilterOptions::BlobNone => "blob:none",
-        FilterOptions::BlobLimit(_) => "blob:limit",
-        FilterOptions::TreeDepth(_) => "tree",
-        FilterOptions::SparseOid(_) => "sparse:oid",
-        FilterOptions::ObjectType(_) => "object:type",
-        FilterOptions::Combine(_) => "combine",
-    }
+    crate::list_filter::config_name(filter)
 }
 
 fn filter_allowed(policy: &Policy, name: &[u8]) -> bool {
@@ -1187,8 +1180,9 @@ fn check_non_tip(service: &Service, data: &mut UploadData, out: &mut dyn Write) 
         .find(|oid| !data.is_our_ref(service, oid))
         .unwrap_or_else(|| Oid::null(service.hash));
     let text = format!("upload-pack: not our ref {bad}");
-    let mut stderr = io::stderr().lock();
-    let _ = writeln!(stderr, "error: git upload-pack: not our ref {bad}");
+    if let Some(mut stderr) = crate::system::stderr_file() {
+        let _ = writeln!(stderr, "error: git upload-pack: not our ref {bad}");
+    }
     let mut writer = PacketWriter { out, sideband: false };
     writer.error(text.as_bytes())?;
     Err(Error::Status(128))

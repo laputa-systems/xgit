@@ -208,8 +208,13 @@ fn fold(options: &mut Options, events: &[Event<Id>]) -> Result<()> {
                 if !set {
                     options.filter = None;
                     options.no_filter = true;
-                } else {
-                    options.filter = value();
+                } else if let Some(spec) = value() {
+                    let mut parsed = None;
+                    if let Some(existing) = &options.filter {
+                        xgit_core::list_filter::parse_filter(&mut parsed, existing)?;
+                    }
+                    xgit_core::list_filter::parse_filter(&mut parsed, &spec)?;
+                    options.filter = parsed.as_ref().map(xgit_core::list_filter::expand_filter);
                     options.no_filter = false;
                 }
             }
