@@ -12,7 +12,6 @@ t0411-clone-from-partial	5-7
 t0611-reftable-httpd	1
 t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
-t1461-refs-list	420,423
 t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
 t1517-outside-repo	236-237,314-315
@@ -65,7 +64,6 @@ t5604-clone-reference	27-29,31,33,35
 t5605-clone-local	9-11,13-14,21,23
 t5607-clone-bundle	3,5-6,8,12-13,17
 t5614-clone-submodules-shallow	2-7,9
-t5616-partial-clone	15,17,20,23,35-36,45,49
 t5617-clone-submodules-remote	3-9
 t5619-clone-local-ambiguous-transport	1-2
 t5620-backfill	9-10
