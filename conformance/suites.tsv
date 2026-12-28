@@ -12,7 +12,7 @@ t0009-git-dir-validation	B	S01	required
 t0010-racy-git	C	S07	required	
 t0012-help	I	S01	required	
 t0013-sha1dc	A	S03	required	
-t0014-alias	B	S02	required	
+t0014-alias	B	S02	required		run-command
 t0017-env-helper	I	S01	required	
 t0018-advice	I	S01	required	
 t0019-json-writer	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
