@@ -88,9 +88,10 @@ impl Index {
             }
             Err(error) => return Err(error),
         };
+        let new_shared = shared.is_some();
         if let Some(shared) = shared.take() {
-            let dir = lock.target().parent().map_or_else(|| std::path::PathBuf::from("."), |path| path.to_owned());
-            if matches!(split::store_shared(&dir, &shared, policy)?, StoreOutcome::CannotCreate) {
+            let dir = repository.git_dir.as_path();
+            if matches!(split::store_shared(dir, &shared, policy, notices)?, StoreOutcome::CannotCreate) {
                 data = match self.encode_with_link(policy, worktree, notices, None) {
                     Ok(data) => data,
                     Err(error @ Error::Failed { .. }) => {
@@ -118,6 +119,14 @@ impl Index {
         }
         self.timestamp = Stat::from_metadata(&meta).modified;
         self.changed = false;
+        if !new_shared
+            && let Some(base_oid) = self.split_base_oid().filter(|oid| !oid.is_null()).copied()
+        {
+            let shared = repository.git_dir.join(format!("sharedindex.{base_oid}"));
+            if !split::freshen(&shared) {
+                notices.warning(format!("could not freshen shared index '{}'", shared.display()));
+            }
+        }
         Ok(())
     }
 
@@ -183,7 +192,7 @@ impl Index {
         if let Some(content) = link {
             extensions.push(SPLIT_INDEX, content)?;
         }
-        if let Some(content) = self.extension(CACHE_TREE).filter(|_| !has_null_id) {
+        if let Some(content) = self.extension(CACHE_TREE).filter(|_| !has_null_id && !self.drop_cache_tree) {
             extensions.push(CACHE_TREE, content)?;
         }
         if let Some(records) = &self.resolve_undo {

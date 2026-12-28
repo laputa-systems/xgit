@@ -17,10 +17,19 @@ use crate::{Error, Result};
 const DEFAULT_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SplitSetting {
+pub(super) enum SplitSetting {
     Keep,
     Enable,
     Disable,
+}
+
+/// `core.splitIndex` as a boolean; unset or invalid keeps the index as it is.
+pub(super) fn configured_split(config: &Config) -> SplitSetting {
+    match maybe_flag(config, "core.splitindex") {
+        Some(true) => SplitSetting::Enable,
+        Some(false) => SplitSetting::Disable,
+        None => SplitSetting::Keep,
+    }
 }
 
 /// Everything outside the index that decides what its file looks like: configuration,
@@ -64,11 +73,7 @@ impl<'a> WritePolicy<'a> {
     ) -> Result<Self> {
         let config = &repository.config;
         let many_files = config.flag("feature.manyfiles")?.unwrap_or(false);
-        let split_setting = match maybe_flag(config, "core.splitindex") {
-            Some(true) => SplitSetting::Enable,
-            Some(false) => SplitSetting::Disable,
-            None => SplitSetting::Keep,
-        };
+        let split_setting = configured_split(config);
         let untracked_cache = match config.string("core.untrackedcache")? {
             Some(value) => config::parse_bool(value).or(many_files.then_some(true)),
             None => many_files.then_some(true),

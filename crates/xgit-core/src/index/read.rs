@@ -30,6 +30,17 @@ const MAX_EXPANSION: usize = 128;
 impl Index {
     /// Reads an index file. A missing file is an empty index.
     pub fn read(path: &Path, hash: HashKind, notices: &Notices) -> Result<Self> {
+        Self::read_located(path, None, hash, notices)
+    }
+
+    /// Reads an index file, looking for the shared base of a split index in `git_dir` first and
+    /// next to `path` second. Upstream `read_index_from`.
+    pub(super) fn read_located(
+        path: &Path,
+        git_dir: Option<&Path>,
+        hash: HashKind,
+        notices: &Notices,
+    ) -> Result<Self> {
         let failed = |what: &str, error: &std::io::Error| {
             let text = format!(": {what}: {}", errno_text(error));
             Error::Fatal(message([&path as _, &text as _]))
@@ -42,7 +53,7 @@ impl Index {
         let meta = file.metadata().map_err(|error| failed("cannot stat the open index", &error))?;
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(|error| failed("unable to map index file", &error))?;
-        let mut index = Self::parse(path, &data, hash, notices)?;
+        let mut index = Self::parse_located(path, &data, hash, notices, git_dir)?;
         index.timestamp = Stat::from_metadata(&meta).modified;
         Ok(index)
     }
@@ -50,8 +61,18 @@ impl Index {
     /// Parses a whole file and checks its order and its checksum. A checksum of zeros, which
     /// `index.skipHash` writes, is not checked.
     pub fn parse(path: &Path, data: &[u8], hash: HashKind, notices: &Notices) -> Result<Self> {
+        Self::parse_located(path, data, hash, notices, None)
+    }
+
+    fn parse_located(
+        path: &Path,
+        data: &[u8],
+        hash: HashKind,
+        notices: &Notices,
+        git_dir: Option<&Path>,
+    ) -> Result<Self> {
         let (index, raw) = parse_raw(path, data, hash, notices)?;
-        finish_parse(index, raw, path, hash, notices)
+        finish_parse(index, raw, path, hash, notices, git_dir)
     }
 
     fn parse_extensions(&mut self, mut data: &[u8], notices: &Notices) -> Result<RawParse> {
@@ -164,25 +185,42 @@ fn finish_parse(
     path: &Path,
     hash: HashKind,
     notices: &Notices,
+    git_dir: Option<&Path>,
 ) -> Result<Index> {
     let RawParse { link, fsmonitor } = raw;
     match link {
         Some(link) if !link.base_oid.is_null() => {
             let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            let base_path = parent.join(format!("sharedindex.{}", link.base_oid));
-            let data = match std::fs::read(&base_path) {
-                Ok(data) => data,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::fatal(format!(
-                        "broken index, expect {} in {}, got {}",
-                        link.base_oid,
-                        base_path.display(),
-                        Oid::null(hash)
-                    )));
-                }
-                Err(error) => return Err(Error::io("cannot read", &base_path, &error)),
+            let adjacent = parent.join(format!("sharedindex.{}", link.base_oid));
+            let primary = git_dir.map(|dir| dir.join(format!("sharedindex.{}", link.base_oid)));
+            let base_path = primary.clone().unwrap_or_else(|| adjacent.clone());
+            let missing = || {
+                Error::fatal(format!(
+                    "broken index, expect {} in {}, got {}",
+                    link.base_oid,
+                    base_path.display(),
+                    Oid::null(hash)
+                ))
             };
-            let (base_index, base_raw) = parse_raw(&base_path, &data, hash, notices)?;
+            let read = |candidate: &Path| match std::fs::read(candidate) {
+                Ok(data) => Ok(Some(data)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(Error::io("cannot read", candidate, &error)),
+            };
+            let (used_path, data) = match primary.as_deref() {
+                Some(primary) => match read(primary)? {
+                    Some(data) => (primary.to_owned(), data),
+                    None => match read(&adjacent)? {
+                        Some(data) => (adjacent.clone(), data),
+                        None => return Err(missing()),
+                    },
+                },
+                None => match read(&adjacent)? {
+                    Some(data) => (adjacent.clone(), data),
+                    None => return Err(missing()),
+                },
+            };
+            let (base_index, base_raw) = parse_raw(&used_path, &data, hash, notices)?;
             if base_raw.link.is_some() {
                 return Err(Error::fatal("a shared index cannot be split"));
             }
@@ -198,6 +236,7 @@ fn finish_parse(
                     got
                 )));
             }
+            let _ = split::freshen(&base_path);
             let base_entries = base_index.entries;
             if base_entries.iter().any(|entry| entry.path.is_empty()) {
                 return Err(corrupt());

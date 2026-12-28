@@ -4,11 +4,13 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 use super::read::{encode_ewah, parse_ewah};
 use super::{Entry, Index, Worktree, WritePolicy};
+use crate::error::errno_text;
 use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
 use crate::{Error, Result};
@@ -207,6 +209,13 @@ pub(super) fn prepare(
         }
         shared_out = Some(SharedIndex { bytes, oid: trailer });
     }
+    if index
+        .split
+        .as_ref()
+        .is_some_and(|split| split.base.iter().any(|entry| entry.oid.is_null()))
+    {
+        index.drop_cache_tree = true;
+    }
     let (entries, link) = split_plan(index, worktree)?;
     Ok(Prepared::Split { entries, link, shared: shared_out })
 }
@@ -277,6 +286,7 @@ pub(super) fn store_shared(
     dir: &Path,
     shared: &SharedIndex,
     policy: &WritePolicy<'_>,
+    notices: &Notices,
 ) -> Result<StoreOutcome> {
     let mut temp = None;
     for _ in 0..16384 {
@@ -308,5 +318,65 @@ pub(super) fn store_shared(
         let _ = fs::remove_file(&temp);
         return Err(Error::io("unable to rename", &temp, &error));
     }
+    clean_shared_index_files(dir, &shared.oid, policy, notices)?;
     Ok(StoreOutcome::Written)
+}
+
+/// Removes shared index files older than `splitIndex.sharedIndexExpire`, keeping the one just
+/// written. Upstream `clean_shared_index_files`.
+fn clean_shared_index_files(
+    dir: &Path,
+    current: &Oid,
+    policy: &WritePolicy<'_>,
+    notices: &Notices,
+) -> Result<()> {
+    let now = crate::date::now(policy.environment());
+    let configured = policy.repository().config.string("splitindex.sharedindexexpire")?;
+    let text = configured.unwrap_or(b"2.weeks.ago");
+    if text != b"now" && crate::date::approxidate(text, now) >= now {
+        let mut message = b"Invalid splitIndex.sharedIndexExpire: '".to_vec();
+        message.extend_from_slice(text);
+        message.push(b'\'');
+        return Err(Error::fatal(message));
+    }
+    let expiration = crate::date::approxidate(text, now) as u64;
+    if expiration == 0 {
+        return Ok(());
+    }
+    let current_hex = current.to_string();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            notices.error(format!("unable to open git dir: {}: {}", dir.display(), errno_text(&error)));
+            return Ok(());
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(hex) = name.as_os_str().as_bytes().strip_prefix(b"sharedindex.") else { continue };
+        if hex == current_hex.as_bytes() {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                notices.error(format!("could not stat '{}': {}", path.display(), errno_text(&error)));
+                continue;
+            }
+        };
+        if (meta.mtime() as u64) <= expiration
+            && let Err(error) = fs::remove_file(&path)
+        {
+            notices.warning(format!("unable to unlink: {}: {}", path.display(), errno_text(&error)));
+        }
+    }
+    Ok(())
+}
+
+/// Sets a file's access and modification times to now. Upstream `freshen_shared_index`.
+pub(super) fn freshen(path: &Path) -> bool {
+    const NOW: rustix::fs::Timespec = rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_NOW };
+    let times = rustix::fs::Timestamps { last_access: NOW, last_modification: NOW };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &times, rustix::fs::AtFlags::empty()).is_ok()
 }
