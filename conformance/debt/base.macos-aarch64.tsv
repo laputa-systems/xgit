@@ -11,7 +11,6 @@ t0210-trace2-normal	14
 t0410-partial-clone	11,13-17,34,41
 t0411-clone-from-partial	5-7
 t0611-reftable-httpd	1
-t1006-cat-file	356-375,400,411,413,415
 t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
 t1050-large	4-12,15,18-19,25
