@@ -156,3 +156,68 @@ pub(super) static DEPRECATED_BUILTINS: &[&str] = &[
     "pack-redundant",
     "whatchanged",
 ];
+
+/// Builtins whose commands do not use parse-options, from the `NO_PARSEOPT` flags of
+/// upstream `git.c`.
+pub(super) static NO_PARSEOPT_BUILTINS: &[&str] = &[
+    "check-ref-format",
+    "credential",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "fetch-pack",
+    "get-tar-commit-id",
+    "index-pack",
+    "mailsplit",
+    "merge-index",
+    "merge-ours",
+    "merge-recursive",
+    "merge-recursive-ours",
+    "merge-recursive-theirs",
+    "merge-subtree",
+    "pack-redundant",
+    "remote-ext",
+    "remote-fd",
+    "rev-list",
+    "rev-parse",
+    "unpack-file",
+    "unpack-objects",
+    "upload-archive",
+    "upload-archive--writer",
+];
+
+/// Non-builtin `git-*` programs that upstream's build installs into its exec path. xgit is
+/// one relocatable binary, so the prefix stages only some of their names; `--list-cmds=main`
+/// still lists what an upstream installation provides.
+pub(super) static HELPERS: &[&str] = &[
+    "archimport",
+    "cvsexportcommit",
+    "cvsimport",
+    "cvsserver",
+    "daemon",
+    "difftool--helper",
+    "filter-branch",
+    "http-backend",
+    "http-fetch",
+    "http-push",
+    "imap-send",
+    "instaweb",
+    "merge-octopus",
+    "merge-one-file",
+    "merge-resolve",
+    "mergetool",
+    "p4",
+    "quiltimport",
+    "remote-ftp",
+    "remote-ftps",
+    "remote-http",
+    "remote-https",
+    "request-pull",
+    "send-email",
+    "sh-i18n--envsubst",
+    "shell",
+    "submodule",
+    "svn",
+    "web--browse",
+];
