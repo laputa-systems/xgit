@@ -364,8 +364,9 @@ fn parse_args(
                         };
                         cli.combined_all_paths = false;
                     }
-                    "--graph" | "--no-graph" | "--all" | "--branches" | "--tags"
-                    | "--remotes" | "--decorate" => {
+                    // diff-tree never advances graph state, so --graph draws no rows.
+                    "--graph" | "--no-graph" => {}
+                    "--all" | "--branches" | "--tags" | "--remotes" | "--decorate" => {
                         return Err(Error::unsupported(format!("diff-tree {name_str}")));
                     }
                     _ => {
