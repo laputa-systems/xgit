@@ -20,7 +20,6 @@ t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
 t1517-outside-repo	236-237,314-315
 t1600-index	18
-t1701-racy-split-index	2-31
 t1800-hook	50-52,54-55
 t1901-repo-structure	2
 t2080-parallel-checkout-basics	8
