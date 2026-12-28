@@ -742,6 +742,13 @@ pub fn run(
 
     setup::write_configs(environment, &repository, &submodule_entries)?;
     setup::reload(&mut repository, environment)?;
+    if early.is_bundle
+        && let Some(path) = &early.source_path
+        && let Ok((header, _file)) = crate::bundle::read_bundle_header(path)
+        && header.filter.is_some()
+    {
+        return Err(Error::fatal("cannot clone from filtered bundle"));
+    }
     if repository.config.flag("extensions.submodulepathconfig")?.unwrap_or(false) {
         repository.format.submodule_path_config = true;
         if repository.format.version < 1 {
@@ -990,10 +997,11 @@ pub fn run(
         Ok((is_local, progress))
     })()?;
     let lockfiles = (|| -> Result<Vec<Vec<u8>>> {
-        let Early { options, filter, deepen, source_path, depth_value, .. } = &*early;
+        let Early { options, filter, deepen, source_path, depth_value, is_bundle, .. } = &*early;
         let Mid { early_url, repository, remote_bundles, reject_shallow, branch_single, mapped_option, .. } = &*mid;
         let deepen = *deepen;
         let depth_value = *depth_value;
+        let is_bundle = *is_bundle;
         let reject_shallow = *reject_shallow;
         let branch_single = *branch_single;
         let mut lockfiles = Vec::new();
@@ -1052,33 +1060,50 @@ pub fn run(
         }
     } else if let Some(mapped_refs) = &mapped_option {
         if !mapped_refs.is_empty() {
-            let fetch_url = match &source_path {
-                Some(path) => path.as_os_str().as_bytes().to_vec(),
-                None => early_url.clone(),
-            };
-            let filter_for_fetch = filter.clone().unwrap_or(Filter::None);
-            let settings = setup::FetchSettings {
-                upload_pack: &options.upload_pack,
-                family: options.family,
-                verbosity: options.verbosity,
-                progress,
-                include_tag: branch_single,
-                depth: depth_value,
-                deepen_since: options.shallow_since.as_deref(),
-                deepen_not: &options.shallow_exclude,
-                reject_shallow,
-                filter: filter_for_fetch,
-                check_self_contained: !deepen && filter.is_none(),
-            };
-            lockfiles = setup::fetch_mapped_refs(
-                environment,
-                &repository,
-                directory,
-                &fetch_url,
-                mapped_refs,
-                &settings,
-                err,
-            )?;
+            if let Some(path) = source_path.as_ref().filter(|_| is_bundle) {
+                let mut sink = |_: &[u8]| -> Result<()> { Ok(()) };
+                let status = crate::bundle::fetch_from_bundle(
+                    repository,
+                    environment,
+                    directory,
+                    path,
+                    progress,
+                    &mut sink,
+                    err,
+                )?;
+                if status != 0 {
+                    let _ = err.write_all(b"fatal: remote transport reported error\n");
+                    return Err(Error::Status(128));
+                }
+            } else {
+                let fetch_url = match &source_path {
+                    Some(path) => path.as_os_str().as_bytes().to_vec(),
+                    None => early_url.clone(),
+                };
+                let filter_for_fetch = filter.clone().unwrap_or(Filter::None);
+                let settings = setup::FetchSettings {
+                    upload_pack: &options.upload_pack,
+                    family: options.family,
+                    verbosity: options.verbosity,
+                    progress,
+                    include_tag: branch_single,
+                    depth: depth_value,
+                    deepen_since: options.shallow_since.as_deref(),
+                    deepen_not: &options.shallow_exclude,
+                    reject_shallow,
+                    filter: filter_for_fetch,
+                    check_self_contained: !deepen && filter.is_none(),
+                };
+                lockfiles = setup::fetch_mapped_refs(
+                    environment,
+                    &repository,
+                    directory,
+                    &fetch_url,
+                    mapped_refs,
+                    &settings,
+                    err,
+                )?;
+            }
         }
     }
 

@@ -137,7 +137,7 @@ fn unpack_limit(config: &Config) -> Result<i64> {
     }
 }
 
-fn fsck_objects(config: &Config) -> Result<bool> {
+pub(crate) fn fsck_objects(config: &Config) -> Result<bool> {
     if let Some(value) = config.flag("fetch.fsckobjects")? {
         return Ok(value);
     }
@@ -194,9 +194,9 @@ fn read_header(stream: &mut dyn Read) -> Result<Vec<u8>> {
 }
 
 /// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*`, warning about and ignoring an
-/// unknown message id instead of refusing the configuration.
-fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind) -> Result<fsck_object::Options> {
-    let mut options = fsck_object::Options::new(hash, true);
+/// unknown message id instead of refusing the configuration. Returns the comma-separated
+/// entries without the leading `=` an index-pack option value carries.
+pub(crate) fn fetch_fsck_msg_types(config: &Config, environment: &Environment) -> Result<Vec<u8>> {
     let mut list: Vec<u8> = Vec::new();
     let mut separate = false;
     for entry in config.entries() {
@@ -229,6 +229,12 @@ fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind
         list.push(b'=');
         list.extend_from_slice(value);
     }
+    Ok(list)
+}
+
+fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind) -> Result<fsck_object::Options> {
+    let mut options = fsck_object::Options::new(hash, true);
+    let list = fetch_fsck_msg_types(config, environment)?;
     if !list.is_empty() {
         options.set_msg_types(&list)?;
     }
