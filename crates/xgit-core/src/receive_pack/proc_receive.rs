@@ -448,17 +448,20 @@ pub(super) fn run(
             let _ = interrupt::finish_temporary(path, || std::fs::remove_file(path));
         }
     };
-    if let Some(path) = &capture_path
-        && let Ok(file) = File::open(path)
-    {
-        let mut sink = wire::Sink {
-            out: &mut *diag.out,
-            err: &mut *diag.err,
-            use_sideband: diag.use_sideband,
-        };
-        let mut reader = file;
-        if let Err(error) = copy_stream(&mut reader, &mut sink) {
-            capture_error = Some(error);
+    if let Some(path) = &capture_path {
+        let opened = File::open(path);
+        match opened {
+            Ok(mut reader) => {
+                let mut sink = wire::Sink {
+                    out: &mut *diag.out,
+                    err: &mut *diag.err,
+                    use_sideband: diag.use_sideband,
+                };
+                if let Err(error) = copy_stream(&mut reader, &mut sink) {
+                    capture_error = Some(error);
+                }
+            }
+            Err(error) => capture_error = Some(error),
         }
     }
     cleanup(&capture_path);
