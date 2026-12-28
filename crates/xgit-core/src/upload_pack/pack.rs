@@ -42,7 +42,7 @@ fn generate_pack(service: &Service, data: &UploadData) -> Result<BuiltPack> {
     options.include_tag = data.use_include_tag;
     options.filter = data.filter.clone();
     options.uri_protocols = data.uri_protocols.clone();
-    options.progress = Progress::None;
+    options.progress = if data.no_progress { Progress::None } else { Progress::Normal };
     let mut stderr = Vec::new();
     options.validate(&mut stderr)?;
 
