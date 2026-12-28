@@ -790,6 +790,33 @@ impl Options {
         true
     }
 
+    /// Applies `diff.statNameWidth` and `diff.statGraphWidth` where no explicit width was given.
+    pub fn apply_stat_config(&mut self, config: &Config) -> Result<()> {
+        if self.stat_name_width.is_none()
+            && let Some(value) = config.integer("diff.statnamewidth")?
+            && value > 0
+        {
+            self.stat_name_width = Some(value as usize);
+        }
+        if self.stat_graph_width.is_none()
+            && let Some(value) = config.integer("diff.statgraphwidth")?
+            && value > 0
+        {
+            self.stat_graph_width = Some(value as usize);
+        }
+        Ok(())
+    }
+
+    /// Upstream `init_diffstat_widths`: config defaults and the terminal width.
+    pub fn init_stat_widths(&mut self, config: &Config, environment: &Environment) -> Result<()> {
+        self.apply_stat_config(config)?;
+        if self.stat_width.is_none() {
+            let prefix_width = crate::pretty::utf8_strnwidth(&self.line_prefix, true);
+            self.stat_width = Some(terminal_columns(environment).saturating_sub(prefix_width));
+        }
+        Ok(())
+    }
+
     /// The settings that `git_diff_basic_config` reads; `diff-tree` has no UI options.
     pub fn read_basic_config(&mut self, config: &Config) -> Result<()> {
         if let Some(value) = config.integer("diff.renamelimit")? {
@@ -805,6 +832,23 @@ impl Options {
         }
         Ok(())
     }
+}
+
+/// The width of the terminal on standard output, unless `COLUMNS` overrides it. Upstream
+/// `term_columns`.
+pub(crate) fn terminal_columns(environment: &Environment) -> usize {
+    if let Some(value) = environment.get("COLUMNS")
+        && let Ok(text) = std::str::from_utf8(value.as_encoded_bytes())
+        && let Ok(columns) = text.trim().parse::<i64>()
+        && columns > 0
+    {
+        return columns as usize;
+    }
+    rustix::termios::tcgetwinsize(std::io::stdout())
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|columns| *columns > 0)
+        .unwrap_or(80)
 }
 
 pub fn parse_rename_value(value: &[u8]) -> Result<u8> {
