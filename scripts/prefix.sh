@@ -26,6 +26,18 @@ rm -rf "$prefix"
 mkdir -p "$prefix/bin" "$prefix/libexec/git-core"
 cp "$built" "$prefix/bin/git"
 ln -s ../../bin/git "$prefix/libexec/git-core/git"
+# Shell libraries that the suite and upstream scripts source through `$(git --exec-path)`.
+# Pure runs install this prefix with no oracle tree in reach, so stage them here.
+shared=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.work
+case $profile in
+next) oracle=$shared/src/git-next ;;
+*) oracle=$shared/src/git ;;
+esac
+for library in git-sh-i18n git-sh-setup git-mergetool--lib; do
+	if [ -f "$oracle/$library" ]; then
+		cp "$oracle/$library" "$prefix/libexec/git-core/$library"
+	fi
+done
 for name in git-receive-pack git-upload-archive git-upload-pack scalar; do
 	ln -s git "$prefix/bin/$name"
 done
