@@ -868,10 +868,17 @@ fn show_patch_diff(
         false
     } else if let Some(binary) = driver_binary {
         binary
-    } else if xdiff::is_binary(&result) {
+    } else if super::is_binary_data(env, &result)? {
         true
     } else {
-        parent_data.iter().any(|data| xdiff::is_binary(data))
+        let mut binary = false;
+        for data in &parent_data {
+            if super::is_binary_data(env, data)? {
+                binary = true;
+                break;
+            }
+        }
+        binary
     };
     if is_binary {
         show_combined_header(
