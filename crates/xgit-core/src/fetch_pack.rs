@@ -89,6 +89,7 @@ pub(crate) fn trace_git_child(arguments: &[Vec<u8>]) -> crate::trace2::Child {
 /// Reports the `git fetch` subprocess upstream spawns for a lazy fetch, with the arguments
 /// it carries, since this implementation fetches in-process.
 fn trace_promisor_fetch(args: &Args, dest: &[u8]) -> crate::trace2::Child {
+    let dest = args.promisor_remote_name.as_deref().unwrap_or(dest);
     let mut arguments: Vec<Vec<u8>> = vec![
         b"-c".to_vec(),
         b"fetch.negotiationAlgorithm=noop".to_vec(),
@@ -166,12 +167,14 @@ pub enum Filter {
     None,
     BlobNone,
     BlobLimit(u64),
+    /// `--filter=auto`, resolved from accepted promisor remotes before fetching.
+    Auto,
     /// Any other parsed filter, such as a tree depth, a sparse pattern or a combination.
     Spec(crate::list_objects::FilterOptions),
 }
 
 impl Filter {
-    fn from_options(options: Option<crate::list_objects::FilterOptions>) -> Self {
+    pub(crate) fn from_options(options: Option<crate::list_objects::FilterOptions>) -> Self {
         match options {
             None => Self::None,
             Some(crate::list_objects::FilterOptions::BlobNone) => Self::BlobNone,
@@ -191,6 +194,14 @@ impl Filter {
         Ok(Self::from_options(parsed))
     }
 
+    /// As [`Filter::parse`], accepting `auto` where the command allows it.
+    pub fn parse_allow_auto(spec: &[u8]) -> Result<Self> {
+        if spec == b"auto" {
+            return Ok(Self::Auto);
+        }
+        Self::parse(spec)
+    }
+
     /// Parses every `--filter` specification in order, combining repeated ones as upstream
     /// does.
     ///
@@ -205,11 +216,34 @@ impl Filter {
         Ok(Self::from_options(parsed))
     }
 
+    /// As [`Filter::parse_all`], accepting `auto` where the command allows it.
+    pub fn parse_all_allow_auto(specs: &[Vec<u8>]) -> Result<Self> {
+        if specs.iter().any(|spec| spec.as_slice() == b"auto") {
+            if specs.len() > 1 {
+                return Err(Error::fatal("an 'auto' filter is incompatible with any other filter"));
+            }
+            return Ok(Self::Auto);
+        }
+        Self::parse_all(specs)
+    }
+
+    /// Resolves `--filter=auto` from the filters of accepted promisor remotes. Upstream
+    /// `do_fetch_pack_v2`.
+    pub fn resolve_auto(&mut self, repository: &Repository) -> Result<()> {
+        if !matches!(self, Self::Auto) {
+            return Ok(());
+        }
+        let constructed = crate::promisor::promisor_remote_construct_filter(repository)?;
+        *self = Self::from_options(constructed);
+        Ok(())
+    }
+
     pub fn spec(&self) -> Option<Vec<u8>> {
         match self {
             Self::None => None,
             Self::BlobNone => Some(b"blob:none".to_vec()),
             Self::BlobLimit(limit) => Some(format!("blob:limit={limit}").into_bytes()),
+            Self::Auto => Some(b"auto".to_vec()),
             Self::Spec(options) => Some(crate::list_filter::expand_filter(options)),
         }
     }
@@ -219,6 +253,7 @@ impl Filter {
             Self::None => None,
             Self::BlobNone => Some("blob:none"),
             Self::BlobLimit(_) => Some("blob:limit"),
+            Self::Auto => Some("auto"),
             Self::Spec(options) => Some(crate::list_filter::config_name(options)),
         }
     }
@@ -255,6 +290,8 @@ pub struct Args {
     pub negotiation_restrict_tips: Vec<Oid>,
     pub negotiation_include_tips: Vec<Oid>,
     pub filter: Filter,
+    /// The promisor remote name a lazy fetch represents, for its trace line.
+    pub promisor_remote_name: Option<Vec<u8>>,
 }
 
 impl Default for Args {
@@ -288,6 +325,7 @@ impl Default for Args {
             negotiation_restrict_tips: Vec::new(),
             negotiation_include_tips: Vec::new(),
             filter: Filter::None,
+            promisor_remote_name: None,
         }
     }
 }
@@ -509,15 +547,16 @@ pub fn run_sought(
     })()?;
     let outcome = {
         let FetchSession { effective_args, resume, link } = &mut *session;
-        let args: &Args = effective_args;
         let link = link.as_mut().ok_or_else(|| Error::fatal("fetch link missing"))?;
         let mut reader = pktline::Reader::new(link, HashKind::Sha1);
         reader.die_on_err = true;
-        (|| -> Result<client::FetchResult> {
+        let mut args = effective_args.clone();
+        let outcome = (|| -> Result<client::FetchResult> {
             let (version, caps, remote_refs, server_shallow) = (|| -> Result<_> {
                 if let Some(handoff) = resume.take() {
                     reader.hash = handoff.advertisement.hash;
-                    let caps = client::Caps::from_v2_lines(handoff.caps_lines);
+                    let mut caps = client::Caps::from_v2_lines(handoff.caps_lines);
+                    caps.accept_promisor_remote(environment, repository)?;
                     let refs = handoff
                         .advertisement
                         .refs
@@ -527,6 +566,9 @@ pub fn run_sought(
                     Ok((ProtocolVersion::V2, caps, refs, Vec::new()))
                 } else {
                     let (version, mut caps) = client::discover_version(&mut reader)?;
+                    if version == ProtocolVersion::V2 {
+                        caps.accept_promisor_remote(environment, repository)?;
+                    }
                     let (remote_refs, server_shallow) = match version {
                         ProtocolVersion::V2 => {
                             let refs = match &args.ref_prefixes {
@@ -561,9 +603,11 @@ pub fn run_sought(
                     Ok((version, caps, remote_refs, server_shallow))
                 }
             })()?;
+            args.filter.resolve_auto(repository)?;
+            let args_ref: &Args = &args;
             let hash = reader.hash;
             let mut client = client::Client::new(
-                args,
+                args_ref,
                 environment,
                 config,
                 repository,
@@ -575,7 +619,11 @@ pub fn run_sought(
                 hash,
             )?;
             client.fetch(&mut reader, version, remote_refs, sought, server_shallow)
-        })()
+        })();
+        if outcome.is_ok() {
+            effective_args.filter = args.filter;
+        }
+        outcome
     };
     let link = session.link.take().ok_or_else(|| Error::fatal("fetch link missing"))?;
     let result = finish_sought(link, &session.effective_args, outcome, sought, out, err);

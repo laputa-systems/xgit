@@ -262,7 +262,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let directory = context.directory()?.to_path_buf();
     let mut args = Args::default();
     fold(&mut args, &parsed.events)?;
-    let mut err = std::io::stderr().lock();
+    let mut err = std::io::stderr();
     fetch::run(
         &context.environment,
         &repository,

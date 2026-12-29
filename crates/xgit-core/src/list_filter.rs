@@ -75,6 +75,11 @@ fn has_reserved(spec: &[u8]) -> Option<u8> {
     spec.iter().copied().find(|byte| *byte <= b' ' || RESERVED_NON_WS.contains(byte))
 }
 
+/// Parses one filter specification gently, as upstream `gently_parse_list_objects_filter`.
+pub fn parse_one(raw: &[u8]) -> std::result::Result<FilterOptions, Vec<u8>> {
+    parse_gently(raw)
+}
+
 fn parse_gently(raw: &[u8]) -> std::result::Result<FilterOptions, Vec<u8>> {
     if raw == b"auto" {
         return Err(b"'auto' filter not supported by this command".to_vec());

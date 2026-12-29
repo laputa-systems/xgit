@@ -1053,7 +1053,7 @@ fn trace_local_v2_offer(
         return;
     }
     let hash = service.repository.format.hash;
-    let Ok(lines) = crate::fetch_pack::diag::v2_advertisement_lines(&service.repository.config, &service.environment, hash)
+    let Ok(lines) = crate::fetch_pack::diag::v2_advertisement_lines(&service.repository, &service.environment, hash)
     else {
         return;
     };
@@ -1243,6 +1243,8 @@ pub struct Transport {
     /// A generic `<name>::` or `remote.<name>.vcs` helper, spawned on first use.
     helper: Option<helper::Helper>,
     git_dir: Option<std::path::PathBuf>,
+    /// The client repository whose config accepts advertised promisor remotes.
+    client_repository: Option<Repository>,
     helper_verbose: i32,
     helper_progress: bool,
 }
@@ -1300,6 +1302,7 @@ impl Transport {
                     family: connect::Family::Auto,
                     helper: None,
                     git_dir: None,
+                    client_repository: None,
                     helper_verbose: 0,
                     helper_progress: std::io::stderr().is_terminal(),
                 });
@@ -1325,6 +1328,7 @@ impl Transport {
                 family: connect::Family::Auto,
                 helper: Some(helper),
                 git_dir: None,
+                client_repository: None,
                 helper_verbose: 0,
                 helper_progress: std::io::stderr().is_terminal(),
             });
@@ -1374,6 +1378,7 @@ impl Transport {
             bundle,
             helper: None,
             git_dir: None,
+            client_repository: None,
             helper_verbose: 0,
             helper_progress: std::io::stderr().is_terminal(),
         })
@@ -1401,6 +1406,25 @@ impl Transport {
     /// The directory the helper sees as `GIT_DIR`.
     pub(crate) fn set_git_dir(&mut self, git_dir: std::path::PathBuf) {
         self.git_dir = Some(git_dir);
+    }
+
+    /// The client repository whose configuration accepts server-advertised promisor remotes.
+    pub(crate) fn set_client_repository(&mut self, repository: &Repository) {
+        self.client_repository = Some(Repository {
+            git_dir: repository.git_dir.clone(),
+            common_dir: repository.common_dir.clone(),
+            work_tree: repository.work_tree.clone(),
+            worktree_config_is_bogus: repository.worktree_config_is_bogus,
+            format: repository.format.clone(),
+            config: repository.config.clone(),
+            setup: repository.setup.clone(),
+        });
+    }
+
+    fn accept_promisor_advertisement(&self, caps: &V2Caps) -> Result<Option<Vec<u8>>> {
+        let Some(repository) = &self.client_repository else { return Ok(None) };
+        let Some(info) = caps.feature_value(b"promisor-remote") else { return Ok(None) };
+        crate::promisor::promisor_remote_reply(&self.environment, repository, info)
     }
 
     /// Upstream `transport_set_verbosity`: an option only, so the helper sees what was asked.
@@ -1526,12 +1550,23 @@ impl Transport {
                         None if !self.remote_server_options.is_empty() => Some(self.remote_server_options.as_slice()),
                         None => None,
                     };
+                    if version == ProtocolVersion::V2
+                        && let Some(repository) = &self.client_repository
+                        && let Some(info) =
+                            crate::promisor::promisor_remote_info(&service.repository)?
+                    {
+                        let _ = crate::promisor::promisor_remote_reply(
+                            &self.environment,
+                            repository,
+                            &info,
+                        )?;
+                    }
                     local_refs(service, version, options, server_options)?
                 }
                 Some(Connection::Tunnel(tunnel)) => {
                     let cli = self.cli_server_options.as_deref();
                     let remote = &self.remote_server_options;
-                    handshake(tunnel, version, options, cli, remote)?
+                    handshake(tunnel, version, options, cli, remote, None)?
                 }
                 None => return Err(Error::fatal("transport is not connected")),
             }
@@ -1569,7 +1604,8 @@ impl Transport {
                         return Err(Error::fatal("stateless-connect did not select protocol v2"));
                     }
                     let caps = capabilities.unwrap_or(V2Caps { lines: Vec::new() });
-                    let advertisement = handshake_v2(&caps, &mut reader, options, server_options.as_deref(), true)?;
+                    let reply = self.accept_promisor_advertisement(&caps)?;
+                    let advertisement = handshake_v2(&caps, &mut reader, options, server_options.as_deref(), reply.as_deref(), true)?;
                     (advertisement, caps.lines.clone())
                 };
                 replace_http_session(Some(HttpSession {
@@ -2220,6 +2256,7 @@ fn handshake_v2<R: Read + Write>(
     reader: &mut pktline::Reader<R>,
     options: &LsRefsOptions,
     server_options: Option<&[Vec<u8>]>,
+    promisor_reply: Option<&[u8]>,
     stateless: bool,
 ) -> Result<RefsAdvertisement> {
     if !caps.supports(b"ls-refs") {
@@ -2249,6 +2286,9 @@ fn handshake_v2<R: Read + Write>(
         for option in server_options {
             write_to(reader, &[b"server-option=" as &[u8], option, b"\n"].concat())?;
         }
+    }
+    if let Some(reply) = promisor_reply {
+        write_to(reader, &[b"promisor-remote=" as &[u8], reply, b"\n"].concat())?;
     }
     delim_to(reader)?;
     write_to(reader, b"peel\n")?;
@@ -2292,6 +2332,7 @@ fn handshake<R: Read + Write>(
     options: &LsRefsOptions,
     cli_server_options: Option<&[Vec<u8>]>,
     remote_server_options: &[Vec<u8>],
+    promisor_reply: Option<&[u8]>,
 ) -> Result<RefsAdvertisement> {
     let _ = requested_version;
     let mut reader = pktline::Reader::new(tunnel, HashKind::Sha1);
@@ -2305,7 +2346,7 @@ fn handshake<R: Read + Write>(
                 None => None,
             };
             let caps = caps.unwrap_or(V2Caps { lines: Vec::new() });
-            handshake_v2(&caps, &mut reader, options, server_options, false)
+            handshake_v2(&caps, &mut reader, options, server_options, promisor_reply, false)
         }
         ProtocolVersion::V0 | ProtocolVersion::V1 => {
             die_if_server_options(cli_server_options)?;

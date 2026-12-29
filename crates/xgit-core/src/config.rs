@@ -205,6 +205,11 @@ impl Config {
     }
 }
 
+/// Expands `~`, `~user` and `%(prefix)/` in a path setting. Upstream `git_config_pathname`.
+pub(crate) fn pathname(environment: &Environment, value: &[u8]) -> Result<Option<PathBuf>> {
+    paths::setting_path(environment, value)
+}
+
 impl Entry {
     pub fn flag(&self) -> Result<bool> {
         typed::boolean(&self.key, self.value.as_deref())

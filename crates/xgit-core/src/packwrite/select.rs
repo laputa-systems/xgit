@@ -499,8 +499,29 @@ impl PackWrite<'_> {
         }
     }
 
+    /// Fetches every missing entry from the promisor remotes in one batch, as upstream
+    /// `check_object` calls `prefetch_to_pack`.
+    fn prefetch_missing_entries(&mut self) -> Result<()> {
+        if !self.odb.has_promisor_remote() {
+            return Ok(());
+        }
+        let mut to_fetch: Vec<Oid> = Vec::new();
+        for entry in &self.entries.entries {
+            if !self.odb.exists(&entry.oid).map_err(Error::from)? {
+                to_fetch.push(entry.oid);
+            }
+        }
+        if to_fetch.is_empty() {
+            return Ok(());
+        }
+        self.odb.fetch_promised(&to_fetch)?;
+        self.odb.look_for_new_packs().map_err(Error::from)?;
+        Ok(())
+    }
+
     /// Resolves the type and size of every entry and fails on a missing packed object.
     pub(super) fn resolve_entries(&mut self) -> Result<()> {
+        self.prefetch_missing_entries()?;
         let mut missing = Vec::new();
         for at in 0..self.entries.entries.len() {
             let oid = self.entries.entries[at].oid;
