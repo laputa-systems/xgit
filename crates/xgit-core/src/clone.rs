@@ -300,6 +300,34 @@ struct Mid {
     no_checkout: bool,
     unborn_target: Option<Vec<u8>>,
     our_head_points_at: Option<FetchRef>,
+    helper_transport: Option<Transport>,
+    helper_fetched_early: bool,
+    helper_lockfiles: Vec<Vec<u8>>,
+}
+
+/// The placeholder repository a remote helper sees as `GIT_DIR` while the clone lists refs.
+fn create_helper_git_dir(git_dir: &Path) -> Result<()> {
+    let objects = git_dir.join("objects");
+    let refs = git_dir.join("refs");
+    std::fs::create_dir_all(&objects).map_err(|error| Error::io("could not create directory", &objects, &error))?;
+    std::fs::create_dir_all(&refs).map_err(|error| Error::io("could not create directory", &refs, &error))?;
+    let temporary = git_dir.join("HEAD.lock");
+    let mut file = std::fs::File::create(&temporary).map_err(|error| Error::io("could not create", &temporary, &error))?;
+    file.write_all(b"ref: refs/heads/.invalid\n").map_err(|error| Error::io("could not write to", &temporary, &error))?;
+    drop(file);
+    let head = git_dir.join("HEAD");
+    std::fs::rename(&temporary, &head).map_err(|error| Error::io("could not rename to", &head, &error))?;
+    Ok(())
+}
+
+/// Takes the placeholder `HEAD` away so `repo::create` initializes the repository normally.
+fn remove_helper_stub(git_dir: &Path) -> Result<()> {
+    let head = git_dir.join("HEAD");
+    match std::fs::remove_file(&head) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::io("could not remove", &head, &error)),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -614,7 +642,9 @@ pub fn run(
     })()?;
 
     let mid = (|| -> Result<Box<Mid>> {
-        let Early { options, repo_name, filter, repo_url, config_tags, real_git_bytes, work_tree_path, git_dir_path, base_clone_config, preview_remote, source_unborn, mirror, bare, revision, branch, final_tags, single_branch_explicit, source_ref_prefix_for_early, early_branch_top, .. } = &*early;
+        let Early { options, repo_name, filter, repo_url, config_tags, real_git_bytes, work_tree_path, git_dir_path, base_clone_config, preview_remote, source_unborn, mirror, bare, revision, branch, final_tags, single_branch_explicit, source_ref_prefix_for_early, early_branch_top, deepen, depth_value, .. } = &*early;
+        let deepen = *deepen;
+        let depth_value = *depth_value;
         let config_tags = *config_tags;
         let mirror = *mirror;
         let bare = *bare;
@@ -692,6 +722,21 @@ pub fn run(
     } else {
         Some(options.server_options.clone())
     };
+    let transport_url = early_remote.url.first().cloned().unwrap_or_else(|| repo_url.clone());
+    let helper_name = crate::transport::helper_for_url(&transport_url, early_remote.foreign_vcs.as_deref());
+    let ext_scheme = helper_name.as_deref() == Some(b"ext".as_slice())
+        && crate::transport::helper_scheme(&transport_url).is_some();
+    let helper_clone = helper_name.is_some() && !ext_scheme;
+    if helper_clone && (deepen || depth_value != 0 || filter.is_some()) {
+        return Err(Error::unsupported(
+            "shallow or filtered cloning from a remote helper",
+        ));
+    }
+    let stub_git_dir = if git_dir_path.is_absolute() {
+        git_dir_path.clone()
+    } else {
+        directory.join(&git_dir_path)
+    };
     let mut transport = Transport::get(
         &early_env,
         &early_config,
@@ -700,13 +745,27 @@ pub fn run(
         server_options,
     )?;
     transport.set_family(options.family);
+    if helper_clone {
+        create_helper_git_dir(&stub_git_dir)?;
+        transport.set_git_dir(stub_git_dir.clone());
+        let progress = setup::progress_enabled(environment, options.progress, options.verbosity);
+        transport.set_verbosity(options.verbosity, progress);
+    }
     let advertisement = transport.get_remote_refs(&LsRefsOptions { ref_prefixes: prefixes })?;
     let remote_bundles = if options.bundle_uri.is_none() {
         transport.get_remote_bundle_uri()
     } else {
         None
     };
-    let _ = transport.disconnect();
+    if helper_clone {
+        remove_helper_stub(&stub_git_dir)?;
+    }
+    let mut helper_transport = if helper_clone {
+        Some(transport)
+    } else {
+        let _ = transport.disconnect();
+        None
+    };
     let hash = advertisement.hash;
 
     let initial_branch = initial_branch_hint(
@@ -824,7 +883,7 @@ pub fn run(
         single_branch: branch_single,
         option_branch: branch.clone(),
     };
-    let mapped_option = refs::wanted_peer_refs(
+    let mut mapped_option = refs::wanted_peer_refs(
         environment,
         &repository,
         &refs,
@@ -834,6 +893,31 @@ pub fn run(
         &clone_head_options,
         err,
     )?;
+    let mut helper_fetched_early = false;
+    let mut helper_lockfiles: Vec<Vec<u8>> = Vec::new();
+    if helper_transport.is_some() && advertisement.refs.iter().any(|reference| reference.oid.is_null()) {
+        if let Some(transport) = helper_transport.as_mut()
+            && let Some(mapped_vec) = mapped_option.as_mut()
+        {
+            let heads = crate::transport::fetch_heads(mapped_vec);
+            if !heads.is_empty() {
+                let fetch_options = crate::transport::helper::FetchOptions {
+                    cloning: true,
+                    followtags: branch_single,
+                    ..crate::transport::helper::FetchOptions::default()
+                };
+                helper_lockfiles = transport.fetch_helper_refs(
+                    &repository,
+                    environment,
+                    directory,
+                    mapped_vec,
+                    &heads,
+                    &fetch_options,
+                )?;
+            }
+        }
+        helper_fetched_early = true;
+    }
     let mapped_empty: Vec<FetchRef> = Vec::new();
     let mapped: &[FetchRef] = mapped_option.as_deref().unwrap_or(&mapped_empty);
 
@@ -935,6 +1019,9 @@ pub fn run(
             no_checkout,
             unborn_target,
             our_head_points_at,
+            helper_transport,
+            helper_fetched_early,
+            helper_lockfiles,
         }))
     })()?;
 
@@ -999,13 +1086,13 @@ pub fn run(
     })()?;
     let lockfiles = (|| -> Result<Vec<Vec<u8>>> {
         let Early { options, filter, deepen, source_path, depth_value, is_bundle, .. } = &*early;
-        let Mid { early_url, repository, remote_bundles, reject_shallow, branch_single, mapped_option, .. } = &*mid;
+        let Mid { early_url, repository, remote_bundles, reject_shallow, branch_single, mapped_option, helper_transport, helper_fetched_early, helper_lockfiles, .. } = &mut *mid;
         let deepen = *deepen;
         let depth_value = *depth_value;
         let is_bundle = *is_bundle;
         let reject_shallow = *reject_shallow;
         let branch_single = *branch_single;
-        let mut lockfiles = Vec::new();
+        let mut lockfiles = std::mem::take(helper_lockfiles);
     let bundle_directory = repository.work_tree.clone().unwrap_or_else(|| repository.git_dir.clone());
     if let Some(uri) = &options.bundle_uri {
         let bytes = uri.as_bytes();
@@ -1044,7 +1131,7 @@ pub fn run(
             let source = source_path.as_ref().unwrap();
             let source_common = crate::repository::common_dir(environment, source)?;
             let src_objects = source_common.join("objects");
-            let dest_objects = files::object_directory(&repository);
+            let dest_objects = files::object_directory(repository);
             let mut no_hardlinks = options.no_hardlinks;
             files::copy_or_link_directory(
                 environment,
@@ -1058,6 +1145,30 @@ pub fn run(
         }
         if options.verbosity >= 0 {
             let _ = err.write_all(b"done.\n");
+        }
+    } else if helper_transport.is_some() {
+        if !*helper_fetched_early
+            && let Some(mapped_vec) = mapped_option.as_mut()
+        {
+            let heads = crate::transport::fetch_heads(mapped_vec);
+            if !heads.is_empty() {
+                let fetch_options = crate::transport::helper::FetchOptions {
+                    cloning: true,
+                    followtags: branch_single,
+                    ..crate::transport::helper::FetchOptions::default()
+                };
+                let transport = helper_transport
+                    .as_mut()
+                    .ok_or_else(|| Error::fatal("BUG: missing remote helper transport"))?;
+                lockfiles.extend(transport.fetch_helper_refs(
+                    repository,
+                    environment,
+                    directory,
+                    mapped_vec,
+                    &heads,
+                    &fetch_options,
+                )?);
+            }
         }
     } else if let Some(mapped_refs) = &mapped_option {
         if !mapped_refs.is_empty() {
@@ -1097,7 +1208,7 @@ pub fn run(
                 };
                 lockfiles = setup::fetch_mapped_refs(
                     environment,
-                    &repository,
+                    repository,
                     directory,
                     &fetch_url,
                     mapped_refs,
@@ -1108,6 +1219,9 @@ pub fn run(
         }
     }
 
+        if let Some(mut transport) = helper_transport.take() {
+            let _ = transport.disconnect();
+        }
         Ok(lockfiles)
     })()?;
 

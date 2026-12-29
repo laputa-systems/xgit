@@ -891,6 +891,7 @@ fn transport_remote(remote: &remote::Remote) -> Result<TransportRemote> {
         server_options: remote.server_options.clone(),
         fetch: remote.fetch.to_refspec()?,
         push: remote.push.to_refspec()?,
+        foreign_vcs: remote.foreign_vcs.clone(),
     })
 }
 
@@ -1764,6 +1765,7 @@ fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
     let hash = one.hash;
     let remote_via_config = one.remote.configured;
     let mut transport = prepare_transport(one.environment, &one.repository.config, one.remote, one.args)?;
+    transport.set_git_dir(one.repository.git_dir.clone());
     let prune = match one.args.prune {
         Some(prune) => prune,
         None => match one.remote.prune {
@@ -1824,6 +1826,7 @@ fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
         Some(progress) => progress,
         None => one.args.verbosity >= 0 && std::io::stderr().is_terminal(),
     };
+    transport.set_verbosity(one.args.verbosity, progress);
     let rla_from_env = one.environment.get("GIT_REFLOG_ACTION").map(|value| value.as_bytes().to_vec());
     let out = one.out;
     let err = one.err;
@@ -2432,6 +2435,7 @@ fn do_fetch(
     let mut atomic_failed = false;
     if fetch_and_consume_refs(
         fx,
+        transport,
         &mut display,
         &url,
         &mut ref_map,
@@ -2462,6 +2466,7 @@ fn do_fetch(
             }
             if fetch_and_consume_refs(
                 fx,
+                transport,
                 &mut display,
                 &url,
                 &mut tags_ref_map,
@@ -2944,6 +2949,7 @@ fn commit_ref_transaction(
 
 fn transfer_refs(
     fx: &mut Fetching<'_>,
+    transport: &mut Transport,
     url: &[u8],
     ref_map: &mut [FetchRef],
     options: &TransferOptions,
@@ -2962,18 +2968,34 @@ fn transfer_refs(
         )?;
         return Ok((status, Vec::new()));
     }
-    let mut indices: Vec<usize> = ref_map
-        .iter()
-        .enumerate()
-        .filter(|(_, reference)| {
-            !(reference.peer_ref.is_some()
-                && !reference.old_oid.is_null()
-                && reference.peer_ref.as_ref().is_some_and(|peer| peer.old_oid == reference.old_oid))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    if indices.is_empty() {
-        indices = (0..ref_map.len()).collect();
+    let indices = crate::transport::fetch_heads(ref_map);
+    if transport.is_helper() {
+        if options.depth != 0
+            || options.deepen_since.is_some()
+            || !options.deepen_not.is_empty()
+            || options.deepen_relative
+            || options.update_shallow
+            || options.refetch
+            || !matches!(options.filter, Filter::None)
+        {
+            return Err(Error::unsupported(
+                "shallow or filtered fetching with a remote helper",
+            ));
+        }
+        let helper_options = crate::transport::helper::FetchOptions {
+            followtags: options.include_tag,
+            ..crate::transport::helper::FetchOptions::default()
+        };
+        let lockfiles = transport.fetch_helper_refs(
+            fx.repository,
+            fx.environment,
+            fx.directory,
+            ref_map,
+            &indices,
+            &helper_options,
+        )?;
+        fx.odb.look_for_new_packs().map_err(Error::from)?;
+        return Ok((0, lockfiles));
     }
     let mut sought: Vec<fetch_pack::Sought> = Vec::new();
     let mut sought_index: Vec<usize> = Vec::new();
@@ -3059,6 +3081,7 @@ fn unlock_pack_files(lockfiles: &[Vec<u8>], err: &mut dyn Write) {
 #[allow(clippy::too_many_arguments)]
 fn fetch_and_consume_refs(
     fx: &mut Fetching<'_>,
+    transport: &mut Transport,
     display: &mut DisplayState,
     url: &[u8],
     ref_map: &mut [FetchRef],
@@ -3083,7 +3106,7 @@ fn fetch_and_consume_refs(
             "fetch_refs",
             Some(RepositoryId::of(fx.repository)),
         ));
-        let result = transfer_refs(fx, url, ref_map, transfer);
+        let result = transfer_refs(fx, transport, url, ref_map, transfer);
         trace2::region_leave(&Region::new(
             "fetch",
             "fetch_refs",
