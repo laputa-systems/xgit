@@ -904,6 +904,7 @@ pub fn run(
                 let fetch_options = crate::transport::helper::FetchOptions {
                     cloning: true,
                     followtags: branch_single,
+                    check_connectivity: true,
                     ..crate::transport::helper::FetchOptions::default()
                 };
                 helper_lockfiles = transport.fetch_helper_refs(
@@ -1155,6 +1156,7 @@ pub fn run(
                 let fetch_options = crate::transport::helper::FetchOptions {
                     cloning: true,
                     followtags: branch_single,
+                    check_connectivity: true,
                     ..crate::transport::helper::FetchOptions::default()
                 };
                 let transport = helper_transport

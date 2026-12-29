@@ -32,7 +32,12 @@ pub(crate) struct PushOptions {
 }
 
 fn die_helper(name: &[u8], what: &[u8]) -> Error {
-    Error::fatal(message([&"helper " as _, name, &" does not support " as _, what]))
+    Error::fatal(message([
+        &"helper " as _,
+        &name as _,
+        &" does not support " as _,
+        &what as _,
+    ]))
 }
 
 fn find_ref_index(refs: &[Ref], name: &[u8]) -> Option<usize> {
