@@ -153,12 +153,16 @@ pub struct Sought {
     pub name: Vec<u8>,
     pub oid: Oid,
     pub status: MatchStatus,
+    /// A refspec named this object by id rather than by advertised ref name.
+    pub exact_oid: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ref {
     pub name: Vec<u8>,
     pub oid: Oid,
+    /// A refspec named this object by id rather than by advertised ref name.
+    pub exact_oid: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -416,7 +420,7 @@ pub fn add_sought_entry(sought: &mut Vec<Sought>, hash: HashKind, name: &[u8]) {
             oid = parsed;
         }
     }
-    sought.push(Sought { name: entry_name, oid, status: MatchStatus::NotMatched });
+    sought.push(Sought { name: entry_name, oid, status: MatchStatus::NotMatched, exact_oid: false });
 }
 
 pub fn parse_sought_lines(sought: &mut Vec<Sought>, hash: HashKind, input: &[u8]) {
@@ -561,7 +565,7 @@ pub fn run_sought(
                         .advertisement
                         .refs
                         .iter()
-                        .map(|reference| Ref { name: reference.name.clone(), oid: reference.oid })
+                        .map(|reference| Ref { name: reference.name.clone(), oid: reference.oid, exact_oid: false })
                         .collect();
                     Ok((ProtocolVersion::V2, caps, refs, Vec::new()))
                 } else {

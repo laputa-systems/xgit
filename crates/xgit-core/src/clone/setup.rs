@@ -339,6 +339,7 @@ pub fn fetch_mapped_refs(
                 name: reference.name.clone(),
                 oid: reference.old_oid,
                 status: fetch_pack::MatchStatus::NotMatched,
+                exact_oid: reference.exact_oid,
             });
         }
         if sought.is_empty() {
@@ -347,6 +348,7 @@ pub fn fetch_mapped_refs(
                     name: reference.name.clone(),
                     oid: reference.old_oid,
                     status: fetch_pack::MatchStatus::NotMatched,
+                    exact_oid: reference.exact_oid,
                 });
             }
         }

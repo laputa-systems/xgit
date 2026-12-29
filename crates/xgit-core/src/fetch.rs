@@ -3015,6 +3015,7 @@ fn transfer_refs(
             name: reference.name.clone(),
             oid: reference.old_oid,
             status: fetch_pack::MatchStatus::NotMatched,
+            exact_oid: reference.exact_oid,
         });
         sought_index.push(index);
     }
@@ -3049,11 +3050,19 @@ fn transfer_refs(
     };
     let status =
         fetch_pack::run_sought(&args, environment, repository, directory, url, &mut sought, &mut out, err)?;
-    for (position, entry) in sought.iter().enumerate() {
-        if entry.status == fetch_pack::MatchStatus::RejectedShallow
-            && let Some(&index) = sought_index.get(position)
-        {
-            ref_map[index].status = RefStatus::RejectShallow;
+    // The fetch client updates a sought ref's oid with the server's resolved id from a
+    // `wanted-refs` section, and sorts and deduplicates sought in place, so map the result
+    // back by name.
+    for entry in &sought {
+        for &index in &sought_index {
+            let reference = &mut ref_map[index];
+            if reference.name != entry.name {
+                continue;
+            }
+            reference.old_oid = entry.oid;
+            if entry.status == fetch_pack::MatchStatus::RejectedShallow {
+                reference.status = RefStatus::RejectShallow;
+            }
         }
     }
     let all: Vec<u8> = captured.concat();
