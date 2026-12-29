@@ -162,6 +162,11 @@ struct UpdateEntry {
     just_cloned: bool,
 }
 
+struct PendingClone {
+    name: Vec<u8>,
+    clone: CloneOptions,
+}
+
 fn update_submodules(
     state: &RepoState<'_>,
     modules: &[super::ModuleEntry],
@@ -178,6 +183,7 @@ fn update_submodules(
         .as_bytes(),
     );
     let mut entries: Vec<UpdateEntry> = Vec::new();
+    let mut failures: Vec<PendingClone> = Vec::new();
     for module in modules {
         let displaypath = super::display_path(
             &module.path,
@@ -264,26 +270,27 @@ fn update_submodules(
                 }
             }
             clone.references = references;
-            let mut first_error = None;
+            let shown = sub.path.clone().unwrap_or_else(|| module.path.clone());
             if let Err(error) = clone_submodule(state, &clone, err) {
-                first_error = Some(error);
+                super::write_error_line(err, &error)?;
                 let mut line = b"Failed to clone '".to_vec();
-                line.extend_from_slice(&sub.path.clone().unwrap_or_else(|| module.path.clone()));
+                line.extend_from_slice(&shown);
                 line.extend_from_slice(b"'. Retry scheduled\n");
                 let _ = err.write_all(&line);
-            }
-            if first_error.is_some() {
-                if let Err(error) = clone_submodule(state, &clone, err) {
-                    let mut line = b"Failed to clone '".to_vec();
-                    line.extend_from_slice(&sub.path.clone().unwrap_or_else(|| module.path.clone()));
-                    line.extend_from_slice(b"' a second time, aborting\n");
-                    let _ = err.write_all(&line);
-                    let _ = error;
-                    return Ok(1);
-                }
+                failures.push(PendingClone { name: shown, clone });
             }
         }
         entries.push(UpdateEntry { path: module.path.clone(), oid: module.oid, just_cloned });
+    }
+    for failure in &failures {
+        if let Err(error) = clone_submodule(state, &failure.clone, err) {
+            super::write_error_line(err, &error)?;
+            let mut line = b"Failed to clone '".to_vec();
+            line.extend_from_slice(&failure.name);
+            line.extend_from_slice(b"' a second time, aborting\n");
+            let _ = err.write_all(&line);
+            return Ok(1);
+        }
     }
     let mut ret: u8 = 0;
     for entry in &entries {

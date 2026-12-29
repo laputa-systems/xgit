@@ -328,28 +328,49 @@ fn prepare_possible_alternates(
         let Some(prefix) = bytes.strip_suffix(b"/objects") else { continue };
         let gitdir = PathBuf::from(OsStr::from_bytes(prefix));
         let Some(alternate_repo) = open_repository_at_gitdir(state.environment, &gitdir) else {
-            continue;
-        };
-        let Ok(candidate) = super::submodule_name_to_gitdir(&alternate_repo, name) else {
-            continue;
-        };
-        if super::is_git_directory_path(&candidate) {
-            references.push(candidate.as_os_str().as_bytes().to_vec());
-        } else {
-            let message = super::bytes(&[
-                b"submodule '",
-                name,
-                b"' cannot add alternate: not a git repository: '",
-                candidate.as_os_str().as_bytes(),
+            return Err(Error::Fatal(super::bytes(&[
+                b"could not get a repository handle for gitdir '",
+                prefix,
                 b"'",
-            ]);
-            match error_mode {
-                0 => return Err(Error::Fatal(message)),
-                1 => {
-                    let _ = err.write_all(&message);
-                    let _ = err.write_all(b"\n");
+            ])));
+        };
+        let candidate = super::submodule_name_to_gitdir(&alternate_repo, name)?;
+        let mut candidate_path = candidate.as_os_str().as_bytes().to_vec();
+        candidate_path.push(b'/');
+        match crate::clone::files::compute_alternate_path(state.environment, &candidate_path) {
+            Ok(_) => references.push(candidate_path),
+            Err(reason) => {
+                let message = super::bytes(&[
+                    b"submodule '",
+                    name,
+                    b"' cannot add alternate: ",
+                    &reason,
+                ]);
+                match error_mode {
+                    0 => {
+                        let advice = crate::advice::Advice::load(
+                            state.environment,
+                            &state.repository.config,
+                        )?;
+                        if advice.is_enabled(crate::advice::Topic::SubmoduleAlternateErrorStrategyDie) {
+                            let notices = crate::odb::Notices::default();
+                            advice.advise(
+                                b"An alternate computed from a superproject's alternate is invalid.\n\
+                                  To allow Git to clone without an alternate in such a case, set\n\
+                                  submodule.alternateErrorStrategy to 'info' or, equivalently, clone with\n\
+                                  '--reference-if-able' instead of '--reference'.\n",
+                                &notices,
+                            );
+                            let _ = notices.write_to(err);
+                        }
+                        return Err(Error::Fatal(message));
+                    }
+                    1 => {
+                        let _ = err.write_all(&message);
+                        let _ = err.write_all(b"\n");
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
