@@ -853,6 +853,7 @@ pub fn transport_of(remote: &Remote) -> Result<TransportRemote> {
         server_options: remote.server_options.clone(),
         fetch: remote.fetch.to_refspec()?,
         push: remote.push.to_refspec()?,
+        foreign_vcs: remote.foreign_vcs.clone(),
     })
 }
 
