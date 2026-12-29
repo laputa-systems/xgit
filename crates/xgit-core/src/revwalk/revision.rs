@@ -78,6 +78,7 @@ pub struct RevOptions {
     pub remove_empty_trees: bool,
     pub prune: bool,
     pub show_pulls: bool,
+    pub full_diff: bool,
     pub boundary: u8,
     pub left_right: bool,
     pub left_only: bool,
@@ -138,6 +139,7 @@ impl Default for RevOptions {
             remove_empty_trees: false,
             prune: false,
             show_pulls: false,
+            full_diff: false,
             boundary: 0,
             left_right: false,
             left_only: false,
@@ -208,6 +210,7 @@ pub struct RevCommit {
     pub parents: Vec<Oid>,
     pub orig_parents: Vec<Oid>,
     pub children: Vec<Oid>,
+    pub saved_parents: Option<Vec<Oid>>,
     pub present: bool,
     pub bisect_distance: Option<i32>,
 }
@@ -246,6 +249,7 @@ pub struct Revision<'a> {
     pub(super) prepared_commits: Vec<Oid>,
     pub(super) work: VecDeque<Oid>,
     pub(super) children_of: HashMap<Oid, Vec<Oid>>,
+    pub(super) saved_parents: HashMap<Oid, Vec<Oid>>,
     pub(super) prune_data: Pathspec,
     pub(super) rev_input_given: bool,
     pub(super) boundary_commits: Vec<Oid>,
@@ -305,6 +309,7 @@ impl<'a> Revision<'a> {
             prepared_commits: Vec::new(),
             work: VecDeque::new(),
             children_of: HashMap::new(),
+            saved_parents: HashMap::new(),
             prune_data: Pathspec::default(),
             rev_input_given: false,
             boundary_commits: Vec::new(),
@@ -2380,6 +2385,7 @@ impl<'a> Revision<'a> {
             parents: node.parents.clone(),
             orig_parents: node.orig_parents.clone(),
             children: self.children_of.get(&oid).cloned().unwrap_or_default(),
+            saved_parents: self.saved_parents.get(&oid).cloned(),
             present: node.present,
             bisect_distance: self.bisect_distances.get(&oid).copied(),
         }
@@ -2478,6 +2484,10 @@ impl<'a> Revision<'a> {
     pub(super) fn simplify_commit(&mut self, oid: Oid) -> Result<bool> {
         let action = self.get_commit_action(oid)?;
         if action && self.options.prune && self.options.dense && self.want_ancestry() {
+            if self.options.full_diff {
+                let parents = self.nodes[self.index[&oid]].parents.clone();
+                self.saved_parents.entry(oid).or_insert(parents);
+            }
             self.rewrite_parents(oid)?;
         }
         Ok(action)

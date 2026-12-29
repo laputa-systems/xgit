@@ -870,11 +870,12 @@ impl<'a> LogTree<'a> {
     }
 
     fn record_follow_paths(&mut self, commit: &PrettyCommit) -> Result<()> {
-        if commit.parents.len() > 1 {
-            for parent in commit.parents.clone() {
+        let parents = commit.diff_parents.as_deref().unwrap_or(&commit.parents);
+        if parents.len() > 1 {
+            for &parent in parents {
                 self.propagate_follow_path(commit, parent)?;
             }
-        } else if let Some(parent) = commit.parents.first().copied()
+        } else if let Some(parent) = parents.first().copied()
             && let Some(path) = single_path(&self.options.diff.pathspec)
         {
             self.follow_paths.insert(parent, path);
@@ -1323,7 +1324,7 @@ impl<'a> LogTree<'a> {
         if !all_need_diff && !merges_need_diff {
             return Ok(false);
         }
-        let parents = &commit.parents;
+        let parents = commit.diff_parents.as_deref().unwrap_or(&commit.parents);
         let is_merge = parents.len() > 1;
         if !is_merge && !all_need_diff {
             return Ok(false);

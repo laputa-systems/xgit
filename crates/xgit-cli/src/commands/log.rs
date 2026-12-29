@@ -1287,6 +1287,7 @@ impl<'a> Cli<'a> {
         }
         if arg == b"--full-diff" {
             self.full_diff = true;
+            self.revision.options_mut().full_diff = true;
             return Ok(true);
         }
         if arg == b"--quiet" || arg == b"-q" {
@@ -2412,6 +2413,7 @@ fn run_inner(
                 }
                 let mut pretty = PrettyCommit::load(&odb, rev.oid, rev.flags)?;
                 pretty.parents = rev.parents.clone();
+                pretty.diff_parents = rev.saved_parents.clone();
                 pretty.tree = rev.tree;
                 pretty.children = rev.children.clone();
                 let shown = tree.show_commit(&pretty, &mut out_bytes)?;
