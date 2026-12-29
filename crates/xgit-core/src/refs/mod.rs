@@ -314,6 +314,37 @@ impl Refs {
         Ok(found)
     }
 
+    /// Lists the refs a server advertises below `prefix`, sorted by name.
+    ///
+    /// Broken direct refs appear with the null id when `ref_paranoia` is on
+    /// (`GIT_REF_PARANOIA`, the default); dangling symbolic refs are left out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the ref store cannot be read.
+    pub(crate) fn list_advertised(&self, prefix: &[u8], ref_paranoia: bool) -> Result<Vec<Reference>> {
+        let mut found = Vec::new();
+        for Stored { name, target, peeled } in self.backend.list(prefix)? {
+            let is_symbolic = matches!(target, Target::Symbolic(_));
+            let reference = match follow(&*self.backend, &name, Some(target))? {
+                Resolution::Found { oid, .. } if !oid.is_null() => Reference { name, oid, is_symbolic, peeled },
+                _ => {
+                    if !ref_paranoia || is_symbolic {
+                        continue;
+                    }
+                    Reference {
+                        name,
+                        oid: Oid::null(self.hash),
+                        is_symbolic: false,
+                        peeled: Peeled::Unknown,
+                    }
+                }
+            };
+            found.push(reference);
+        }
+        Ok(found)
+    }
+
     /// Every root ref such as `HEAD` or `ORIG_HEAD`, sorted by name.
     pub(crate) fn list_root(&self) -> Result<Vec<Stored>> {
         self.backend.list_root()

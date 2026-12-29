@@ -121,6 +121,13 @@ pub fn write_remote_refs(
     let mut updates = Vec::new();
     for reference in mapped {
         let Some(peer) = &reference.peer_ref else { continue };
+        if reference.old_oid.is_null() {
+            return Err(Error::fatal(message([
+                &"'" as _,
+                &peer.name as _,
+                &"' has neither a valid OID nor a target" as _,
+            ])));
+        }
         updates.push(RefUpdate {
             name: peer.name.clone(),
             new: Some(NewValue::Oid(reference.old_oid)),

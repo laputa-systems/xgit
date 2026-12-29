@@ -132,6 +132,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE"] {
         open_environment.remove(name);
     }
+    // Upstream `enter_repo` with `ENTER_REPO_ANY_OWNER_OK`: serving a repository skips the
+    // ownership check.
+    open_environment.push_config(b"safe.directory", Some(b"*"));
     let environment = context.environment.clone();
     let path = parsed.arguments[0].as_bytes().to_vec();
     let repository = open_repository(&open_environment, &path, options.strict)?;
