@@ -218,6 +218,7 @@ pub(crate) fn finish(
     } else {
         OsString::from("0")
     };
+    // Upstream's post-merge hook status is not part of the merge result.
     let _ = run_hook(session, false, "post-merge", std::slice::from_ref(&hook_arg), None);
     if new_head.is_some() {
         state::apply_autostash_ref(session)?;

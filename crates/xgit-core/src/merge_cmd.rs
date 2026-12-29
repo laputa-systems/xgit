@@ -427,6 +427,7 @@ pub mod helpers {
                     message: Vec::new(),
                 };
                 let context = crate::refs::UpdateContext { repository, environment, odb };
+                // Upstream ignores the deletion too; the oid is then applied and the ref removed.
                 let _ = refs.update(vec![update], &context);
                 Ok(Some(oid))
             }

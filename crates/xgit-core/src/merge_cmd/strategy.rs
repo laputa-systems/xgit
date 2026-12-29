@@ -235,6 +235,7 @@ fn update_auto_merge(session: &Session<'_, '_>, tree: &Oid) -> Result<()> {
     match session.refs.update(vec![update], &context) {
         Ok(()) => Ok(()),
         Err(error @ Error::Unsupported(_)) => Err(error),
+        // AUTO_MERGE is advisory: the conflicts are already in the index and worktree.
         Err(_) => Ok(()),
     }
 }
