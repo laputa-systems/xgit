@@ -78,7 +78,6 @@ t6431-merge-criscross	2
 t6436-merge-overwrite	11-13
 t6439-merge-co-error-msgs	2-6
 t6501-freshen-objects	30
-t6700-tree-depth	8,10,12
 t7423-submodule-symlinks	4-6
 t7425-submodule-gitdir-path-extension	7,9
 t7427-submodule-object-storage-format	5-6
