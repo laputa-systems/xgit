@@ -271,15 +271,13 @@ impl PackWriter<'_, '_, '_> {
             entry_bytes.extend_from_slice(&compressed);
             used_delta = true;
         } else {
-            let Some(kind) = kind else {
-                return Err(Error::fatal(format!("unable to get type of object {oid}")));
-            };
             let object = match self.packer.odb.read(&oid) {
                 Ok(Some(object)) => object,
                 Ok(None) => return Err(Error::fatal(format!("unable to read {oid}"))),
                 Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
                 Err(ReadError::Failed(error)) => return Err(error),
             };
+            let kind = kind.unwrap_or(object.kind);
             let code = match kind {
                 ObjectKind::Commit => 1u8,
                 ObjectKind::Tree => 2u8,
