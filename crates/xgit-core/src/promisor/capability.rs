@@ -14,6 +14,9 @@ use crate::Result;
 
 use super::{mark_accepted, remotes_from};
 
+/// Upstream `MAX_REMOTES_WITH_SIMILAR_NAMES`.
+const MAX_REMOTES_WITH_SIMILAR_NAMES: usize = 20;
+
 /// The optional remote fields the capability can carry, in canonical order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
@@ -505,7 +508,7 @@ fn handle_matching_allowed_url(
     let mut index = 0;
     let mut name = basename.clone();
     let mut reuse = false;
-    while index < 20 {
+    while index < MAX_REMOTES_WITH_SIMILAR_NAMES {
         match remote_value(config, &name, b"url") {
             None => break,
             Some(existing) if existing == remote_url => {
@@ -520,7 +523,7 @@ fn handle_matching_allowed_url(
             }
         }
     }
-    if index >= 20 {
+    if index >= MAX_REMOTES_WITH_SIMILAR_NAMES {
         let mut text = b"too many remotes accepted with name like '".to_vec();
         text.extend_from_slice(&basename);
         text.extend_from_slice(b"-X', ignoring this remote");

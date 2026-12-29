@@ -53,7 +53,7 @@ fn accepted_state() -> &'static Mutex<HashMap<PathBuf, AcceptedMap>> {
 }
 
 fn state_key(repository: &Repository) -> PathBuf {
-    std::fs::canonicalize(&repository.common_dir).unwrap_or_else(|_| repository.common_dir.clone())
+    crate::config::real_path(&repository.common_dir).unwrap_or_else(|_| repository.common_dir.clone())
 }
 
 pub(super) fn mark_accepted(
@@ -61,15 +61,15 @@ pub(super) fn mark_accepted(
     name: &[u8],
     advertised_filter: Option<Vec<u8>>,
 ) {
-    let mut state = accepted_state().lock().unwrap_or_else(|e| e.into_inner());
-    state.entry(state_key(repository)).or_default().insert(
-        name.to_vec(),
-        (true, advertised_filter),
-    );
+    let Ok(mut state) = accepted_state().lock() else { return };
+    state
+        .entry(state_key(repository))
+        .or_default()
+        .insert(name.to_vec(), (true, advertised_filter));
 }
 
 pub(super) fn accepted_entries(repository: &Repository) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-    let state = accepted_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(state) = accepted_state().lock() else { return Vec::new() };
     state
         .get(&state_key(repository))
         .map(|entries| {
