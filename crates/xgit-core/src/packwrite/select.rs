@@ -592,14 +592,31 @@ impl PackWrite<'_> {
             }
             let Some((size, delta, base_oid)) = found else { continue };
             let Some(base_oid) = base_oid else { continue };
-            let Some(base_at) = self.entries.find(&base_oid) else { continue };
-            if base_at == at {
+            if base_oid == oid {
                 continue;
             }
-            let entry = &mut self.entries.entries[at];
-            entry.delta_base = Some(base_at);
-            entry.delta_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
-            entry.delta_data = Some(delta);
+            if let Some(base_at) = self.entries.find(&base_oid) {
+                if base_at == at {
+                    continue;
+                }
+                let entry = &mut self.entries.entries[at];
+                entry.delta_base = Some(base_at);
+                entry.delta_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
+                entry.delta_data = Some(delta);
+                continue;
+            }
+            let external = self.options.thin
+                && self
+                    .bitmap_roots
+                    .as_ref()
+                    .is_some_and(|walk| walk.haves_contain(&base_oid));
+            if external {
+                let entry = &mut self.entries.entries[at];
+                entry.delta_ext = Some(base_oid);
+                entry.delta_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
+                entry.delta_data = Some(delta);
+                entry.depth = 1;
+            }
         }
         Ok(())
     }

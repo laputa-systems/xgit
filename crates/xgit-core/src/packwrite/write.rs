@@ -230,9 +230,12 @@ impl PackWriter<'_, '_, '_> {
         let oid = entry.oid;
         let kind = entry.kind;
         let delta_base = entry.delta_base;
+        let delta_ext = entry.delta_ext;
         let delta_data = entry.delta_data.clone();
         let mtime = entry.cruft_mtime;
-        let usable = if let Some(base) = delta_base {
+        let usable = if delta_ext.is_some() {
+            true
+        } else if let Some(base) = delta_base {
             if self.packer.options.pack_size_limit == 0 {
                 true
             } else if self.states[base].previous {
@@ -249,8 +252,11 @@ impl PackWriter<'_, '_, '_> {
             let base = delta_base.unwrap_or(at);
             let delta = delta_data
                 .ok_or_else(|| Error::fatal("missing delta data for a packed object"))?;
-            let base_oid = self.packer.entries.entries[base].oid;
-            let base_offset = self.states[base].current;
+            let base_oid = match delta_ext {
+                Some(oid) => oid,
+                None => self.packer.entries.entries[base].oid,
+            };
+            let base_offset = if delta_ext.is_some() { None } else { self.states[base].current };
             let ofs = base_offset.is_some()
                 && self.packer.options.allow_ofs_delta;
             let code = if ofs { 6u8 } else { 7u8 };

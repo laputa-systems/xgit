@@ -198,6 +198,12 @@ impl Options {
                 return Err(Error::fatal(format!("invalid number of threads specified ({threads})")));
             }
         }
+        let mut use_bitmap_index = None;
+        if let Some(entry) = config.get("pack.usebitmaps") {
+            if !entry.flag()? {
+                use_bitmap_index = Some(false);
+            }
+        }
         let mut pack_reuse = if config.flag("feature.experimental")?.unwrap_or(false) {
             PackReuse::Multi
         } else {
@@ -267,7 +273,7 @@ impl Options {
             keep_true_parents: false,
             progress: Progress::None,
             all_progress_implied: false,
-            use_bitmap_index: None,
+            use_bitmap_index,
             pack_reuse,
             threads: 1,
             sparse_from_config,
@@ -348,12 +354,12 @@ impl Options {
                 return Err(Error::fatal("options '--stdin-packs' and '--cruft' cannot be used together"));
             }
         }
-        if !self.stdout {
+        if !self.revs
+            || (!self.stdout && self.write_bitmap_index != BitmapWrite::No)
+            || self.shallow
+        {
             self.use_bitmap_index = Some(false);
-        }
-        let default_bitmap = self.use_bitmap_index.unwrap_or(self.stdout && self.revs);
-        if !self.revs || self.write_bitmap_index != BitmapWrite::No || self.shallow {
-            let _ = default_bitmap;
+        } else if self.use_bitmap_index.is_none() && !self.stdout {
             self.use_bitmap_index = Some(false);
         }
         if self.stdout || !self.rev_list_all {
@@ -511,6 +517,7 @@ pub(crate) fn run_with_input(
         recent_oids: std::collections::HashSet::new(),
         warnings: Vec::new(),
         bitmap_commits: Vec::new(),
+        bitmap_roots: None,
         write_bitmap_index: options.write_bitmap_index,
         reuse: None,
         input,
@@ -595,6 +602,8 @@ pub(super) struct PackWrite<'a> {
     pub recent_oids: std::collections::HashSet<Oid>,
     pub warnings: Vec<Vec<u8>>,
     pub bitmap_commits: Vec<Oid>,
+    /// The bitmap roots the revision input named, when the bitmap walk can use them.
+    pub bitmap_roots: Option<crate::bitmap::BitmapRootWalk>,
     pub write_bitmap_index: BitmapWrite,
     pub(super) reuse: Option<ReusePlan>,
     pub input: &'a mut dyn std::io::BufRead,

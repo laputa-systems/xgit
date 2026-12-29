@@ -21,7 +21,9 @@ use super::ewah::Words;
 const BITMAP_MAGIC: [u8; 4] = *b"BITM";
 const BITMAP_VERSION: u16 = 1;
 const BITMAP_OPT_FULL_DAG: u16 = 0x1;
+const BITMAP_OPT_HASH_CACHE: u16 = 0x4;
 const BITMAP_OPT_LOOKUP_TABLE: u16 = 0x10;
+const BITMAP_LOOKUP_TABLE_TRIPLET_WIDTH: usize = 16;
 const MAX_XOR_OFFSET: usize = 160;
 const RIDX_SIGNATURE: [u8; 4] = *b"RIDX";
 
@@ -191,7 +193,12 @@ struct Header {
     size: usize,
 }
 
-fn parse_header(data: &[u8], hash: HashKind, notices: &Notices) -> Option<Header> {
+fn parse_header(
+    data: &[u8],
+    hash: HashKind,
+    object_count: u32,
+    notices: &Notices,
+) -> Option<Header> {
     let raw = hash.raw_len();
     let size = 12 + raw;
     if data.len() < size + raw {
@@ -213,8 +220,36 @@ fn parse_header(data: &[u8], hash: HashKind, notices: &Notices) -> Option<Header
         return None;
     }
     let entry_count = read_be32(data, 8)?;
+    let body = data.len().checked_sub(raw)?.checked_sub(size)?;
+    let cache_size = if options & BITMAP_OPT_HASH_CACHE != 0 {
+        let cache_size = (object_count as usize).checked_mul(4)?;
+        if cache_size > body {
+            notices.error("corrupted bitmap index file (too short to fit hash cache)");
+            return None;
+        }
+        cache_size
+    } else {
+        0
+    };
+    if options & BITMAP_OPT_LOOKUP_TABLE != 0 {
+        let table_size = (entry_count as usize).checked_mul(BITMAP_LOOKUP_TABLE_TRIPLET_WIDTH)?;
+        if table_size > body.checked_sub(cache_size)? {
+            notices.error("corrupted bitmap index file (too short to fit lookup table)");
+            return None;
+        }
+    }
     let checksum = Oid::from_raw(hash, data.get(12..12 + raw)?)?;
     Some(Header { version, options, entry_count, checksum, size })
+}
+
+fn read_words(data: &[u8], at: &mut usize, notices: &Notices) -> Option<Words> {
+    match Words::decode_checked(data, at) {
+        Ok(words) => Some(words),
+        Err(message) => {
+            notices.error(message);
+            None
+        }
+    }
 }
 
 fn build_pack_positions(index: &PackIndex) -> Result<(Vec<Oid>, HashMap<Oid, u32>)> {
@@ -262,22 +297,10 @@ fn parse_body(
     notices: &Notices,
 ) -> Option<BitmapIndex> {
     let mut at = header.size;
-    let Some(commits) = Words::decode(&data, &mut at) else {
-        notices.error("failed to load bitmap index (corrupted?)");
-        return None;
-    };
-    let Some(trees) = Words::decode(&data, &mut at) else {
-        notices.error("failed to load bitmap index (corrupted?)");
-        return None;
-    };
-    let Some(blobs) = Words::decode(&data, &mut at) else {
-        notices.error("failed to load bitmap index (corrupted?)");
-        return None;
-    };
-    let Some(tags) = Words::decode(&data, &mut at) else {
-        notices.error("failed to load bitmap index (corrupted?)");
-        return None;
-    };
+    let Some(commits) = read_words(&data, &mut at, notices) else { return None };
+    let Some(trees) = read_words(&data, &mut at, notices) else { return None };
+    let Some(blobs) = read_words(&data, &mut at, notices) else { return None };
+    let Some(tags) = read_words(&data, &mut at, notices) else { return None };
     let raw = hash.raw_len();
     let data_end = data.len().checked_sub(raw)?;
     let table_lookup = header.options & BITMAP_OPT_LOOKUP_TABLE != 0;
@@ -293,10 +316,7 @@ fn parse_body(
         let flags = data[at + 5];
         at += 6;
         let bit_size = read_be32(&data, at)?;
-        let Some(stored) = Words::decode(&data, &mut at) else {
-            notices.error("failed to load bitmap index (corrupted?)");
-            return None;
-        };
+        let Some(stored) = read_words(&data, &mut at, notices) else { return None };
         let bitmap = if xor_offset != 0 {
             let offset = xor_offset as usize;
             if offset > MAX_XOR_OFFSET || offset > index {
@@ -372,7 +392,7 @@ fn open_midx_bitmap(
             return Ok(None);
         }
     };
-    let Some(header) = parse_header(&data, hash, notices) else { return Ok(None) };
+    let Some(header) = parse_header(&data, hash, num_objects, notices) else { return Ok(None) };
     if header.checksum != checksum {
         notices.error("checksum doesn't match in MIDX and bitmap");
         return Ok(None);
@@ -427,7 +447,9 @@ fn trace2_source(repository: &Repository, source: &[u8]) {
 
 fn open_pack_bitmap_dir(
     objects_dir: &Path,
+    repository: &Repository,
     hash: HashKind,
+    found_before: bool,
     notices: &Notices,
 ) -> Result<Option<BitmapIndex>> {
     let pack_dir = objects_dir.join("pack");
@@ -447,7 +469,13 @@ fn open_pack_bitmap_dir(
         names.push(bytes.to_vec());
     }
     names.sort();
+    let trace = crate::trace2::enabled();
+    let repository_id = crate::trace2::RepositoryId::of(repository);
+    let mut found: Option<BitmapIndex> = None;
     for name in names {
+        if (found_before || found.is_some()) && !trace {
+            break;
+        }
         let stem = &name[..name.len() - b".bitmap".len()];
         let mut idx_name = stem.to_vec();
         idx_name.extend_from_slice(b".idx");
@@ -462,6 +490,17 @@ fn open_pack_bitmap_dir(
             continue;
         }
         let bitmap_path = pack_dir.join(std::ffi::OsStr::from_bytes(&name));
+        if found_before || found.is_some() {
+            if bitmap_path.is_file() {
+                crate::trace2::data(
+                    "bitmap",
+                    Some(repository_id),
+                    "ignoring extra bitmap file",
+                    pack_path.as_os_str().as_bytes(),
+                );
+            }
+            continue;
+        }
         let data = match fs::read(&bitmap_path) {
             Ok(data) => data,
             Err(error) => {
@@ -469,7 +508,6 @@ fn open_pack_bitmap_dir(
                 continue;
             }
         };
-        let Some(header) = parse_header(&data, hash, notices) else { continue };
         let index = match PackIndex::open(&idx_path, hash) {
             Ok(index) => index,
             Err(error) => {
@@ -478,15 +516,26 @@ fn open_pack_bitmap_dir(
                 continue;
             }
         };
+        let Some(header) = parse_header(&data, hash, index.len(), notices) else { continue };
         if index.pack_checksum() != Some(header.checksum) {
             notices.error("checksum doesn't match in pack index and bitmap");
             continue;
         }
+        crate::trace2::data(
+            "bitmap",
+            Some(repository_id),
+            "opened bitmap file",
+            pack_path.as_os_str().as_bytes(),
+        );
         let (objects_by_pos, positions) = build_pack_positions(&index)?;
         let source = BitmapSource::Pack { pack_path, index };
-        return Ok(parse_body(data, header, hash, source, objects_by_pos, positions, notices));
+        let Some(parsed) = parse_body(data, header, hash, source, objects_by_pos, positions, notices)
+        else {
+            return Ok(None);
+        };
+        found = Some(parsed);
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// Opens the bitmap index a repository carries, preferring the multi-pack index bitmap.
@@ -496,21 +545,27 @@ pub fn open_bitmap(odb: &Odb, repository: &Repository) -> Result<Option<BitmapIn
     let mut directories = vec![odb.directory().0.to_path_buf()];
     directories.extend(odb.alternates());
     let use_midx = repository.config.flag("core.multipackindex")?.unwrap_or(true);
-    if use_midx {
-        for directory in &directories {
-            if let Some(index) =
-                open_midx_bitmap(directory, repository, odb.notices(), flags, hash)?
-            {
-                return Ok(Some(index));
-            }
-        }
-    }
+    let trace = crate::trace2::enabled();
+    let mut found: Option<BitmapIndex> = None;
     for directory in &directories {
-        if let Some(index) = open_pack_bitmap_dir(directory, hash, odb.notices())? {
-            return Ok(Some(index));
+        if found.is_some() && !trace {
+            break;
+        }
+        if found.is_none()
+            && use_midx
+            && let Some(index) = open_midx_bitmap(directory, repository, odb.notices(), flags, hash)?
+        {
+            found = Some(index);
+        }
+        let already = found.is_some();
+        if let Some(index) =
+            open_pack_bitmap_dir(directory, repository, hash, already, odb.notices())?
+            && found.is_none()
+        {
+            found = Some(index);
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 pub struct BitmapWalkSummary {
@@ -678,4 +733,146 @@ pub fn test_bitmap_walk(
         located_midx: bitmap.located_midx_checksum(),
         located_pack: bitmap.located_pack_path().map(|path| path.to_path_buf()),
     })
+}
+
+/// A bitmap walk over a repository's bitmap roots, with the counters trace2 reports.
+pub struct BitmapRootWalk {
+    bitmap: BitmapIndex,
+    haves: Words,
+    hits: usize,
+    misses: usize,
+    roots_with_bitmap: usize,
+    roots_without_bitmap: usize,
+}
+
+impl BitmapRootWalk {
+    pub fn haves_contain(&self, oid: &Oid) -> bool {
+        self.bitmap
+            .object_position(oid)
+            .is_some_and(|position| self.haves.get(position as usize))
+    }
+
+    pub fn trace(&self, repository: &Repository) {
+        let repository = Some(crate::trace2::RepositoryId::of(repository));
+        for (key, value) in [
+            ("pseudo_merges_satisfied", 0i64),
+            ("pseudo_merges_cascades", 0),
+            ("bitmap/hits", self.hits as i64),
+            ("bitmap/misses", self.misses as i64),
+            ("bitmap/roots_with_bitmap", self.roots_with_bitmap as i64),
+            ("bitmap/roots_without_bitmap", self.roots_without_bitmap as i64),
+        ] {
+            crate::trace2::data_integer("bitmap", repository, key, value);
+        }
+    }
+}
+
+fn root_commit(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {
+    match odb.info(oid) {
+        Ok(Some(info)) if info.kind == ObjectKind::Commit => Ok(Some(*oid)),
+        Ok(Some(info)) if info.kind == ObjectKind::Tag => match odb.peel_tags(oid) {
+            Ok(Some((peeled, object))) if object.kind == ObjectKind::Commit => Ok(Some(peeled)),
+            Ok(_) => Ok(None),
+            Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => Err(error),
+        },
+        Ok(_) => Ok(None),
+        Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
+        Err(ReadError::Failed(error)) => Err(error),
+    }
+}
+
+struct RootCounters {
+    hits: usize,
+    misses: usize,
+    roots_with_bitmap: usize,
+    roots_without_bitmap: usize,
+}
+
+fn find_root_objects(
+    bitmap: &BitmapIndex,
+    odb: &Odb,
+    roots: &[Oid],
+    counters: &mut RootCounters,
+) -> Result<Words> {
+    let mut base = Words::new();
+    let mut initialized = false;
+    let mut not_mapped: Vec<Oid> = Vec::new();
+    for root in roots {
+        let commit = root_commit(odb, root)?;
+        let check = commit.unwrap_or(*root);
+        if initialized
+            && bitmap
+                .object_position(&check)
+                .is_some_and(|position| base.get(position as usize))
+        {
+            continue;
+        }
+        if let Some(commit) = commit {
+            if let Some(entry) = bitmap.entry_for_commit(&commit) {
+                if !initialized {
+                    base = Words::new();
+                    initialized = true;
+                }
+                base.or(&entry.bitmap);
+                counters.hits += 1;
+                continue;
+            }
+            counters.misses += 1;
+        }
+        not_mapped.push(check);
+    }
+    for root in not_mapped {
+        let covered = initialized
+            && bitmap
+                .object_position(&root)
+                .is_some_and(|position| base.get(position as usize));
+        if covered {
+            counters.roots_with_bitmap += 1;
+        } else {
+            counters.roots_without_bitmap += 1;
+        }
+    }
+    Ok(base)
+}
+
+/// Computes the bitmap roots of a walk, as upstream `prepare_bitmap_walk` does before it
+/// enumerates objects. `None` means the walk falls back to the normal traversal.
+pub fn walk_bitmap_roots(
+    odb: &Odb,
+    repository: &Repository,
+    wants: &[Oid],
+    haves: &[Oid],
+    boundary: bool,
+) -> Result<Option<BitmapRootWalk>> {
+    let Some(bitmap) = open_bitmap(odb, repository)? else { return Ok(None) };
+    if !boundary && !haves.is_empty() {
+        let mut in_bitmapped_pack = false;
+        for root in haves {
+            let Some(commit) = root_commit(odb, root)? else { continue };
+            if bitmap.object_position(&commit).is_some() {
+                in_bitmapped_pack = true;
+                break;
+            }
+        }
+        if !in_bitmapped_pack {
+            return Ok(None);
+        }
+    }
+    let mut counters = RootCounters {
+        hits: 0,
+        misses: 0,
+        roots_with_bitmap: 0,
+        roots_without_bitmap: 0,
+    };
+    let haves_words = find_root_objects(&bitmap, odb, haves, &mut counters)?;
+    let _wants = find_root_objects(&bitmap, odb, wants, &mut counters)?;
+    Ok(Some(BitmapRootWalk {
+        bitmap,
+        haves: haves_words,
+        hits: counters.hits,
+        misses: counters.misses,
+        roots_with_bitmap: counters.roots_with_bitmap,
+        roots_without_bitmap: counters.roots_without_bitmap,
+    }))
 }
