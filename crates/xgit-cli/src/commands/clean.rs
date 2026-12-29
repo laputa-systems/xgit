@@ -74,7 +74,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         options.remove_directories = true;
     }
     let repository = context.repository()?;
-    let original_directory = context.directory()?.to_owned();
+    let original_directory =
+        xgit_core::repository::startup_directory(&context.environment).unwrap_or_default();
     let prefix = context.enter_work_tree(&repository)?;
     let prefix_bytes = prefix.as_bytes().to_vec();
     let directory = context.directory()?.to_owned();
