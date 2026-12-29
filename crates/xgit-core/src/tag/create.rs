@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::advice::{Advice, Topic};
+use crate::compat_object;
 use crate::environment::Environment;
 use crate::error::errno_text;
 use crate::gpg;
@@ -162,26 +163,56 @@ pub fn create_tag(mut request: CreateRequest<'_>) -> Result<Oid> {
 
     if options.sign {
         let sign_settings = gpg::Settings::from_config(&request.repository.config, request.environment)?;
-        let signing_key = match request.keyid {
+        let signing_key = || match request.keyid {
             Some(keyid) => gpg::SigningKey::Explicit(keyid),
             None => gpg::SigningKey::Default,
+        };
+        let sign_failed = || {
+            let mut message = b"unable to sign the tag\nThe tag message has been left in ".to_vec();
+            message.extend_from_slice(request.edit_path.as_os_str().as_bytes());
+            Error::Failed { message, status: 128 }
         };
         let mut signature = Vec::new();
         let signed = gpg::sign_buffer(
             &data,
             &mut signature,
-            signing_key,
+            signing_key(),
             &sign_settings,
             request.environment,
             &request.repository.config,
             &notices,
         )?;
-        let _ = notices.write_to(&mut std::io::stderr().lock());
         if !signed {
-            let mut message = b"unable to sign the tag\nThe tag message has been left in ".to_vec();
-            message.extend_from_slice(request.edit_path.as_os_str().as_bytes());
-            return Err(Error::Failed { message, status: 128 });
+            let _ = notices.write_to(&mut std::io::stderr().lock());
+            return Err(sign_failed());
         }
+        if let Some(compat) = request.odb.compat() {
+            let from = request.odb.hash();
+            let known = |oid: &Oid| request.odb.translate(oid, compat);
+            let compat_data = match compat_object::convert(ObjectKind::Tag, &data, from, compat, &known) {
+                Ok(converted) => converted.into_owned(),
+                Err(_) => {
+                    let _ = notices.write_to(&mut std::io::stderr().lock());
+                    return Err(sign_failed());
+                }
+            };
+            let mut compat_signature = Vec::new();
+            let signed = gpg::sign_buffer(
+                &compat_data,
+                &mut compat_signature,
+                signing_key(),
+                &sign_settings,
+                request.environment,
+                &request.repository.config,
+                &notices,
+            )?;
+            if !signed {
+                let _ = notices.write_to(&mut std::io::stderr().lock());
+                return Err(sign_failed());
+            }
+            compat_object::add_header_signature(&mut data, &compat_signature, compat);
+        }
+        let _ = notices.write_to(&mut std::io::stderr().lock());
         data.extend_from_slice(&signature);
     }
 

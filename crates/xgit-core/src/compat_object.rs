@@ -15,6 +15,11 @@ use crate::{Error, Result};
 
 pub(crate) use map::{Mapping, Publishing};
 
+/// Adds `signature` as the last header of `data` for the hash `hash`.
+pub(crate) fn add_header_signature(data: &mut Vec<u8>, signature: &[u8], hash: HashKind) {
+    signature::add_header(data, signature, hash);
+}
+
 /// Finds the id that an object has in the other hash, when it is known.
 pub type Known<'a> = dyn Fn(&Oid) -> Option<Oid> + 'a;
 
