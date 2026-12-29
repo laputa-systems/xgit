@@ -180,7 +180,7 @@ pub(super) fn prepare(packer: &mut PackWrite<'_>) -> Result<()> {
 }
 
 fn should_attempt(entry: &super::entry::Entry) -> bool {
-    if entry.delta_base.is_some() {
+    if entry.delta_base.is_some() || entry.delta_ext.is_some() {
         return false;
     }
     let Some(kind) = entry.kind else { return false };

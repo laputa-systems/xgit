@@ -259,29 +259,43 @@ impl Words {
         &self.words
     }
 
-    /// Deserializes one EWAH bitmap at `at`, advancing past it.
-    pub fn decode(data: &[u8], at: &mut usize) -> Option<Words> {
+    /// Deserializes one EWAH bitmap at `at`, reporting a truncated or malformed one as upstream
+    /// `ewah_read_mmap` does.
+    pub fn decode_checked(data: &[u8], at: &mut usize) -> Result<Words, &'static str> {
         let field = |at: &mut usize| -> Option<u32> {
             let bytes = data.get(*at..*at + 4)?;
             *at += 4;
             Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         };
-        let bit_size = field(at)? as usize;
-        let word_count = field(at)? as usize;
+        let Some(bit_size) = field(at) else {
+            return Err("corrupt ewah bitmap: eof before bit size");
+        };
+        let Some(word_count) = field(at) else {
+            return Err("corrupt ewah bitmap: eof before length");
+        };
+        let bit_size = bit_size as usize;
+        let word_count = word_count as usize;
         let start = *at;
-        if word_count.checked_mul(8)?.checked_add(start)? > data.len() {
-            return None;
+        let Some(end) = word_count.checked_mul(8).and_then(|bytes| bytes.checked_add(start)) else {
+            return Err("corrupt ewah bitmap: eof in data");
+        };
+        if end > data.len() {
+            return Err("corrupt ewah bitmap: eof in data");
         }
         let compressed: Vec<u64> = (0..word_count)
             .map(|index| {
                 let offset = start + index * 8;
                 Some(u64::from_be_bytes(data[offset..offset + 8].try_into().ok()?))
             })
-            .collect::<Option<_>>()?;
-        *at = start + word_count * 8;
-        let rlw = field(at)? as usize;
+            .collect::<Option<_>>()
+            .ok_or("corrupt ewah bitmap: eof in data")?;
+        *at = end;
+        let Some(rlw) = field(at) else {
+            return Err("corrupt ewah bitmap: eof before rlw");
+        };
+        let rlw = rlw as usize;
         if word_count != 0 && rlw >= word_count {
-            return None;
+            return Err("corrupt ewah bitmap: invalid rlw");
         }
         let unstored = bit_size.div_ceil(64);
         let mut words = Vec::with_capacity(unstored);
@@ -293,7 +307,7 @@ impl Words {
             let running = ((header >> 1) & RLW_LARGEST_RUNNING_COUNT) as usize;
             let literals = ((header >> (1 + RLW_RUNNING_BITS)) & RLW_LARGEST_LITERAL_COUNT) as usize;
             if cursor + literals > word_count {
-                return None;
+                return Err("corrupt ewah bitmap: truncated data");
             }
             let fill = if run_bit { u64::MAX } else { 0 };
             words.extend(std::iter::repeat_n(fill, running));
@@ -312,7 +326,7 @@ impl Words {
                 *last &= mask;
             }
         }
-        Some(Words { words })
+        Ok(Words { words })
     }
 
     pub fn or(&mut self, other: &Words) {
@@ -382,7 +396,7 @@ mod tests {
         let mut serialized = Vec::new();
         words.to_ewah().serialize(&mut serialized);
         let mut at = 0usize;
-        let decoded = Words::decode(&serialized, &mut at).unwrap();
+        let decoded = Words::decode_checked(&serialized, &mut at).ok().unwrap();
         assert_eq!(at, serialized.len());
         assert!(decoded.equals(&words));
         assert_eq!(decoded.popcount(), 6);
@@ -398,9 +412,9 @@ mod tests {
         words.to_ewah().serialize(&mut serialized);
         for cut in 0..serialized.len() {
             let mut at = 0usize;
-            let _ = Words::decode(&serialized[..cut], &mut at);
+            let _ = Words::decode_checked(&serialized[..cut], &mut at);
         }
         let mut at = 0usize;
-        assert!(Words::decode(&serialized, &mut at).is_some());
+        assert!(Words::decode_checked(&serialized, &mut at).is_ok());
     }
 }

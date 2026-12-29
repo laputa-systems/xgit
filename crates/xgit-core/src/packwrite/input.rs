@@ -173,6 +173,33 @@ impl PackWrite<'_> {
                 }
             }
         }
+        if self.options.use_bitmap_index != Some(false)
+            && !self.options.shallow
+            && (self.options.thin || crate::trace2::enabled())
+        {
+            let mut wants: Vec<Oid> = Vec::new();
+            let mut haves: Vec<Oid> = Vec::new();
+            for oid in revision.pending_oids() {
+                if revision.flags_of(&oid) & UNINTERESTING != 0 {
+                    haves.push(oid);
+                } else {
+                    wants.push(oid);
+                }
+            }
+            let boundary =
+                crate::bitmap::boundary_traversal(self.environment, &self.repository.config)?;
+            let roots = crate::bitmap::walk_bitmap_roots(
+                self.odb,
+                self.repository,
+                &wants,
+                &haves,
+                boundary,
+            )?;
+            if let Some(walk) = &roots {
+                walk.trace(self.repository);
+            }
+            self.bitmap_roots = roots;
+        }
         revision
             .prepare()
             .map_err(|_| Error::fatal("revision walk setup failed"))?;
