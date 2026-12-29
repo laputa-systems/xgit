@@ -2986,7 +2986,7 @@ fn transfer_refs(
             followtags: options.include_tag,
             ..crate::transport::helper::FetchOptions::default()
         };
-        let lockfiles = transport.fetch_helper_refs(
+        let lockfiles = transport.helper_fetch_refs(
             fx.repository,
             fx.environment,
             fx.directory,

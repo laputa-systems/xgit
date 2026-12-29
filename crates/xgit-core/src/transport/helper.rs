@@ -48,7 +48,7 @@ pub(crate) struct Helper {
     progress: bool,
 }
 
-/// What `fetch_helper_refs` passes to the helper as options.
+/// What `helper_fetch_refs` passes to the helper as options.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FetchOptions {
     pub cloning: bool,

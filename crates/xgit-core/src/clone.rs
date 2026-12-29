@@ -641,7 +641,7 @@ pub fn run(
         }))
     })()?;
 
-    let mid = (|| -> Result<Box<Mid>> {
+    let mut mid = (|| -> Result<Box<Mid>> {
         let Early { options, repo_name, filter, repo_url, config_tags, real_git_bytes, work_tree_path, git_dir_path, base_clone_config, preview_remote, source_unborn, mirror, bare, revision, branch, final_tags, single_branch_explicit, source_ref_prefix_for_early, early_branch_top, deepen, depth_value, .. } = &*early;
         let deepen = *deepen;
         let depth_value = *depth_value;
@@ -907,7 +907,7 @@ pub fn run(
                     check_connectivity: true,
                     ..crate::transport::helper::FetchOptions::default()
                 };
-                helper_lockfiles = transport.fetch_helper_refs(
+                helper_lockfiles = transport.helper_fetch_refs(
                     &repository,
                     environment,
                     directory,
@@ -1162,7 +1162,7 @@ pub fn run(
                 let transport = helper_transport
                     .as_mut()
                     .ok_or_else(|| Error::fatal("BUG: missing remote helper transport"))?;
-                lockfiles.extend(transport.fetch_helper_refs(
+                lockfiles.extend(transport.helper_fetch_refs(
                     repository,
                     environment,
                     directory,
