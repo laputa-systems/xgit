@@ -11,7 +11,6 @@ t0411-clone-from-partial	5,7
 t0611-reftable-httpd	1
 t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
-t1507-rev-parse-upstream	14,16,19,26-27
 t1512-rev-parse-disambiguation	14
 t1600-index	18
 t1901-repo-structure	2
