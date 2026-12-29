@@ -980,6 +980,15 @@ fn finish_rebase_state(
     if state::apply_dir(run.repository).is_dir() {
         let _ = fs::remove_dir_all(state::apply_dir(run.repository));
     }
+    let quiet = options.flags & (NO_QUIET | VERBOSE) == 0;
+    // Upstream ignores auto maintenance failures; the child's diagnostics reach the user.
+    let _ = crate::maintenance::run_auto_maintenance(
+        run.repository,
+        run.environment,
+        run.directory,
+        quiet,
+        false,
+    );
     Ok(())
 }
 
