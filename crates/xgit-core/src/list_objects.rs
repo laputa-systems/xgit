@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::object::ObjectKind;
 use crate::odb::ReadError;
 use crate::oid::Oid;
-use crate::pathspec::Interesting;
+use crate::pathspec::{Interesting, Pathspec};
 use crate::tree::{self, Mode};
 use crate::{Error, Result};
 
@@ -549,6 +549,22 @@ pub fn traverse_commit_list_filtered(
     Ok(omitted)
 }
 
+struct OwnedEntry {
+    mode: Mode,
+    name: Vec<u8>,
+    oid: Oid,
+}
+
+struct TreeFrame {
+    oid: Oid,
+    depth: i64,
+    base_len: usize,
+    items: Vec<Option<Result<OwnedEntry>>>,
+    next: usize,
+    pathspec: Option<Pathspec>,
+    match_all: bool,
+}
+
 impl Traversal<'_, '_> {
     fn show_object(&mut self, oid: Oid, kind: ObjectKind, path: &[u8]) -> Result<()> {
         if self.revision.options().unpacked {
@@ -658,15 +674,21 @@ impl Traversal<'_, '_> {
         Ok(())
     }
 
-    fn process_tree(&mut self, oid: Oid, base: &mut Vec<u8>, name: &[u8]) -> Result<()> {
+    fn open_tree(
+        &mut self,
+        oid: Oid,
+        base: &mut Vec<u8>,
+        name: &[u8],
+        depth: i64,
+    ) -> Result<Option<TreeFrame>> {
         if !self.revision.options().tree_objects {
-            return Ok(());
+            return Ok(None);
         }
         let flags = self.revision.flags_of(&oid);
         if flags & (UNINTERESTING | SEEN) != 0 {
-            return Ok(());
+            return Ok(None);
         }
-        if self.depth > self.revision.max_tree_depth()? {
+        if depth > self.revision.max_tree_depth()? {
             return Err(Error::Fatal(b"exceeded maximum allowed tree depth".to_vec()));
         }
         let object = match self.revision.odb().read(&oid) {
@@ -677,12 +699,12 @@ impl Traversal<'_, '_> {
         let parsed = object.as_ref().is_some_and(|object| object.kind == ObjectKind::Tree);
         if !parsed {
             if self.revision.options().ignore_missing_links {
-                return Ok(());
+                return Ok(None);
             }
             if self.revision.options().exclude_promisor_objects
                 && crate::promisor::is_promisor_object(self.revision.odb(), &oid)?
             {
-                return Ok(());
+                return Ok(None);
             }
             if !self.revision.options().do_not_die_on_missing_objects {
                 return Err(Error::Fatal(format!("bad tree object {oid}").into_bytes()));
@@ -690,108 +712,154 @@ impl Traversal<'_, '_> {
         }
         let base_len = base.len();
         base.extend_from_slice(name);
-        let pathname = base.clone();
-        let mut result = self.filter_situation(LOFS_BEGIN_TREE, oid, ObjectKind::Tree, &pathname, name)?;
-        if result & LOFR_MARK_SEEN != 0 {
+        let begin = self.filter_situation(LOFS_BEGIN_TREE, oid, ObjectKind::Tree, base, name)?;
+        if begin & LOFR_MARK_SEEN != 0 {
             self.revision.set_object_flags(oid, SEEN);
         }
-        if result & LOFR_DO_SHOW != 0 {
-            self.show_object(oid, ObjectKind::Tree, &pathname)?;
+        if begin & LOFR_DO_SHOW != 0 {
+            self.show_object(oid, ObjectKind::Tree, base)?;
         }
         if !base.is_empty() {
             base.push(b'/');
         }
-        if result & LOFR_SKIP_TREE != 0 {
-            let shown = base.clone();
-            self.sink.trace_skip_tree(&shown)?;
-        } else if parsed
-            && let Some(object) = object.as_ref()
-        {
-            let data = object.data.clone();
-            self.process_tree_contents(oid, &data, base)?;
+        let mut items = Vec::new();
+        let mut pathspec = None;
+        let mut match_all = false;
+        if begin & LOFR_SKIP_TREE != 0 {
+            self.sink.trace_skip_tree(base)?;
+        } else if parsed && let Some(object) = object.as_ref() {
+            pathspec = Some(self.revision.prune_data().clone());
+            match_all = self.revision.prune_data().items.is_empty();
+            for entry in tree::entries(&object.data, oid.kind()) {
+                items.push(Some(entry.map(|entry| OwnedEntry {
+                    mode: entry.mode,
+                    name: entry.name.to_vec(),
+                    oid: entry.oid,
+                })));
+            }
         }
-        let filename = &base[base_len..];
-        result = self.filter_situation(LOFS_END_TREE, oid, ObjectKind::Tree, &pathname, filename)?;
-        if result & LOFR_MARK_SEEN != 0 {
-            self.revision.set_object_flags(oid, SEEN);
-        }
-        if result & LOFR_DO_SHOW != 0 {
-            self.show_object(oid, ObjectKind::Tree, &pathname)?;
-        }
-        base.truncate(base_len);
-        Ok(())
+        Ok(Some(TreeFrame {
+            oid,
+            depth,
+            base_len,
+            items,
+            next: 0,
+            pathspec,
+            match_all,
+        }))
     }
 
-    fn process_tree_contents(&mut self, tree_oid: Oid, data: &[u8], base: &mut Vec<u8>) -> Result<()> {
-        let pathspec = self.revision.prune_data().clone();
-        let mut match_all = pathspec.items.is_empty();
-        let hash = tree_oid.kind();
-        for entry in tree::entries(data, hash) {
-            let entry = entry?;
-            if !match_all {
-                match pathspec.tree_entry_interesting(entry.name, entry.mode, base) {
-                    Interesting::AllEntriesNotInteresting => break,
-                    Interesting::EntryNotInteresting => continue,
-                    Interesting::AllEntriesInteresting => match_all = true,
-                    Interesting::EntryInteresting => {}
-                }
-            }
-            let seen = self.revision.flags_of(&entry.oid) & (SEEN | UNINTERESTING) != 0;
-            if seen {
-                let kind = match self.seen_kinds.get(&entry.oid) {
-                    Some(kind) => *kind,
-                    None => {
-                        let kind = match self.revision.odb().info_without_lazy_fetch(&entry.oid) {
-                            Ok(info) => info.map(|info| info.kind),
-                            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
-                            Err(ReadError::Failed(error)) => return Err(error),
-                        };
-                        self.seen_kinds.insert(entry.oid, kind);
-                        kind
-                    }
-                };
-                if let Some(kind) = kind {
-                    let expected = if entry.mode == Mode::DIRECTORY {
-                        ObjectKind::Tree
-                    } else {
-                        entry.mode.object_kind()
-                    };
-                    if kind != expected && entry.mode != Mode::GITLINK {
-                        let name = if base.is_empty() {
-                            entry.name.to_vec()
-                        } else {
-                            [base.as_slice(), b"/", entry.name].concat()
-                        };
-                        let what = if expected == ObjectKind::Tree {
-                            b"tree mode, but is not a tree".as_slice()
-                        } else {
-                            b"blob mode, but is not a blob".as_slice()
-                        };
-                        let mut text = b"entry '".to_vec();
-                        text.extend_from_slice(&name);
-                        text.extend_from_slice(b"' in tree ");
-                        text.extend_from_slice(tree_oid.to_string().as_bytes());
-                        text.extend_from_slice(b" has ");
-                        text.extend_from_slice(what);
-                        return Err(Error::Fatal(text));
-                    }
-                }
-            }
-            match entry.mode {
-                Mode::DIRECTORY => {
-                    self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
-                    self.depth += 1;
-                    self.process_tree(entry.oid, base, entry.name)?;
-                    self.depth -= 1;
-                }
-                Mode::GITLINK => {}
-                _ => {
-                    self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
-                    let mut blob_base = base.clone();
-                    self.process_blob(entry.oid, &mut blob_base, entry.name)?;
-                }
-            }
+    fn process_tree(&mut self, oid: Oid, base: &mut Vec<u8>, name: &[u8]) -> Result<()> {
+        let start_depth = self.depth;
+        let mut stack: Vec<TreeFrame> = Vec::new();
+        if let Some(frame) = self.open_tree(oid, base, name, start_depth)? {
+            stack.push(frame);
         }
+        while let Some(mut frame) = stack.pop() {
+            self.depth = frame.depth;
+            let mut child = None;
+            loop {
+                let next = frame.next;
+                let Some(slot) = frame.items.get_mut(next) else { break };
+                frame.next = next + 1;
+                let item = match slot.take() {
+                    Some(item) => item,
+                    None => continue,
+                };
+                let entry = match item {
+                    Ok(entry) => entry,
+                    Err(error) => return Err(error),
+                };
+                if let Some(pathspec) = frame.pathspec.as_ref() {
+                    if !frame.match_all {
+                        match pathspec.tree_entry_interesting(&entry.name, entry.mode, base) {
+                            Interesting::AllEntriesNotInteresting => break,
+                            Interesting::EntryNotInteresting => continue,
+                            Interesting::AllEntriesInteresting => frame.match_all = true,
+                            Interesting::EntryInteresting => {}
+                        }
+                    }
+                }
+                let seen = self.revision.flags_of(&entry.oid) & (SEEN | UNINTERESTING) != 0;
+                if seen {
+                    let kind = match self.seen_kinds.get(&entry.oid) {
+                        Some(kind) => *kind,
+                        None => {
+                            let kind = match self.revision.odb().info_without_lazy_fetch(&entry.oid) {
+                                Ok(info) => info.map(|info| info.kind),
+                                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                                Err(ReadError::Failed(error)) => return Err(error),
+                            };
+                            self.seen_kinds.insert(entry.oid, kind);
+                            kind
+                        }
+                    };
+                    if let Some(kind) = kind {
+                        let expected = if entry.mode == Mode::DIRECTORY {
+                            ObjectKind::Tree
+                        } else {
+                            entry.mode.object_kind()
+                        };
+                        if kind != expected && entry.mode != Mode::GITLINK {
+                            let name = if base.is_empty() {
+                                entry.name.clone()
+                            } else {
+                                [base.as_slice(), b"/", &entry.name].concat()
+                            };
+                            let what = if expected == ObjectKind::Tree {
+                                b"tree mode, but is not a tree".as_slice()
+                            } else {
+                                b"blob mode, but is not a blob".as_slice()
+                            };
+                            let mut text = b"entry '".to_vec();
+                            text.extend_from_slice(&name);
+                            text.extend_from_slice(b"' in tree ");
+                            text.extend_from_slice(frame.oid.to_string().as_bytes());
+                            text.extend_from_slice(b" has ");
+                            text.extend_from_slice(what);
+                            return Err(Error::Fatal(text));
+                        }
+                    }
+                }
+                match entry.mode {
+                    Mode::DIRECTORY => {
+                        self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
+                        let child_depth = frame.depth + 1;
+                        if let Some(opened) = self.open_tree(entry.oid, base, &entry.name, child_depth)? {
+                            child = Some(opened);
+                            break;
+                        }
+                    }
+                    Mode::GITLINK => {}
+                    _ => {
+                        self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
+                        let mut blob_base = base.clone();
+                        self.process_blob(entry.oid, &mut blob_base, &entry.name)?;
+                    }
+                }
+            }
+            if let Some(child) = child {
+                stack.push(frame);
+                stack.push(child);
+                continue;
+            }
+            let pathname_end = if base.is_empty() { 0 } else { base.len() - 1 };
+            let result = self.filter_situation(
+                LOFS_END_TREE,
+                frame.oid,
+                ObjectKind::Tree,
+                &base[..pathname_end],
+                &base[frame.base_len..],
+            )?;
+            if result & LOFR_MARK_SEEN != 0 {
+                self.revision.set_object_flags(frame.oid, SEEN);
+            }
+            if result & LOFR_DO_SHOW != 0 {
+                self.show_object(frame.oid, ObjectKind::Tree, &base[..pathname_end])?;
+            }
+            base.truncate(frame.base_len);
+        }
+        self.depth = start_depth;
         Ok(())
     }
 }
