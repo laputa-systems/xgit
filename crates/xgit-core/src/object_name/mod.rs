@@ -279,8 +279,32 @@ impl<'a> ObjectNames<'a> {
             path => (Stage::Merged, path),
         };
         let path = self.path_from_top(path)?;
-        let index = self.index()?;
-        if let Some(entry) = index.find(&path, stage)?.filter(|entry| !entry.mode.is_directory()) {
+        let stored = self.index()?;
+        let mut expanded: Option<Index> = None;
+        let entry = match stored.find(&path, stage) {
+            Ok(entry) => entry.cloned(),
+            Err(Error::Unsupported(_)) => {
+                let index_path = Index::path(self.repository, self.environment, self.directory);
+                let mut index = crate::index::Index::read_with_sparsity(
+                    self.repository,
+                    self.environment,
+                    self.odb,
+                    &index_path,
+                    crate::index::FullIndex::NotRequired,
+                )?;
+                let icase = self.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+                index.expand_to_path(self.repository, self.environment, self.odb, &path, icase)?;
+                let found = index.find(&path, stage)?.cloned();
+                expanded = Some(index);
+                found
+            }
+            Err(error) => return Err(error),
+        };
+        let index: &Index = match &expanded {
+            Some(index) => index,
+            None => stored,
+        };
+        if let Some(entry) = entry.filter(|entry| !entry.mode.is_directory()) {
             return Ok(Answer::Found(Named { oid: entry.oid, mode: Some(entry.mode), path: Some(path) }));
         }
         if options.explain && !rest.is_empty() && !rest.starts_with(b"/") {

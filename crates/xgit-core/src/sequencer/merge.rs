@@ -1,7 +1,7 @@
 //! The merge and fast-forward steps of a replay, built on `merge_ort` and `unpack_trees`.
 
 
-use crate::index::{AddOptions, Entry, Settings as IndexSettings, Stage, Worktree, WritePolicy};
+use crate::index::{Settings as IndexSettings, Worktree, WritePolicy};
 use crate::lockfile::Lock;
 use crate::merge_ort;
 use crate::object::{self, ObjectKind};
@@ -58,31 +58,14 @@ fn write_merge_labels(session: &Session<'_, '_>, labels: &[Vec<u8>; 3]) {
 }
 
 fn record_conflicts(session: &mut Session<'_, '_>, conflicted: &[merge_ort::ConflictFile]) -> SResult<()> {
-    let settings = IndexSettings::from_config(&session.repository.config).map_err(Failure::Fatal)?;
-    let mut at = 0usize;
-    while at < conflicted.len() {
-        let path = conflicted[at].path.clone();
-        let mut end = at;
-        while end < conflicted.len() && conflicted[end].path == path {
-            end += 1;
-        }
-        session.index.remove(&path).map_err(Failure::Fatal)?;
-        for conflict in &conflicted[at..end] {
-            let stage = match conflict.stage {
-                1 => Stage::Base,
-                2 => Stage::Ours,
-                3 => Stage::Theirs,
-                _ => continue,
-            };
-            let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
-            session
-                .index
-                .add(entry, AddOptions { add: true, replace: true }, &settings)
-                .map_err(Failure::Fatal)?;
-        }
-        at = end;
-    }
-    Ok(())
+    crate::merge_ort::record_conflicted_index_entries(
+        session.repository,
+        session.environment,
+        session.odb,
+        &mut session.index,
+        conflicted,
+    )
+    .map_err(Failure::Fatal)
 }
 
 fn update_auto_merge(session: &mut Session<'_, '_>, tree: &Oid) -> SResult<()> {

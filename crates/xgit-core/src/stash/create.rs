@@ -289,6 +289,8 @@ pub fn working_tree(
         .as_deref()
         .ok_or_else(|| Error::fatal("this operation must be run in a work tree"))?;
     for path in out.split(|&byte| byte == 0).filter(|path| !path.is_empty()) {
+        let icase = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        temp.expand_to_path(repository, environment, odb, path, icase)?;
         if temp.find(path, Stage::Merged)?.is_some_and(|entry| entry.skip_worktree) {
             continue;
         }

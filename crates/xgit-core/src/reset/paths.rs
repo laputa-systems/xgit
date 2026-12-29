@@ -1,5 +1,7 @@
 //! Updating index entries for a pathspec from a tree, as upstream `read_from_tree` does.
 
+use std::collections::BTreeMap;
+
 use crate::diff::DEFAULT_MAX_TREE_DEPTH;
 use crate::environment::Environment;
 use crate::index::{AddOptions, Entry, Index, Settings, Stage, ensure_full_index};
@@ -28,6 +30,7 @@ fn collect_at(
     depth: i64,
     pathspec: &Pathspec,
     max_depth: i64,
+    dirs: &mut BTreeMap<Vec<u8>, Oid>,
     out: &mut Vec<Leaf>,
 ) -> Result<()> {
     if depth > max_depth {
@@ -49,10 +52,11 @@ fn collect_at(
         base.extend_from_slice(entry.name);
         if entry.mode == Mode::DIRECTORY {
             base.push(b'/');
+            dirs.insert(base.clone(), entry.oid);
             let Some((child_oid, child)) = odb.read_peeled(&entry.oid, ObjectKind::Tree)? else {
                 return Err(Error::fatal(format!("unable to read tree ({})", entry.oid)));
             };
-            collect_at(odb, &child_oid, &child.data, base, depth + 1, pathspec, max_depth, out)?;
+            collect_at(odb, &child_oid, &child.data, base, depth + 1, pathspec, max_depth, dirs, out)?;
             base.truncate(base_len);
         } else {
             out.push(Leaf { path: base.clone(), mode: entry.mode, oid: entry.oid });
@@ -67,7 +71,7 @@ fn tree_leaves(
     odb: &Odb,
     tree_oid: &Oid,
     pathspec: &Pathspec,
-) -> Result<Vec<Leaf>> {
+) -> Result<(Vec<Leaf>, BTreeMap<Vec<u8>, Oid>)> {
     let Some((root_oid, object)) = odb.read_peeled(tree_oid, ObjectKind::Tree)? else {
         return Err(Error::fatal(format!("bad tree object {tree_oid}")));
     };
@@ -76,6 +80,7 @@ fn tree_leaves(
         .integer("core.maxtreedepth")?
         .unwrap_or(DEFAULT_MAX_TREE_DEPTH);
     let mut leaves = Vec::new();
+    let mut dirs = BTreeMap::new();
     let mut base = Vec::new();
     collect_at(
         odb,
@@ -85,9 +90,10 @@ fn tree_leaves(
         0,
         pathspec,
         max_depth,
+        &mut dirs,
         &mut leaves,
     )?;
-    Ok(leaves)
+    Ok((leaves, dirs))
 }
 
 struct SparsePatterns {
@@ -132,13 +138,33 @@ pub fn update_index_from_tree(
     pathspec: &Pathspec,
     intent_to_add: bool,
 ) -> Result<()> {
-    if index.has_sparse_directories() {
+    let sparse = SparsePatterns::load(repository, odb.notices())?;
+    if !pathspec.items.is_empty() && pathspec.needs_expanded_index(index, sparse.list.as_ref()) {
         ensure_full_index(index, repository, environment, odb)?;
     }
-    let leaves = tree_leaves(repository, odb, tree_oid, pathspec)?;
-    let sparse = SparsePatterns::load(repository, odb.notices())?;
+    let (leaves, dirs) = tree_leaves(repository, odb, tree_oid, pathspec)?;
+    if index.has_sparse_directories() {
+        let changed = index.entries().iter().any(|entry| {
+            if !entry.mode.is_directory() {
+                return false;
+            }
+            if dirs.get(&entry.path) == Some(&entry.oid) {
+                return false;
+            }
+            let selected = pathspec
+                .match_pathspec(&entry.path, 0, None, true)
+                .is_matched()
+                || leaves.iter().any(|leaf| {
+                    leaf.path.starts_with(&entry.path) && matches(pathspec, &leaf.path)
+                });
+            selected
+        });
+        if changed {
+            ensure_full_index(index, repository, environment, odb)?;
+        }
+    }
     let settings = Settings::from_config(&repository.config)?;
-    let actions = plan(index, &leaves, pathspec, intent_to_add, &sparse);
+    let actions = plan(index, &leaves, &dirs, pathspec, intent_to_add, &sparse);
     if actions.is_empty() {
         return Ok(());
     }
@@ -180,6 +206,7 @@ fn matches(pathspec: &Pathspec, path: &[u8]) -> bool {
 fn plan(
     index: &Index,
     leaves: &[Leaf],
+    dirs: &BTreeMap<Vec<u8>, Oid>,
     pathspec: &Pathspec,
     intent_to_add: bool,
     sparse: &SparsePatterns,
@@ -243,6 +270,15 @@ fn plan(
         }
         let group = &entries[start..entry_at];
         let merged = group.iter().find(|entry| entry.stage == Stage::Merged);
+        if let Some(merged) = merged
+            && merged.mode.is_directory()
+            && dirs.get(&path) == Some(&merged.oid)
+        {
+            while leaf_at < leaves.len() && leaves[leaf_at].path.starts_with(&path) {
+                leaf_at += 1;
+            }
+            continue;
+        }
         if intent_to_add {
             let skip_worktree = match merged {
                 Some(merged) => merged.skip_worktree,
@@ -274,7 +310,8 @@ mod tests {
         let index = Index::empty(HashKind::Sha1);
         let oid = Oid::null(HashKind::Sha1);
         let leaves = vec![Leaf { path: b"a".to_vec(), mode: Mode::FILE, oid }];
-        let actions = plan(&index, &leaves, &Pathspec::default(), false, &default_sparse());
+        let dirs = BTreeMap::new();
+        let actions = plan(&index, &leaves, &dirs, &Pathspec::default(), false, &default_sparse());
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].path, b"a");
         assert!(matches!(
@@ -297,7 +334,8 @@ mod tests {
             ..ParseOptions::default()
         };
         let pathspec = Pathspec::parse(&options, Magic::NONE, &[b"b".as_slice()]).unwrap();
-        let actions = plan(&index, &leaves, &pathspec, false, &default_sparse());
+        let dirs = BTreeMap::new();
+        let actions = plan(&index, &leaves, &dirs, &pathspec, false, &default_sparse());
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].path, b"b");
     }

@@ -368,7 +368,7 @@ pub fn run(
         &worktree,
         RefreshOptions { unmerged: true, ..RefreshOptions::default() },
     )?;
-    if index.has_sparse_directories() {
+    if pathspec.needs_expanded_index(&index, sparse.patterns.as_ref()) {
         ensure_full_index(&mut index, repository, environment, odb)?;
     }
 

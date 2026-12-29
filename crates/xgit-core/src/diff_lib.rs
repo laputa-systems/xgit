@@ -1,6 +1,7 @@
 //! Comparing the index and worktree with trees, ported from upstream `diff-lib.c` and the
 //! stat-matching parts of `read-cache.c`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt as _;
@@ -1556,4 +1557,65 @@ fn expand_sparse_tree(
         base.truncate(base_len);
     }
     Ok(())
+}
+
+fn tree_blob_map(odb: &Odb, tree_oid: &Oid) -> Result<BTreeMap<Vec<u8>, (Mode, Oid)>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![(Vec::new(), *tree_oid)];
+    while let Some((prefix, oid)) = stack.pop() {
+        let Some((root, object)) = odb.read_peeled(&oid, ObjectKind::Tree)? else {
+            return Err(Error::fatal(format!("unable to read tree ({oid})")));
+        };
+        let mut children = Vec::new();
+        for entry in tree::entries(&object.data, root.kind()) {
+            let entry = entry?;
+            let mut path = prefix.clone();
+            path.extend_from_slice(entry.name);
+            if entry.mode == Mode::DIRECTORY {
+                path.push(b'/');
+                children.push((path, entry.oid));
+            } else {
+                out.insert(path, (entry.mode, entry.oid));
+            }
+        }
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    Ok(out)
+}
+
+/// Upstream `repo_index_has_changes`: the paths on which the index differs from the tree.
+/// Sparse directory entries are compared by their contents, and unmerged paths are listed.
+///
+/// # Errors
+///
+/// Fails when the tree or an expanded sparse directory tree cannot be read.
+pub fn index_changes_from_tree(
+    odb: &Odb,
+    index: &Index,
+    tree_oid: &Oid,
+    ignore_intent_to_add: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let tree = tree_blob_map(odb, tree_oid)?;
+    let expanded = expand_index(odb, index)?;
+    let mut index_entries: BTreeMap<Vec<u8>, (Mode, Oid)> = BTreeMap::new();
+    let mut changed: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for entry in expanded {
+        if entry.stage != Stage::Merged {
+            changed.insert(entry.path.clone());
+            index_entries.remove(&entry.path);
+            continue;
+        }
+        if ignore_intent_to_add && entry.intent_to_add {
+            continue;
+        }
+        index_entries.insert(entry.path, (entry.mode, entry.oid));
+    }
+    for path in tree.keys().chain(index_entries.keys()) {
+        if tree.get(path) != index_entries.get(path) {
+            changed.insert(path.clone());
+        }
+    }
+    Ok(changed.into_iter().collect())
 }

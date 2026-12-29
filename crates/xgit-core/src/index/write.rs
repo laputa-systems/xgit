@@ -48,9 +48,7 @@ impl Index {
         let test_split = policy.environment().flag("GIT_TEST_SPLIT_INDEX", false)?;
         let split_active = self.split.is_some() || test_split;
         let was_expanded = self.sparsity == super::sparse::Sparsity::Expanded;
-        if was_expanded {
-            super::sparse::convert_to_sparse(self, repository, environment, odb, policy.sparse_write())?;
-        }
+        super::sparse::convert_to_sparse(self, repository, environment, odb, policy.sparse_write())?;
         if split_active && self.sparsity != super::sparse::Sparsity::Expanded {
             return Err(Error::fatal("cannot use split index with a sparse index"));
         }

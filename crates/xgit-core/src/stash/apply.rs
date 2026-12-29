@@ -1,7 +1,7 @@
 //! Applying a stash entry to the index and working tree.
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::entry::Checkout;
@@ -17,7 +17,6 @@ use crate::odb::Odb;
 use crate::oid::Oid;
 use crate::refs::Refs;
 use crate::repository::Repository;
-use crate::tree::Mode;
 use crate::unpack_trees::{self, Merge, Reset, UnpackOptions};
 use crate::{Error, Result};
 
@@ -82,28 +81,14 @@ fn unpack_two_way(
     unpack_trees::unpack_trees(repository, environment, odb, index, trees, &options, &settings)
 }
 
-fn record_conflicts(index: &mut Index, conflicts: &[merge_ort::ConflictFile], settings: &IndexSettings) -> Result<()> {
-    let mut at = 0;
-    while at < conflicts.len() {
-        let path = conflicts[at].path.clone();
-        let mut end = at;
-        while end < conflicts.len() && conflicts[end].path == path {
-            end += 1;
-        }
-        index.remove(&path)?;
-        for conflict in &conflicts[at..end] {
-            let stage = match conflict.stage {
-                1 => Stage::Base,
-                2 => Stage::Ours,
-                3 => Stage::Theirs,
-                _ => continue,
-            };
-            let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
-            index.add(entry, AddOptions { add: true, replace: true }, settings)?;
-        }
-        at = end;
-    }
-    Ok(())
+fn record_conflicts(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    conflicts: &[merge_ort::ConflictFile],
+) -> Result<()> {
+    crate::merge_ort::record_conflicted_index_entries(repository, environment, odb, index, conflicts)
 }
 
 /// Restores the index to `tree` without touching the worktree. Upstream `reset_tree`.
@@ -119,38 +104,85 @@ pub fn reset_index_to_tree(
 
 /// Upstream `unstage_changes_unless_new`: after a clean merge, restore the original index
 /// entries for paths that existed in the pre-merge tree, leaving newly added paths staged.
+/// Modifications to skip-worktree paths are written to the worktree and their mark cleared.
 pub fn unstage_changes_unless_new(
     repository: &Repository,
+    environment: &Environment,
     odb: &Odb,
     index: &mut Index,
     orig_tree: &Oid,
 ) -> Result<()> {
     let settings = IndexSettings::from_config(&repository.config)?;
     let orig = flatten_tree(odb, orig_tree)?;
-    let mut changed: Vec<Vec<u8>> = Vec::new();
-    let mut current: BTreeMap<Vec<u8>, (Mode, Oid)> = BTreeMap::new();
-    for entry in index.entries() {
-        if entry.stage == Stage::Merged && !entry.mode.is_directory() {
-            current.insert(entry.path.clone(), (entry.mode, entry.oid));
+    let mut options = crate::diff::Options::default();
+    options.output_format = crate::diff::DIFF_FORMAT_NAME;
+    options.line_termination = 0;
+    options.detect_rename = 0;
+    let flags = crate::diff_lib::DiffIndexOptions { cached: true, ..Default::default() };
+    let diff_env = crate::diff::DiffEnv {
+        odb,
+        config: &repository.config,
+        attributes: None,
+        sources: crate::attributes::Sources { repository: Some(repository), odb: Some(odb), index: Some(index) },
+        quote_path: true,
+        ellipsis: false,
+    };
+    let mut out = Vec::new();
+    crate::diff_lib::run_diff_index(
+        repository,
+        environment,
+        odb,
+        index,
+        orig_tree,
+        b"",
+        &flags,
+        &mut options,
+        &diff_env,
+        &mut out,
+    )?;
+    let icase = repository.config.flag("core.ignorecase")?.unwrap_or(false);
+    let mut checkout = Checkout::new(repository, environment, odb)?;
+    checkout.force = true;
+    checkout.quiet = true;
+    checkout.refresh_cache = true;
+    for path in out.split(|&byte| byte == 0).filter(|path| !path.is_empty()) {
+        index.expand_to_path(repository, environment, odb, path, icase)?;
+        let entry = index.find(path, Stage::Merged)?.cloned();
+        if let Some(entry) = entry
+            && entry.skip_worktree
+        {
+            let root = repository.work_tree.as_deref().unwrap_or(repository.git_dir.as_path());
+            let full = root.join(OsStr::from_bytes(path));
+            if std::fs::symlink_metadata(&full).is_ok() {
+                let mut stem = path.to_vec();
+                stem.extend_from_slice(b".stash.");
+                let mut absolute_stem = root.as_os_str().as_bytes().to_vec();
+                if !absolute_stem.ends_with(b"/") {
+                    absolute_stem.push(b'/');
+                }
+                let prefix_len = absolute_stem.len();
+                absolute_stem.extend_from_slice(&stem);
+                let (full_relocated, _file) = crate::tempfile::create(&absolute_stem).map_err(|error| {
+                    Error::io("could not create temporary file for", Path::new(OsStr::from_bytes(path)), &error)
+                })?;
+                std::fs::rename(&full, Path::new(OsStr::from_bytes(&full_relocated))).map_err(|error| {
+                    Error::io("Failed to move", Path::new(OsStr::from_bytes(path)), &error)
+                })?;
+                let mut text = b"WARNING: Untracked file in way of tracked file! Renaming\n ".to_vec();
+                text.extend_from_slice(b"          ");
+                text.extend_from_slice(path);
+                text.extend_from_slice(b" -> ");
+                text.extend_from_slice(&full_relocated[prefix_len..]);
+                text.extend_from_slice(b"\n         to make room.\n");
+                odb.notices().push(crate::odb::Notice::Plain(text));
+            }
+            checkout.checkout_entry(index, &entry, None)?;
+            index.set_flag(path, crate::index::Flag::SkipWorktree, false);
         }
-    }
-    for (path, version) in &orig {
-        if current.get(path) != Some(version) {
-            changed.push(path.clone());
+        if let Some(&(mode, oid)) = orig.get(path) {
+            let entry = Entry::new(path.to_vec(), Stage::Merged, mode, oid);
+            index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
         }
-    }
-    for path in current.keys() {
-        if !orig.contains_key(path) {
-            continue;
-        }
-        changed.push(path.clone());
-    }
-    changed.sort();
-    changed.dedup();
-    for path in changed {
-        let Some((mode, oid)) = orig.get(&path) else { continue };
-        let entry = Entry::new(path, Stage::Merged, *mode, *oid);
-        index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
     }
     Ok(())
 }
@@ -254,7 +286,6 @@ fn merge_state(
     if !options.quiet && merge_options.verbosity != Some(0) {
         merge_ort::display_messages(&output, false, &mut messages);
     }
-    let settings = IndexSettings::from_config(&repository.config)?;
     let unpack_result = unpack_two_way(
         repository,
         environment,
@@ -270,13 +301,13 @@ fn merge_state(
         return Err(Error::Status(128));
     }
     if conflict {
-        record_conflicts(&mut index, &output.conflicted_files, &settings)?;
+        record_conflicts(repository, environment, odb, &mut index, &output.conflicted_files)?;
     } else if has_index {
         if let Some(tree) = index_tree {
             reset_index_to_tree(repository, environment, odb, &mut index, &tree)?;
         }
     } else {
-        unstage_changes_unless_new(repository, odb, &mut index, c_tree)?;
+        unstage_changes_unless_new(repository, environment, odb, &mut index, c_tree)?;
     }
     if conflict && options.index {
         outcome.index_not_unstashed = true;
