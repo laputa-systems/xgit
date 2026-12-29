@@ -123,6 +123,7 @@ pub(super) enum Reject {
     WouldOverwrite,
     NotUptodateFile,
     NotUptodateDir,
+    CwdInTheWay,
     WouldLoseUntrackedOverwritten,
     WouldLoseUntrackedRemoved,
     BindOverlap,
@@ -223,6 +224,7 @@ pub(super) struct Unpacker<'a> {
     porcelain: Option<Vec<u8>>,
     rejects: Vec<(Reject, Vec<u8>)>,
     advice: Option<crate::advice::Advice>,
+    original_cwd: Option<Vec<u8>>,
 }
 
 /// Upstream `unpack_trees`. The index is replaced by the result of unpacking `trees`.
@@ -284,6 +286,7 @@ fn unpack_trees_impl(
         let ctx = worktree::Ctx { repository: original, environment, refs, odb, work_tree };
         worktree::remove_before_switch(&ctx, &gitmodules, &old_entries, target_tree)?;
     }
+    let original_cwd = original.original_cwd(environment);
     let worktree = Worktree::open(repository, environment, odb)?;
     let ignore = if options.preserve_ignored || repository.work_tree.is_none() {
         None
@@ -350,6 +353,7 @@ fn unpack_trees_impl(
         porcelain,
         rejects: Vec::new(),
         advice,
+        original_cwd,
     };
     let outcome = unpacker.run(index, trees);
     if let Err(error) = outcome {
@@ -1026,7 +1030,17 @@ impl<'a> Unpacker<'a> {
             }
         }
         dirs.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
+        let cwd = self.original_cwd.as_deref();
         for dir in dirs {
+            let at_or_above_cwd = cwd.is_some_and(|cwd| {
+                cwd == dir.as_slice()
+                    || (cwd.len() > dir.len()
+                        && cwd.starts_with(&dir)
+                        && cwd[dir.len()] == b'/')
+            });
+            if at_or_above_cwd {
+                continue;
+            }
             let full = root.join(OsStr::from_bytes(&dir));
             let _ = fs::remove_dir(full);
         }
@@ -1074,6 +1088,7 @@ impl<'a> Unpacker<'a> {
             Reject::WouldOverwrite,
             Reject::NotUptodateFile,
             Reject::NotUptodateDir,
+            Reject::CwdInTheWay,
             Reject::WouldLoseUntrackedOverwritten,
             Reject::WouldLoseUntrackedRemoved,
         ];
@@ -1122,6 +1137,10 @@ impl<'a> Unpacker<'a> {
                 out.extend_from_slice(
                     b"Updating the following directories would lose untracked files in them:\n",
                 );
+                out.extend_from_slice(&list);
+            }
+            Reject::CwdInTheWay => {
+                out.extend_from_slice(b"Refusing to remove the current working directory:\n");
                 out.extend_from_slice(&list);
             }
             Reject::WouldLoseUntrackedOverwritten => {
@@ -1198,6 +1217,11 @@ fn reject_text(kind: Reject, path: &[u8], other: &[u8]) -> Vec<u8> {
             plain(&mut out, "Updating ");
             quote(&mut out, path);
             plain(&mut out, " would lose untracked files in it");
+        }
+        Reject::CwdInTheWay => {
+            plain(&mut out, "Refusing to remove ");
+            quote(&mut out, path);
+            plain(&mut out, " since it is the current working directory.");
         }
         Reject::WouldLoseUntrackedOverwritten => {
             plain(&mut out, "Untracked working tree file ");

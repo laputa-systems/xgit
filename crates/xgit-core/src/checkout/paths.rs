@@ -434,7 +434,7 @@ fn checkout_worktree(
         for path in &removed {
             index.remove(path)?;
         }
-        remove_scheduled_dirs(session.repository, &removed);
+        remove_scheduled_dirs(session.repository, session.environment, &removed);
     }
     Ok((checkouts, conflicts))
 }
@@ -648,7 +648,11 @@ fn unlink_entry(repository: &Repository, path: &[u8], mode: Mode) -> Result<()> 
     Ok(())
 }
 
-fn remove_scheduled_dirs(repository: &Repository, removed: &[Vec<u8>]) {
+fn remove_scheduled_dirs(
+    repository: &Repository,
+    environment: &crate::environment::Environment,
+    removed: &[Vec<u8>],
+) {
     let Some(root) = repository.work_tree.as_deref() else { return };
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     for path in removed {
@@ -665,7 +669,17 @@ fn remove_scheduled_dirs(repository: &Repository, removed: &[Vec<u8>]) {
         }
     }
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
+    let original_cwd = repository.original_cwd(environment);
     for dir in dirs {
+        let at_or_above_cwd = original_cwd.as_deref().is_some_and(|cwd| {
+            cwd == dir.as_slice()
+                || (cwd.len() > dir.len()
+                    && cwd.starts_with(&dir)
+                    && cwd[dir.len()] == b'/')
+        });
+        if at_or_above_cwd {
+            continue;
+        }
         let _ = fs::remove_dir(root.join(OsStr::from_bytes(&dir)));
     }
 }

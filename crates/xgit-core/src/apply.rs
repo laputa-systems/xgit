@@ -161,6 +161,7 @@ pub(crate) struct State<'a> {
     pub(crate) index: Option<Index>,
     pub(crate) lock: Option<Lock>,
     pub(crate) index_path: PathBuf,
+    pub(crate) original_cwd: Option<Vec<u8>>,
 
     pub(crate) apply: bool,
     pub(crate) cached: bool,
@@ -445,6 +446,7 @@ pub fn run(run: Run<'_>) -> Result<u8> {
     let default_whitespace = run.config.string("apply.whitespace")?.map(<[u8]>::to_vec);
     let default_ignore_whitespace =
         run.config.string("apply.ignorewhitespace")?.map(<[u8]>::to_vec);
+    let original_cwd = run.repository.and_then(|repository| repository.original_cwd(run.environment));
 
     let mut state = State {
         environment: run.environment,
@@ -462,6 +464,7 @@ pub fn run(run: Run<'_>) -> Result<u8> {
         index: None,
         lock: None,
         index_path,
+        original_cwd,
         apply: true,
         cached: options.cached,
         check: options.check,
