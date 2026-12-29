@@ -4,7 +4,7 @@
 //! checkout steps.
 
 mod checkout;
-mod files;
+pub(crate) mod files;
 mod refs;
 mod setup;
 mod urls;
@@ -385,9 +385,6 @@ pub fn run(
         return Err(Error::fatal(
             "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
         ));
-    }
-    if options.dissociate {
-        return Err(Error::unsupported("--dissociate"));
     }
     if options.revision.is_some() && options.branch.is_some() {
         return Err(Error::fatal("options '--revision' and '--branch' cannot be used together"));
@@ -1228,6 +1225,7 @@ pub fn run(
     })()?;
 
 
+    let mut junk = std::mem::replace(&mut early.junk, files::Junk::new());
     let status = (|| -> Result<u8> {
         let Early { options, reflog_msg, bare, revision, final_tags, .. } = &*early;
         let Mid { mut repository, remote_name, branch_single, branch_top, advertised, refs, mapped_option, remote_head, remote_head_points_at, no_checkout, unborn_target, our_head_points_at, .. } = *mid;
@@ -1273,6 +1271,11 @@ pub fn run(
         sparse_checkout_init(&mut repository, environment, &odb)?;
     }
     setup::reload(&mut repository, environment)?;
+    drop(odb);
+    if options.dissociate {
+        dissociate_from_references(&repository, environment, err)?;
+    }
+    junk.keep();
     let checkout_options = checkout::CheckoutOptions {
         verbosity: options.verbosity,
         no_checkout,
@@ -1343,6 +1346,38 @@ pub fn run(
     if status != 0 {
         return Ok(status);
     }
-    early.junk.keep();
+    junk.keep();
     Ok(0)
+}
+
+/// Upstream `dissociate_from_references`: move the objects a clone borrows into its own
+/// packs and remove the alternates file.
+fn dissociate_from_references(
+    repository: &Repository,
+    environment: &Environment,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let alternates = files::object_directory(repository).join("info/alternates");
+    if std::fs::symlink_metadata(&alternates).is_err() {
+        return Ok(());
+    }
+    let options = crate::repack::Options {
+        all: true,
+        delete_redundant: true,
+        ..crate::repack::Options::default()
+    };
+    let work_tree = repository
+        .work_tree
+        .as_deref()
+        .unwrap_or(&repository.git_dir);
+    let mut discard = |_bytes: &[u8]| -> Result<()> { Ok(()) };
+    let status = crate::repack::run(repository, environment, work_tree, &options, &mut discard, err)?;
+    if status != 0 {
+        return Err(Error::fatal("cannot repack to clean up"));
+    }
+    match std::fs::remove_file(&alternates) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::fatal(format!("cannot unlink temporary alternates file: {error}"))),
+    }
 }
