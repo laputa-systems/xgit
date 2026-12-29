@@ -38,7 +38,6 @@ t4058-diff-duplicates	8-10,15
 t4067-diff-partial-clone	2-5,9
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
-t5319-multi-pack-index	60
 t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
 t5403-post-checkout-hook	9,13
@@ -51,7 +50,6 @@ t5532-fetch-proxy	4
 t5537-fetch-shallow	16
 t5538-push-shallow	2-8
 t5539-fetch-http-shallow	3
-t5544-pack-objects-hook	5
 t5545-push-options	4
 t5547-push-quarantine	7-8
 t5604-clone-reference	27-29,31,33,35
@@ -65,10 +63,11 @@ t5703-upload-pack-ref-in-want	9,11,25,27
 t5802-connect-helper	2-5
 t5810-proto-disable-local	53
 t5815-submodule-protos	3-4,6,8
+t6012-rev-list-simplify	28,30-31
+t6017-rev-list-stdin	19,21,23,25,27,29,31
 t6030-bisect-porcelain	70-71
 t6050-replace	37
 t6111-rev-list-treesame	5-6,15
-t6115-rev-list-du	1,11
 t6120-describe	95
 t6401-merge-criss-cross	2-4
 t6402-merge-rename	23,28
@@ -94,7 +93,6 @@ t7504-commit-msg-hook	30
 t7512-status-help	5-6,30
 t7528-signed-commit-ssh	1,4
 t7606-merge-custom	3-4
-t7700-repack	2-3,15,22,26,32,35
 t7704-repack-cruft	24
 t7705-repack-incremental-midx	1-3,11
 t7810-grep	265
