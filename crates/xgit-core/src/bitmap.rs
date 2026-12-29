@@ -25,6 +25,11 @@ pub fn midx_bitmap_exists(objects_dir: &Path, has_chain: bool, checksum: &Oid) -
 }
 
 /// Whether the bitmap walk uses the boundary-based traversal, as upstream `prepare_bitmap_walk`.
+///
+/// # Errors
+///
+/// Returns an error when the test environment variable is not a boolean or configuration cannot
+/// be read.
 pub fn boundary_traversal(environment: &Environment, config: &Config) -> Result<bool> {
     if environment.get("GIT_TEST_PACK_USE_BITMAP_BOUNDARY_TRAVERSAL").is_some() {
         return environment.flag("GIT_TEST_PACK_USE_BITMAP_BOUNDARY_TRAVERSAL", true);

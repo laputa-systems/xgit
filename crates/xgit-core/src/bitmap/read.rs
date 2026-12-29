@@ -736,6 +736,7 @@ pub fn test_bitmap_walk(
 }
 
 /// A bitmap walk over a repository's bitmap roots, with the counters trace2 reports.
+#[derive(Debug)]
 pub struct BitmapRootWalk {
     bitmap: BitmapIndex,
     haves: Words,
@@ -838,6 +839,10 @@ fn find_root_objects(
 
 /// Computes the bitmap roots of a walk, as upstream `prepare_bitmap_walk` does before it
 /// enumerates objects. `None` means the walk falls back to the normal traversal.
+///
+/// # Errors
+///
+/// Returns an error when reading the object database or the bitmap file fails.
 pub fn walk_bitmap_roots(
     odb: &Odb,
     repository: &Repository,

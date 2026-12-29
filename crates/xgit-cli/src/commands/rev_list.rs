@@ -2156,13 +2156,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Some(repository_id),
         ));
     }
-    let omitted = {
+    let traversal = {
         let mut sink = Sink { output: &mut output };
         list_objects::traverse_commit_list_filtered(
             &mut revision,
             &mut sink,
             print_omitted,
-        )?
+        )
     };
     if let Some(label) = bitmap_region {
         xgit_core::trace2::region_leave(&xgit_core::trace2::Region::new(
@@ -2171,6 +2171,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Some(repository_id),
         ));
     }
+    let omitted = traversal?;
     if output.options.bitmap_traversal {
         let line_term = output.options.line_term;
         let mut lines = std::mem::take(&mut output.bitmap_lines);
