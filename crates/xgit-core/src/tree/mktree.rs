@@ -119,7 +119,7 @@ pub fn parse_ls_tree_entry(
     }
 
     let allow_missing = allow_missing || is_gitlink(mode);
-    let existing = match odb.info(&oid) {
+    let existing = match odb.info_without_lazy_fetch(&oid) {
         Ok(Some(info)) => Some(info.kind),
         Ok(None) | Err(_) => None,
     };

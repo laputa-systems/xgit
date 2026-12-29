@@ -346,6 +346,26 @@ impl Odb {
         Ok(found)
     }
 
+    /// The object's type and size without asking a promisor remote for it. Upstream
+    /// `OBJECT_INFO_SKIP_FETCH_OBJECT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store reports a corrupt or unreadable object.
+    pub fn info_without_lazy_fetch(&self, oid: &Oid) -> ReadResult<Option<Info>> {
+        let Some(stored) = self.stored_id(oid) else { return Ok(None) };
+        let stored = &self.replacements.resolve(&stored)?;
+        if self.is_built_in(stored) {
+            return Ok(Some(Info { kind: ObjectKind::Tree, size: 0 }));
+        }
+        let found = self.search(stored, |store| store.info(stored, &|base| self.read_stored(base)))?;
+        if oid.kind() != self.hash && found.is_some_and(|info| info.kind != ObjectKind::Blob) {
+            let converted = self.read_without_lazy_fetch(oid)?;
+            return Ok(converted.map(|object| Info { kind: object.kind, size: object.data.len() as u64 }));
+        }
+        Ok(found)
+    }
+
     /// `None` also when the base of a delta has no known id in the hash of `oid`.
     pub fn storage(&self, oid: &Oid) -> ReadResult<Option<Storage>> {
         let Some(stored) = self.stored_id(oid) else { return Ok(None) };

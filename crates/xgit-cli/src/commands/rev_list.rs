@@ -11,6 +11,7 @@ use xgit_core::commit_object::Commit;
 use xgit_core::config::Config;
 use xgit_core::date::{self, DateMode, DateModeType};
 use xgit_core::environment::Environment;
+use xgit_core::fetch::connectivity::{self, ConnectivityCheckMode};
 use xgit_core::gpg::{self, SignatureCheck, TrustLevel};
 use xgit_core::list_objects::{self, TraversalSink};
 use xgit_core::midx::RevindexState;
@@ -1661,7 +1662,21 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         arg == b"--exclude-promisor-objects"
             || arg.strip_prefix(b"--missing=").is_some_and(|value| value != b"error")
     });
+    let mut connectivity_mode = ConnectivityCheckMode::Full;
+    let mut connectivity_check = false;
+    for arg in &raw_args {
+        if let Some(value) = arg.strip_prefix(b"--connectivity-check=") {
+            connectivity_check = true;
+            connectivity_mode = ConnectivityCheckMode::parse(value).ok_or_else(|| {
+                fatal(format!(
+                    "unknown --connectivity-check mode '{}'",
+                    String::from_utf8_lossy(value)
+                ))
+            })?;
+        }
+    }
     let odb = if no_lazy_fetch { odb.without_lazy_fetch() } else { odb };
+    let odb = if connectivity_check { odb.without_replacements() } else { odb };
     let config: &Config = &repository.config;
     let mut revision = Revision::new(&odb, &repository, environment, &directory, &refs, config);
     let mut options = OutputOptions::default();
@@ -2008,6 +2023,27 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         && bitmap_index_usable(&odb, &repository.config)?;
 
     revision.prepare()?;
+    if connectivity_check {
+        match connectivity::verify_incremental_revision(
+            &repository,
+            &odb,
+            &mut revision,
+            connectivity_mode,
+        ) {
+            Ok(Some(true)) => {
+                while revision.next_commit()?.is_some() {}
+            }
+            Ok(Some(false)) => {
+                let _ = odb.notices().write_to(&mut io::stderr().lock());
+                return Err(fatal("connectivity check failed"));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = odb.notices().write_to(&mut io::stderr().lock());
+                return Err(error);
+            }
+        }
+    }
     if options.filter_provided_objects {
         revision.mark_provided_not_user_given();
     }
