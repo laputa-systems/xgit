@@ -519,38 +519,38 @@ impl PackWrite<'_> {
         Ok(())
     }
 
-    /// Resolves the type and size of every entry and fails on a missing packed object.
+    /// Resolves the type and size of every entry, leaving missing objects untyped so the
+    /// write path reports them as upstream does.
     pub(super) fn resolve_entries(&mut self) -> Result<()> {
         self.prefetch_missing_entries()?;
         let mut missing = Vec::new();
         for at in 0..self.entries.entries.len() {
             let oid = self.entries.entries[at].oid;
             let exists = self.odb.exists(&oid).map_err(Error::from)?;
-            if !exists {
-                if self.entries.entries[at].preferred_base {
-                    missing.push(oid);
-                    self.entries.entries[at].kind = None;
-                } else {
-                    return Err(Error::fatal(format!("unable to get type of object {oid}")));
+            let info = if exists {
+                match self.odb.info(&oid) {
+                    Ok(Some(info)) => Some(info),
+                    Ok(None) => None,
+                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                    Err(ReadError::Failed(error)) => return Err(error),
                 }
-                continue;
-            }
-            let info = match self.odb.info(&oid) {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    if self.entries.entries[at].preferred_base {
-                        missing.push(oid);
-                        self.entries.entries[at].kind = None;
-                        continue;
-                    }
-                    return Err(Error::fatal(format!("unable to get type of object {oid}")));
-                }
-                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
-                Err(ReadError::Failed(error)) => return Err(error),
+            } else {
+                None
             };
             let entry = &mut self.entries.entries[at];
-            entry.kind = Some(info.kind);
-            entry.size = info.size;
+            match info {
+                Some(info) => {
+                    entry.kind = Some(info.kind);
+                    entry.size = info.size;
+                }
+                None => {
+                    if entry.preferred_base {
+                        missing.push(oid);
+                    }
+                    entry.kind = None;
+                    entry.size = 0;
+                }
+            }
         }
         if !missing.is_empty() {
             self.warn(format!("object {} cannot be read", missing[0]));
