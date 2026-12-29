@@ -511,6 +511,7 @@ crates/xgit-core/src/merge_cmd.rs	git	builtin/merge.c merge.c	GPL-2.0-only
 crates/xgit-core/src/merge_cmd/flow.rs	git	builtin/merge.c	GPL-2.0-only
 crates/xgit-core/src/merge_cmd/message.rs	git	builtin/merge.c fmt-merge-msg.c branch.c commit.c	GPL-2.0-only
 crates/xgit-core/src/merge_cmd/strategy.rs	git	builtin/merge.c merge-ort-wrappers.c git-merge-octopus.sh	GPL-2.0-only
+crates/xgit-core/src/merge_cmd/match_trees.rs	git	match-trees.c	GPL-2.0-only
 crates/xgit-core/src/merge_cmd/commit.rs	git	builtin/merge.c commit.c sequencer.c	GPL-2.0-only
 crates/xgit-core/src/merge_cmd/state.rs	git	builtin/merge.c branch.c sequencer.c	GPL-2.0-only
 crates/xgit-core/src/autostash.rs	git	sequencer.c reset.c	GPL-2.0-only

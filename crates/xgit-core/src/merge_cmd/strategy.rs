@@ -19,6 +19,7 @@ use crate::tree::{self, Mode};
 use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees, unpack_trees_porcelain};
 use crate::{Error, Result};
 
+use super::match_trees::{shift_tree, shift_tree_by};
 use super::message::Remote;
 use super::state;
 use super::Session;
@@ -314,19 +315,45 @@ fn apply_result_tree(
     Ok(())
 }
 
-fn strategy_options(session: &Session<'_, '_>, detect_renames: Option<bool>) -> Result<MergeOptions> {
+/// How a strategy handles `-Xsubtree`: upstream parses it for ort, recursive and subtree only.
+#[derive(Clone, Debug)]
+enum SubtreeMode {
+    Disabled,
+    /// Accept `-Xsubtree[=<path>]`, starting from `default` when it is set.
+    Allowed(Option<Vec<u8>>),
+}
+
+fn strategy_options(
+    session: &Session<'_, '_>,
+    detect_renames: Option<bool>,
+    subtree_mode: SubtreeMode,
+) -> Result<(MergeOptions, Option<Vec<u8>>)> {
     let mut options = MergeOptions::default();
     if let Some(detect) = detect_renames {
         options.detect_renames = Some(detect);
     }
+    let (parse_subtree, mut subtree) = match subtree_mode {
+        SubtreeMode::Disabled => (false, None),
+        SubtreeMode::Allowed(default) => (true, default),
+    };
     for xopt in &session.options.xopts {
+        if parse_subtree {
+            if xopt.as_slice() == b"subtree" {
+                subtree = Some(Vec::new());
+                continue;
+            }
+            if let Some(path) = xopt.strip_prefix(b"subtree=") {
+                subtree = Some(path.to_vec());
+                continue;
+            }
+        }
         if !options.parse_strategy_option(xopt)? {
             let mut text = b"unknown strategy option: -X".to_vec();
             text.extend_from_slice(xopt);
             return Err(Error::Fatal(text));
         }
     }
-    Ok(options)
+    Ok((options, subtree))
 }
 
 fn display_merge_messages(session: &mut Session<'_, '_>, output: &merge_ort::MergeOutput) -> Result<()> {
@@ -346,6 +373,7 @@ fn merge_base_tree(
     options: &mut MergeOptions,
     bases: &[Oid],
     call_depth: usize,
+    subtree: Option<&[u8]>,
 ) -> Result<Oid> {
     match bases.len() {
         0 => session.empty_tree(),
@@ -363,12 +391,24 @@ fn merge_base_tree(
                 0 => (session.empty_tree()?, b"empty tree".to_vec()),
                 1 => (tree_of_commit(session, &inner[0])?, abbreviated_oid(session, &inner[0])),
                 _ => (
-                    merge_base_tree(session, options, &inner, call_depth + 1)?,
+                    merge_base_tree(session, options, &inner, call_depth + 1, subtree)?,
                     b"merged common ancestors".to_vec(),
                 ),
             };
             let left_tree = tree_of_commit(session, &bases[0])?;
-            let right_tree = tree_of_commit(session, &bases[1])?;
+            let mut right_tree = tree_of_commit(session, &bases[1])?;
+            let mut inner_tree = inner_tree;
+            if let Some(prefix) = subtree {
+                if prefix.is_empty() {
+                    right_tree = shift_tree(session.odb, &session.writer, &left_tree, &right_tree, 0)?;
+                    inner_tree = shift_tree(session.odb, &session.writer, &left_tree, &inner_tree, 0)?;
+                } else {
+                    right_tree =
+                        shift_tree_by(session.odb, &session.writer, &left_tree, &right_tree, prefix)?;
+                    inner_tree =
+                        shift_tree_by(session.odb, &session.writer, &left_tree, &inner_tree, prefix)?;
+                }
+            }
             let output = merge_ort::merge_nonrecursive_depth(
                 session.repository,
                 session.environment,
@@ -396,15 +436,16 @@ fn merge_two_head(
     remote: &Remote,
     detect_renames: Option<bool>,
     only_first_base: bool,
+    subtree_mode: SubtreeMode,
 ) -> Result<StrategyResult> {
     let changed = index_changes(session, &head_tree)?;
     if !changed.is_empty() {
         print_local_changes(session, &changed)?;
         return Ok(StrategyResult::Unhandled { ret: 2 });
     }
-    let remote_tree = tree_of_commit(session, &remote.commit)?;
-    let mut options = strategy_options(session, detect_renames)?;
-    let (base_tree, ancestor) = match common.len() {
+    let (mut options, subtree) = strategy_options(session, detect_renames, subtree_mode)?;
+    let mut remote_tree = tree_of_commit(session, &remote.commit)?;
+    let (mut base_tree, ancestor) = match common.len() {
         0 => (session.empty_tree()?, b"empty tree".to_vec()),
         1 => (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0])),
         _ => {
@@ -412,12 +453,22 @@ fn merge_two_head(
                 (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0]))
             } else {
                 (
-                    merge_base_tree(session, &mut options, common, 1)?,
+                    merge_base_tree(session, &mut options, common, 1, subtree.as_deref())?,
                     b"merged common ancestors".to_vec(),
                 )
             }
         }
     };
+    if let Some(prefix) = subtree.as_deref() {
+        if prefix.is_empty() {
+            remote_tree = shift_tree(session.odb, &session.writer, &head_tree, &remote_tree, 0)?;
+            base_tree = shift_tree(session.odb, &session.writer, &head_tree, &base_tree, 0)?;
+        } else {
+            remote_tree =
+                shift_tree_by(session.odb, &session.writer, &head_tree, &remote_tree, prefix)?;
+            base_tree = shift_tree_by(session.odb, &session.writer, &head_tree, &base_tree, prefix)?;
+        }
+    }
     let output = match merge_ort::merge_nonrecursive(
         session.repository,
         session.environment,
@@ -656,7 +707,7 @@ fn octopus(
         line.push(b'\n');
         session.write_out(&line)?;
         let remote_tree = tree_of_commit(session, &remote.commit)?;
-        let mut options = strategy_options(session, None)?;
+        let (mut options, _subtree) = strategy_options(session, None, SubtreeMode::Disabled)?;
         let ancestor = abbreviated_oid(session, &base);
         let output = merge_ort::merge_nonrecursive(
             session.repository,
@@ -712,23 +763,35 @@ pub(crate) fn run(
 ) -> Result<StrategyResult> {
     refresh_index_and_write(session)?;
     match name {
-        b"ort" | b"recursive" => {
+        b"ort" | b"recursive" | b"subtree" => {
             if remotes.len() != 1 {
                 session.write_err(b"error: Not handling anything other than two heads merge.\n")?;
                 return Ok(StrategyResult::Unhandled { ret: 2 });
             }
-            merge_two_head(session, common, head_tree, &remotes[0], None, false)
+            let mode = if name == b"subtree".as_slice() {
+                SubtreeMode::Allowed(Some(Vec::new()))
+            } else {
+                SubtreeMode::Allowed(None)
+            };
+            merge_two_head(session, common, head_tree, &remotes[0], None, false, mode)
         }
         b"resolve" => {
             if remotes.len() != 1 {
                 session.write_err(b"error: Not handling anything other than two heads merge.\n")?;
                 return Ok(StrategyResult::Unhandled { ret: 2 });
             }
-            merge_two_head(session, common, head_tree, &remotes[0], Some(false), true)
+            merge_two_head(
+                session,
+                common,
+                head_tree,
+                &remotes[0],
+                Some(false),
+                true,
+                SubtreeMode::Disabled,
+            )
         }
         b"ours" => Ok(StrategyResult::Clean { tree: head_tree, conflicts: 0 }),
         b"octopus" => octopus(session, common, head, head_tree, remotes),
-        b"subtree" => Err(Error::unsupported("the subtree merge strategy")),
         other => Err(Error::unsupported(format!(
             "merge strategy {}",
             String::from_utf8_lossy(other)
