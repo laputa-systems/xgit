@@ -624,18 +624,18 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     }
     let _ = ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
         .map_err(ident::report_failure)?;
+    let stash = state::save_state(session)?;
 
     let mut merge_was_ok = false;
     let mut best: Option<(usize, usize, Vec<u8>)> = None;
     let mut clean_tree: Option<Oid> = None;
     let mut wt_strategy: Option<Vec<u8>> = None;
-    let mut modified = false;
     let mut last_index = 0usize;
     for (index, name) in strategies.iter().enumerate() {
         last_index = index;
         if index > 0 {
             session.write_out(b"Rewinding the tree to pristine...\n")?;
-            state::restore_state(session, &head)?;
+            state::restore_state(session, &head, stash.as_ref())?;
         }
         if strategies.len() != 1 {
             let mut line = b"Trying merge strategy ".to_vec();
@@ -646,9 +646,6 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
         wt_strategy = Some(name.clone());
         let result = strategy::run(session, name, &common, head, head_tree, &remotes)?;
         let ret = result.code();
-        if matches!(result, StrategyResult::Clean { .. } | StrategyResult::Conflict { .. }) {
-            modified = true;
-        }
         if ret < 2 {
             if ret == 0 {
                 if let StrategyResult::Clean { tree, .. } = &result {
@@ -676,9 +673,7 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     }
 
     let Some((_, best_index, best_name)) = best else {
-        if modified {
-            state::restore_state(session, &head)?;
-        }
+        state::restore_state(session, &head, stash.as_ref())?;
         if strategies.len() > 1 {
             session.write_err(b"No merge strategy handled the merge.\n")?;
         } else {
@@ -692,7 +687,7 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     };
     if best_index != last_index {
         session.write_out(b"Rewinding the tree to pristine...\n")?;
-        state::restore_state(session, &head)?;
+        state::restore_state(session, &head, stash.as_ref())?;
         let mut line = b"Using the ".to_vec();
         line.extend_from_slice(&best_name);
         line.extend_from_slice(b" strategy to prepare resolving by hand.\n");
