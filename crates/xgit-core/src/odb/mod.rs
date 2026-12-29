@@ -247,7 +247,6 @@ impl Odb {
     /// `fetch_if_missing = 0`, which rev-list sets whenever --missing is given.
     pub fn without_lazy_fetch(mut self) -> Self {
         self.lazy_fetch = false;
-        self.promisor = None;
         self
     }
 

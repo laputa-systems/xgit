@@ -741,7 +741,7 @@ impl Traversal<'_, '_> {
                 let kind = match self.seen_kinds.get(&entry.oid) {
                     Some(kind) => *kind,
                     None => {
-                        let kind = match self.revision.odb().info(&entry.oid) {
+                        let kind = match self.revision.odb().info_without_lazy_fetch(&entry.oid) {
                             Ok(info) => info.map(|info| info.kind),
                             Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
                             Err(ReadError::Failed(error)) => return Err(error),
