@@ -7,18 +7,19 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::cache_tree::{self, Answer, WriteFlags};
-use crate::commit::{self, CleanupMode, SummaryFlags};
+use crate::commit::{self, CleanupMode, SummaryFlags, TemplateContext};
 use crate::commit_object::{self, Commit};
 use crate::editor;
 use crate::environment::Environment;
 use crate::hooks::{self, Hooks, Place, RunOptions};
 use crate::ident::{self, IdentFlags, IdentSettings};
-use crate::index::Stage;
+use crate::index::{Stage, Worktree};
 use crate::object::ObjectKind;
 use crate::odb::Notices;
 use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Resolution, SymbolicPolicy};
 use crate::stripspace;
+use crate::wt_status::Status as TemplateStatus;
 use crate::{Error, Result};
 
 use super::state::{delete_ref, ref_exists, resolve_head, seq_dir, todo_path};
@@ -680,6 +681,19 @@ fn empty_commit_advice(session: &mut Session<'_, '_>) -> SResult<()> {
     Ok(())
 }
 
+fn auto_comment_line(config: &crate::config::Config) -> bool {
+    let mut auto = false;
+    for entry in config.entries() {
+        if entry.key.as_slice() == b"core.commentchar" || entry.key.as_slice() == b"core.commentstring" {
+            auto = entry
+                .value
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(b"auto"));
+        }
+    }
+    auto
+}
+
 fn current_author_header(session: &mut Session<'_, '_>) -> SResult<Vec<u8>> {
     if ref_exists(session.refs, b"CHERRY_PICK_HEAD") {
         if let Ok(crate::refs::Resolution::Found { oid, .. }) = session.refs.resolve(b"CHERRY_PICK_HEAD") {
@@ -723,12 +737,12 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
 
     let mut message = if let Some(defmsg) = request.defmsg {
         defmsg.to_vec()
+    } else if amend {
+        current.as_ref().map(|(_, commit)| commit.message.clone()).unwrap_or_default()
     } else if let Ok(data) = fs::read(session.repository.git_dir.join("MERGE_MSG")) {
         data
     } else if let Ok(data) = fs::read(session.repository.git_dir.join("SQUASH_MSG")) {
         data
-    } else if amend {
-        current.as_ref().map(|(_, commit)| commit.message.clone()).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -755,9 +769,78 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         return Ok(1);
     }
 
-    if request.use_editor {
-        message.push(b'\n');
+    let cleanup = match request.cleanup {
+        Some(mode) => mode,
+        None if request.cleanup_all => CleanupMode::All,
+        None => config_cleanup(session, request.use_editor)?,
+    };
+    let mut comment_line = session.comment_line.clone();
+    if cleanup != CleanupMode::None {
+        message = stripspace::strip(&message, None);
     }
+    if request.use_editor {
+        let include_status = session
+            .repository
+            .config
+            .flag("commit.status")
+            .map_err(Failure::Fatal)?
+            .unwrap_or(true);
+        if include_status {
+            let prefix = session.repository.prefix(session.directory).unwrap_or_default();
+            let prefix_bytes = prefix.as_bytes().to_vec();
+            let worktree = Worktree::open(session.repository, session.environment, session.odb)
+                .map_err(Failure::Fatal)?;
+            let mut template_status = TemplateStatus::new(
+                session.repository,
+                session.environment,
+                session.odb,
+                session.refs,
+                &prefix_bytes,
+            )
+            .map_err(Failure::Fatal)?;
+            template_status.commit_template = true;
+            template_status.finalize_config();
+            if auto_comment_line(&session.repository.config) && !crate::BREAKING_CHANGES {
+                template_status.comment_line =
+                    commit::adjust_comment_line_char(&message, &template_status.comment_line)
+                        .map_err(Failure::Fatal)?;
+            }
+            comment_line = template_status.comment_line.clone();
+            let template_committer = if session.options.committer_date_is_author_date {
+                committer_with_author_date(
+                    session.environment,
+                    &session.ident_settings,
+                    Some(&author),
+                    session.options.ignore_date,
+                )?
+            } else {
+                ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
+                    .map_err(ident::report_failure)?
+            };
+            let verbose = usize::try_from(commit::config_commit_verbose(&session.repository.config)
+                .map_err(Failure::Fatal)?
+                .max(0))
+            .unwrap_or(usize::MAX);
+            let template_context = TemplateContext {
+                odb: session.odb,
+                index: &session.index,
+                worktree: &worktree,
+                prefix: &prefix_bytes,
+                index_file: &session.index_path,
+                amend,
+                verbose,
+                cleanup_mode: cleanup,
+                allow_empty_message: request.allow_empty_message,
+                whence: template_status.whence,
+                author_ident: &author,
+                committer_ident: &template_committer,
+                author_date_interesting: amend || (request.author_message && request.defmsg.is_none()),
+            };
+            let _ = commit::append_commit_template(&mut template_status, &template_context, &mut message)
+                .map_err(Failure::Fatal)?;
+        }
+    }
+    session.comment_line = comment_line.clone();
     write_editmsg(session, &message)?;
 
     if !request.no_verify {
@@ -819,12 +902,7 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
         }
     }
 
-    let cleanup = match request.cleanup {
-        Some(mode) => mode,
-        None if request.cleanup_all => CleanupMode::All,
-        None => config_cleanup(session, request.use_editor)?,
-    };
-    commit::cleanup_message(&mut message, cleanup, 0, &session.comment_line);
+    commit::cleanup_message(&mut message, cleanup, 0, &comment_line);
     if commit::message_is_empty(&message, cleanup) && !request.allow_empty_message {
         session.write_err(b"Aborting commit due to empty commit message.\n")?;
         return Ok(1);

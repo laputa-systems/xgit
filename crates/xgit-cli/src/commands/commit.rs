@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use xgit_core::advice::{Advice, Topic};
 use xgit_core::cache_tree::{self, Answer, WriteFlags};
 use xgit_core::commit::{
-    self, CleanupMode, SummaryFlags, append_cut_line, body, cleanup_message, cleanup_mode,
-    committer_ident_sufficiently_given, committer_name, commit_subject_length, determine_author_info,
-    first_subject_line, format_subject, ident_cmp, ignored_log_message_bytes, message_is_empty,
-    show_ident_date, sign_commit, template_untouched,
+    self, CleanupMode, SummaryFlags, TemplateContext, append_commit_template, body, cleanup_message,
+    cleanup_mode, committer_name, commit_subject_length, determine_author_info, first_subject_line,
+    config_commit_verbose, format_subject, ignored_log_message_bytes, message_is_empty,
+    set_status_reference, sign_commit, template_untouched,
 };
 use xgit_core::commit_object::{self, Commit};
 use xgit_core::config::{Config, Origin, Scope};
@@ -503,18 +503,6 @@ fn find_author_by_nickname(
     ))
 }
 
-
-fn config_commit_verbose(config: &Config) -> Result<i64> {
-    let Some(entry) = config.get("commit.verbose") else { return Ok(-1) };
-    let Some(value) = entry.value.as_deref() else { return Ok(1) };
-    if let Some(number) = xgit_core::config::parse_integer(value) {
-        return Ok(number);
-    }
-    if let Some(flag) = xgit_core::config::parse_bool(value) {
-        return Ok(if flag { 1 } else { 0 });
-    }
-    Err(Error::Fatal([b"bad numeric config value '".as_slice(), value, b"' for 'commit.verbose'".as_slice()].concat()))
-}
 
 struct Validated {
     cleanup_mode: CleanupMode,
@@ -1724,37 +1712,6 @@ fn index_differs_from(
     Ok(leaves.keys().any(|path| !seen.contains_key(path)))
 }
 
-fn set_status_reference(status: &mut Status<'_>, odb: &Odb, amend: bool) -> Result<()> {
-    if amend {
-        status.amend = true;
-        status.reference = b"HEAD^1".to_vec();
-        let parent = match status.refs.resolve(b"HEAD")? {
-            Resolution::Found { oid, .. } => match odb.read_peeled(&oid, ObjectKind::Commit).map_err(read_error)? {
-                Some((_, object)) => Commit::parse(&object.data, status.hash())?.parents.first().copied(),
-                None => None,
-            },
-            _ => None,
-        };
-        status.is_initial = parent.is_none();
-        status.oid_commit = parent;
-    } else {
-        status.amend = false;
-        status.reference = b"HEAD".to_vec();
-        let resolution = status.refs.resolve(b"HEAD")?;
-        match resolution {
-            Resolution::Found { oid, .. } => {
-                status.is_initial = false;
-                status.oid_commit = Some(oid);
-            }
-            _ => {
-                status.is_initial = true;
-                status.oid_commit = None;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_status_into(
     status: &mut Status<'_>,
@@ -1780,93 +1737,6 @@ fn run_status_into(
     Ok(status.committable)
 }
 
-
-fn insert_cut_line(full: &mut Vec<u8>, plain: &[u8], comment_line: &[u8], committable: bool) {
-    let mut cut = Vec::new();
-    append_cut_line(&mut cut, comment_line);
-    let offset = if full.as_slice() == plain {
-        if committable {
-            full.len()
-        } else {
-            let mut at = 0usize;
-            let mut found = full.len();
-            while at < full.len() {
-                let end = full[at..]
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .map_or(full.len(), |offset| at + offset + 1);
-                if !full[at..].starts_with(comment_line) {
-                    found = at;
-                    break;
-                }
-                at = end;
-            }
-            found
-        }
-    } else {
-        let mut offset = 0usize;
-        let mut a = 0usize;
-        let mut b = 0usize;
-        while a < full.len() && b < plain.len() {
-            let a_end = full[a..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(full.len(), |delta| a + delta + 1);
-            let b_end = plain[b..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(plain.len(), |delta| b + delta + 1);
-            if full[a..a_end] != plain[b..b_end] {
-                break;
-            }
-            offset += a_end - a;
-            a = a_end;
-            b = b_end;
-        }
-        offset
-    };
-    full.splice(offset..offset, cut.iter().copied());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_status_template(
-    status: &mut Status<'_>,
-    odb: &Odb,
-    index: &Index,
-    worktree: &Worktree<'_>,
-    prefix: &[u8],
-    index_file: &Path,
-    amend: bool,
-    verbose: usize,
-    out: &mut Vec<u8>,
-) -> Result<bool> {
-    if status.relative_paths {
-        status.prefix = if prefix.is_empty() { None } else { Some(prefix.to_vec()) };
-    }
-    status.verbose = verbose;
-    status.index_file = index_file.to_path_buf();
-    status.nowarn = true;
-    set_status_reference(status, odb, amend)?;
-    status.collect(index, worktree)?;
-    let committable = status.committable;
-    if verbose == 0 {
-        status.print(out)?;
-        return Ok(committable);
-    }
-    let mut plain = Vec::new();
-    status.verbose = 0;
-    status.print(&mut plain)?;
-    status.verbose = verbose;
-    let mut full = Vec::new();
-    status.print(&mut full)?;
-    status.verbose = verbose;
-    if !status.added_cut_line {
-        insert_cut_line(&mut full, &plain, &status.comment_line, committable);
-        status.added_cut_line = true;
-    }
-    out.extend_from_slice(&full);
-    Ok(committable)
-}
 
 #[allow(clippy::too_many_arguments)]
 fn hook_status(
@@ -2008,110 +1878,22 @@ fn prepare_to_commit(
     let author_date_interesting = validated.author_message.is_some() || validated.force_date.is_some();
     let committable;
     if validated.use_editor && validated.include_status {
-        status.display_comment_prefix = true;
-        status.hints = false;
-        if whence != Whence::Commit {
-            if validated.cleanup_mode == CleanupMode::Scissors && !status.added_cut_line {
-                append_cut_line(&mut editmsg, &status.comment_line);
-                status.added_cut_line = true;
-            }
-            let text: &[u8] = if whence == Whence::Merge {
-                b"\nIt looks like you may be committing a merge.\nIf this is not correct, please run\n\tgit update-ref -d MERGE_HEAD\nand try again.\n"
-            } else {
-                b"\nIt looks like you may be committing a cherry-pick.\nIf this is not correct, please run\n\tgit update-ref -d CHERRY_PICK_HEAD\nand try again.\n"
-            };
-            let normal = status.color_normal();
-            status.status_printf_ln(&mut editmsg, &normal, text);
-        }
-        editmsg.push(b'\n');
-        match validated.cleanup_mode {
-            CleanupMode::All => {
-                let mut text = b"Please enter the commit message for your changes. Lines starting\nwith '"
-                    .to_vec();
-                text.extend_from_slice(&status.comment_line);
-                text.extend_from_slice(b"' will be ignored");
-                if cli.allow_empty_message {
-                    text.extend_from_slice(b".\n");
-                } else {
-                    text.extend_from_slice(b", and an empty message aborts the commit.\n");
-                }
-                let normal = status.color_normal();
-                status.status_printf(&mut editmsg, &normal, &text);
-            }
-            CleanupMode::Scissors => {
-                if whence == Whence::Commit && !status.added_cut_line {
-                    append_cut_line(&mut editmsg, &status.comment_line);
-                    status.added_cut_line = true;
-                }
-            }
-            CleanupMode::Space | CleanupMode::None => {
-                let mut text = b"Please enter the commit message for your changes. Lines starting\nwith '"
-                    .to_vec();
-                text.extend_from_slice(&status.comment_line);
-                text.extend_from_slice(b"' will be kept; you may remove them yourself if you want to.\n");
-                if !cli.allow_empty_message {
-                    text.extend_from_slice(b"An empty message aborts the commit.\n");
-                }
-                let normal = status.color_normal();
-                status.status_printf(&mut editmsg, &normal, &text);
-            }
-        }
-        let author_split =
-            ident::split_ident_line(&author.ident).ok_or_else(|| Error::fatal("unable to parse our own ident"))?;
-        let committer_split = ident::split_ident_line(&committer_ident)
-            .ok_or_else(|| Error::fatal("unable to parse our own ident"))?;
-        let mut ident_shown = false;
-        let normal = status.color_normal();
-        if ident_cmp(&author_split, &committer_split) != std::cmp::Ordering::Equal {
-            if !ident_shown {
-                status.status_printf_ln(&mut editmsg, &normal, b"");
-            }
-            let mut text = Vec::new();
-            ident_shown = true;
-            text.extend_from_slice(b"Author:    ");
-            text.extend_from_slice(author_split.name);
-            text.extend_from_slice(b" <");
-            text.extend_from_slice(author_split.mail);
-            text.push(b'>');
-            status.status_printf_ln(&mut editmsg, &normal, &text);
-        }
-        if author_date_interesting {
-            if !ident_shown {
-                status.status_printf_ln(&mut editmsg, &normal, b"");
-            }
-            let mut text = Vec::new();
-            ident_shown = true;
-            text.extend_from_slice(b"Date:      ");
-            text.extend_from_slice(&show_ident_date(&author_split));
-            status.status_printf_ln(&mut editmsg, &normal, &text);
-        }
-        if !committer_ident_sufficiently_given(environment, &repository.config) {
-            if !ident_shown {
-                status.status_printf_ln(&mut editmsg, &normal, b"");
-            }
-            let mut text = Vec::new();
-            text.extend_from_slice(b"Committer: ");
-            text.extend_from_slice(committer_split.name);
-            text.extend_from_slice(b" <");
-            text.extend_from_slice(committer_split.mail);
-            text.push(b'>');
-            status.status_printf_ln(&mut editmsg, &normal, &text);
-        }
-        let normal = status.color_normal();
-        status.status_printf_ln(&mut editmsg, &normal, b"");
-        status.use_color = Some(xgit_core::color::ColorBool::Never);
-        committable = render_status_template(
-            status,
+        let template_context = TemplateContext {
             odb,
-            &prepared.index,
-            context.worktree,
+            index: &prepared.index,
+            worktree: context.worktree,
             prefix,
-            &prepared.index_file,
-            cli.amend,
-            validated.verbose,
-            &mut editmsg,
-        )?;
-        status.use_color = old_use_color;
+            index_file: &prepared.index_file,
+            amend: cli.amend,
+            verbose: validated.verbose,
+            cleanup_mode: validated.cleanup_mode,
+            allow_empty_message: cli.allow_empty_message,
+            whence,
+            author_ident: &author.ident,
+            committer_ident: &committer_ident,
+            author_date_interesting,
+        };
+        committable = append_commit_template(status, &template_context, &mut editmsg)?;
     } else {
         let parent_name: &[u8] = if cli.amend { b"HEAD^1" } else { b"HEAD" };
         let resolution = names.resolve(parent_name, &NameOptions { hint: Hint::Committish, ..NameOptions::default() });
