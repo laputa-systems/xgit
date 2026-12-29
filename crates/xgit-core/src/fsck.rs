@@ -82,6 +82,39 @@ pub fn run(
     flags: &Flags,
     arguments: &[Vec<u8>],
 ) -> Result<Outcome> {
+    let mut run = prepare(repository, environment, directory, flags)?;
+    let status = run.execute(arguments)?;
+    finish(run, status)
+}
+
+/// Runs `git refs verify`: checks the reference database only.
+///
+/// # Errors
+///
+/// Fails for configuration fsck refuses and for repository errors that end the command.
+pub fn verify_refs(
+    repository: &Repository,
+    environment: &Environment,
+    flags: &Flags,
+) -> Result<Outcome> {
+    let mut options = FsckOptions::new(repository.format.hash, flags.strict);
+    options.apply_config(&repository.config, environment, "fsck")?;
+    let notices = Notices::default();
+    let check = refs::Check::new(repository, &options, flags, notices.clone());
+    let ok = refs::verify_references(&check)?;
+    let mut stderr = Vec::new();
+    notices
+        .write_to(&mut stderr)
+        .map_err(|error| Error::io("cannot write", Path::new("stderr"), &error))?;
+    Ok(Outcome { status: if ok { 0 } else { 1 }, stdout: Vec::new(), stderr })
+}
+
+fn prepare<'a>(
+    repository: &'a Repository,
+    environment: &'a Environment,
+    directory: &'a Path,
+    flags: &Flags,
+) -> Result<Run<'a>> {
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?
         .without_replacements()
@@ -91,7 +124,7 @@ pub fn run(
     options.apply_config(&repository.config, environment, "fsck")?;
     let checker = Checker::new(options.clone(), notices.clone());
     let big_file = repository.config.big_file_threshold()?;
-    let mut run = Run {
+    Ok(Run {
         repository,
         environment,
         directory,
@@ -111,8 +144,10 @@ pub fn run(
         stderr: Vec::new(),
         commit_graph_prepared: false,
         promised: None,
-    };
-    let status = run.execute(arguments)?;
+    })
+}
+
+fn finish(mut run: Run<'_>, status: u8) -> Result<Outcome> {
     run.notices.write_to(&mut run.stderr).map_err(|error| Error::io("cannot write", Path::new("stderr"), &error))?;
     Ok(Outcome { status, stdout: run.stdout, stderr: run.stderr })
 }
@@ -125,8 +160,13 @@ impl Run<'_> {
             full = true;
             include_reflogs = false;
         }
-        if self.flags.check_references && !self.verify_references()? {
-            self.errors |= ERROR_REFS;
+        if self.flags.check_references {
+            if self.flags.verbose {
+                self.plain("Checking ref database");
+            }
+            if !self.verify_references()? {
+                self.errors |= ERROR_REFS;
+            }
         }
         let snapshot = self.snapshot_refs(arguments, &mut include_reflogs)?;
         if self.flags.connectivity_only {
@@ -168,10 +208,6 @@ impl Run<'_> {
 
     pub(super) fn error(&self, text: impl Into<Vec<u8>>) {
         self.notices.error(text);
-    }
-
-    pub(super) fn warning(&self, text: impl Into<Vec<u8>>) {
-        self.notices.warning(text);
     }
 
     pub(super) fn plain(&self, text: impl Into<Vec<u8>>) {

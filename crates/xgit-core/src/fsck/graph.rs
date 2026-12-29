@@ -667,7 +667,7 @@ impl Run<'_> {
     }
 
     pub(super) fn check_indexes(&mut self) -> Result<()> {
-        for wt in worktrees(self)? {
+        for wt in worktrees(self.repository)? {
             let actual = wt.git_dir.join("index");
             let display = wt.display_git_dir.join("index");
             let display_bytes = display.as_os_str().as_encoded_bytes().to_vec();

@@ -2,17 +2,20 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::{errno_text, message};
-use crate::fsck_object::{MsgId, MsgType};
+use crate::fsck_object::{MsgId, MsgType, Options as FsckOptions};
+use crate::odb::{Notice, Notices};
 use crate::oid::Oid;
 use crate::refname::{RefNameOptions, check_refname_format};
 use crate::reftable::{RefValue, Stack};
+use crate::repository::Repository;
 use crate::Result;
 
-use super::{ERROR_OBJECT, ERROR_REACHABLE, ERROR_REFS, Run, Snapshot};
+use super::{ERROR_OBJECT, ERROR_REACHABLE, ERROR_REFS, Flags, Run, Snapshot};
 
 #[derive(Clone, Debug)]
 pub(super) struct Worktree {
@@ -28,8 +31,38 @@ impl Worktree {
     }
 }
 
-pub(super) fn worktrees(run: &Run) -> Result<Vec<Worktree>> {
-    let repository = run.repository;
+/// What the reference checks need: the repository, fsck severities and where output goes.
+pub(super) struct Check<'a> {
+    repository: &'a Repository,
+    options: &'a FsckOptions,
+    flags: &'a Flags,
+    notices: Notices,
+}
+
+impl<'a> Check<'a> {
+    pub(super) fn new(
+        repository: &'a Repository,
+        options: &'a FsckOptions,
+        flags: &'a Flags,
+        notices: Notices,
+    ) -> Self {
+        Self { repository, options, flags, notices }
+    }
+
+    fn error(&self, text: impl Into<Vec<u8>>) {
+        self.notices.error(text);
+    }
+
+    fn warning(&self, text: impl Into<Vec<u8>>) {
+        self.notices.warning(text);
+    }
+
+    fn plain(&self, text: impl Into<Vec<u8>>) {
+        self.notices.push(Notice::Plain(text.into()));
+    }
+}
+
+pub(super) fn worktrees(repository: &Repository) -> Result<Vec<Worktree>> {
     let display_common = &repository.setup.common_dir;
     let main_current = repository.git_dir == repository.common_dir;
     let mut list = vec![Worktree {
@@ -56,15 +89,15 @@ pub(super) fn worktrees(run: &Run) -> Result<Vec<Worktree>> {
     for id in ids {
         let name = OsStr::from_bytes(&id);
         let git_dir = linked.join(name);
-        let is_current = run.repository.git_dir == git_dir
-            || (fs::canonicalize(&git_dir).ok().is_some_and(|dir| dir == run.repository.git_dir));
+        let is_current = repository.git_dir == git_dir
+            || (fs::canonicalize(&git_dir).ok().is_some_and(|dir| dir == repository.git_dir));
         let display_git_dir = display_common.join("worktrees").join(name);
         list.push(Worktree { id: Some(id), git_dir, display_git_dir, is_current });
     }
     Ok(list)
 }
 
-pub(super) fn report_ref(run: &Run, path: &[u8], id: MsgId, detail: &[u8]) -> bool {
+fn report_ref(run: &Check<'_>, path: &[u8], id: MsgId, detail: &[u8]) -> bool {
     let Some(severity) = run.options.effective_type(id) else { return false };
     let mut line = path.to_vec();
     line.extend_from_slice(b": ");
@@ -80,15 +113,15 @@ pub(super) fn report_ref(run: &Run, path: &[u8], id: MsgId, detail: &[u8]) -> bo
     }
 }
 
-fn ref_report(run: &Run, path: &[u8], id: MsgId, detail: Vec<u8>) -> bool {
+fn ref_report(run: &Check<'_>, path: &[u8], id: MsgId, detail: Vec<u8>) -> bool {
     report_ref(run, path, id, &detail)
 }
 
-pub(super) fn verify_references(run: &mut Run) -> Result<bool> {
+pub(super) fn verify_references(run: &Check<'_>) -> Result<bool> {
     if run.flags.verbose {
-        run.plain("Checking ref database");
+        run.plain("Checking references consistency");
     }
-    let list = worktrees(run)?;
+    let list = worktrees(run.repository)?;
     let mut errors = false;
     match run.repository.format.refs {
         crate::repository::RefFormat::Files => {
@@ -105,7 +138,7 @@ pub(super) fn verify_references(run: &mut Run) -> Result<bool> {
     Ok(!errors)
 }
 
-fn verify_reftable_worktree(run: &Run, wt: &Worktree) -> Result<bool> {
+fn verify_reftable_worktree(run: &Check<'_>, wt: &Worktree) -> Result<bool> {
     let directory = match &wt.id {
         None => run.repository.common_dir.join("reftable"),
         Some(id) => run.repository.common_dir.join("worktrees").join(OsStr::from_bytes(id)).join("reftable"),
@@ -158,7 +191,7 @@ fn verify_reftable_worktree(run: &Run, wt: &Worktree) -> Result<bool> {
     Ok(errors)
 }
 
-fn check_oid(run: &Run, path: &[u8], oid: &Oid) -> bool {
+fn check_oid(run: &Check<'_>, path: &[u8], oid: &Oid) -> bool {
     if !oid.is_null() {
         return false;
     }
@@ -167,7 +200,7 @@ fn check_oid(run: &Run, path: &[u8], oid: &Oid) -> bool {
 }
 
 fn is_root_syntax(name: &[u8]) -> bool {
-    !name.is_empty() && name.iter().all(|&b| b.is_ascii_uppercase() || b == b'-' || b == b'_')
+    name.iter().all(|&b| b.is_ascii_uppercase() || b == b'-' || b == b'_')
 }
 
 fn is_pseudo(name: &[u8]) -> bool {
@@ -214,7 +247,7 @@ fn is_per_worktree(name: &[u8]) -> bool {
             .any(|start| name.starts_with(start))
 }
 
-pub(super) fn check_symref(run: &Run, path: &[u8], refname: &[u8], target: &[u8]) -> bool {
+fn check_symref(run: &Check<'_>, path: &[u8], refname: &[u8], target: &[u8]) -> bool {
     let stripped = stripped_worktree_ref(refname);
     let quote = |text: &[u8], before: &[u8], after: &[u8]| -> Vec<u8> {
         message([&before as _, &text as _, &after as _])
@@ -283,7 +316,7 @@ enum RefFile {
     Other,
 }
 
-fn verify_files_worktree(run: &Run, wt: &Worktree) -> Result<bool> {
+fn verify_files_worktree(run: &Check<'_>, wt: &Worktree) -> Result<bool> {
     let mut errors = false;
     let mut prefix = Vec::new();
     if let Some(id) = &wt.id {
@@ -353,7 +386,7 @@ fn verify_files_worktree(run: &Run, wt: &Worktree) -> Result<bool> {
 }
 
 fn scan_refs_entry(
-    run: &Run,
+    run: &Check<'_>,
     prefix: &[u8],
     actual: &Path,
     display: &Path,
@@ -407,7 +440,7 @@ fn scan_refs_entry(
     files_fsck_ref(run, &refname, display, actual, kind)
 }
 
-fn files_fsck_ref(run: &Run, refname: &[u8], display: &Path, actual: &Path, file: RefFile) -> bool {
+fn files_fsck_ref(run: &Check<'_>, refname: &[u8], display: &Path, actual: &Path, file: RefFile) -> bool {
     if run.flags.verbose {
         let mut line = b"Checking ".to_vec();
         line.extend_from_slice(refname);
@@ -421,12 +454,18 @@ fn files_fsck_ref(run: &Run, refname: &[u8], display: &Path, actual: &Path, file
         errors |= ref_report(run, refname, MsgId::BadRefName, b"invalid refname format".to_vec());
     }
     if file == RefFile::Symlink {
-        let target = match fs::read_link(actual) {
-            Ok(target) => target,
-            Err(_) => return errors,
-        };
-        let referent = target.as_os_str().as_bytes().to_vec();
         errors |= ref_report(run, refname, MsgId::SymlinkRef, b"use deprecated symbolic link for symref".to_vec());
+        let real = resolved_symlink_path(actual);
+        let git_dir = run.repository.git_dir.as_os_str().as_bytes();
+        let mut prefix = git_dir.to_vec();
+        while prefix.last() == Some(&b'/') {
+            prefix.pop();
+        }
+        prefix.push(b'/');
+        let referent = match real.strip_prefix(prefix.as_slice()) {
+            Some(relative) => relative.to_vec(),
+            None => real,
+        };
         errors |= check_symref(run, refname, refname, &referent);
         return errors;
     }
@@ -442,7 +481,106 @@ fn files_fsck_ref(run: &Run, refname: &[u8], display: &Path, actual: &Path, file
     errors
 }
 
-fn files_fsck_content(run: &Run, refname: &[u8], bytes: &[u8]) -> bool {
+fn next_component(remaining: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut at = 0;
+    while at < remaining.len() && remaining[at] == b'/' {
+        at += 1;
+    }
+    let end = remaining[at..]
+        .iter()
+        .position(|&byte| byte == b'/')
+        .map_or(remaining.len(), |offset| at + offset);
+    (remaining[at..end].to_vec(), remaining[end..].to_vec())
+}
+
+fn strip_last_component(resolved: &mut Vec<u8>) {
+    if resolved == b"/" {
+        return;
+    }
+    match resolved.iter().rposition(|&byte| byte == b'/') {
+        Some(0) => resolved.truncate(1),
+        Some(at) => resolved.truncate(at),
+        None => resolved.clear(),
+    }
+}
+
+fn join_remaining(target: &[u8], remaining: &[u8]) -> Vec<u8> {
+    let mut combined = target.to_vec();
+    if !remaining.is_empty() {
+        if !combined.is_empty() && !combined.ends_with(b"/") {
+            combined.push(b'/');
+        }
+        combined.extend_from_slice(remaining);
+    }
+    combined
+}
+
+/// Resolves symlinks and `.`/`..` in `path`, allowing a missing final component, as
+/// upstream `strbuf_realpath` does for the refs check.
+fn resolved_symlink_path(path: &Path) -> Vec<u8> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut resolved;
+    let mut remaining;
+    if bytes.first() == Some(&b'/') {
+        resolved = b"/".to_vec();
+        remaining = bytes[1..].to_vec();
+    } else {
+        resolved = std::env::current_dir()
+            .map(|dir| dir.as_os_str().as_bytes().to_vec())
+            .unwrap_or_else(|_| b"/".to_vec());
+        remaining = bytes.to_vec();
+    }
+    let mut links = 0usize;
+    loop {
+        let (component, rest) = next_component(&remaining);
+        remaining = rest;
+        if component.is_empty() || component == b"." {
+            if remaining.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if component == b".." {
+            strip_last_component(&mut resolved);
+            if remaining.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if !resolved.ends_with(b"/") {
+            resolved.push(b'/');
+        }
+        resolved.extend_from_slice(&component);
+        let candidate = Path::new(OsStr::from_bytes(&resolved));
+        match fs::symlink_metadata(candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() && links < 40 => {
+                links += 1;
+                let Ok(target) = fs::read_link(candidate) else { break };
+                let target = target.as_os_str().as_bytes();
+                if target.first() == Some(&b'/') {
+                    resolved = b"/".to_vec();
+                    remaining = join_remaining(&target[1..], &remaining);
+                } else {
+                    strip_last_component(&mut resolved);
+                    remaining = join_remaining(target, &remaining);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if !remaining.is_empty() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    resolved
+}
+
+fn files_fsck_content(run: &Check<'_>, refname: &[u8], bytes: &[u8]) -> bool {
     let content = cut_nul(bytes);
     if let Some(rest) = content.strip_prefix(b"ref:") {
         let mut at = 0;
@@ -479,7 +617,7 @@ fn files_fsck_content(run: &Run, refname: &[u8], bytes: &[u8]) -> bool {
     check_oid(run, refname, &oid)
 }
 
-fn symref_target(run: &Run, refname: &[u8], referent: &[u8], symbolic_link: bool) -> bool {
+fn symref_target(run: &Check<'_>, refname: &[u8], referent: &[u8], symbolic_link: bool) -> bool {
     let mut errors = false;
     let trimmed = &referent[..rtrim_len(referent)];
     if !symbolic_link {
@@ -501,7 +639,7 @@ fn symref_target(run: &Run, refname: &[u8], referent: &[u8], symbolic_link: bool
     errors
 }
 
-fn verify_packed_refs(run: &Run, common_dir: &Path) -> Result<bool> {
+fn verify_packed_refs(run: &Check<'_>, common_dir: &Path) -> Result<bool> {
     let path = common_dir.join("packed-refs");
     if run.flags.verbose {
         let mut line = b"Checking packed-refs file ".to_vec();
@@ -544,7 +682,7 @@ fn packed_line_path(number: usize) -> Vec<u8> {
 }
 
 fn packed_next_line(
-    run: &Run,
+    run: &Check<'_>,
     bytes: &[u8],
     start: usize,
     line_number: usize,
@@ -563,7 +701,7 @@ fn packed_next_line(
     }
 }
 
-fn packed_content(run: &Run, bytes: &[u8]) -> (bool, bool) {
+fn packed_content(run: &Check<'_>, bytes: &[u8]) -> (bool, bool) {
     let mut errors = false;
     let mut sorted = false;
     let mut start = 0usize;
@@ -605,7 +743,7 @@ fn packed_content(run: &Run, bytes: &[u8]) -> (bool, bool) {
     (errors, sorted)
 }
 
-fn packed_main_line(run: &Run, line: &[u8], line_number: usize, _refname: &mut Vec<u8>) -> bool {
+fn packed_main_line(run: &Check<'_>, line: &[u8], line_number: usize, _refname: &mut Vec<u8>) -> bool {
     let hash = run.repository.format.hash;
     let hex_len = hash.hex_len();
     let path = packed_line_path(line_number);
@@ -638,7 +776,7 @@ fn packed_main_line(run: &Run, line: &[u8], line_number: usize, _refname: &mut V
     errors
 }
 
-fn packed_peeled_line(run: &Run, line: &[u8], line_number: usize) -> bool {
+fn packed_peeled_line(run: &Check<'_>, line: &[u8], line_number: usize) -> bool {
     let hash = run.repository.format.hash;
     let hex_len = hash.hex_len();
     let rest = &line[1.min(line.len())..];
@@ -656,7 +794,7 @@ fn packed_peeled_line(run: &Run, line: &[u8], line_number: usize) -> bool {
     false
 }
 
-fn packed_sorted(run: &Run, bytes: &[u8]) -> bool {
+fn packed_sorted(run: &Check<'_>, bytes: &[u8]) -> bool {
     let hash = run.repository.format.hash;
     let hex_len = hash.hex_len();
     let mut line_number = 1usize;
@@ -753,7 +891,7 @@ pub(super) fn snapshot_refs(
             snapshot.push((reference.name, reference.oid));
         }
     }
-    for wt in worktrees(run)? {
+    for wt in worktrees(run.repository)? {
         let name = if wt.is_current {
             b"HEAD".to_vec()
         } else if wt.is_main() {
@@ -829,7 +967,8 @@ fn snapshot_one(run: &mut Run, name: &[u8], oid: &Oid) -> Result<bool> {
 
 impl Run<'_> {
     pub(super) fn verify_references(&mut self) -> Result<bool> {
-        verify_references(self)
+        let check = Check::new(self.repository, &self.options, &self.flags, self.notices.clone());
+        verify_references(&check)
     }
 
     pub(super) fn snapshot_refs(
