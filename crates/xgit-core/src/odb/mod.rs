@@ -218,7 +218,6 @@ impl Odb {
         let alternates = RefCell::new(alternates::Reload::new(primary_path.clone(), ignore_case));
         let replacements = Replacements::load(repository, environment, refs)?;
         let promised = crate::promisor::has_remote(repository)?;
-        let no_lazy_fetch = environment.flag(crate::promisor::NO_LAZY_FETCH, false)?;
         let promisor = promised.then(|| crate::promisor::Promisor::new(repository, environment, directory));
         let transaction = RefCell::new(None);
         Ok(Self {
@@ -231,7 +230,7 @@ impl Odb {
             replacements,
             notices,
             promised,
-            lazy_fetch: promised && !no_lazy_fetch,
+            lazy_fetch: promised,
             multi_pack_index,
             midx_flags,
             promisor,

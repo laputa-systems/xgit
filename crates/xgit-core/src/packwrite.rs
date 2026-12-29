@@ -484,7 +484,7 @@ pub(crate) fn run_with_input(
     }
     let refs = Refs::open(repository)?;
     let mut odb = Odb::open(repository, environment, directory, &refs)?.without_replacements();
-    if options.exclude_promisor_objects {
+    if options.exclude_promisor_objects || options.missing != Missing::Error {
         odb = odb.without_lazy_fetch();
     }
     let packs = Packs::load(&odb)?;

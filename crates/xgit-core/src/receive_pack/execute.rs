@@ -101,6 +101,7 @@ fn connectivity(
             options.tag_objects = true;
             options.tree_objects = true;
             options.blob_objects = true;
+            options.exclude_promisor_objects = odb.has_promisor_remote();
         }
         if exclude_hidden {
             revision.add_exclude_hidden(b"receive")?;

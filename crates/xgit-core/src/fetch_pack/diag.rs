@@ -10,6 +10,7 @@ use crate::Result;
 
 pub(crate) use crate::serve::v2_advertisement_lines;
 
+
 fn scheme_name(scheme: UrlScheme) -> &'static str {
     match scheme {
         UrlScheme::Local | UrlScheme::File => "file",

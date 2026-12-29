@@ -238,7 +238,7 @@ impl RevisionSink<'_, '_> {
         }
         match self.missing {
             Missing::AllowAny => Ok(true),
-            Missing::AllowPromisor => Ok(self.is_promisor(oid)),
+            Missing::AllowPromisor => crate::promisor::is_promisor_object(self.packer.odb, oid),
             Missing::Error => {
                 if self.best_effort {
                     Ok(true)
@@ -247,14 +247,6 @@ impl RevisionSink<'_, '_> {
                 }
             }
         }
-    }
-
-    fn is_promisor(&self, oid: &Oid) -> bool {
-        self.packer
-            .packs
-            .list
-            .iter()
-            .any(|pack| pack.promisor && pack.holds(oid).is_some())
     }
 
     fn in_promisor_pack(&self, oid: &Oid) -> bool {

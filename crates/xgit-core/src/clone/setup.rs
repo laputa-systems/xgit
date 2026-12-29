@@ -278,14 +278,14 @@ pub fn partial_clone_register(
             existing_spec = entry.value.clone();
         }
     }
-    if promisor && existing_spec.is_some() {
+    if existing_spec.is_some() {
         return Ok(());
     }
-    let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(0);
-    if version < 1 {
-        set_config(environment, repository, b"core.repositoryformatversion", b"1")?;
-    }
     if !promisor {
+        let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(0);
+        if version < 1 {
+            set_config(environment, repository, b"core.repositoryformatversion", b"1")?;
+        }
         let mut key = b"remote.".to_vec();
         key.extend_from_slice(remote_name);
         key.extend_from_slice(b".promisor");
@@ -418,7 +418,7 @@ pub fn unlock_pack(lockfiles: &[Vec<u8>]) {
 }
 
 pub fn parse_filter(raw: &[u8]) -> Result<Filter> {
-    fetch_pack::Filter::parse(raw)
+    fetch_pack::Filter::parse_allow_auto(raw)
 }
 
 pub fn progress_enabled(environment: &Environment, option: Option<bool>, verbosity: i32) -> bool {

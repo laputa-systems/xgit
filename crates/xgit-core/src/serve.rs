@@ -15,18 +15,27 @@ use crate::upload_pack::{
     UploadData, Unborn, INFINITE_DEPTH,
 };
 
-/// The lines a protocol v2 server advertises for `policy` in a repository of `hash`.
+/// The lines a protocol v2 server advertises for `repository`.
 pub(crate) fn v2_advertisement_lines(
-    config: &crate::config::Config,
+    repository: &crate::repository::Repository,
     environment: &crate::environment::Environment,
     hash: HashKind,
 ) -> Result<Vec<Vec<u8>>> {
     let protected = crate::config::Config::load_protected(environment)?;
-    let policy = Policy::read(config, &protected, environment, std::path::Path::new(""))?;
-    Ok(capability_lines(&policy, hash))
+    let policy = Policy::read(&repository.config, &protected, environment, &repository.git_dir)?;
+    let promisor_info = if policy.promisor_advertise {
+        crate::promisor::promisor_remote_info(repository)?
+    } else {
+        None
+    };
+    Ok(capability_lines(&policy, promisor_info.as_deref(), hash))
 }
 
-fn capability_lines(policy: &Policy, service_hash: HashKind) -> Vec<Vec<u8>> {
+fn capability_lines(
+    policy: &Policy,
+    promisor_info: Option<&[u8]>,
+    service_hash: HashKind,
+) -> Vec<Vec<u8>> {
     let mut lines = Vec::new();
     lines.push(b"version 2".to_vec());
     let mut agent = b"agent=".to_vec();
@@ -66,14 +75,16 @@ fn capability_lines(policy: &Policy, service_hash: HashKind) -> Vec<Vec<u8>> {
     if policy.advertise_bundle_uris {
         lines.push(b"bundle-uri".to_vec());
     }
-    if policy.promisor_advertise {
-        lines.push(b"promisor-remote".to_vec());
+    if let Some(info) = promisor_info {
+        let mut line = b"promisor-remote=".to_vec();
+        line.extend_from_slice(info);
+        lines.push(line);
     }
     lines
 }
 
 pub(crate) fn advertise_capabilities(service: &Service, out: &mut dyn Write) -> Result<()> {
-    for line in capability_lines(&service.policy, service.hash) {
+    for line in capability_lines(&service.policy, service.promisor_info.as_deref(), service.hash) {
         packet_line(out, &line)?;
     }
     flush(out)
@@ -188,6 +199,11 @@ fn process_request(service: &Service, input: &mut dyn Read, out: &mut dyn Write)
                         } else if line.starts_with(b"agent=") {
                             seen_any = true;
                         } else if line.starts_with(b"server-option=") {
+                            seen_any = true;
+                        } else if line == b"promisor-remote" {
+                            return Err(Error::fatal("promisor-remote capability requires an argument"));
+                        } else if let Some(value) = line.strip_prefix(b"promisor-remote=") {
+                            crate::promisor::mark_promisor_remotes_as_accepted(&service.repository, value)?;
                             seen_any = true;
                         } else if let Some(value) = line.strip_prefix(b"session-id=") {
                             crate::trace2::data("transfer", None, "client-sid", value);
@@ -501,7 +517,7 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
                     &"'" as _,
                 ])));
             };
-            if service.odb.exists(&oid).map_err(Error::from)? == false {
+            if service.odb.info(&oid).map_err(Error::from)?.is_none() {
                 let mut writer = PacketWriter { out, sideband: writer_sideband };
                 let text = format!("upload-pack: not our ref {oid}");
                 writer.error(text.as_bytes())?;

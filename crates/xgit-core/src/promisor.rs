@@ -2,13 +2,16 @@
 //! them on demand. Ported from upstream `promisor-remote.c` and `packfile.c`.
 
 mod backfill;
+mod capability;
 
 pub use backfill::{BackfillOptions, backfill};
+pub use capability::{mark_promisor_remotes_as_accepted, promisor_remote_construct_filter, promisor_remote_info, promisor_remote_reply};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::config::{self, Config};
 use crate::environment::Environment;
@@ -36,14 +39,75 @@ pub struct Remote {
     pub name: Vec<u8>,
     /// `remote.<name>.partialCloneFilter`, when configured.
     pub partial_clone_filter: Option<Vec<u8>>,
+    /// The filter this session learned from the server advertisement, if any.
+    pub advertised_filter: Option<Vec<u8>>,
+    /// Whether this promisor remote was accepted from a server advertisement.
+    pub accepted: bool,
+}
+
+type AcceptedMap = HashMap<Vec<u8>, (bool, Option<Vec<u8>>)>;
+
+fn accepted_state() -> &'static Mutex<HashMap<PathBuf, AcceptedMap>> {
+    static STATE: OnceLock<Mutex<HashMap<PathBuf, AcceptedMap>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn state_key(repository: &Repository) -> PathBuf {
+    std::fs::canonicalize(&repository.common_dir).unwrap_or_else(|_| repository.common_dir.clone())
+}
+
+pub(super) fn mark_accepted(
+    repository: &Repository,
+    name: &[u8],
+    advertised_filter: Option<Vec<u8>>,
+) {
+    let mut state = accepted_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.entry(state_key(repository)).or_default().insert(
+        name.to_vec(),
+        (true, advertised_filter),
+    );
+}
+
+pub(super) fn accepted_entries(repository: &Repository) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let state = accepted_state().lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .get(&state_key(repository))
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|(_, (accepted, _))| *accepted)
+                .map(|(name, (_, filter))| (name.clone(), filter.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the client accepted at least one promisor remote in this repository's session.
+pub fn has_accepted_remote(repository: &Repository) -> bool {
+    !accepted_entries(repository).is_empty()
 }
 
 /// The promisor remotes, in the order lazy fetching asks them: the remotes configured with
 /// `remote.<name>.promisor` or `remote.<name>.partialCloneFilter`, in configuration order,
 /// then `extensions.partialClone` last. Upstream `promisor_remote_init`.
 pub fn remotes(repository: &Repository) -> Result<Vec<Remote>> {
+    let mut list = remotes_from(&repository.config, repository.format.partial_clone.as_deref())?;
+    let accepted = accepted_entries(repository);
+    for remote in list.iter_mut() {
+        if let Some((_, filter)) = accepted.iter().find(|(name, _)| name == &remote.name) {
+            remote.accepted = true;
+            remote.advertised_filter = filter.clone();
+        }
+    }
+    Ok(list)
+}
+
+pub(super) fn remotes_from(
+    config: &Config,
+    partial_clone: Option<&[u8]>,
+) -> Result<Vec<Remote>> {
     let mut list: Vec<Remote> = Vec::new();
-    for entry in repository.config.entries() {
+    for entry in config.entries() {
         let Some((Some(name), subkey)) = config::split_key(&entry.key, "remote") else { continue };
         if subkey == b"promisor" {
             if !entry.flag()? || list.iter().any(|remote| remote.name.as_slice() == name) {
@@ -60,7 +124,7 @@ pub fn remotes(repository: &Repository) -> Result<Vec<Remote>> {
             }
         }
     }
-    if let Some(name) = &repository.format.partial_clone {
+    if let Some(name) = partial_clone {
         match list.iter().position(|remote| remote.name.as_slice() == name) {
             Some(at) => {
                 let moved = list.remove(at);
@@ -80,7 +144,12 @@ fn new_remote<'a>(list: &'a mut Vec<Remote>, name: &[u8]) -> Option<&'a mut Remo
         warn(format!("promisor remote name cannot begin with '/': {}", String::from_utf8_lossy(name)));
         return None;
     }
-    list.push(Remote { name: name.to_vec(), partial_clone_filter: None });
+    list.push(Remote {
+        name: name.to_vec(),
+        partial_clone_filter: None,
+        advertised_filter: None,
+        accepted: false,
+    });
     list.last_mut()
 }
 
@@ -201,7 +270,7 @@ fn warn_once(index: usize, text: impl AsRef<[u8]>) {
 }
 
 fn warn(text: impl AsRef<[u8]>) {
-    let mut err = io::stderr().lock();
+    let Some(mut err) = crate::system::stderr_file() else { return };
     let _ = err.write_all(b"warning: ");
     let _ = err.write_all(text.as_ref());
     let _ = err.write_all(b"\n");
@@ -243,26 +312,30 @@ fn lazy_fetch_objects(promisor: &Promisor, odb: &Odb, remaining: &mut Vec<Oid>) 
     try_remotes(promisor, odb, remaining)
 }
 
-/// Offers the remaining objects to each promisor remote. A remote that fails leaves the
-/// objects it did deliver; the next remote is asked only for the rest.
+/// Offers the remaining objects to each promisor remote, each accepted remote before the
+/// rest. A remote that fails leaves the objects it did deliver; the next remote is asked
+/// only for the rest.
 fn try_remotes(promisor: &Promisor, odb: &Odb, remaining: &mut Vec<Oid>) -> Result<bool> {
-    for remote in remotes(&promisor.repository)? {
-        let Some(url) = remote_url(&promisor.repository, &remote.name)? else { continue };
-        if fetch_remote(promisor, odb, &url, remaining)? {
-            return Ok(true);
-        }
-        if remaining.len() == 1 {
-            continue;
-        }
-        let mut kept = Vec::with_capacity(remaining.len());
-        for oid in remaining.iter() {
-            if !odb.exists(oid).map_err(Error::from)? {
-                kept.push(*oid);
+    let remotes = remotes(&promisor.repository)?;
+    for accepted_only in [true, false] {
+        for remote in remotes.iter().filter(|remote| remote.accepted == accepted_only) {
+            let Some(url) = remote_url(&promisor.repository, &remote.name)? else { continue };
+            if fetch_remote(promisor, odb, &remote.name, &url, remaining)? {
+                return Ok(true);
             }
-        }
-        *remaining = kept;
-        if remaining.is_empty() {
-            return Ok(true);
+            if remaining.len() == 1 {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(remaining.len());
+            for oid in remaining.iter() {
+                if !odb.exists(oid).map_err(Error::from)? {
+                    kept.push(*oid);
+                }
+            }
+            *remaining = kept;
+            if remaining.is_empty() {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -279,7 +352,13 @@ fn remote_url(repository: &Repository, name: &[u8]) -> Result<Option<Vec<u8>>> {
 /// Fetches `oids` from one promisor remote the way upstream's lazy `git fetch` does: the
 /// objects are wanted by id, the pack is filtered to leave out blobs, and nothing is
 /// negotiated. Returns whether the fetch succeeded.
-fn fetch_remote(promisor: &Promisor, odb: &Odb, url: &[u8], oids: &[Oid]) -> Result<bool> {
+fn fetch_remote(
+    promisor: &Promisor,
+    odb: &Odb,
+    remote_name: &[u8],
+    url: &[u8],
+    oids: &[Oid],
+) -> Result<bool> {
     let quiet = promisor.repository.config.flag("promisor.quiet")?.unwrap_or(false);
     let mut sought: Vec<Sought> = Vec::with_capacity(oids.len());
     for oid in oids {
@@ -287,6 +366,7 @@ fn fetch_remote(promisor: &Promisor, odb: &Odb, url: &[u8], oids: &[Oid]) -> Res
     }
     let environment = fetch_environment(promisor)?;
     let repository = fresh_repository(&promisor.repository, &environment)?;
+    crate::fetch::register_lazy_promisor(&environment, &repository, remote_name)?;
     let progress = !quiet && io::stderr().is_terminal();
     let args = fetch_pack::Args {
         uploadpack: b"git-upload-pack".to_vec(),
@@ -296,13 +376,17 @@ fn fetch_remote(promisor: &Promisor, odb: &Odb, url: &[u8], oids: &[Oid]) -> Res
         filter: Filter::BlobNone,
         ref_prefixes: Some(Vec::new()),
         no_progress: !progress,
+        promisor_remote_name: Some(remote_name.to_vec()),
         ..fetch_pack::Args::default()
     };
     let repo_id = RepositoryId::of(&repository);
     trace2::data_integer("promisor", Some(repo_id), "fetch_count", oids.len() as i64);
     crate::trace::packet_trace_identity("fetch");
     let mut out = |_bytes: &[u8]| -> Result<()> { Ok(()) };
-    let mut err = io::stderr().lock();
+    let mut err = match crate::system::stderr_file() {
+        Some(file) => file,
+        None => return Ok(false),
+    };
     match fetch_pack::run(&args, &environment, &repository, &promisor.directory, url, sought, &mut out, &mut err) {
         Ok(0) => Ok(true),
         Ok(_) => Ok(false),

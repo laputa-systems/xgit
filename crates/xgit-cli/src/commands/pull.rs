@@ -391,7 +391,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     context.enter_work_tree(&repository)?;
     let directory = context.directory()?.to_owned();
     let environment = context.environment.clone();
-    let mut err = io::stderr().lock();
+    let mut err = io::stderr();
     let mut driver = CliDriver {
         environment: environment.clone(),
         is_forced_bare: context.is_forced_bare,

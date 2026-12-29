@@ -157,12 +157,8 @@ impl Policy {
             if entry.key.as_slice() == b"uploadpack.packobjectshook" {
                 policy.pack_objects_hook = Some(entry.string()?.to_vec());
             }
-            if entry.key.as_slice() == b"uploadpack.lazyfetchtrusted"
-                && entry.value.as_deref().is_some_and(|path| path_matches_git_dir(path, git_dir))
-            {
-                policy.lazy_fetch_trusted = true;
-            }
         }
+        policy.lazy_fetch_trusted = lazy_fetch_trusted(protected, environment, git_dir);
         policy.allow_sideband_all |= environment.flag("GIT_TEST_SIDEBAND_ALL", false)?;
         if policy.advertise_sid {
             let mut copy = environment.clone();
@@ -207,9 +203,60 @@ fn default_user_agent(environment: &Environment) -> Vec<u8> {
     redact_user_agent(&agent)
 }
 
-fn path_matches_git_dir(path: &[u8], git_dir: &Path) -> bool {
-    let target = git_dir.as_os_str().as_bytes();
-    path == target || path.strip_suffix(b"/").is_some_and(|trimmed| trimmed == target)
+/// Whether the protected `uploadpack.lazyFetchTrusted` list names this repository's git
+/// directory, after the same path interpolation and real-path normalization upstream uses.
+fn lazy_fetch_trusted(protected: &Config, environment: &Environment, git_dir: &Path) -> bool {
+    let Ok(target) = crate::config::real_path(git_dir) else { return false };
+    let target = target.as_os_str().as_bytes();
+    let mut trusted = false;
+    for entry in protected.entries() {
+        if entry.key.as_slice() != b"uploadpack.lazyfetchtrusted" {
+            continue;
+        }
+        let Some(value) = entry.value.as_deref() else {
+            trusted = false;
+            continue;
+        };
+        if value.is_empty() {
+            trusted = false;
+            continue;
+        }
+        if value == b"*" {
+            trusted = true;
+            continue;
+        }
+        let Ok(Some(allowed)) = crate::config::pathname(environment, value) else {
+            continue;
+        };
+        let allowed = allowed.as_os_str().as_bytes();
+        if allowed.first() != Some(&b'/') {
+            warn_not_absolute(allowed);
+            continue;
+        }
+        let Ok(normalized) = crate::config::real_path(Path::new(std::ffi::OsStr::from_bytes(allowed))) else {
+            continue;
+        };
+        let normalized = normalized.as_os_str().as_bytes();
+        if normalized.last() == Some(&b'*')
+            && normalized.get(normalized.len().wrapping_sub(2)) == Some(&b'/')
+        {
+            if target.starts_with(&normalized[..normalized.len() - 1]) {
+                trusted = true;
+            }
+        } else if target == normalized {
+            trusted = true;
+        }
+    }
+    trusted
+}
+
+fn warn_not_absolute(path: &[u8]) {
+    if let Some(mut stderr) = crate::system::stderr_file() {
+        let mut line = b"warning: uploadpack.lazyfetchtrusted '".to_vec();
+        line.extend_from_slice(path);
+        line.extend_from_slice(b"' not absolute\n");
+        let _ = stderr.write_all(&line);
+    }
 }
 
 pub(crate) struct HiddenRules {
@@ -450,20 +497,18 @@ pub(crate) struct Service {
     pub namespace: Namespace,
     pub repo_shallow_active: bool,
     pub repo_shallows: BTreeSet<Oid>,
+    /// The `promisor-remote` capability value, when the server advertises one.
+    pub promisor_info: Option<Vec<u8>>,
 }
 
 impl Service {
     pub fn open(repository: Repository, environment: Environment, directory: &Path) -> Result<Self> {
         let protected = Config::load_protected(&environment)?;
         let policy = Policy::read(&repository.config, &protected, &environment, &repository.git_dir)?;
-        if policy.promisor_advertise {
-            return Err(Error::unsupported("promisor.advertise"));
-        }
         let hidden = HiddenRules::read(&repository.config)?;
         let namespace = Namespace::read(&environment)?;
         let hash = repository.format.hash;
         let refs = Refs::open(&repository)?;
-        let mut odb = Odb::open(&repository, &environment, directory, &refs)?.without_replacements();
         let lazy_ok = match environment.get("GIT_NO_LAZY_FETCH") {
             Some(value) => {
                 let text = value.as_bytes();
@@ -471,14 +516,21 @@ impl Service {
             }
             None => policy.lazy_fetch_trusted,
         };
+        let mut service_environment = environment;
         if !lazy_ok {
-            odb = odb.without_lazy_fetch();
+            service_environment.set("GIT_NO_LAZY_FETCH", "1");
         }
+        let odb = Odb::open(&repository, &service_environment, directory, &refs)?.without_replacements();
+        let promisor_info = if policy.promisor_advertise {
+            crate::promisor::promisor_remote_info(&repository)?
+        } else {
+            None
+        };
         let (repo_shallow_active, repo_shallows) =
-            crate::shallow::repository_shallows(&repository, &environment, directory, hash)?;
+            crate::shallow::repository_shallows(&repository, &service_environment, directory, hash)?;
         Ok(Self {
             repository,
-            environment,
+            environment: service_environment,
             directory: directory.to_owned(),
             hash,
             odb,
@@ -488,6 +540,7 @@ impl Service {
             namespace,
             repo_shallow_active,
             repo_shallows,
+            promisor_info,
         })
     }
 
