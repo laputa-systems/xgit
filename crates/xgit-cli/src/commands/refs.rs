@@ -3,7 +3,7 @@
 //! Behavior follows upstream `builtin/refs.c`.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -232,7 +232,20 @@ fn verify(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if !parsed.arguments.is_empty() {
         return Err(options::usage("'git refs verify' takes no arguments"));
     }
-    Err(Error::unsupported("refs verify"))
+    let mut verbose = false;
+    let mut strict = false;
+    for event in &parsed.events {
+        let value = !event.negated;
+        match event.id {
+            VerifyId::Verbose => verbose = value,
+            VerifyId::Strict => strict = value,
+        }
+    }
+    let repository = context.repository()?;
+    let flags = xgit_core::fsck::Flags { strict, verbose, ..xgit_core::fsck::Flags::default() };
+    let outcome = xgit_core::fsck::verify_refs(&repository, &context.environment, &flags)?;
+    let _ = io::stderr().lock().write_all(&outcome.stderr);
+    Ok(outcome.status)
 }
 
 static EXISTS_SYNTAX: Syntax<()> = Syntax {
