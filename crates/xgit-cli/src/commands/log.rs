@@ -21,7 +21,7 @@ use xgit_core::index::Index;
 use xgit_core::log_tree::{self, DecorationFilter, LogTree, LogTreeOptions};
 use xgit_core::mailmap::Mailmap;
 use xgit_core::notes::{self, DisplayOptions, Notes};
-use xgit_core::object_name::{Answer, ObjectNames};
+use xgit_core::object_name::{Answer, BranchKind, ObjectNames, copy_branchname};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
@@ -2228,6 +2228,7 @@ fn run_inner(
             let now = date::now(environment);
             let mut entries: Vec<(ReflogView, Oid)> = Vec::new();
             for arg in args {
+                let arg = copy_branchname(&refs, &repository, &arg, BranchKind::Any)?;
                 let split = walk::split_name(&arg, now);
                 let log = walk::read_for_walk(&refs, &split.branch)?;
                 let Some(start) = log.start(&split.selector) else { continue };
