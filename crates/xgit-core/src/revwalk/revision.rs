@@ -242,6 +242,7 @@ pub struct Revision<'a> {
     pub(super) missing_commits: Vec<Oid>,
     pub(super) missing_commit_set: HashSet<Oid>,
     pub(super) initial_commits: Vec<Oid>,
+    pub(super) limited_input: bool,
     pub(super) prepared_commits: Vec<Oid>,
     pub(super) work: VecDeque<Oid>,
     pub(super) children_of: HashMap<Oid, Vec<Oid>>,
@@ -300,6 +301,7 @@ impl<'a> Revision<'a> {
             missing_commits: Vec::new(),
             missing_commit_set: HashSet::new(),
             initial_commits: Vec::new(),
+            limited_input: false,
             prepared_commits: Vec::new(),
             work: VecDeque::new(),
             children_of: HashMap::new(),
@@ -396,6 +398,12 @@ impl<'a> Revision<'a> {
 
     pub fn prepared_commits(&self) -> &[Oid] {
         &self.prepared_commits
+    }
+
+    /// Whether the walk was limited by an option or a negative revision, as upstream
+    /// `revs.limited` before its own limit walk runs.
+    pub fn limited_input(&self) -> bool {
+        self.limited_input
     }
 
     pub fn children_of(&self, oid: &Oid) -> &[Oid] {
@@ -1499,6 +1507,7 @@ impl<'a> Revision<'a> {
             return Ok(());
         }
         self.prepared = true;
+        self.limited_input = self.options.limited;
         self.runtime_max_count = self.options.max_count;
         self.runtime_skip_count = self.options.skip_count;
         if self.options.simplify_by_decoration {
@@ -1634,6 +1643,7 @@ impl<'a> Revision<'a> {
                 if flags & UNINTERESTING != 0 {
                     self.mark_parents_uninteresting(oid)?;
                     self.options.limited = true;
+                    self.limited_input = true;
                 }
                 if !self.initial_commits.contains(&oid) {
                     self.initial_commits.push(oid);
