@@ -152,10 +152,49 @@ impl<'a> Builder<'a> {
     fn preferred_patterns(&self, config: &crate::config::Config) -> Result<Vec<Vec<u8>>> {
         let mut patterns = Vec::new();
         for entry in config.get_all("pack.preferbitmaptips") {
-            let value = entry.string()?.to_vec();
-            patterns.push(value);
+            match &entry.value {
+                Some(value) => patterns.push(value.clone()),
+                None => {
+                    let mut text = b"missing value for '".to_vec();
+                    text.extend_from_slice(&entry.key);
+                    text.push(b'\'');
+                    self.input.notices.error(text);
+                }
+            }
         }
         Ok(patterns)
+    }
+
+    fn preferred_tips(
+        &self,
+        refs: &Refs,
+        config: &crate::config::Config,
+    ) -> Result<HashSet<Oid>> {
+        let patterns = self.preferred_patterns(config)?;
+        let mut preferred = HashSet::new();
+        if patterns.is_empty() {
+            return Ok(preferred);
+        }
+        for reference in refs.list(b"")? {
+            let maybe_peeled = match refs.peel(&reference, &self.odb) {
+                Ok(Some(oid)) => oid,
+                Ok(None) => reference.oid,
+                Err(_) => continue,
+            };
+            if !patterns.iter().any(|pattern| {
+                let mut effective = pattern.clone();
+                if !effective.ends_with(b"/") {
+                    effective.push(b'/');
+                }
+                reference.name.starts_with(&effective)
+            }) {
+                continue;
+            }
+            if let Some(commit) = self.resolve_commit(&maybe_peeled)? {
+                preferred.insert(commit);
+            }
+        }
+        Ok(preferred)
     }
 
     fn collect_roots(
@@ -387,6 +426,98 @@ impl Reach<'_, '_> {
     }
 }
 
+fn maximal_commit_count(builder: &Builder, selected: &[CommitInfo]) -> Result<usize> {
+    if selected.is_empty() {
+        return Ok(0);
+    }
+    let word_count = selected.len().div_ceil(64);
+    let mut masks: HashMap<Oid, Vec<u64>> = HashMap::with_capacity(selected.len());
+    let mut maximal: HashMap<Oid, bool> = HashMap::with_capacity(selected.len());
+    for (index, info) in selected.iter().enumerate() {
+        let mut mask = vec![0u64; word_count];
+        mask[index / 64] |= 1u64 << (index % 64);
+        masks.insert(info.oid, mask);
+        maximal.insert(info.oid, true);
+    }
+    let mut parent_of: HashMap<Oid, Option<Oid>> = HashMap::new();
+    let mut queue: VecDeque<Oid> = selected.iter().map(|info| info.oid).collect();
+    while let Some(oid) = queue.pop_front() {
+        if parent_of.contains_key(&oid) {
+            continue;
+        }
+        let commit = builder
+            .commit_object(&oid)?
+            .ok_or_else(|| Error::fatal(format!("unable to parse commit {oid}")))?;
+        let parent = commit.parents.first().copied();
+        parent_of.insert(oid, parent);
+        if let Some(parent) = parent {
+            queue.push_back(parent);
+        }
+    }
+    let mut depths: HashMap<Oid, usize> = HashMap::new();
+    let mut order: Vec<Oid> = parent_of.keys().copied().collect();
+    for &start in &order {
+        if depths.contains_key(&start) {
+            continue;
+        }
+        let mut chain: Vec<Oid> = Vec::new();
+        let mut current = start;
+        while !depths.contains_key(&current) {
+            chain.push(current);
+            match parent_of
+                .get(&current)
+                .copied()
+                .flatten()
+                .filter(|parent| parent_of.contains_key(parent))
+            {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        const DEPTH_UNSET: usize = usize::MAX;
+        let mut value = depths.get(&current).copied().unwrap_or(DEPTH_UNSET);
+        while let Some(oid) = chain.pop() {
+            if value == DEPTH_UNSET {
+                depths.insert(oid, 0);
+                value = 0;
+            } else {
+                value += 1;
+                depths.insert(oid, value);
+            }
+        }
+    }
+    order.sort_by_key(|oid| std::cmp::Reverse(depths.get(oid).copied().unwrap_or(0)));
+    let not_subset = |a: &[u64], b: &[u64]| -> bool {
+        a.iter().zip(b.iter()).any(|(left, right)| left & !right != 0)
+    };
+    let mut num_maximal = 0usize;
+    for oid in order {
+        let Some(mask) = masks.remove(&oid) else { continue };
+        if maximal.get(&oid).copied().unwrap_or(false) {
+            num_maximal += 1;
+        }
+        let Some(Some(parent)) = parent_of.get(&oid).copied() else { continue };
+        let (c_not_p, p_not_c) = match masks.get(&parent) {
+            None => {
+                masks.insert(parent, vec![0u64; word_count]);
+                maximal.insert(parent, false);
+                (true, false)
+            }
+            Some(parent_mask) => (not_subset(&mask, parent_mask), not_subset(parent_mask, &mask)),
+        };
+        if !c_not_p {
+            continue;
+        }
+        if let Some(parent_mask) = masks.get_mut(&parent) {
+            for (slot, word) in parent_mask.iter_mut().zip(mask.iter()) {
+                *slot |= *word;
+            }
+        }
+        maximal.insert(parent, p_not_c);
+    }
+    Ok(num_maximal)
+}
+
 fn compress(words: &Words) -> Ewah {
     words.to_ewah()
 }
@@ -423,16 +554,31 @@ fn write_sidecar(
 /// The serialized bitmap index for `input`, without writing it.
 pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
     let builder = Builder::open(input)?;
+    let refs = Refs::open(input.repository)?;
     let (roots, preferred) = match &input.commits {
-        Some(commits) => (commits.clone(), HashSet::new()),
-        None => {
-            let refs = Refs::open(input.repository)?;
-            builder.collect_roots(&refs, &input.repository.config)?
-        }
+        Some(commits) => (commits.clone(), builder.preferred_tips(&refs, &input.repository.config)?),
+        None => builder.collect_roots(&refs, &input.repository.config)?,
     };
     let lex: HashMap<Oid, u32> =
         input.entries.iter().enumerate().map(|(index, (oid, _, _))| (*oid, index as u32)).collect();
     let selected = builder.select_commits(&roots, &preferred, &lex)?;
+    let trace = crate::trace2::enabled();
+    let repository_id = crate::trace2::RepositoryId::of(input.repository);
+    if trace {
+        let maximal = maximal_commit_count(&builder, &selected)?;
+        crate::trace2::data_integer(
+            "pack-bitmap-write",
+            Some(repository_id),
+            "num_selected_commits",
+            i64::try_from(selected.len()).unwrap_or(i64::MAX),
+        );
+        crate::trace2::data_integer(
+            "pack-bitmap-write",
+            Some(repository_id),
+            "num_maximal_commits",
+            i64::try_from(maximal).unwrap_or(i64::MAX),
+        );
+    }
 
     let kind_count = input.pack_order.len();
     let mut commits = Ewah::new();
@@ -513,6 +659,11 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
     }
 
     if input.lookup_table {
+        crate::trace2::region_enter(&crate::trace2::Region::new(
+            "pack-bitmap-write",
+            "writing_lookup_table",
+            Some(repository_id),
+        ));
         let mut table: Vec<usize> = (0..rows.len()).collect();
         table.sort_by_key(|&index| commit_positions[index]);
         let mut table_inv = vec![0u32; rows.len()];
@@ -531,6 +682,11 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
             out.extend_from_slice(&row_offsets[row].to_be_bytes());
             out.extend_from_slice(&xor_row.to_be_bytes());
         }
+        crate::trace2::region_leave(&crate::trace2::Region::new(
+            "pack-bitmap-write",
+            "writing_lookup_table",
+            Some(repository_id),
+        ));
     }
     if input.hash_cache {
         for _ in 0..input.entries.len() {

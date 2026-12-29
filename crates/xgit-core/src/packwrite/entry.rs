@@ -16,6 +16,8 @@ pub struct Entry {
     pub no_try_delta: bool,
     pub preferred_base: bool,
     pub delta_base: Option<usize>,
+    /// A reusable delta whose base is not in this pack, named by oid as upstream `SET_DELTA_EXT`.
+    pub delta_ext: Option<Oid>,
     pub delta_size: Option<usize>,
     pub delta_data: Option<Vec<u8>>,
     /// Depth of the delta chain rooted at this entry, filled after the search.
@@ -33,6 +35,7 @@ impl Entry {
             no_try_delta: false,
             preferred_base: false,
             delta_base: None,
+            delta_ext: None,
             delta_size: None,
             delta_data: None,
             depth: 0,

@@ -2021,6 +2021,23 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         && !has_paths
         && bitmap_filter_compatible(revision.options().filter.as_ref())
         && bitmap_index_usable(&odb, &repository.config)?;
+    let mut bitmap_region: Option<&'static str> = None;
+    if options.bitmap_traversal {
+        let has_haves = revision
+            .pending_oids()
+            .into_iter()
+            .any(|oid| revision.flags_of(&oid) & UNINTERESTING != 0);
+        if xgit_core::bitmap::open_bitmap(&odb, &repository)?.is_none() {
+            let _ = odb.notices().write_to(&mut io::stderr().lock());
+            options.bitmap_traversal = false;
+        } else if has_haves {
+            bitmap_region = Some(if xgit_core::bitmap::boundary_traversal(environment, &repository.config)? {
+                "haves/boundary"
+            } else {
+                "haves/classic"
+            });
+        }
+    }
 
     revision.prepare()?;
     if connectivity_check {
@@ -2131,14 +2148,30 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     }
     let print_omitted = output.options.print_omitted;
-    let omitted = {
+    let repository_id = xgit_core::trace2::RepositoryId::of(&repository);
+    if let Some(label) = bitmap_region {
+        xgit_core::trace2::region_enter(&xgit_core::trace2::Region::new(
+            "pack-bitmap",
+            label,
+            Some(repository_id),
+        ));
+    }
+    let traversal = {
         let mut sink = Sink { output: &mut output };
         list_objects::traverse_commit_list_filtered(
             &mut revision,
             &mut sink,
             print_omitted,
-        )?
+        )
     };
+    if let Some(label) = bitmap_region {
+        xgit_core::trace2::region_leave(&xgit_core::trace2::Region::new(
+            "pack-bitmap",
+            label,
+            Some(repository_id),
+        ));
+    }
+    let omitted = traversal?;
     if output.options.bitmap_traversal {
         let line_term = output.options.line_term;
         let mut lines = std::mem::take(&mut output.bitmap_lines);
