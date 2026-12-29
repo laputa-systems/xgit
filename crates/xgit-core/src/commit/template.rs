@@ -2,6 +2,7 @@
 //!
 //! Ported from upstream `builtin/commit.c` (`prepare_to_commit`) and `wt-status.c` (`run_status`).
 
+use std::fmt;
 use std::path::Path;
 
 use crate::color::ColorBool;
@@ -18,6 +19,9 @@ use super::author::{committer_ident_sufficiently_given, ident_cmp, show_ident_da
 use super::message::{append_cut_line, CleanupMode};
 
 /// Upstream `commit.verbose` setting: `-1` when unspecified.
+///
+/// # Errors
+/// Returns an error if `commit.verbose` is neither an integer nor a boolean.
 pub fn config_commit_verbose(config: &crate::config::Config) -> Result<i64> {
     let Some(entry) = config.get("commit.verbose") else { return Ok(-1) };
     let Some(value) = entry.value.as_deref() else { return Ok(1) };
@@ -40,6 +44,9 @@ fn read_error(error: ReadError) -> Error {
 }
 
 /// Upstream `wt_status_get_state` reference selection for commit templates.
+///
+/// # Errors
+/// Returns an error if HEAD cannot be resolved or read as a commit.
 pub fn set_status_reference(status: &mut Status<'_>, odb: &Odb, amend: bool) -> Result<()> {
     if amend {
         status.amend = true;
@@ -192,8 +199,28 @@ pub struct TemplateContext<'a> {
     pub author_date_interesting: bool,
 }
 
+impl fmt::Debug for TemplateContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TemplateContext")
+            .field("prefix", &self.prefix)
+            .field("index_file", &self.index_file)
+            .field("amend", &self.amend)
+            .field("verbose", &self.verbose)
+            .field("cleanup_mode", &self.cleanup_mode)
+            .field("allow_empty_message", &self.allow_empty_message)
+            .field("whence", &self.whence)
+            .field("author_ident", &self.author_ident)
+            .field("committer_ident", &self.committer_ident)
+            .field("author_date_interesting", &self.author_date_interesting)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Appends the hints, identities and status that follow the commit message in a template,
 /// returning the committable flag.
+///
+/// # Errors
+/// Returns an error if the status output or the template identity parsing fails.
 pub fn append_commit_template(
     status: &mut Status<'_>,
     context: &TemplateContext<'_>,
