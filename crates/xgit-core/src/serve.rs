@@ -355,7 +355,7 @@ fn ls_refs(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<(
             line.extend_from_slice(b" symref-target:");
             line.extend_from_slice(&target);
         }
-        if peel {
+        if peel && !reference.oid.is_null() {
             if let Some(peeled) = service.peeled(&reference.oid)? {
                 line.extend_from_slice(format!(" peeled:{peeled}").as_bytes());
             }

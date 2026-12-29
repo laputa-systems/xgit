@@ -569,8 +569,9 @@ impl Service {
 
     pub fn refs_list(&self) -> Result<Vec<RefEntry>> {
         let prefix = self.namespace.list_prefix();
+        let ref_paranoia = self.environment.flag("GIT_REF_PARANOIA", true)?;
         let mut refs = Vec::new();
-        for reference in self.refs.list(&prefix)? {
+        for reference in self.refs.list_advertised(&prefix, ref_paranoia)? {
             let name = self.namespace.strip(&reference.name).to_vec();
             refs.push(RefEntry {
                 name,
@@ -1154,7 +1155,9 @@ fn write_v0_ref(
     }
     line.push(b'\n');
     packet(out, &line)?;
-    if let Some(peeled) = service.peeled(&oid)? {
+    if !oid.is_null()
+        && let Some(peeled) = service.peeled(&oid)?
+    {
         let mut peeled_line = peeled.to_string().into_bytes();
         peeled_line.push(b' ');
         peeled_line.extend_from_slice(name);
