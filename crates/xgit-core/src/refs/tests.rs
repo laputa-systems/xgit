@@ -97,6 +97,41 @@ fn symbolic_refs_end_somewhere_or_say_why_not() {
 }
 
 #[test]
+fn advertised_refs_include_broken_direct_refs_only_with_ref_paranoia() {
+    let fixture = Fixture::new("refs-advertised", HashKind::Sha1);
+    let a = id(HashKind::Sha1, 'a');
+    fixture.file("refs/heads/main", format!("{a}\n"));
+    fixture.file("refs/heads/junk", "a\n");
+    fixture.file("refs/heads/null", format!("{}\n", Oid::null(HashKind::Sha1)));
+    fixture.file("refs/heads/dangling", "ref: refs/heads/none\n");
+    fixture.file("refs/heads/chain", "ref: refs/heads/main\n");
+    let refs = fixture.refs();
+    let names = |paranoia| {
+        refs.list_advertised(b"refs/heads/", paranoia)
+            .unwrap()
+            .into_iter()
+            .map(|reference| (String::from_utf8(reference.name).unwrap(), reference.oid, reference.is_symbolic))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(true),
+        [
+            ("refs/heads/chain".to_owned(), a, true),
+            ("refs/heads/junk".to_owned(), Oid::null(HashKind::Sha1), false),
+            ("refs/heads/main".to_owned(), a, false),
+            ("refs/heads/null".to_owned(), Oid::null(HashKind::Sha1), false),
+        ]
+    );
+    assert_eq!(
+        names(false),
+        [
+            ("refs/heads/chain".to_owned(), a, true),
+            ("refs/heads/main".to_owned(), a, false),
+        ]
+    );
+}
+
+#[test]
 fn names_that_leave_the_ref_store_are_never_opened() {
     let fixture = Fixture::new("refs-names", HashKind::Sha1);
     fs::write(fixture.root().join("outside"), format!("{}\n", id(HashKind::Sha1, 'a'))).unwrap();

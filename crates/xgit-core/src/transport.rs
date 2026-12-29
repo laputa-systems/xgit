@@ -1004,6 +1004,9 @@ fn follow_ref_name(refs: &Refs, name: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 fn peeled_oid(refs: &Refs, odb: &Odb, reference: &Reference) -> Option<Oid> {
+    if reference.oid.is_null() {
+        return None;
+    }
     refs.peel(reference, odb).unwrap_or_default()
 }
 
@@ -1123,6 +1126,7 @@ fn local_refs(
     let namespace = Namespace::read(&service.environment)?;
     let head = resolve_head(&refs, &namespace)?;
     let head_full = namespace.full(b"HEAD");
+    let ref_paranoia = service.environment.flag("GIT_REF_PARANOIA", true)?;
     let mut advertised = Vec::new();
 
     if version == ProtocolVersion::V2 {
@@ -1154,7 +1158,7 @@ fn local_refs(
             prefixes.push(Vec::new());
         }
         let prefixes = longest_prefixes(&prefixes);
-        let all = refs.list(&namespace.list_prefix())?;
+        let all = refs.list_advertised(&namespace.list_prefix(), ref_paranoia)?;
         for prefix in &prefixes {
             for reference in &all {
                 let Some(name) = stripped_namespaced(&namespace, &reference.name) else { continue };
@@ -1200,7 +1204,7 @@ fn local_refs(
                 });
             }
         }
-        for reference in refs.list(&namespace.list_prefix())? {
+        for reference in refs.list_advertised(&namespace.list_prefix(), ref_paranoia)? {
             let Some(name) = stripped_namespaced(&namespace, &reference.name) else { continue };
             if ref_is_hidden(name, &reference.name, &rules) {
                 continue;
