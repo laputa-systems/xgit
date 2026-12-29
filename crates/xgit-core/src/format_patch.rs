@@ -1141,6 +1141,7 @@ struct State<'a> {
     range_diff_notes: Option<Vec<Vec<u8>>>,
     max_count_given: bool,
     graph: bool,
+    separate_merges: bool,
 }
 
 impl<'a> State<'a> {
@@ -1218,6 +1219,7 @@ impl<'a> State<'a> {
             range_diff_notes: None,
             max_count_given: false,
             graph: false,
+            separate_merges: false,
         })
     }
 
@@ -1592,6 +1594,11 @@ impl<'a> State<'a> {
             self.root_given = true;
             return Ok(true);
         }
+        // Upstream `setup_revisions` accepts `--always`; format-patch sets
+        // `always_show_header` for every commit regardless, so this is a no-op here.
+        if arg == b"--always" {
+            return Ok(true);
+        }
         if arg == b"--graph" {
             self.graph = true;
             return Ok(true);
@@ -1787,6 +1794,11 @@ impl<'a> State<'a> {
                     self.cfg.keep_subject = true;
                     at += 1;
                 }
+                'm' => {
+                    self.separate_merges = true;
+                    self.revision.options_mut().simplify_history = false;
+                    at += 1;
+                }
                 'p' => {
                     self.use_patch_format = true;
                     at += 1;
@@ -1956,6 +1968,7 @@ impl<'a> State<'a> {
             range_diff_notes,
             max_count_given,
             graph,
+            separate_merges,
         } = self;
         let _ = max_count_given;
 
@@ -2214,6 +2227,7 @@ impl<'a> State<'a> {
             diff: diff.clone(),
             diff_enabled: true,
             always_show_header: true,
+            separate_merges,
             show_root_diff: true,
             show_notes: cfg.show_notes,
             output_encoding: output_encoding.clone(),
