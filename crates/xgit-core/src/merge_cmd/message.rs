@@ -107,15 +107,20 @@ pub(crate) fn write_unknown_ref(session: &mut Session<'_, '_>, reference: &[u8])
 
 /// Upstream `merge_name`: one line describing a parent for `fmt-merge-msg`.
 fn merge_name(session: &Session<'_, '_>, remote_spec: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    let Some(remote) = resolve_remote(session, remote_spec)? else {
+    let remote_name = crate::object_name::copy_branchname(
+        session.refs,
+        session.repository,
+        remote_spec,
+        crate::object_name::BranchKind::Any,
+    )?;
+    let Some(remote) = resolve_remote(session, &remote_name)? else {
         let text = message([
             &"'" as _,
-            &remote_spec as _,
+            &remote_name as _,
             &"' does not point to a commit" as _,
         ]);
         return Err(Error::Fatal(text));
     };
-    let remote_name = remote_spec.to_vec();
     let found = session.names.dwim_ref(&remote_name)?;
     if let Some((refname, ref_oid)) = found.first() {
         let prefix_and_kind: Option<&[u8]> = if refname.starts_with(b"refs/heads/") {
