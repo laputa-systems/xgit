@@ -8,7 +8,9 @@ use std::path::Path;
 use crate::index::{FullIndex, Index, Worktree, WritePolicy};
 use crate::lockfile::{Lock, LockOptions};
 use crate::oid::Oid;
+use crate::pathspec::Pathspec;
 use crate::refs::{LogPolicy, NewValue, RefUpdate, SymbolicPolicy, UpdateContext};
+use crate::stash;
 use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
 use crate::{Error, Result};
 
@@ -238,7 +240,72 @@ pub(crate) fn reset_hard(session: &mut Session<'_, '_>, oid: &Oid) -> Result<()>
     Ok(())
 }
 
-/// Upstream `restore_state`.
-pub(crate) fn restore_state(session: &mut Session<'_, '_>, head: &Oid) -> Result<()> {
-    reset_hard(session, head)
+/// Upstream `save_state`: stash local changes before trying strategies.
+pub(crate) fn save_state(session: &mut Session<'_, '_>) -> Result<Option<Oid>> {
+    let pathspec = Pathspec::default();
+    let request = stash::create::Request {
+        pathspec: &pathspec,
+        message: Vec::new(),
+        include_untracked: stash::create::Include::None,
+        selection: stash::create::Selection::Normal,
+        quiet: false,
+        patch: None,
+    };
+    let prefix = session.repository.prefix(session.directory).unwrap_or_default();
+    let index_path = session.index_path.clone();
+    match stash::create::create_stash(
+        session.repository,
+        session.environment,
+        session.refs,
+        session.odb,
+        session.directory,
+        &index_path,
+        &prefix,
+        request,
+    )? {
+        stash::create::Outcome::Success(created) => Ok(Some(created.w_commit)),
+        stash::create::Outcome::Empty | stash::create::Outcome::NoChanges => Ok(None),
+    }
+}
+
+/// Upstream `restore_state`: reset to `head` and reapply the stashed local changes.
+pub(crate) fn restore_state(
+    session: &mut Session<'_, '_>,
+    head: &Oid,
+    stash: Option<&Oid>,
+) -> Result<()> {
+    reset_hard(session, head)?;
+    let Some(stash) = stash else { return Ok(()) };
+    let revision = stash.to_string().into_bytes();
+    let info = match stash::get_stash_info(
+        session.repository,
+        session.environment,
+        session.refs,
+        session.odb,
+        session.directory,
+        Some(&revision),
+    ) {
+        Ok(Some(info)) => info,
+        Ok(None) => return Ok(()),
+        Err(error @ Error::Unsupported(_)) => return Err(error),
+        Err(_) => return Ok(()),
+    };
+    let prefix = session.repository.prefix(session.directory).unwrap_or_default();
+    let index_path = session.index_path.clone();
+    let options = stash::apply::Options { index: true, quiet: true, ..Default::default() };
+    match stash::apply::apply_stash(
+        session.repository,
+        session.environment,
+        session.refs,
+        session.odb,
+        &index_path,
+        &prefix,
+        &info,
+        &options,
+    ) {
+        Ok(_) => {}
+        Err(error @ Error::Unsupported(_)) => return Err(error),
+        Err(_) => {}
+    }
+    Ok(())
 }

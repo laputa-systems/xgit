@@ -686,7 +686,6 @@ fn octopus(
     remotes: &[Remote],
 ) -> Result<StrategyResult> {
     if remotes.len() < 2 {
-        session.write_err(b"error: Not handling anything other than two heads merge.\n")?;
         return Ok(StrategyResult::Unhandled { ret: 2 });
     }
     let changed = index_changes(session, &head_tree)?;
@@ -828,7 +827,12 @@ pub(crate) fn run(
                 SubtreeMode::Disabled,
             )
         }
-        b"ours" => Ok(StrategyResult::Clean { tree: head_tree, conflicts: 0 }),
+        b"ours" => {
+            if !index_changes(session, &head_tree)?.is_empty() {
+                return Ok(StrategyResult::Unhandled { ret: 2 });
+            }
+            Ok(StrategyResult::Clean { tree: head_tree, conflicts: 0 })
+        }
         b"octopus" => octopus(session, common, head, head_tree, remotes),
         other => Err(Error::unsupported(format!(
             "merge strategy {}",
