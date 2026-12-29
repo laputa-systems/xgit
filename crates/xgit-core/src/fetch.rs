@@ -661,6 +661,7 @@ pub fn run(
             .clone()
             .or_else(|| selected.uploadpack.clone())
             .unwrap_or_else(|| b"git-upload-pack".to_vec());
+        let program = fetch_pack::local_upload_program(&program, &url)?;
         let output = &mut *out;
         let mut emit = |bytes: &[u8]| -> Result<()> {
             output.write_all(bytes).map_err(display::write_error)
@@ -899,13 +900,18 @@ fn prepare_transport(
     remote: &remote::Remote,
     args: &Args,
 ) -> Result<Transport> {
-    let base = transport_remote(remote)?;
+    let mut base = transport_remote(remote)?;
+    let program = args.upload_pack.clone().or_else(|| base.uploadpack.clone());
+    if let Some(program) = program {
+        let url = base.url.first().cloned().unwrap_or_default();
+        base.uploadpack = Some(fetch_pack::local_upload_program(&program, &url)?);
+    }
     let server_options = if args.server_options.is_empty() {
         None
     } else {
         Some(args.server_options.clone())
     };
-    let mut transport = Transport::get(environment, config, &base, args.upload_pack.as_deref(), server_options)?;
+    let mut transport = Transport::get(environment, config, &base, None, server_options)?;
     transport.set_family(args.family);
     Ok(transport)
 }

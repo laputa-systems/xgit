@@ -247,7 +247,8 @@ impl Link {
             }
             return Ok(Self::Tunnel(crate::transport::spawn_ext(environment, command, b"git-upload-pack")?));
         }
-        match connect::connect(environment, config, url, program, version, flags)? {
+        let program = super::local_upload_program(program, url)?;
+        match connect::connect(environment, config, url, &program, version, flags)? {
             Connection::Local(service) => Ok(Self::Local(Box::new(LocalLink::new(service)?))),
             Connection::Tunnel(tunnel) => Ok(Self::Tunnel(tunnel)),
         }
