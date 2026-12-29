@@ -366,6 +366,8 @@ pub struct PrettyCommit {
     pub notes_message: Option<Vec<u8>>,
     pub children: Vec<Oid>,
     pub parent_label: Option<Oid>,
+    /// Parents to diff against when parent rewriting would hide elided commits.
+    pub diff_parents: Option<Vec<Oid>>,
 }
 
 /// The reflog entry a commit is being shown through by `--walk-reflogs`.
@@ -398,6 +400,7 @@ impl PrettyCommit {
             notes_message: None,
             children: Vec::new(),
             parent_label: None,
+            diff_parents: None,
         })
     }
 
