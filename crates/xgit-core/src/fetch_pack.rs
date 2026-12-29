@@ -27,6 +27,38 @@ use crate::{Error, Result};
 pub use object_info::{fetch_object_info, ObjectInfoResults};
 pub(crate) use receive::{fetch_fsck_msg_types, fsck_objects as fetch_fsck_objects};
 
+/// Rewrites an upload-pack command that names Git to run this binary when it speaks to a
+/// local repository, as upstream runs a custom command through the shell.
+pub(crate) fn local_upload_program(program: &[u8], url: &[u8]) -> Result<Vec<u8>> {
+    if program == b"git-upload-pack" {
+        return Ok(program.to_vec());
+    }
+    let local = connect::parse_connect_url(url)
+        .is_ok_and(|parsed| matches!(parsed.scheme, crate::url::UrlScheme::Local | crate::url::UrlScheme::File));
+    if !local {
+        return Ok(program.to_vec());
+    }
+    let trimmed = program.iter().position(|byte| !byte.is_ascii_whitespace()).unwrap_or(program.len());
+    let rest = &program[trimmed..];
+    let end = rest.iter().position(|byte| byte.is_ascii_whitespace()).unwrap_or(rest.len());
+    let word = &rest[..end];
+    let base = word.rsplit(|&byte| byte == b'/').next().unwrap_or(word);
+    let subcommand: Option<&[u8]> = match base {
+        b"git" => None,
+        b"git-upload-pack" => Some(b" upload-pack"),
+        _ => return Ok(program.to_vec()),
+    };
+    let exe = std::env::current_exe()
+        .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
+    let mut command = b"exec ".to_vec();
+    crate::quote::shell_if_needed(exe.as_os_str().as_encoded_bytes(), &mut command);
+    if let Some(subcommand) = subcommand {
+        command.extend_from_slice(subcommand);
+    }
+    command.extend_from_slice(&rest[end..]);
+    Ok(command)
+}
+
 /// Records a git plumbing command that runs in this process as the child upstream starts:
 /// the `trace: run_command:` line when `GIT_TRACE` names a destination, and the trace2 child
 /// events of `git <arguments>`. Returns the child to report how it ended.

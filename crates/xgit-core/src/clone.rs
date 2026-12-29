@@ -396,6 +396,7 @@ pub fn run(
             ])));
         }
     };
+    options.upload_pack = crate::fetch_pack::local_upload_program(&options.upload_pack, &repo_url)?;
 
     if let Some(depth) = &options.depth
         && atoi(depth) < 1
