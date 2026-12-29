@@ -231,7 +231,7 @@ pub fn get_remote_heads<R: Read>(
                         }
                         continue;
                     }
-                    refs.push(Ref { name: name.to_vec(), oid });
+                    refs.push(Ref { name: name.to_vec(), oid, exact_oid: false });
                     continue;
                 }
                 let shown = match line.iter().position(|&byte| byte == 0) {
@@ -380,7 +380,7 @@ pub fn get_remote_refs_v2<R: Read + Write>(
                     );
                     continue;
                 }
-                refs.push(Ref { name: name.to_vec(), oid });
+                refs.push(Ref { name: name.to_vec(), oid, exact_oid: false });
                 for argument in &sections[2..] {
                     if let Some(target) = argument.strip_prefix(b"symref-target:")
                         && !refname::check_refname_format(target, RefNameOptions::default())
@@ -406,7 +406,7 @@ pub fn get_remote_refs_v2<R: Read + Write>(
                         }
                         let mut peeled_name = name.to_vec();
                         peeled_name.extend_from_slice(b"^{}");
-                        refs.push(Ref { name: peeled_name, oid: peeled_oid });
+                        refs.push(Ref { name: peeled_name, oid: peeled_oid, exact_oid: false });
                     }
                 }
             }
@@ -727,7 +727,7 @@ impl<'a> Client<'a> {
             }
             if !strict || tips.contains(&entry.oid) {
                 entry.status = MatchStatus::Matched;
-                newlist.push(Ref { name: entry.name.clone(), oid: entry.oid });
+                newlist.push(Ref { name: entry.name.clone(), oid: entry.oid, exact_oid: entry.exact_oid });
             } else {
                 entry.status = MatchStatus::UnadvertisedNotAllowed;
             }
@@ -1833,7 +1833,7 @@ impl Client<'_> {
             if !self.args.refetch && self.complete.contains(&reference.oid) {
                 continue;
             }
-            if use_ref_in_want {
+            if use_ref_in_want && !reference.exact_oid {
                 let mut line = b"want-ref ".to_vec();
                 line.extend_from_slice(&reference.name);
                 push_line(request, &line);
