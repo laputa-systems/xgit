@@ -289,6 +289,7 @@ fn read_tree_trivial(
     )
     .is_err()
     {
+        // A failed trivial attempt only declines the shortcut; the strategies follow.
         drop(lock);
         return Ok(false);
     }
@@ -304,6 +305,7 @@ fn suggest_conflicts(session: &mut Session<'_, '_>) -> Result<u8> {
     let cleanup = commit::cleanup_mode(session.options.cleanup_arg.as_deref(), true)?;
     let comment_line = session.comment_line.clone();
     let path = session.repository.git_dir.join("MERGE_MSG");
+    // A missing MERGE_MSG is an empty starting file, as upstream's append mode creates it.
     let existing = std::fs::read(&path).unwrap_or_default();
     let mut hint = Vec::new();
     if cleanup == CleanupMode::Scissors {
@@ -669,7 +671,9 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     if merge_was_ok && session.options.option_commit != 0 {
         let tree = clean_tree.unwrap_or(head_tree);
         let wt = wt_strategy.unwrap_or_default();
-        return merging::finish_automerge(session, head, head_subsumed, &remotes, tree, &wt);
+        let status = merging::finish_automerge(session, head, head_subsumed, &remotes, tree, &wt)?;
+        state::clear_saved_state(session);
+        return Ok(status);
     }
 
     let Some((_, best_index, best_name)) = best else {
@@ -683,6 +687,7 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
             session.write_err(&line)?;
         }
         state::apply_autostash_ref(session)?;
+        state::clear_saved_state(session);
         return Ok(2);
     };
     if best_index != last_index {
@@ -708,5 +713,6 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     if session.options.autostash {
         session.write_out(b"When finished, apply stashed changes with `git stash pop`\n")?;
     }
+    state::clear_saved_state(session);
     Ok(if merge_was_ok { 0 } else { 1 })
 }

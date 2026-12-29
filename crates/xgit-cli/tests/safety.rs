@@ -1973,3 +1973,230 @@ fn sigkill_push_to_local_remote_is_recoverable() {
     origin.fsck_clean();
     repo.fsck_clean();
 }
+
+fn dirty_conflict_merge_repo(world: &World, name: &str) -> Repo {
+    let repo = world.init(name);
+    repo.commit(&[("a.txt", "base\n"), ("b.txt", "base\n")], "base");
+    repo.ok(&["checkout", "-q", "-b", "feat"]);
+    repo.commit(&[("a.txt", "feat\n")], "feat");
+    repo.ok(&["checkout", "-q", "main"]);
+    repo.commit(&[("a.txt", "main\n")], "main");
+    repo.write("b.txt", "dirty\n");
+    repo
+}
+
+fn restore_failure_output(repo: &Repo, arguments: &[&str], fail: &str) -> Output {
+    repo.command(arguments)
+        .env("XGIT_MERGE_RESTORE_FAIL", fail)
+        .output()
+        .unwrap()
+}
+
+fn assert_restore_failure_reported(repo: &Repo, output: &Output, reason: &str) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "merge unexpectedly succeeded:\n{stdout}{stderr}");
+    assert!(output.status.code().is_some(), "merge died by signal {:?}: {stderr}", output.status.signal());
+    assert!(!stderr.contains("panicked at"), "merge panicked: {stderr}");
+    assert!(stderr.contains("could not restore local changes"), "missing failure report: {stderr}");
+    assert!(stderr.contains(reason), "missing reason {reason:?}: {stderr}");
+    assert!(stderr.contains("refs/merge-stash"), "missing stash ref hint: {stderr}");
+    assert!(
+        !stdout.contains("Trying merge strategy recursive..."),
+        "strategy loop continued after restoration failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!repo.git("MERGE_HEAD").exists(), "merge state written after a failed restoration");
+    assert_eq!(repo.read("a.txt"), "main\n", "worktree reset to the merge head");
+    assert_eq!(repo.read("b.txt"), "base\n", "worktree reset to the merge head");
+    assert_eq!(repo.status(), "", "index and worktree reset to the merge head");
+    let oid = repo.ok(&["rev-parse", "refs/merge-stash"]).trim().to_owned();
+    assert!(stderr.contains(&oid), "failure must name the stash oid {oid}: {stderr}");
+    assert_eq!(repo.ok(&["cat-file", "-t", &oid]).trim(), "commit");
+    assert!(repo.ok(&["cat-file", "-p", &oid]).contains("WIP on main"));
+    oid
+}
+
+#[test]
+fn merge_restore_between_strategies_restores_changes_and_drops_rescue_ref() {
+    let world = World::new("merge-restore-ok");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let output = repo.run(&["merge", "-s", "ort", "-s", "recursive", "feat"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("Rewinding the tree to pristine..."), "{stdout}");
+    assert!(stdout.contains("Trying merge strategy recursive..."), "{stdout}");
+    assert_eq!(repo.read("b.txt"), "dirty\n", "unstaged change restored between strategies");
+    assert!(repo.read("a.txt").contains("<<<<<<<"), "conflict left by the second strategy");
+    assert!(repo.git("MERGE_HEAD").exists());
+    assert!(
+        !repo.run(&["rev-parse", "--verify", "refs/merge-stash"]).status.success(),
+        "rescue ref is removed once the merge concludes"
+    );
+    repo.fsck_clean();
+}
+
+#[test]
+fn merge_restore_lookup_failure_is_explicit_and_recovers() {
+    let world = World::new("merge-restore-lookup");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let output = restore_failure_output(&repo, &["merge", "-s", "ort", "-s", "recursive", "feat"], "lookup");
+    let oid = assert_restore_failure_reported(&repo, &output, "injected stash lookup failure");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("The stash entry is kept in case you need it again"), "{stderr}");
+    repo.ok(&["stash", "apply", "--index", &oid]);
+    assert_eq!(repo.read("b.txt"), "dirty\n", "the kept stash reapplies the local changes");
+    repo.fsck_clean();
+}
+
+#[test]
+fn merge_restore_interrupted_after_reset_keeps_stash_readable() {
+    let world = World::new("merge-restore-interrupted");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let output = restore_failure_output(&repo, &["merge", "-s", "ort", "-s", "recursive", "feat"], "after-reset");
+    assert_restore_failure_reported(&repo, &output, "interrupted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("The stash entry is kept in case you need it again"), "{stderr}");
+}
+
+#[test]
+fn merge_restore_missing_stash_object_is_reported() {
+    let world = World::new("merge-restore-missing");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let output = restore_failure_output(&repo, &["merge", "-s", "ort", "-s", "recursive", "feat"], "remove-stash-object");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}{stderr}");
+    assert!(output.status.code().is_some(), "{stderr}");
+    assert!(stderr.contains("could not restore local changes"), "{stderr}");
+    assert!(stderr.contains("could not read the stash entry"), "{stderr}");
+    assert!(stderr.contains("is missing, so the local changes cannot be restored"), "{stderr}");
+    assert!(!stdout.contains("Trying merge strategy recursive..."), "{stdout}{stderr}");
+    assert!(!repo.git("MERGE_HEAD").exists());
+    assert_eq!(repo.read("a.txt"), "main\n");
+    assert_eq!(repo.read("b.txt"), "base\n");
+    assert_eq!(repo.status(), "");
+    let oid = fs::read_to_string(repo.git("refs/merge-stash")).unwrap().trim().to_owned();
+    assert!(stderr.contains(&oid), "{stderr}");
+    assert!(!repo.run(&["cat-file", "-t", &oid]).status.success(), "stash object was removed");
+}
+
+#[test]
+fn merge_restore_apply_failure_reports_and_keeps_stash() {
+    let world = World::new("merge-restore-apply-fail");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let output = restore_failure_output(&repo, &["merge", "-s", "ort", "-s", "recursive", "feat"], "lock-index");
+    let oid = assert_restore_failure_reported(&repo, &output, "could not apply the stash");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("index.lock") && stderr.contains("File exists"), "{stderr}");
+    assert!(repo.git("index.lock").exists(), "the seam created the index lock that made apply fail");
+    fs::remove_file(repo.git("index.lock")).unwrap();
+    repo.ok(&["stash", "apply", "--index", &oid]);
+    assert_eq!(repo.read("b.txt"), "dirty\n");
+    repo.fsck_clean();
+}
+
+#[test]
+fn merge_restore_conflicting_apply_is_reported_and_keeps_stash() {
+    let world = World::new("merge-restore-conflict");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let hold = world.root.join("restore-hold");
+    let hold_text = hold.to_str().unwrap().to_owned();
+    let child = repo
+        .command(&["merge", "-s", "ort", "-s", "recursive", "feat"])
+        .env("XGIT_MERGE_RESTORE_HOLD", &hold)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("merge restore hold", || PathBuf::from(format!("{hold_text}.waiting")).exists());
+    repo.write("b.txt", "concurrent\n");
+    repo.ok(&["add", "b.txt"]);
+    fs::write(format!("{hold_text}.release"), b"").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}{stderr}");
+    assert!(output.status.code().is_some(), "{stderr}");
+    assert!(stderr.contains("could not restore local changes"), "{stderr}");
+    assert!(stderr.contains("applying the stash resulted in conflicts"), "{stderr}");
+    assert!(stderr.contains("The stash entry is kept in case you need it again"), "{stderr}");
+    assert!(stderr.contains("refs/merge-stash"), "{stderr}");
+    assert!(!stdout.contains("Trying merge strategy recursive..."), "{stdout}{stderr}");
+    assert!(!repo.git("MERGE_HEAD").exists());
+    assert_eq!(repo.read("a.txt"), "main\n");
+    let status = repo.status();
+    assert!(status.contains("UU b.txt") || status.contains("AA b.txt"), "conflicted index:\n{status}");
+    assert!(repo.read("b.txt").contains("<<<<<<<"), "conflict markers in the worktree: {}", repo.read("b.txt"));
+    let oid = repo.ok(&["rev-parse", "refs/merge-stash"]).trim().to_owned();
+    assert!(stderr.contains(&oid), "{stderr}");
+    assert_eq!(repo.ok(&["cat-file", "-t", &oid]).trim(), "commit");
+    repo.fsck_clean();
+}
+
+#[test]
+fn merge_restore_interrupted_stash_survives_gc_and_recovers() {
+    let world = World::new("merge-restore-gc");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let output = restore_failure_output(&repo, &["merge", "-s", "ort", "-s", "recursive", "feat"], "after-reset");
+    let oid = assert_restore_failure_reported(&repo, &output, "interrupted");
+    repo.ok(&["gc", "--prune=now"]);
+    assert_eq!(repo.ok(&["rev-parse", "refs/merge-stash"]).trim(), oid, "rescue ref survives gc --prune=now");
+    assert_eq!(repo.ok(&["cat-file", "-t", &oid]).trim(), "commit", "stash commit survives gc --prune=now");
+    repo.ok(&["stash", "apply", "--index", &oid]);
+    assert_eq!(repo.read("b.txt"), "dirty\n");
+    repo.fsck_clean();
+}
+
+#[test]
+fn merge_restore_concurrent_gc_cannot_prune_stash() {
+    let world = World::new("merge-restore-concurrent-gc");
+    let repo = dirty_conflict_merge_repo(&world, "repo");
+    let hold = world.root.join("restore-hold");
+    let hold_text = hold.to_str().unwrap().to_owned();
+    let child = repo
+        .command(&["merge", "-s", "ort", "-s", "recursive", "feat"])
+        .env("XGIT_MERGE_RESTORE_HOLD", &hold)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("merge restore hold", || PathBuf::from(format!("{hold_text}.waiting")).exists());
+    let oid = repo.ok(&["rev-parse", "refs/merge-stash"]).trim().to_owned();
+    repo.ok(&["gc", "--prune=now"]);
+    assert_eq!(
+        repo.ok(&["cat-file", "-t", &oid]).trim(),
+        "commit",
+        "concurrent gc kept the stash reachable through refs/merge-stash"
+    );
+    fs::write(format!("{hold_text}.release"), b"").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("Trying merge strategy recursive..."), "{stdout}{stderr}");
+    assert_eq!(repo.read("b.txt"), "dirty\n", "restoration applied after concurrent gc");
+    assert!(repo.read("a.txt").contains("<<<<<<<"));
+    assert!(!repo.run(&["rev-parse", "--verify", "refs/merge-stash"]).status.success());
+    repo.fsck_clean();
+}
+
+#[test]
+fn merge_with_dirty_worktree_succeeds_and_clears_rescue_ref() {
+    let world = World::new("merge-dirty-ok");
+    let repo = world.init("repo");
+    repo.commit(&[("a.txt", "base\n"), ("b.txt", "base\n"), ("c.txt", "base\n")], "base");
+    repo.ok(&["checkout", "-q", "-b", "feat"]);
+    repo.commit(&[("a.txt", "feat\n")], "feat");
+    repo.ok(&["checkout", "-q", "main"]);
+    repo.commit(&[("c.txt", "main\n")], "main");
+    repo.write("b.txt", "dirty\n");
+    let output = repo.run(&["merge", "-m", "merge feat", "feat"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert_eq!(repo.read("b.txt"), "dirty\n", "unrelated local change survives a clean merge");
+    assert_eq!(repo.status(), " M b.txt\n");
+    assert!(!repo.run(&["rev-parse", "--verify", "refs/merge-stash"]).status.success());
+    repo.fsck_clean();
+}
