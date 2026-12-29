@@ -1594,7 +1594,8 @@ impl<'a> State<'a> {
             self.root_given = true;
             return Ok(true);
         }
-        // Upstream `revision.c` accepts `--always`; format-patch enables it for every commit.
+        // Upstream `setup_revisions` accepts `--always`; format-patch sets
+        // `always_show_header` for every commit regardless, so this is a no-op here.
         if arg == b"--always" {
             return Ok(true);
         }
