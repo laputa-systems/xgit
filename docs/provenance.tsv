@@ -823,5 +823,5 @@ crates/xgit-cli/src/commands/pull.rs	git	builtin/pull.c	GPL-2.0-only
 crates/xgit-core/src/pull.rs	git	builtin/pull.c merge.c commit.c remote.c	GPL-2.0-only
 crates/xgit-core/src/line_log.rs	git	line-log.c line-range.c	GPL-2.0-only
 crates/xgit-core/src/line_log.rs	grit-git	grit-lib/src/line_log.rs	GPL-2.0-only
-crates/xgit-core/src/transport/helper.rs	git	transport-helper.c transport.c GPL-2.0-only
-crates/xgit-core/src/transport/helper/push.rs	git	transport-helper.c GPL-2.0-only
+crates/xgit-core/src/transport/helper.rs	git	transport-helper.c transport.c	GPL-2.0-only
+crates/xgit-core/src/transport/helper/push.rs	git	transport-helper.c	GPL-2.0-only
