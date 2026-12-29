@@ -20,6 +20,7 @@ pub use state::{State, Whence};
 pub use submodule::parse_ignore as validate_ignore_submodules;
 pub use fsmonitor::valid_positions as fsmonitor_valid_positions;
 pub use tracking::{TrackingInfo, stat_tracking_info, format_tracking_info};
+pub(crate) use tracking::{format_tracking_info_with, TrackingContext};
 
 use std::collections::{BTreeMap, HashSet};
 
