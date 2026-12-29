@@ -747,12 +747,14 @@ pub struct BitmapRootWalk {
 }
 
 impl BitmapRootWalk {
+    /// Whether the haves bitmap covers `oid`, as upstream `bitmap_has_oid_in_uninteresting`.
     pub fn haves_contain(&self, oid: &Oid) -> bool {
         self.bitmap
             .object_position(oid)
             .is_some_and(|position| self.haves.get(position as usize))
     }
 
+    /// Reports the walk's counts to trace2 under the `bitmap` category.
     pub fn trace(&self, repository: &Repository) {
         let repository = Some(crate::trace2::RepositoryId::of(repository));
         for (key, value) in [
