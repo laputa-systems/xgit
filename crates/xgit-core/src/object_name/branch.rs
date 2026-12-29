@@ -12,7 +12,8 @@ const MAX_EXPANSIONS: usize = 20;
 
 /// What an expanded name may turn into. Upstream `enum interpret_branch_kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Allowed {
+pub enum BranchKind {
+    /// Any ref a tracking mark leads to.
     Any,
     /// Only a local branch, so `@` stays as it is.
     Local,
@@ -29,18 +30,65 @@ pub struct BranchRef {
 /// The branch that a command-line argument names. Outside a repository, without `refs`,
 /// nothing is expanded. Upstream `check_branch_ref`.
 pub fn branch_ref(refs: Option<&Refs>, name: &[u8]) -> Result<BranchRef> {
-    let expanded = match refs {
-        Some(refs) => interpret(refs, None, name, Allowed::Local, false)?,
-        None => None,
-    };
-    let short = match expanded {
-        Some(found) => [&found.name, &name[found.used..]].concat(),
+    branch_ref_inner(refs, None, name)
+}
+
+/// Upstream `check_branch_ref` with the repository a tracking mark needs to expand.
+///
+/// # Errors
+///
+/// Fails when the branch name has a tracking mark that cannot be resolved.
+pub fn branch_ref_with_repository(
+    refs: &Refs,
+    repository: &Repository,
+    name: &[u8],
+) -> Result<BranchRef> {
+    branch_ref_inner(Some(refs), Some(repository), name)
+}
+
+fn branch_ref_inner(
+    refs: Option<&Refs>,
+    repository: Option<&Repository>,
+    name: &[u8],
+) -> Result<BranchRef> {
+    let short = match refs {
+        Some(refs) => copy_branchname_inner(refs, repository, name, BranchKind::Local)?,
         None => name.to_vec(),
     };
     let is_valid = !name.starts_with(b"-") && short != b"HEAD";
     let name = [b"refs/heads/", &short[..]].concat();
     let is_valid = is_valid && check_refname_format(&name, RefNameOptions::default());
     Ok(BranchRef { name, is_valid })
+}
+
+/// The branch name with its first shorthand expanded. Upstream `copy_branchname`.
+///
+/// # Errors
+///
+/// Fails when the branch name has a tracking mark that cannot be resolved.
+pub fn copy_branchname(
+    refs: &Refs,
+    repository: &Repository,
+    name: &[u8],
+    kind: BranchKind,
+) -> Result<Vec<u8>> {
+    copy_branchname_inner(refs, Some(repository), name, kind)
+}
+
+fn copy_branchname_inner(
+    refs: &Refs,
+    repository: Option<&Repository>,
+    name: &[u8],
+    kind: BranchKind,
+) -> Result<Vec<u8>> {
+    match interpret(refs, repository, name, kind, false)? {
+        Some(found) => {
+            let mut expanded = found.name;
+            expanded.extend_from_slice(&name[found.used..]);
+            Ok(expanded)
+        }
+        None => Ok(name.to_vec()),
+    }
 }
 
 /// The `@{upstream}` or `@{push}` mark at the start of `text`, in any case or short form.
@@ -71,7 +119,7 @@ pub(super) fn interpret(
     refs: &Refs,
     repository: Option<&Repository>,
     name: &[u8],
-    allowed: Allowed,
+    allowed: BranchKind,
     nonfatal: bool,
 ) -> Result<Option<Interpreted>> {
     interpret_at(refs, repository, name, allowed, nonfatal, 0)
@@ -81,7 +129,7 @@ fn interpret_at(
     refs: &Refs,
     repository: Option<&Repository>,
     name: &[u8],
-    allowed: Allowed,
+    allowed: BranchKind,
     nonfatal: bool,
     depth: usize,
 ) -> Result<Option<Interpreted>> {
@@ -93,7 +141,7 @@ fn interpret_at(
             return reinterpret(refs, repository, name, found, allowed, nonfatal, depth).map(Some);
         }
     }
-    let is_head = allowed == Allowed::Any && match name {
+    let is_head = allowed == BranchKind::Any && match name {
         [b'@'] => true,
         [b'@', b'@', rest @ ..] => rest.starts_with(b"{"),
         _ => false,
@@ -121,8 +169,8 @@ fn interpret_at(
             Err(error) => return Err(error),
         };
         let is_allowed = match allowed {
-            Allowed::Any => true,
-            Allowed::Local => value.starts_with(b"refs/heads/"),
+            BranchKind::Any => true,
+            BranchKind::Local => value.starts_with(b"refs/heads/"),
         };
         if !is_allowed {
             continue;
@@ -140,7 +188,7 @@ fn reinterpret(
     repository: Option<&Repository>,
     name: &[u8],
     first: Interpreted,
-    allowed: Allowed,
+    allowed: BranchKind,
     nonfatal: bool,
     depth: usize,
 ) -> Result<Interpreted> {

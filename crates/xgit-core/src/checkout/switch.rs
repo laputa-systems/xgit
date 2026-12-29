@@ -33,7 +33,7 @@ fn short_branch(full: &[u8]) -> &[u8] {
 
 /// Upstream `validate_branchname`. Returns whether the branch exists.
 pub fn validate_branchname(session: &mut Session<'_, '_>, name: &[u8]) -> Result<bool> {
-    let checked = object_name::branch_ref(Some(session.refs), name)?;
+    let checked = object_name::branch_ref_with_repository(session.refs, session.repository, name)?;
     if !checked.is_valid {
         let mut text = b"fatal: '".to_vec();
         text.extend_from_slice(name);
@@ -52,7 +52,7 @@ pub fn validate_new_branchname(session: &mut Session<'_, '_>, name: &[u8], force
         return Ok(false);
     }
     if !force {
-        let checked = object_name::branch_ref(Some(session.refs), name)?;
+        let checked = object_name::branch_ref_with_repository(session.refs, session.repository, name)?;
         let short = short_branch(&checked.name).to_vec();
         return Err(Error::Fatal(message([
             &"a branch named '" as _,
@@ -159,7 +159,7 @@ pub fn setup_branch_path(session: &mut Session<'_, '_>, info: &mut BranchInfo) -
     } else if let Ok(Some(oid)) = session.resolve_committish(&name) {
         info.oid = Some(oid);
     }
-    let checked = object_name::branch_ref(Some(session.refs), &name)?;
+    let checked = object_name::branch_ref_with_repository(session.refs, session.repository, &name)?;
     let expanded = short_branch(&checked.name).to_vec();
     if expanded != name {
         info.name = Some(expanded);

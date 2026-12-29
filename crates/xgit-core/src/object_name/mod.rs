@@ -27,7 +27,7 @@ use crate::tree::{self, Mode, Outcome};
 use crate::{Error, Result};
 
 #[doc(inline)]
-pub use branch::{BranchRef, branch_ref};
+pub use branch::{BranchKind, BranchRef, branch_ref, branch_ref_with_repository, copy_branchname};
 
 /// What kind of object the caller expects, used only to choose between ids that share a
 /// prefix.
