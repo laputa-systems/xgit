@@ -1,6 +1,5 @@
 //! Git operations behind `git am`: applying patches, index and tree state, commits and refs.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt as _;
@@ -12,7 +11,7 @@ use crate::commit_object::{self, Commit, Headers};
 use crate::environment::Environment;
 use crate::ident::{self, IdentSettings};
 use crate::index::{
-    self, AddOptions, Entry, FullIndex, Index, Settings as IndexSettings, Stage, Worktree, WritePolicy,
+    self, FullIndex, Index, Settings as IndexSettings, Worktree, WritePolicy,
 };
 use crate::loose;
 use crate::merge_ort::{self, DirectoryRenames, MergeOutput, Options as MergeOptions};
@@ -23,7 +22,6 @@ use crate::refs::{
     LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext,
 };
 use crate::repository::Repository;
-use crate::tree::{self, Mode};
 use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
 use crate::{Error, Result};
 
@@ -163,64 +161,7 @@ impl<'a> Git<'a> {
     }
 
     pub fn index_changes(&self, index: &Index, head_tree: &Oid) -> Result<Vec<Vec<u8>>> {
-        let mut tree_entries: BTreeMap<Vec<u8>, (Mode, Oid)> = BTreeMap::new();
-        let mut path = Vec::new();
-        self.collect_tree(head_tree, &mut path, &mut tree_entries)?;
-        let mut index_entries: BTreeMap<Vec<u8>, (Mode, Oid)> = BTreeMap::new();
-        let mut unmerged: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for entry in index.entries() {
-            if entry.stage != Stage::Merged {
-                if unmerged.insert(entry.path.clone()) {
-                    index_entries.remove(&entry.path);
-                }
-                continue;
-            }
-            if unmerged.contains(&entry.path) {
-                continue;
-            }
-            index_entries.insert(entry.path.clone(), (Mode::from_bits(entry.mode.bits()), entry.oid));
-        }
-        let mut changed: Vec<Vec<u8>> = Vec::new();
-        let keys: BTreeSet<&Vec<u8>> = tree_entries.keys().chain(index_entries.keys()).collect();
-        for key in keys {
-            if tree_entries.get(key) != index_entries.get(key) {
-                changed.push(key.clone());
-            }
-        }
-        for path in &unmerged {
-            if !changed.contains(path) {
-                changed.push(path.clone());
-            }
-        }
-        changed.sort();
-        Ok(changed)
-    }
-
-    fn collect_tree(
-        &self,
-        oid: &Oid,
-        base: &mut Vec<u8>,
-        out: &mut BTreeMap<Vec<u8>, (Mode, Oid)>,
-    ) -> Result<()> {
-        let Some(object) = self.odb.read(oid)? else {
-            return Err(Error::fatal(format!("unable to read tree ({oid})")));
-        };
-        if object.kind != ObjectKind::Tree {
-            return Err(Error::fatal(format!("object {oid} is not a tree")));
-        }
-        for entry in tree::entries(&object.data, oid.kind()) {
-            let entry = entry?;
-            let base_len = base.len();
-            base.extend_from_slice(entry.name);
-            if entry.mode == Mode::DIRECTORY {
-                base.push(b'/');
-                self.collect_tree(&entry.oid, base, out)?;
-            } else {
-                out.insert(base.clone(), (entry.mode, entry.oid));
-            }
-            base.truncate(base_len);
-        }
-        Ok(())
+        crate::diff_lib::index_changes_from_tree(self.odb, index, head_tree, false)
     }
 
     pub fn write_tree(&self, index: &mut Index) -> Result<Oid> {
@@ -389,26 +330,13 @@ impl<'a> Git<'a> {
             &options,
             &settings,
         )?;
-        let mut at = 0usize;
-        while at < output.conflicted_files.len() {
-            let path = output.conflicted_files[at].path.clone();
-            let mut end = at;
-            while end < output.conflicted_files.len() && output.conflicted_files[end].path == path {
-                end += 1;
-            }
-            index.remove(&path)?;
-            for conflict in &output.conflicted_files[at..end] {
-                let stage = match conflict.stage {
-                    1 => Stage::Base,
-                    2 => Stage::Ours,
-                    3 => Stage::Theirs,
-                    _ => continue,
-                };
-                let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
-                index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
-            }
-            at = end;
-        }
+        crate::merge_ort::record_conflicted_index_entries(
+            self.repository,
+            self.environment,
+            self.odb,
+            &mut index,
+            &output.conflicted_files,
+        )?;
         if index.is_changed() {
             let worktree = Worktree::open(self.repository, self.environment, self.odb)?;
             index.write(lock, &policy, &worktree, self.odb.notices(), || {

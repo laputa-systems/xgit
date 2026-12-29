@@ -70,6 +70,18 @@ impl<'a> State<'a> {
         Settings::from_config(self.config)
     }
 
+    fn index_entry(&mut self, path: &[u8]) -> Result<Option<Entry>> {
+        let repository = self.repository;
+        let odb = self.odb;
+        let environment = self.environment;
+        let icase = self.config.flag("core.ignorecase")?.unwrap_or(false);
+        let Some(index) = self.index.as_mut() else { return Ok(None) };
+        if let (Some(repository), Some(odb)) = (repository, odb) {
+            index.expand_to_path(repository, environment, odb, path, icase)?;
+        }
+        Ok(index.stages(path)?.first().cloned())
+    }
+
     fn has_symlink_leading_path(&self, path: &[u8]) -> bool {
         for at in 1..path.len() {
             if path[at] == b'/' {
@@ -361,10 +373,7 @@ impl<'a> State<'a> {
             }
         }
         if self.check_index && previous.is_none() {
-            let found = self
-                .index
-                .as_ref()
-                .and_then(|index| index.stages(&old_name).ok().and_then(|stages| stages.first().cloned()));
+            let found = self.index_entry(&old_name)?;
             let Some(entry) = found else {
                 if patch.is_new < 0 {
                     patch.is_new = 1;
@@ -638,10 +647,7 @@ impl<'a> State<'a> {
 
     fn load_current(&mut self, patch: &mut Patch) -> Result<Option<Image>> {
         let Some(name) = patch.new_name.clone() else { return Ok(None) };
-        let entry = self
-            .index
-            .as_ref()
-            .and_then(|index| index.stages(&name).ok().and_then(|stages| stages.first().cloned()));
+        let entry = self.index_entry(&name)?;
         let Some(entry) = entry else {
             let msg = super::concat(&[&name, b": does not exist in index"]);
             self.error(&msg);
@@ -844,10 +850,7 @@ impl<'a> State<'a> {
         const EXISTS_IN_WORKTREE: i32 = 2;
         const EXISTS_IN_INDEX_AS_ITA: i32 = 3;
         if self.check_index && (!ok_if_exists || !self.cached) {
-            let entry = self
-                .index
-                .as_ref()
-                .and_then(|index| index.stages(new_name).ok().and_then(|stages| stages.first().cloned()));
+            let entry = self.index_entry(new_name)?;
             if let Some(entry) = entry {
                 if !ok_if_exists && !entry.intent_to_add {
                     return Ok(EXISTS_IN_INDEX);
@@ -1642,10 +1645,7 @@ impl<'a> State<'a> {
         if self.read_apply_cache()?.is_err() {
             return Ok(None);
         }
-        Ok(self
-            .index
-            .as_ref()
-            .and_then(|index| index.stages(path).ok().and_then(|stages| stages.first().map(|entry| entry.oid))))
+        Ok(self.index_entry(path)?.map(|entry| entry.oid))
     }
 
     pub(crate) fn build_fake_ancestor(&mut self, list: &[Patch]) -> Result<i32> {

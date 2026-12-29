@@ -852,6 +852,7 @@ impl<'a> Unpacker<'a> {
     }
 
     fn transfer(&mut self, index: &mut Index) -> Result<()> {
+        index.set_sparsity(crate::index::sparse::Sparsity::Expanded);
         let mut paths: Vec<Vec<u8>> = Vec::new();
         for entry in index.entries() {
             if paths.last().map(Vec::as_slice) != Some(entry.path.as_slice()) {
@@ -868,6 +869,9 @@ impl<'a> Unpacker<'a> {
             index.add(pending.entry.clone(), AddOptions { add: true, replace: true }, self.settings)?;
         }
         index.clear_resolve_undo();
+        if index.entries().iter().any(|entry| entry.mode.is_directory()) {
+            index.set_sparsity(crate::index::sparse::Sparsity::Collapsed);
+        }
         Ok(())
     }
 

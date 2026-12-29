@@ -10,8 +10,10 @@ use std::path::Path;
 
 use crate::attributes::{Attributes, Sources, Value as AttrValue};
 use crate::environment::Environment;
+use crate::index::Index;
 use crate::number::leading_decimal;
 use crate::path::prefix_path_gently;
+use crate::sparse::PatternList;
 use crate::tree::Mode;
 use crate::wildmatch::{self, Flags as WildFlags};
 use crate::{Error, Result};
@@ -419,6 +421,61 @@ impl Pathspec {
     ) -> Result<Match> {
         let flags = DO_MATCH_LEADING_PATHSPEC | if is_dir { DO_MATCH_DIRECTORY } else { 0 };
         self.match_with_flags(name, prefix, seen, flags, AttrScope::Checked(attrs))
+    }
+
+    /// Upstream `pathspec_needs_expanded_index`: whether a pathspec needs expanded entries.
+    pub fn needs_expanded_index(
+        &self,
+        index: &Index,
+        patterns: Option<&PatternList>,
+    ) -> bool {
+        if !index.is_sparse() {
+            return false;
+        }
+        let Some(patterns) = patterns else { return false };
+        if self.magic != Magic::NONE {
+            return true;
+        }
+        let mut skip_seen: Option<Vec<Match>> = None;
+        for (i, item) in self.items.iter().enumerate() {
+            let nowildcard = item.nowildcard_len.min(item.pattern.len());
+            if nowildcard < item.pattern.len() {
+                let only_wildcards = item.pattern[nowildcard..].iter().all(|&byte| byte == b'*');
+                if only_wildcards && patterns.path_in_cone_mode_sparse_checkout(&item.pattern) {
+                    continue;
+                }
+                for entry in index.entries() {
+                    if !entry.mode.is_directory() {
+                        continue;
+                    }
+                    let name = entry.path.as_slice();
+                    if nowildcard > name.len() && item.pattern.starts_with(name) {
+                        return true;
+                    }
+                    if nowildcard <= name.len()
+                        && item.pattern[..nowildcard] == name[..nowildcard]
+                        && !wildmatch::matches(&item.pattern, name, WildFlags::default())
+                    {
+                        return true;
+                    }
+                }
+            } else if !patterns.path_in_cone_mode_sparse_checkout(&item.pattern) {
+                let seen = skip_seen.get_or_insert_with(|| {
+                    let mut seen = vec![Match::NONE; self.items.len()];
+                    for entry in index.entries() {
+                        if entry.skip_worktree || !patterns.path_in_sparse_checkout(&entry.path) {
+                            let is_dir = entry.mode == Mode::DIRECTORY || entry.mode == Mode::GITLINK;
+                            self.match_pathspec(&entry.path, 0, Some(&mut seen), is_dir);
+                        }
+                    }
+                    seen
+                });
+                if i < seen.len() && !seen[i].is_matched() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Upstream `common_prefix`: the longest leading path shared by all non-excluded items.
