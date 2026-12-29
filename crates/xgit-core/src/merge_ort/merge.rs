@@ -19,8 +19,7 @@ use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::tree::{self, Mode};
-use crate::xdiff;
-use crate::xmerge::{self, Favor as XFavor, Level, MergeParams};
+use crate::xmerge::{self, Favor as XFavor};
 use crate::{Error, Result};
 
 use super::{
@@ -104,12 +103,14 @@ fn basename_offset_for(dir: &[u8]) -> usize {
 
 struct MergeState<'a> {
     odb: &'a Odb,
+    environment: &'a Environment,
     writer: &'a loose::Writer<'a>,
     attributes: &'a Attributes,
     repository: &'a Repository,
     settings: &'a Settings,
     hash: HashKind,
     call_depth: usize,
+    failed: bool,
     branch1: Vec<u8>,
     branch2: Vec<u8>,
     ancestor: Vec<u8>,
@@ -128,6 +129,7 @@ struct MergeState<'a> {
 
 pub(crate) struct CoreOutcome {
     pub clean: bool,
+    pub failed: bool,
     pub tree: Option<Oid>,
     pub conflicted_files: Vec<ConflictFile>,
     pub messages: Vec<Message>,
@@ -135,6 +137,7 @@ pub(crate) struct CoreOutcome {
 
 pub(crate) struct Runner<'a> {
     odb: &'a Odb,
+    environment: &'a Environment,
     writer: &'a loose::Writer<'a>,
     attributes: &'a Attributes,
     settings: Settings,
@@ -144,12 +147,13 @@ pub(crate) struct Runner<'a> {
 impl<'a> Runner<'a> {
     pub fn new(
         odb: &'a Odb,
+        environment: &'a Environment,
         writer: &'a loose::Writer<'a>,
         attributes: &'a Attributes,
         settings: Settings,
         repository: &'a Repository,
     ) -> Self {
-        Self { odb, writer, attributes, settings, repository }
+        Self { odb, environment, writer, attributes, settings, repository }
     }
 }
 
@@ -296,12 +300,14 @@ impl<'a> MergeState<'a> {
         let _ = abs;
         Self {
             odb: runner.odb,
+            environment: runner.environment,
             writer: runner.writer,
             attributes: runner.attributes,
             repository: runner.repository,
             settings: &runner.settings,
             hash: runner.odb.hash(),
             call_depth,
+            failed: false,
             branch1,
             branch2,
             ancestor,
@@ -320,15 +326,29 @@ impl<'a> MergeState<'a> {
     }
 
     fn path_msg(&mut self, kind: &'static str, paths: &[&[u8]], text: Vec<u8>) {
+        self.push_path_msg(false, kind, paths, text);
+    }
+
+    fn path_msg_error(&mut self, kind: &'static str, paths: &[&[u8]], text: Vec<u8>) {
+        self.push_path_msg(true, kind, paths, text);
+    }
+
+    fn push_path_msg(&mut self, error: bool, kind: &'static str, paths: &[&[u8]], mut text: Vec<u8>) {
         if self.call_depth > 0 && self.settings.verbosity < 5 {
             return;
+        }
+        if self.call_depth > 0 {
+            let mut prefixed = b"  From inner merge:".to_vec();
+            prefixed.extend(std::iter::repeat_n(b' ', self.call_depth * 2));
+            prefixed.extend_from_slice(&text);
+            text = prefixed;
         }
         let Some(primary) = paths.first() else { return };
         let mut all_paths: Vec<Vec<u8>> = Vec::with_capacity(paths.len());
         for path in paths {
             all_paths.push(path.to_vec());
         }
-        let message = Message { paths: all_paths, kind, text };
+        let message = Message { paths: all_paths, kind, text, error };
         self.conflicts.entry(primary.to_vec()).or_default().push(message);
     }
 
@@ -1006,17 +1026,18 @@ impl<'a> MergeState<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MergeDriver {
-    Text,
-    Binary,
-    Union,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MergeStatus {
     Ok,
     Conflict,
     BinaryConflict,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentResult {
+    Clean,
+    Conflict,
+    Failed,
 }
 
 fn parse_marker_size(bytes: &[u8]) -> Option<i64> {
@@ -1043,7 +1064,7 @@ fn parse_marker_size(bytes: &[u8]) -> Option<i64> {
 }
 
 impl<'a> MergeState<'a> {
-    fn merge_driver_and_marker(&self, path: &[u8]) -> Result<(MergeDriver, usize)> {
+    fn merge_driver_and_marker(&self, path: &[u8]) -> Result<(Option<AttrValue>, usize)> {
         let sources = Sources {
             repository: Some(self.repository),
             odb: Some(self.odb),
@@ -1053,25 +1074,7 @@ impl<'a> MergeState<'a> {
         for warning in warnings {
             self.odb.notices().warning(warning);
         }
-        let driver = match values.get(b"merge".as_slice()) {
-            None | Some(AttrValue::True) | Some(AttrValue::Unset) => MergeDriver::Text,
-            Some(AttrValue::False) => MergeDriver::Binary,
-            Some(AttrValue::Value(name)) => match name.as_slice() {
-                b"text" => MergeDriver::Text,
-                b"binary" => MergeDriver::Binary,
-                b"union" => MergeDriver::Union,
-                _ => {
-                    let key = format!("merge.{}.driver", String::from_utf8_lossy(name));
-                    if self.repository.config.get(&key).is_some() {
-                        return Err(Error::unsupported(format!(
-                            "merge driver '{}'",
-                            String::from_utf8_lossy(name)
-                        )));
-                    }
-                    MergeDriver::Text
-                }
-            },
-        };
+        let merge_attr = values.get(b"merge".as_slice()).cloned();
         let mut marker_size = xmerge::DEFAULT_CONFLICT_MARKER_SIZE;
         if let Some(AttrValue::Value(value)) = values.get(b"conflict-marker-size".as_slice()) {
             match parse_marker_size(value) {
@@ -1087,7 +1090,7 @@ impl<'a> MergeState<'a> {
                 }
             }
         }
-        Ok((driver, marker_size))
+        Ok((merge_attr, marker_size))
     }
 
     fn read_blob_for_merge(&self, oid: Oid) -> Result<Vec<u8>> {
@@ -1112,7 +1115,7 @@ impl<'a> MergeState<'a> {
         pathnames: &[Vec<u8>; 3],
         extra_marker_size: usize,
     ) -> Result<(MergeStatus, Vec<u8>)> {
-        let (driver, marker_size) = self.merge_driver_and_marker(path)?;
+        let (merge_attr, marker_size) = self.merge_driver_and_marker(path)?;
         let base = match base_oid {
             Some(oid) => self.read_blob_for_merge(oid)?,
             None => Vec::new(),
@@ -1129,15 +1132,7 @@ impl<'a> MergeState<'a> {
                 join_label(&self.branch2, &pathnames[2]),
             )
         };
-        let binary = base.len() > xmerge::MAX_XDIFF_SIZE
-            || ours.len() > xmerge::MAX_XDIFF_SIZE
-            || theirs.len() > xmerge::MAX_XDIFF_SIZE
-            || xdiff::is_binary(&base)
-            || xdiff::is_binary(&ours)
-            || xdiff::is_binary(&theirs);
-        let variant = if driver == MergeDriver::Union {
-            XFavor::Union
-        } else if self.call_depth > 0 {
+        let variant = if self.call_depth > 0 {
             XFavor::None
         } else {
             match self.settings.favor {
@@ -1146,48 +1141,53 @@ impl<'a> MergeState<'a> {
                 Favor::None => XFavor::None,
             }
         };
-        if driver == MergeDriver::Binary || binary {
-            let virtual_ancestor = self.call_depth > 0;
-            let (status, data) = if virtual_ancestor {
-                (MergeStatus::Ok, base)
-            } else {
-                match variant {
-                    XFavor::Ours => (MergeStatus::Ok, ours),
-                    XFavor::Theirs => (MergeStatus::Ok, theirs),
-                    _ => (MergeStatus::BinaryConflict, ours),
-                }
-            };
-            if status == MergeStatus::BinaryConflict {
-                let text = message([
-                    &"warning: Cannot merge binary files: " as _,
-                    &path as _,
-                    &" (" as _,
-                    &name1 as _,
-                    &" vs. " as _,
-                    &name2 as _,
-                    &")" as _,
-                ]);
-                self.path_msg("CONFLICT (binary)", &[path], text);
-            }
-            return Ok((status, data));
-        }
-        let params = MergeParams {
-            flags: self.settings.xdl_flags,
-            level: Level::Zealous,
-            style: self.settings.conflict_style,
+        let request = crate::xmerge::driver::Request {
+            path,
+            ancestor: &base,
+            ours: &ours,
+            theirs: &theirs,
+            ancestor_label: Some(&base_label),
+            our_label: &name1,
+            their_label: &name2,
+            virtual_ancestor: self.call_depth > 0,
             favor: variant,
-            marker_size: marker_size + extra_marker_size,
-            ancestor: &base_label,
-            file1: &name1,
-            file2: &name2,
+            xdl_flags: self.settings.xdl_flags,
+            style: self.settings.conflict_style,
+            marker_size,
+            extra_marker_size,
         };
-        let merged = xmerge::merge(&base, &ours, &theirs, &params);
-        let status = if merged.conflicts > 0 {
-            MergeStatus::Conflict
-        } else {
-            MergeStatus::Ok
+        let mut error_sink = Vec::new();
+        let (ret, data) = crate::xmerge::driver::merge(
+            self.environment,
+            &self.repository.config,
+            self.odb.notices(),
+            merge_attr.as_ref(),
+            &request,
+            &mut error_sink,
+        )?;
+        if !error_sink.is_empty() {
+            let text = error_sink.strip_suffix(b"\n").unwrap_or(&error_sink);
+            self.odb.notices().push(crate::odb::Notice::Plain(text.to_vec()));
+        }
+        let status = match ret {
+            crate::xmerge::driver::LL_MERGE_ERROR => MergeStatus::Failed,
+            crate::xmerge::driver::LL_MERGE_BINARY_CONFLICT => MergeStatus::BinaryConflict,
+            crate::xmerge::driver::LL_MERGE_CONFLICT => MergeStatus::Conflict,
+            _ => MergeStatus::Ok,
         };
-        Ok((status, merged.data))
+        if status == MergeStatus::BinaryConflict {
+            let text = message([
+                &"warning: Cannot merge binary files: " as _,
+                &path as _,
+                &" (" as _,
+                &name1 as _,
+                &" vs. " as _,
+                &name2 as _,
+                &")" as _,
+            ]);
+            self.path_msg("CONFLICT (binary)", &[path], text);
+        }
+        Ok((status, data))
     }
 
     fn handle_content_merge(
@@ -1200,7 +1200,7 @@ impl<'a> MergeState<'a> {
         extra_marker_size: usize,
         record_object: bool,
         result: &mut Version,
-    ) -> Result<bool> {
+    ) -> Result<ContentResult> {
         let mut clean = true;
         if a.mode == b.mode || a.mode == o.mode {
             result.mode = b.mode;
@@ -1217,6 +1217,19 @@ impl<'a> MergeState<'a> {
             let base_oid = if two_way { None } else { Some(o.oid) };
             let (status, data) =
                 self.merge_3way(path, base_oid, a.oid, b.oid, pathnames, extra_marker_size)?;
+            if status == MergeStatus::Failed {
+                let text = message([
+                    &"error: failed to execute internal merge for " as _,
+                    &path as _,
+                ]);
+                self.path_msg_error(
+                    "ERROR (three-way content merge failed)",
+                    &[&pathnames[0], &pathnames[1], &pathnames[2]],
+                    text,
+                );
+                self.failed = true;
+                return Ok(ContentResult::Failed);
+            }
             if record_object {
                 let failure = || Error::fatal("failure to merge");
                 let oid = self.writer.write(ObjectKind::Blob, &data, failure)?;
@@ -1248,7 +1261,7 @@ impl<'a> MergeState<'a> {
         } else {
             return Err(Error::unsupported("merging unknown object type"));
         }
-        Ok(clean)
+        Ok(if clean { ContentResult::Clean } else { ContentResult::Conflict })
     }
 }
 
@@ -1307,7 +1320,7 @@ impl<'a> MergeState<'a> {
                 }
                 let record_object = true;
                 let mut merged = Version::absent(self.hash);
-                let clean = self.handle_content_merge(
+                let clean = match self.handle_content_merge(
                     &oldpath,
                     &base.stages[0],
                     &side1.stages[1],
@@ -1316,7 +1329,11 @@ impl<'a> MergeState<'a> {
                     1 + 2 * self.call_depth,
                     record_object,
                     &mut merged,
-                )?;
+                )? {
+                    ContentResult::Clean => true,
+                    ContentResult::Conflict => false,
+                    ContentResult::Failed => return Ok(false),
+                };
                 clean_merge = clean;
                 let mut was_binary_blob = false;
                 if !clean
@@ -1396,7 +1413,7 @@ impl<'a> MergeState<'a> {
                 let side1 = conflict_clone(&self.paths, &pathnames[1])?;
                 let side2 = conflict_clone(&self.paths, &pathnames[2])?;
                 let mut merged = Version::absent(self.hash);
-                let clean = self.handle_content_merge(
+                let clean = match self.handle_content_merge(
                     &pair.one.path,
                     &base.stages[0],
                     &side1.stages[1],
@@ -1405,7 +1422,11 @@ impl<'a> MergeState<'a> {
                     1 + 2 * self.call_depth,
                     true,
                     &mut merged,
-                )?;
+                )? {
+                    ContentResult::Clean => true,
+                    ContentResult::Conflict => false,
+                    ContentResult::Failed => return Ok(false),
+                };
                 newinfo.stages[target_index] = merged;
                 if !clean {
                     let text = message([
@@ -1603,14 +1624,14 @@ impl<'a> MergeState<'a> {
         mut path: Vec<u8>,
         mut ci: PathInfo,
         meta: &mut DirMetadata,
-    ) -> Result<(Vec<u8>, bool)> {
+    ) -> Result<Option<(Vec<u8>, bool)>> {
         let mut df_file_index = 0usize;
         let hash = self.hash;
         if ci.dirmask != 0 {
             self.record_entry_for_tree(meta, &path, &ci.merged);
             if ci.filemask == 0 {
                 self.paths.insert(path.clone(), ci);
-                return Ok((path, true));
+                return Ok(Some((path, true)));
             }
         }
         if ci.df_conflict && ci.merged.result.mode == 0 {
@@ -1628,7 +1649,7 @@ impl<'a> MergeState<'a> {
             if ci.filemask == 1 {
                 ci.filemask = 0;
                 self.paths.insert(path.clone(), ci);
-                return Ok((path, true));
+                return Ok(Some((path, true)));
             }
             let old_path = path.clone();
             let mut new_ci = ci.clone();
@@ -1770,7 +1791,7 @@ impl<'a> MergeState<'a> {
         } else if ci.filemask >= 6 {
             let record_object = !self.settings.mergeability_only || self.call_depth > 0;
             let mut merged_file = Version::absent(hash);
-            let clean_merge = self.handle_content_merge(
+            let clean_merge = match self.handle_content_merge(
                 &path,
                 &ci.stages[0],
                 &ci.stages[1],
@@ -1779,7 +1800,11 @@ impl<'a> MergeState<'a> {
                 self.call_depth * 2,
                 record_object,
                 &mut merged_file,
-            )?;
+            )? {
+                ContentResult::Clean => true,
+                ContentResult::Conflict => false,
+                ContentResult::Failed => return Ok(None),
+            };
             ci.merged.clean = clean_merge && !ci.df_conflict && !ci.path_conflict;
             ci.merged.result = merged_file;
             ci.merged.is_null = merged_file.mode == 0;
@@ -1841,7 +1866,7 @@ impl<'a> MergeState<'a> {
         self.record_entry_for_tree(meta, &path, &ci.merged);
         let clean = ci.merged.clean;
         self.paths.insert(path.clone(), ci);
-        Ok((path, clean))
+        Ok(Some((path, clean)))
     }
 }
 
@@ -1863,7 +1888,9 @@ impl<'a> MergeState<'a> {
                 self.record_entry_for_tree(&mut meta, &path, &entry.merged);
                 self.paths.insert(path, entry);
             } else {
-                let (_final_path, clean) = self.process_entry(path, entry, &mut meta)?;
+                let Some((_final_path, clean)) = self.process_entry(path, entry, &mut meta)? else {
+                    return Ok(None);
+                };
                 if !clean && self.settings.mergeability_only && self.call_depth == 0 {
                     return Ok(None);
                 }
@@ -1944,13 +1971,14 @@ impl<'a> Runner<'a> {
         }
         let renames = crate::trace2::Region::new("merge", "renames", repo_id);
         crate::trace2::region_enter(&renames);
-        let mut clean = state.detect_and_process_renames()?;
+        let mut clean = if state.failed { false } else { state.detect_and_process_renames()? };
         crate::trace2::region_leave(&renames);
         let process = crate::trace2::Region::new("merge", "process_entries", repo_id);
         crate::trace2::region_enter(&process);
-        let tree = state.process_entries()?;
+        let tree = if state.failed { None } else { state.process_entries()? };
         crate::trace2::region_leave(&process);
-        if !state.conflicted.is_empty() {
+        let failed = state.failed;
+        if failed || !state.conflicted.is_empty() {
             clean = false;
         }
         let mut messages = Vec::new();
@@ -1972,7 +2000,7 @@ impl<'a> Runner<'a> {
                 });
             }
         }
-        Ok(CoreOutcome { clean, tree, conflicted_files, messages })
+        Ok(CoreOutcome { clean, failed, tree, conflicted_files, messages })
     }
 
     pub fn run(
@@ -2001,6 +2029,7 @@ impl<'a> Runner<'a> {
             )?;
             return Ok(MergeOutput {
                 clean: outcome.clean,
+                failed: outcome.failed,
                 tree: outcome.tree,
                 conflicted_files: outcome.conflicted_files,
                 messages: outcome.messages,
@@ -2037,6 +2066,7 @@ impl<'a> Runner<'a> {
         )?;
         Ok(MergeOutput {
             clean: outcome.clean,
+            failed: outcome.failed,
             tree: outcome.tree,
             conflicted_files: outcome.conflicted_files,
             messages: outcome.messages,

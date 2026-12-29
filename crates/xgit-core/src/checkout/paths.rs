@@ -17,7 +17,7 @@ use crate::object::ObjectKind;
 use crate::oid::Oid;
 use crate::repository::Repository;
 use crate::tree::{self, Mode, Visit};
-use crate::xmerge::{ConflictStyle, MergeParams};
+use crate::xmerge::ConflictStyle;
 use crate::{Error, Result};
 
 use super::switch::BranchInfo;
@@ -493,15 +493,8 @@ pub(super) fn read_blob_mm(session: &Session<'_, '_>, oid: &Oid) -> Result<Vec<u
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Driver {
-    Text,
-    Binary,
-    Union,
-}
-
-/// Upstream `ll_merge` driver selection: the `merge` attribute, and `conflict-marker-size`.
-fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Driver, usize)> {
+/// Upstream `ll_merge` attributes: the `merge` value, and `conflict-marker-size`.
+fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Option<crate::attributes::Value>, usize)> {
     use crate::attributes::{Attributes, Sources, Value as AttrValue};
     let attributes = Attributes::load(
         session.environment,
@@ -518,23 +511,7 @@ fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Driver, usize
     for warning in warnings {
         session.odb.notices().warning(warning);
     }
-    let driver = match values.get(b"merge".as_slice()) {
-        None | Some(AttrValue::True) | Some(AttrValue::Unset) => Driver::Text,
-        Some(AttrValue::False) => Driver::Binary,
-        Some(AttrValue::Value(name)) => match name.as_slice() {
-            b"text" => Driver::Text,
-            b"binary" => Driver::Binary,
-            b"union" => Driver::Union,
-            other => {
-                let name = String::from_utf8_lossy(other);
-                let key = format!("merge.{name}.driver");
-                if session.repository.config.get(&key).is_some() {
-                    return Err(Error::unsupported(format!("merge driver '{name}'")));
-                }
-                Driver::Text
-            }
-        },
-    };
+    let merge_attr = values.get(b"merge".as_slice()).cloned();
     let mut marker_size = crate::xmerge::DEFAULT_CONFLICT_MARKER_SIZE;
     if let Some(AttrValue::Value(value)) = values.get(b"conflict-marker-size".as_slice()) {
         let parsed = std::str::from_utf8(value).ok().and_then(|text| text.parse::<i64>().ok());
@@ -549,7 +526,7 @@ fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Driver, usize
             }
         }
     }
-    Ok((driver, marker_size))
+    Ok((merge_attr, marker_size))
 }
 
 pub(super) fn conflict_style(options: &Options, config: &crate::config::Config) -> ConflictStyle {
@@ -600,27 +577,42 @@ fn checkout_merged(
     let theirs = read_blob_mm(session, &theirs_entry.oid)?;
     let style = conflict_style(options, &session.repository.config);
     let labels = super::merge_labels(session.repository);
-    let (driver, marker_size) = merge_driver(session, &path)?;
-    let (data, binary_conflict) = match driver {
-        Driver::Binary => {
-            if ours == theirs {
-                (ours.clone(), false)
-            } else {
-                (ours.clone(), true)
-            }
-        }
-        Driver::Union | Driver::Text => {
-            let favor = if driver == Driver::Union { crate::xmerge::Favor::Union } else { crate::xmerge::Favor::None };
-            let params = MergeParams {
-                style,
-                favor,
-                marker_size,
-                ..MergeParams::new(&labels[0], &labels[1], &labels[2])
-            };
-            let result = crate::xmerge::merge(&ancestor, &ours, &theirs, &params);
-            (result.data, false)
-        }
+    let (merge_attr, marker_size) = merge_driver(session, &path)?;
+    let request = crate::xmerge::driver::Request {
+        path: &path,
+        ancestor: &ancestor,
+        ours: &ours,
+        theirs: &theirs,
+        ancestor_label: Some(&labels[0]),
+        our_label: &labels[1],
+        their_label: &labels[2],
+        virtual_ancestor: false,
+        favor: crate::xmerge::Favor::None,
+        xdl_flags: 0,
+        style,
+        marker_size,
+        extra_marker_size: 0,
     };
+    let mut error_sink = Vec::new();
+    let (ret, data) = crate::xmerge::driver::merge(
+        session.environment,
+        &session.repository.config,
+        session.odb.notices(),
+        merge_attr.as_ref(),
+        &request,
+        &mut error_sink,
+    )?;
+    if !error_sink.is_empty() {
+        let text = error_sink.strip_suffix(b"\n").unwrap_or(&error_sink);
+        session.odb.notices().push(crate::odb::Notice::Plain(text.to_vec()));
+    }
+    if ret == crate::xmerge::driver::LL_MERGE_ERROR {
+        return Err(Error::Failed {
+            message: message([&"path '" as _, &path as _, &"': cannot merge" as _]),
+            status: 1,
+        });
+    }
+    let binary_conflict = ret == crate::xmerge::driver::LL_MERGE_BINARY_CONFLICT;
     if binary_conflict {
         let mut text = b"Cannot merge binary files: ".to_vec();
         text.extend_from_slice(&path);
