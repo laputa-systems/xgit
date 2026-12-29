@@ -257,7 +257,7 @@ fn check_local_mod(
     Ok(errs)
 }
 
-fn remove_path(root: &Path, path: &[u8]) -> std::io::Result<()> {
+fn remove_path(root: &Path, path: &[u8], original_cwd: Option<&[u8]>) -> std::io::Result<()> {
     let full = root.join(OsStr::from_bytes(path));
     match fs::remove_file(&full) {
         Ok(()) => {}
@@ -266,6 +266,9 @@ fn remove_path(root: &Path, path: &[u8]) -> std::io::Result<()> {
     }
     if let Some(mut slash) = path.iter().rposition(|&byte| byte == b'/') {
         loop {
+            if original_cwd == Some(&path[..slash]) {
+                break;
+            }
             let directory = root.join(OsStr::from_bytes(&path[..slash]));
             if fs::remove_dir(&directory).is_err() {
                 break;
@@ -279,7 +282,19 @@ fn remove_path(root: &Path, path: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn remove_dir_recursively(path: &Path) -> std::io::Result<()> {
+fn cwd_kept_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::DirectoryNotEmpty,
+        "refusing to remove the current working directory",
+    )
+}
+
+fn remove_dir_recursively(
+    path: &Path,
+    relative: &[u8],
+    original_cwd: Option<&[u8]>,
+    purge_cwd: bool,
+) -> std::io::Result<()> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -294,10 +309,15 @@ fn remove_dir_recursively(path: &Path) -> std::io::Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        let path = entry.path();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => remove_dir_recursively(&path)?,
-            Ok(_) => match fs::remove_file(&path) {
+        let entry_path = entry.path();
+        let mut child = relative.to_vec();
+        child.push(b'/');
+        child.extend_from_slice(entry.file_name().as_bytes());
+        match fs::symlink_metadata(&entry_path) {
+            Ok(meta) if meta.is_dir() => {
+                remove_dir_recursively(&entry_path, &child, original_cwd, purge_cwd)?
+            }
+            Ok(_) => match fs::remove_file(&entry_path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -305,6 +325,9 @@ fn remove_dir_recursively(path: &Path) -> std::io::Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+    }
+    if !purge_cwd && original_cwd == Some(relative) {
+        return Err(cwd_kept_error());
     }
     match fs::remove_dir(path) {
         Ok(()) => Ok(()),
@@ -408,6 +431,7 @@ pub fn run(
         return Ok(ret);
     }
 
+    let original_cwd = repository.original_cwd(environment);
     let root = repository.work_tree.as_deref();
     if !options.cached {
         let Some(root) = root else { return Err(Error::fatal("this operation must be run in a work tree")) };
@@ -462,7 +486,13 @@ pub fn run(
         for item in &list {
             if item.is_submodule {
                 let full = root.join(OsStr::from_bytes(&item.name));
-                remove_dir_recursively(&full).map_err(|_| {
+                remove_dir_recursively(
+                    &full,
+                    &item.name,
+                    original_cwd.as_deref(),
+                    options.force,
+                )
+                .map_err(|_| {
                     Error::fatal(message([
                         &"could not remove '" as _,
                         &item.name.as_slice() as _,
@@ -483,7 +513,7 @@ pub fn run(
                 }
                 continue;
             }
-            match remove_path(root, &item.name) {
+            match remove_path(root, &item.name, original_cwd.as_deref()) {
                 Ok(()) => removed = true,
                 Err(error) => {
                     if !removed {

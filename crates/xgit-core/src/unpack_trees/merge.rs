@@ -423,6 +423,9 @@ impl Unpacker<'_> {
             return Ok(());
         }
         if self.options.reset == super::Reset::OverwriteUntracked {
+            if self.original_cwd.as_deref() == Some(ce.entry.path.as_slice()) {
+                return self.reject(Reject::CwdInTheWay, &ce.entry.path);
+            }
             return Ok(());
         }
         let leading = self.check_leading_path(&ce.entry.path);
@@ -531,6 +534,9 @@ impl Unpacker<'_> {
         self.invalidate_ce_path(&ce.entry);
         if self.has_untracked_in(&name)? {
             return self.reject(Reject::NotUptodateDir, &name);
+        }
+        if self.original_cwd.as_deref() == Some(name.as_slice()) {
+            return self.reject(Reject::CwdInTheWay, &name);
         }
         Ok(())
     }

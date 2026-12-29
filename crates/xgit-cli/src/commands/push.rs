@@ -192,7 +192,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let args = fold(&parsed.events)?;
     let positionals: Vec<Vec<u8>> =
         parsed.arguments.iter().map(|word| word.as_bytes().to_vec()).collect();
-    let mut err = std::io::stderr().lock();
+    let mut err = std::io::stderr();
     push::run(
         &context.environment,
         &repository,

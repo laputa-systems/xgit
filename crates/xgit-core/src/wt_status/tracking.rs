@@ -14,6 +14,28 @@ use crate::Result;
 
 use super::{AheadBehind, Status};
 
+/// The repository pieces tracking comparison needs, shared by `status` and `checkout`.
+#[derive(Debug)]
+pub(crate) struct TrackingContext<'a> {
+    pub repository: &'a crate::repository::Repository,
+    pub environment: &'a crate::environment::Environment,
+    pub refs: &'a Refs,
+    pub odb: &'a crate::odb::Odb,
+    pub hints: bool,
+}
+
+impl<'a> TrackingContext<'a> {
+    pub fn from_status(status: &'a Status<'_>) -> Self {
+        Self {
+            repository: status.repository,
+            environment: status.environment,
+            refs: status.refs,
+            odb: status.odb,
+            hints: status.hints,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackingInfo {
     /// The full upstream ref name, when configured and mapped.
@@ -94,24 +116,24 @@ enum BranchPair {
 /// Upstream `stat_branch_pair`: compare the branch with `base` and count the commits on each
 /// side.
 fn stat_branch_pair(
-    status: &Status<'_>,
+    context: &TrackingContext<'_>,
     branch: &[u8],
     base: &[u8],
     abf: AheadBehind,
 ) -> Result<BranchPair> {
-    let theirs = match status.refs.resolve(base)? {
+    let theirs = match context.refs.resolve(base)? {
         Resolution::Found { oid, .. } => oid,
         _ => return Ok(BranchPair::Gone),
     };
-    let Some(theirs) = commit_id(status, &theirs)? else {
+    let Some(theirs) = commit_id(context, &theirs)? else {
         return Ok(BranchPair::Gone);
     };
     let full_branch = [b"refs/heads/".as_slice(), branch].concat();
-    let ours_oid = match status.refs.resolve(&full_branch)? {
+    let ours_oid = match context.refs.resolve(&full_branch)? {
         Resolution::Found { oid, .. } => oid,
         _ => return Ok(BranchPair::Gone),
     };
-    let Some(ours) = commit_id(status, &ours_oid)? else {
+    let Some(ours) = commit_id(context, &ours_oid)? else {
         return Ok(BranchPair::Gone);
     };
     if ours == theirs {
@@ -122,14 +144,14 @@ fn stat_branch_pair(
     }
     let mut ahead = 0i32;
     let mut behind = 0i32;
-    let directory = status.repository.git_dir.as_path();
+    let directory = context.repository.git_dir.as_path();
     let mut revision = Revision::new(
-        status.odb,
-        status.repository,
-        status.environment,
+        context.odb,
+        context.repository,
+        context.environment,
         directory,
-        status.refs,
-        &status.repository.config,
+        context.refs,
+        &context.repository.config,
     );
     revision.options_mut().left_right = true;
     let range = format!("{ours}...{theirs}");
@@ -151,17 +173,18 @@ pub fn stat_tracking_info(
     branch: &[u8],
     abf: AheadBehind,
 ) -> Result<TrackingInfo> {
+    let context = TrackingContext::from_status(status);
     let base = branch_upstream(
-        status.repository,
-        status.environment,
-        status.refs,
-        status.odb,
+        context.repository,
+        context.environment,
+        context.refs,
+        context.odb,
         branch,
     )?;
     let Some(base_ref) = base.clone() else {
         return Ok(TrackingInfo { base: None, status: -1, ahead: 0, behind: 0 });
     };
-    match stat_branch_pair(status, branch, &base_ref, abf)? {
+    match stat_branch_pair(&context, branch, &base_ref, abf)? {
         BranchPair::Gone => Ok(TrackingInfo { base, status: -1, ahead: 0, behind: 0 }),
         BranchPair::Same => Ok(TrackingInfo { base, status: 0, ahead: 0, behind: 0 }),
         BranchPair::Different { ours, theirs } => {
@@ -170,8 +193,8 @@ pub fn stat_tracking_info(
     }
 }
 
-fn commit_id(status: &Status<'_>, oid: &Oid) -> Result<Option<Oid>> {
-    let result = status.odb.read_peeled(oid, ObjectKind::Commit)?;
+fn commit_id(context: &TrackingContext<'_>, oid: &Oid) -> Result<Option<Oid>> {
+    let result = context.odb.read_peeled(oid, ObjectKind::Commit)?;
     Ok(result.map(|(oid, _)| oid))
 }
 
@@ -181,16 +204,25 @@ pub fn format_tracking_info(
     abf: AheadBehind,
     show_divergence_advice: bool,
 ) -> Result<Option<Vec<u8>>> {
+    format_tracking_info_with(&TrackingContext::from_status(status), branch, abf, show_divergence_advice)
+}
+
+pub(crate) fn format_tracking_info_with(
+    context: &TrackingContext<'_>,
+    branch: &[u8],
+    abf: AheadBehind,
+    show_divergence_advice: bool,
+) -> Result<Option<Vec<u8>>> {
     let mut state_messages = Vec::new();
-    let mut state = State::load(status.environment, status.repository, &mut state_messages)?;
-    let directory = status.repository.git_dir.as_path();
-    let hash = status.repository.format.hash;
+    let mut state = State::load(context.environment, context.repository, &mut state_messages)?;
+    let directory = context.repository.git_dir.as_path();
+    let hash = context.repository.format.hash;
     let branch_info = state.branch_get(
         Some(branch),
-        status.environment,
-        status.repository,
-        status.refs,
-        status.odb,
+        context.environment,
+        context.repository,
+        context.refs,
+        context.odb,
         directory,
         hash,
         &mut state_messages,
@@ -201,16 +233,16 @@ pub fn format_tracking_info(
         .and_then(|item| item.dst.clone());
     let push_ref = match &branch_info {
         Some(info) => {
-            state.branch_get_push(info, status.environment, status.repository, &mut state_messages)?
+            state.branch_get_push(info, context.environment, context.repository, &mut state_messages)?
         }
         None => None,
     };
     for line in state_messages.split(|&byte| byte == b'\n') {
         if !line.is_empty() {
-            status.odb.notices().push(Notice::Plain(line.to_vec()));
+            context.odb.notices().push(Notice::Plain(line.to_vec()));
         }
     }
-    let requested: Vec<Vec<u8>> = match status.repository.config.string("status.comparebranches")? {
+    let requested: Vec<Vec<u8>> = match context.repository.config.string("status.comparebranches")? {
         Some(text) => text
             .split(|&byte| byte == b' ')
             .filter(|word| !word.is_empty())
@@ -227,7 +259,7 @@ pub fn format_tracking_info(
         } else if name.eq_ignore_ascii_case(b"@{push}") {
             push_ref.clone()
         } else {
-            status.odb.notices().warning(message([
+            context.odb.notices().warning(message([
                 &"ignoring value '" as _,
                 name as _,
                 &"' for status.compareBranches, only @{upstream} and @{push} are supported" as _,
@@ -239,19 +271,19 @@ pub fn format_tracking_info(
             continue;
         }
         emitted.push(full_ref.clone());
-        let short = status.refs.shorten(&full_ref, false)?;
+        let short = context.refs.shorten(&full_ref, false)?;
         let is_upstream = upstream_ref.as_deref() == Some(full_ref.as_slice());
         let mut is_push = push_ref.as_deref() == Some(full_ref.as_slice());
         if is_upstream && (push_ref.is_none() || push_ref.as_deref() == upstream_ref.as_deref()) {
             is_push = true;
         }
-        let (up_to_date, ours, theirs) = match stat_branch_pair(status, branch, &full_ref, abf)? {
+        let (up_to_date, ours, theirs) = match stat_branch_pair(context, branch, &full_ref, abf)? {
             BranchPair::Gone => {
                 if is_upstream {
                     out.extend_from_slice(b"Your branch is based on '");
                     out.extend_from_slice(&short);
                     out.extend_from_slice(b"', but the upstream is gone.\n");
-                    if status.hints {
+                    if context.hints {
                         out.extend_from_slice(b"  (use \"git branch --unset-upstream\" to fixup)\n");
                     }
                     reported = true;
@@ -293,7 +325,7 @@ pub fn format_tracking_info(
             out.extend_from_slice(b"Your branch and '");
             out.extend_from_slice(&short);
             out.extend_from_slice(b"' refer to different commits.\n");
-            if enable_push && status.hints {
+            if enable_push && context.hints {
                 out.extend_from_slice(b"  (use \"git status --ahead-behind\" for details)\n");
             }
         } else if theirs == 0 {
@@ -305,7 +337,7 @@ pub fn format_tracking_info(
             out.push(b' ');
             out.extend_from_slice(noun);
             out.extend_from_slice(b".\n");
-            if enable_push && status.hints {
+            if enable_push && context.hints {
                 out.extend_from_slice(b"  (use \"git push\" to publish your local commits)\n");
             }
         } else if ours == 0 {
@@ -317,7 +349,7 @@ pub fn format_tracking_info(
             out.push(b' ');
             out.extend_from_slice(noun);
             out.extend_from_slice(b", and can be fast-forwarded.\n");
-            if enable_pull && status.hints {
+            if enable_pull && context.hints {
                 match (&pull_remote, &pull_branch) {
                     (Some(remote), Some(pull_branch)) => {
                         out.extend_from_slice(b"  (use \"git pull ");
@@ -342,7 +374,7 @@ pub fn format_tracking_info(
             out.extend_from_slice(b" different ");
             out.extend_from_slice(noun);
             out.extend_from_slice(b" each, respectively.\n");
-            if enable_divergence && status.hints {
+            if enable_divergence && context.hints {
                 match (&pull_remote, &pull_branch) {
                     (Some(remote), Some(pull_branch)) => {
                         out.extend_from_slice(b"  (use \"git pull ");

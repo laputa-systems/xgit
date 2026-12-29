@@ -42,6 +42,8 @@ const LARGE_FLUSH: i64 = 16384;
 pub struct Caps {
     v1: Vec<u8>,
     v2: Vec<Vec<u8>>,
+    /// The names to send back for the server's `promisor-remote` capability.
+    pub promisor_reply: Option<Vec<u8>>,
 }
 
 fn feature_tokens(list: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -63,7 +65,20 @@ fn feature_value<'a>(list: &'a [u8], feature: &[u8]) -> Option<&'a [u8]> {
 
 impl Caps {
     pub fn from_v2_lines(lines: Vec<Vec<u8>>) -> Self {
-        Self { v1: Vec::new(), v2: lines }
+        Self { v1: Vec::new(), v2: lines, promisor_reply: None }
+    }
+
+    /// Accepts the server's advertised promisor remotes, if it advertised any.
+    pub fn accept_promisor_remote(
+        &mut self,
+        environment: &Environment,
+        repository: &Repository,
+    ) -> Result<()> {
+        if let Some(info) = self.v2_value(b"promisor-remote").map(<[u8]>::to_vec) {
+            self.promisor_reply =
+                crate::promisor::promisor_remote_reply(environment, repository, &info)?;
+        }
+        Ok(())
     }
 
     pub fn supports(&self, feature: &[u8]) -> bool {
@@ -307,6 +322,11 @@ pub fn get_remote_refs_v2<R: Read + Write>(
     prepare_v2_hash(reader, caps)?;
     if let Some(kind) = caps.v2_value(b"object-format").and_then(HashKind::from_name) {
         push_line(&mut request, format!("object-format={}", kind.name()).as_bytes());
+    }
+    if let Some(reply) = &caps.promisor_reply {
+        let mut line = b"promisor-remote=".to_vec();
+        line.extend_from_slice(reply);
+        push_line(&mut request, &line);
     }
     push_delim(&mut request);
     push_line(&mut request, b"peel");
@@ -1773,6 +1793,11 @@ impl Client<'_> {
                 &self.client_hash.name() as _,
                 &"'" as _,
             ])));
+        }
+        if let Some(reply) = &self.caps.promisor_reply {
+            let mut line = b"promisor-remote=".to_vec();
+            line.extend_from_slice(reply);
+            push_line(request, &line);
         }
         push_delim(request);
         Ok(())

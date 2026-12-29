@@ -733,6 +733,7 @@ crates/xgit-core/src/stash/show.rs	git	builtin/stash.c unpack-trees.c	GPL-2.0-on
 crates/xgit-cli/src/commands/stash.rs	git	builtin/stash.c	GPL-2.0-only
 crates/xgit-core/src/promisor.rs	git	promisor-remote.c packfile.c	GPL-2.0-only
 crates/xgit-core/src/promisor/backfill.rs	git	builtin/backfill.c path-walk.c	GPL-2.0-only
+crates/xgit-core/src/promisor/capability.rs	git	promisor-remote.c	GPL-2.0-only
 crates/xgit-cli/src/commands/backfill.rs	git	builtin/backfill.c	GPL-2.0-only
 crates/xgit-cli/src/commands/bisect.rs	git	builtin/bisect.c	GPL-2.0-only
 crates/xgit-cli/src/commands/format_patch.rs	git	builtin/log.c log-tree.c	GPL-2.0-only

@@ -290,6 +290,19 @@ impl Repository {
         self.work_tree.is_none()
     }
 
+    /// Upstream `startup_info->original_cwd`: the directory the process started in, relative
+    /// to the worktree root, when it started strictly inside the worktree.
+    pub fn original_cwd(&self, environment: &Environment) -> Option<Vec<u8>> {
+        let work_tree = self.work_tree.as_deref()?;
+        let startup = startup_directory(environment)?;
+        let relative = startup.strip_prefix(work_tree).ok()?;
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        let precompose = crate::convert::Precompose::from_config(&self.config).ok()?;
+        Some(precompose.bytes(relative.as_os_str().as_bytes()))
+    }
+
     /// Where relative paths in the environment start: the root of the worktree that `directory`
     /// is in, and `directory` elsewhere, because upstream first goes to that root.
     pub fn start_directory<'a>(&'a self, directory: &'a Path) -> &'a Path {
@@ -306,6 +319,24 @@ impl Repository {
         }
         Some(OsString::from_vec(prefix))
     }
+}
+
+/// The directory the process started in: the shell's `PWD` before any `-C`, resolved, or
+/// the current directory when the environment names none. Upstream records `getcwd` before
+/// parsing global options; commands here only see what the parent left behind.
+pub fn startup_directory(environment: &Environment) -> Option<PathBuf> {
+    if let Some(pwd) = environment.get("PWD") {
+        let path = Path::new(pwd);
+        if path.is_absolute()
+            && let Ok(resolved) = fs::canonicalize(path)
+            && resolved.is_dir()
+        {
+            return Some(resolved);
+        }
+    }
+    let directory = std::env::current_dir().ok()?;
+    let resolved = fs::canonicalize(directory).ok()?;
+    resolved.is_dir().then_some(resolved)
 }
 
 /// The parts of a repository that do not depend on how it stores objects and refs.

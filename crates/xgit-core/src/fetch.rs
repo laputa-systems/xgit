@@ -547,7 +547,7 @@ pub fn run(
         || (args.write_commit_graph.is_none()
             && config.get("fetch.writecommitgraph").map(crate::config::Entry::flag).transpose()?.unwrap_or(false));
 
-    let mut filter = Filter::parse_all(&args.filter)?;
+    let mut filter = Filter::parse_all_allow_auto(&args.filter)?;
     if args.no_filter {
         filter = Filter::None;
     }
@@ -1766,6 +1766,7 @@ fn fetch_one(one: FetchOneArgs<'_>) -> Result<u8> {
     let remote_via_config = one.remote.configured;
     let mut transport = prepare_transport(one.environment, &one.repository.config, one.remote, one.args)?;
     transport.set_git_dir(one.repository.git_dir.clone());
+    transport.set_client_repository(one.repository);
     let prune = match one.args.prune {
         Some(prune) => prune,
         None => match one.remote.prune {
@@ -2563,7 +2564,7 @@ fn fetch_one_setup_partial(
     let (promisor, spec) = promisor_config(&repository.config, &remote.name)?;
     if promisor
         && let Some(spec) = spec
-        && let Ok(parsed) = Filter::parse(&spec)
+        && let Ok(parsed) = Filter::parse_allow_auto(&spec)
     {
         return Ok(parsed);
     }
@@ -2572,30 +2573,30 @@ fn fetch_one_setup_partial(
 
 /// Upstream `partial_clone_register`: makes the remote a promisor remote and records the
 /// filter spec as the default for later fetches.
-fn partial_clone_register(
+pub(crate) fn partial_clone_register(
     environment: &Environment,
     repository: &Repository,
     remote_name: &[u8],
     filter: &Filter,
 ) -> Result<()> {
     let (promisor, existing) = promisor_config(&repository.config, remote_name)?;
-    if promisor && existing.is_some() {
+    if existing.is_some() {
         return Ok(());
     }
-    let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(-1);
-    if version < 1 {
-        if version == 0 && crate::repository::unknown_extension(&repository.config)?.is_some() {
-            return Err(Error::fatal("unable to upgrade repository format to support partial clone"));
-        }
-        remote::set_config(
-            environment,
-            repository,
-            b"core.repositoryformatversion",
-            Some(b"1"),
-            Pattern::Any,
-        )?;
-    }
     if !promisor {
+        let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(-1);
+        if version < 1 {
+            if version == 0 && crate::repository::unknown_extension(&repository.config)?.is_some() {
+                return Err(Error::fatal("unable to upgrade repository format to support partial clone"));
+            }
+            remote::set_config(
+                environment,
+                repository,
+                b"core.repositoryformatversion",
+                Some(b"1"),
+                Pattern::Any,
+            )?;
+        }
         let key = [b"remote." as &[u8], remote_name, b".promisor"].concat();
         remote::set_config(environment, repository, &key, Some(b"true"), Pattern::Any)?;
     }
@@ -2604,6 +2605,15 @@ fn partial_clone_register(
         remote::set_config(environment, repository, &key, Some(&spec), Pattern::Any)?;
     }
     Ok(())
+}
+
+/// Registers the `--filter=blob:none` lazy fetch uses, as the `git fetch` it mirrors does.
+pub(crate) fn register_lazy_promisor(
+    environment: &Environment,
+    repository: &Repository,
+    remote_name: &[u8],
+) -> Result<()> {
+    partial_clone_register(environment, repository, remote_name, &Filter::BlobNone)
 }
 
 fn deref_commit(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {

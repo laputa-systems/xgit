@@ -1095,13 +1095,16 @@ fn remove_or_warn(state: &mut State<'_>, mode: u32, path: &[u8]) -> bool {
     }
 }
 
-fn remove_path(path: &[u8]) {
+fn remove_path(state: &State<'_>, path: &[u8]) {
     let _ = fs::remove_file(fs_path(path));
     let mut end = path.len();
     loop {
         let Some(slash) = path[..end].iter().rposition(|&byte| byte == b'/') else { break };
         let dir = &path[..slash];
         if dir.is_empty() {
+            break;
+        }
+        if state.original_cwd.as_deref() == Some(dir) {
             break;
         }
         if fs::remove_dir(fs_path(dir)).is_err() {
@@ -1124,7 +1127,7 @@ fn remove_file(state: &mut State<'_>, patch: &Patch, rmdir_empty: bool) -> Resul
     }
     if !state.cached {
         if remove_or_warn(state, patch.old_mode, old_name) && rmdir_empty {
-            remove_path(old_name);
+            remove_path(state, old_name);
         }
     }
     Ok(0)
