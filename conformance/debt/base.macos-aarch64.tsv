@@ -20,7 +20,6 @@ t2201-add-update-typechange	6
 t2407-worktree-heads	4
 t3404-rebase-interactive	126
 t3417-rebase-whitespace-fix	1-4
-t3418-rebase-continue	7-8,26,31
 t3420-rebase-autostash	48
 t3421-rebase-topology-linear	42
 t3427-rebase-subtree	2-3
