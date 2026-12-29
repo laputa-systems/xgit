@@ -27,6 +27,7 @@ use crate::refspec::{self, Refspec, RefspecItem};
 use crate::repository::Repository;
 use crate::revwalk::Walk;
 use crate::run_command::{ChildProcess, Stream as ChildStream};
+use crate::transport::helper::{PushCert as HelperPushCert, PushOptions as HelperPushOptions};
 use crate::transport::{Remote, RemoteHelper, StdioStream};
 use crate::{Error, Result};
 
@@ -1096,6 +1097,28 @@ pub fn exchange_refs(
             &remote.name as _,
         ])));
     }
+    if let Some(helper_name) = crate::transport::helper_for_url(
+        destination,
+        remote.and_then(|remote| remote.foreign_vcs.as_deref()),
+    ) {
+        let ext_scheme = helper_name.as_slice() == b"ext" && crate::transport::helper_scheme(destination).is_some();
+        if !ext_scheme {
+            return exchange_refs_via_helper(
+                repository,
+                environment,
+                directory,
+                destination,
+                refspec,
+                args,
+                remote,
+                match_flags,
+                cas,
+                before_send,
+                out,
+                err,
+            );
+        }
+    }
     let config: &Config = &repository.config;
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
@@ -1177,132 +1200,59 @@ pub fn exchange_refs(
     }
     let args = &effective_args;
     let mut remote_refs = advertised.refs.clone();
-    let local_refs = get_local_heads(&refs)?;
-    let mut match_flags = match_flags;
-    match_flags.all |= args.send_all;
-    match_flags.mirror |= args.send_mirror;
-    let matched = match_push_refs(
-        &local_refs,
-        &mut remote_refs,
-        refspec,
-        match_flags,
+    match apply_push_rules(
         repository,
         environment,
         directory,
         &refs,
         &odb,
+        remote,
+        refspec,
+        args,
+        match_flags,
+        cas,
+        before_send,
+        out,
         err,
-    )?;
-    if !matched {
-        stream.half_close();
-        let finish_status = stream.finish();
-        return Ok(ExchangeResult {
-            refs: remote_refs,
-            exchange_status: -1,
-            finish_status,
-            matched: false,
-            hook_failed: false,
-            empty_remote: false,
-        });
-    }
-    if let Some(cas) = cas
-        && !cas.is_empty()
-    {
-        apply_push_cas(cas, remote, &mut remote_refs, &refs, repository, environment, directory, &odb)?;
-    }
-    set_ref_status_for_push(
         &mut remote_refs,
-        args.send_mirror,
-        args.force_update,
-        repository,
-        environment,
-        directory,
-        &odb,
-    )?;
-    if let Some(before_send) = before_send
-        && !before_send(&remote_refs)?
-    {
-        stream.half_close();
-        let finish_status = stream.finish();
-        return Ok(ExchangeResult {
-            refs: remote_refs,
-            exchange_status: -1,
-            finish_status,
-            matched: true,
-            hook_failed: true,
-            empty_remote: false,
-        });
-    }
-    let mut only_submodules = false;
-    if repository.work_tree.is_some()
-        && matches!(
-            args.recurse_submodules,
-            crate::push::RecurseSubmodules::Check
-                | crate::push::RecurseSubmodules::OnDemand
-                | crate::push::RecurseSubmodules::Only
-        )
-    {
-        let commits: Vec<Oid> = remote_refs
-            .iter()
-            .filter(|reference| !reference.new_oid.is_null())
-            .map(|reference| reference.new_oid)
-            .collect();
-        let remote_name: &[u8] = remote.map_or(&[][..], |remote| remote.name.as_slice());
-        let refspecs = refspec_raws(refspec);
-        if matches!(
-            args.recurse_submodules,
-            crate::push::RecurseSubmodules::OnDemand | crate::push::RecurseSubmodules::Only
-        ) {
-            let options = crate::submodule::PushUnpushedOptions {
-                environment,
-                repository,
-                directory,
-                refs: &refs,
-                odb: &odb,
-                commits: &commits,
-                remote_name,
-                remote_configured: args.remote_configured,
-                refspecs: &refspecs,
-                push_options: &args.push_options,
-                dry_run: args.dry_run,
-            };
-            if !crate::submodule::push_unpushed_submodules(&options, out, err)? {
-                return Err(Error::fatal("failed to push all needed submodules"));
-            }
+    )? {
+        PushRules::Unmatched => {
+            stream.half_close();
+            let finish_status = stream.finish();
+            return Ok(ExchangeResult {
+                refs: remote_refs,
+                exchange_status: -1,
+                finish_status,
+                matched: false,
+                hook_failed: false,
+                empty_remote: false,
+            });
         }
-        if matches!(args.recurse_submodules, crate::push::RecurseSubmodules::Check)
-            || (matches!(
-                args.recurse_submodules,
-                crate::push::RecurseSubmodules::OnDemand | crate::push::RecurseSubmodules::Only
-            ) && !args.dry_run)
-        {
-            let needs = crate::submodule::find_unpushed_submodules(
-                environment,
-                repository,
-                directory,
-                &refs,
-                &odb,
-                &commits,
-                remote_name,
-            )?;
-            if !needs.is_empty() {
-                crate::submodule::write_unpushed_submodules_error(&needs, err)?;
-                return Err(Error::fatal("Aborting."));
-            }
+        PushRules::HookFailed => {
+            stream.half_close();
+            let finish_status = stream.finish();
+            return Ok(ExchangeResult {
+                refs: remote_refs,
+                exchange_status: -1,
+                finish_status,
+                matched: true,
+                hook_failed: true,
+                empty_remote: false,
+            });
         }
-        only_submodules = args.recurse_submodules == crate::push::RecurseSubmodules::Only;
-    }
-    if only_submodules {
-        stream.half_close();
-        let _ = stream.finish();
-        return Ok(ExchangeResult {
-            refs: remote_refs,
-            exchange_status: 0,
-            finish_status: 0,
-            matched: true,
-            hook_failed: false,
-            empty_remote: false,
-        });
+        PushRules::Ready { only_submodules: true } => {
+            stream.half_close();
+            let _ = stream.finish();
+            return Ok(ExchangeResult {
+                refs: remote_refs,
+                exchange_status: 0,
+                finish_status: 0,
+                matched: true,
+                hook_failed: false,
+                empty_remote: false,
+            });
+        }
+        PushRules::Ready { only_submodules: false } => {}
     }
     let shallow_oids =
         shallow_entries(repository, environment, directory, repository.format.hash)?;
@@ -1359,6 +1309,277 @@ pub fn exchange_refs(
     })
 }
 
+enum PushRules {
+    Unmatched,
+    HookFailed,
+    Ready { only_submodules: bool },
+}
+
+/// The part of a push shared by every transport: match the refs, apply compare-and-swap and
+/// fast-forward rules, run the pre-push hook and recurse into submodules. Upstream
+/// `transport_push`.
+#[allow(clippy::too_many_arguments)]
+fn apply_push_rules(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    refs: &Refs,
+    odb: &Odb,
+    remote: Option<&Remote>,
+    refspec: &mut Refspec,
+    args: &Args,
+    mut match_flags: MatchFlags,
+    cas: Option<&CasOption>,
+    before_send: Option<&mut dyn FnMut(&[Ref]) -> Result<bool>>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    remote_refs: &mut Vec<Ref>,
+) -> Result<PushRules> {
+    let local_refs = get_local_heads(refs)?;
+    match_flags.all |= args.send_all;
+    match_flags.mirror |= args.send_mirror;
+    let matched = match_push_refs(
+        &local_refs,
+        remote_refs,
+        refspec,
+        match_flags,
+        repository,
+        environment,
+        directory,
+        refs,
+        odb,
+        err,
+    )?;
+    if !matched {
+        return Ok(PushRules::Unmatched);
+    }
+    if let Some(cas) = cas
+        && !cas.is_empty()
+    {
+        apply_push_cas(cas, remote, remote_refs, refs, repository, environment, directory, odb)?;
+    }
+    set_ref_status_for_push(
+        remote_refs,
+        args.send_mirror,
+        args.force_update,
+        repository,
+        environment,
+        directory,
+        odb,
+    )?;
+    if let Some(before_send) = before_send
+        && !before_send(remote_refs.as_slice())?
+    {
+        return Ok(PushRules::HookFailed);
+    }
+    let mut only_submodules = false;
+    if repository.work_tree.is_some()
+        && matches!(
+            args.recurse_submodules,
+            crate::push::RecurseSubmodules::Check
+                | crate::push::RecurseSubmodules::OnDemand
+                | crate::push::RecurseSubmodules::Only
+        )
+    {
+        let commits: Vec<Oid> = remote_refs
+            .iter()
+            .filter(|reference| !reference.new_oid.is_null())
+            .map(|reference| reference.new_oid)
+            .collect();
+        let remote_name: &[u8] = remote.map_or(&[][..], |remote| remote.name.as_slice());
+        let refspecs = refspec_raws(refspec);
+        if matches!(
+            args.recurse_submodules,
+            crate::push::RecurseSubmodules::OnDemand | crate::push::RecurseSubmodules::Only
+        ) {
+            let options = crate::submodule::PushUnpushedOptions {
+                environment,
+                repository,
+                directory,
+                refs,
+                odb,
+                commits: &commits,
+                remote_name,
+                remote_configured: args.remote_configured,
+                refspecs: &refspecs,
+                push_options: &args.push_options,
+                dry_run: args.dry_run,
+            };
+            if !crate::submodule::push_unpushed_submodules(&options, out, err)? {
+                return Err(Error::fatal("failed to push all needed submodules"));
+            }
+        }
+        if matches!(args.recurse_submodules, crate::push::RecurseSubmodules::Check)
+            || (matches!(
+                args.recurse_submodules,
+                crate::push::RecurseSubmodules::OnDemand | crate::push::RecurseSubmodules::Only
+            ) && !args.dry_run)
+        {
+            let needs = crate::submodule::find_unpushed_submodules(
+                environment,
+                repository,
+                directory,
+                refs,
+                odb,
+                &commits,
+                remote_name,
+            )?;
+            if !needs.is_empty() {
+                crate::submodule::write_unpushed_submodules_error(&needs, err)?;
+                return Err(Error::fatal("Aborting."));
+            }
+        }
+        only_submodules = args.recurse_submodules == crate::push::RecurseSubmodules::Only;
+    }
+    Ok(PushRules::Ready { only_submodules })
+}
+
+/// A push carried by a generic remote helper, as upstream `transport-helper.c`'s `push_refs`.
+#[allow(clippy::too_many_arguments)]
+fn exchange_refs_via_helper(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    destination: &[u8],
+    refspec: &mut Refspec,
+    args: &Args,
+    remote: Option<&Remote>,
+    match_flags: MatchFlags,
+    cas: Option<&CasOption>,
+    before_send: Option<&mut dyn FnMut(&[Ref]) -> Result<bool>>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<ExchangeResult> {
+    let config: &Config = &repository.config;
+    let refs = Refs::open(repository)?;
+    let odb = Odb::open(repository, environment, directory, &refs)?;
+    let hash = repository.format.hash;
+    let mut transport_remote = match remote {
+        Some(remote) => remote.clone(),
+        None => Remote {
+            name: destination.to_vec(),
+            url: vec![destination.to_vec()],
+            pushurl: Vec::new(),
+            uploadpack: None,
+            server_options: Vec::new(),
+            fetch: Refspec::new_fetch(hash),
+            push: Refspec::new_push(hash),
+            foreign_vcs: None,
+        },
+    };
+    transport_remote.url = vec![destination.to_vec()];
+    transport_remote.pushurl = Vec::new();
+    if transport_remote.name.is_empty() {
+        transport_remote.name = destination.to_vec();
+    }
+    let mut transport = crate::transport::Transport::get(environment, config, &transport_remote, None, None)?;
+    if !transport.is_helper() {
+        return Err(Error::fatal("BUG: the remote helper transport was not chosen"));
+    }
+    transport.set_git_dir(repository.git_dir.clone());
+    let verbosity = if args.quiet {
+        -1
+    } else if args.verbose {
+        1
+    } else {
+        0
+    };
+    transport.set_verbosity(verbosity, args.progress);
+    let advertisement = transport.helper_refs_for_push()?;
+    let mut remote_refs: Vec<Ref> = advertisement
+        .refs
+        .iter()
+        .map(|reference| Ref::with_old(advertisement.hash, reference.name.clone(), reference.oid))
+        .collect();
+    let rules = apply_push_rules(
+        repository,
+        environment,
+        directory,
+        &refs,
+        &odb,
+        remote,
+        refspec,
+        args,
+        match_flags,
+        cas,
+        before_send,
+        out,
+        err,
+        &mut remote_refs,
+    )?;
+    let only_submodules = match rules {
+        PushRules::Unmatched => {
+            let _ = transport.disconnect();
+            return Ok(ExchangeResult {
+                refs: remote_refs,
+                exchange_status: -1,
+                finish_status: 0,
+                matched: false,
+                hook_failed: false,
+                empty_remote: false,
+            });
+        }
+        PushRules::HookFailed => {
+            let _ = transport.disconnect();
+            return Ok(ExchangeResult {
+                refs: remote_refs,
+                exchange_status: -1,
+                finish_status: 0,
+                matched: true,
+                hook_failed: true,
+                empty_remote: false,
+            });
+        }
+        PushRules::Ready { only_submodules } => only_submodules,
+    };
+    if only_submodules {
+        let _ = transport.disconnect();
+        return Ok(ExchangeResult {
+            refs: remote_refs,
+            exchange_status: 0,
+            finish_status: 0,
+            matched: true,
+            hook_failed: false,
+            empty_remote: false,
+        });
+    }
+    let empty_remote = remote_refs.is_empty();
+    let push_cert = match args.push_cert {
+        PushCertificate::Never => None,
+        PushCertificate::Always => Some(HelperPushCert::Always),
+        PushCertificate::IfAsked => Some(HelperPushCert::IfAsked),
+    };
+    let helper_options = HelperPushOptions {
+        force_all: args.force_update,
+        mirror: args.send_mirror,
+        atomic: args.atomic,
+        dry_run: args.dry_run,
+        push_cert,
+        push_options: args.push_options.clone(),
+    };
+    let status = if empty_remote {
+        0
+    } else {
+        transport.helper_push_refs(
+            repository,
+            environment,
+            directory,
+            &mut remote_refs,
+            &helper_options,
+        )?
+    };
+    let exchange_status = if status == 0 { 0 } else { -1 };
+    let finish_status = transport.disconnect() as i32;
+    Ok(ExchangeResult {
+        refs: remote_refs,
+        exchange_status,
+        finish_status: if status == 0 { finish_status } else { 0 },
+        matched: true,
+        hook_failed: false,
+        empty_remote,
+    })
+}
+
 /// Upstream `check_to_send_update`.
 pub(super) fn check_to_send_update(reference: &Ref, args: &Args) -> i32 {
     if reference.peer_ref.is_none() && !args.send_mirror {
@@ -1378,7 +1599,7 @@ pub(super) fn check_to_send_update(reference: &Ref, args: &Args) -> i32 {
     }
 }
 
-pub(super) fn reject_atomic_push(remote: &mut [Ref], mirror_mode: bool) {
+pub(crate) fn reject_atomic_push(remote: &mut [Ref], mirror_mode: bool) {
     for reference in remote {
         if reference.peer_ref.is_none() && !mirror_mode {
             continue;

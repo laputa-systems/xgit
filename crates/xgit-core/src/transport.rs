@@ -4,7 +4,7 @@
 //! client side of protocol v0 and v2.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead as _, BufReader, Read, Write};
+use std::io::{BufRead as _, BufReader, IsTerminal as _, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::process::{ChildStdin, ChildStdout};
 
@@ -25,8 +25,10 @@ use crate::run_command::{ChildProcess, Running, Stream};
 use crate::url;
 use crate::{BREAKING_CHANGES, Error, Result};
 
+pub(crate) mod helper;
+
 pub(crate) struct RemoteHelper {
-    name: &'static str,
+    name: Vec<u8>,
     output: Option<ChildStdin>,
     input: BufReader<ChildStdout>,
     running: Running,
@@ -68,39 +70,62 @@ impl RemoteHelper {
         let program = git_program(&mut child_environment);
         let url = OsStr::from_bytes(url).to_os_string();
         let arguments = vec![program, OsString::from(helper), url.clone(), url];
-        let mut process = ChildProcess::new(&child_environment, arguments);
-        process.stdin = Stream::Pipe;
-        process.stdout = Stream::Pipe;
-        process.stderr = Stream::Inherit;
-        process.class = Some(helper);
-        let notices = Notices::default();
-        let mut running = process.start(&notices).map_err(|error| {
-            let _ = notices.write_to(&mut std::io::stderr().lock());
-            Error::fatal(format!("unable to run {helper}: {}", crate::error::errno_text(&error)))
-        })?;
-        let output = running
-            .stdin
-            .take()
-            .ok_or_else(|| Error::fatal(format!("{helper}: no standard input")))?;
-        let input = running
-            .stdout
-            .take()
-            .ok_or_else(|| Error::fatal(format!("{helper}: no standard output")))?;
-        Ok(Self { name, output: Some(output), input: BufReader::new(input), running })
+        let (running, output, input) = start_helper(&child_environment, arguments, helper)?;
+        Ok(Self { name: name.as_bytes().to_vec(), output: Some(output), input, running })
     }
 
-    pub(crate) fn name(&self) -> &'static str {
-        self.name
+    /// Upstream `get_helper`: runs `git remote-<name> <remote> <url>` with pipes.
+    pub(crate) fn spawn_helper(
+        environment: &Environment,
+        git_dir: Option<&std::path::Path>,
+        name: &[u8],
+        remote_name: &[u8],
+        url: &[u8],
+    ) -> Result<Self> {
+        let mut child_environment = environment.clone();
+        if let Some(git_dir) = git_dir {
+            child_environment.set("GIT_DIR", git_dir.as_os_str());
+        }
+        let program = git_program(&mut child_environment);
+        let mut helper = b"remote-".to_vec();
+        helper.extend_from_slice(name);
+        let arguments = vec![
+            program,
+            OsStr::from_bytes(&helper).to_os_string(),
+            OsStr::from_bytes(remote_name).to_os_string(),
+            OsStr::from_bytes(url).to_os_string(),
+        ];
+        let class = String::from_utf8_lossy(&helper).into_owned();
+        let (running, output, input) = run_helper(&child_environment, arguments, &class)?;
+        let output = output
+            .ok_or_else(|| Error::fatal(format!("remote-{}: no standard input", String::from_utf8_lossy(name))))?;
+        Ok(Self { name: name.to_vec(), output: Some(output), input, running })
+    }
+
+    pub(crate) fn name(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.name)
     }
 
     pub(crate) fn write_line(&mut self, line: &[u8]) -> Result<()> {
         let Some(output) = self.output.as_mut() else {
-            return Err(Error::fatal(format!("remote-{}: write to closed helper", self.name)));
+            return Err(Error::fatal(format!("remote-{}: write to closed helper", self.name())));
         };
         let mut bytes = line.to_vec();
         bytes.push(b'\n');
         output
             .write_all(&bytes)
+            .and_then(|()| output.flush())
+            .map_err(|error| {
+                Error::fatal(format!("write failure on remote helper: {}", crate::error::errno_text(&error)))
+            })
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let Some(output) = self.output.as_mut() else {
+            return Err(Error::fatal(format!("remote-{}: write to closed helper", self.name())));
+        };
+        output
+            .write_all(bytes)
             .and_then(|()| output.flush())
             .map_err(|error| {
                 Error::fatal(format!("write failure on remote helper: {}", crate::error::errno_text(&error)))
@@ -129,7 +154,7 @@ impl RemoteHelper {
         let mut capabilities = Vec::new();
         loop {
             let Some(line) = self.read_line()? else {
-                return Err(Error::fatal(format!("remote helper '{}' aborted session", self.name)));
+                return Err(Error::fatal(format!("remote helper '{}' aborted session", self.name())));
             };
             if line.is_empty() {
                 break;
@@ -146,13 +171,13 @@ impl RemoteHelper {
         line.extend_from_slice(value);
         self.write_line(&line)?;
         let Some(response) = self.read_line()? else {
-            return Err(Error::fatal(format!("remote helper '{}' aborted session", self.name)));
+            return Err(Error::fatal(format!("remote helper '{}' aborted session", self.name())));
         };
         match response.as_slice() {
             b"ok" => Ok(()),
             b"unsupported" => Ok(()),
             response if response.starts_with(b"error") => {
-                let prefix = format!("remote helper '{}' rejected option '", self.name).into_bytes();
+                let prefix = format!("remote helper '{}' rejected option '", self.name()).into_bytes();
                 Err(Error::fatal(message([
                     &prefix as _,
                     &name.as_bytes() as _,
@@ -161,7 +186,7 @@ impl RemoteHelper {
                 ])))
             }
             response => {
-                let prefix = format!("{} unexpectedly said: '", self.name).into_bytes();
+                let prefix = format!("{} unexpectedly said: '", self.name()).into_bytes();
                 warning(&message([
                     &prefix as _,
                     &response as _,
@@ -182,6 +207,44 @@ impl RemoteHelper {
         drop(input);
         running.finish()
     }
+}
+
+fn run_helper(
+    environment: &Environment,
+    arguments: Vec<OsString>,
+    class: &str,
+) -> Result<(Running, Option<ChildStdin>, BufReader<ChildStdout>)> {
+    let mut process = ChildProcess::new(environment, arguments);
+    process.stdin = Stream::Pipe;
+    process.stdout = Stream::Pipe;
+    process.stderr = Stream::Inherit;
+    process.silent_exec_failure = true;
+    process.class = Some(class);
+    let notices = Notices::default();
+    let mut running = process.start(&notices).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            let name = class.strip_prefix("remote-").unwrap_or(class);
+            return Error::fatal(format!("unable to find remote helper for '{name}'"));
+        }
+        let _ = notices.write_to(&mut std::io::stderr().lock());
+        Error::fatal(format!("unable to run {class}: {}", crate::error::errno_text(&error)))
+    })?;
+    let output = running.stdin.take();
+    let input = running
+        .stdout
+        .take()
+        .ok_or_else(|| Error::fatal(format!("{class}: no standard output")))?;
+    Ok((running, output, BufReader::new(input)))
+}
+
+fn start_helper(
+    environment: &Environment,
+    arguments: Vec<OsString>,
+    class: &str,
+) -> Result<(Running, ChildStdin, BufReader<ChildStdout>)> {
+    let (running, output, input) = run_helper(environment, arguments, class)?;
+    let output = output.ok_or_else(|| Error::fatal(format!("{class}: no standard input")))?;
+    Ok((running, output, input))
 }
 
 pub(crate) fn http_scheme(url: &[u8]) -> Option<&'static str> {
@@ -208,6 +271,47 @@ pub(crate) fn helper_scheme(url: &[u8]) -> Option<(&[u8], &[u8])> {
     }
     let command = url.get(at..)?.strip_prefix(b"::")?;
     Some((&url[..at], command))
+}
+
+/// The remote helper that upstream `transport_get` picks for `url` and `remote.<name>.vcs`.
+pub(crate) fn helper_for_url(url: &[u8], foreign_vcs: Option<&[u8]>) -> Option<Vec<u8>> {
+    if let Some((scheme, _)) = helper_scheme(url) {
+        return Some(scheme.to_vec());
+    }
+    if let Some(vcs) = foreign_vcs {
+        return Some(vcs.to_vec());
+    }
+    if http_scheme(url).is_some()
+        || !url::is_url(url)
+        || url.starts_with(b"file://")
+        || url.starts_with(b"git://")
+        || url.starts_with(b"ssh://")
+        || url.starts_with(b"git+ssh://")
+        || url.starts_with(b"ssh+git://")
+    {
+        return None;
+    }
+    let colon = url.iter().position(|&byte| byte == b':')?;
+    Some(url[..colon].to_vec())
+}
+
+/// The heads upstream `transport_fetch_refs` hands to the transport: those whose peer is not
+/// already at the same id, or all of them when none are left.
+pub(crate) fn fetch_heads(refs: &[crate::remote::FetchRef]) -> Vec<usize> {
+    let mut heads: Vec<usize> = refs
+        .iter()
+        .enumerate()
+        .filter(|(_, reference)| {
+            !(reference.peer_ref.is_some()
+                && !reference.old_oid.is_null()
+                && reference.peer_ref.as_ref().is_some_and(|peer| peer.old_oid == reference.old_oid))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if heads.is_empty() {
+        heads.extend(0..refs.len());
+    }
+    heads
 }
 
 /// The service names of a remote helper: upstream `connect_service_cmd` gives `git-` prefixed
@@ -437,6 +541,8 @@ pub struct Remote {
     pub server_options: Vec<Vec<u8>>,
     pub fetch: Refspec,
     pub push: Refspec,
+    /// `remote.<name>.vcs`: a remote helper that serves this remote whatever the URL says.
+    pub foreign_vcs: Option<Vec<u8>>,
 }
 
 fn remote_named<'a>(remotes: &'a mut Vec<Remote>, name: &[u8], hash: HashKind) -> &'a mut Remote {
@@ -451,6 +557,7 @@ fn remote_named<'a>(remotes: &'a mut Vec<Remote>, name: &[u8], hash: HashKind) -
         server_options: Vec::new(),
         fetch: Refspec::new_fetch(hash),
         push: Refspec::new_push(hash),
+        foreign_vcs: None,
     });
     let at = remotes.len() - 1;
     &mut remotes[at]
@@ -586,6 +693,9 @@ impl RemoteReader {
                 b"serveroption" => {
                     let value = entry.value.as_deref();
                     parse_transport_option(remote, value, &String::from_utf8_lossy(key))?;
+                }
+                b"vcs" => {
+                    remote.foreign_vcs = Some(string_value(entry)?);
                 }
                 _ => {}
             }
@@ -1130,6 +1240,11 @@ pub struct Transport {
     advertisement: Option<RefsAdvertisement>,
     family: connect::Family,
     bundle: bool,
+    /// A generic `<name>::` or `remote.<name>.vcs` helper, spawned on first use.
+    helper: Option<helper::Helper>,
+    git_dir: Option<std::path::PathBuf>,
+    helper_verbose: i32,
+    helper_progress: bool,
 }
 
 fn is_urlschemechar(first: bool, byte: u8) -> bool {
@@ -1158,23 +1273,41 @@ impl Transport {
     ) -> Result<Self> {
         let url = remote.url[0].clone();
         let is_http = http_scheme(&url);
-        if let Some(scheme) = is_http {
-            connect::check_transport_allowed(environment, config, scheme)?;
-        }
         let program = match uploadpack {
             Some(program) => program.to_vec(),
             None => remote.uploadpack.clone().unwrap_or_else(|| b"git-upload-pack".to_vec()),
         };
-        if let Some((helper, command)) = helper_scheme(&url) {
-            if helper != b"ext" {
-                return Err(Error::unsupported(message([
-                    &"remote helper '" as _,
-                    &helper as _,
-                    &"'" as _,
-                ])));
+        if let Some(name) = helper_for_url(&url, remote.foreign_vcs.as_deref()) {
+            if name.as_slice() == b"ext"
+                && let Some((_, command)) = helper_scheme(&url)
+            {
+                connect::check_transport_allowed(environment, config, "ext")?;
+                let ext = Some(command.to_vec());
+                return Ok(Self {
+                    environment: environment.clone(),
+                    config: config.clone(),
+                    url,
+                    program,
+                    cli_server_options: server_options,
+                    remote_server_options: remote.server_options.clone(),
+                    version: ProtocolVersion::V0,
+                    connection: None,
+                    is_http: false,
+                    ext,
+                    bundle: false,
+                    hash: HashKind::Sha1,
+                    advertisement: None,
+                    family: connect::Family::Auto,
+                    helper: None,
+                    git_dir: None,
+                    helper_verbose: 0,
+                    helper_progress: std::io::stderr().is_terminal(),
+                });
             }
-            connect::check_transport_allowed(environment, config, "ext")?;
-            let ext = Some(command.to_vec());
+            let kind = std::str::from_utf8(&name)
+                .map_err(|_| Error::unsupported("a remote helper name that is not UTF-8"))?;
+            connect::check_transport_allowed(environment, config, kind)?;
+            let helper = helper::Helper::new(name, remote.name.clone(), &url);
             return Ok(Self {
                 environment: environment.clone(),
                 config: config.clone(),
@@ -1185,12 +1318,19 @@ impl Transport {
                 version: ProtocolVersion::V0,
                 connection: None,
                 is_http: false,
-                ext,
+                ext: None,
                 bundle: false,
                 hash: HashKind::Sha1,
                 advertisement: None,
                 family: connect::Family::Auto,
+                helper: Some(helper),
+                git_dir: None,
+                helper_verbose: 0,
+                helper_progress: std::io::stderr().is_terminal(),
             });
+        }
+        if let Some(scheme) = is_http {
+            connect::check_transport_allowed(environment, config, scheme)?;
         }
         if url.starts_with(b"rsync:") {
             return Err(Error::fatal("git-over-rsync is no longer supported"));
@@ -1232,6 +1372,10 @@ impl Transport {
             advertisement: None,
             family: connect::Family::Auto,
             bundle,
+            helper: None,
+            git_dir: None,
+            helper_verbose: 0,
+            helper_progress: std::io::stderr().is_terminal(),
         })
     }
 
@@ -1249,11 +1393,88 @@ impl Transport {
         self.family = family;
     }
 
+    /// Whether this transport talks to a generic remote helper.
+    pub(crate) fn is_helper(&self) -> bool {
+        self.helper.is_some()
+    }
+
+    /// The directory the helper sees as `GIT_DIR`.
+    pub(crate) fn set_git_dir(&mut self, git_dir: std::path::PathBuf) {
+        self.git_dir = Some(git_dir);
+    }
+
+    /// Upstream `transport_set_verbosity`: an option only, so the helper sees what was asked.
+    pub(crate) fn set_verbosity(&mut self, verbosity: i32, progress: bool) {
+        self.helper_verbose = if verbosity >= 1 {
+            verbosity.min(3)
+        } else if verbosity < 0 {
+            -1
+        } else {
+            0
+        };
+        self.helper_progress = progress;
+    }
+
+    fn helper_session(&mut self) -> Result<&mut helper::Helper> {
+        let git_dir = match self.git_dir.clone() {
+            Some(path) => Some(path),
+            None => std::env::current_dir().ok().and_then(|directory| {
+                match crate::repository::Repository::discover(&self.environment, &directory) {
+                    Ok(crate::repository::Discovery::Found(repository)) => Some(repository.git_dir),
+                    _ => None,
+                }
+            }),
+        };
+        let (environment, family) = (&self.environment, self.family);
+        let (verbose, progress) = (self.helper_verbose, self.helper_progress);
+        let helper = self.helper.as_mut().ok_or_else(|| Error::fatal("BUG: not a remote helper transport"))?;
+        helper.spawn(environment, git_dir.as_deref(), verbose, progress, family)?;
+        Ok(helper)
+    }
+
+    /// Drives the helper's fetch or import command for the selected `heads`.
+    pub(crate) fn helper_fetch_refs(
+        &mut self,
+        repository: &Repository,
+        environment: &Environment,
+        directory: &std::path::Path,
+        refs: &mut [crate::remote::FetchRef],
+        heads: &[usize],
+        options: &helper::FetchOptions,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.helper_session()?.fetch_refs(repository, environment, directory, refs, heads, options)
+    }
+
+    /// Drives the helper's push or export command over `refs`.
+    pub(crate) fn helper_push_refs(
+        &mut self,
+        repository: &Repository,
+        environment: &Environment,
+        directory: &std::path::Path,
+        refs: &mut [crate::send_pack::Ref],
+        options: &helper::PushOptions,
+    ) -> Result<i32> {
+        self.helper_session()?.push_refs(repository, environment, directory, refs, options)
+    }
+
+    /// Lists the remote's refs for a push, as upstream `get_refs_list(transport, 1, ...)`.
+    pub(crate) fn helper_refs_for_push(&mut self) -> Result<RefsAdvertisement> {
+        let advertisement = self.helper_session()?.list(true)?;
+        self.hash = advertisement.hash;
+        Ok(advertisement)
+    }
+
     /// Lists the remote's refs, connecting on first use. Upstream
     /// `transport_get_remote_refs`.
     pub fn get_remote_refs(&mut self, options: &LsRefsOptions) -> Result<RefsAdvertisement> {
         if let Some(advertisement) = &self.advertisement {
             return Ok(advertisement.clone());
+        }
+        if self.helper.is_some() {
+            let advertisement = self.helper_session()?.list(false)?;
+            self.hash = advertisement.hash;
+            self.advertisement = Some(advertisement.clone());
+            return Ok(advertisement);
         }
         if self.bundle {
             let path = std::path::Path::new(OsStr::from_bytes(&self.url));
@@ -1583,6 +1804,9 @@ impl Transport {
     /// Upstream `transport_disconnect`: sends the final flush, waits for the child and
     /// reports whether disconnecting failed.
     pub fn disconnect(&mut self) -> bool {
+        if let Some(mut helper) = self.helper.take() {
+            return helper.disconnect() != 0;
+        }
         if self.is_http {
             return false;
         }
