@@ -4,6 +4,7 @@
 
 mod commit;
 mod flow;
+mod match_trees;
 mod message;
 mod state;
 mod strategy;
