@@ -1399,6 +1399,15 @@ pub fn pick_commits(
         return Ok(1);
     }
     rebase_state::remove_merge_state(session)?;
+    let maintenance_quiet = session.options.quiet && !session.options.verbose;
+    // Upstream ignores auto maintenance failures; the child's diagnostics reach the user.
+    let _ = crate::maintenance::run_auto_maintenance(
+        session.repository,
+        session.environment,
+        session.directory,
+        maintenance_quiet,
+        false,
+    );
     Ok(0)
 }
 
