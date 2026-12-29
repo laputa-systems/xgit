@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::environment::Environment;
+use crate::fetch::connectivity::{self, ConnectivityCheckMode};
 use crate::list_objects::{self, TraversalSink};
 use crate::object::ObjectKind;
 use crate::odb::{Odb, ReadError};
@@ -94,7 +95,8 @@ fn connectivity(
             return Ok(false);
         }
     }
-    let attempt = (|| -> Result<()> {
+    let (mode, _) = connectivity::configured_mode(repository, false);
+    let attempt = (|| -> Result<bool> {
         let mut revision = Revision::new(odb, repository, environment, directory, refs, config);
         {
             let options: &mut RevOptions = revision.options_mut();
@@ -113,12 +115,21 @@ fn connectivity(
             let _ = revision.add_revision_arg(&text, 0)?;
         }
         revision.prepare()?;
+        if mode != ConnectivityCheckMode::Full
+            && let Some(connected) =
+                connectivity::verify_incremental_revision(repository, odb, &mut revision, mode)?
+        {
+            if !connected {
+                let _ = odb.notices().write_to(diagnostics);
+            }
+            return Ok(connected);
+        }
         let mut sink = NullSink { odb };
         let _ = list_objects::traverse_commit_list_filtered(&mut revision, &mut sink, false)?;
-        Ok(())
+        Ok(true)
     })();
     match attempt {
-        Ok(()) => Ok(true),
+        Ok(connected) => Ok(connected),
         Err(error) => {
             traversal_error(diagnostics, &error)?;
             Ok(false)

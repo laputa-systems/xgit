@@ -3175,7 +3175,11 @@ fn store_updated_refs(
             fx.environment,
             fx.directory,
             &roots,
-            &connectivity::Options { allow_promisor: from_promisor, ..connectivity::Options::default() },
+            &connectivity::Options {
+                is_deepening_fetch: fx.deepen,
+                allow_promisor: from_promisor,
+                ..connectivity::Options::default()
+            },
         )?;
         if !connected {
             let _ = fx
