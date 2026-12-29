@@ -57,7 +57,6 @@ t5700-protocol-v1	20,22-24
 t5802-connect-helper	2-5
 t5810-proto-disable-local	53
 t5815-submodule-protos	3-4,6,8
-t6012-rev-list-simplify	28,30-31
 t6017-rev-list-stdin	19,21,23,25,27,29,31
 t6030-bisect-porcelain	70-71
 t6050-replace	37
