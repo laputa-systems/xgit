@@ -368,16 +368,38 @@ fn display_merge_messages(session: &mut Session<'_, '_>, output: &merge_ort::Mer
     Ok(())
 }
 
+enum BaseTree {
+    Tree(Oid),
+    Failed(Vec<merge_ort::Message>),
+}
+
+fn write_failure_messages(
+    session: &mut Session<'_, '_>,
+    messages: &[merge_ort::Message],
+) -> Result<()> {
+    let mut display = Vec::new();
+    for item in messages {
+        if item.error {
+            display.extend_from_slice(&item.text);
+            display.push(b'\n');
+        }
+    }
+    if display.is_empty() {
+        return Ok(());
+    }
+    session.write_err(&display)
+}
+
 fn merge_base_tree(
     session: &Session<'_, '_>,
     options: &mut MergeOptions,
     bases: &[Oid],
     call_depth: usize,
     subtree: Option<&[u8]>,
-) -> Result<Oid> {
+) -> Result<BaseTree> {
     match bases.len() {
-        0 => session.empty_tree(),
-        1 => tree_of_commit(session, &bases[0]),
+        0 => Ok(BaseTree::Tree(session.empty_tree()?)),
+        1 => Ok(BaseTree::Tree(tree_of_commit(session, &bases[0])?)),
         2 => {
             let inner = merge_ort::merge_bases(
                 session.repository,
@@ -390,10 +412,10 @@ fn merge_base_tree(
             let (inner_tree, inner_ancestor) = match inner.len() {
                 0 => (session.empty_tree()?, b"empty tree".to_vec()),
                 1 => (tree_of_commit(session, &inner[0])?, abbreviated_oid(session, &inner[0])),
-                _ => (
-                    merge_base_tree(session, options, &inner, call_depth + 1, subtree)?,
-                    b"merged common ancestors".to_vec(),
-                ),
+                _ => match merge_base_tree(session, options, &inner, call_depth + 1, subtree)? {
+                    BaseTree::Tree(tree) => (tree, b"merged common ancestors".to_vec()),
+                    BaseTree::Failed(messages) => return Ok(BaseTree::Failed(messages)),
+                },
             };
             let left_tree = tree_of_commit(session, &bases[0])?;
             let mut right_tree = tree_of_commit(session, &bases[1])?;
@@ -422,7 +444,13 @@ fn merge_base_tree(
                 b"Temporary merge branch 2",
                 call_depth,
             )?;
-            output.tree.ok_or_else(|| Error::fatal("failure to merge"))
+            if output.failed {
+                return Ok(BaseTree::Failed(output.messages));
+            }
+            output
+                .tree
+                .map(BaseTree::Tree)
+                .ok_or_else(|| Error::fatal("failure to merge"))
         }
         _ => Err(Error::unsupported("recursive merge with more than two merge bases")),
     }
@@ -452,10 +480,15 @@ fn merge_two_head(
             if only_first_base {
                 (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0]))
             } else {
-                (
-                    merge_base_tree(session, &mut options, common, 1, subtree.as_deref())?,
-                    b"merged common ancestors".to_vec(),
-                )
+                let tree = match merge_base_tree(session, &mut options, common, 1, subtree.as_deref())? {
+                    BaseTree::Tree(tree) => tree,
+                    BaseTree::Failed(messages) => {
+                        session.flush_messages()?;
+                        write_failure_messages(session, &messages)?;
+                        return Ok(StrategyResult::Unhandled { ret: 2 });
+                    }
+                };
+                (tree, b"merged common ancestors".to_vec())
             }
         }
     };
@@ -488,6 +521,11 @@ fn merge_two_head(
             return Err(error);
         }
     };
+    if output.failed {
+        session.flush_messages()?;
+        write_failure_messages(session, &output.messages)?;
+        return Ok(StrategyResult::Unhandled { ret: 2 });
+    }
     let Some(result_tree) = output.tree else {
         return Err(Error::fatal("failure to merge"));
     };

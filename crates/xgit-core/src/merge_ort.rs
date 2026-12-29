@@ -2,6 +2,7 @@
 
 mod merge;
 
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::attributes::Attributes;
@@ -183,11 +184,15 @@ pub struct Message {
     pub paths: Vec<Vec<u8>>,
     pub kind: &'static str,
     pub text: Vec<u8>,
+    /// Upstream `ERROR_*` types: shown instead of regular conflicts when a merge fails.
+    pub error: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct MergeOutput {
     pub clean: bool,
+    /// Upstream `result.clean < 0`: the merge stopped on an error, not conflicts.
+    pub failed: bool,
     pub tree: Option<Oid>,
     pub conflicted_files: Vec<ConflictFile>,
     pub messages: Vec<Message>,
@@ -273,10 +278,25 @@ pub(crate) struct Settings {
     pub verbosity: i32,
 }
 
-pub(crate) fn load_settings(config: &Config, options: &Options, odb: &Odb) -> Result<Settings> {
+pub(crate) fn load_settings(
+    config: &Config,
+    environment: &Environment,
+    options: &Options,
+    odb: &Odb,
+) -> Result<Settings> {
     let verbosity = match options.verbosity {
         Some(value) => value,
-        None => config.integer("merge.verbosity")?.unwrap_or(2) as i32,
+        None => {
+            let mut verbosity = match config.get("merge.verbosity") {
+                Some(entry) => entry.small_integer()? as i32,
+                None => 2,
+            };
+            if let Some(value) = environment.get("GIT_MERGE_VERBOSITY") {
+                verbosity = crate::number::leading_decimal(value.as_bytes())
+                    .map_or(0, |(number, _)| number as i32);
+            }
+            verbosity
+        }
     };
     let mut rename_limit = config.integer("diff.renamelimit")?.unwrap_or(-1);
     if let Some(value) = config.integer("merge.renamelimit")? {
@@ -358,7 +378,7 @@ pub fn merge_tree(
     branch2: &[u8],
     allow_unrelated: bool,
 ) -> Result<MergeOutput> {
-    let settings = load_settings(&repository.config, options, odb)?;
+    let settings = load_settings(&repository.config, environment, options, odb)?;
     if settings.renormalize {
         return Err(Error::unsupported("merge.renormalize"));
     }
@@ -369,7 +389,7 @@ pub fn merge_tree(
         repository.work_tree.as_deref(),
         Some(repository.common_dir.as_path()),
     )?;
-    let mut runner = merge::Runner::new(odb, &writer, &attributes, settings, repository);
+    let mut runner = merge::Runner::new(odb, environment, &writer, &attributes, settings, repository);
     runner.run(
         repository,
         environment,
@@ -427,7 +447,7 @@ pub fn merge_nonrecursive_depth(
     branch2: &[u8],
     call_depth: usize,
 ) -> Result<MergeOutput> {
-    let settings = load_settings(&repository.config, options, odb)?;
+    let settings = load_settings(&repository.config, environment, options, odb)?;
     if settings.renormalize {
         return Err(Error::unsupported("merge.renormalize"));
     }
@@ -438,7 +458,7 @@ pub fn merge_nonrecursive_depth(
         repository.work_tree.as_deref(),
         Some(repository.common_dir.as_path()),
     )?;
-    let runner = merge::Runner::new(odb, &writer, &attributes, settings, repository);
+    let runner = merge::Runner::new(odb, environment, &writer, &attributes, settings, repository);
     let outcome = runner.nonrecursive(
         base_tree,
         head_tree,
@@ -450,6 +470,7 @@ pub fn merge_nonrecursive_depth(
     )?;
     Ok(MergeOutput {
         clean: outcome.clean,
+        failed: outcome.failed,
         tree: outcome.tree,
         conflicted_files: outcome.conflicted_files,
         messages: outcome.messages,

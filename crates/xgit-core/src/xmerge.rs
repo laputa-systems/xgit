@@ -2,6 +2,7 @@
 //! `xdiff/xmerge.c` and the built-in low-level merge drivers in `merge-ll.c`.
 
 mod compact;
+pub(crate) mod driver;
 mod histogram;
 #[allow(dead_code, reason = "shares the xdiff engine for raw changed flags")]
 mod raw_engine;
