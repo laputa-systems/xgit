@@ -690,7 +690,7 @@ t5730-protocol-v2-bundle-uri-file	F	S13	excluded	owner approval 2026-12-24: no c
 t5731-protocol-v2-bundle-uri-git	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
 t5732-protocol-v2-bundle-uri-http	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
 t5750-bundle-uri-parse	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
-t5801-remote-helpers	F	S14	required	
+t5801-remote-helpers	F	S14	required		transport
 t5802-connect-helper	F	S13	required	
 t5810-proto-disable-local	F	S13	required	
 t5811-proto-disable-git	F	S14	required	
