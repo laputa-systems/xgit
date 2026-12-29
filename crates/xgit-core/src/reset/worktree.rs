@@ -14,7 +14,7 @@ use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext};
 use crate::repository::Repository;
 use crate::reset::{report_update_failure, tree_of};
-use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
+use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees_porcelain};
 use crate::{Error, Result};
 
 /// The bits of upstream `RESET_WORKING_TREE_*`.
@@ -325,7 +325,17 @@ pub fn reset_working_tree(
         worktree_cow_commit: None,
     };
     let settings = crate::index::Settings::from_config(&repository.config)?;
-    unpack_trees(repository, environment, odb, &mut index, &trees, &unpack_options, &settings)?;
+    let action: &[u8] = if flags.hard { b"reset" } else { b"checkout" };
+    unpack_trees_porcelain(
+        repository,
+        environment,
+        odb,
+        &mut index,
+        &trees,
+        &unpack_options,
+        &settings,
+        action,
+    )?;
     if flags.dry_run {
         return Ok(());
     }

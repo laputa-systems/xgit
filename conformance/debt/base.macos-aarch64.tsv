@@ -39,7 +39,6 @@ t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5330-no-lazy-fetch-with-commit-graph	4
 t5400-send-pack	13
-t5403-post-checkout-hook	9,13
 t5409-colorize-remote-messages	15
 t5510-fetch	41,236
 t5514-fetch-multiple	7
