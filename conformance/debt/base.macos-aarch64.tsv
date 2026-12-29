@@ -70,7 +70,6 @@ t6120-describe	95
 t6401-merge-criss-cross	2-4
 t6402-merge-rename	23,28
 t6406-merge-attr	7-9,11,13
-t6409-merge-subtree	2,6,9,11-12
 t6418-merge-text-auto	3-5,10-11
 t6419-merge-ignorecase	1
 t6421-merge-partial-clone	1-3
