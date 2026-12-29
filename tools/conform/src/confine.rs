@@ -130,7 +130,7 @@ impl Confinement {
         let scratch = canonical(scratch)?;
         if cfg!(target_os = "macos") {
             let mut command = Command::new("/usr/bin/sandbox-exec");
-            command.arg("-p").arg(policy(&self.prefix, &scratch)?).arg("/bin/sh");
+            command.arg("-p").arg(policy(&self.prefix, &scratch, &self.tree.join("t"))?).arg("/bin/sh");
             return Ok(command);
         }
         if !cfg!(target_os = "linux") {
@@ -317,9 +317,11 @@ fn findings(output: &str) -> Result<Vec<String>, String> {
 }
 
 /// A policy that makes delegating to any other Git fail with EPERM instead of passing a
-/// case. Programs named `git`, `git-*` or `scalar` run only from the subject's prefix and
-/// from the scratch directory, where scripts write their own fixtures. The last match wins.
-fn policy(prefix: &Path, scratch: &Path) -> Result<String, String> {
+/// case. Programs named `git`, `git-*` or `scalar` run only from the subject's prefix, from
+/// the scratch directory, where scripts write their own fixtures, and from the oracle's `t/`
+/// tree, whose `git-remote-*` files are test fixtures (such as t5801's `git-remote-testgit`)
+/// rather than Git. The last match wins.
+fn policy(prefix: &Path, scratch: &Path, fixtures: &Path) -> Result<String, String> {
     let allowed = |path: &Path| {
         let text = path.to_str().filter(|text| !text.contains(['"', '\\']));
         text.map(|text| format!("(subpath \"{text}\")")).ok_or(format!("unusable path {}", path.display()))
@@ -327,9 +329,10 @@ fn policy(prefix: &Path, scratch: &Path) -> Result<String, String> {
     Ok(format!(
         "(version 1)(allow default)\
          (deny process-exec (regex #\"/(git|git-[^/]*|scalar)$\"))\
-         (allow process-exec {}{})",
+         (allow process-exec {}{}{})",
         allowed(prefix)?,
-        allowed(scratch)?
+        allowed(scratch)?,
+        allowed(fixtures)?
     ))
 }
 
