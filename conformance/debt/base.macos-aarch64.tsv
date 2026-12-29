@@ -7,7 +7,7 @@ t0020-crlf	27
 t0090-cache-tree	22
 t0210-trace2-normal	14
 t0410-partial-clone	11,13-17,34,41
-t0411-clone-from-partial	5-7
+t0411-clone-from-partial	5,7
 t0611-reftable-httpd	1
 t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
@@ -53,7 +53,6 @@ t5539-fetch-http-shallow	3
 t5545-push-options	4
 t5547-push-quarantine	7-8
 t5604-clone-reference	27-29,31,33,35
-t5607-clone-bundle	3,5-6,8,12-13,17
 t5614-clone-submodules-shallow	2-7,9
 t5617-clone-submodules-remote	3-9
 t5619-clone-local-ambiguous-transport	1-2
@@ -85,7 +84,6 @@ t6436-merge-overwrite	11-13
 t6439-merge-co-error-msgs	2-6
 t6501-freshen-objects	30
 t6700-tree-depth	8,10,12
-t7408-submodule-reference	6,9,11,15
 t7423-submodule-symlinks	4-6
 t7425-submodule-gitdir-path-extension	7,9
 t7427-submodule-object-storage-format	5-6
