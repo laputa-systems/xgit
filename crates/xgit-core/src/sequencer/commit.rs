@@ -19,7 +19,6 @@ use crate::odb::Notices;
 use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Resolution, SymbolicPolicy};
 use crate::stripspace;
-use crate::tree::{self, Mode};
 use crate::{Error, Result};
 
 use super::state::{delete_ref, ref_exists, resolve_head, seq_dir, todo_path};
@@ -153,39 +152,6 @@ pub(crate) fn head_commit(session: &mut Session<'_, '_>) -> SResult<Option<(Oid,
     }
 }
 
-fn flatten_tree(
-    odb: &crate::odb::Odb,
-    tree_oid: Oid,
-    out: &mut std::collections::BTreeMap<Vec<u8>, (Mode, Oid)>,
-) -> Result<()> {
-    let mut stack = vec![(Vec::new(), tree_oid)];
-    while let Some((prefix, oid)) = stack.pop() {
-        let Some(object) = odb.read(&oid)? else {
-            return Err(Error::fatal(format!("Could not read {oid}")));
-        };
-        if object.kind != ObjectKind::Tree {
-            return Err(Error::fatal(format!("Could not read {oid}")));
-        }
-        let mut children = Vec::new();
-        for entry in tree::entries(&object.data, oid.kind()) {
-            let entry = entry?;
-            let mut path = prefix.clone();
-            path.extend_from_slice(entry.name);
-            if entry.mode.is_directory() {
-                let mut child = path;
-                child.push(b'/');
-                children.push((child, entry.oid));
-            } else {
-                out.insert(path, (entry.mode, entry.oid));
-            }
-        }
-        for child in children.into_iter().rev() {
-            stack.push(child);
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn index_differs_from_head(session: &mut Session<'_, '_>) -> SResult<bool> {
     let head = head_commit(session)?;
     let head_tree = match &head {
@@ -203,27 +169,9 @@ pub(crate) fn index_differs_from_head(session: &mut Session<'_, '_>) -> SResult<
 }
 
 fn index_differs_from_tree(session: &Session<'_, '_>, head_tree: &Oid) -> SResult<bool> {
-    let mut leaves = std::collections::BTreeMap::new();
-    flatten_tree(session.odb, *head_tree, &mut leaves).map_err(Failure::Fatal)?;
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in session.index.entries() {
-        if entry.intent_to_add {
-            continue;
-        }
-        if entry.stage != Stage::Merged {
-            return Ok(true);
-        }
-        seen.insert(entry.path.clone());
-        match leaves.get(&entry.path) {
-            Some((mode, oid)) => {
-                if *mode != entry.mode || *oid != entry.oid {
-                    return Ok(true);
-                }
-            }
-            None => return Ok(true),
-        }
-    }
-    Ok(leaves.keys().any(|path| !seen.contains(path)))
+    let changes = crate::diff_lib::index_changes_from_tree(session.odb, &session.index, head_tree, true)
+        .map_err(Failure::Fatal)?;
+    Ok(!changes.is_empty())
 }
 
 pub(crate) fn index_unchanged_against(session: &mut Session<'_, '_>, head_tree: &Oid) -> SResult<bool> {

@@ -506,27 +506,27 @@ impl Unpacker<'_> {
             return Ok(());
         }
         let name = ce.entry.path.clone();
-        let mut directory = name.clone();
-        directory.push(b'/');
-        let indices: Vec<usize> = self
-            .src
-            .iter()
-            .enumerate()
-            .filter(|(_, source)| source.entry.path.starts_with(&directory))
-            .map(|(idx, _)| idx)
-            .collect();
-        for idx in indices {
-            if self.src[idx].entry.stage != Stage::Merged {
-                continue;
+        let start = self.src.partition_point(|source| source.entry.path.as_slice() < name.as_slice());
+        let mut idx = start;
+        while idx < self.src.len() {
+            let other = self.src[idx].entry.clone();
+            if other.path.len() < name.len()
+                || other.path[..name.len()] != name[..]
+                || other.path.get(name.len()) != Some(&b'/')
+            {
+                break;
             }
-            let arg = Arg::from_source(&self.src[idx]);
-            self.verify_uptodate(&arg, Reject::NotUptodateFile)?;
-            let mut pending = Pending::plain(self.src[idx].entry.clone());
-            pending.new_skip_worktree = self.src[idx].new_skip_worktree;
-            pending.remove = true;
-            pending.wt_remove = true;
-            self.result_add(pending)?;
-            self.mark_ce_used(idx);
+            if other.stage == Stage::Merged {
+                let arg = Arg::from_source(&self.src[idx]);
+                self.verify_uptodate(&arg, Reject::NotUptodateFile)?;
+                let mut pending = Pending::plain(other);
+                pending.new_skip_worktree = self.src[idx].new_skip_worktree;
+                pending.remove = true;
+                pending.wt_remove = true;
+                self.result_add(pending)?;
+                self.mark_ce_used(idx);
+            }
+            idx += 1;
         }
         self.invalidate_ce_path(&ce.entry);
         if self.has_untracked_in(&name)? {

@@ -8,6 +8,7 @@ use crate::attributes::Attributes;
 use crate::config::Config;
 use crate::environment::Environment;
 use crate::error::message;
+use crate::index::{AddOptions, Entry, Index, Settings as IndexSettings, Stage};
 use crate::loose;
 use crate::object::{self, ObjectKind};
 use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
@@ -190,6 +191,72 @@ pub struct MergeOutput {
     pub tree: Option<Oid>,
     pub conflicted_files: Vec<ConflictFile>,
     pub messages: Vec<Message>,
+}
+
+/// Upstream `record_conflicted_index_entries`: records the conflicted paths' stages.
+///
+/// Replaces the stage-0 entries of conflicted paths with their stages, writing conflict
+/// contents to the worktree even when the path is outside the sparse-checkout definition.
+///
+/// # Errors
+///
+/// Fails when the sparse-checkout patterns cannot be read, the index cannot be expanded, or
+/// a conflicted entry cannot be written or added.
+pub fn record_conflicted_index_entries(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    conflicts: &[ConflictFile],
+) -> Result<()> {
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    if index.is_sparse() {
+        let settings = crate::sparse::SparseSettings::from_config(repository, environment)?;
+        if settings.apply_sparse_checkout
+            && let Some(patterns) = crate::sparse::PatternList::from_repository(
+                &repository.git_dir,
+                settings.core_sparse_checkout_cone,
+                crate::sparse::ignore_case(repository)?,
+                odb.notices(),
+            )?
+            && conflicts.iter().any(|conflict| !patterns.path_in_sparse_checkout(&conflict.path))
+        {
+            crate::index::ensure_full_index(index, repository, environment, odb)?;
+        }
+    }
+    let settings = IndexSettings::from_config(&repository.config)?;
+    let mut checkout = crate::entry::Checkout::new(repository, environment, odb)?;
+    checkout.force = true;
+    checkout.quiet = true;
+    checkout.refresh_cache = true;
+    let mut at = 0usize;
+    while at < conflicts.len() {
+        let path = conflicts[at].path.clone();
+        let mut end = at;
+        while end < conflicts.len() && conflicts[end].path == path {
+            end += 1;
+        }
+        if let Some(entry) = index.find(&path, Stage::Merged)?.cloned()
+            && entry.skip_worktree
+        {
+            checkout.checkout_entry(index, &entry, None)?;
+        }
+        index.remove(&path)?;
+        for conflict in &conflicts[at..end] {
+            let stage = match conflict.stage {
+                1 => Stage::Base,
+                2 => Stage::Ours,
+                3 => Stage::Theirs,
+                _ => continue,
+            };
+            let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
+            index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
+        }
+        at = end;
+    }
+    Ok(())
 }
 
 /// Settings derived from the command, configuration and environment for one merge.

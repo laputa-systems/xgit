@@ -58,7 +58,12 @@ fn read_tree_some(
             if index.is_sparse() {
                 let mut dirpath = path.to_vec();
                 dirpath.push(b'/');
-                if let Some(old) = index.find(&dirpath, Stage::Merged)?.cloned()
+                let old = match index.find(&dirpath, Stage::Merged) {
+                    Ok(old) => old.cloned(),
+                    Err(Error::Unsupported(_)) => None,
+                    Err(error) => return Err(error),
+                };
+                if let Some(old) = old
                     && old.mode.is_directory()
                 {
                     if old.oid == entry.oid {
@@ -76,9 +81,13 @@ fn read_tree_some(
             }
             return Ok(Visit::Recurse);
         }
-        let same = index
-            .find(path, Stage::Merged)?
-            .is_some_and(|old| old.mode == entry.mode && !old.intent_to_add && old.oid == entry.oid);
+        let same = {
+            let icase = session.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+            index.expand_to_path(session.repository, session.environment, session.odb, path, icase)?;
+            index
+                .find(path, Stage::Merged)?
+                .is_some_and(|old| old.mode == entry.mode && !old.intent_to_add && old.oid == entry.oid)
+        };
         if !same {
             let new_entry = Entry::new(path.to_vec(), Stage::Merged, entry.mode, entry.oid);
             index.add(new_entry, AddOptions { add: true, replace: true }, settings)?;

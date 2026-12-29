@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 
 
 use crate::index::{
-    AddOptions, Entry, FullIndex, Index, RefreshOptions, Settings as IndexSettings, Stage, Storage,
+    Entry, FullIndex, Index, RefreshOptions, Settings as IndexSettings, Stage, Storage,
     Worktree, WritePolicy,
 };
 use crate::lockfile::Lock;
@@ -135,34 +135,7 @@ pub(crate) fn index_changes(session: &Session<'_, '_>, tree: &Oid) -> Result<Vec
     let mut refresh = RefreshOptions::default();
     refresh.ignore_missing = true;
     let _ = index.refresh(&worktree, refresh)?;
-    let head_entries = tree_entries(session.odb, Some(*tree))?;
-    let mut index_entries: BTreeMap<Vec<u8>, (Mode, Oid)> = BTreeMap::new();
-    let mut unmerged: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for entry in index.entries() {
-        if entry.stage != Stage::Merged {
-            unmerged.insert(entry.path.clone());
-            index_entries.remove(&entry.path);
-            continue;
-        }
-        if entry.intent_to_add {
-            index_entries.insert(entry.path.clone(), (entry.mode, entry.oid));
-            continue;
-        }
-        index_entries.insert(entry.path.clone(), (entry.mode, entry.oid));
-    }
-    let mut changed = Vec::new();
-    let keys: BTreeSet<Vec<u8>> = head_entries
-        .keys()
-        .chain(index_entries.keys())
-        .chain(unmerged.iter())
-        .cloned()
-        .collect();
-    for path in keys {
-        if unmerged.contains(&path) || head_entries.get(&path) != index_entries.get(&path) {
-            changed.push(path);
-        }
-    }
-    Ok(changed)
+    crate::diff_lib::index_changes_from_tree(session.odb, &index, tree, false)
 }
 
 fn print_local_changes(session: &mut Session<'_, '_>, paths: &[Vec<u8>]) -> Result<()> {
@@ -206,7 +179,7 @@ fn dirty_worktree_paths(
     }
     for path in changed {
         let Some(entry) = index_by_path.get(path.as_slice()) else { continue };
-        if entry.mode == Mode::GITLINK {
+        if entry.mode == Mode::GITLINK || entry.skip_worktree {
             continue;
         }
         match worktree.lstat(path) {
@@ -235,28 +208,13 @@ fn dirty_worktree_paths(
 }
 
 fn record_conflicts(session: &Session<'_, '_>, index: &mut Index, output: &merge_ort::MergeOutput) -> Result<()> {
-    let settings = IndexSettings::from_config(&session.repository.config)?;
-    let mut at = 0usize;
-    while at < output.conflicted_files.len() {
-        let path = output.conflicted_files[at].path.clone();
-        let mut end = at;
-        while end < output.conflicted_files.len() && output.conflicted_files[end].path == path {
-            end += 1;
-        }
-        index.remove(&path)?;
-        for conflict in &output.conflicted_files[at..end] {
-            let stage = match conflict.stage {
-                1 => Stage::Base,
-                2 => Stage::Ours,
-                3 => Stage::Theirs,
-                _ => continue,
-            };
-            let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
-            index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
-        }
-        at = end;
-    }
-    Ok(())
+    crate::merge_ort::record_conflicted_index_entries(
+        session.repository,
+        session.environment,
+        session.odb,
+        index,
+        &output.conflicted_files,
+    )
 }
 
 fn update_auto_merge(session: &Session<'_, '_>, tree: &Oid) -> Result<()> {
