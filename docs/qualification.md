@@ -33,6 +33,9 @@ below with a probe in the subject's place and repeat every attempt from the `upl
 Limits: `test-tool` contains upstream code and stays reachable on both. macOS does not stop reading,
 nor a Git under another name. Linux finds Gits in system directories by name (`git`, `git-*`,
 `scalar`, `libgit2*`, `git-core/`), so a renamed one there would be missed; the pinned image has none.
+The macOS policy lets the two remote-helper test fixtures in the oracle's `t/t5801` directory
+(`git-remote-testgit`, `git-remote-nourl`) start by exact path, because the script runs them from
+there and they are fixtures rather than Git; no other program in the oracle tree is allowed.
 
 ## Nine-cell pure matrix
 
