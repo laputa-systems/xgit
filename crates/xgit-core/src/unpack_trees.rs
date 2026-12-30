@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 
+use crate::attributes::Direction as AttributeDirection;
 use crate::cache_tree::{self, WriteFlags};
 use crate::convert::CheckoutMetadata;
 use crate::entry::Checkout;
@@ -999,6 +1000,7 @@ impl<'a> Unpacker<'a> {
             (None, _) => None,
         };
         let mut checkout = Checkout::new(self.repository, self.environment, self.odb)?;
+        checkout.set_attribute_direction(AttributeDirection::Checkout);
         checkout.force = true;
         checkout.quiet = true;
         checkout.refresh_cache = true;

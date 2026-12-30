@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, symlink};
 use std::path::Path;
 
-use crate::attributes::Sources;
+use crate::attributes::{Direction as AttributeDirection, Sources};
 use crate::convert::{CheckoutMetadata, Converter, DelayedCheckout, Smudged};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
@@ -189,6 +189,12 @@ impl<'a> Checkout<'a> {
 
     pub fn worktree(&self) -> &Worktree<'_> {
         &self.worktree
+    }
+
+    /// Selects which `.gitattributes` the written files are converted by. Upstream
+    /// `git_attr_set_direction`.
+    pub(crate) fn set_attribute_direction(&mut self, direction: AttributeDirection) {
+        self.converter.set_direction(direction);
     }
 
     /// Writes one entry to the worktree, or to a temporary file when `topath` is given and
