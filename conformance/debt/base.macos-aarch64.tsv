@@ -39,7 +39,6 @@ t4054-diff-bogus-tree	14
 t4059-diff-submodule-not-initialized	4-5,8
 t4064-diff-oidfind	4,9
 t4202-log	129-136
-t4203-mailmap	27,29,50
 t4204-patch-id	5
 t4213-log-tabexpand	2-3
 t4216-log-bloom	131
