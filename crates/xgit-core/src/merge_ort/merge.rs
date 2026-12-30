@@ -2638,6 +2638,58 @@ impl<'a> Runner<'a> {
         })
     }
 
+    fn virtual_merge_base(&self, directory: &Path, bases: &[Oid], call_depth: usize) -> Result<Oid> {
+        let mut merged_tree = super::tree_of_commit(self.odb, &bases[0])?;
+        let mut processed: Vec<Oid> = vec![bases[0]];
+        for &next in &bases[1..] {
+            // The virtual merge commit's parents are every processed base; its merge bases
+            // with `next` are those of `next` against that union.
+            let inner = if processed.len() == 1 {
+                super::merge_bases(
+                    self.repository,
+                    self.environment,
+                    directory,
+                    self.odb,
+                    processed[0],
+                    next,
+                )?
+            } else {
+                let mut walk = Walk::new(self.odb, self.repository, self.environment, directory);
+                walk.merge_bases_many(next, &processed)?
+            };
+            let inner: Vec<Oid> = inner.into_iter().rev().collect();
+            let (inner_tree, inner_ancestor) = match inner.len() {
+                0 => (super::empty_tree(self.odb)?, b"empty tree".to_vec()),
+                1 => {
+                    let hex = inner[0].to_string();
+                    let digits = self.odb.unique_digits(&inner[0], crate::diff::DEFAULT_ABBREV)?;
+                    (super::tree_of_commit(self.odb, &inner[0])?, hex.into_bytes()[..digits].to_vec())
+                }
+                _ => (
+                    self.virtual_merge_base(directory, &inner, call_depth + 1)?,
+                    b"merged common ancestors".to_vec(),
+                ),
+            };
+            let left_tree = merged_tree;
+            let right_tree = super::tree_of_commit(self.odb, &next)?;
+            let outcome = self.nonrecursive(
+                inner_tree,
+                left_tree,
+                right_tree,
+                b"Temporary merge branch 1".to_vec(),
+                b"Temporary merge branch 2".to_vec(),
+                inner_ancestor,
+                call_depth,
+            )?;
+            if outcome.failed {
+                return Err(Error::fatal("failure to merge"));
+            }
+            merged_tree = outcome.tree.ok_or_else(|| Error::fatal("failure to merge"))?;
+            processed.push(next);
+        }
+        Ok(merged_tree)
+    }
+
     pub fn run(
         &mut self,
         repository: &Repository,
@@ -2686,10 +2738,11 @@ impl<'a> Runner<'a> {
         } else if bases.len() == 1 {
             let oid = bases[0];
             let hex = oid.to_string();
-            let short = hex.as_bytes().iter().take(7).copied().collect::<Vec<u8>>();
+            let digits = self.odb.unique_digits(&oid, crate::diff::DEFAULT_ABBREV)?;
+            let short = hex.as_bytes()[..digits].to_vec();
             (super::tree_of_commit(self.odb, &oid)?, short)
         } else {
-            return Err(Error::unsupported("recursive merge with multiple merge bases"));
+            (self.virtual_merge_base(directory, &bases, 1)?, b"merged common ancestors".to_vec())
         };
         let outcome = self.nonrecursive(
             base_tree,
