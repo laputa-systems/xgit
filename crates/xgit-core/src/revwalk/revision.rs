@@ -46,6 +46,9 @@ pub const NOT_USER_GIVEN: u32 = NOT_USER_GIVEN_FLAG;
 pub const ANCESTRY_PATH: u32 = 1 << 27;
 pub(super) const CHILD_VISITED: u32 = 1 << 28;
 
+pub const KEPT_PACK_ON_DISK: u32 = 1 << 0;
+pub const KEPT_PACK_IN_CORE: u32 = 1 << 1;
+
 const TIME_MAX: i64 = i64::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +98,8 @@ pub struct RevOptions {
     pub edge_hint: bool,
     pub edge_hint_aggressive: bool,
     pub unpacked: bool,
+    pub no_kept_objects: bool,
+    pub keep_pack_cache_flags: u32,
     pub tree_blobs_in_commit_order: bool,
     pub verify_objects: bool,
     pub exclude_promisor_objects: bool,
@@ -156,6 +161,8 @@ impl Default for RevOptions {
             edge_hint: false,
             edge_hint_aggressive: false,
             unpacked: false,
+            no_kept_objects: false,
+            keep_pack_cache_flags: 0,
             tree_blobs_in_commit_order: false,
             verify_objects: false,
             exclude_promisor_objects: false,
@@ -266,6 +273,7 @@ pub struct Revision<'a> {
     pub(super) reversed_commits: Option<Vec<RevCommit>>,
     pub(super) reversed_pos: usize,
     pub(super) bisect_distances: HashMap<Oid, i32>,
+    kept_packs: Option<Vec<crate::packidx::PackIndex>>,
     bloom_settings: Option<crate::bloom::BloomFilterSettings>,
     bloom_keyvecs: Vec<crate::bloom::BloomKeyVec>,
     bloom_active: bool,
@@ -327,6 +335,7 @@ impl<'a> Revision<'a> {
             reversed_commits: None,
             reversed_pos: 0,
             bisect_distances: HashMap::new(),
+            kept_packs: None,
             bloom_settings: None,
             bloom_keyvecs: Vec::new(),
             bloom_active: false,
@@ -1814,6 +1823,7 @@ impl<'a> Revision<'a> {
                 || o.print_parents
                 || o.edge_hint
                 || o.unpacked
+                || o.no_kept_objects
                 || o.graph
                 || o.children
         };
@@ -2592,6 +2602,9 @@ impl<'a> Revision<'a> {
         if self.options.unpacked && self.is_packed(&oid)? {
             return Ok(false);
         }
+        if self.options.no_kept_objects && self.object_in_kept_pack(&oid)? {
+            return Ok(false);
+        }
         if flags & UNINTERESTING != 0 {
             return Ok(false);
         }
@@ -2637,6 +2650,20 @@ impl<'a> Revision<'a> {
             Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
             Err(ReadError::Failed(error)) => Err(error),
         }
+    }
+
+    fn object_in_kept_pack(&mut self, oid: &Oid) -> Result<bool> {
+        if self.options.keep_pack_cache_flags == 0 {
+            return Ok(false);
+        }
+        if self.kept_packs.is_none() {
+            let flags = self.options.keep_pack_cache_flags;
+            self.kept_packs = Some(crate::packwrite::kept_pack_indices(self.odb, flags)?);
+        }
+        Ok(self
+            .kept_packs
+            .as_ref()
+            .is_some_and(|packs| packs.iter().any(|index| index.find(oid).is_some())))
     }
 }
 

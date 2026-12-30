@@ -12,8 +12,9 @@ mod simplify;
 
 #[doc(inline)]
 pub use revision::{
-    Flags, RevCommit, RevOptions, Revision, SortOrder, ANCESTRY_PATH, BOUNDARY, NOT_USER_GIVEN,
-    BOTTOM, PATCHSAME, SEEN, SHOWN, SYMMETRIC_LEFT, TREESAME, UNINTERESTING, stdin_lines,
+    Flags, RevCommit, RevOptions, Revision, SortOrder, ANCESTRY_PATH, BOUNDARY, KEPT_PACK_IN_CORE,
+    KEPT_PACK_ON_DISK, NOT_USER_GIVEN, BOTTOM, PATCHSAME, SEEN, SHOWN, SYMMETRIC_LEFT, TREESAME,
+    UNINTERESTING, stdin_lines,
 };
 pub(crate) use revision::Pending;
 
