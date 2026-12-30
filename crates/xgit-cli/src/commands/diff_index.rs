@@ -19,6 +19,7 @@ use xgit_core::refs::Refs;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
+use crate::options;
 
 const USAGE: &str = "\
 git diff-index [-m] [--cached] [--merge-base] [<common-diff-options>] <tree-ish> [<path>...]
@@ -91,8 +92,10 @@ impl Cli {
     }
 }
 
-fn parse_args(cli: &mut Cli, arguments: &[OsString]) -> Result<()> {
+fn parse_args(cli: &mut Cli, arguments: &[OsString], names: &ObjectNames<'_>) -> Result<()> {
     let words: Vec<&[u8]> = arguments.iter().map(|arg| arg.as_bytes()).collect();
+    let seen_dashdash = words.iter().any(|word| *word == b"--");
+    let mut seen_end_of_options = false;
     let mut i = 0usize;
     while i < words.len() {
         let word = words[i];
@@ -104,7 +107,11 @@ fn parse_args(cli: &mut Cli, arguments: &[OsString]) -> Result<()> {
             }
             break;
         }
-        if word.len() > 1 && word[0] == b'-' {
+        if !seen_end_of_options && word.len() > 1 && word[0] == b'-' {
+            if options::end_of_options(word, &mut seen_end_of_options) {
+                i += 1;
+                continue;
+            }
             if word.starts_with(b"--") {
                 let (name, value) = match word.iter().position(|&b| b == b'=') {
                     Some(at) => (&word[..at], Some(&word[at + 1..])),
@@ -182,6 +189,25 @@ fn parse_args(cli: &mut Cli, arguments: &[OsString]) -> Result<()> {
             }
             i += 1;
             continue;
+        }
+        if seen_dashdash {
+            let resolve_options =
+                object_name::Options { hint: Hint::Any, ..Default::default() };
+            if !matches!(names.resolve(word, &resolve_options)?, Answer::Found(_)) {
+                return Err(Error::Fatal([b"bad revision '".as_slice(), word, b"'"].concat()));
+            }
+            if cli.revision.is_some() {
+                return Err(usage());
+            }
+        } else if word.first() == Some(&b'-') {
+            let resolve_options =
+                object_name::Options { hint: Hint::Any, ..Default::default() };
+            if !matches!(names.resolve(word, &resolve_options)?, Answer::Found(_)) {
+                return Err(options::option_must_precede(word));
+            }
+            if cli.revision.is_some() {
+                return Err(usage());
+            }
         }
         if cli.revision.is_none() {
             cli.revision = Some(word.to_vec());
@@ -304,7 +330,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if let Some(prefix) = &prefix {
         cli.diff.prefix = Some(prefix.as_bytes().to_vec());
     }
-    parse_args(&mut cli, &arguments)?;
+    parse_args(&mut cli, &arguments, &names)?;
     let Some(revision) = cli.revision.clone() else { return Err(usage()) };
     if cli.diff.output_format == 0 {
         cli.diff.output_format = diff::DIFF_FORMAT_RAW;
