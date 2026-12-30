@@ -215,7 +215,11 @@ fn dispatch_dashed(context: &mut Context<'_>, name: &OsStr, arguments: &[OsStrin
 }
 
 fn run_builtin(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString], run: commands::Run) -> Result<u8> {
-    trace_command(context, name, arguments);
+    let traced = match name.as_bytes() {
+        b"remote-http" | b"remote-https" => b"remote-curl" as &[u8],
+        other => other,
+    };
+    trace_command(context, OsStr::from_bytes(traced), arguments);
     let mut argv: Vec<&[u8]> = Vec::with_capacity(arguments.len() + 1);
     argv.push(name.as_bytes());
     argv.extend(arguments.iter().map(|word| word.as_bytes()));
@@ -253,6 +257,14 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
                 return dispatch(context, OsStr::new("help"), &["--exclude-guides".into(), command]);
             }
             if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| command == *candidate) {
+                if is_external_program(&command) {
+                    let program = [b"git-".as_slice(), command.as_bytes()].concat();
+                    if help::find_in_path(&context.environment, &program).is_some()
+                        && let Some(status) = run_dashed(context, &command, &arguments)?
+                    {
+                        return Ok(status);
+                    }
+                }
                 return run_builtin(context, &command, &arguments, *run);
             }
             if let [word] = arguments.as_slice() {
@@ -629,6 +641,12 @@ fn run_git_child(context: &mut Context<'_>, name: &OsStr, words: &[OsString]) ->
     }
 }
 
+/// Upstream installs these programs in the exec path instead of compiling them into `git`:
+/// `git remote-http` runs `git-remote-http`, which reports itself as `remote-curl`.
+fn is_external_program(name: &OsStr) -> bool {
+    matches!(name.as_bytes(), b"remote-http" | b"remote-https")
+}
+
 /// Upstream `execv_dashed_external`: runs the installed `git-<name>` program on `PATH`, or
 /// reports that there is none.
 fn run_dashed(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> Result<Option<u8>> {
@@ -811,7 +829,22 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
                 exited = true;
                 break;
             }
-            ("-p" | "--paginate" | "--html-path" | "--man-path" | "--info-path", false) => {
+            ("--html-path", false) => {
+                query_path(context, "share/doc/git-doc")?;
+                exited = true;
+                break;
+            }
+            ("--man-path", false) => {
+                query_path(context, "share/man")?;
+                exited = true;
+                break;
+            }
+            ("--info-path", false) => {
+                query_path(context, "share/info")?;
+                exited = true;
+                break;
+            }
+            ("-p" | "--paginate", false) => {
                 return Err(Error::Unsupported(message([&"global option " as _, &word.as_os_str() as _])));
             }
             _ => {
@@ -821,6 +854,14 @@ fn global_options<'w>(context: &mut Context<'_>, words: &'w [OsString]) -> Resul
         }
     }
     Ok(ParsedOptions { rest, exited, envchanged })
+}
+
+/// Prints a directory under the installation prefix and names the query in the trace.
+fn query_path(context: &mut Context<'_>, rest: &str) -> Result<()> {
+    let path = help::installation_path(rest)?;
+    context.write(&[path.as_slice(), b"\n"].concat())?;
+    context.trace_command(b"_query_");
+    Ok(())
 }
 
 /// The groups `--list-cmds=<groups>` accepts, matching upstream `list_cmds`, plus `implemented`.
