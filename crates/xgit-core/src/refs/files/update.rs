@@ -22,8 +22,9 @@ use crate::permissions::Sharing;
 use crate::refs::name;
 use crate::refs::packed::{PackedRefs, Replacement, Rewrite};
 use crate::refs::transaction::{
-    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, Refusal, Rejected, SymbolicPolicy,
-    TransactionFailure, UpdateContext, check_available, check_old, fatal, split_head, split_symbolic,
+    Change, HookState, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, Refusal, Rejected,
+    SymbolicPolicy, TransactionFailure, UpdateContext, aborted_by_hook, check_available, check_old, deletions_input,
+    fatal, run_transaction_hook, split_head, split_symbolic,
 };
 use crate::refs::{Resolution, Target, follow, read};
 use crate::repo::create_parents;
@@ -169,6 +170,12 @@ struct Step {
     rejected: bool,
 }
 
+/// A prepared delete-only transaction for `packed-refs`, with the hook input its updates give.
+struct PackedTransaction {
+    feed: Vec<u8>,
+    replacement: Replacement,
+}
+
 struct Transaction<'a> {
     files: &'a Files,
     settings: Settings<'a>,
@@ -181,7 +188,7 @@ struct Transaction<'a> {
     head: Option<Vec<u8>>,
     /// Held so that nobody packs a ref which is about to go away.
     packed_lock: Option<Lock>,
-    packed: Option<Replacement>,
+    packed: Option<PackedTransaction>,
     allow_failure: bool,
     rejections: Vec<Rejected>,
 }
@@ -326,20 +333,44 @@ impl Transaction<'_> {
             }
         }
         // Root refs such as `ORIG_HEAD` are never packed.
-        let gone = self.steps.iter().filter(|step| self.deletes(step) && step.pending.change.name.contains(&b'/'));
-        let gone: BTreeMap<Vec<u8>, Rewrite> =
-            gone.map(|step| (step.pending.change.name.clone(), Rewrite::Remove)).collect();
+        let gone: Vec<Vec<u8>> = self
+            .steps
+            .iter()
+            .filter(|step| self.deletes(step) && step.pending.change.name.contains(&b'/'))
+            .map(|step| step.pending.change.name.clone())
+            .collect();
         if gone.is_empty() {
             return Ok(());
         }
         let (lock, packed) = self.files.lock_packed(&self.settings).map_err(TransactionFailure::generic)?;
-        if gone.keys().any(|name| packed.find(name).is_some()) {
-            let replacement = self
-                .settings
-                .replace_packed(&lock, &packed.rewritten(&gone))
-                .map_err(TransactionFailure::generic)?;
-            self.packed = Some(replacement);
+        let feed = deletions_input(&gone, self.files.hash);
+        let rewrite: BTreeMap<Vec<u8>, Rewrite> =
+            gone.iter().map(|name| (name.clone(), Rewrite::Remove)).collect();
+        if !gone.iter().any(|name| packed.find(name).is_some()) {
+            let _ = run_transaction_hook(self.settings.context, HookState::Aborted, &feed);
+            self.packed_lock = Some(lock);
+            return Ok(());
         }
+        if run_transaction_hook(self.settings.context, HookState::Preparing, &feed)
+            .map_err(TransactionFailure::generic)?
+            != 0
+        {
+            let _ = run_transaction_hook(self.settings.context, HookState::Aborted, &feed);
+            return Err(TransactionFailure::generic(aborted_by_hook(HookState::Preparing)));
+        }
+        let replacement = self
+            .settings
+            .replace_packed(&lock, &packed.rewritten(&rewrite))
+            .map_err(TransactionFailure::generic)?;
+        if run_transaction_hook(self.settings.context, HookState::Prepared, &feed)
+            .map_err(TransactionFailure::generic)?
+            != 0
+        {
+            drop(replacement);
+            let _ = run_transaction_hook(self.settings.context, HookState::Aborted, &feed);
+            return Err(TransactionFailure::generic(aborted_by_hook(HookState::Prepared)));
+        }
+        self.packed = Some(PackedTransaction { feed, replacement });
         self.packed_lock = Some(lock);
         Ok(())
     }
@@ -527,8 +558,9 @@ impl Transaction<'_> {
                 ])),
             }
         }
-        if let Some(packed) = self.packed.take() {
-            packed.commit()?;
+        if let Some(PackedTransaction { feed, replacement }) = self.packed.take() {
+            replacement.commit()?;
+            let _ = run_transaction_hook(self.settings.context, HookState::Committed, &feed);
         }
         for step in self.steps.iter().filter(|step| !step.rejected && removes(step) && !step.is_packed) {
             let path = self.files.path("", &step.pending.change.name);
@@ -573,17 +605,22 @@ impl Transaction<'_> {
         }
     }
 
-    /// Gives all locks back, and removes directories that are empty now.
+    /// Gives all locks back, aborts a prepared packed transaction, and removes directories that
+    /// are empty now.
     fn release(&mut self) {
         for step in &mut self.steps {
             step.lock = None;
         }
-        self.packed = None;
-        self.packed_lock = None;
+        let packed = self.packed.take();
         for step in &self.steps {
             let name = &step.pending.change.name;
             directory::remove_empty_parents(&self.files.path("", name), spare_depth(name));
         }
+        if let Some(packed) = packed {
+            drop(packed.replacement);
+            let _ = run_transaction_hook(self.settings.context, HookState::Aborted, &packed.feed);
+        }
+        self.packed_lock = None;
     }
 }
 

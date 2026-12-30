@@ -666,10 +666,10 @@ impl<'a> Transaction<'a> {
         permit(self.context)?;
         let names = distinct_names(&self.changes).map_err(TransactionFailure::into_error)?;
         self.feed = updates_input(&self.changes, self.refs.hash);
-        if self.run_hook("preparing")? != 0 {
-            let _ = self.run_hook("aborted");
+        if self.run_hook(HookState::Preparing)? != 0 {
+            let _ = self.run_hook(HookState::Aborted);
             self.state = TransactionState::Closed;
-            return Err(aborted_by_hook("preparing"));
+            return Err(aborted_by_hook(HookState::Preparing));
         }
         let changes = std::mem::take(&mut self.changes);
         match self.refs.backend.prepare(changes, names, self.context, self.allow_failure) {
@@ -677,13 +677,13 @@ impl<'a> Transaction<'a> {
                 self.feed = updates_input(&hook_changes, self.refs.hash);
                 self.prepared = Some(prepared);
                 self.rejections = rejections;
-                if self.run_hook("prepared")? != 0 {
+                if self.run_hook(HookState::Prepared)? != 0 {
                     if let Some(mut prepared) = self.prepared.take() {
                         prepared.abort();
                     }
-                    let _ = self.run_hook("aborted");
+                    let _ = self.run_hook(HookState::Aborted);
                     self.state = TransactionState::Closed;
-                    return Err(aborted_by_hook("prepared"));
+                    return Err(aborted_by_hook(HookState::Prepared));
                 }
                 self.state = TransactionState::Prepared;
                 Ok(())
@@ -695,27 +695,9 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    /// Runs the reference-transaction hook in one state. Upstream `run_transaction_hook`.
-    fn run_hook(&self, state: &str) -> Result<i32> {
-        let repository = self.context.repository;
-        let environment = self.context.environment;
-        let directory = repository.setup.directory.as_path();
-        let place = hooks::Place {
-            repository: Some(repository),
-            directory,
-            prefix: repository.prefix(directory).unwrap_or_default(),
-        };
-        let arguments = [OsString::from(state)];
-        let options = hooks::RunOptions { arguments: &arguments, ..hooks::RunOptions::default() };
-        let advises = hooks::advises(&repository.config)?;
-        let hooks = hooks::Hooks::load(
-            place,
-            &repository.config,
-            environment,
-            advises,
-            self.context.odb.notices(),
-        )?;
-        hooks.run_with_input(OsStr::new("reference-transaction"), &options, Some(&self.feed))
+    /// Runs the reference-transaction hook in one state.
+    fn run_hook(&self, state: HookState) -> Result<i32> {
+        run_transaction_hook(self.context, state, &self.feed)
     }
 
     /// Upstream `ref_transaction_commit`.
@@ -733,7 +715,7 @@ impl<'a> Transaction<'a> {
         };
         self.state = TransactionState::Closed;
         result?;
-        let _ = self.run_hook("committed");
+        let _ = self.run_hook(HookState::Committed);
         Ok(())
     }
 
@@ -755,7 +737,7 @@ impl<'a> Transaction<'a> {
                 return Err(Error::fatal("BUG: abort called on a closed reference transaction"));
             }
         }
-        let _ = self.run_hook("aborted");
+        let _ = self.run_hook(HookState::Aborted);
         Ok(())
     }
 
@@ -774,6 +756,53 @@ impl<'a> Transaction<'a> {
     }
 }
 
+/// The state a reference-transaction hook is called in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HookState {
+    Preparing,
+    Prepared,
+    Aborted,
+    Committed,
+}
+
+impl HookState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Prepared => "prepared",
+            Self::Aborted => "aborted",
+            Self::Committed => "committed",
+        }
+    }
+}
+
+/// Runs the reference-transaction hook in one state. Upstream `run_transaction_hook`.
+pub(super) fn run_transaction_hook(context: &UpdateContext<'_>, state: HookState, feed: &[u8]) -> Result<i32> {
+    let repository = context.repository;
+    let environment = context.environment;
+    let directory = repository.setup.directory.as_path();
+    let place = hooks::Place {
+        repository: Some(repository),
+        directory,
+        prefix: repository.prefix(directory).unwrap_or_default(),
+    };
+    let arguments = [OsString::from(state.as_str())];
+    let options = hooks::RunOptions { arguments: &arguments, ..hooks::RunOptions::default() };
+    let advises = hooks::advises(&repository.config)?;
+    let hooks =
+        hooks::Hooks::load(place, &repository.config, environment, advises, context.odb.notices())?;
+    hooks.run_with_input(OsStr::new("reference-transaction"), &options, Some(feed))
+}
+
+fn hook_line(input: &mut Vec<u8>, old: &[u8], new: &[u8], name: &[u8]) {
+    input.extend_from_slice(old);
+    input.push(b' ');
+    input.extend_from_slice(new);
+    input.push(b' ');
+    input.extend_from_slice(name);
+    input.push(b'\n');
+}
+
 /// The input of the reference-transaction hook for `changes`. Upstream `transaction_hook_feed_stdin`.
 fn updates_input(changes: &[Change], hash: HashKind) -> Vec<u8> {
     let null = Oid::null(hash).to_string().into_bytes();
@@ -789,17 +818,24 @@ fn updates_input(changes: &[Change], hash: HashKind) -> Vec<u8> {
             Some(NewValue::Symbolic(target)) => [b"ref:".as_slice(), target.as_slice()].concat(),
             None | Some(NewValue::Deleted) => null.clone(),
         };
-        input.extend_from_slice(&old);
-        input.push(b' ');
-        input.extend_from_slice(&new);
-        input.push(b' ');
-        input.extend_from_slice(&change.name);
-        input.push(b'\n');
+        hook_line(&mut input, &old, &new, &change.name);
     }
     input
 }
 
-fn aborted_by_hook(state: &str) -> Error {
+/// The input of the reference-transaction hook for the delete-only packed transaction that the
+/// files backend builds from deletions. Upstream feeds it a null old and new id per ref.
+pub(super) fn deletions_input(names: &[Vec<u8>], hash: HashKind) -> Vec<u8> {
+    let null = Oid::null(hash).to_string().into_bytes();
+    let mut input = Vec::new();
+    for name in names {
+        hook_line(&mut input, &null, &null, name);
+    }
+    input
+}
+
+pub(super) fn aborted_by_hook(state: HookState) -> Error {
+    let state = state.as_str();
     Error::Fatal(message([&"in '" as _, &state.as_bytes() as _, &"' phase, update aborted by the reference-transaction hook" as _]))
 }
 
