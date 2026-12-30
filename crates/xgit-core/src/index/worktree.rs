@@ -22,6 +22,20 @@ use crate::repository::{Discovery, Repository};
 use crate::tree::Mode;
 use crate::{Error, Result};
 
+/// Whether a directory on the way to `path` under `root` is a symlink. Upstream
+/// `has_symlink_leading_path`.
+pub(crate) fn is_beyond_symlink(root: Option<&Path>, path: &[u8]) -> bool {
+    let Some(root) = root else { return false };
+    for (at, _) in path.iter().enumerate().filter(|&(at, &byte)| at > 0 && byte == b'/') {
+        match fs::symlink_metadata(root.join(OsStr::from_bytes(&path[..at]))) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) => return meta.is_symlink(),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// The files that index entries stand for, and what it takes to read them as Git does.
 pub struct Worktree<'a> {
     /// `None` in a bare repository, where every file is missing.
@@ -99,14 +113,7 @@ impl<'a> Worktree<'a> {
     /// Whether a directory on the way to `path` is a symlink. Upstream
     /// `has_symlink_leading_path`.
     pub fn is_beyond_symlink(&self, path: &[u8]) -> bool {
-        for (at, _) in path.iter().enumerate().filter(|&(at, &byte)| at > 0 && byte == b'/') {
-            match self.lstat(&path[..at]) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(meta) => return meta.is_symlink(),
-                Err(_) => return false,
-            }
-        }
-        false
+        is_beyond_symlink(self.root, path)
     }
 
     /// The mode for an entry made from a file, given the entry it replaces. Upstream
