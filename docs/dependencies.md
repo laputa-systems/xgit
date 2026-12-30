@@ -158,10 +158,10 @@ Mach-O with unapproved imports; a missing inspection tool exits 2).
   `/opt/llvm-musl/bin/clang`) with `cargo build --release --locked --target
   x86_64-unknown-linux-musl -p xgit-cli`. `sh scripts/verify-binary.sh` passes: `file`
   reports `ELF 64-bit LSB pie executable, x86-64 ... static-pie linked`; `readelf` shows
-  ET_DYN, GNU_RELRO, GNU_STACK `RW`, no `INTERP`, no `DT_NEEDED`, `FLAGS BIND_NOW`,
-  `FLAGS_1 NOW PIE`; `.comment` has `rustc version 1.102.0-nightly (5b7b37aef
-  2026-11-08)`; five weak undefined static-libc symbols and no prohibited symbols or
-  strings.
+  ET_DYN, GNU_RELRO, GNU_STACK `RW`, no `INTERP`, no `DT_NEEDED`, no `TEXTREL`,
+  `FLAGS BIND_NOW`, `FLAGS_1 NOW PIE`; `.comment` has `rustc version 1.102.0-nightly
+  (5b7b37aef 2026-11-08)`; five weak undefined static-libc symbols and no prohibited
+  symbols or strings.
 - **aarch64-unknown-linux-musl.** Built in `xgit-linux-amd64:latest` on threadripper
   (pinned nightly-2026-11-09 and its installed aarch64-unknown-linux-musl std) using the
   toolchain's self-contained aarch64 musl sysroot and a linker wrapper that maps the
@@ -169,9 +169,10 @@ Mach-O with unapproved imports; a missing inspection tool exits 2).
   image's `clang.cfg` hardcodes x86_64 musl paths and was emptied in the ephemeral build
   container). `sh scripts/verify-binary.sh` passes: `file` reports `ELF 64-bit LSB pie
   executable, ARM aarch64 ... static-pie linked`; `readelf` shows ET_DYN, GNU_RELRO,
-  GNU_STACK `RW`, no `INTERP`, no `DT_NEEDED`, `FLAGS BIND_NOW`, `FLAGS_1 NOW PIE`;
-  `.comment` has `rustc version 1.102.0-nightly (5b7b37aef 2026-11-08)`; eight weak
-  undefined static-libc symbols and no prohibited symbols or strings.
+  GNU_STACK `RW`, no `INTERP`, no `DT_NEEDED`, no `TEXTREL`, `FLAGS BIND_NOW`,
+  `FLAGS_1 NOW PIE`; `.comment` has `rustc version 1.102.0-nightly (5b7b37aef
+  2026-11-08)`; eight weak undefined static-libc symbols and no prohibited symbols or
+  strings.
 - **Still open before gate closure.** The pinned `aarch64-unknown-linux-musl` target spec
   lacks `static-position-independent-executables` (unlike x86_64), so a plain `cargo
   build --target aarch64-unknown-linux-musl` links ET_EXEC; the release build must carry

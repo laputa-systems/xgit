@@ -131,6 +131,9 @@ verify_elf() {
 		if awk '/\(FLAGS\)/ || /\(FLAGS_1\)/ { if ($0 ~ /TEXTREL/) found = 1 } END { exit !found }' "$scratch"; then
 			violation 'TEXTREL is set in dynamic flags'
 		fi
+		if awk '/\(TEXTREL\)/ { found = 1 } END { exit !found }' "$scratch"; then
+			violation 'DT_TEXTREL is present'
+		fi
 		;;
 	esac
 
