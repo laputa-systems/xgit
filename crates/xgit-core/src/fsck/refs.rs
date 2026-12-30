@@ -138,6 +138,48 @@ pub(super) fn verify_references(run: &Check<'_>) -> Result<bool> {
     Ok(!errors)
 }
 
+/// Upstream `strtoull`/`strtoul` with base 16, which only its end pointer and overflow matter
+/// for here: optional space and sign, an optional `0x` prefix, then hex digits.
+fn reference_number(rest: &[u8]) -> Option<&[u8]> {
+    let mut at = 0;
+    while at < rest.len() && is_c_space(rest[at]) {
+        at += 1;
+    }
+    if at < rest.len() && (rest[at] == b'+' || rest[at] == b'-') {
+        at += 1;
+    }
+    let prefix = at + 2 < rest.len()
+        && rest[at] == b'0'
+        && (rest[at + 1] == b'x' || rest[at + 1] == b'X')
+        && rest[at + 2].is_ascii_hexdigit();
+    if prefix {
+        at += 2;
+    }
+    let digits = at;
+    let mut value: u64 = 0;
+    while at < rest.len() {
+        let digit = match rest[at] {
+            b'0'..=b'9' => rest[at] - b'0',
+            b'a'..=b'f' => rest[at] - b'a' + 10,
+            b'A'..=b'F' => rest[at] - b'A' + 10,
+            _ => break,
+        };
+        value = value.checked_mul(16)?.checked_add(u64::from(digit))?;
+        at += 1;
+    }
+    Some(if at == digits { rest } else { &rest[at..] })
+}
+
+/// Upstream `table_has_valid_name`: three hex numbers separated by `-`, ending in `.ref` or `.log`.
+fn table_has_valid_name(name: &[u8]) -> bool {
+    let Some(rest) = reference_number(name) else { return false };
+    let Some(rest) = rest.strip_prefix(b"-") else { return false };
+    let Some(rest) = reference_number(rest) else { return false };
+    let Some(rest) = rest.strip_prefix(b"-") else { return false };
+    let Some(rest) = reference_number(rest) else { return false };
+    rest == b".ref" || rest == b".log"
+}
+
 fn verify_reftable_worktree(run: &Check<'_>, wt: &Worktree) -> Result<bool> {
     let directory = match &wt.id {
         None => run.repository.common_dir.join("reftable"),
@@ -156,6 +198,17 @@ fn verify_reftable_worktree(run: &Check<'_>, wt: &Worktree) -> Result<bool> {
     };
     let _ = stack.reload();
     let mut errors = false;
+    for table in stack.tables() {
+        let name = table.name();
+        if run.flags.verbose {
+            let mut line = b"Checking table: ".to_vec();
+            line.extend_from_slice(name);
+            run.plain(line);
+        }
+        if !table_has_valid_name(name) {
+            errors |= report_ref(run, name, MsgId::BadReftableTableName, b"invalid reftable table name");
+        }
+    }
     let mut iter = match stack.merged().refs_from(b"") {
         Ok(iter) => iter,
         Err(_) => return Ok(true),
@@ -995,5 +1048,27 @@ mod tests {
         assert_eq!(stripped_worktree_ref(b"worktrees/other/HEAD"), b"HEAD");
         assert_eq!(stripped_worktree_ref(b"main-worktree/HEAD"), b"HEAD");
         assert_eq!(stripped_worktree_ref(b"worktrees/other/refs/heads/x"), b"worktrees/other/refs/heads/x");
+    }
+
+    #[test]
+    fn reftable_table_names_follow_upstream() {
+        for good in [
+            &b"0x000000000001-0x000000000002-e4d12d59.ref"[..],
+            b"0x1-0x2-3.log",
+            b" 0x1-0x2-3.ref",
+        ] {
+            assert!(table_has_valid_name(good), "{}", good.escape_ascii());
+        }
+        for bad in [
+            &b"foo-bar-e4d12d59.ref"[..],
+            b"0x00000000zzzz-0x00000000zzzz-e4d12d59.ref",
+            b"0x000000000001-0x000000000002-e4d12d59.abc",
+            b"0x000000000001-0x000000000002-e4d12d59.refabc",
+            b"broken.ref",
+            b"0x1-0x2",
+            b"10000000000000000-1-2.ref",
+        ] {
+            assert!(!table_has_valid_name(bad), "{}", bad.escape_ascii());
+        }
     }
 }
