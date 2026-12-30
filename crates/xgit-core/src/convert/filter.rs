@@ -1,6 +1,6 @@
 //! The programs that `filter.<name>.*` configures, and running one for a single file.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
@@ -16,7 +16,6 @@ use crate::quote;
 use crate::run_command::{ChildProcess, Stream};
 
 use super::delayed::DelayedCheckout;
-use super::process::Processes;
 
 /// What a filter is told about the blob of a file. Null ids are left out. Upstream
 /// `struct checkout_metadata`.
@@ -78,7 +77,6 @@ pub struct Filters {
     config: Config,
     drivers: OnceCell<Vec<Driver>>,
     launcher: Launcher,
-    processes: RefCell<Processes>,
 }
 
 impl Filters {
@@ -91,8 +89,11 @@ impl Filters {
                 work_tree: work_tree.map(Path::to_owned),
                 notices: notices.clone(),
             },
-            processes: RefCell::default(),
         }
+    }
+
+    fn with_processes<R>(&self, body: impl FnOnce(&mut super::process::Processes) -> R) -> R {
+        super::process::with_shared(self.launcher.work_tree.as_deref(), body)
     }
 
     /// Every configured driver. Fails for a malformed setting of any of them, which is why this
@@ -123,16 +124,16 @@ impl Filters {
             return Ok(self.run(command, path, data));
         }
         match driver.process.as_deref().filter(|command| !command.is_empty()) {
-            Some(command) => {
-                let mut processes = self.processes.borrow_mut();
+            Some(command) => self.with_processes(|processes| {
                 processes.apply(&self.launcher, command, direction, path, data, delayed)
-            }
+            }),
             None => Ok(Outcome::Unfiltered),
         }
     }
 
     pub fn available_blobs(&self, command: &[u8]) -> Result<Option<BTreeSet<Vec<u8>>>> {
-        self.processes.borrow_mut().available_blobs(command, &self.launcher.notices)
+        let notices = &self.launcher.notices;
+        self.with_processes(|processes| processes.available_blobs(command, notices))
     }
 
     /// Upstream `apply_single_file_filter`, which reports a failed program twice.

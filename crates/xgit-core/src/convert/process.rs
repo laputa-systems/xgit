@@ -2,7 +2,9 @@
 //!
 //! Ported from upstream `convert.c` and `sub-process.c`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout};
 
 use crate::error::message;
@@ -19,6 +21,21 @@ const VERSION: i64 = 2;
 /// The running filters by command line.
 #[derive(Debug, Default)]
 pub struct Processes(BTreeMap<Vec<u8>, Process>);
+
+thread_local! {
+    /// Upstream keeps the filter processes in one map for the whole Git process, so that
+    /// different converters of one command share a process and its single session.
+    static SHARED: RefCell<BTreeMap<Option<PathBuf>, Processes>> = RefCell::new(BTreeMap::new());
+}
+
+/// Runs `body` with the processes shared by every converter of this worktree.
+pub(super) fn with_shared<R>(work_tree: Option<&Path>, body: impl FnOnce(&mut Processes) -> R) -> R {
+    SHARED.with(|shared| {
+        let mut shared = shared.borrow_mut();
+        let processes = shared.entry(work_tree.map(Path::to_owned)).or_default();
+        body(processes)
+    })
+}
 
 /// The pipes come first so that they are closed before the child is waited for, which is how it
 /// learns that there is no more work.

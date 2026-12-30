@@ -5,6 +5,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use crate::commit::{self, CleanupMode};
 use crate::config::Config;
+use crate::convert::CheckoutMetadata;
 use crate::error::message;
 use crate::ident::{self, IdentFlags};
 use crate::index::{FullIndex, Index, Stage, Worktree, WritePolicy};
@@ -14,7 +15,7 @@ use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, RefUpdate, Resolution, SymbolicPolicy, UpdateContext};
 use crate::revwalk::Walk;
 use crate::stripspace;
-use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees};
+use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees_with_metadata};
 use crate::{Error, Result};
 
 use super::commit as merging;
@@ -275,10 +276,11 @@ fn read_tree_trivial(
         kind: Merge::ThreeWay,
         ..UnpackOptions::default()
     };
+    let metadata = CheckoutMetadata { ref_name: None, treeish: Some(remote), blob: None };
     let directory = session.repository.work_tree.as_deref().unwrap_or(session.directory);
     let shadow = crate::checkout::without_submodule_recurse(session.repository, session.environment, directory)?;
     let repository = shadow.as_ref().unwrap_or(session.repository);
-    if unpack_trees(
+    if unpack_trees_with_metadata(
         repository,
         session.environment,
         session.odb,
@@ -286,6 +288,7 @@ fn read_tree_trivial(
         &[base_tree, head_tree, remote_tree],
         &options,
         &settings,
+        metadata,
     )
     .is_err()
     {

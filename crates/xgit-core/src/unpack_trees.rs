@@ -12,6 +12,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::cache_tree::{self, WriteFlags};
+use crate::convert::CheckoutMetadata;
 use crate::entry::Checkout;
 use crate::environment::Environment;
 use crate::error::errno_text;
@@ -225,6 +226,8 @@ pub(super) struct Unpacker<'a> {
     rejects: Vec<(Reject, Vec<u8>)>,
     advice: Option<crate::advice::Advice>,
     original_cwd: Option<Vec<u8>>,
+    /// What process filters are told about the tree being checked out.
+    metadata: CheckoutMetadata,
 }
 
 /// Upstream `unpack_trees`. The index is replaced by the result of unpacking `trees`.
@@ -237,7 +240,31 @@ pub fn unpack_trees(
     options: &UnpackOptions,
     settings: &Settings,
 ) -> Result<()> {
-    unpack_trees_impl(repository, environment, odb, index, trees, options, settings, None)
+    unpack_trees_impl(
+        repository,
+        environment,
+        odb,
+        index,
+        trees,
+        options,
+        settings,
+        None,
+        CheckoutMetadata::default(),
+    )
+}
+
+/// [`unpack_trees`] whose checkout reports `metadata` to process filters.
+pub(crate) fn unpack_trees_with_metadata(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    trees: &[Oid],
+    options: &UnpackOptions,
+    settings: &Settings,
+    metadata: CheckoutMetadata,
+) -> Result<()> {
+    unpack_trees_impl(repository, environment, odb, index, trees, options, settings, None, metadata)
 }
 
 /// Upstream `unpack_trees` after `setup_unpack_trees_porcelain` with `command`.
@@ -251,7 +278,32 @@ pub fn unpack_trees_porcelain(
     settings: &Settings,
     command: &[u8],
 ) -> Result<()> {
-    unpack_trees_impl(repository, environment, odb, index, trees, options, settings, Some(command))
+    unpack_trees_impl(
+        repository,
+        environment,
+        odb,
+        index,
+        trees,
+        options,
+        settings,
+        Some(command),
+        CheckoutMetadata::default(),
+    )
+}
+
+/// [`unpack_trees_porcelain`] whose checkout reports `metadata` to process filters.
+pub(crate) fn unpack_trees_porcelain_with_metadata(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    trees: &[Oid],
+    options: &UnpackOptions,
+    settings: &Settings,
+    command: &[u8],
+    metadata: CheckoutMetadata,
+) -> Result<()> {
+    unpack_trees_impl(repository, environment, odb, index, trees, options, settings, Some(command), metadata)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,6 +316,7 @@ fn unpack_trees_impl(
     options: &UnpackOptions,
     settings: &Settings,
     command: Option<&[u8]>,
+    metadata: CheckoutMetadata,
 ) -> Result<()> {
     if trees.len() > MAX_UNPACK_TREES {
         return Err(Error::fatal(format!("unpack_trees takes at most {MAX_UNPACK_TREES} trees")));
@@ -354,6 +407,7 @@ fn unpack_trees_impl(
         rejects: Vec::new(),
         advice,
         original_cwd,
+        metadata,
     };
     let outcome = unpacker.run(index, trees);
     if let Err(error) = outcome {
@@ -925,6 +979,8 @@ impl<'a> Unpacker<'a> {
         checkout.quiet = true;
         checkout.refresh_cache = true;
         checkout.clone = self.options.clone;
+        checkout.metadata = self.metadata.clone();
+        checkout.enable_delayed_checkout();
         let mut failed = false;
         let mut verified = 0usize;
         let mut clone_rejected = 0usize;
@@ -978,6 +1034,10 @@ impl<'a> Unpacker<'a> {
                 );
                 crate::trace2::data_integer("worktree-cow", Some(id), "filter_fallback", count(filter_fallback));
             }
+        }
+        let finished = checkout.finish_delayed_checkout(index, self.options.verbose_update)?;
+        if finished.errs {
+            failed = true;
         }
         if self.options.clone {
             checkout.report_collided_checkout();
