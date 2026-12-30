@@ -31,7 +31,6 @@ t6427-diff3-conflict-markers	8
 t6430-merge-recursive	12
 t7012-skip-worktree-writing	11
 t7400-submodule-basic	69
-t7402-submodule-rebase	6
 t7810-grep	265
 t9305-fast-import-signatures	12-14,17-19,22-24
 t9306-fast-import-signed-tags	12-14,17-19,22-24
