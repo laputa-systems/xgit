@@ -12,7 +12,6 @@ t1022-read-tree-partial-clone	1
 t1512-rev-parse-disambiguation	14
 t1901-repo-structure	2
 t2081-parallel-checkout-collisions	6
-t2106-update-index-assume-unchanged	2
 t2201-add-update-typechange	6
 t3500-cherry	5
 t4025-hunk-header	2
