@@ -1175,29 +1175,6 @@ pub fn exchange_refs(
             return Err(error);
         }
     };
-    if effective_args.push_cert != PushCertificate::Never {
-        if !wire::server_supports(&advertised.capabilities, b"push-cert") {
-            match effective_args.push_cert {
-                PushCertificate::Always => {
-                    stream.half_close();
-                    let _ = stream.finish();
-                    return Err(Error::fatal("the receiving end does not support --signed push"));
-                }
-                PushCertificate::IfAsked => {
-                    warning_line(
-                        err,
-                        b"not sending a push certificate since the receiving end does not support --signed push",
-                    )?;
-                    effective_args.push_cert = PushCertificate::Never;
-                }
-                PushCertificate::Never => {}
-            }
-        } else {
-            stream.half_close();
-            let _ = stream.finish();
-            return Err(Error::unsupported("signed pushes"));
-        }
-    }
     let args = &effective_args;
     let mut remote_refs = advertised.refs.clone();
     match apply_push_rules(

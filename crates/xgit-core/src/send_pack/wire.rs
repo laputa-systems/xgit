@@ -9,9 +9,11 @@ use std::path::Path;
 
 use crate::color::{self, ColorBool};
 use crate::config::Config;
+use crate::date;
 use crate::connect::{ProtocolVersion, Tunnel};
 use crate::transport::{RemoteHelper, StdioStream};
 use crate::environment::Environment;
+use crate::gpg::{self, SigningKey};
 use crate::odb::{Notices, Odb, ReadError};
 use crate::oid::{HashKind, Oid};
 use crate::pktline;
@@ -817,6 +819,112 @@ fn receive_status<R: Read>(
     Ok(ret)
 }
 
+const NONCE_LEN_LIMIT: usize = 256;
+
+fn reject_invalid_nonce(nonce: &[u8]) -> Result<()> {
+    let invalid = || {
+        Error::fatal(message([
+            &"the receiving end asked to sign an invalid nonce <" as _,
+            &nonce as _,
+            &">" as _,
+        ]))
+    };
+    if nonce.len() >= NONCE_LEN_LIMIT {
+        return Err(invalid());
+    }
+    for &byte in nonce {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'/' | b'+' | b'=' | b'_')
+        {
+            continue;
+        }
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn generate_push_cert(
+    request: &mut Vec<u8>,
+    remote_refs: &[Ref],
+    args: &Args,
+    cap_string: &[u8],
+    push_cert_nonce: &[u8],
+    repository: &Repository,
+    environment: &Environment,
+    err: &mut dyn Write,
+) -> Result<bool> {
+    let config = &repository.config;
+    let notices = Notices::default();
+    let settings = gpg::Settings::from_config(config, environment)?;
+    let signature_key_id = gpg::get_signing_key_id(&settings, environment, config, &notices)?;
+    let signing_key = gpg::get_signing_key(&settings, environment, config, &notices)?;
+    let mut cert = b"certificate version 0.1\n".to_vec();
+    cert.extend_from_slice(b"pusher ");
+    cert.extend_from_slice(&signature_key_id);
+    cert.push(b' ');
+    cert.extend_from_slice(&date::datestamp(date::current_time()));
+    cert.push(b'\n');
+    if !args.url.is_empty() {
+        cert.extend_from_slice(b"pushee ");
+        cert.extend_from_slice(&super::transport_anonymize_url(&args.url));
+        cert.push(b'\n');
+    }
+    if !push_cert_nonce.is_empty() {
+        cert.extend_from_slice(b"nonce ");
+        cert.extend_from_slice(push_cert_nonce);
+        cert.push(b'\n');
+    }
+    for option in &args.push_options {
+        cert.extend_from_slice(b"push-option ");
+        cert.extend_from_slice(option);
+        cert.push(b'\n');
+    }
+    cert.push(b'\n');
+    let mut update_seen = false;
+    for reference in remote_refs {
+        if super::check_to_send_update(reference, args) < 0 {
+            continue;
+        }
+        update_seen = true;
+        cert.extend_from_slice(
+            format!("{} {} ", reference.old_oid, reference.new_oid).as_bytes(),
+        );
+        cert.extend_from_slice(&reference.name);
+        cert.push(b'\n');
+    }
+    if !update_seen {
+        return Ok(false);
+    }
+    let mut signed = cert.clone();
+    let signed_ok = gpg::sign_buffer(
+        &cert,
+        &mut signed,
+        SigningKey::Explicit(&signing_key),
+        &settings,
+        environment,
+        config,
+        &notices,
+    )?;
+    if !signed_ok {
+        let _ = notices.write_to(&mut *err);
+        return Err(Error::fatal("failed to sign the push certificate"));
+    }
+    let mut first = b"push-cert\0".to_vec();
+    first.extend_from_slice(cap_string);
+    packet(request, &first)?;
+    let mut at = 0usize;
+    while at < signed.len() {
+        let end = signed[at..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(signed.len(), |offset| at + offset + 1);
+        packet(request, &signed[at..end])?;
+        at = end;
+    }
+    packet(request, b"push-cert-end\n")?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn exchange<S: WireStream>(
     tunnel: &mut S,
@@ -876,6 +984,27 @@ pub fn exchange<S: WireStream>(
     let desired = repository.format.hash.name().as_bytes();
     if !server_formats.iter().any(|format| *format == desired) {
         return Err(Error::fatal("the receiving end does not support this repository's hash algorithm"));
+    }
+    let mut push_cert_nonce: Option<Vec<u8>> = None;
+    if args.push_cert != super::PushCertificate::Never {
+        match feature_value(capabilities, b"push-cert") {
+            Some(nonce) => {
+                reject_invalid_nonce(nonce)?;
+                push_cert_nonce = Some(nonce.to_vec());
+            }
+            None => match args.push_cert {
+                super::PushCertificate::Always => {
+                    return Err(Error::fatal("the receiving end does not support --signed push"));
+                }
+                super::PushCertificate::IfAsked => {
+                    warning_line(
+                        err,
+                        b"not sending a push certificate since the receiving end does not support --signed push",
+                    )?;
+                }
+                super::PushCertificate::Never => {}
+            },
+        }
     }
     if args.atomic && !atomic_supported {
         return Err(Error::fatal("the receiving end does not support --atomic push"));
@@ -970,18 +1099,33 @@ pub fn exchange<S: WireStream>(
             line.push(b'\n');
             packet(&mut request, &line)?;
         }
-        for reference in remote_refs.iter() {
-            if super::check_to_send_update(reference, args) < 0 {
-                continue;
-            }
-            let mut line = format!("{} {} ", reference.old_oid, reference.new_oid).into_bytes();
-            line.extend_from_slice(&reference.name);
-            if cmds_sent == 0 {
-                line.push(0);
-                line.extend_from_slice(&cap_buf);
+        if let Some(nonce) = &push_cert_nonce {
+            if generate_push_cert(
+                &mut request,
+                remote_refs,
+                args,
+                &cap_buf,
+                nonce,
+                repository,
+                environment,
+                err,
+            )? {
                 cmds_sent = 1;
             }
-            packet(&mut request, &line)?;
+        } else {
+            for reference in remote_refs.iter() {
+                if super::check_to_send_update(reference, args) < 0 {
+                    continue;
+                }
+                let mut line = format!("{} {} ", reference.old_oid, reference.new_oid).into_bytes();
+                line.extend_from_slice(&reference.name);
+                if cmds_sent == 0 {
+                    line.push(0);
+                    line.extend_from_slice(&cap_buf);
+                    cmds_sent = 1;
+                }
+                packet(&mut request, &line)?;
+            }
         }
     }
     if use_push_options {

@@ -150,9 +150,10 @@ pub(super) fn read_head_info(
     hash: HashKind,
     settings: &Settings,
     client: &mut Client,
-) -> Result<(Vec<Command>, Vec<Oid>)> {
+) -> Result<(Vec<Command>, Vec<Oid>, Vec<u8>)> {
     let mut commands = Vec::new();
     let mut shallow = Vec::new();
+    let mut push_cert = Vec::new();
     while let Some(line) = next_line(input)? {
         if line.starts_with(b"shallow ") && line.len() > 8 {
             let Some(oid) = Oid::from_hex(hash, &line[8..]) else {
@@ -172,11 +173,65 @@ pub(super) fn read_head_info(
         }
         let content = &line[..nul.unwrap_or(line.len())];
         if content == b"push-cert" {
-            return Err(Error::unsupported("push certificates in receive-pack"));
+            let mut true_flush = false;
+            loop {
+                match pktline::read(input) {
+                    Ok(pktline::Packet::Data(data)) => {
+                        if data.starts_with(b"ERR ") {
+                            return Err(Error::fatal(concat(&[b"remote error: ", &data[4..]])));
+                        }
+                        if data == b"push-cert-end\n" {
+                            break;
+                        }
+                        push_cert.extend_from_slice(&data);
+                    }
+                    Ok(pktline::Packet::Flush) => {
+                        true_flush = true;
+                        break;
+                    }
+                    Ok(_) | Err(pktline::ReadError::Closed) => {
+                        return Err(Error::fatal("protocol error: got an unexpected packet"));
+                    }
+                    Err(error) => return Err(Error::fatal(error.message())),
+                }
+            }
+            if true_flush {
+                break;
+            }
+            continue;
         }
         commands.push(parse_command(content, hash)?);
     }
-    Ok((commands, shallow))
+    if !push_cert.is_empty() {
+        queue_commands_from_cert(&mut commands, &push_cert, hash)?;
+    }
+    Ok((commands, shallow, push_cert))
+}
+
+fn queue_commands_from_cert(
+    commands: &mut Vec<Command>,
+    push_cert: &[u8],
+    hash: HashKind,
+) -> Result<()> {
+    if !commands.is_empty() {
+        return Err(Error::fatal("protocol error: got both push certificate and unsigned commands"));
+    }
+    let Some(blank) = push_cert.windows(2).position(|window| window == b"\n\n") else {
+        let shown = &push_cert[..push_cert.len().min(100)];
+        return Err(Error::fatal(concat(&[b"malformed push certificate ", shown])));
+    };
+    let mut at = blank + 2;
+    let end = crate::gpg::parse_signed_buffer(push_cert);
+    while at < end {
+        let eol = push_cert[at..end].iter().position(|&byte| byte == b'\n').map(|offset| at + offset);
+        let stop = eol.unwrap_or(end);
+        commands.push(parse_command(&push_cert[at..stop], hash)?);
+        at = match eol {
+            Some(eol) => eol + 1,
+            None => end,
+        };
+    }
+    Ok(())
 }
 
 fn parse_command(content: &[u8], hash: HashKind) -> Result<Command> {
