@@ -21,6 +21,23 @@ impl Layout {
         self.worktree.join("conformance/suites.tsv")
     }
 
+    /// The directory script scratch directories are made under. On macOS a scratch path also
+    /// holds a gnupg agent socket (`<trash>/gpghome/S.gpg-agent`), and a Unix socket path is
+    /// capped at 103 bytes while the checkout path alone is longer; there the scratch root is
+    /// the short real directory `$HOME/.s`. Every other use keeps the long path.
+    pub fn scratch_root(&self) -> PathBuf {
+        let long = self.shared.join("t");
+        if !cfg!(target_os = "macos") {
+            return long;
+        }
+        let Some(home) = std::env::var_os("HOME") else { return long };
+        let short = PathBuf::from(home).join(".s");
+        if std::fs::create_dir_all(&short).is_err() {
+            return long;
+        }
+        short
+    }
+
     pub fn commands(&self) -> PathBuf {
         self.worktree.join("conformance/commands.tsv")
     }

@@ -142,7 +142,7 @@ impl Runner<'_> {
         let native = self.layout.native_tests().join(format!("{}.sh", job.script));
         let script = if native.exists() { native } else { tests.join(format!("{}.sh", job.script)) };
         let number = job.script.split('-').next().unwrap_or(&job.script);
-        let scratch = self.layout.shared.join("t").join(format!("{}-{number}", std::process::id()));
+        let scratch = self.layout.scratch_root().join(format!("{}-{number}", std::process::id()));
         remove_tree(&scratch);
         fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
 
@@ -162,7 +162,7 @@ impl Runner<'_> {
             .args(&self.options)
             .current_dir(&tests)
             .env_clear()
-            .env("PATH", confine::PATH)
+            .env("PATH", confine::script_path())
             .env("HOME", &scratch)
             .env("TMPDIR", &scratch)
             .env("TERM", "dumb")
@@ -303,7 +303,7 @@ impl Drop for Group {
 /// Makes an interrupt stop the scripts and remove their scratch before conform dies.
 pub fn stop_on_signals(layout: &Layout) -> Result<(), String> {
     let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM]).map_err(|e| format!("signals: {e}"))?;
-    let scratch = layout.shared.join("t");
+    let scratch = layout.scratch_root();
     std::thread::spawn(move || {
         for signal in signals.forever() {
             let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
