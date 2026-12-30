@@ -35,7 +35,6 @@ t7400-submodule-basic	69
 t7402-submodule-rebase	6
 t7505-prepare-commit-msg-hook	16
 t7810-grep	265
-t8013-blame-ignore-revs	21
 t9305-fast-import-signatures	12-14,17-19,22-24
 t9306-fast-import-signed-tags	12-14,17-19,22-24
 t9903-bash-prompt	16
