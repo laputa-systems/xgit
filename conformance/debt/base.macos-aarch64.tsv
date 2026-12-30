@@ -73,7 +73,7 @@ t5334-incremental-multi-pack-index	9-10,23
 t5409-colorize-remote-messages	12-15
 t5503-tagfollow	3,6,9,11
 t5510-fetch	41,236
-t5516-fetch-push	125,133
+t5516-fetch-push	125
 t5531-deep-submodule-push	28
 t5532-fetch-proxy	4
 t5537-fetch-shallow	16
@@ -86,7 +86,6 @@ t5584-http-429-retry	30,34-35
 t5618-alternate-refs	6,9
 t5619-clone-local-ambiguous-transport	2
 t5700-protocol-v1	5,9-10,17
-t5705-session-id-in-capabilities	9-17
 t5810-proto-disable-local	53
 t5900-repo-selection	1-8
 t6000-rev-list-misc	10,24
