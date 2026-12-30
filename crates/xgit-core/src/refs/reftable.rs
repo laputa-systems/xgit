@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::durability::Durability;
 use crate::environment::Environment;
 use crate::ident::{self, IdentFlags, IdentSettings, Role};
 use crate::oid::{HashKind, Oid};
@@ -77,6 +78,7 @@ impl Settings {
                 Error::fatal("reftable lock timeout does not support negative values other than -1")
             })?)),
         };
+        let durability = Durability::from_config(config, context.environment, context.odb.notices())?;
         let options = WriteOptions {
             block_size: block_size.filter(|size| *size > 0).unwrap_or(default.block_size),
             restart_interval: restart_interval.and_then(NonZeroU16::new).unwrap_or(default.restart_interval),
@@ -87,6 +89,7 @@ impl Settings {
             // `log_message` brings them into shape.
             exact_log_message: true,
             sharing: Sharing::from_config(config)?,
+            durability: Some(durability),
             ..default
         };
         Ok(Self { options, log_refs: LogRefs::load(context.repository)? })
@@ -742,8 +745,11 @@ impl Backend for Reftable {
             return Ok(());
         }
         let deletes = original == Original::Delete;
-        check_available(self, to, &BTreeSet::new(), deletes.then_some(from))
-            .map_err(|failure| Error::Fatal(failure.details()))?;
+        check_available(self, to, &BTreeSet::new(), deletes.then_some(from)).map_err(|failure| {
+            let details = failure.details();
+            context.odb.notices().error(details.clone());
+            failed(&[&details])
+        })?;
 
         // The new log records that the old ref went away and that the new one came, which
         // takes two entries of different update indexes.

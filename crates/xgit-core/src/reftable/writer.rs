@@ -9,6 +9,7 @@ use super::codec;
 use super::record::{BlockKind, IndexRecord, LogRecord, LogValue, ObjRecord, Record, RefRecord, RefValue};
 use super::table::{Header, Offsets, Version};
 use super::{Failure, Result};
+use crate::durability::Durability;
 use crate::oid::{HashKind, Oid};
 use crate::permissions::Sharing;
 
@@ -33,6 +34,7 @@ pub struct WriteOptions {
     /// How long to wait for `tables.list.lock`. `None` waits forever.
     pub lock_timeout: Option<Duration>,
     pub sharing: Sharing,
+    pub durability: Option<Durability>,
 }
 
 impl Default for WriteOptions {
@@ -47,6 +49,7 @@ impl Default for WriteOptions {
             geometric_factor: const { NonZeroU8::new(2).unwrap() },
             lock_timeout: Some(Duration::ZERO),
             sharing: Sharing::Umask,
+            durability: None,
         }
     }
 }

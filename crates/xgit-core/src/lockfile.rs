@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::durability::{Component, Durability};
 use crate::error::{errno_text, message};
 use crate::interrupt::{create_temporary, finish_temporary};
 use crate::permissions::Sharing;
@@ -106,6 +107,11 @@ impl Lock {
 
     pub fn sync(&self) -> io::Result<()> {
         self.file.as_ref().map_or(Ok(()), File::sync_all)
+    }
+
+    /// Syncs what was written when `core.fsync` covers this kind of file.
+    pub fn sync_component(&self, durability: Durability, component: Component) -> io::Result<()> {
+        self.file.as_ref().map_or(Ok(()), |file| durability.sync(component, file))
     }
 }
 

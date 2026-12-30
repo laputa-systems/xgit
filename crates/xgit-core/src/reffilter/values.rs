@@ -343,8 +343,12 @@ fn populate(workspace: &Workspace, format: &Format, item: &mut RefItem) -> Resul
                 oid
             }
             Peeled::Mismatch { tag, target, actual, declared } => {
-                let _ = (tag, target, actual, declared);
-                return Err(Error::fatal("bad tag"));
+                workspace.diagnostic(
+                    format!("error: object {target} is a {}, not a {}", actual.name(), declared.name())
+                        .into_bytes(),
+                );
+                workspace.diagnostic(format!("error: bad tag pointer to {target} in {tag}").into_bytes());
+                return Err(parse_failure(&item.objectname, &item.refname));
             }
             Peeled::Missing | Peeled::Malformed => return Err(Error::fatal("bad tag")),
         }
