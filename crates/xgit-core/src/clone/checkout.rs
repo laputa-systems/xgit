@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 
 use crate::advice::{Advice, Topic};
+use crate::convert::CheckoutMetadata;
 use crate::environment::Environment;
 use crate::error::message;
 use crate::hooks::{self, Hooks, Place, RunOptions};
@@ -13,7 +14,7 @@ use crate::odb::Odb;
 use crate::oid::Oid;
 use crate::refs::{Refs, Resolution};
 use crate::repository::Repository;
-use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees};
+use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees_with_metadata};
 use crate::{Error, Result};
 
 use super::setup;
@@ -80,7 +81,12 @@ pub fn checkout(
         head_idx: 1,
         ..UnpackOptions::default()
     };
-    let unpacked = unpack_trees(
+    let metadata = CheckoutMetadata {
+        ref_name: (head_name != b"HEAD").then(|| head_name.clone()),
+        treeish: Some(oid),
+        blob: None,
+    };
+    let unpacked = unpack_trees_with_metadata(
         repository,
         environment,
         &odb,
@@ -88,6 +94,7 @@ pub fn checkout(
         &[tree],
         &unpack_options,
         &settings,
+        metadata,
     );
     let _ = odb.notices().write_to(&mut *err);
     if let Err(error) = unpacked {

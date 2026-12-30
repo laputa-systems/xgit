@@ -6,13 +6,14 @@ use std::path::Path;
 
 use crate::advice::Topic;
 use crate::branch::{self, Settings as BranchSettings, Track};
+use crate::convert::CheckoutMetadata;
 use crate::error::message;
 use crate::index::{Index, RefreshOptions, Stage, Worktree, WritePolicy};
 use crate::object::ObjectKind;
 use crate::object_name;
 use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, RefUpdate, Resolution, SymbolicPolicy, Target, UpdateContext};
-use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
+use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees_with_metadata};
 use crate::{Error, Result};
 
 use super::{post_checkout_hook, tracking, Options, Session};
@@ -386,6 +387,7 @@ fn reset_tree(
     tree: Oid,
     worktree: bool,
     settings: &crate::index::Settings,
+    metadata: CheckoutMetadata,
 ) -> Result<bool> {
     let unpack_options = UnpackOptions {
         merge: true,
@@ -407,7 +409,16 @@ fn reset_tree(
         directory,
     )?;
     let repository = shadow.as_ref().unwrap_or(session.repository);
-    match unpack_trees(repository, session.environment, session.odb, index, &[tree], &unpack_options, settings) {
+    match unpack_trees_with_metadata(
+        repository,
+        session.environment,
+        session.odb,
+        index,
+        &[tree],
+        &unpack_options,
+        settings,
+        metadata,
+    ) {
         Ok(()) => Ok(true),
         Err(Error::Status(128)) => Ok(false),
         Err(error) => Err(error),
@@ -508,7 +519,12 @@ fn merge_working_tree(
                 new_tree,
             )?;
         }
-        let ok = reset_tree(session, options, &mut index, new_tree, true, &settings)?;
+        let metadata = CheckoutMetadata {
+            ref_name: new.refname.clone(),
+            treeish: new.commit,
+            blob: None,
+        };
+        let ok = reset_tree(session, options, &mut index, new_tree, true, &settings, metadata)?;
         if !ok {
             drop(lock);
             return Ok(None);
@@ -599,13 +615,18 @@ fn merge_working_tree(
             recurse_submodules: false,
             ..UnpackOptions::default()
         };
+        let metadata = CheckoutMetadata {
+            ref_name: new.refname.clone(),
+            treeish: new.commit.or(new.oid),
+            blob: None,
+        };
         let shadow = crate::submodule::worktree::without_submodule_recurse(
             session.repository,
             session.environment,
             directory,
         )?;
         let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
-        match unpack_trees(
+        match unpack_trees_with_metadata(
             unpack_repository,
             session.environment,
             session.odb,
@@ -613,6 +634,7 @@ fn merge_working_tree(
             &[old_tree, new_tree],
             &unpack_options,
             &settings,
+            metadata,
         ) {
             Ok(()) => {}
             Err(Error::Status(128)) => return Ok(None),

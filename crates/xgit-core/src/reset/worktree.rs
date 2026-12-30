@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use crate::convert::CheckoutMetadata;
 use crate::environment::Environment;
 use crate::hooks::{self, Hooks, Place, RunOptions};
 use crate::index::{FullIndex, Index, Worktree, WritePolicy};
@@ -14,7 +15,7 @@ use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext};
 use crate::repository::Repository;
 use crate::reset::{report_update_failure, tree_of};
-use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees_porcelain};
+use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees_porcelain_with_metadata};
 use crate::{Error, Result};
 
 /// The bits of upstream `RESET_WORKING_TREE_*`.
@@ -324,9 +325,14 @@ pub fn reset_working_tree(
         recurse_submodules: recurse,
         worktree_cow_commit: None,
     };
+    let metadata = CheckoutMetadata {
+        ref_name: options.branch.map(<[u8]>::to_vec),
+        treeish: Some(target),
+        blob: None,
+    };
     let settings = crate::index::Settings::from_config(&repository.config)?;
     let action: &[u8] = if flags.hard { b"reset" } else { b"checkout" };
-    unpack_trees_porcelain(
+    unpack_trees_porcelain_with_metadata(
         repository,
         environment,
         odb,
@@ -335,6 +341,7 @@ pub fn reset_working_tree(
         &unpack_options,
         &settings,
         action,
+        metadata,
     )?;
     if flags.dry_run {
         return Ok(());

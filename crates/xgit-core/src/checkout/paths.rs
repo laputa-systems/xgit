@@ -8,6 +8,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 
+use crate::convert::CheckoutMetadata;
 use crate::entry::Checkout;
 use crate::error::message;
 use crate::index::{AddOptions, Entry, Index, Settings, Stage, Trust, Worktree, is_missing};
@@ -23,7 +24,7 @@ use crate::{Error, Result};
 use super::switch::BranchInfo;
 use super::{Options, Session, post_checkout_hook};
 
-type PathLists = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+type PathLists = (Vec<Vec<u8>>, Vec<Vec<u8>>, bool);
 
 struct Marks {
     /// Index positions, in index order, with the flags each entry has.
@@ -300,8 +301,10 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
         drop(lock);
         return Ok(1);
     }
+    let mut delayed_errs = false;
     if options.checkout_worktree != 0 {
-        let (checkouts, conflicts) = checkout_worktree(session, options, &mut index, &marks, info)?;
+        let (checkouts, conflicts, errs) = checkout_worktree(session, options, &mut index, &marks, info)?;
+        delayed_errs = errs;
         if !checkouts.is_empty() || !conflicts.is_empty() {
             if options.count_checkout_paths {
                 if !conflicts.is_empty() {
@@ -365,7 +368,7 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
         _ => None,
     };
     let hook = post_checkout_hook(session, head, head, false)?;
-    Ok(if hook != 0 { 1 } else { 0 })
+    Ok(if hook != 0 || delayed_errs { 1 } else { 0 })
 }
 
 fn remove_marks(index: &mut Index, marks: &Marks) -> Result<()> {
@@ -390,6 +393,12 @@ fn checkout_worktree(
     let mut state = Checkout::new(checkout_repository, session.environment, session.odb)?;
     state.force = true;
     state.refresh_cache = true;
+    state.metadata = CheckoutMetadata {
+        ref_name: info.refname.clone(),
+        treeish: info.commit.or(info.oid),
+        blob: None,
+    };
+    state.enable_delayed_checkout();
     let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
     let mut checkouts = Vec::new();
     let mut conflicts = Vec::new();
@@ -412,7 +421,8 @@ fn checkout_worktree(
             }
             if entry.stage == Stage::Merged {
                 let changed = file_would_change(&worktree, index, &entry)?;
-                if state.checkout_entry(index, &entry, None)? && changed {
+                let wrote = state.checkout_entry(index, &entry, None)?;
+                if wrote && changed && !state.is_delayed_path(&entry.path) {
                     checkouts.push(entry.path.clone());
                 }
             } else if options.writeout_stage != 0 {
@@ -422,7 +432,8 @@ fn checkout_worktree(
                     .cloned();
                 if let Some(stage_entry) = found {
                     let changed = file_would_change(&worktree, index, &stage_entry)?;
-                    if state.checkout_entry(index, &stage_entry, None)? && changed {
+                    let wrote = state.checkout_entry(index, &stage_entry, None)?;
+                    if wrote && changed && !state.is_delayed_path(&stage_entry.path) {
                         checkouts.push(stage_entry.path.clone());
                     }
                 } else if !options.overlay() {
@@ -445,7 +456,9 @@ fn checkout_worktree(
         }
         remove_scheduled_dirs(session.repository, session.environment, &removed);
     }
-    Ok((checkouts, conflicts))
+    let finished = state.finish_delayed_checkout(index, options.show_progress != 0)?;
+    checkouts.extend(finished.written);
+    Ok((checkouts, conflicts, finished.errs))
 }
 
 fn file_would_change(worktree: &Worktree<'_>, index: &Index, entry: &Entry) -> Result<bool> {
