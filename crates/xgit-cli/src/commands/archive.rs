@@ -286,7 +286,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             server_request,
             sink,
         )?;
-        sink.flush().map_err(|error| Error::fatal(format!("write failure: {error}")))?;
+        sink.flush().map_err(|error| crate::context::write_error(&error))?;
         return Ok(0);
     }
 
@@ -313,7 +313,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             None => &mut *context.out,
         };
         archive::print_list(&config, false, sink)?;
-        sink.flush().map_err(|error| Error::fatal(format!("write failure: {error}")))?;
+        sink.flush().map_err(|error| crate::context::write_error(&error))?;
         return Ok(0);
     }
 
@@ -349,6 +349,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         None => &mut *context.out,
     };
     archive::write_local(&environment, &repository, &directory, cwd_prefix, &request, sink)?;
-    sink.flush().map_err(|error| Error::fatal(format!("write failure: {error}")))?;
+    sink.flush().map_err(|error| crate::context::write_error(&error))?;
     Ok(0)
 }

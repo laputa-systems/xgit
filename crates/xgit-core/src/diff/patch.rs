@@ -18,7 +18,7 @@ use super::whitespace;
 use super::WordDiff;
 use crate::regex::{Flags as RegexFlags, LineStart, Regex, Syntax};
 use super::{
-    DiffEnv, FilePair, FileSpec, Options, DEFAULT_ABBREV, SLOT_CONTEXT, SLOT_FRAGINFO,
+    DiffEnv, FilePair, FileSpec, Options, DEFAULT_ABBREV, DIFF_FORMAT_PATCH, SLOT_CONTEXT, SLOT_FRAGINFO,
     SLOT_FUNCINFO, SLOT_METAINFO, SLOT_NEW, SLOT_OLD, SLOT_WHITESPACE, WSEH_CONTEXT, WSEH_NEW,
     WSEH_OLD,
 };
@@ -46,6 +46,13 @@ pub const S_IFMT: u16 = 0o170_000;
 pub const GITLINK: u16 = 0o160_000;
 pub const DIRECTORY: u16 = 0o040_000;
 
+fn big_file_threshold(options: &Options) -> Result<u64> {
+    match options.runtime().and_then(|runtime| runtime.repository.as_ref()) {
+        Some(repository) => repository.config.big_file_threshold(),
+        None => Ok(crate::config::DEFAULT_BIG_FILE_THRESHOLD),
+    }
+}
+
 pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u8>> {
     if spec.mode == 0 {
         return Ok(Vec::new());
@@ -55,6 +62,22 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
         text.extend_from_slice(spec.oid.to_string().as_bytes());
         text.push(b'\n');
         return Ok(text);
+    }
+    // Upstream `diff_filespec_is_binary` marks blobs above `core.bigFileThreshold` binary
+    // without reading them, while diffstat still reports their size.
+    if options.output_format & DIFF_FORMAT_PATCH == 0
+        && !spec.oid.is_null()
+        && let Some(info) = odb.info(&spec.oid)?
+        && info.kind == ObjectKind::Blob
+        && info.size > big_file_threshold(options)?
+    {
+        let size = usize::try_from(info.size).map_err(|_| Error::fatal(format!("blob {} is too large", spec.oid)))?;
+        let mut data = vec![0u8; size];
+        let raw = spec.oid.as_raw();
+        let at = data.len().min(1);
+        let end = (at + raw.len()).min(data.len());
+        data[at..end].copy_from_slice(&raw[..end - at]);
+        return Ok(data);
     }
     if !spec.oid.is_null()
         && let Some(object) = odb.read(&spec.oid)?

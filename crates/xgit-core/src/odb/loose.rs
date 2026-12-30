@@ -10,7 +10,7 @@ use crate::packidx::OidPrefix;
 use crate::zlib;
 use crate::{Error, Result};
 
-use super::{corrupt_loose, Info, Notices, Object, ReadError, ReadResult, Storage};
+use super::{corrupt_loose, Info, Notices, Object, ObjectStream, ReadError, ReadResult, Storage};
 
 /// The longest header upstream accepts, with its NUL.
 const MAX_HEADER: usize = 32;
@@ -118,22 +118,64 @@ fn parse_header(header: &[u8]) -> Option<(&[u8], u64)> {
 
 impl Stream {
     fn finish(mut self, oid: &Oid) -> Result<Object> {
+        let size = self.info.size;
         let mut data = self.start;
-        let wanted = self.info.size.saturating_add(1).saturating_sub(data.len() as u64);
-        let rest = self.reader.by_ref().take(wanted).read_to_end(&mut data);
-        if data.len() as u64 > self.info.size {
-            return Err(Error::failed(format!("garbage at end of loose object '{oid}'")));
-        }
-        if rest.is_err() || !self.reader.finished() || data.len() as u64 != self.info.size {
-            return Err(Error::failed(format!("corrupt loose object '{oid}'")));
+        if data.len() as u64 > size {
+            if !self.reader.finished() {
+                return Err(Error::failed(format!("corrupt loose object '{oid}'")));
+            }
+            data.truncate(usize::try_from(size).unwrap_or(usize::MAX));
+        } else if !self.reader.finished() {
+            let wanted = size - data.len() as u64;
+            let rest = self.reader.by_ref().take(wanted.saturating_add(1)).read_to_end(&mut data);
+            if rest.is_err() || !self.reader.finished() || data.len() as u64 > size {
+                return Err(Error::failed(format!("corrupt loose object '{oid}'")));
+            }
         }
         let mut input = self.reader.into_inner();
         let mut extra = [0];
-        match input.read(&mut extra) {
-            Ok(0) => Ok(Object { kind: self.info.kind, data }),
-            Ok(_) => Err(Error::failed(format!("garbage at end of loose object '{oid}'"))),
-            Err(e) => Err(Error::failed(format!("cannot read loose object '{oid}': {}", errno_text(&e)))),
+        let leftover = match input.read(&mut extra) {
+            Ok(0) => None,
+            Ok(_) => Some(Error::failed(format!("garbage at end of loose object '{oid}'"))),
+            Err(e) => Some(Error::failed(format!("cannot read loose object '{oid}': {}", errno_text(&e)))),
+        };
+        if let Some(error) = leftover {
+            return Err(error);
         }
+        if data.len() as u64 != size {
+            let len = usize::try_from(size).map_err(|_| Error::failed(format!("corrupt loose object '{oid}'")))?;
+            let mut padded = vec![0u8; len];
+            padded[..data.len()].copy_from_slice(&data);
+            data = padded;
+        }
+        Ok(Object { kind: self.info.kind, data })
+    }
+}
+
+/// Opens a loose object for streaming its content without materialising it.
+pub(super) fn stream(directory: &Path, oid: &Oid) -> Option<ObjectStream> {
+    let path = path(directory, oid);
+    let file = File::open(&path).ok()?;
+    let notices = Notices::default();
+    let Stream { reader, info, start } = header(file, &path, oid, &notices).ok()?;
+    Some(ObjectStream::new(info.kind, info.size, LooseStream { start, at: 0, reader }))
+}
+
+struct LooseStream {
+    start: Vec<u8>,
+    at: usize,
+    reader: zlib::Reader<BufReader<File>>,
+}
+
+impl io::Read for LooseStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.at < self.start.len() {
+            let count = (self.start.len() - self.at).min(out.len());
+            out[..count].copy_from_slice(&self.start[self.at..self.at + count]);
+            self.at += count;
+            return Ok(count);
+        }
+        self.reader.read(out)
     }
 }
 

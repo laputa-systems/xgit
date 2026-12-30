@@ -211,6 +211,46 @@ fn an_id_of_the_other_hash_is_refused() {
 }
 
 #[test]
+fn a_loose_stream_that_ends_early_is_zero_padded() {
+    let fixture = Fixture::new("odb-short-stream", HashKind::Sha1);
+    let content = b"abc\0\0\0\0\0\0\0";
+    let oid = object::hash_object(HashKind::Sha1, ObjectKind::Blob, content).unwrap();
+    let path = loose_path(&fixture.objects(), &oid);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut writer = zlib::Writer::new(Vec::new(), -1);
+    writer.write_all(b"blob 10\0abc").unwrap();
+    fs::write(&path, writer.finish().unwrap()).unwrap();
+    let odb = fixture.odb();
+    assert_eq!(odb.read_verified(&oid), Ok(Some(blob(content))));
+    let mut stream = odb.stream(&oid).unwrap().unwrap();
+    let mut seen = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut seen).unwrap();
+    assert_eq!(seen, b"abc");
+}
+
+#[test]
+fn objects_stream_from_loose_files_and_from_whole_reads() {
+    let fixture = Fixture::new("odb-stream", HashKind::Sha1);
+    let loose = fixture.put(ObjectKind::Blob, b"loose");
+    let packed = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"packed").unwrap();
+    write(
+        &fixture.objects().join("pack"),
+        "a",
+        HashKind::Sha1,
+        &[(packed, Packed::Plain(ObjectKind::Blob, b"packed"))],
+    );
+    let odb = fixture.odb();
+    for (oid, content) in [(loose, &b"loose"[..]), (packed, b"packed")] {
+        let mut stream = odb.stream(&oid).unwrap().unwrap();
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut seen).unwrap();
+        assert_eq!(seen, content);
+        let missing = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"missing").unwrap();
+        assert!(odb.stream(&missing).unwrap().is_none());
+    }
+}
+
+#[test]
 fn a_damaged_loose_object_is_not_missing() {
     let fixture = Fixture::new("odb-damaged", HashKind::Sha1);
     let objects = fixture.objects();
