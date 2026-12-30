@@ -67,7 +67,8 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
     if let Some(content) = options.content_of(&spec.path) {
         return Ok(content.to_vec());
     }
-    if spec.oid.is_null()
+    // A tree entry may carry a null oid; only a side without a valid oid has worktree content.
+    if !spec.oid_valid
         && let Some(runtime) = options.runtime()
         && let Some(repository) = &runtime.repository
         && let Some(root) = &repository.work_tree
