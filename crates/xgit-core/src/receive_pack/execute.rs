@@ -75,7 +75,7 @@ fn traversal_error(diagnostics: &mut dyn std::io::Write, error: &Error) -> Resul
     wire::write_all(diagnostics, &line)
 }
 
-fn connectivity(
+pub(super) fn connectivity(
     repository: &Repository,
     environment: &Environment,
     directory: &Path,
@@ -177,6 +177,7 @@ pub(super) fn execute_commands(
     push_options: &[Vec<u8>],
     skip_connectivity_check: bool,
     unpacker_error: bool,
+    shallow: &mut super::shallow::ShallowState,
     quarantine: Option<&mut Quarantine<'_>>,
     mut certificate: Option<&mut push_cert::Certificate>,
     diag: &mut Diagnostics<'_>,
@@ -190,7 +191,9 @@ pub(super) fn execute_commands(
     if !skip_connectivity_check {
         let starts: Vec<Oid> = commands
             .iter()
-            .filter(|command| !command.new_oid.is_null() && !command.skip_update)
+            .filter(|command| {
+                !command.new_oid.is_null() && !command.skip_update && !shallow.pending(command)
+            })
             .map(|command| command.new_oid)
             .collect();
         if !starts.is_empty() {
@@ -207,7 +210,7 @@ pub(super) fn execute_commands(
             if !connected {
                 for command in commands.iter_mut() {
                     let start = command.new_oid;
-                    if start.is_null() {
+                    if start.is_null() || shallow.pending(command) {
                         continue;
                     }
                     let connected = connectivity(
@@ -350,9 +353,9 @@ pub(super) fn execute_commands(
         head_name: head_name.as_deref(),
     };
     if client.use_atomic {
-        updates::execute_atomic(&state, commands, diag)?;
+        updates::execute_atomic(&state, commands, shallow, diag)?;
     } else {
-        updates::execute_non_atomic(&state, commands, diag)?;
+        updates::execute_non_atomic(&state, commands, shallow, diag)?;
     }
     Ok(())
 }

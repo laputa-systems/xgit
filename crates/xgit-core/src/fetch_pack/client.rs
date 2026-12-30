@@ -28,7 +28,8 @@ use crate::{Error, Result};
 
 use super::link::Transport;
 use super::receive;
-use super::shallow::{ClientShallow, ShallowInfo, TemporaryShallow, assign_shallow_commits_to_refs};
+use super::shallow::ClientShallow;
+use crate::shallow::{ShallowInfo, TemporaryShallow, assign_shallow_commits_to_refs};
 use super::{Args, Filter, MatchStatus, Ref, Sought};
 
 const ALLOW_TIP_SHA1: u8 = 0x01;
@@ -1480,7 +1481,7 @@ impl Client<'_> {
             return Err(Error::fatal("source repository is shallow, reject to clone."));
         }
         let extra = info.shallow.clone();
-        self.temporary_shallow = TemporaryShallow::write(self.repository, &self.shallow, &extra)?;
+        self.temporary_shallow = TemporaryShallow::write(self.repository, self.shallow.roots(), &extra)?;
         Ok(())
     }
 

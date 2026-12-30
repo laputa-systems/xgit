@@ -59,12 +59,12 @@ fn send_pack_data(
             input.push(b'\n');
         }
     }
+    input.extend_from_slice(b"--not\n");
     let mut haves = HashSet::new();
     let mut append_have = |oid: Oid, input: &mut Vec<u8>| -> Result<()> {
         if oid.is_null() || !haves.insert(oid) || !object_exists(odb, &oid)? {
             return Ok(());
         }
-        input.push(b'^');
         input.extend_from_slice(oid.to_string().as_bytes());
         input.push(b'\n');
         Ok(())
@@ -75,6 +75,7 @@ fn send_pack_data(
     for reference in refs {
         append_have(reference.old_oid, &mut input)?;
     }
+    input.push(b'\n');
     let mut child_environment = environment.clone();
     let program = crate::transport::git_program(&mut child_environment);
     let mut arguments: Vec<OsString> = vec![

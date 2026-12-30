@@ -145,6 +145,9 @@ pub(super) fn write_pack(
         buf.extend_from_slice(checksum.as_raw());
         let bytes = buf.len();
         outcome.bytes += bytes;
+        if let Some(meter) = writing.as_mut() {
+            meter.received(outcome.bytes as u64);
+        }
         outcome.written += written_count + reused_this;
         outcome.deltas += deltas;
         if packer.options.stdout {

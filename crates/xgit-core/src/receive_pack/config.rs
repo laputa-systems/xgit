@@ -104,6 +104,7 @@ pub struct Settings {
     pub proc_receive_refs: Vec<ProcReceiveRef>,
     pub cert_nonce_seed: Option<Vec<u8>>,
     pub cert_nonce_slop_limit: u64,
+    pub shallow_update: bool,
 }
 
 impl Settings {
@@ -128,6 +129,7 @@ impl Settings {
             proc_receive_refs: Vec::new(),
             cert_nonce_seed: None,
             cert_nonce_slop_limit: 0,
+            shallow_update: false,
         };
         for key in ["transfer.unpacklimit", "receive.unpacklimit"] {
             if let Some(entry) = config.get(key)
@@ -137,7 +139,6 @@ impl Settings {
             }
         }
         let mut auto_update_server_info = false;
-        let mut shallow_update = false;
         for entry in config.entries() {
             let key = entry.key.as_slice();
             match key {
@@ -162,7 +163,7 @@ impl Settings {
                 b"repack.usedeltabaseoffset" => settings.prefer_ofs_delta = entry.flag()?,
                 b"receive.updateserverinfo" => auto_update_server_info = entry.flag()?,
                 b"receive.autogc" => settings.auto_gc = entry.flag()?,
-                b"receive.shallowupdate" => shallow_update = entry.flag()?,
+                b"receive.shallowupdate" => settings.shallow_update = entry.flag()?,
                 b"receive.certnonceseed" => {
                     settings.cert_nonce_seed = Some(require_value(entry)?.to_vec());
                 }
@@ -189,9 +190,6 @@ impl Settings {
         }
         if auto_update_server_info {
             return Err(Error::unsupported("receive.updateServerInfo in receive-pack"));
-        }
-        if shallow_update {
-            return Err(Error::unsupported("receive.shallowUpdate in receive-pack"));
         }
         Ok(settings)
     }

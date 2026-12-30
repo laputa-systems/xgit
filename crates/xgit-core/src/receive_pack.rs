@@ -9,6 +9,7 @@ mod proc_receive;
 mod push_cert;
 mod report;
 mod run_hooks;
+mod shallow;
 mod update_worktree;
 mod updates;
 mod wire;
@@ -71,6 +72,7 @@ struct PushReport {
 }
 
 struct Command {
+    index: usize,
     old_oid: Oid,
     new_oid: Oid,
     ref_name: Vec<u8>,
@@ -172,6 +174,7 @@ fn unpack_pack(
     quiet: bool,
     use_sideband: bool,
     reject_thin: bool,
+    shallow_file: Option<&Path>,
     diag: &mut Diagnostics<'_>,
 ) -> Result<Option<Vec<u8>>> {
     let hash = repository.format.hash;
@@ -204,9 +207,13 @@ fn unpack_pack(
         None
     };
     let mut sink = wire::Sink { out: &mut *diag.out, err: &mut *diag.err, use_sideband };
+    let mut shallow_environment = environment.clone();
+    if let Some(path) = shallow_file {
+        shallow_environment.set("GIT_SHALLOW_FILE", path.as_os_str());
+    }
     if use_unpack {
         let options = pack::unpack::UnpackOptions {
-            grafts: Grafts::new(repository, environment, directory),
+            grafts: Grafts::new(repository, &shallow_environment, directory),
             hash,
             dry_run: false,
             recover: false,
@@ -268,11 +275,15 @@ fn unpack_pack(
             },
         };
         let index_settings = index_pack::Settings::from_config(&repository.config)?;
+        let mut index_environment = quarantine.environment().clone();
+        if let Some(path) = shallow_file {
+            index_environment.set("GIT_SHALLOW_FILE", path.as_os_str());
+        }
         match index_pack::run(
             &options,
             &index_settings,
             Some(repository),
-            quarantine.environment(),
+            &index_environment,
             directory,
             &mut output,
             &mut sink,
@@ -362,9 +373,6 @@ pub fn run(
     if commands.is_empty() {
         return Ok(());
     }
-    if !shallow.is_empty() {
-        return Err(Error::unsupported("shallow push in receive-pack"));
-    }
     let push_options = if client.use_push_options {
         wire::read_push_options(&mut input)?
     } else {
@@ -388,6 +396,11 @@ pub fn run(
     }
     let mut diag = Diagnostics { out, err, use_sideband: client.use_sideband };
     let delete_only = commands.iter().all(|command| command.new_oid.is_null());
+    let mut shallow_state =
+        shallow::ShallowState::prepare(repository, environment, directory, hash, &odb, &shallow, &settings)?;
+    if !delete_only && shallow_state.has_client_shallows() {
+        shallow_state.setup_temporary(repository)?;
+    }
     let mut unpack_status: Option<Vec<u8>> = None;
     let mut quarantine: Option<Quarantine<'_>> = None;
     if !delete_only {
@@ -404,6 +417,7 @@ pub fn run(
                     client.quiet,
                     client.use_sideband,
                     options.reject_thin,
+                    shallow_state.temporary_path(),
                     &mut diag,
                 )?;
                 unpack_status = status;
@@ -415,11 +429,13 @@ pub fn run(
             }
             Err(error) => return Err(error),
         }
+        shallow_state.update_after_unpack(repository, environment, &refs, &odb, &mut commands)?;
     }
     let unpacker_error = unpack_status.is_some();
+    let effective_environment = shallow_state.effective_environment(environment);
     execute::execute_commands(
         repository,
-        environment,
+        &effective_environment,
         directory,
         &repository.config,
         &settings,
@@ -431,6 +447,7 @@ pub fn run(
         &push_options,
         options.skip_connectivity_check,
         unpacker_error,
+        &mut shallow_state,
         quarantine.as_mut(),
         certificate.as_mut(),
         &mut diag,
@@ -449,7 +466,7 @@ pub fn run(
     }
     execute::post_hooks(
         repository,
-        environment,
+        &effective_environment,
         directory,
         &repository.config,
         &odb,

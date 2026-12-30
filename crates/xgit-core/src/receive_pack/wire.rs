@@ -253,6 +253,7 @@ fn parse_command(content: &[u8], hash: HashKind) -> Result<Command> {
     }
     let ref_name = content[new_start + width + 1..].to_vec();
     Ok(Command {
+        index: 0,
         old_oid,
         new_oid,
         ref_name,
