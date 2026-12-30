@@ -1154,4 +1154,30 @@ mod tests {
             assert_eq!((stored.entry_count(), stored.oid()), (1, tree));
         }
     }
+
+    #[test]
+    fn primed_null_gitlinks_are_never_written_as_objects() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let fixture = Fixture::new("cache-tree-null", hash);
+            let null = Oid::null(hash);
+            let tree = fixture.tree(&[("160000", "broken", null)]);
+            let odb = fixture.odb();
+            let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+
+            let mut primed = index_with(&fixture, &[(b"broken", Mode::GITLINK, null)]);
+            prime_cache_tree(&mut primed, &odb, &tree).unwrap();
+            assert!(texts(&odb).is_empty());
+            let stored = CacheTree::read(primed.extension(EXTENSION).unwrap(), hash).unwrap().unwrap();
+            assert_eq!((stored.entry_count(), stored.oid()), (1, tree));
+
+            let mut index = index_with(&fixture, &[(b"broken", Mode::GITLINK, null)]);
+            let flags = WriteFlags { missing_ok: true, ..WriteFlags::default() };
+            let answer = write_tree(&mut index, &odb, &writer, flags, None).unwrap();
+            assert_eq!(answer, Answer::UnmergedIndex);
+            assert_eq!(
+                texts(&odb),
+                format!("error: invalid object 160000 {null} for 'broken'\n").into_bytes()
+            );
+        }
+    }
 }
