@@ -537,9 +537,8 @@ pub(crate) fn run_with_input(
         .then(|| Meter::start(environment, "Enumerating objects", None));
     packer.select()?;
     packer.plan_reuse()?;
-    let reuse_count = packer.reuse.as_ref().map_or(0usize, |plan| plan.objects as usize);
     if let Some(progress) = enumerating.as_mut() {
-        let total = packer.seen + reuse_count as u64;
+        let total = packer.seen;
         if total > 0 {
             progress.update(stderr, total);
         }

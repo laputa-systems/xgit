@@ -576,8 +576,10 @@ impl PackWrite<'_> {
                 if self.packs.list[pack_index].holds(&oid).is_none() {
                     continue;
                 }
+                // A damaged stored delta is not fatal: the entry is packed afresh from the
+                // object database, which can still have a sound copy elsewhere.
                 let Some((kind, size, delta)) =
-                    self.packs.list[pack_index].read_delta(&oid, self.hash)?
+                    self.packs.list[pack_index].read_delta(&oid, self.hash).ok().flatten()
                 else {
                     continue;
                 };
