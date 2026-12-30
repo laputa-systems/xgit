@@ -348,8 +348,7 @@ fn run_in_progress_action<'a, 'w>(
             Ok(0)
         }
         Action::Abort => {
-            let mut sink = std::io::sink();
-            let _ = crate::rerere::rerere_clear(repository, &mut sink);
+            crate::rerere::rerere_clear(repository, &mut *run.err)?;
             state::read_basic_state(repository, options, run.err)?;
             let Some(orig) = options.orig_head else {
                 return Err(die("could not read orig-head"));
@@ -397,8 +396,7 @@ fn run_in_progress_action<'a, 'w>(
         }
         Action::Continue | Action::Skip => {
             if action == Action::Skip {
-                let mut sink = std::io::sink();
-                let _ = crate::rerere::rerere_clear(repository, &mut sink);
+                crate::rerere::rerere_clear(repository, &mut *run.err)?;
                 let reset_options = crate::reset::WorkingTreeOptions {
                     head_msg: Some(b"rebase: updating HEAD"),
                     flags: crate::reset::WorkingTreeFlags {
