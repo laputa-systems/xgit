@@ -52,7 +52,6 @@ t4213-log-tabexpand	2-3
 t4216-log-bloom	131
 t4255-am-submodule	32-33
 t5000-tar-tree	89-91,93
-t5300-pack-object	64-65
 t5302-pack-index	20,23,26
 t5312-prune-corruption	5,7
 t5326-multi-pack-bitmaps	123,297,353-354
