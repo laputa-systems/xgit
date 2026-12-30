@@ -621,7 +621,7 @@ t5537-fetch-shallow	F	S13	required
 t5538-push-shallow	F	S14	required	
 t5539-fetch-http-shallow	F	S13	required	
 t5540-http-push-webdav	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
-t5541-http-push-smart	F	S14	required	
+t5541-http-push-smart	F	S14	required		receive-pack
 t5542-push-http-shallow	F	S14	required	
 t5543-atomic-push	F	S14	required	
 t5544-pack-objects-hook	F	S14	required	
