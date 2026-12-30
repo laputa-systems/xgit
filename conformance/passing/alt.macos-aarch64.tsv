@@ -114,7 +114,7 @@ t1412-reflog-loop	1-3
 t1413-reflog-detach	1-7
 t1414-reflog-walk	1-12
 t1415-worktree-refs	1-10
-t1416-ref-transaction-hooks	1-9
+t1416-ref-transaction-hooks	1-10
 t1417-reflog-updateref	1-21
 t1418-reflog-exists	1-6
 t1419-exclude-refs	1-13
