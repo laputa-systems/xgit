@@ -556,6 +556,43 @@ fn renames_and_reflog_changes_do_what_upstream_does() {
     });
 }
 
+#[test]
+fn reflog_writes_do_what_upstream_does() {
+    in_every_format(|format, hash| {
+        let pair = Pair::new("write-log", format, hash);
+        let [one, two, three] = [1, 2, 3].map(|number| pair.commit(number));
+        for world in [&pair.upstream, &pair.xgit] {
+            world.git(&["config", "reftable.blockSize", "512"]);
+        }
+        let null = Oid::null(hash);
+        let writes = [
+            ("refs/heads/something", null, one, "first".to_owned()),
+            ("refs/heads/something", one, two, "second\nwith\ttabs and  spaces".to_owned()),
+            ("refs/heads/something", two, three, String::new()),
+            ("HEAD", one, one, "a long message ".repeat(60)),
+            ("ROOT_REF_HEAD", null, two, "root".to_owned()),
+            ("refs/heads/something", three, null, "a null new id".to_owned()),
+        ];
+        for (name, old, new, message) in writes {
+            pair.upstream.git(&["reflog", "write", name, &old.to_string(), &new.to_string(), &message]);
+            let xgit = pair.xgit.open();
+            xgit.refs
+                .append_reflog(name.as_bytes(), old, new, message.as_bytes(), &xgit.context())
+                .unwrap();
+            pair.check(&format!("{name} {old} {new}"));
+        }
+        let xgit = pair.xgit.open();
+        let context = xgit.context();
+        let pseudo = xgit.refs.append_reflog(b"FETCH_HEAD", null, one, b"x", &context);
+        assert_eq!(pseudo, Err(Error::fatal("refusing to update reflog for pseudoref 'FETCH_HEAD'")));
+        let bad = xgit.refs.append_reflog(b"refs/heads/a b", null, one, b"x", &context);
+        assert_eq!(bad, Err(Error::fatal("refusing to update reflog with bad name 'refs/heads/a b'")));
+        let bad = xgit.refs.append_reflog(b"refs/../outside", null, null, b"x", &context);
+        assert_eq!(bad, Err(Error::fatal("refusing to update reflog with bad name 'refs/../outside'")));
+        pair.xgit.compare();
+    });
+}
+
 /// Both write to one repository in turn.
 /// The refs of a repository can be in a directory of their own, which each worktree has a part of.
 #[test]

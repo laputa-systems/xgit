@@ -249,12 +249,12 @@ impl Files {
         settings.write(&mut lock, format!("{oid}\n").as_bytes()).map_err(|_| {
             unwritten(&message([&"couldn't write '" as _, &lock_path.as_path() as _, &"'" as _]))
         })?;
-        self.append_log(settings, change, (oid, oid)).map_err(|reason| {
+        self.write_log(settings, change, (oid, oid)).map_err(|reason| {
             unwritten(&[b"cannot update the ref '", &to[..], b"': ", &reason].concat())
         })?;
         if to != b"HEAD" && self.head_leads_to(to).map_err(reason)? {
             let head = Change { name: b"HEAD".to_vec(), ..change.clone() };
-            if let Err(reason) = self.append_log(settings, &head, (oid, oid)) {
+            if let Err(reason) = self.write_log(settings, &head, (oid, oid)) {
                 settings.context.odb.notices().error(reason);
             }
         }
@@ -359,6 +359,27 @@ impl Backend for Files {
 
     fn log_names(&self) -> Result<Vec<Vec<u8>>> {
         self.list_logs()
+    }
+
+    fn append_log(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()> {
+        let settings = Settings::load(context)?;
+        let change = Change {
+            name: name.to_vec(),
+            new: None,
+            old: None,
+            peeled: None,
+            symbolic: SymbolicPolicy::Replace,
+            log: LogPolicy::Always,
+            message: message.to_vec(),
+        };
+        self.write_log(&settings, &change, (old, new)).map_err(Error::Fatal)
     }
 
     fn prepare<'a>(

@@ -610,6 +610,37 @@ impl Backend for Reftable {
         Ok(Some(reflog))
     }
 
+    fn append_log(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()> {
+        let settings = Settings::load(context)?;
+        let committer = Committer::load(context)?;
+        let (stack, name) = self.stack_of(name)?;
+        let addition = begin(&stack, settings.options)?;
+        let update_index = stack.borrow().next_update_index().map_err(unwritable)?;
+        let logs = if new.is_null() {
+            // Upstream `write_transaction_table` deletes the logs of a log-only update with a
+            // null new id, where the files backend appends an entry with it.
+            stack
+                .borrow()
+                .merged()
+                .read_logs(name)
+                .map_err(unwritable)?
+                .iter()
+                .map(|log| tombstone(name, log.update_index))
+                .collect()
+        } else {
+            let message = log_message(message, &settings.options);
+            vec![committer.log(name, update_index, (old, new), &message)]
+        };
+        finish(&stack, addition, update_index, Batch { refs: Vec::new(), logs })
+    }
+
     fn log_names(&self) -> Result<Vec<Vec<u8>>> {
         let list = |stack: &Stack| {
             let mut found: Vec<Vec<u8>> = Vec::new();

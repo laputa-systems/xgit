@@ -549,7 +549,7 @@ impl Transaction<'_> {
                 _ => return Ok(()),
             },
         };
-        self.files.append_log(&self.settings, change, (step.current, new)).map_err(|reason| {
+        self.files.write_log(&self.settings, change, (step.current, new)).map_err(|reason| {
             fatal(&[b"cannot update the ref '", &change.name, b"': ", &reason])
         })
     }
