@@ -483,9 +483,6 @@ pub fn merge_tree(
     allow_unrelated: bool,
 ) -> Result<MergeOutput> {
     let settings = load_settings(&repository.config, environment, options, odb)?;
-    if settings.renormalize {
-        return Err(Error::unsupported("merge.renormalize"));
-    }
     let writer = loose::Writer::open(odb, &repository.config, environment)?;
     let attributes = Attributes::load(
         environment,
@@ -552,9 +549,6 @@ pub fn merge_nonrecursive_depth(
     call_depth: usize,
 ) -> Result<MergeOutput> {
     let settings = load_settings(&repository.config, environment, options, odb)?;
-    if settings.renormalize {
-        return Err(Error::unsupported("merge.renormalize"));
-    }
     let writer = loose::Writer::open(odb, &repository.config, environment)?;
     let attributes = Attributes::load(
         environment,
