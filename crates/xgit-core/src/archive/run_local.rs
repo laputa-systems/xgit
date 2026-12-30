@@ -147,7 +147,7 @@ fn write_archive_entries(
             line.push(b'\n');
             let _ = io::stderr().lock().write_all(&line);
         }
-        backend.write_entry(tree_oid, &base[..len], Mode::DIRECTORY, None, 0, None)?;
+        backend.write_entry(tree_oid, &base[..len], Mode::DIRECTORY, None, None, 0, None)?;
     }
     let mut queued: Vec<QueuedDir> = Vec::new();
     let attrs = Some(crate::pathspec::AttrLookup {
@@ -297,6 +297,7 @@ pub fn write_local(
         }
     }
     let base = request.prefix.clone().unwrap_or_default();
+    let big_file_threshold = config.big_file_threshold()?;
     let mut subst = Subst { odb: &odb, refs: &refs, describe_remaining: 1 };
     let pipe: Box<dyn Output + '_> = match &archiver.kind {
         ArchiverKind::Filter { command: Some(command) }
@@ -333,6 +334,7 @@ pub fn write_local(
         commit: commit_data.as_ref(),
         subst: &mut subst,
         diff_binary: &diff_binary,
+        big_file_threshold,
     };
     write_archive_entries(&mut context, &mut backend, &tree_oid, &pathspec, max_depth)?;
     for (index, extra) in extras.iter_mut().enumerate() {

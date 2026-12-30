@@ -14,6 +14,7 @@ mod transaction;
 
 use std::cell::RefCell;
 use std::fmt;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -41,6 +42,46 @@ pub use peel::Tag;
 pub struct Object {
     pub kind: ObjectKind,
     pub data: Vec<u8>,
+}
+
+/// An object's content read in pieces, so a large blob need not be held whole.
+/// Upstream `struct odb_stream`.
+pub struct ObjectStream {
+    kind: ObjectKind,
+    size: u64,
+    reader: Box<dyn io::Read>,
+}
+
+impl ObjectStream {
+    pub(crate) fn new(kind: ObjectKind, size: u64, reader: impl io::Read + 'static) -> Self {
+        Self { kind, size, reader: Box::new(reader) }
+    }
+
+    /// The object's type, from the stream's header.
+    pub fn kind(&self) -> ObjectKind {
+        self.kind
+    }
+
+    /// The object's declared size, which can exceed the bytes the stream yields.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl fmt::Debug for ObjectStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ObjectStream")
+            .field("kind", &self.kind)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl io::Read for ObjectStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(out)
+    }
 }
 
 /// What an object's header says.
@@ -388,6 +429,33 @@ impl Odb {
         let Some(Storage { size, delta_base: Some(base) }) = found else { return Ok(found) };
         let base = self.translate(&base, oid.kind());
         Ok(base.map(|base| Storage { size, delta_base: Some(base) }))
+    }
+
+    /// Opens a stream of the object's content, as upstream `odb_stream_from_object`. Loose
+    /// objects stream from their file; every other source is read whole first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a replacement or the object cannot be read.
+    pub fn stream(&self, oid: &Oid) -> ReadResult<Option<ObjectStream>> {
+        let Some(original) = self.stored_id(oid) else { return Ok(None) };
+        let stored = self.replacements.resolve(&original)?;
+        // A pack that cannot be searched falls through to `read`, which reports damage in
+        // the normal lookup order.
+        if oid.kind() == self.hash
+            && !self.is_built_in(&stored)
+            && !self.packed(&stored).unwrap_or(true)
+        {
+            let stores = self.stores.borrow().clone();
+            for store in &stores {
+                if let Some(stream) = store.stream(&stored) {
+                    return Ok(Some(stream));
+                }
+            }
+        }
+        let Some(object) = self.read(oid)? else { return Ok(None) };
+        let size = object.data.len() as u64;
+        Ok(Some(ObjectStream::new(object.kind, size, Cursor::new(object.data))))
     }
 
     /// Reads a whole object. The content is not hashed again; see [`Self::read_verified`].

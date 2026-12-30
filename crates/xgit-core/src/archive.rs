@@ -24,7 +24,7 @@ use crate::error::errno_text;
 use crate::index::Index;
 use crate::object::ObjectKind;
 use crate::object_name::{Answer, ObjectNames, Options as NameOptions};
-use crate::odb::{Notices, Odb};
+use crate::odb::{Notices, ObjectStream, Odb};
 use crate::oid::Oid;
 use crate::path::relative_path;
 use crate::pathspec::{self, Magic, ParseFlags, ParseOptions, Pathspec};
@@ -433,6 +433,7 @@ struct EntryContext<'a, 's> {
     commit: Option<&'a CommitData>,
     subst: &'a mut Subst<'s>,
     diff_binary: &'a HashMap<Vec<u8>, Option<bool>>,
+    big_file_threshold: u64,
 }
 
 enum Backend<'a> {
@@ -447,12 +448,13 @@ impl Backend<'_> {
         path: &[u8],
         mode: Mode,
         buffer: Option<&[u8]>,
+        stream: Option<ObjectStream>,
         size: u64,
         binary: Option<bool>,
     ) -> Result<()> {
         match self {
-            Backend::Tar(tar) => tar.write_entry(oid, path, mode, buffer, size),
-            Backend::Zip(zip) => zip.write_entry(oid, path, mode, buffer, size, binary),
+            Backend::Tar(tar) => tar.write_entry(oid, path, mode, buffer, stream, size),
+            Backend::Zip(zip) => zip.write_entry(oid, path, mode, buffer, stream, size, binary),
         }
     }
 
@@ -487,6 +489,18 @@ fn binary_from_value(
             _ => buffer_is_binary(buffer),
         },
         _ => buffer_is_binary(buffer),
+    }
+}
+
+fn stream_binary(
+    value: Option<&Value>,
+    diff_binary: &HashMap<Vec<u8>, Option<bool>>,
+) -> Option<bool> {
+    match value {
+        Some(Value::True) => Some(false),
+        Some(Value::False) => Some(true),
+        Some(Value::Value(name)) => diff_binary.get(name).copied().flatten(),
+        _ => None,
     }
 }
 
@@ -536,7 +550,22 @@ fn write_tree_entry(
         let _ = io::stderr().lock().write_all(&line);
     }
     if is_dir || is_gitlink {
-        return backend.write_entry(oid, &archive_path, mode, None, 0, None);
+        return backend.write_entry(oid, &archive_path, mode, None, None, 0, None);
+    }
+    if is_regular
+        && !export_subst
+        && let Some(info) = context.odb.info(oid)?
+        && info.kind == ObjectKind::Blob
+        && info.size > context.big_file_threshold
+    {
+        let Some(stream) = context.odb.stream(oid)? else {
+            return Err(Error::Failed {
+                message: format!("cannot stream blob {oid}").into_bytes(),
+                status: 255,
+            });
+        };
+        let binary = stream_binary(diff_value.as_ref(), context.diff_binary);
+        return backend.write_entry(oid, &archive_path, mode, None, Some(stream), info.size, binary);
     }
     let object = context.odb.read(oid)?.ok_or_else(|| {
         Error::failed([b"cannot read '".as_slice(), oid.to_string().as_bytes(), b"'"].concat())
@@ -576,6 +605,7 @@ fn write_tree_entry(
         &archive_path,
         mode,
         Some(buffer),
+        None,
         buffer.len() as u64,
         binary,
     )
@@ -597,6 +627,7 @@ fn write_extra(
             &extra.path,
             extra.mode,
             Some(content),
+            None,
             content.len() as u64,
             Some(buffer_is_binary(content)),
         )
@@ -615,6 +646,7 @@ fn write_extra(
             &archive_path,
             extra.mode,
             Some(&content),
+            None,
             content.len() as u64,
             Some(binary),
         )
