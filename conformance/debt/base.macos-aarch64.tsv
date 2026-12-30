@@ -33,4 +33,3 @@ t7400-submodule-basic	69
 t7810-grep	265
 t9305-fast-import-signatures	12-14,17-19,22-24
 t9306-fast-import-signed-tags	12-14,17-19,22-24
-t9903-bash-prompt	16
