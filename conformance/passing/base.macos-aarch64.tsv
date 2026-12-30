@@ -789,7 +789,7 @@ t7419-submodule-set-branch	1-9
 t7420-submodule-set-url	1-3
 t7421-submodule-summary-add	1-5
 t7422-submodule-output	1-18
-t7423-submodule-symlinks	1-3
+t7423-submodule-symlinks	1-6
 t7424-submodule-mixed-ref-formats	1-7
 t7425-submodule-gitdir-path-extension	1-23
 t7426-submodule-get-default-remote	1-16
