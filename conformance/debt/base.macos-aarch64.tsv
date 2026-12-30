@@ -22,7 +22,6 @@ t1020-subdirectory	11-15
 t1022-read-tree-partial-clone	1
 t1300-config	151,412
 t1410-reflog	47
-t1414-reflog-walk	4-7,10
 t1416-ref-transaction-hooks	10
 t1512-rev-parse-disambiguation	14
 t1600-index	11
