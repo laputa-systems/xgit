@@ -463,7 +463,7 @@ t4200-rerere	1-44
 t4201-shortlog	1-34
 t4202-log	1-37,39-80,82-128,137-155
 t4203-mailmap	1-81
-t4204-patch-id	1-4,6-24,26
+t4204-patch-id	1-24,26
 t4205-log-pretty-formats	1-15,17-120
 t4206-log-follow-harder-copies	1-7
 t4207-log-decoration-colors	1-4
@@ -524,7 +524,7 @@ t5326-multi-pack-bitmaps	1-357
 t5327-multi-pack-bitmaps-rev	1-314
 t5328-commit-graph-64bit-time	1-7
 t5329-pack-objects-cruft	1-25
-t5330-no-lazy-fetch-with-commit-graph	1-3
+t5330-no-lazy-fetch-with-commit-graph	1-4
 t5331-pack-objects-stdin	1-21
 t5332-multi-pack-reuse	1-14
 t5333-pseudo-merge-bitmaps	1-25
