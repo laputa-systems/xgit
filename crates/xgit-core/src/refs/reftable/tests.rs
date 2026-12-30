@@ -10,7 +10,7 @@ use crate::oid::{HashKind, Oid};
 use crate::reflog::Reflog;
 use crate::refs::oracle_tests::{HASHES, Opened, Pair, World, in_parallel, point, set, text};
 use crate::refs::{Effort, OptimizeOptions, RefUpdate, Resolution, Target, create_storage};
-use crate::reftable::Stack;
+use crate::reftable::{RefRecord, RefValue, Stack, WriteOptions};
 use crate::repository::RefFormat;
 
 /// Every table that upstream writes is readable, with its names, values, tags and logs.
@@ -174,6 +174,41 @@ fn storage_that_xgit_creates_is_upstreams() {
     xgit.update(&[set("HEAD", oid)]).unwrap();
     assert_eq!(world.git(&["rev-parse", "refs/heads/trunk"]), format!("{oid}\n"));
     world.compare();
+}
+
+#[test]
+fn badly_named_refs_are_read_only_when_allowed() {
+    let mut fixture = Fixture::new("reftable-bad-names", HashKind::Sha1);
+    let oid = fixture.put(ObjectKind::Blob, b"x");
+    fixture.repository.format.refs = RefFormat::Reftable;
+    let directory = fixture.root().join(".git/reftable");
+    fs::create_dir_all(&directory).unwrap();
+    let mut stack = Stack::open(&directory, HashKind::Sha1).unwrap();
+    stack
+        .add(WriteOptions::default(), |_, writer| {
+            writer.set_limits(1, 1)?;
+            writer.add_ref(&RefRecord {
+                name: b"refs/heads/broken...ref".to_vec(),
+                update_index: 1,
+                value: RefValue::Oid(oid),
+            })?;
+            writer.add_ref(&RefRecord {
+                name: b"refs/heads/broken...symref".to_vec(),
+                update_index: 1,
+                value: RefValue::Symbolic(b"refs/heads/main".to_vec()),
+            })
+        })
+        .unwrap();
+    let refs = fixture.refs();
+    assert_eq!(refs.read(b"refs/heads/broken...ref"), Ok(None));
+    assert_eq!(refs.read(b"refs/heads/broken...symref"), Ok(None));
+    assert_eq!(refs.read_allow_bad_name(b"refs/heads/broken...ref"), Ok(Some(Target::Broken)));
+    assert_eq!(
+        refs.read_allow_bad_name(b"refs/heads/broken...symref"),
+        Ok(Some(Target::Symbolic(b"refs/heads/main".to_vec())))
+    );
+    assert_eq!(refs.read_allow_bad_name(b"refs/../../outside"), Ok(None));
+    assert_eq!(refs.read_allow_bad_name(b"refs/heads/missing"), Ok(None));
 }
 
 #[test]

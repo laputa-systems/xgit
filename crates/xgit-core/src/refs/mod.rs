@@ -299,6 +299,24 @@ impl Refs {
         read(&*self.backend, name)
     }
 
+    /// Reads one ref without following it, also when its name is badly formed but safe.
+    /// Upstream `refs_resolve_ref_unsafe` with `RESOLVE_REF_READING | RESOLVE_REF_NO_RECURSE |
+    /// RESOLVE_REF_ALLOW_BAD_NAME`: a badly named ref that is symbolic keeps its target, any
+    /// other content is [`Target::Broken`].
+    pub(crate) fn read_allow_bad_name(&self, name: &[u8]) -> Result<Option<Target>> {
+        if name::is_valid(name) {
+            return self.backend.read(name);
+        }
+        if !name::is_safe(name) {
+            return Ok(None);
+        }
+        Ok(match self.backend.read(name)? {
+            Some(target @ Target::Symbolic(_)) => Some(target),
+            Some(_) => Some(Target::Broken),
+            None => None,
+        })
+    }
+
     /// Follows a ref to its object id.
     pub fn resolve(&self, name: &[u8]) -> Result<Resolution> {
         let first = self.read(name)?;
