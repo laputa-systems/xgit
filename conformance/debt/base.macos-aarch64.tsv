@@ -30,13 +30,10 @@ t3427-rebase-subtree	2-3
 t3436-rebase-more-options	2,14
 t3437-rebase-fixup-options	8,14
 t3438-rebase-broken-files	9
-t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
 t4025-hunk-header	2
 t4030-diff-textconv	9
-t4054-diff-bogus-tree	14
-t4059-diff-submodule-not-initialized	4-5,8
 t4064-diff-oidfind	4,9
 t4202-log	129-136
 t4204-patch-id	5
@@ -56,7 +53,6 @@ t5537-fetch-shallow	16
 t5539-fetch-http-shallow	3
 t5547-push-quarantine	7-8
 t5581-http-curl-verbose	2
-t5584-http-429-retry	30,34-35
 t5618-alternate-refs	6,9
 t5619-clone-local-ambiguous-transport	2
 t5810-proto-disable-local	53

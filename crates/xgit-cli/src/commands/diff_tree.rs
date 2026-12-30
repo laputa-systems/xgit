@@ -1093,6 +1093,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let names = ObjectNames::new(&repository, &context.environment, &directory, &refs, &odb);
     let mut cli = Cli::new();
     cli.diff.read_basic_config(&repository.config)?;
+    cli.diff.set_runtime(&context.environment, &repository, odb.notices())?;
     parse_args(&mut cli, &arguments, &names)?;
     if cli.diff.output_format == 0 {
         cli.diff.output_format = if cli.dense_combined() {
