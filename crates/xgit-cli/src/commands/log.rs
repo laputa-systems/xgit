@@ -1290,6 +1290,7 @@ impl<'a> Cli<'a> {
         }
         if arg == b"-g" || arg == b"--walk-reflogs" {
             self.walk_reflogs = true;
+            self.revision.start_reflog_walk();
             return Ok(true);
         }
         if arg == b"--follow" {
@@ -1468,6 +1469,7 @@ impl<'a> Cli<'a> {
             match ch {
                 'g' => {
                     self.walk_reflogs = true;
+                    self.revision.start_reflog_walk();
                     at += 1;
                 }
                 'i' => {
@@ -1831,9 +1833,6 @@ fn run_inner(
             cli.revision.set_prune_data(pathspec.clone());
         } else if cli.simplify_by_decoration {
             cli.revision.options_mut().prune = false;
-        }
-        if cli.walk_reflogs && cli.reflog_args.is_empty() {
-            // no-op: default HEAD handled later
         }
         let log_max_count = cli.revision.options().max_count;
         let log_skip_count = cli.revision.options().skip_count;
@@ -2199,8 +2198,9 @@ fn run_inner(
         let mut skipped = 0i64;
         // Reflog walk mode.
         if cli.walk_reflogs {
+            cli.revision.set_reflog_force_date(cli.date_mode_explicit);
             let mut args = std::mem::take(&mut cli.reflog_args);
-            if args.is_empty() {
+            if args.is_empty() && !cli.revision.rev_input_given() && !cli.revision.has_pending() {
                 args.push(b"HEAD".to_vec());
             }
             for arg in args {

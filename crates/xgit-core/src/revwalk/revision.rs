@@ -370,6 +370,13 @@ impl<'a> Revision<'a> {
         self.reflog.is_some()
     }
 
+    /// Upstream `date_mode_explicit`: a bare reflog selector prints as a date.
+    pub fn set_reflog_force_date(&mut self, force_date: bool) {
+        if let Some(walk) = self.reflog.as_mut() {
+            walk.set_force_date(force_date);
+        }
+    }
+
     /// Upstream `add_reflog_for_walk` reached through `handle_revision_arg`: the argument
     /// names the log and selector a `--walk-reflogs` walk starts from.
     ///
@@ -384,9 +391,9 @@ impl<'a> Revision<'a> {
             crate::object_name::BranchKind::Any,
         )?;
         let now = crate::date::now(self.environment);
-        self.reflog
-            .get_or_insert_with(ReflogWalk::default)
-            .add(self.refs, &name, now, force_date)?;
+        let walk = self.reflog.get_or_insert_with(ReflogWalk::default);
+        walk.set_force_date(force_date);
+        walk.add(self.refs, &name, now)?;
         self.rev_input_given = true;
         Ok(())
     }
@@ -623,6 +630,16 @@ impl<'a> Revision<'a> {
         mode: Option<u16>,
     ) -> Result<()> {
         let Some(kind) = self.get_reference(name, oid, flags)? else { return Ok(()) };
+        if kind == ObjectKind::Commit && self.reflog.is_some() {
+            if self.options.no_walk && self.flags(oid) & UNINTERESTING != 0 {
+                self.options.no_walk = false;
+            }
+            let now = crate::date::now(self.environment);
+            if let Some(walk) = self.reflog.as_mut() {
+                walk.add(self.refs, name, now)?;
+            }
+            return Ok(());
+        }
         self.add_pending_kind(oid, kind, name.to_vec(), path, mode);
         Ok(())
     }

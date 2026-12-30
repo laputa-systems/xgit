@@ -1674,11 +1674,8 @@ fn index_file_string(world: World<'_>) -> Vec<u8> {
 
 fn hooks_path(world: World<'_>) -> Result<Option<Vec<u8>>> {
     let Some(entry) = world.repository.config.get("core.hookspath") else { return Ok(None) };
-    let value = entry.string()?;
-    if value.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(value.to_vec()))
+    let path = entry.path(world.environment)?;
+    Ok(path.map(|path| path.as_os_str().as_bytes().to_vec()))
 }
 
 fn different_commondir(world: World<'_>) -> bool {
@@ -2242,4 +2239,58 @@ fn superproject_working_tree(world: World<'_>) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     Ok(Some(root_bytes.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repository(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("xgit-rev-parse-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join(".git/refs")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        root
+    }
+
+    fn git_path(root: &Path, setting: Option<&str>, path: &str) -> (Result<u8>, String) {
+        let mut environment = Environment::default();
+        environment.set("GIT_DIR", root.join(".git"));
+        environment.set("GIT_WORK_TREE", root);
+        environment.set("HOME", root.join("home"));
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("GIT_CONFIG_GLOBAL", "/dev/null");
+        if let Some(value) = setting {
+            environment.push_config(b"core.hooksPath", Some(value.as_bytes()));
+        }
+        let words: Vec<OsString> = ["--git-path", path].iter().map(OsString::from).collect();
+        let mut out = Vec::new();
+        let result = run(&mut Context::new(environment, &mut out), &words);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn hooks_path_expands_like_a_config_path() {
+        let root = repository("hooks-path");
+        let home = root.join("home");
+        assert_eq!(
+            git_path(&root, Some("~/here/.githooks"), "hooks"),
+            (Ok(0), format!("{}\n", home.join("here/.githooks").display()))
+        );
+        assert_eq!(git_path(&root, Some("rel/hooks"), "hooks"), (Ok(0), "rel/hooks\n".to_owned()));
+        assert_eq!(git_path(&root, Some(""), "hooks"), (Ok(0), "./\n".to_owned()));
+        match git_path(&root, Some("~no-such-account-xgit/x"), "hooks").0 {
+            Err(Error::Fatal(text)) => {
+                assert_eq!(text.as_slice(), b"failed to expand user dir in: '~no-such-account-xgit/x'")
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        assert_eq!(
+            git_path(&root, None, "hooks"),
+            (Ok(0), format!("{}\n", root.join(".git/hooks").display()))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

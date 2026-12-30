@@ -1323,6 +1323,7 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIIC/TCCAeWgAwIBAgIJAK5KyqpLc53pMA0GCSqGSIb3DQEBCwUAMBsxGTAXBgNV
@@ -1414,14 +1415,87 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
 -----END PRIVATE KEY-----
 "#;
 
+    const EXPIRED_CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC5DCCAcygAwIBAgIJAK1s+3TALfEUMA0GCSqGSIb3DQEBCwUAMB8xHTAbBgNV
+BAMMFHhnaXQgZXhwaXJlZCB0ZXN0IENBMB4XDTI2MTIzMDE4NDE0NVoXDTM2MTIy
+NzE4NDE0NVowHzEdMBsGA1UEAwwUeGdpdCBleHBpcmVkIHRlc3QgQ0EwggEiMA0G
+CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCtxQu3MjfvVS4QknkBlFOo0ViElQ2x
+Frg7ssPO7k1+XrPLQINhl7sU3hMqJaFgoZD1qEMNMLodI1Hc9w4o4ZOtCDBL6+Sg
++vgLcc6SrZWOybmDIqA/UXC8U/bpLUr7iGTeSC+ADOcxK/+xj4gHtd2ngIohlpdk
+wpfoVjBShHvGNDIg3dJyZt+Cf7IGy40lHzumujds3c+s810UolQYTidSTtBhOH26
+pzYuhjCso4NYoNAsR/U/YcdxGsfA851AEk4bDzFd94nf/CKn17OMb5afGRQHqdx1
+80qoVKjOgFVFIQ3oZWTdxRY5tXFn6+Nkz7jWpbEHqnZcREzMdkGkKALZAgMBAAGj
+IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEB
+CwUAA4IBAQBpBjMq7kyY71QbrtZIPc99t6qeILDTaJRRklZJiBIWd+0iih0ujEna
+BI/bkXQqelrqyfVqlYdoePzd9G0eH2jySwD//TBDFfbOziIRmqEcXVUFzdeGsC0s
+cKgv2YFLFM3rxQXT9LpMwl9/A4spaPQDeKFqVjCs5a1jOIwoO5SiPqnJAi8IEDcv
+j1+sEqE9DbM7rm39fnUnXPnGb/alOp8XupHaqIbcFPzPXAJ8an9SHfMn5RoKb+MN
+mZ4/E/HXBYB9rpCbjJPbQG3vmlqcnwqXxNS5QhFQSgz3du6iv9Uh6y4hkgwPp0KD
+qr3Pkawdzgq2CLKn4e0mjNplbd6WePOs
+-----END CERTIFICATE-----
+"#;
+    const EXPIRED_LEAF_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDADCCAeigAwIBAgICIAAwDQYJKoZIhvcNAQELBQAwHzEdMBsGA1UEAwwUeGdp
+dCBleHBpcmVkIHRlc3QgQ0EwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAw
+WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQC/IjeCOAc+b7NFo6VLlbQmOSIjcNN/ypT+FY/KbIpvb8UxYvxo15KB
+7uAm65WkuSKjApefI/paiO/Dymwl8eCvV6gETaEGmLdSM73SJfbMd8Urykh0W6vL
+alMws2/0g4Cv97YQjAiV6zhB56/1kVjvWH2gbOl59fdoYkX/+I/n4mYaWZwU9nM1
+dVko4uDgdSh3OCNTqVgJ3IjhS+2vrd46GUbIrodKDFdwej2eoda6Z3UMjIk98YJI
+L/I95q6mOEc4d0Q3Gb6vuaV575kJ+xVdH1tZZiv0VKJPBBRTPORXm+Z3MY6ZjzWX
+ihKFOpYBMe5mdt+OpF19zAbw6B3VdNmHAgMBAAGjUTBPMAwGA1UdEwEB/wQCMAAw
+DgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGC
+CWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAp/76aHDdcSZ46MO9
+CxNcGLM3pNg4yCZpREuJxsFdzkZZlAYiON2DQkE+8Xd9kT8haW8pCKbo0cc/DWBW
+mY5GCRY5SAu3i4YQu9ak60oaEGwgKvAVC605fV2EYxzYMEhmoPbn+sDxwGRdM24n
+0388NEdZphuv2vXKVETKWnRoS/aQXyrthJTokAhZyYDkGpS4PAk513viSp/7V/IR
+sfsw3uMgQv8zSGQt+Hn1t9d8DaAETxfJUCxQ26e0wARadzKmIYHnRJ5w4d86NglA
+HRAsHg+KLwCg40AYDxqst1k/lfXiACl3G+xNtow7qM1YxrAszT0QJIPbiNlvhiCX
+7HCSKQ==
+-----END CERTIFICATE-----
+"#;
+    const EXPIRED_LEAF_KEY_PEM: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC/IjeCOAc+b7NF
+o6VLlbQmOSIjcNN/ypT+FY/KbIpvb8UxYvxo15KB7uAm65WkuSKjApefI/paiO/D
+ymwl8eCvV6gETaEGmLdSM73SJfbMd8Urykh0W6vLalMws2/0g4Cv97YQjAiV6zhB
+56/1kVjvWH2gbOl59fdoYkX/+I/n4mYaWZwU9nM1dVko4uDgdSh3OCNTqVgJ3Ijh
+S+2vrd46GUbIrodKDFdwej2eoda6Z3UMjIk98YJIL/I95q6mOEc4d0Q3Gb6vuaV5
+75kJ+xVdH1tZZiv0VKJPBBRTPORXm+Z3MY6ZjzWXihKFOpYBMe5mdt+OpF19zAbw
+6B3VdNmHAgMBAAECggEBAIYtCBizKmqrUYeGrQhVrKTUoOGOV/szBMsl6c5pyfkW
+1rCn05fqFaB/R/4qjd+YU/dpX3VJdXvO+7pPxQISPe/5siprMKqH1NGxHwWCvzGk
+ttbZ52k/3WcsWgArR2G4W0OsurP9Ch3shY7GjeDvSyai0XYoXvLOOAOgUZGzNZrL
+PtbWoEt2fpAWi/SHT1KEWQTTtXxqlqQHOy0zBIjzfd/FJ7ToV7S2R+tu9r3fYU23
+goGBqHDOcZbufUIa+7RUAak0+e62RkGSVER+S+SBEpQAMLtD5o0LzPpzUOTldbcA
+BATMPz7yZ0EfbBTjtfUWexLm2hiZKVPY4F5gvLlzeBkCgYEA4B/liJSTve4a0OBY
+7R1VZzp0bNxUTehkFfoQqBIj63YLPK46i0QPTPhooQX+QixM5K2tNeAcoRPmYtts
+qaOSCs4gtBX3c95/BkiYmGRhzZsdP1xMCgY9GVwHszFswQl3z0anRfDgxDbg/BT5
+oNRxWmGB+8Iq3tILHRwdUA8xPeUCgYEA2lEpEVYi8LbOsDfqp/4943Oi4wT0xSPn
+IOvFXrX7pWRNkLMVXrwqf4/I6BsM6x0oweYiv9o8HmvekTv7IXb9pv6Arc+/kcIh
+LUepNVkfSso+qvlJds8rNHJ95M/NqfdMoep9I/o9h5C7nxYphBA7f/O9qGykwKzo
+6ho6uZjV4vsCgYEArvRXQpnxBseTCVDIOji2zUFVVxFbggGR95HgZMLcZVcdiH3d
+V4+Gfig/zMsX4uIgGDb3SmIrFxaotqzhEz+LpoGoB8xKAZpDAE21SOi7bDvUxfwv
+o3ehRGWR4TEI21ufuh9GPpO9cY4BbOaWwxRzdAE/7Z5xxsSiRlQHEdL6Nn0CgYBm
+dTKF3Vv2hoTH9OYew1X+OhXW30uUfb4KGDx/r36TZ1hzsWg1FrAHP861B4TvjrbD
+ESN70IroaA2DMZgxY2u1hLmVWOt6F5aEbp492D60VehFS0ssBBwtuBHXYaMOwm3n
+i2oBiX548fbruXXwccHK0fRPZ/WGK2AABiFLWyv+IwKBgD3zsaL0yl++fj7pEEkq
+u6vC7WmDjKAj5KnWQHCCQT+gEFstUPP02x+T7yvhTFi8HA4e32IARXv43eK1IQD5
+qV+mXR32h4W+MtTd0NZoVBv2qZtCfn07NphVTDcdhbzHpoRHKfqWzAqD0YVLbqiI
+YfnXPkXrW9ZSC/taVi4O2qRe
+-----END PRIVATE KEY-----
+"#;
+
     const LEAF_PIN: &str = "sha256//CPzBlElXBvQdwNw/rkIjuwvJGEmJqFtQ3GmULF629tk=";
     const WRONG_PIN: &str = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("xgit-http-{}-{name}", std::process::id()));
+            let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("xgit-http-{}-{name}-{id}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -1705,6 +1779,90 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
     }
 
     #[test]
+    fn expired_and_wrong_host_certificates_fail_validation() {
+        let ok_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tls_server(listener, EXPIRED_LEAF_PEM, EXPIRED_LEAF_KEY_PEM, ok_response);
+        let dir = TempDir::new("expired");
+        let ca = dir.write("expired-ca.pem", EXPIRED_CA_PEM.as_bytes());
+        let url = format!("https://localhost:{port}/repo.git");
+        let mut env = environment();
+        env.push_config(b"http.sslCAInfo", Some(ca.to_str().unwrap().as_bytes()));
+        env.push_config(
+            b"http.curloptResolve",
+            Some(format!("localhost:{port}:127.0.0.1").as_bytes()),
+        );
+        let mut client = client_for(&env, &url).unwrap();
+        let mut sink = |_: &[u8]| Ok(());
+        let error = client.execute(&request(&url), &mut sink).unwrap_err();
+        let message = match error {
+            Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(message.contains("unable to access 'https://localhost:"), "{message}");
+        assert!(message.contains("TLS"), "{message}");
+        drop(server.join());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tls_server(listener, LEAF_PEM, LEAF_KEY_PEM, ok_response);
+        let dir = TempDir::new("wrong-host");
+        let ca = dir.write("ca.pem", CA_PEM.as_bytes());
+        let url = format!("https://wrong.example:{port}/repo.git");
+        let mut env = environment();
+        env.push_config(b"http.sslCAInfo", Some(ca.to_str().unwrap().as_bytes()));
+        env.push_config(
+            b"http.curloptResolve",
+            Some(format!("wrong.example:{port}:127.0.0.1").as_bytes()),
+        );
+        let mut client = client_for(&env, &url).unwrap();
+        let error = client.execute(&request(&url), &mut sink).unwrap_err();
+        let message = match error {
+            Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(message.contains("unable to access 'https://wrong.example:"), "{message}");
+        assert!(message.contains("TLS"), "{message}");
+        drop(server.join());
+    }
+
+    #[test]
+    fn matching_pin_passes_with_certificate_verification_enabled() {
+        let ok_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice();
+        let dir = TempDir::new("pin-verify");
+        let ca = dir.write("ca.pem", CA_PEM.as_bytes());
+
+        for (pin, expected) in [(LEAF_PIN.as_bytes(), true), (WRONG_PIN.as_bytes(), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tls_server(listener, LEAF_PEM, LEAF_KEY_PEM, ok_response);
+            let url = format!("https://localhost:{port}/repo.git");
+            let mut env = environment();
+            env.push_config(b"http.sslCAInfo", Some(ca.to_str().unwrap().as_bytes()));
+            env.push_config(
+                b"http.curloptResolve",
+                Some(format!("localhost:{port}:127.0.0.1").as_bytes()),
+            );
+            env.push_config(b"http.pinnedPubKey", Some(pin));
+            let mut client = client_for(&env, &url).unwrap();
+            let mut sink = |_: &[u8]| Ok(());
+            let result = client.execute(&request(&url), &mut sink);
+            if expected {
+                assert_eq!(result.unwrap().status, 200);
+            } else {
+                let message = match result.unwrap_err() {
+                    Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+                    other => panic!("unexpected error: {other:?}"),
+                };
+                assert!(message.contains("pinned public key"), "{message}");
+            }
+            drop(server.join());
+        }
+    }
+
+    #[test]
     fn basic_challenge_fills_credentials_and_retries() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1919,5 +2077,21 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
         assert!(!trace.contains("dXNlcjpwYXNz"), "{trace}");
         assert!(lowered.contains("set-cookie: foo=<redacted>"), "{trace}");
         assert!(!lowered.contains("foo=1"), "{trace}");
+    }
+
+    #[test]
+    fn credentials_do_not_appear_in_errors() {
+        let url = "http://alice:s3cret@127.0.0.1:1/repo.git";
+        let env = environment();
+        let mut client = client_for(&env, url).unwrap();
+        let mut sink = |_: &[u8]| Ok(());
+        let error = client.execute(&request(url), &mut sink).unwrap_err();
+        let message = match error {
+            Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(message.contains("unable to access 'http://127.0.0.1:1/repo.git'"), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+        assert!(!message.contains("alice"), "{message}");
     }
 }

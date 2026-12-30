@@ -106,7 +106,7 @@ fn spawn_daemon(
         HookState::Skip => child_env.set(super::DAEMON_HOOK, "skip"),
         HookState::Undecided => {}
     }
-    let Ok(exe) = std::env::current_exe() else { return Ok(false) };
+    let Ok(exe) = crate::run_command::git_executable() else { return Ok(false) };
     let words: Vec<std::ffi::OsString> = arguments.iter().map(|argument| os_string(argument)).collect();
     let mut command = child_env.command(&exe);
     command.args(&words);

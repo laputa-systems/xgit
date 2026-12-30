@@ -393,7 +393,8 @@ pub fn unbundle(
     if status != 0 {
         return Ok(status);
     }
-    let exe = std::env::current_exe().map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
+    let exe = crate::run_command::git_executable()
+        .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
     let mut arguments: Vec<OsString> = vec![
         exe.into_os_string(),
         OsString::from("index-pack"),

@@ -327,7 +327,8 @@ impl<'a> ParallelCheckout<'a> {
     }
 
     fn run_workers(&mut self, checkout: &Checkout<'a>, num_workers: usize) -> Result<()> {
-        let exe = std::env::current_exe().map_err(|error| Error::fatal(format!("cannot locate git: {error}")))?;
+        let exe = crate::run_command::git_executable()
+            .map_err(|error| Error::fatal(format!("cannot locate git: {error}")))?;
         let mut workers = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
             let mut arguments: Vec<OsString> = vec![OsString::from("checkout--worker")];

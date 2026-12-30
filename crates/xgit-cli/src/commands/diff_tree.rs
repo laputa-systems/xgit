@@ -25,6 +25,7 @@ use xgit_core::repository::Repository;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
+use crate::options;
 
 const USAGE: &str = "\
 git diff-tree [--stdin] [-m] [-s] [-v] [--no-commit-id] [--pretty]
@@ -226,6 +227,8 @@ fn parse_args(
     names: &ObjectNames<'_>,
 ) -> Result<()> {
     let words: Vec<&[u8]> = arguments.iter().map(|arg| arg.as_bytes()).collect();
+    let seen_dashdash = words.iter().any(|word| *word == b"--");
+    let mut seen_end_of_options = false;
     let mut i = 0usize;
     while i < words.len() {
         let word = words[i];
@@ -235,7 +238,11 @@ fn parse_args(
             }
             break;
         }
-        if word.len() > 1 && word[0] == b'-' {
+        if !seen_end_of_options && word.len() > 1 && word[0] == b'-' {
+            if options::end_of_options(word, &mut seen_end_of_options) {
+                i += 1;
+                continue;
+            }
             if word.starts_with(b"--") {
                 let (name, value) = match word.iter().position(|&b| b == b'=') {
                     Some(at) => (&word[..at], Some(&word[at + 1..])),
@@ -460,6 +467,12 @@ fn parse_args(
         if add_revision(cli, names, word)? {
             i += 1;
             continue;
+        }
+        if seen_dashdash {
+            return Err(Error::Fatal([b"bad revision '".as_slice(), word, b"'"].concat()));
+        }
+        if word.first() == Some(&b'-') {
+            return Err(options::option_must_precede(word));
         }
         for path in &words[i..] {
             cli.paths.push(path.to_vec());

@@ -142,7 +142,8 @@ struct ReflogLog {
     short: Vec<u8>,
     entries: Vec<ReflogEntry>,
     recno: isize,
-    selector_is_date: bool,
+    is_date_selector: bool,
+    is_none_selector: bool,
 }
 
 /// One commit yielded by a reflog walk, with the entry that named it.
@@ -161,6 +162,7 @@ pub struct WalkEntry {
 pub(crate) struct ReflogWalk {
     logs: Vec<ReflogLog>,
     last: Option<WalkEntry>,
+    force_date: bool,
 }
 
 fn object_is_commit(odb: &Odb, oid: &Oid) -> Result<bool> {
@@ -173,21 +175,25 @@ fn object_is_commit(odb: &Odb, oid: &Oid) -> Result<bool> {
 }
 
 impl ReflogWalk {
+    /// Upstream `date_mode_explicit`: a bare selector prints as a date.
+    pub(crate) fn set_force_date(&mut self, force_date: bool) {
+        self.force_date = force_date;
+    }
+
     /// Upstream `add_reflog_for_walk`: adds one argument's log, starting where its
     /// selector points. An argument whose log or selector yields nothing adds nothing.
-    pub(crate) fn add(&mut self, refs: &Refs, name: &[u8], now: i64, force_date: bool) -> Result<()> {
+    pub(crate) fn add(&mut self, refs: &Refs, name: &[u8], now: i64) -> Result<()> {
         let split = split_name(name, now);
         let log = read_for_walk(refs, &split.branch)?;
         let Some(start) = log.start(&split.selector) else { return Ok(()) };
         let short = refs.shorten(&log.display, false)?;
-        let selector_is_date = matches!(split.selector, Selector::Date { .. })
-            || (matches!(split.selector, Selector::None) && force_date);
         self.logs.push(ReflogLog {
             display: log.display,
             short,
             entries: log.entries,
             recno: start as isize,
-            selector_is_date,
+            is_date_selector: matches!(split.selector, Selector::Date { .. }),
+            is_none_selector: matches!(split.selector, Selector::None),
         });
         Ok(())
     }
@@ -220,6 +226,7 @@ impl ReflogWalk {
             self.last = None;
             return Ok(None);
         };
+        let force_date = self.force_date;
         let log = &mut self.logs[index];
         let at = log.recno as usize;
         let entry = log.entries[at].clone();
@@ -229,7 +236,7 @@ impl ReflogWalk {
             display: log.display.clone(),
             short: log.short.clone(),
             selector_index: log.entries.len() - 1 - at,
-            selector_is_date: log.selector_is_date,
+            selector_is_date: log.is_date_selector || (log.is_none_selector && force_date),
             entry,
         };
         self.last = Some(view.clone());

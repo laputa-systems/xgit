@@ -432,6 +432,36 @@ fn paths_that_could_reach_the_git_directory_are_refused() {
 }
 
 #[test]
+fn max_path_length_is_an_unsigned_long_up_to_int_max() {
+    let mut fixture = Fixture::new("index-max-path-length", HashKind::Sha1);
+    let path = fixture.repository.common_dir.join("config");
+    fixture.configure("[index]\nmaxPathLen=10");
+    assert_eq!(Settings::from_config(&fixture.repository.config).unwrap().max_path_length, 10);
+    fixture.configure("[index]\nmaxPathLen=2147483647");
+    assert_eq!(Settings::from_config(&fixture.repository.config).unwrap().max_path_length, 2147483647);
+    fixture.configure("[index]\nmaxPathLen=-1");
+    let expected = format!(
+        "bad numeric config value '-1' for 'index.maxpathlen' in file {}: invalid unit",
+        path.display()
+    );
+    match Settings::from_config(&fixture.repository.config).unwrap_err() {
+        Error::Fatal(message) => assert_eq!(String::from_utf8(message).unwrap(), expected),
+        other => panic!("unexpected {other:?}"),
+    }
+    fixture.configure("[index]\nmaxPathLen=2147483648");
+    let expected = format!(
+        "value for 'index.maxpathlen' exceeds maximum of 2147483647\nfatal: bad config variable 'index.maxpathlen' in file '{}' at line 2",
+        path.display()
+    );
+    match Settings::from_config(&fixture.repository.config).unwrap_err() {
+        Error::Failed { message, status } => {
+            assert_eq!((String::from_utf8(message).unwrap(), status), (expected, 128));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
 fn settings_for_parts_that_are_missing_are_refused_and_the_others_are_honored() {
     let accepted = [
         "[core]\nsplitIndex=true",

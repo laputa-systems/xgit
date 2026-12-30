@@ -395,3 +395,61 @@ fn a_closed_reader_is_traced_as_a_signal() {
     assert!(trace.lines().last().unwrap().ends_with(" code:13"), "{trace}");
     assert!(trace.contains("\nsignal elapsed:") && !trace.contains("exit "), "{trace}");
 }
+
+#[test]
+fn receive_pack_started_from_a_dashed_symlink_runs_auto_maintenance_as_git() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new("receive-automaintenance");
+    fixture.global("[user]\n\tname = Trace Tester\n\temail = trace@example.com\n");
+    std::fs::write(
+        fixture.root.join("work/.git/config"),
+        "[core]\n\tbare = false\n[maintenance \"commit-graph\"]\n\tauto = -1\n",
+    )
+    .unwrap();
+    let run = |words: &[&str]| {
+        let output = fixture.command(words).output().unwrap();
+        assert!(output.status.success(), "{words:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let tree = run(&["mktree"]).trim().to_owned();
+    let commit = run(&["commit-tree", &tree, "-m", "initial"]).trim().to_owned();
+    run(&["update-ref", "refs/heads/main", &commit]);
+    run(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    run(&["update-ref", "refs/heads/topic", &commit]);
+
+    let exec = fixture.root.join("exec");
+    std::fs::create_dir_all(&exec).unwrap();
+    let receive_pack = exec.join("git-receive-pack");
+    symlink(PROGRAM, &receive_pack).unwrap();
+    let line = format!("{commit} {} refs/heads/topic\0report-status\n", "0".repeat(40));
+    let mut command = Command::new(&receive_pack);
+    command
+        .arg(fixture.root.join("work/.git"))
+        .current_dir(fixture.root.join("work"))
+        .env_clear()
+        .env("HOME", fixture.root.join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TEST_MAINT_AUTO_DETACH", "false")
+        .env("GIT_TRACE2_EVENT", fixture.root.join("trace"))
+        .env("GIT_TRACE2_EVENT_BRIEF", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{:04x}{line}0000", line.len() + 4).as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("unknown option"), "{stderr}");
+    let trace = fixture.trace();
+    assert!(trace.contains(r#""argv":["git","maintenance","run","--auto","--quiet","--no-detach"]"#), "{trace}");
+    assert!(trace.contains(r#""name":"maintenance""#), "{trace}");
+    assert!(fixture.root.join("work/.git/objects/info/commit-graphs/commit-graph-chain").is_file());
+    assert!(!fixture.command(&["show-ref", "--verify", "refs/heads/topic"]).output().unwrap().status.success());
+}
