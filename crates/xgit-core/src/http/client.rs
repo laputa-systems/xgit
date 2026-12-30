@@ -84,6 +84,7 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub body: Vec<u8>,
+    pub rate_limit_exhausted: bool,
 }
 
 impl Response {
@@ -821,6 +822,7 @@ impl Client {
                         status: proxy_response.status.as_u16(),
                         headers,
                         body: Vec::new(),
+                        rate_limit_exhausted: false,
                     });
                 }
                 return Err(map_h12_error(error, url));
@@ -868,7 +870,7 @@ impl Client {
                 self.trace.recv_data(&buffer[..count]);
                 sink(&buffer[..count])?;
             }
-            Ok(Response { status, headers, body: Vec::new() })
+            Ok(Response { status, headers, body: Vec::new(), rate_limit_exhausted: false })
         } else {
             let mut collected = Vec::new();
             loop {
@@ -879,7 +881,7 @@ impl Client {
                 self.trace.recv_data(&buffer[..count]);
                 collected.extend_from_slice(&buffer[..count]);
             }
-            Ok(Response { status, headers, body: collected })
+            Ok(Response { status, headers, body: collected, rate_limit_exhausted: false })
         }
     }
 
@@ -936,13 +938,13 @@ impl Client {
         Ok(())
     }
 
-    fn retry_wait(&mut self, status: u16, retry_after: Option<i64>, attempt: i64) -> bool {
+    fn retry_wait(&mut self, status: u16, retry_after: Option<i64>, attempt: i64) -> RetryOutcome {
         if self.settings.max_retries <= 0 {
-            return false;
+            return RetryOutcome::Stop;
         }
         if attempt > self.settings.max_retries {
             trace2::data("http", self.repo_id, "http/429-error", b"retries-exhausted");
-            return false;
+            return RetryOutcome::Exhausted;
         }
         let delay = match retry_after {
             Some(value) => {
@@ -954,7 +956,7 @@ impl Client {
                     let _ = std::io::stderr().write_all(line.as_bytes());
                     trace2::data("http", self.repo_id, "http/429-error", b"exceeds-max-retry-time");
                     trace2::data_integer("http", self.repo_id, "http/429-requested-delay", value);
-                    return false;
+                    return RetryOutcome::Stop;
                 }
                 value
             }
@@ -967,7 +969,7 @@ impl Client {
                     );
                     let _ = std::io::stderr().write_all(line.as_bytes());
                     trace2::data("http", self.repo_id, "http/429-error", b"config-exceeds-max-retry-time");
-                    return false;
+                    return RetryOutcome::Stop;
                 }
                 trace2::data("http", self.repo_id, "http/429-retry-source", b"config-default");
                 let mut delay = configured;
@@ -993,7 +995,7 @@ impl Client {
             trace2::data_integer("http", self.repo_id, "http/retry-sleep-seconds", delay);
             std::thread::sleep(Duration::from_secs(delay.max(0) as u64));
         }
-        true
+        RetryOutcome::Retry
     }
 
     pub fn execute(
@@ -1002,7 +1004,8 @@ impl Client {
         sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<Response> {
         self.proactive_fill()?;
-        if req.method == Method::Post && !req.probe && self.is_large_request(req.body.len()) {
+        let large_request = req.method == Method::Post && !req.probe && self.is_large_request(req.body.len());
+        if large_request {
             let headers: Vec<Vec<u8>> = req
                 .headers
                 .iter()
@@ -1030,6 +1033,19 @@ impl Client {
                 return Ok(response);
             }
         }
+        let gzip_body = if req.method == Method::Post
+            && !req.probe
+            && req
+                .service
+                .as_deref()
+                .is_some_and(|service| service == b"git-upload-pack" || service == b"git-upload-archive")
+            && req.body.len() > 1024
+            && !large_request
+        {
+            Some(gzip_request_body(req.body)?)
+        } else {
+            None
+        };
         let mut url = req.url.clone();
         let mut redirects = 0usize;
         let mut auth_retries = 0usize;
@@ -1038,7 +1054,7 @@ impl Client {
         loop {
             let auth_header = if strip_sensitive { None } else { self.auth_header() };
             let proxy_header = self.proxy_auth_header();
-            let headers: Vec<Vec<u8>> = if strip_sensitive {
+            let mut headers: Vec<Vec<u8>> = if strip_sensitive {
                 req.headers
                     .iter()
                     .filter(|line| {
@@ -1050,12 +1066,16 @@ impl Client {
             } else {
                 req.headers.clone()
             };
-            let chunked = req.method == Method::Post && !req.probe && self.is_large_request(req.body.len());
+            if gzip_body.is_some() {
+                headers.push(b"Content-Encoding: gzip".to_vec());
+            }
+            let body = gzip_body.as_deref().unwrap_or(req.body);
+            let chunked = large_request;
             let response = self.send_raw(
                 req.method,
                 &url,
                 &headers,
-                req.body,
+                body,
                 auth_header.as_deref(),
                 proxy_header.as_deref(),
                 chunked,
@@ -1184,9 +1204,17 @@ impl Client {
             if is_retryable_status(&self.settings, status) {
                 let retry_after = parse_retry_after(&response);
                 trace2::data_integer("http", self.repo_id, "http/429-retry-after", retry_after.unwrap_or(-1));
-                rate_attempts += 1;
-                if self.retry_wait(status, retry_after, rate_attempts) {
-                    continue;
+                if request_can_retry(req) {
+                    rate_attempts += 1;
+                    match self.retry_wait(status, retry_after, rate_attempts) {
+                        RetryOutcome::Retry => continue,
+                        RetryOutcome::Exhausted => {
+                            let mut response = response;
+                            response.rate_limit_exhausted = status == 429;
+                            return Ok(response);
+                        }
+                        RetryOutcome::Stop => {}
+                    }
                 }
                 return Ok(response);
             }
@@ -1235,6 +1263,34 @@ fn base64(data: &[u8]) -> Vec<u8> {
         out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3f) as usize] } else { b'=' });
     }
     out
+}
+
+enum RetryOutcome {
+    Retry,
+    Exhausted,
+    Stop,
+}
+
+fn request_can_retry(req: &Request<'_>) -> bool {
+    match req.service.as_deref() {
+        Some(service) => service == b"git-upload-pack" || service == b"git-upload-archive",
+        None => true,
+    }
+}
+
+fn gzip_request_body(body: &[u8]) -> Result<Vec<u8>> {
+    let config = zlib_rs::DeflateConfig {
+        level: 9,
+        window_bits: 15 + 16,
+        ..zlib_rs::DeflateConfig::default()
+    };
+    // The wrapper adds 18 bytes instead of zlib's 6.
+    let mut out = vec![0u8; zlib_rs::compress_bound(body.len()) + 12];
+    let (compressed, status) = zlib_rs::compress_slice(&mut out, body, config);
+    if status != zlib_rs::ReturnCode::Ok {
+        return Err(Error::fatal("cannot deflate request; zlib deflate error"));
+    }
+    Ok(compressed.to_vec())
 }
 
 pub(crate) fn is_retryable_status(settings: &Settings, status: u16) -> bool {
@@ -1690,6 +1746,38 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
         assert!(second.contains("authorization: basic"), "{second}");
         assert_eq!(client.auth.username.as_deref(), Some(&b"alice"[..]));
         assert_eq!(client.auth.password.as_deref(), Some(&b"secret"[..]));
+    }
+
+    #[test]
+    fn only_rpc_upload_services_are_retried() {
+        let mut req = request("http://127.0.0.1/repo.git");
+        assert!(request_can_retry(&req));
+        req.service = Some(b"git-upload-pack".to_vec());
+        assert!(request_can_retry(&req));
+        req.service = Some(b"git-upload-archive".to_vec());
+        assert!(request_can_retry(&req));
+        req.service = Some(b"git-receive-pack".to_vec());
+        assert!(!request_can_retry(&req));
+    }
+
+    #[test]
+    fn gzip_request_body_round_trips() {
+        let input: Vec<u8> = b"want 1234567890abcdef refs/heads/main\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(4096)
+            .collect();
+        let compressed = gzip_request_body(&input).unwrap();
+        assert!(compressed.len() < input.len());
+        let mut inflate = zlib_rs::Inflate::new(true, 31);
+        let mut out = vec![0u8; input.len() + 1];
+        let status = inflate
+            .decompress(&compressed, &mut out, zlib_rs::InflateFlush::NoFlush)
+            .unwrap();
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        assert_eq!(inflate.total_in(), compressed.len() as u64);
+        assert_eq!(&out[..inflate.total_out() as usize], input.as_slice());
     }
 
     #[test]
