@@ -1819,6 +1819,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             if seen_dashdash || arg.starts_with(b"^") {
                 return Err(fatal([b"bad revision '".as_slice(), &arg, b"'"].concat()));
             }
+            if arg.starts_with(b"-") {
+                return Err(crate::options::option_must_precede(&arg));
+            }
             for rest in &argv[i..] {
                 path_arguments.push(rest.clone());
             }
