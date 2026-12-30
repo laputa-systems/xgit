@@ -66,7 +66,6 @@ t5300-pack-object	64-65
 t5302-pack-index	20,23,26
 t5303-pack-corruption-resilience	10,13,19,22-23
 t5312-prune-corruption	5,7
-t5320-delta-islands	4-13,16-17
 t5326-multi-pack-bitmaps	123,297,353-354
 t5330-no-lazy-fetch-with-commit-graph	4
 t5332-multi-pack-reuse	3,6-11,13-14
