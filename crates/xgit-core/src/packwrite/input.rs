@@ -118,6 +118,7 @@ impl PackWrite<'_> {
             options.tag_objects = true;
             options.edge_hint = thin;
             options.edge_hint_aggressive = thin && shallow;
+            options.topo_order = self.options.delta_islands;
             options.filter = self.options.filter.clone();
             options.filter_given = self.options.filter.is_some();
             options.unpacked = self.options.rev_list_unpacked;
@@ -200,6 +201,9 @@ impl PackWrite<'_> {
             }
             self.bitmap_roots = roots;
         }
+        if self.options.delta_islands {
+            self.load_delta_islands()?;
+        }
         revision
             .prepare()
             .map_err(|_| Error::fatal("revision walk setup failed"))?;
@@ -220,6 +224,9 @@ impl PackWrite<'_> {
                     self.add_preferred_base(&commit);
                 }
             }
+        }
+        if self.options.path_walk && self.path_walk_revisions(&mut revision, &uninteresting_roots)? {
+            return Ok(());
         }
         let (odb, hash) = (self.odb, self.hash);
         let mut sink = RevisionSink { packer: self, missing, exclude_promisor, best_effort };
@@ -297,6 +304,10 @@ impl TraversalSink for RevisionSink<'_, '_> {
         if self.packer.write_bitmap_index != BitmapWrite::No {
             self.packer.bitmap_commits.push(commit.oid);
         }
+        if self.packer.islands.is_some() {
+            let (oid, tree, parents) = (commit.oid, commit.tree, commit.parents.clone());
+            self.packer.propagate_island_marks(&oid, &tree, &parents);
+        }
         Ok(())
     }
 
@@ -309,6 +320,9 @@ impl TraversalSink for RevisionSink<'_, '_> {
         }
         self.packer.add_preferred_base_object(path)?;
         self.packer.add_object_entry(oid, Some(kind), path, false)?;
+        if self.packer.islands.is_some() {
+            self.packer.record_tree_depth(&oid, path);
+        }
         Ok(())
     }
 
