@@ -966,7 +966,6 @@ pub fn remove_merge_state(session: &mut Session<'_, '_>) -> SResult<()> {
 /// Recreates the replay options from the rebase options, as upstream `get_replay_opts`.
 pub fn replay_options(options: &Options, config: &crate::config::Config) -> Result<ReplayOptions> {
     let mut replay = ReplayOptions::new(ReplayAction::Rebase);
-    replay.default_msg_cleanup = crate::commit::CleanupMode::Space;
     if let Some(entry) = config.get("commit.cleanup")
         && let Ok(value) = entry.string()
     {

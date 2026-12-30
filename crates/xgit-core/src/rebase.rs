@@ -1064,12 +1064,22 @@ pub fn run<'a, 'w>(
     }
     if !options.trailer_args.is_empty() {
         let comment = crate::stripspace::comment_marker(&repository.config)?;
-        crate::trailer::validate_trailer_args(
+        if let Err(error) = crate::trailer::validate_trailer_args(
             &repository.config,
             environment,
             &comment,
             &options.trailer_args,
-        )?;
+        ) {
+            let message = match error {
+                Error::Failed { message, .. } | Error::Fatal(message) => message,
+                other => return Err(other),
+            };
+            let mut line = b"error: ".to_vec();
+            line.extend_from_slice(&crate::ctype::without_controls(&message));
+            line.push(b'\n');
+            run.err(&line);
+            return Err(Error::Status(128));
+        }
         options.flags |= options::FORCE;
     }
     if options.keep_base && options.onto_name.is_some() {
