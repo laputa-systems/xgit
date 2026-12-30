@@ -471,7 +471,7 @@ t4209-log-pickaxe	1-48
 t4210-log-i18n	1-6,10,14
 t4211-line-log	1-96
 t4212-log-corrupt	1-13
-t4213-log-tabexpand	1,4-9
+t4213-log-tabexpand	1-9
 t4214-log-graph-octopus	1-17
 t4215-log-skewed-merges	1-17
 t4216-log-bloom	1-130,132-165
@@ -481,7 +481,7 @@ t4219-log-follow-merge	1-10
 t4252-am-options	1-8
 t4253-am-keep-cr-dos	1-7
 t4254-am-corrupt	1-4
-t4255-am-submodule	1-8,11-22,25-31
+t4255-am-submodule	1-8,11-22,25-33
 t4256-am-format-flowed	1-2
 t4257-am-interactive	1-4
 t4258-am-quoted-cr	1-4
