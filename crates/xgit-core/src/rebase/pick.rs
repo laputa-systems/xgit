@@ -1304,6 +1304,26 @@ pub fn do_rebase_pick(
                         merge::ConflictHint::Omit,
                     )
                 }
+                None if state_exists(session, "apply-backend") => {
+                    let base_tree = match base {
+                        Some(oid) => merge::tree_of_oid(session, &oid)?,
+                        None => merge::ensure_empty_tree(session)?,
+                    };
+                    let next_tree = match next {
+                        Some(oid) => merge::tree_of_oid(session, &oid)?,
+                        None => merge::ensure_empty_tree(session)?,
+                    };
+                    let head_tree = merge::tree_of_oid(session, &head)?;
+                    merge::do_recursive_merge_trees(
+                        session,
+                        base_tree,
+                        next_tree,
+                        head_tree,
+                        b"constructed fake ancestor",
+                        &info.subject,
+                        merge::ConflictHint::Append,
+                    )
+                }
                 None => merge::do_recursive_merge(
                     session,
                     base.as_ref(),
