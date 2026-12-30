@@ -5,7 +5,7 @@
 //! `do_label`, `do_reset`, `do_merge`, `do_update_ref`, `update_squash_messages`,
 //! `error_with_patch`, `write_author_script`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
@@ -623,19 +623,12 @@ fn run_post_rewrite_hook(session: &Session<'_, '_>, list: &Path, root: &Path) {
     let _ = hooks.run(OsStr::new("post-rewrite"), &options);
 }
 
-pub fn write_patch(session: &mut Session<'_, '_>, commit_oid: &Oid) -> SResult<()> {
-    write_state(session, "stopped-sha", format!("{commit_oid}\n").as_bytes())?;
-    replay_commit::write_rebase_head(session, commit_oid)?;
-    let message_path = rebase_state::state_path(session.repository, "message");
-    if !message_path.exists() {
-        let info = message::load_commit(session, commit_oid)?;
-        write_state(session, "message", &info.message_from_subject)?;
-    }
-    let info = message::load_commit(session, commit_oid)?;
-    let parent_tree = match info.commit.parents.first() {
-        Some(parent) => replay_commit::read_commit(session, parent)?.tree,
-        None => merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)?,
-    };
+fn render_patch(
+    session: &Session<'_, '_>,
+    parent_tree: Oid,
+    commit_tree: Oid,
+    full_index: bool,
+) -> SResult<Vec<u8>> {
     let attributes = crate::attributes::Attributes::load(
         session.environment,
         &session.repository.config,
@@ -663,13 +656,14 @@ pub fn write_patch(session: &mut Session<'_, '_>, commit_oid: &Oid) -> SResult<(
     };
     let mut options = crate::diff::Options::new();
     options.output_format = crate::diff::DIFF_FORMAT_PATCH;
+    options.full_index = full_index;
     options.finalize(session.hash, &session.repository.config).map_err(Failure::Fatal)?;
     let mut pairs = Vec::new();
     crate::diff::diff_trees(
         session.odb,
         &mut pairs,
         Some(parent_tree),
-        Some(info.commit.tree),
+        Some(commit_tree),
         b"",
         &mut options,
         2048,
@@ -678,6 +672,165 @@ pub fn write_patch(session: &mut Session<'_, '_>, commit_oid: &Oid) -> SResult<(
     crate::diffcore::standard(&mut options, &mut pairs, session.odb).map_err(Failure::Fatal)?;
     let mut patch = Vec::new();
     crate::diff::flush(&mut options, &pairs, &diff_env, &mut patch).map_err(Failure::Fatal)?;
+    Ok(patch)
+}
+
+enum PatchApply {
+    Applied,
+    Rejected,
+    Fixed { base_tree: Oid, their_tree: Oid },
+}
+
+fn run_patch_apply(
+    session: &Session<'_, '_>,
+    environment: &crate::environment::Environment,
+    patch: &[u8],
+    options: crate::apply::Options,
+) -> crate::Result<(u8, Vec<u8>, Vec<u8>)> {
+    let mut input = patch;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let status = crate::apply::run(crate::apply::Run {
+        environment,
+        repository: Some(session.repository),
+        odb: Some(session.odb),
+        config: &session.repository.config,
+        prefix: b"",
+        directory: session.directory,
+        options,
+        arguments: vec![b"-".to_vec()],
+        stdin: &mut input,
+        stdout: &mut output,
+        stderr: &mut errors,
+    })?;
+    Ok((status, output, errors))
+}
+
+fn write_index_tree(session: &Session<'_, '_>, path: &Path) -> SResult<Oid> {
+    let mut index = Index::read_with_sparsity(
+        session.repository,
+        session.environment,
+        session.odb,
+        path,
+        FullIndex::NotRequired,
+    )
+    .map_err(Failure::Fatal)?;
+    match crate::cache_tree::write_tree(
+        &mut index,
+        session.odb,
+        &session.writer,
+        crate::cache_tree::WriteFlags::default(),
+        None,
+    )
+    .map_err(Failure::Fatal)?
+    {
+        crate::cache_tree::Answer::Tree(oid) => Ok(oid),
+        _ => Err(Failure::Printed),
+    }
+}
+
+/// Rebuilds the base and whitespace-fixed result trees through a temporary index, as upstream
+/// `git am`'s three-way fallback does.
+fn fixed_patch_trees(
+    session: &mut Session<'_, '_>,
+    patch: &[u8],
+    whitespace: &[u8],
+) -> SResult<Option<(Oid, Oid)>> {
+    let temp_path = rebase_state::state_path(session.repository, "patch-merge-index");
+    let _ = fs::remove_file(&temp_path);
+    let mut ancestor_options = crate::apply::Options::default();
+    ancestor_options.fake_ancestor = Some(temp_path.as_os_str().as_bytes().to_vec());
+    let Ok((status, _, _)) = run_patch_apply(session, session.environment, patch, ancestor_options) else {
+        let _ = fs::remove_file(&temp_path);
+        return Ok(None);
+    };
+    if status != 0 {
+        let _ = fs::remove_file(&temp_path);
+        return Ok(None);
+    }
+    let base_tree = match write_index_tree(session, &temp_path) {
+        Ok(tree) => tree,
+        Err(_) => {
+            let _ = fs::remove_file(&temp_path);
+            return Ok(None);
+        }
+    };
+    let mut environment = session.environment.clone();
+    environment.set("GIT_INDEX_FILE", OsStr::from_bytes(temp_path.as_os_str().as_bytes()));
+    let mut cached_options = crate::apply::Options::default();
+    cached_options.cached = true;
+    cached_options.whitespace = Some(whitespace.to_vec());
+    let Ok((status, _, _)) = run_patch_apply(session, &environment, patch, cached_options) else {
+        let _ = fs::remove_file(&temp_path);
+        return Ok(None);
+    };
+    if status != 0 {
+        let _ = fs::remove_file(&temp_path);
+        return Ok(None);
+    }
+    let their_tree = match write_index_tree(session, &temp_path) {
+        Ok(tree) => tree,
+        Err(_) => {
+            let _ = fs::remove_file(&temp_path);
+            return Ok(None);
+        }
+    };
+    let _ = fs::remove_file(&temp_path);
+    Ok(Some((base_tree, their_tree)))
+}
+
+/// Applies one commit patch with the rebase apply backend's `--whitespace` action.
+fn apply_patch_whitespace(
+    session: &mut Session<'_, '_>,
+    patch: &[u8],
+    whitespace: &[u8],
+) -> SResult<PatchApply> {
+    let mut options = crate::apply::Options::default();
+    options.index = true;
+    options.whitespace = Some(whitespace.to_vec());
+    let (status, output, errors) = match run_patch_apply(session, session.environment, patch, options) {
+        Ok(result) => result,
+        Err(error) => return Err(Failure::Fatal(error)),
+    };
+    match status {
+        0 => {
+            let index = Index::read_with_sparsity(
+                session.repository,
+                session.environment,
+                session.odb,
+                &session.index_path,
+                FullIndex::NotRequired,
+            )
+            .map_err(Failure::Fatal)?;
+            session.index = index;
+            Ok(PatchApply::Applied)
+        }
+        1 => match fixed_patch_trees(session, patch, whitespace)? {
+            Some((base_tree, their_tree)) => Ok(PatchApply::Fixed { base_tree, their_tree }),
+            None => Ok(PatchApply::Rejected),
+        },
+        _ => {
+            let _ = session.out.write_all(&output);
+            let _ = session.err.write_all(&errors);
+            Err(Failure::Printed)
+        }
+    }
+}
+
+pub fn write_patch(session: &mut Session<'_, '_>, commit_oid: &Oid) -> SResult<()> {
+    write_state(session, "stopped-sha", format!("{commit_oid}\n").as_bytes())?;
+    replay_commit::write_rebase_head(session, commit_oid)?;
+    let message_path = rebase_state::state_path(session.repository, "message");
+    if !message_path.exists() {
+        let info = message::load_commit(session, commit_oid)?;
+        write_state(session, "message", &info.message_from_subject)?;
+    }
+    let info = message::load_commit(session, commit_oid)?;
+    let parent_tree = match info.commit.parents.first() {
+        Some(parent) => replay_commit::read_commit(session, parent)?.tree,
+        None => merge::empty_tree_oid(session.hash).map_err(Failure::Fatal)?,
+    };
+    let patch = render_patch(session, parent_tree, info.commit.tree, false)?;
     write_state(session, "patch", &patch)
 }
 
@@ -971,6 +1124,7 @@ pub fn do_rebase_pick(
     };
 
     if session.options.allow_ff
+        && session.options.whitespace.is_none()
         && !command.is_fixup()
         && ((parent.is_some_and(|parent| parent == head)) || (parent.is_none() && unborn))
     {
@@ -1071,69 +1225,118 @@ pub fn do_rebase_pick(
     if let Err(failure) = write_author_script(session, &info.commit.author) {
         return Err(failure);
     }
-    let strategy = session.options.effective_strategy().map(<[u8]>::to_vec);
-    let use_recursive = match strategy.as_deref() {
-        None => true,
-        Some(b"recursive") | Some(b"ort") => true,
-        Some(_) => false,
-    };
-    let mut res: i32;
-    if use_recursive {
-        match merge::do_recursive_merge(
-            session,
-            base.as_ref(),
-            next.as_ref(),
-            &head,
-            base_label.as_deref(),
-            next_label.as_deref(),
-        ) {
-            Ok(code) => res = code,
-            Err(failure) => return Err(failure),
-        }
-        if res < 0 {
-            return Ok(PickOutcome::Error);
-        }
-        let message = session.message.clone();
-        write_file(&session.repository.git_dir.join("MERGE_MSG"), &message)?;
-    } else {
-        let message = session.message.clone();
-        write_file(&session.repository.git_dir.join("MERGE_MSG"), &message)?;
-        let empty = merge::ensure_empty_tree(session)?;
-        let mut arguments = Vec::new();
-        for xopt in &session.options.xopts {
-            let mut word = b"--".to_vec();
-            word.extend_from_slice(xopt);
-            arguments.push(word);
-        }
-        arguments.push(match base {
-            Some(oid) => oid.to_string().into_bytes(),
-            None => empty.to_string().into_bytes(),
-        });
-        arguments.push(b"--".to_vec());
-        arguments.push(head.to_string().into_bytes());
-        arguments.push(match next {
-            Some(oid) => oid.to_string().into_bytes(),
-            None => empty.to_string().into_bytes(),
-        });
-        let status = {
-            let Session { strategies, out, err, .. } = session;
-            strategies.run(strategy.as_deref().unwrap_or(b""), &arguments, &mut **out, &mut **err)
+    let mut res: i32 = 0;
+    let mut applied_patch = false;
+    let mut fixed_trees: Option<(Oid, Oid)> = None;
+    if let Some(whitespace) = session.options.whitespace.clone() {
+        let base_tree = match base {
+            Some(oid) => merge::tree_of_oid(session, &oid)?,
+            None => merge::ensure_empty_tree(session)?,
         };
-        res = match status {
-            Ok(0) => 0,
-            Ok(1) => 1,
-            Ok(_) => -1,
-            Err(error) => return Err(Failure::Fatal(error)),
+        let next_tree = match next {
+            Some(oid) => merge::tree_of_oid(session, &oid)?,
+            None => merge::ensure_empty_tree(session)?,
         };
-        match Index::read_with_sparsity(
-            session.repository,
-            session.environment,
-            session.odb,
-            &session.index_path,
-            FullIndex::NotRequired,
-        ) {
-            Ok(index) => session.index = index,
-            Err(error) => return Err(Failure::Fatal(error)),
+        let patch = render_patch(session, base_tree, next_tree, true)?;
+        if patch.is_empty() {
+            res = 0;
+            applied_patch = true;
+        } else {
+            match apply_patch_whitespace(session, &patch, &whitespace)? {
+                PatchApply::Applied => {
+                    res = 0;
+                    applied_patch = true;
+                }
+                PatchApply::Rejected => {}
+                PatchApply::Fixed { base_tree, their_tree } => {
+                    fixed_trees = Some((base_tree, their_tree));
+                }
+            }
+        }
+        if applied_patch {
+            let message = session.message.clone();
+            write_file(&session.repository.git_dir.join("MERGE_MSG"), &message)?;
+        }
+    }
+    if !applied_patch {
+        let strategy = session.options.effective_strategy().map(<[u8]>::to_vec);
+        let use_recursive = match strategy.as_deref() {
+            None => true,
+            Some(b"recursive") | Some(b"ort") => true,
+            Some(_) => false,
+        };
+        if use_recursive {
+            let merged = match fixed_trees {
+                Some((base_tree, their_tree)) => {
+                    let head_tree = merge::tree_of_oid(session, &head)?;
+                    merge::do_recursive_merge_trees(
+                        session,
+                        base_tree,
+                        their_tree,
+                        head_tree,
+                        b"constructed fake ancestor",
+                        &info.subject,
+                        merge::ConflictHint::Omit,
+                    )
+                }
+                None => merge::do_recursive_merge(
+                    session,
+                    base.as_ref(),
+                    next.as_ref(),
+                    &head,
+                    base_label.as_deref(),
+                    next_label.as_deref(),
+                ),
+            };
+            match merged {
+                Ok(code) => res = code,
+                Err(failure) => return Err(failure),
+            }
+            if res < 0 {
+                return Ok(PickOutcome::Error);
+            }
+            let message = session.message.clone();
+            write_file(&session.repository.git_dir.join("MERGE_MSG"), &message)?;
+        } else {
+            let message = session.message.clone();
+            write_file(&session.repository.git_dir.join("MERGE_MSG"), &message)?;
+            let empty = merge::ensure_empty_tree(session)?;
+            let mut arguments = Vec::new();
+            for xopt in &session.options.xopts {
+                let mut word = b"--".to_vec();
+                word.extend_from_slice(xopt);
+                arguments.push(word);
+            }
+            arguments.push(match base {
+                Some(oid) => oid.to_string().into_bytes(),
+                None => empty.to_string().into_bytes(),
+            });
+            arguments.push(b"--".to_vec());
+            arguments.push(head.to_string().into_bytes());
+            arguments.push(match next {
+                Some(oid) => oid.to_string().into_bytes(),
+                None => empty.to_string().into_bytes(),
+            });
+            let status = {
+                let Session { strategies, out, err, .. } = session;
+                strategies.run(strategy.as_deref().unwrap_or(b""), &arguments, &mut **out, &mut **err)
+            };
+            res = match status {
+                Ok(0) => 0,
+                Ok(1) => 1,
+                Ok(_) => -1,
+                Err(error) => return Err(Failure::Fatal(error)),
+            };
+            match Index::read_with_sparsity(
+                session.repository,
+                session.environment,
+                session.odb,
+                &session.index_path,
+                FullIndex::NotRequired,
+            ) {
+                Ok(index) => session.index = index,
+                Err(error) => return Err(Failure::Fatal(error)),
+            }
         }
     }
     let is_pick_like = matches!(

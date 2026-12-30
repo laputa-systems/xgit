@@ -276,6 +276,13 @@ pub fn write_basic_state(
         }
         write("trailer", &data)?;
     }
+    if let Some(whitespace) = &options.whitespace {
+        let mut token = b"--whitespace=".to_vec();
+        token.extend_from_slice(whitespace);
+        let mut data = quote_cmdline(std::slice::from_ref(&token));
+        data.push(b'\n');
+        write("apply-opt", &data)?;
+    }
     Ok(())
 }
 
@@ -392,6 +399,16 @@ pub fn read_replay_opts(session: &mut Session<'_, '_>, options: &mut ReplayOptio
         options.reschedule_failed_exec = true;
     } else if state_path(repository, "no-reschedule-failed-exec").exists() {
         options.reschedule_failed_exec = false;
+    }
+    if let Some(line) = read("apply-opt", &mut *session.err)? {
+        let Some(words) = split_cmdline(&line) else {
+            return Err(Failure::Fatal(Error::fatal("could not parse apply-opt")));
+        };
+        for word in words {
+            if let Some(action) = word.strip_prefix(b"--whitespace=") {
+                options.whitespace = Some(action.to_vec());
+            }
+        }
     }
     if state_path(repository, "drop_redundant_commits").exists() {
         options.drop_redundant_commits = true;
@@ -987,6 +1004,10 @@ pub fn replay_options(options: &Options, config: &crate::config::Config) -> Resu
     replay.strategy = options.strategy.clone();
     replay.xopts = options.strategy_opts.clone();
     replay.squash_onto = options.squash_onto;
+    replay.whitespace = options
+        .git_am_opts
+        .iter()
+        .find_map(|option| option.strip_prefix(b"--whitespace=").map(<[u8]>::to_vec));
     Ok(replay)
 }
 

@@ -804,7 +804,10 @@ fn complete_action(
         return Ok(1);
     }
     reparsed.done_nr = 0;
-    if replay.allow_ff && skip_unnecessary_picks(session, &mut reparsed, onto).map_err(Failure::into_error)? {
+    if replay.allow_ff
+        && replay.whitespace.is_none()
+        && skip_unnecessary_picks(session, &mut reparsed, onto).map_err(Failure::into_error)?
+    {
         return Err(die("could not skip unnecessary pick commands"));
     }
     todo::todo_list_write_to_file(

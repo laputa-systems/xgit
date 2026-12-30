@@ -92,6 +92,14 @@ fn update_auto_merge(session: &mut Session<'_, '_>, tree: &Oid) -> SResult<()> {
     }
 }
 
+/// Whether a conflicted merge appends the `# Conflicts:` hint to the message.
+/// `git am` keeps the original commit message for its apply fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictHint {
+    Append,
+    Omit,
+}
+
 /// Upstream `do_recursive_merge`: returns 0 when clean and 1 with conflict stages in the index
 /// and the conflict hint appended to the message.
 #[allow(clippy::too_many_arguments)]
@@ -112,7 +120,36 @@ pub(crate) fn do_recursive_merge(
         None => ensure_empty_tree(session)?,
     };
     let head_tree = tree_of_oid(session, head)?;
+    let ancestor: Vec<u8> = match base {
+        Some(_) => base_label.unwrap_or(b"").to_vec(),
+        None => b"(empty tree)".to_vec(),
+    };
+    let branch2: Vec<u8> = match next {
+        Some(_) => next_label.unwrap_or(b"").to_vec(),
+        None => b"(empty tree)".to_vec(),
+    };
+    do_recursive_merge_trees(
+        session,
+        base_tree,
+        next_tree,
+        head_tree,
+        &ancestor,
+        &branch2,
+        ConflictHint::Append,
+    )
+}
 
+/// Merges explicit trees, as upstream `merge_ort_generic` does for a three-way fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn do_recursive_merge_trees(
+    session: &mut Session<'_, '_>,
+    base_tree: Oid,
+    next_tree: Oid,
+    head_tree: Oid,
+    ancestor: &[u8],
+    branch2: &[u8],
+    hint: ConflictHint,
+) -> SResult<i32> {
     let mut options = merge_ort::Options::default();
     for xopt in &session.options.xopts {
         let accepted = options.parse_strategy_option(xopt).map_err(Failure::Fatal)?;
@@ -122,14 +159,6 @@ pub(crate) fn do_recursive_merge(
             return Err(Failure::Fatal(Error::Fatal(text)));
         }
     }
-    let ancestor: Vec<u8> = match base {
-        Some(_) => base_label.unwrap_or(b"").to_vec(),
-        None => b"(empty tree)".to_vec(),
-    };
-    let branch2: Vec<u8> = match next {
-        Some(_) => next_label.unwrap_or(b"").to_vec(),
-        None => b"(empty tree)".to_vec(),
-    };
     let output = match merge_ort::merge_nonrecursive(
         session.repository,
         session.environment,
@@ -138,9 +167,9 @@ pub(crate) fn do_recursive_merge(
         base_tree,
         head_tree,
         next_tree,
-        &ancestor,
+        ancestor,
         b"HEAD",
-        &branch2,
+        branch2,
     ) {
         Ok(output) => output,
         Err(error) => {
@@ -205,7 +234,7 @@ pub(crate) fn do_recursive_merge(
     record_conflicts(session, &output.conflicted_files)?;
     update_auto_merge(session, &result_tree)?;
     if !output.clean {
-        let labels = [ancestor.clone(), b"HEAD".to_vec(), branch2.clone()];
+        let labels = [ancestor.to_vec(), b"HEAD".to_vec(), branch2.to_vec()];
         write_merge_labels(session, &labels);
     }
 
@@ -235,8 +264,10 @@ pub(crate) fn do_recursive_merge(
     }
 
     if !output.clean {
-        let cleanup = session.options.default_msg_cleanup;
-        message::append_conflicts_hint(session, cleanup)?;
+        if hint == ConflictHint::Append {
+            let cleanup = session.options.default_msg_cleanup;
+            message::append_conflicts_hint(session, cleanup)?;
+        }
         return Ok(1);
     }
     Ok(0)
