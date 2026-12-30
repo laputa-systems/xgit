@@ -28,6 +28,16 @@ const BITMAP_LOOKUP_TABLE_TRIPLET_WIDTH: usize = 16;
 const MAX_XOR_OFFSET: usize = 160;
 const RIDX_SIGNATURE: [u8; 4] = *b"RIDX";
 
+/// One pack in the bitmapped-packs chunk of a multi-pack-index.
+#[derive(Debug)]
+pub(crate) struct BitmappedPack {
+    pub(crate) pack_id: u32,
+    pub(crate) name: Vec<u8>,
+    pub(crate) path: PathBuf,
+    pub(crate) bitmap_pos: u32,
+    pub(crate) bitmap_nr: u32,
+}
+
 #[derive(Debug)]
 pub struct BitmapEntry {
     pub commit_pos: u32,
@@ -143,6 +153,35 @@ impl BitmapIndex {
                 Some(pack_path_from_name(objects_dir, name))
             }
         }
+    }
+
+    /// The preferred pack of a multi-pack bitmap, as upstream `midx_preferred_pack`.
+    pub(crate) fn midx_preferred_pack_id(&self) -> Option<u32> {
+        match &self.source {
+            BitmapSource::Midx { midx, revindex, .. } => {
+                let first = *revindex.first()?;
+                midx.object_pack_id(first).ok().flatten()
+            }
+            BitmapSource::Pack { .. } => None,
+        }
+    }
+
+    /// Every pack of a multi-pack bitmap in the BTMP chunk; None for a pack bitmap or a MIDX without it.
+    pub(crate) fn midx_bitmapped_packs(&self) -> Option<Vec<BitmappedPack>> {
+        let BitmapSource::Midx { objects_dir, midx, .. } = &self.source else {
+            return None;
+        };
+        if !midx.btmp_chunk_present() {
+            return None;
+        }
+        let mut packs = Vec::new();
+        for pack_id in 0..midx.num_packs() {
+            let name = midx.pack_name(pack_id)?.to_vec();
+            let (bitmap_pos, bitmap_nr) = midx.pack_btmp(pack_id)?;
+            let path = pack_path_from_name(objects_dir, &name);
+            packs.push(BitmappedPack { pack_id, name, path, bitmap_pos, bitmap_nr });
+        }
+        Some(packs)
     }
 
     pub fn located_midx_checksum(&self) -> Option<Oid> {
