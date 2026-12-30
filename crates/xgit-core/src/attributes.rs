@@ -181,10 +181,20 @@ impl Attributes {
         Ok(self.collect(sources, path)?.0)
     }
 
+    /// Every attribute set for `path` and the messages reading attribute files produced, in the
+    /// order upstream prints them.
+    pub(crate) fn get_with_notices(
+        &self,
+        sources: Sources<'_>,
+        path: &[u8],
+    ) -> Result<(Values, Vec<Notice>)> {
+        self.collect(sources, path)
+    }
+
     /// Like [`Self::get`], also returning the warning payloads that upstream prints while
     /// reading attribute files (unreadable files, symlinks, and files that are too large).
     pub fn get_with_warnings(&self, sources: Sources<'_>, path: &[u8]) -> Result<(Values, Vec<Vec<u8>>)> {
-        let (values, notices) = self.collect(sources, path)?;
+        let (values, notices) = self.get_with_notices(sources, path)?;
         let warnings = notices
             .into_iter()
             .filter_map(|notice| match notice {
