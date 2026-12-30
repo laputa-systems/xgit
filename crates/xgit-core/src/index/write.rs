@@ -44,6 +44,11 @@ impl Index {
         let repository = policy.repository();
         let environment = policy.environment();
         let odb = worktree.odb();
+        if environment.flag("GIT_TEST_CHECK_CACHE_TREE", false)?
+            && !crate::cache_tree::verify(self, repository, environment, odb)?
+        {
+            return Err(failure());
+        }
         self.flush_untracked_invalidations();
         let test_split = policy.environment().flag("GIT_TEST_SPLIT_INDEX", false)?;
         let split_active = self.split.is_some() || test_split;
