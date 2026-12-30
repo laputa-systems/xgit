@@ -250,6 +250,14 @@ impl Odb {
         self
     }
 
+    /// Make reads check each packed entry's stored CRC-32. Upstream
+    /// `do_check_packed_object_crc`, which pack-objects sets for local output.
+    pub fn check_packed_crc(&self) {
+        for store in self.stores.borrow().iter() {
+            store.check_packed_crc();
+        }
+    }
+
     /// Fetches `oids` from the promisor remotes, as `git backfill` does. Fails as upstream
     /// `promisor_remote_get_direct` when a promised object cannot be fetched.
     pub fn fetch_promised(&self, oids: &[Oid]) -> crate::Result<()> {

@@ -55,6 +55,9 @@ impl Slot {
 pub(super) fn prepare(packer: &mut PackWrite<'_>, stderr: &mut dyn std::io::Write) -> Result<()> {
     packer.resolve_tree_islands()?;
     packer.resolve_entries()?;
+    if !packer.options.stdout {
+        packer.odb.check_packed_crc();
+    }
     let window = packer.options.window.max(0) as usize;
     let depth = packer.options.depth.max(0) as u32;
     if packer.entries.entries.is_empty() || window == 0 || depth == 0 {
