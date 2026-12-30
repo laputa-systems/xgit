@@ -1,13 +1,15 @@
 //! Core of the ort merge: collect, rename detection and entry processing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::attributes::{Attributes, Sources, Value as AttrValue};
+use crate::date::{self, DateMode};
 use crate::diff::{self, FilePair, Options as DiffOptions, DEFAULT_MAX_TREE_DEPTH, DEFAULT_RENAME_SCORE};
 use crate::diffcore;
 use crate::environment::Environment;
 use crate::error::message;
+use crate::index::{FullIndex, Index};
 use crate::loose;
 use crate::merge_dir_rename::{
     self, CollisionMap, DirRenameMap, DirRenames, NOT_RELEVANT,
@@ -17,14 +19,18 @@ use crate::object::ObjectKind;
 use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
+use crate::pretty::{self, CommitFormat, PrettyCommit, PrettyContext};
+use crate::refs::Refs;
 use crate::repository::Repository;
+use crate::revwalk::{Revision, Walk};
+use crate::submodule::{self, Gitmodules};
 use crate::tree::{self, Mode};
 use crate::xmerge::{self, Favor as XFavor};
 use crate::{Error, Result};
 
 use super::{
     DirectoryRenames, Favor, Message, MessageKind, MergeOutput, Settings, ConflictFile,
-    empty_tree,
+    SubmoduleConflictFlag, SubmoduleConflictInfo, empty_tree,
 };
 
 const S_IFMT: u16 = 0o170_000;
@@ -126,6 +132,125 @@ struct MergeState<'a> {
     pairs: [Vec<FilePair>; 2],
     base_tree_oid: Oid,
     side_tree_oids: [Oid; 2],
+    conflicted_submodules: Vec<SubmoduleConflictInfo>,
+}
+
+struct SubmoduleRepo {
+    repository: Repository,
+    environment: Environment,
+    refs: Refs,
+    odb: Odb,
+    directory: PathBuf,
+}
+
+fn submodule_abbreviate(sub: &SubmoduleRepo, oid: &Oid) -> Vec<u8> {
+    let names = ObjectNames::new(
+        &sub.repository,
+        &sub.environment,
+        &sub.directory,
+        &sub.refs,
+        &sub.odb,
+    );
+    names.abbreviate(oid, Some(diff::DEFAULT_ABBREV)).unwrap_or_else(|_| {
+        let text = oid.to_string();
+        text.as_bytes()[..diff::DEFAULT_ABBREV.min(text.len())].to_vec()
+    })
+}
+
+fn format_submodule_commit(sub: &SubmoduleRepo, oid: Oid) -> Result<Vec<u8>> {
+    let commit = PrettyCommit::load(&sub.odb, oid, 0)?;
+    let names = ObjectNames::new(
+        &sub.repository,
+        &sub.environment,
+        &sub.directory,
+        &sub.refs,
+        &sub.odb,
+    );
+    let context = PrettyContext {
+        format: CommitFormat::Medium,
+        user_format: b"",
+        date_mode: DateMode::default(),
+        date_mode_explicit: false,
+        abbrev: diff::DEFAULT_ABBREV as i32,
+        use_color: false,
+        expand_tabs_in_log: 0,
+        output_encoding: b"UTF-8".to_vec(),
+        graph_width: 0,
+        mailmap: None,
+        decorations: None,
+        decoration_full: false,
+        sources: None,
+        grep: None,
+        config: &sub.repository.config,
+        repository: &sub.repository,
+        environment: &sub.environment,
+        directory: &sub.directory,
+        odb: &sub.odb,
+        refs: &sub.refs,
+        names: &names,
+        now: date::now(&sub.environment),
+        rev_nr: None,
+        subject_prefix: b"PATCH".to_vec(),
+    };
+    let mut out = vec![b' '; 4];
+    pretty::format_commit_message(&context, &commit, b"%h %s", &mut out)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Upstream `find_first_merges`: returns `None` when the submodule history is corrupt.
+fn find_first_merges(sub: &SubmoduleRepo, a: Oid, b: Oid) -> Result<Option<Vec<Oid>>> {
+    let mut revision = Revision::new(
+        &sub.odb,
+        &sub.repository,
+        &sub.environment,
+        &sub.directory,
+        &sub.refs,
+        &sub.repository.config,
+    );
+    {
+        let options = revision.options_mut();
+        options.min_parents = 2;
+        options.ancestry_path = true;
+        options.simplify_history = false;
+        options.limited = true;
+        options.ancestry_path_implicit_bottoms = true;
+    }
+    revision.add_all_refs(0)?;
+    let mut exclude = b"^".to_vec();
+    exclude.extend_from_slice(a.to_string().as_bytes());
+    revision.add_revision_arg(&exclude, 0)?;
+    revision.prepare()?;
+    let mut walk = Walk::new(&sub.odb, &sub.repository, &sub.environment, &sub.directory);
+    let mut merges = Vec::new();
+    while let Some(commit) = revision.next_commit()? {
+        match walk.is_ancestor(b, commit.oid) {
+            Ok(true) => merges.push(commit.oid),
+            Ok(false) => {}
+            Err(_) => return Ok(None),
+        }
+    }
+    let mut result = Vec::new();
+    for (i, m1) in merges.iter().enumerate() {
+        let mut contains_another = false;
+        for (j, m2) in merges.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            match walk.is_ancestor(*m2, *m1) {
+                Ok(true) => {
+                    contains_another = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => return Ok(None),
+            }
+        }
+        if !contains_another {
+            result.push(*m1);
+        }
+    }
+    Ok(Some(result))
 }
 
 pub(crate) struct CoreOutcome {
@@ -134,6 +259,7 @@ pub(crate) struct CoreOutcome {
     pub tree: Option<Oid>,
     pub conflicted_files: Vec<ConflictFile>,
     pub messages: Vec<Message>,
+    pub conflicted_submodules: Vec<SubmoduleConflictInfo>,
 }
 
 pub(crate) struct Runner<'a> {
@@ -323,11 +449,269 @@ impl<'a> MergeState<'a> {
             pairs: [Vec::new(), Vec::new()],
             base_tree_oid,
             side_tree_oids,
+            conflicted_submodules: Vec::new(),
         }
     }
 
     fn path_msg(&mut self, kind: MessageKind, paths: &[&[u8]], text: Vec<u8>) {
         self.push_path_msg(kind, paths, text);
+    }
+
+    fn record_conflicted_submodule(
+        &mut self,
+        path: &[u8],
+        flag: SubmoduleConflictFlag,
+        abbrev: Option<Vec<u8>>,
+    ) {
+        if self.call_depth == 0 {
+            self.conflicted_submodules.push(SubmoduleConflictInfo {
+                path: path.to_vec(),
+                flag,
+                abbrev,
+            });
+        }
+    }
+
+    fn submodule_gitdir_from_modules(&self, path: &[u8]) -> Result<Option<PathBuf>> {
+        let directory = self
+            .repository
+            .work_tree
+            .as_deref()
+            .unwrap_or(self.repository.git_dir.as_path());
+        let index_path = Index::path(self.repository, self.environment, directory);
+        let Ok(index) = Index::read_with_sparsity(
+            self.repository,
+            self.environment,
+            self.odb,
+            &index_path,
+            FullIndex::NotRequired,
+        ) else {
+            return Ok(None);
+        };
+        let Ok(refs) = Refs::open(self.repository) else { return Ok(None) };
+        let Ok(modules) = Gitmodules::load(self.repository, self.odb, &refs, &index) else {
+            return Ok(None);
+        };
+        let Some(module) = modules.by_path(path) else { return Ok(None) };
+        submodule::submodule_name_to_gitdir(self.repository, &module.name).map(Some)
+    }
+
+    fn open_submodule_repo(&self, path: &[u8]) -> Result<Option<SubmoduleRepo>> {
+        let work_tree = self.repository.work_tree.as_deref();
+        let mut repository =
+            submodule::open_submodule_repository(self.environment, work_tree, path, None)?;
+        if repository.is_none()
+            && let Some(gitdir) = self.submodule_gitdir_from_modules(path)?
+            && submodule::is_git_directory_path(&gitdir)
+        {
+            repository = submodule::open_submodule_repository(
+                self.environment,
+                work_tree,
+                path,
+                Some(&gitdir),
+            )?;
+        }
+        let Some(repository) = repository else { return Ok(None) };
+        let environment = submodule::submodule_env(self.environment);
+        let directory = repository
+            .work_tree
+            .clone()
+            .unwrap_or_else(|| repository.git_dir.clone());
+        let refs = Refs::open(&repository)?;
+        let odb = Odb::open(&repository, &environment, &directory, &refs)?;
+        Ok(Some(SubmoduleRepo { repository, environment, refs, odb, directory }))
+    }
+
+    fn submodule_corrupt(&mut self, path: &[u8]) {
+        let text = message([
+            &"error: failed to merge submodule " as _,
+            &path as _,
+            &" (repository corrupt)" as _,
+        ]);
+        self.path_msg(MessageKind::ErrorSubmoduleCorrupt, &[path], text);
+        self.failed = true;
+    }
+
+    fn merge_submodule(
+        &mut self,
+        path: &[u8],
+        o: Oid,
+        a: Oid,
+        b: Oid,
+        result: &mut Oid,
+    ) -> Result<i32> {
+        *result = if self.call_depth > 0 { o } else { a };
+        let Some(sub) = self.open_submodule_repo(path)? else {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (not checked out)" as _,
+            ]);
+            self.path_msg(MessageKind::ConflictSubmoduleNotInitialized, &[path], text);
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::NotInitialized,
+                None,
+            );
+            return Ok(0);
+        };
+        let abbrev = submodule_abbreviate(&sub, &b);
+        if o.is_null() {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (no merge base)" as _,
+            ]);
+            self.path_msg(MessageKind::ConflictSubmoduleNullMergeBase, &[path], text);
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::NullMergeBase,
+                Some(abbrev),
+            );
+            return Ok(0);
+        }
+        let mut present = true;
+        for oid in [o, a, b] {
+            if sub.odb.read_peeled(&oid, ObjectKind::Commit)?.is_none() {
+                present = false;
+                break;
+            }
+        }
+        if !present {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (commits not present)" as _,
+            ]);
+            self.path_msg(
+                MessageKind::ConflictSubmoduleHistoryNotAvailable,
+                &[path],
+                text,
+            );
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::HistoryNotAvailable,
+                Some(abbrev),
+            );
+            return Ok(0);
+        }
+        let mut walk =
+            Walk::new(&sub.odb, &sub.repository, &sub.environment, &sub.directory);
+        let Ok(mut forward) = walk.is_ancestor(o, a) else {
+            self.submodule_corrupt(path);
+            return Ok(-1);
+        };
+        if forward {
+            match walk.is_ancestor(o, b) {
+                Ok(value) => forward = value,
+                Err(_) => {
+                    self.submodule_corrupt(path);
+                    return Ok(-1);
+                }
+            }
+        }
+        if !forward {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (commits don't follow merge-base)" as _,
+            ]);
+            self.path_msg(MessageKind::ConflictSubmoduleMayHaveRewinds, &[path], text);
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::MayHaveRewinds,
+                Some(abbrev),
+            );
+            return Ok(0);
+        }
+        let a_in_b = match walk.is_ancestor(a, b) {
+            Ok(value) => value,
+            Err(_) => {
+                self.submodule_corrupt(path);
+                return Ok(-1);
+            }
+        };
+        if a_in_b {
+            *result = b;
+            let text = message([
+                &"Note: Fast-forwarding submodule " as _,
+                &path as _,
+                &" to " as _,
+                &b.to_string() as _,
+            ]);
+            self.path_msg(MessageKind::InfoSubmoduleFastForwarding, &[path], text);
+            return Ok(1);
+        }
+        let b_in_a = match walk.is_ancestor(b, a) {
+            Ok(value) => value,
+            Err(_) => {
+                self.submodule_corrupt(path);
+                return Ok(-1);
+            }
+        };
+        if b_in_a {
+            *result = a;
+            let text = message([
+                &"Note: Fast-forwarding submodule " as _,
+                &path as _,
+                &" to " as _,
+                &a.to_string() as _,
+            ]);
+            self.path_msg(MessageKind::InfoSubmoduleFastForwarding, &[path], text);
+            return Ok(1);
+        }
+        if self.call_depth > 0 {
+            return Ok(0);
+        }
+        let Some(merges) = find_first_merges(&sub, a, b)? else {
+            self.submodule_corrupt(path);
+            return Ok(-1);
+        };
+        let flag = match merges.len() {
+            0 => {
+                let text = message([
+                    &"Failed to merge submodule " as _,
+                    &path as _,
+                ]);
+                self.path_msg(MessageKind::ConflictSubmoduleFailedToMerge, &[path], text);
+                SubmoduleConflictFlag::FailedToMerge
+            }
+            1 => {
+                let formatted = format_submodule_commit(&sub, merges[0])?;
+                let text = message([
+                    &"Failed to merge submodule " as _,
+                    &path as _,
+                    &", but a possible merge resolution exists: " as _,
+                    &formatted as _,
+                ]);
+                self.path_msg(
+                    MessageKind::ConflictSubmoduleFailedToMergeButPossibleResolution,
+                    &[path],
+                    text,
+                );
+                SubmoduleConflictFlag::FailedToMergeButPossibleResolution
+            }
+            _ => {
+                let mut formatted = Vec::new();
+                for merge in &merges {
+                    formatted.extend_from_slice(&format_submodule_commit(&sub, *merge)?);
+                }
+                let text = message([
+                    &"Failed to merge submodule " as _,
+                    &path as _,
+                    &", but multiple possible merges exist:\n" as _,
+                    &formatted as _,
+                ]);
+                self.path_msg(
+                    MessageKind::ConflictSubmoduleFailedToMergeButPossibleResolution,
+                    &[path],
+                    text,
+                );
+                SubmoduleConflictFlag::FailedToMergeButPossibleResolution
+            }
+        };
+        self.record_conflicted_submodule(path, flag, Some(abbrev));
+        Ok(0)
     }
 
     fn push_path_msg(&mut self, kind: MessageKind, paths: &[&[u8]], mut text: Vec<u8>) {
@@ -1238,8 +1622,19 @@ impl<'a> MergeState<'a> {
             let text = message([&"Auto-merging " as _, &path as _]);
             self.path_msg(MessageKind::AutoMerging, &[path], text);
         } else if is_gitlink(a.mode) {
-            clean = false;
-            result.oid = if self.call_depth > 0 { o.oid } else { a.oid };
+            let two_way = (o.mode & S_IFMT) != (a.mode & S_IFMT);
+            let base = if two_way { Oid::null(self.hash) } else { o.oid };
+            let mut merged = result.oid;
+            let ret = self.merge_submodule(path, base, a.oid, b.oid, &mut merged)?;
+            if ret < 0 {
+                return Ok(ContentResult::Failed);
+            }
+            result.oid = merged;
+            clean = ret != 0;
+            if self.call_depth > 0 && two_way && !clean {
+                result.mode = o.mode;
+                result.oid = o.oid;
+            }
         } else if is_lnk(a.mode) {
             if self.call_depth > 0 {
                 clean = false;
@@ -1982,6 +2377,7 @@ impl<'a> Runner<'a> {
         for (_, list) in std::mem::take(&mut state.conflicts) {
             messages.extend(list);
         }
+        let conflicted_submodules = std::mem::take(&mut state.conflicted_submodules);
         let mut conflicted_files = Vec::new();
         for (path, info) in &state.conflicted {
             for stage_index in 0..3 {
@@ -1997,7 +2393,14 @@ impl<'a> Runner<'a> {
                 });
             }
         }
-        Ok(CoreOutcome { clean, failed, tree, conflicted_files, messages })
+        Ok(CoreOutcome {
+            clean,
+            failed,
+            tree,
+            conflicted_files,
+            messages,
+            conflicted_submodules,
+        })
     }
 
     pub fn run(
@@ -2030,6 +2433,7 @@ impl<'a> Runner<'a> {
                 tree: outcome.tree,
                 conflicted_files: outcome.conflicted_files,
                 messages: outcome.messages,
+                conflicted_submodules: outcome.conflicted_submodules,
             });
         }
         let parent1 = self.get_merge_parent(names, branch1)?;
@@ -2067,6 +2471,7 @@ impl<'a> Runner<'a> {
             tree: outcome.tree,
             conflicted_files: outcome.conflicted_files,
             messages: outcome.messages,
+            conflicted_submodules: outcome.conflicted_submodules,
         })
     }
 }
