@@ -308,6 +308,10 @@ struct Cli<'a> {
     simplify_by_decoration: bool,
     source_map: HashMap<Oid, Vec<u8>>,
     ambiguous_args: Vec<Vec<u8>>,
+    /// Upstream `is_inside_work_tree`: the starting directory is inside the worktree.
+    inside_work_tree: bool,
+    /// Upstream `is_inside_git_dir`: the starting directory is inside the git dir.
+    inside_git_dir: bool,
     path_arguments: Vec<Vec<u8>>,
     seen_dashdash: bool,
     end_of_options: bool,
@@ -361,9 +365,13 @@ impl<'a> Cli<'a> {
     fn add_revision_arg(&mut self, arg: &[u8]) -> Result<bool> {
         let accepted = self.revision.add_revision_arg(arg, self.flags)?;
         if accepted {
-            if !self.seen_dashdash && !self.end_of_options {
+            if !self.seen_dashdash
+                && !self.end_of_options
+                && self.inside_work_tree
+                && !self.inside_git_dir
+            {
                 let check_name = if let Some(rest) = arg.strip_prefix(b"^") { rest } else { arg };
-                if self.check_filename(check_name) {
+                if check_name.first() != Some(&b'-') && self.check_filename(check_name) {
                     self.ambiguous_args.push(arg.to_vec());
                 }
             }
@@ -1770,6 +1778,11 @@ fn run_inner(
             simplify_by_decoration: false,
             source_map: HashMap::new(),
             ambiguous_args: Vec::new(),
+            inside_work_tree: repository
+                .work_tree
+                .as_deref()
+                .is_some_and(|root| directory.starts_with(root)),
+            inside_git_dir: directory.starts_with(&repository.git_dir),
             path_arguments: Vec::new(),
             seen_dashdash: false,
             end_of_options: false,
