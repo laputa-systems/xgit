@@ -60,6 +60,8 @@ pub struct ReplayOptions {
     pub reflog_action: Option<Vec<u8>>,
     pub squash_onto: Option<Oid>,
     pub trailer_args: Vec<Vec<u8>>,
+    /// `--whitespace` action for rebase's apply backend, applied to each picked patch.
+    pub whitespace: Option<Vec<u8>>,
 }
 
 impl ReplayOptions {
@@ -92,6 +94,7 @@ impl ReplayOptions {
             reflog_action: None,
             squash_onto: None,
             trailer_args: Vec::new(),
+            whitespace: None,
         }
     }
 

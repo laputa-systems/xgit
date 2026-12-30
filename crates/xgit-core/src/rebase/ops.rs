@@ -22,7 +22,7 @@ use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Refs, SymbolicPolicy
 use crate::repository::Repository;
 use crate::revwalk::Walk;
 
-use crate::sequencer::commit::{self as replay_commit, ALLOW_EMPTY, AMEND_MSG, EDIT_MSG, VERIFY_MSG};
+use crate::sequencer::commit::{self as replay_commit, ALLOW_EMPTY, AMEND_MSG, CLEANUP_MSG, EDIT_MSG, VERIFY_MSG};
 use crate::sequencer::merge;
 use crate::sequencer::message;
 use crate::sequencer::state;
@@ -1417,7 +1417,14 @@ pub fn commit_staged_changes(
     ctx: &mut ReplayCtx,
     todo_list: &TodoList,
 ) -> SResult<i32> {
+    let apply_mode =
+        rebase_state::state_path(session.repository, "apply-backend").exists();
     let mut flags = ALLOW_EMPTY | EDIT_MSG;
+    if apply_mode {
+        // `git am --resolved` commits the saved message without opening an editor,
+        // stripping the conflict comment block from the message.
+        flags = (flags & !EDIT_MSG) | CLEANUP_MSG;
+    }
     if rebase_state::has_unstaged_changes(session, true)? {
         session.error_line(b"cannot rebase: You have unstaged changes.")?;
         return Ok(-1);
@@ -1509,11 +1516,19 @@ pub fn commit_staged_changes(
             return Ok(0);
         }
     }
-    let sub_action: &[u8] = if rebase_state::state_path(session.repository, "apply-backend").exists() {
+    let sub_action: &[u8] = if apply_mode {
         b"pick"
     } else {
         b"continue"
     };
+    if apply_mode && !final_fixup {
+        let data = fs::read(&message_path).unwrap_or_default();
+        let end = data.iter().position(|&byte| byte == b'\n').unwrap_or(data.len());
+        let mut text = b"Applying: ".to_vec();
+        text.extend_from_slice(&data[..end]);
+        text.push(b'\n');
+        session.write_out(&text)?;
+    }
     let reflog_action = reflog_message(session, Some(sub_action), None);
     let msg_path = if final_fixup {
         None
