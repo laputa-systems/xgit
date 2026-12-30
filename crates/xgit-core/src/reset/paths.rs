@@ -155,7 +155,7 @@ pub fn update_index_from_tree(
                 .match_pathspec(&entry.path, 0, None, true)
                 .is_matched()
                 || leaves.iter().any(|leaf| {
-                    leaf.path.starts_with(&entry.path) && matches(pathspec, &leaf.path)
+                    leaf.path.starts_with(&entry.path) && matches(pathspec, &leaf.path, leaf.mode)
                 });
             selected
         });
@@ -199,8 +199,10 @@ pub fn update_index_from_tree(
     Ok(())
 }
 
-fn matches(pathspec: &Pathspec, path: &[u8]) -> bool {
-    pathspec.match_pathspec(path, 0, None, false).is_matched()
+fn matches(pathspec: &Pathspec, path: &[u8], mode: Mode) -> bool {
+    pathspec
+        .match_pathspec(path, 0, None, mode.is_directory() || mode == Mode::GITLINK)
+        .is_matched()
 }
 
 fn plan(
@@ -227,7 +229,7 @@ fn plan(
         if take_leaf {
             let leaf = &leaves[leaf_at];
             leaf_at += 1;
-            if !matches(pathspec, &leaf.path) {
+            if !matches(pathspec, &leaf.path, leaf.mode) {
                 continue;
             }
             let group = entries.get(entry_at).filter(|entry| entry.path == leaf.path);
@@ -265,11 +267,12 @@ fn plan(
         while entry_at < entries.len() && entries[entry_at].path == path {
             entry_at += 1;
         }
-        if !matches(pathspec, &path) {
-            continue;
-        }
         let group = &entries[start..entry_at];
         let merged = group.iter().find(|entry| entry.stage == Stage::Merged);
+        let mode = merged.unwrap_or(&group[0]).mode;
+        if !matches(pathspec, &path, mode) {
+            continue;
+        }
         if let Some(merged) = merged
             && merged.mode.is_directory()
             && dirs.get(&path) == Some(&merged.oid)
@@ -318,6 +321,23 @@ mod tests {
             actions[0].kind,
             ActionKind::Tree { mode: Mode::FILE, oid: got, skip_worktree: false } if got == oid
         ));
+    }
+
+    #[test]
+    fn gitlink_pathspec_with_trailing_slash_matches() {
+        let index = Index::empty(HashKind::Sha1);
+        let oid = Oid::null(HashKind::Sha1);
+        let leaves = vec![Leaf { path: b"init".to_vec(), mode: Mode::GITLINK, oid }];
+        let options = ParseOptions {
+            flags: ParseFlags { prefer_full: true, ..ParseFlags::default() },
+            globals: Global::default(),
+            ..ParseOptions::default()
+        };
+        let pathspec = Pathspec::parse(&options, Magic::NONE, &[b"init/".as_slice()]).unwrap();
+        let dirs = BTreeMap::new();
+        let actions = plan(&index, &leaves, &dirs, &pathspec, false, &default_sparse());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].path, b"init");
     }
 
     #[test]
