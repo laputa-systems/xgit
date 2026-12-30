@@ -103,8 +103,20 @@ impl Converter {
         &self,
         sources: Sources<'_>,
         path: &[u8],
+        data: Vec<u8>,
+        storage: Storage,
+    ) -> Result<Vec<u8>> {
+        let staged = sources.index.zip(sources.odb).map(|(index, odb)| Staged { index, odb });
+        self.convert_to_git_with(sources, path, data, storage, staged)
+    }
+
+    fn convert_to_git_with(
+        &self,
+        sources: Sources<'_>,
+        path: &[u8],
         mut data: Vec<u8>,
         storage: Storage,
+        staged: Option<Staged<'_>>,
     ) -> Result<Vec<u8>> {
         let actions = self.actions(sources, path)?;
         if let Some(driver) = actions.driver {
@@ -125,9 +137,45 @@ impl Converter {
             let checked = &self.checked_encodings;
             data = encoding::to_git(path, data, encoding, storage, checked, &self.notices)?;
         }
-        let staged = sources.index.zip(sources.odb).map(|(index, odb)| Staged { index, odb });
         data = self.line_endings.to_git(path, data, actions.line_endings, storage, staged, &self.notices)?;
         Ok(if actions.ident { ident::to_git(data) } else { data })
+    }
+
+    /// The content as it would be stored in a blob, whatever its line endings in the worktree.
+    /// Upstream `renormalize_buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a configured required filter fails.
+    pub fn renormalize_buffer(
+        &self,
+        sources: Sources<'_>,
+        path: &[u8],
+        mut data: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let actions = self.actions(sources, path)?;
+        data = ident::to_worktree(data, self.hash)?;
+        if actions.driver.is_some_and(|driver| driver.smudges()) {
+            data = line_endings::to_worktree(data, actions.line_endings);
+        }
+        if let Some(encoding) = &actions.encoding {
+            data = encoding::to_worktree(path, data, encoding, &self.notices);
+        }
+        if let Some(driver) = actions.driver {
+            match self.filters.apply(driver, Direction::Smudge(&CheckoutMetadata::default()), path, &data, None)? {
+                Outcome::Filtered(output) => data = output,
+                Outcome::Unfiltered | Outcome::Delayed if driver.required => {
+                    return Err(Error::Fatal(message([
+                        &path as _,
+                        &": smudge filter " as _,
+                        &driver.name as _,
+                        &" failed" as _,
+                    ])));
+                }
+                Outcome::Unfiltered | Outcome::Delayed => {}
+            }
+        }
+        self.convert_to_git_with(sources, path, data, Storage::HashOnly, None)
     }
 
     /// Whether [`Self::convert_to_git`] may change some content of this path: it has a filter, an

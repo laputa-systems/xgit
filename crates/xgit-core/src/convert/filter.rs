@@ -38,6 +38,13 @@ pub struct Driver {
     pub required: bool,
 }
 
+impl Driver {
+    /// Whether a smudge or process command is configured, even if its value is empty.
+    pub(crate) fn smudges(&self) -> bool {
+        self.smudge.is_some() || self.process.is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Direction<'a> {
     Clean,

@@ -3,13 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::attributes::{Attributes, Sources, Value as AttrValue};
+use crate::attributes::{Attributes, Direction as AttributeDirection, Sources, Value as AttrValue};
+use crate::convert::Converter;
 use crate::date::{self, DateMode};
 use crate::diff::{self, FilePair, Options as DiffOptions, DEFAULT_MAX_TREE_DEPTH, DEFAULT_RENAME_SCORE};
 use crate::diffcore;
 use crate::environment::Environment;
 use crate::error::message;
-use crate::index::{FullIndex, Index};
+use crate::index::{
+    AddOptions, Entry, FullIndex, Index, Settings as IndexSettings, Stage,
+};
 use crate::loose;
 use crate::merge_dir_rename::{
     self, CollisionMap, DirRenameMap, DirRenames, NOT_RELEVANT,
@@ -108,11 +111,18 @@ fn basename_offset_for(dir: &[u8]) -> usize {
     if dir.is_empty() { 0 } else { dir.len() + 1 }
 }
 
+struct Renormalizer {
+    converter: Converter,
+    index: Index,
+    initialized: bool,
+}
+
 struct MergeState<'a> {
     odb: &'a Odb,
     environment: &'a Environment,
     writer: &'a loose::Writer<'a>,
     attributes: &'a Attributes,
+    renormalizer: Option<Renormalizer>,
     repository: &'a Repository,
     settings: &'a Settings,
     hash: HashKind,
@@ -422,14 +432,29 @@ impl<'a> MergeState<'a> {
         branch2: Vec<u8>,
         ancestor: Vec<u8>,
         call_depth: usize,
-    ) -> Self {
-        let abs = Version::absent(runner.odb.hash());
-        let _ = abs;
-        Self {
+    ) -> Result<Self> {
+        let renormalizer = if runner.settings.renormalize {
+            let mut converter = Converter::load(
+                runner.environment,
+                &runner.repository.config,
+                Some(runner.repository),
+                runner.odb.notices(),
+            )?;
+            converter.set_direction(AttributeDirection::Checkout);
+            Some(Renormalizer {
+                converter,
+                index: Index::empty(runner.odb.hash()),
+                initialized: false,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
             odb: runner.odb,
             environment: runner.environment,
             writer: runner.writer,
             attributes: runner.attributes,
+            renormalizer,
             repository: runner.repository,
             settings: &runner.settings,
             hash: runner.odb.hash(),
@@ -450,7 +475,7 @@ impl<'a> MergeState<'a> {
             base_tree_oid,
             side_tree_oids,
             conflicted_submodules: Vec::new(),
-        }
+        })
     }
 
     fn path_msg(&mut self, kind: MessageKind, paths: &[&[u8]], text: Vec<u8>) {
@@ -1445,13 +1470,105 @@ fn parse_marker_size(bytes: &[u8]) -> Option<i64> {
 }
 
 impl<'a> MergeState<'a> {
-    fn merge_driver_and_marker(&self, path: &[u8]) -> Result<(Option<AttrValue>, usize)> {
+    fn initialize_attr_index(&mut self) -> Result<()> {
+        if self.renormalizer.as_ref().is_none_or(|renormalizer| renormalizer.initialized) {
+            return Ok(());
+        }
+        let mut index = Index::empty(self.hash);
+        let settings = IndexSettings::from_config(&self.repository.config)?;
+        if let Some(info) = self.paths.get(b".gitattributes".as_slice()) {
+            if info.merged.clean {
+                if info.merged.result.mode != 0 {
+                    let entry = Entry::new(
+                        b".gitattributes".to_vec(),
+                        Stage::Merged,
+                        Mode::from_bits(info.merged.result.mode),
+                        info.merged.result.oid,
+                    );
+                    index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
+                }
+            } else {
+                for stage in 0..3usize {
+                    if info.filemask & (1 << stage) == 0 {
+                        continue;
+                    }
+                    // Upstream builds this fake index with create_ce_flags(stage), so the
+                    // merge-side indexes become cache stages 0, 1 and 2.
+                    let index_stage = match stage {
+                        0 => Stage::Merged,
+                        1 => Stage::Base,
+                        _ => Stage::Ours,
+                    };
+                    let version = info.stages[stage];
+                    let entry = Entry::new(
+                        b".gitattributes".to_vec(),
+                        index_stage,
+                        Mode::from_bits(version.mode),
+                        version.oid,
+                    );
+                    index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
+                }
+            }
+        }
+        if let Some(renormalizer) = self.renormalizer.as_mut() {
+            renormalizer.index = index;
+            renormalizer.initialized = true;
+        }
+        Ok(())
+    }
+
+    fn renormalize(&mut self, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>> {
+        self.initialize_attr_index()?;
+        let Some(renormalizer) = self.renormalizer.as_ref() else {
+            return Err(Error::fatal("missing renormalization state"));
+        };
         let sources = Sources {
             repository: Some(self.repository),
             odb: Some(self.odb),
-            index: None,
+            index: Some(&renormalizer.index),
         };
-        let (values, warnings) = self.attributes.get_with_warnings(sources, path)?;
+        renormalizer.converter.renormalize_buffer(sources, path, data)
+    }
+
+    fn blob_unchanged(
+        &mut self,
+        path: &[u8],
+        base: &Version,
+        side: &Version,
+    ) -> Result<bool> {
+        if base.mode != side.mode {
+            return Ok(false);
+        }
+        if base.oid == side.oid {
+            return Ok(true);
+        }
+        let base_data = self.read_blob_for_merge(base.oid)?;
+        let side_data = self.read_blob_for_merge(side.oid)?;
+        let base_data = self.renormalize(path, base_data)?;
+        let side_data = self.renormalize(path, side_data)?;
+        Ok(base_data == side_data)
+    }
+
+    fn merge_driver_and_marker(&mut self, path: &[u8]) -> Result<(Option<AttrValue>, usize)> {
+        let (values, warnings) = if self.settings.renormalize {
+            self.initialize_attr_index()?;
+            let Some(renormalizer) = self.renormalizer.as_ref() else {
+                return Err(Error::fatal("missing renormalization state"));
+            };
+            let sources = Sources {
+                repository: Some(self.repository),
+                odb: Some(self.odb),
+                index: Some(&renormalizer.index),
+            };
+            renormalizer.converter.attributes().get_with_warnings(sources, path)?
+        } else {
+            let sources = Sources {
+                repository: Some(self.repository),
+                odb: Some(self.odb),
+                index: None,
+            };
+            self.attributes.get_with_warnings(sources, path)?
+        };
         for warning in warnings {
             self.odb.notices().warning(warning);
         }
@@ -1501,8 +1618,14 @@ impl<'a> MergeState<'a> {
             Some(oid) => self.read_blob_for_merge(oid)?,
             None => Vec::new(),
         };
-        let ours = self.read_blob_for_merge(our_oid)?;
-        let theirs = self.read_blob_for_merge(their_oid)?;
+        let mut ours = self.read_blob_for_merge(our_oid)?;
+        let mut theirs = self.read_blob_for_merge(their_oid)?;
+        let mut base = base;
+        if self.settings.renormalize {
+            base = self.renormalize(path, base)?;
+            ours = self.renormalize(path, ours)?;
+            theirs = self.renormalize(path, theirs)?;
+        }
         let same_names = pathnames[0] == pathnames[1] && pathnames[1] == pathnames[2];
         let (base_label, name1, name2) = if same_names {
             (self.ancestor.clone(), self.branch1.clone(), self.branch2.clone())
@@ -2225,9 +2348,17 @@ impl<'a> MergeState<'a> {
             let index = if self.call_depth > 0 { 0 } else { side };
             ci.merged.result = ci.stages[index];
             ci.merged.clean = false;
-            let modify_branch = if side == 1 { self.branch1.clone() } else { self.branch2.clone() };
-            let delete_branch = if side == 1 { self.branch2.clone() } else { self.branch1.clone() };
-            if !(ci.path_conflict && ci.stages[0].oid == ci.stages[side].oid) {
+            let unchanged = self.settings.renormalize
+                && self.blob_unchanged(&path, &ci.stages[0], &ci.stages[side])?;
+            if unchanged {
+                if !ci.path_conflict {
+                    ci.merged.is_null = true;
+                    ci.merged.clean = true;
+                    ci.df_conflict = false;
+                }
+            } else if !(ci.path_conflict && ci.stages[0].oid == ci.stages[side].oid) {
+                let modify_branch = if side == 1 { self.branch1.clone() } else { self.branch2.clone() };
+                let delete_branch = if side == 1 { self.branch2.clone() } else { self.branch1.clone() };
                 let text = message([
                     &"CONFLICT (modify/delete): " as _,
                     &path as _,
@@ -2270,6 +2401,9 @@ impl<'a> MergeState<'a> {
         let mut keys: Vec<Vec<u8>> = self.paths.keys().cloned().collect();
         keys.sort_by(|a, b| cmp_dirs_next_to_children(a, b));
         let record_tree = !self.settings.mergeability_only || self.call_depth > 0;
+        if self.settings.renormalize {
+            self.initialize_attr_index()?;
+        }
         let mut meta = DirMetadata::default();
         for path in keys.into_iter().rev() {
             let Some(info) = self.paths.get(&path) else { continue };
@@ -2331,7 +2465,7 @@ impl<'a> Runner<'a> {
             branch2.clone(),
             ancestor.clone(),
             call_depth,
-        );
+        )?;
         let collect = crate::trace2::Region::new("merge", "collect_merge_info", repo_id);
         crate::trace2::region_enter(&collect);
         state.collect_merge_info(base_tree, side1_tree, side2_tree)?;
@@ -2353,7 +2487,7 @@ impl<'a> Runner<'a> {
                     branch2,
                     ancestor,
                     call_depth,
-                );
+                )?;
                 crate::trace2::region_leave(&reset);
                 let collect = crate::trace2::Region::new("merge", "collect_merge_info", repo_id);
                 crate::trace2::region_enter(&collect);
