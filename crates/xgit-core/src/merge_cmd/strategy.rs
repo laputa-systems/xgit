@@ -1,8 +1,8 @@
 //! Merge strategies: ort/recursive, resolve, ours, octopus and fast-forward.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt as _;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 
 use crate::convert::CheckoutMetadata;
@@ -28,8 +28,8 @@ use super::state;
 use super::Session;
 
 pub(crate) enum StrategyResult {
-    /// A clean tree, and the worktree/index already updated to it.
-    Clean { tree: Oid, conflicts: usize },
+    /// The merge succeeded; the index and worktree hold its tree.
+    Clean { conflicts: usize },
     /// Conflicts left in the index and worktree.
     Conflict { measure: usize },
     /// The strategy cannot handle this merge; `ret` is upstream's exit status (usually 2).
@@ -46,7 +46,7 @@ impl StrategyResult {
     }
     pub fn measure(&self) -> Option<usize> {
         match self {
-            Self::Clean { conflicts, .. } => Some(*conflicts),
+            Self::Clean { conflicts } => Some(*conflicts),
             Self::Conflict { measure } => Some(*measure),
             Self::Unhandled { .. } => None,
         }
@@ -590,7 +590,7 @@ fn merge_two_head(
     let unique: BTreeSet<Vec<u8>> = output.conflicted_files.iter().map(|c| c.path.clone()).collect();
     let conflicts = unique.len();
     if output.clean {
-        Ok(StrategyResult::Clean { tree: result_tree, conflicts: 0 })
+        Ok(StrategyResult::Clean { conflicts: 0 })
     } else {
         Ok(StrategyResult::Conflict { measure: conflicts })
     }
@@ -827,7 +827,7 @@ fn octopus(
     }
     let final_tree = mrt;
     update_two_way(session, head_tree, final_tree)?;
-    Ok(StrategyResult::Clean { tree: final_tree, conflicts: 0 })
+    Ok(StrategyResult::Clean { conflicts: 0 })
 }
 
 /// Runs one named strategy.
@@ -872,13 +872,63 @@ pub(crate) fn run(
             if !index_changes(session, &head_tree)?.is_empty() {
                 return Ok(StrategyResult::Unhandled { ret: 2 });
             }
-            Ok(StrategyResult::Clean { tree: head_tree, conflicts: 0 })
+            Ok(StrategyResult::Clean { conflicts: 0 })
         }
         b"octopus" => octopus(session, common, head, head_tree, remotes),
-        other => Err(Error::unsupported(format!(
-            "merge strategy {}",
-            String::from_utf8_lossy(other)
-        ))),
+        other => external(session, other, common, remotes),
+    }
+}
+
+/// Upstream `try_merge_command`: runs an external `git-merge-<name>` with the merge arguments.
+fn external(
+    session: &mut Session<'_, '_>,
+    name: &[u8],
+    common: &[Oid],
+    remotes: &[Remote],
+) -> Result<StrategyResult> {
+    let mut program = b"git-merge-".to_vec();
+    program.extend_from_slice(name);
+    let mut arguments = vec![OsString::from_vec(program)];
+    for xopt in &session.options.xopts {
+        let mut word = b"--".to_vec();
+        word.extend_from_slice(xopt);
+        arguments.push(OsString::from_vec(word));
+    }
+    for base in common {
+        arguments.push(OsString::from_vec(base.to_string().into_bytes()));
+    }
+    arguments.push(OsString::from("--"));
+    arguments.push(OsString::from("HEAD"));
+    for remote in remotes {
+        arguments.push(OsString::from_vec(remote.commit.to_string().into_bytes()));
+    }
+    let notices = crate::odb::Notices::default();
+    let child = crate::run_command::ChildProcess {
+        class: Some("merge"),
+        ..crate::run_command::ChildProcess::new(&session.child_environment, arguments)
+    };
+    let status = child.run(&notices);
+    let mut buffer = Vec::new();
+    let _ = notices.write_to(&mut buffer);
+    if !buffer.is_empty() {
+        session.write_err(&buffer)?;
+    }
+    match status {
+        0 => Ok(StrategyResult::Clean { conflicts: 0 }),
+        1 => {
+            let index = Index::read_with_sparsity(
+                session.repository,
+                session.environment,
+                session.odb,
+                &session.index_path,
+                FullIndex::NotRequired,
+            )?;
+            let unmerged =
+                index.entries().iter().filter(|entry| entry.stage != Stage::Merged).count();
+            Ok(StrategyResult::Conflict { measure: unmerged })
+        }
+        status if status < 0 => Ok(StrategyResult::Unhandled { ret: 2 }),
+        status => Ok(StrategyResult::Unhandled { ret: status }),
     }
 }
 

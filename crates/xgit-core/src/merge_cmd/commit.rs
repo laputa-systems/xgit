@@ -469,9 +469,9 @@ pub(crate) fn finish_automerge(
     head: Oid,
     head_subsumed: bool,
     remotes: &[Remote],
-    result_tree: Oid,
     wt_strategy: &[u8],
 ) -> Result<u8> {
+    let result_tree = write_tree_of_index(session)?;
     let mut parents: Vec<Oid> = Vec::new();
     if !head_subsumed || session.options.fast_forward == FastForward::No {
         parents.push(head);
