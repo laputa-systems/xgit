@@ -53,11 +53,19 @@ pub(crate) fn extra_headers_without_signatures(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The author identity with the date ignored, as `--reset-author-date`/`--ignore-date` asks.
-pub(crate) fn author_without_date(
+/// The current time as an identity date; one reading is shared by an author and a
+/// committer whose dates are reset, as upstream's cached `ident_default_date`.
+pub(crate) fn reset_date() -> Vec<u8> {
+    crate::date::datestamp(crate::date::current_time())
+}
+
+/// The author identity with the date reset to `date`, as `--reset-author-date`/`--ignore-date`
+/// asks.
+pub(crate) fn author_with_date(
     environment: &Environment,
     settings: &IdentSettings,
     author: &[u8],
+    date: &[u8],
 ) -> SResult<Vec<u8>> {
     let Some(split) = ident::split_ident_line(author) else {
         let mut text = b"invalid author identity '".to_vec();
@@ -71,7 +79,24 @@ pub(crate) fn author_without_date(
         Some(split.name),
         Some(split.mail),
         ident::Role::Author,
-        None,
+        Some(date),
+        IdentFlags::STRICT,
+    )
+    .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
+}
+
+fn committer_with_date(
+    environment: &Environment,
+    settings: &IdentSettings,
+    date: &[u8],
+) -> SResult<Vec<u8>> {
+    ident::fmt_ident(
+        environment,
+        settings,
+        environment.get("GIT_COMMITTER_NAME").map(OsStr::as_bytes),
+        environment.get("GIT_COMMITTER_EMAIL").map(OsStr::as_bytes),
+        ident::Role::Committer,
+        Some(date),
         IdentFlags::STRICT,
     )
     .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
@@ -81,39 +106,22 @@ pub(crate) fn author_without_date(
 pub(crate) fn committer_with_author_date(
     environment: &Environment,
     settings: &IdentSettings,
-    author: Option<&[u8]>,
-    ignore_date: bool,
+    author: &[u8],
 ) -> SResult<Vec<u8>> {
-    let mut date = None;
-    if !ignore_date {
-        let Some(author) = author else {
-            return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
-        };
-        let Some(split) = ident::split_ident_line(author) else {
-            return Err(Failure::Fatal(Error::Fatal(format!(
-                "invalid author identity '{}'",
-                String::from_utf8_lossy(author)
-            ).into_bytes())));
-        };
-        let (Some(author_date), Some(tz)) = (split.date, split.tz) else {
-            return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
-        };
-        let mut value = b"@".to_vec();
-        value.extend_from_slice(author_date);
-        value.push(b' ');
-        value.extend_from_slice(tz);
-        date = Some(value);
-    }
-    ident::fmt_ident(
-        environment,
-        settings,
-        environment.get("GIT_COMMITTER_NAME").map(OsStr::as_bytes),
-        environment.get("GIT_COMMITTER_EMAIL").map(OsStr::as_bytes),
-        ident::Role::Committer,
-        date.as_deref(),
-        IdentFlags::STRICT,
-    )
-    .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
+    let Some(split) = ident::split_ident_line(author) else {
+        return Err(Failure::Fatal(Error::Fatal(format!(
+            "invalid author identity '{}'",
+            String::from_utf8_lossy(author)
+        ).into_bytes())));
+    };
+    let (Some(author_date), Some(tz)) = (split.date, split.tz) else {
+        return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
+    };
+    let mut date = b"@".to_vec();
+    date.extend_from_slice(author_date);
+    date.push(b' ');
+    date.extend_from_slice(tz);
+    committer_with_date(environment, settings, &date)
 }
 
 const EMPTY_CHERRY_PICK_ADVICE: &[u8] = b"The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
@@ -514,14 +522,19 @@ pub(crate) fn try_to_commit(
     };
     let options = session.options.clone();
     if options.ignore_date {
-        author_ident = author_without_date(session.environment, &session.ident_settings, &author_ident)?;
+        let date = reset_date();
+        author_ident = author_with_date(
+            session.environment,
+            &session.ident_settings,
+            &author_ident,
+            &date,
+        )?;
     }
     let committer = if options.committer_date_is_author_date {
         committer_with_author_date(
             session.environment,
             &session.ident_settings,
-            Some(&author_ident),
-            options.ignore_date,
+            &author_ident,
         )?
     } else {
         ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
@@ -816,12 +829,19 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
             }
             comment_line = template_status.comment_line.clone();
             let template_committer = if session.options.committer_date_is_author_date {
-                committer_with_author_date(
-                    session.environment,
-                    &session.ident_settings,
-                    Some(&author),
-                    session.options.ignore_date,
-                )?
+                if session.options.ignore_date {
+                    committer_with_date(
+                        session.environment,
+                        &session.ident_settings,
+                        &reset_date(),
+                    )?
+                } else {
+                    committer_with_author_date(
+                        session.environment,
+                        &session.ident_settings,
+                        &author,
+                    )?
+                }
             } else {
                 ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
                     .map_err(ident::report_failure)?
@@ -964,14 +984,19 @@ pub(crate) fn commit_via_machinery(session: &mut Session<'_, '_>, request: &Comm
     };
     let options = session.options.clone();
     if options.ignore_date {
-        author = author_without_date(session.environment, &session.ident_settings, &author)?;
+        let date = reset_date();
+        author = author_with_date(
+            session.environment,
+            &session.ident_settings,
+            &author,
+            &date,
+        )?;
     }
     let committer = if options.committer_date_is_author_date {
         committer_with_author_date(
             session.environment,
             &session.ident_settings,
-            Some(&author),
-            options.ignore_date,
+            &author,
         )?
     } else {
         ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
@@ -1147,4 +1172,31 @@ pub(crate) fn continue_single_pick(session: &mut Session<'_, '_>, edit: i32) -> 
         author_message: ref_exists(session.refs, b"CHERRY_PICK_HEAD"),
     };
     commit_via_machinery(session, &request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_dates_share_one_clock_reading() {
+        let mut environment = Environment::default();
+        environment.set("GIT_AUTHOR_NAME", "A U Thor");
+        environment.set("GIT_AUTHOR_EMAIL", "author@example.com");
+        environment.set("GIT_AUTHOR_DATE", "1112912113 -0700");
+        environment.set("GIT_COMMITTER_NAME", "C O Mitter");
+        environment.set("GIT_COMMITTER_EMAIL", "committer@example.com");
+        environment.set("GIT_COMMITTER_DATE", "1112912999 -0700");
+        let settings = IdentSettings::default();
+        let original = b"A U Thor <author@example.com> 123456 +0300";
+        let date = b"1700000000 -0800";
+        let author = author_with_date(&environment, &settings, original, date)
+            .ok()
+            .expect("reset author");
+        let committer = committer_with_author_date(&environment, &settings, &author)
+            .ok()
+            .expect("copy date");
+        assert_eq!(author, b"A U Thor <author@example.com> 1700000000 -0800");
+        assert_eq!(committer, b"C O Mitter <committer@example.com> 1700000000 -0800");
+    }
 }

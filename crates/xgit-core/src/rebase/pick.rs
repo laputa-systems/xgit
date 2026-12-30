@@ -747,15 +747,17 @@ fn write_index_tree(session: &Session<'_, '_>, path: &Path) -> SResult<Oid> {
 
 /// Rebuilds the base and whitespace-fixed result trees through a temporary index, as upstream
 /// `git am`'s three-way fallback does.
-fn fixed_patch_trees(
-    session: &mut Session<'_, '_>,
-    patch: &[u8],
-    whitespace: &[u8],
-) -> SResult<Option<(Oid, Oid)>> {
+fn fixed_patch_trees(session: &mut Session<'_, '_>, patch: &[u8]) -> SResult<Option<(Oid, Oid)>> {
+    let whitespace = session.options.whitespace.clone();
+    let ignore_whitespace = session.options.apply_ignore_whitespace;
     let temp_path = rebase_state::state_path(session.repository, "patch-merge-index");
     let _ = fs::remove_file(&temp_path);
     let mut ancestor_options = crate::apply::Options::default();
     ancestor_options.fake_ancestor = Some(temp_path.as_os_str().as_bytes().to_vec());
+    ancestor_options.whitespace = whitespace.clone();
+    if ignore_whitespace {
+        ancestor_options.ignore_whitespace = Some(true);
+    }
     let Ok((status, _, _)) = run_patch_apply(session, session.environment, patch, ancestor_options) else {
         let _ = fs::remove_file(&temp_path);
         return Ok(None);
@@ -775,7 +777,10 @@ fn fixed_patch_trees(
     environment.set("GIT_INDEX_FILE", OsStr::from_bytes(temp_path.as_os_str().as_bytes()));
     let mut cached_options = crate::apply::Options::default();
     cached_options.cached = true;
-    cached_options.whitespace = Some(whitespace.to_vec());
+    cached_options.whitespace = whitespace;
+    if ignore_whitespace {
+        cached_options.ignore_whitespace = Some(true);
+    }
     let Ok((status, _, _)) = run_patch_apply(session, &environment, patch, cached_options) else {
         let _ = fs::remove_file(&temp_path);
         return Ok(None);
@@ -795,15 +800,14 @@ fn fixed_patch_trees(
     Ok(Some((base_tree, their_tree)))
 }
 
-/// Applies one commit patch with the rebase apply backend's `--whitespace` action.
-fn apply_patch_whitespace(
-    session: &mut Session<'_, '_>,
-    patch: &[u8],
-    whitespace: &[u8],
-) -> SResult<PatchApply> {
+/// Applies one commit patch with the rebase apply backend's patch options.
+fn apply_patch(session: &mut Session<'_, '_>, patch: &[u8]) -> SResult<PatchApply> {
     let mut options = crate::apply::Options::default();
     options.index = true;
-    options.whitespace = Some(whitespace.to_vec());
+    options.whitespace = session.options.whitespace.clone();
+    if session.options.apply_ignore_whitespace {
+        options.ignore_whitespace = Some(true);
+    }
     let (status, output, errors) = match run_patch_apply(session, session.environment, patch, options) {
         Ok(result) => result,
         Err(error) => return Err(Failure::Fatal(error)),
@@ -821,10 +825,15 @@ fn apply_patch_whitespace(
             session.index = index;
             Ok(PatchApply::Applied)
         }
-        1 => match fixed_patch_trees(session, patch, whitespace)? {
-            Some((base_tree, their_tree)) => Ok(PatchApply::Fixed { base_tree, their_tree }),
-            None => Ok(PatchApply::Rejected),
-        },
+        1 => {
+            if session.options.whitespace.is_none() {
+                return Ok(PatchApply::Rejected);
+            }
+            match fixed_patch_trees(session, patch)? {
+                Some((base_tree, their_tree)) => Ok(PatchApply::Fixed { base_tree, their_tree }),
+                None => Ok(PatchApply::Rejected),
+            }
+        }
         _ => {
             let _ = session.out.write_all(&output);
             let _ = session.err.write_all(&errors);
@@ -1244,7 +1253,7 @@ pub fn do_rebase_pick(
     let mut res: i32 = 0;
     let mut applied_patch = false;
     let mut fixed_trees: Option<(Oid, Oid)> = None;
-    if let Some(whitespace) = session.options.whitespace.clone() {
+    if session.options.whitespace.is_some() || session.options.apply_ignore_whitespace {
         let base_tree = match base {
             Some(oid) => merge::tree_of_oid(session, &oid)?,
             None => merge::ensure_empty_tree(session)?,
@@ -1258,7 +1267,7 @@ pub fn do_rebase_pick(
             res = 0;
             applied_patch = true;
         } else {
-            match apply_patch_whitespace(session, &patch, &whitespace)? {
+            match apply_patch(session, &patch)? {
                 PatchApply::Applied => {
                     res = 0;
                     applied_patch = true;

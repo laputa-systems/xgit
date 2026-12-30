@@ -564,17 +564,25 @@ fn commit_merge_commit(
         }
     };
     let options = session.options.clone();
-    let author = match author {
+    let mut author = match author {
         Some(author) => author,
         None => ident::author_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
             .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))?,
     };
+    if options.ignore_date {
+        let date = replay_commit::reset_date();
+        author = replay_commit::author_with_date(
+            session.environment,
+            &session.ident_settings,
+            &author,
+            &date,
+        )?;
+    }
     let committer = if options.committer_date_is_author_date {
         replay_commit::committer_with_author_date(
             session.environment,
             &session.ident_settings,
-            Some(&author),
-            options.ignore_date,
+            &author,
         )?
     } else {
         ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
