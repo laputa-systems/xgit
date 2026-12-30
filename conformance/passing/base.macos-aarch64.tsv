@@ -58,7 +58,7 @@ t0602-reffiles-fsck	1-25
 t0610-reftable-basics	1-42,44-55,57-78,81-91
 t0611-reftable-httpd	1
 t0613-reftable-write-options	1-12
-t0614-reftable-fsck	1,7
+t0614-reftable-fsck	1-7
 t1000-read-tree-m-3way	1-83
 t1001-read-tree-m-2way	1-29
 t1002-read-tree-m-u-2way	1-22
