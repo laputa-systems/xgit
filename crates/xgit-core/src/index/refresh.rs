@@ -77,6 +77,7 @@ impl Index {
                 }
                 Refreshed::Updated(mut entry) => {
                     entry.fsmonitor_valid = false;
+                    entry.update_in_base = true;
                     self.entries[at] = entry;
                     self.changed = true;
                 }
@@ -113,6 +114,7 @@ impl Index {
         entry.stat = stat;
         entry.assume_valid |= settings.assume_unchanged;
         entry.uptodate = uptodate;
+        entry.update_in_base = true;
         self.changed = true;
     }
 

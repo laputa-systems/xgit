@@ -124,6 +124,7 @@ impl Index {
                 if entry.base_index == 0 {
                     entry.base_index = self.entries[at].base_index;
                 }
+                entry.update_in_base = true;
                 self.entries[at] = entry;
                 self.changed = true;
                 self.refresh_fsmonitor_extension();
