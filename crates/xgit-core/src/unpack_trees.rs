@@ -464,6 +464,22 @@ fn build_sources(index: &Index, options: &UnpackOptions, hash: crate::oid::HashK
     out
 }
 
+/// Upstream `fill_tree_descriptor` dies as `unable to read tree (<oid>)` when a directory
+/// tree cannot be read; `TreeCursor::open` reports the same failure as a plain read error.
+fn unreadable_tree(hash: crate::oid::HashKind, error: Error) -> Error {
+    let Error::Failed { message, status: 1 } = &error else { return error };
+    let oid = message
+        .strip_prefix(b"Could not read ")
+        .or_else(|| {
+            message
+                .strip_prefix(b"Object ")
+                .and_then(|rest| rest.strip_suffix(b" not a tree"))
+        })
+        .and_then(|oid| Oid::from_hex(hash, oid));
+    let Some(oid) = oid else { return error };
+    Error::fatal(format!("unable to read tree ({oid})"))
+}
+
 impl<'a> Unpacker<'a> {
     fn run(&mut self, index: &mut Index, trees: &[Oid]) -> Result<()> {
         if !self.skip_sparse_checkout {
@@ -483,11 +499,14 @@ impl<'a> Unpacker<'a> {
                     self.unpack_index_entry(idx)?;
                 }
             }
+            let hash = self.odb.hash();
             let mut cursors = trees
                 .iter()
                 .map(|&oid| traverse::TreeCursor::open(self.odb, oid))
-                .collect::<Result<Vec<_>>>()?;
-            self.traverse_trees(&mut cursors, &mut info)?;
+                .collect::<Result<Vec<_>>>()
+                .map_err(|error| unreadable_tree(hash, error))?;
+            self.traverse_trees(&mut cursors, &mut info)
+                .map_err(|error| unreadable_tree(hash, error))?;
         }
         if self.options.merge {
             while let Some(idx) = self.next_cache_entry() {
@@ -1355,5 +1374,22 @@ mod tests {
     fn reject_messages_match_upstream() {
         let text = reject_text(Reject::NotUptodateFile, b"a/b", &[]);
         assert_eq!(text, b"Entry 'a/b' not uptodate. Cannot merge.".to_vec());
+    }
+
+    #[test]
+    fn unreadable_tree_matches_upstream_die_message() {
+        let hash = crate::oid::HashKind::Sha1;
+        let oid = Oid::null(hash);
+        let read = Error::failed(format!("Could not read {oid}"));
+        assert_eq!(unreadable_tree(hash, read), Error::fatal(format!("unable to read tree ({oid})")));
+        let not_tree = Error::failed(format!("Object {oid} not a tree"));
+        assert_eq!(
+            unreadable_tree(hash, not_tree),
+            Error::fatal(format!("unable to read tree ({oid})"))
+        );
+        let unrelated = Error::failed("Could not read the index");
+        assert_eq!(unreadable_tree(hash, unrelated.clone()), unrelated);
+        let other_status = Error::Failed { message: format!("Could not read {oid}").into_bytes(), status: 2 };
+        assert_eq!(unreadable_tree(hash, other_status.clone()), other_status);
     }
 }
