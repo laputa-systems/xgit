@@ -1164,7 +1164,6 @@ impl<'a> State<'a> {
             diff.set_no_prefix();
         }
         diff.recursive = true;
-        diff.allow_textconv = true;
         diff.set_runtime(request.environment, request.repository, request.odb.notices())?;
         let mut revision = Revision::new(
             request.odb,
