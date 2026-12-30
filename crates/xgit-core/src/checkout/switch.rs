@@ -13,7 +13,9 @@ use crate::object::ObjectKind;
 use crate::object_name;
 use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, RefUpdate, Resolution, SymbolicPolicy, Target, UpdateContext};
-use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees_with_metadata};
+use crate::unpack_trees::{
+    Merge, Reset, UnpackOptions, unpack_trees_porcelain_with_metadata, unpack_trees_with_metadata,
+};
 use crate::{Error, Result};
 
 use super::{post_checkout_hook, tracking, Options, Session};
@@ -626,7 +628,7 @@ fn merge_working_tree(
             directory,
         )?;
         let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
-        match unpack_trees_with_metadata(
+        match unpack_trees_porcelain_with_metadata(
             unpack_repository,
             session.environment,
             session.odb,
@@ -634,6 +636,7 @@ fn merge_working_tree(
             &[old_tree, new_tree],
             &unpack_options,
             &settings,
+            b"checkout",
             metadata,
         ) {
             Ok(()) => {}
