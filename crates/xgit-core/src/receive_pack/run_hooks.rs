@@ -137,6 +137,20 @@ fn spawn_output_reader(mut stream: impl io::Read + Send + 'static) -> io::Result
     Ok(OutputReader { receiver, handle })
 }
 
+/// Whether any enabled hook runs for `event`. Upstream `hook_exists`.
+pub(super) fn hook_exists(
+    repository: &Repository,
+    config: &Config,
+    directory: &Path,
+    event: &str,
+    environment: &Environment,
+) -> Result<bool> {
+    let notices = Notices::default();
+    let place = Place { repository: Some(repository), directory, prefix: OsString::new() };
+    let hooks = Hooks::load(place, config, environment, hooks::advises(config)?, &notices)?;
+    hooks.exist(OsStr::new(event))
+}
+
 /// Runs every hook of `event` with the given arguments and standard input. With sideband, what
 /// the hooks print goes over band 2, as upstream redirects their standard error while they run.
 #[allow(clippy::too_many_arguments)]

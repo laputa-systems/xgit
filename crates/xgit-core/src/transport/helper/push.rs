@@ -86,12 +86,12 @@ impl Helper {
         } else if let Some(cert) = options.push_cert {
             match cert {
                 PushCert::Always => {
-                    if !self.set_option(b"push-cert", b"true")? {
+                    if !self.set_option(b"pushcert", b"true")? {
                         return Err(die_helper(&self.name, b"--signed"));
                     }
                 }
                 PushCert::IfAsked => {
-                    if !self.set_option(b"push-cert", b"if-asked")? {
+                    if !self.set_option(b"pushcert", b"if-asked")? {
                         return Err(die_helper(&self.name, b"--signed=if-asked"));
                     }
                 }

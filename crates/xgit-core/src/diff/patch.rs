@@ -210,6 +210,27 @@ fn metainfo(
             must_show_header = false;
         }
     }
+    if let Some(headers) = options
+        .additional_path_headers
+        .as_ref()
+        .and_then(|headers| headers.get(name_a))
+    {
+        for header in headers {
+            let mut rest = header.as_slice();
+            while !rest.is_empty() {
+                let (line, newline) = match rest.iter().position(|&byte| byte == b'\n') {
+                    Some(at) => (&rest[..at], true),
+                    None => (rest, false),
+                };
+                meta_line(&mut msg, line);
+                if !newline {
+                    break;
+                }
+                rest = &rest[line.len() + 1..];
+            }
+        }
+        must_show_header = true;
+    }
     if pair.one.oid != pair.two.oid {
         let hex_len = pair.one.oid.kind().hex_len();
         let mut abbrev = if options.abbrev != 0 { options.abbrev } else { DEFAULT_ABBREV };
@@ -1683,8 +1704,9 @@ fn process_pair_impl(
     let name_b = if two.is_valid() { &two.path } else { &one.path };
     let a_one = quote_two(&a_prefix, strip_leading_slash(name_a), quote_path);
     let b_two = quote_two(&b_prefix, strip_leading_slash(name_b), quote_path);
-    let lbl0 = if one.is_valid() { a_one.clone() } else { b"/dev/null".to_vec() };
-    let lbl1 = if two.is_valid() { b_two.clone() } else { b"/dev/null".to_vec() };
+    let phoney = !one.is_valid() && !two.is_valid() && !pair.is_unmerged;
+    let lbl0 = if one.is_valid() || phoney { a_one.clone() } else { b"/dev/null".to_vec() };
+    let lbl1 = if two.is_valid() || phoney { b_two.clone() } else { b"/dev/null".to_vec() };
 
     let meta = options.slot(SLOT_METAINFO);
     let reset = options.reset();

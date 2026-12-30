@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use crate::delta::DeltaIndex;
 use crate::odb::ReadError;
+use crate::progress::Progress as Meter;
 use crate::{Error, Result};
 
 use super::PackWrite;
+use super::entry::compare_for_delta;
 
 struct Slot {
     entry: Option<usize>,
@@ -50,31 +52,78 @@ impl Slot {
     }
 }
 
-pub(super) fn prepare(packer: &mut PackWrite<'_>) -> Result<()> {
+pub(super) fn prepare(packer: &mut PackWrite<'_>, stderr: &mut dyn std::io::Write) -> Result<()> {
+    packer.resolve_tree_islands()?;
     packer.resolve_entries()?;
     let window = packer.options.window.max(0) as usize;
     let depth = packer.options.depth.max(0) as u32;
     if packer.entries.entries.is_empty() || window == 0 || depth == 0 {
         return Ok(());
     }
+    if packer.options.path_walk && !packer.regions.is_empty() {
+        return prepare_regions(packer, stderr, window, depth);
+    }
     let order: Vec<usize> = packer
         .entries
-        .sorted_for_delta()
+        .sorted_for_delta(packer.islands.as_ref())
         .into_iter()
         .filter(|&at| should_attempt(&packer.entries.entries[at]))
         .collect();
     if order.is_empty() {
         return Ok(());
     }
+    run_order(packer, &order, window, depth)
+}
+
+fn prepare_regions(
+    packer: &mut PackWrite<'_>,
+    stderr: &mut dyn std::io::Write,
+    window: usize,
+    depth: u32,
+) -> Result<()> {
+    let regions = packer.regions.clone();
+    let progress_nr = regions
+        .last()
+        .map_or(0u64, |&(start, nr)| u64::try_from(start + nr).unwrap_or(u64::MAX));
+    let mut progress = (packer.options.progress != super::Progress::None && progress_nr > 0)
+        .then(|| Meter::start(packer.environment, "Compressing objects by path", Some(progress_nr)));
+    let mut processed = 0u64;
+    for (start, nr) in regions {
+        let end = (start + nr).min(packer.entries.entries.len());
+        if start < end {
+            let mut order: Vec<usize> = (start..end)
+                .filter(|&at| should_attempt(&packer.entries.entries[at]))
+                .collect();
+            {
+                let entries = &packer.entries.entries;
+                let islands = packer.islands.as_ref();
+                order.sort_by(|&a, &b| compare_for_delta(&entries[a], &entries[b], islands, a, b));
+            }
+            if !order.is_empty() {
+                run_order(packer, &order, window, depth)?;
+            }
+        }
+        processed = processed.saturating_add(nr as u64);
+        if let Some(meter) = progress.as_mut() {
+            meter.update(stderr, processed.min(progress_nr));
+        }
+    }
+    if let Some(meter) = progress {
+        meter.stop(stderr);
+    }
+    Ok(())
+}
+
+fn run_order(packer: &mut PackWrite<'_>, order: &[usize], window: usize, depth: u32) -> Result<()> {
     let hash_len = packer.hash.raw_len() as i64;
     let window_memory = packer.options.window_memory;
     let mut slots: Vec<Slot> = (0..window + 1).map(|_| Slot::new()).collect();
     let mut slot = 0usize;
-    for &target in &order {
+    for &target in order {
         slots[slot].clear();
-        let (trg_size, kind, preferred) = {
+        let (trg_size, kind, preferred, target_oid) = {
             let entry = &packer.entries.entries[target];
-            (entry.size as i64, entry.kind, entry.preferred_base)
+            (entry.size as i64, entry.kind, entry.preferred_base, entry.oid)
         };
         slots[slot].entry = Some(target);
         slots[slot].depth = packer.entries.entries[target].depth;
@@ -118,6 +167,9 @@ pub(super) fn prepare(packer: &mut PackWrite<'_>) -> Result<()> {
                 continue;
             }
             if trg_size < source_size / 32 {
+                continue;
+            }
+            if !packer.in_same_island(&target_oid, &source_oid) {
                 continue;
             }
             let target_data = {

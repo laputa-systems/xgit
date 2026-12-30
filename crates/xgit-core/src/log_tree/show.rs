@@ -988,7 +988,7 @@ impl<'a> LogTree<'a> {
 
 
     fn log_tree_diff_flush(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<bool> {
-        if pairs.is_empty() {
+        if pairs.is_empty() && !self.options.diff.include_conflict_headers() {
             return Ok(false);
         }
         if !self.options.no_commit_id {
@@ -1314,6 +1314,48 @@ impl<'a> LogTree<'a> {
         Ok(())
     }
 
+    fn remerge_diff(
+        &mut self,
+        commit: &PrettyCommit,
+        parents: &[Oid],
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        if parents.len() > 2 {
+            self.show_log(commit, out)?;
+            out.extend_from_slice(b"diff: warning: Skipping remerge-diff for octopus merges.\n");
+            return Ok(true);
+        }
+        let request = super::remerge::Request {
+            repository: self.repository,
+            environment: self.environment,
+            directory: self.directory,
+            odb: self.odb,
+            names: self.names,
+            config: self.config,
+            refs: self.refs,
+            now: self.now,
+        };
+        let writer = crate::loose::Writer::open(self.odb, self.config, self.environment)?;
+        writer.begin_transaction()?;
+        let saved_headers = self.options.diff.additional_path_headers.take();
+        let outcome = (|| -> Result<bool> {
+            let result =
+                super::remerge::remerge(&request, parents, &self.options.diff.pathspec)?;
+            self.options.diff.additional_path_headers = result.headers;
+            let pairs = self.diff_pairs(Some(result.tree), Some(commit.tree))?;
+            let show = !pairs.is_empty() || self.options.diff.include_conflict_headers();
+            if show {
+                self.shown_dashes = false;
+                self.show_log(commit, out)?;
+                self.log_tree_diff_flush(&pairs, out)?;
+            }
+            Ok(show)
+        })();
+        self.options.diff.additional_path_headers = saved_headers;
+        writer.abort_transaction();
+        outcome
+    }
+
     fn log_tree_diff(
         &mut self,
         commit: &PrettyCommit,
@@ -1343,6 +1385,9 @@ impl<'a> LogTree<'a> {
             return Ok(true);
         }
         if is_merge {
+            if self.options.diff.remerge_diff {
+                return self.remerge_diff(commit, parents, out);
+            }
             if self.options.combine_merges {
                 return self.combined_diff(commit, parents, out);
             }

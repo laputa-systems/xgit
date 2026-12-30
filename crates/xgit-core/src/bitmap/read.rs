@@ -2,7 +2,7 @@
 //!
 //! Ported from upstream Git `pack-bitmap.c`, `pack-revindex.c` and `ewah/ewah_io.c`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ const BITMAP_VERSION: u16 = 1;
 const BITMAP_OPT_FULL_DAG: u16 = 0x1;
 const BITMAP_OPT_HASH_CACHE: u16 = 0x4;
 const BITMAP_OPT_LOOKUP_TABLE: u16 = 0x10;
+const BITMAP_OPT_PSEUDO_MERGES: u16 = 0x20;
 const BITMAP_LOOKUP_TABLE_TRIPLET_WIDTH: usize = 16;
 const MAX_XOR_OFFSET: usize = 160;
 const RIDX_SIGNATURE: [u8; 4] = *b"RIDX";
@@ -34,6 +35,33 @@ pub struct BitmapEntry {
     pub flags: u8,
     pub bit_size: u32,
     pub bitmap: Words,
+}
+
+/// One pseudo-merge stored in the bitmap file.
+#[derive(Debug)]
+pub struct PseudoMerge {
+    /// Offset of the pseudo-merge's commits bitmap in the `.bitmap` file.
+    pub at: u64,
+    /// Bitmap of the commits this pseudo-merge joins.
+    pub commits: Words,
+    /// Bitmap of the objects reachable from those commits.
+    pub bitmap: Words,
+}
+
+/// Where a commit's pseudo-merges live in the pseudo-merge section.
+#[derive(Debug)]
+pub enum PseudoCommitTarget {
+    /// The offset of the single pseudo-merge containing the commit.
+    Single(u64),
+    /// The offsets of every pseudo-merge containing the commit.
+    Extended(Vec<u64>),
+}
+
+/// One entry of the pseudo-merge lookup table, ordered by commit bit position.
+#[derive(Debug)]
+pub struct PseudoCommitEntry {
+    pub commit_pos: u32,
+    pub target: PseudoCommitTarget,
 }
 
 #[derive(Debug)]
@@ -58,6 +86,8 @@ pub struct BitmapIndex {
     pub objects_by_pos: Vec<Oid>,
     pub positions: HashMap<Oid, u32>,
     pub table_lookup: bool,
+    pub pseudo_merges: Vec<PseudoMerge>,
+    pub pseudo_commits: Vec<PseudoCommitEntry>,
 }
 
 impl BitmapIndex {
@@ -144,6 +174,11 @@ fn pack_path_from_name(objects_dir: &Path, name: &[u8]) -> PathBuf {
 fn read_be32(data: &[u8], at: usize) -> Option<u32> {
     let bytes = data.get(at..at + 4)?;
     Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_be64(data: &[u8], at: usize) -> Option<u64> {
+    let bytes = data.get(at..at + 8)?;
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
 }
 
 fn read_revindex_file(path: &Path, hash: HashKind, count: u32, notices: &Notices) -> Option<Vec<u32>> {
@@ -287,6 +322,109 @@ fn build_midx_positions(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn parse_pseudo_merges(
+    data: &[u8],
+    index_end: usize,
+    body_start: usize,
+    notices: &Notices,
+) -> Option<(Vec<PseudoMerge>, Vec<PseudoCommitEntry>)> {
+    if 8 > index_end.checked_sub(body_start)? {
+        notices.error("corrupted bitmap index file (too short to fit pseudo-merge table header)");
+        return None;
+    }
+    let table_size = usize::try_from(read_be64(data, index_end - 8)?).ok()?;
+    if table_size > index_end - body_start {
+        notices.error("corrupted bitmap index file (too short to fit pseudo-merge table)");
+        return None;
+    }
+    let start = index_end - table_size;
+    if table_size < 24 {
+        notices.error("corrupted bitmap index file, pseudo-merge table too short");
+        return None;
+    }
+    let nr = read_be32(data, index_end - 24)?;
+    let commits_nr = read_be32(data, index_end - 20)?;
+    let lookup_offset = usize::try_from(read_be64(data, index_end - 16)?).ok()?;
+    let positions_size = (nr as usize).checked_mul(8)?.checked_add(24)?;
+    if positions_size > table_size {
+        notices.error("corrupted bitmap index file, pseudo-merge table too short");
+        return None;
+    }
+    let positions_at = index_end - 24 - nr as usize * 8;
+    let mut offsets = Vec::with_capacity(nr as usize);
+    for index in 0..nr as usize {
+        offsets.push(read_be64(data, positions_at + index * 8)?);
+    }
+    let mut merges = Vec::with_capacity(offsets.len());
+    for at in offsets {
+        let mut cursor = usize::try_from(at).ok()?;
+        let commits = match Words::decode_checked(data, &mut cursor) {
+            Ok(words) => words,
+            Err(text) => {
+                notices.error(text);
+                return None;
+            }
+        };
+        let bitmap = match Words::decode_checked(data, &mut cursor) {
+            Ok(words) => words,
+            Err(text) => {
+                notices.error(text);
+                return None;
+            }
+        };
+        merges.push(PseudoMerge { at, commits, bitmap });
+    }
+    let commits_start = start.checked_add(lookup_offset)?;
+    let lookup_bytes = (commits_nr as usize).checked_mul(12)?;
+    if commits_start.checked_add(lookup_bytes)?.checked_sub(start)? > table_size {
+        notices.error("corrupted bitmap index file, pseudo-merge table too short");
+        return None;
+    }
+    let mut lookup = Vec::with_capacity(commits_nr as usize);
+    for index in 0..commits_nr as usize {
+        let at = commits_start + index * 12;
+        let commit_pos = read_be32(data, at)?;
+        let raw_offset = read_be64(data, at + 4)?;
+        let target = if raw_offset & (1u64 << 63) != 0 {
+            let ext_at = usize::try_from(raw_offset & !(1u64 << 63)).ok()?;
+            if ext_at >= data.len() {
+                notices.error(format!(
+                    "extended pseudo-merge read out-of-bounds ({ext_at} >= {})",
+                    data.len()
+                ));
+                return None;
+            }
+            if ext_at + 4 >= data.len() {
+                notices.error(format!(
+                    "extended pseudo-merge entry is too short ({} >= {})",
+                    ext_at + 4,
+                    data.len()
+                ));
+                return None;
+            }
+            let count = read_be32(data, ext_at)? as usize;
+            let mut offsets = Vec::with_capacity(count);
+            for slot in 0..count {
+                let ofs = read_be64(data, ext_at + 4 + slot * 8)?;
+                if usize::try_from(ofs).is_ok_and(|ofs| ofs < data.len()) {
+                    offsets.push(ofs);
+                } else {
+                    notices.error(format!(
+                        "out-of-bounds read: ({ofs} >= {})",
+                        data.len()
+                    ));
+                    return None;
+                }
+            }
+            PseudoCommitTarget::Extended(offsets)
+        } else {
+            PseudoCommitTarget::Single(raw_offset)
+        };
+        lookup.push(PseudoCommitEntry { commit_pos, target });
+    }
+    Some((merges, lookup))
+}
+
 fn parse_body(
     data: Vec<u8>,
     header: Header,
@@ -304,6 +442,28 @@ fn parse_body(
     let raw = hash.raw_len();
     let data_end = data.len().checked_sub(raw)?;
     let table_lookup = header.options & BITMAP_OPT_LOOKUP_TABLE != 0;
+    let mut index_end = data_end;
+    if header.options & BITMAP_OPT_HASH_CACHE != 0 {
+        let cache_size = objects_by_pos.len().checked_mul(4)?;
+        if cache_size > index_end.checked_sub(header.size)? {
+            notices.error("corrupted bitmap index file (too short to fit hash cache)");
+            return None;
+        }
+        index_end -= cache_size;
+    }
+    if table_lookup {
+        let table_size = (header.entry_count as usize).checked_mul(BITMAP_LOOKUP_TABLE_TRIPLET_WIDTH)?;
+        if table_size > index_end.checked_sub(header.size)? {
+            notices.error("corrupted bitmap index file (too short to fit lookup table)");
+            return None;
+        }
+        index_end -= table_size;
+    }
+    let (pseudo_merges, pseudo_commits) = if header.options & BITMAP_OPT_PSEUDO_MERGES != 0 {
+        parse_pseudo_merges(&data, index_end, header.size, notices)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut entries: Vec<BitmapEntry> = Vec::with_capacity(header.entry_count as usize);
     let mut entries_by_oid: HashMap<Oid, usize> = HashMap::new();
     for index in 0..header.entry_count as usize {
@@ -356,6 +516,8 @@ fn parse_body(
         objects_by_pos,
         positions,
         table_lookup,
+        pseudo_merges,
+        pseudo_commits,
     })
 }
 
@@ -768,6 +930,459 @@ impl BitmapRootWalk {
             crate::trace2::data_integer("bitmap", repository, key, value);
         }
     }
+}
+
+/// Counters upstream `prepare_bitmap_walk` reports to trace2.
+#[derive(Debug, Default)]
+pub struct BitmapWalkCounters {
+    pub hits: i64,
+    pub misses: i64,
+    pub roots_with_bitmap: i64,
+    pub roots_without_bitmap: i64,
+    pub pseudo_merges_satisfied: i64,
+    pub pseudo_merges_cascades: i64,
+}
+
+impl BitmapWalkCounters {
+    /// Reports every counter under the `bitmap` trace2 category.
+    pub fn trace(&self, repository: &Repository) {
+        let repository = Some(crate::trace2::RepositoryId::of(repository));
+        for (key, value) in [
+            ("pseudo_merges_satisfied", self.pseudo_merges_satisfied),
+            ("pseudo_merges_cascades", self.pseudo_merges_cascades),
+            ("bitmap/hits", self.hits),
+            ("bitmap/misses", self.misses),
+            ("bitmap/roots_with_bitmap", self.roots_with_bitmap),
+            ("bitmap/roots_without_bitmap", self.roots_without_bitmap),
+        ] {
+            crate::trace2::data_integer("bitmap", repository, key, value);
+        }
+    }
+}
+
+struct PseudoWalk<'a> {
+    bitmap: &'a BitmapIndex,
+    odb: &'a Odb,
+    satisfied: Vec<bool>,
+    positions: HashMap<Oid, u32>,
+    counters: BitmapWalkCounters,
+}
+
+impl<'a> PseudoWalk<'a> {
+    fn new(bitmap: &'a BitmapIndex, odb: &'a Odb) -> Self {
+        Self {
+            bitmap,
+            odb,
+            satisfied: vec![false; bitmap.pseudo_merges.len()],
+            positions: HashMap::new(),
+            counters: BitmapWalkCounters::default(),
+        }
+    }
+
+    fn kind(&self, oid: &Oid) -> Result<Option<ObjectKind>> {
+        match self.odb.info(oid) {
+            Ok(Some(info)) => Ok(Some(info.kind)),
+            Ok(None) => Ok(None),
+            Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => Err(error),
+        }
+    }
+
+    fn commit_of(&self, oid: &Oid) -> Result<Option<crate::odb::Commit>> {
+        let mut current = *oid;
+        match self.kind(&current)? {
+            Some(ObjectKind::Commit) => {}
+            Some(ObjectKind::Tag) => match self.odb.peel_tags(&current) {
+                Ok(Some((peeled, object))) if object.kind == ObjectKind::Commit => current = peeled,
+                Ok(_) => return Ok(None),
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            },
+            _ => return Ok(None),
+        }
+        match self.odb.commit(&current) {
+            Ok(commit) => Ok(commit),
+            Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => Err(error),
+        }
+    }
+
+    fn ensure_position(&mut self, oid: &Oid) -> u32 {
+        if let Some(position) = self.bitmap.object_position(oid) {
+            return position;
+        }
+        if let Some(&position) = self.positions.get(oid) {
+            return position;
+        }
+        let position = self.bitmap.objects_by_pos.len() as u32 + self.positions.len() as u32;
+        self.positions.insert(*oid, position);
+        position
+    }
+
+    fn walk_contains(&self, base: &Words, oid: &Oid) -> bool {
+        self.bitmap
+            .object_position(oid)
+            .is_some_and(|position| base.get(position as usize))
+    }
+
+    fn unsatisfy_all(&mut self) {
+        self.satisfied.fill(false);
+    }
+
+    fn merge_index_at(&self, offset: u64) -> Option<usize> {
+        self.bitmap
+            .pseudo_merges
+            .binary_search_by_key(&offset, |merge| merge.at)
+            .ok()
+    }
+
+    fn apply_merge(&mut self, index: usize, result: &mut Words) -> bool {
+        if self.satisfied[index] {
+            return false;
+        }
+        let merge = &self.bitmap.pseudo_merges[index];
+        if !merge.commits.is_subset_of(result) {
+            return false;
+        }
+        let bitmap = merge.bitmap.clone();
+        result.or(&bitmap);
+        self.satisfied[index] = true;
+        true
+    }
+
+    fn cascade(&mut self, result: &mut Words, mut roots: Option<&mut Words>) -> i64 {
+        let mut any = true;
+        let mut satisfied = 0i64;
+        while any {
+            any = false;
+            for index in 0..self.bitmap.pseudo_merges.len() {
+                if self.satisfied[index] {
+                    continue;
+                }
+                let subset = match &roots {
+                    Some(roots) => self.bitmap.pseudo_merges[index].commits.is_subset_of(roots),
+                    None => self.bitmap.pseudo_merges[index].commits.is_subset_of(result),
+                };
+                if !subset {
+                    continue;
+                }
+                let bitmap = self.bitmap.pseudo_merges[index].bitmap.clone();
+                result.or(&bitmap);
+                if let Some(roots) = roots.as_deref_mut() {
+                    roots.or(&bitmap);
+                }
+                self.satisfied[index] = true;
+                any = true;
+                satisfied += 1;
+            }
+        }
+        satisfied
+    }
+
+    fn apply_for_commit(&mut self, result: &mut Words, commit_pos: u32) -> i64 {
+        let Ok(at) = self
+            .bitmap
+            .pseudo_commits
+            .binary_search_by_key(&commit_pos, |entry| entry.commit_pos)
+        else {
+            return 0;
+        };
+        let targets: Vec<u64> = match &self.bitmap.pseudo_commits[at].target {
+            PseudoCommitTarget::Single(offset) => vec![*offset],
+            PseudoCommitTarget::Extended(offsets) => offsets.clone(),
+        };
+        let mut satisfied = 0i64;
+        for offset in targets {
+            let Some(index) = self.merge_index_at(offset) else { continue };
+            if self.apply_merge(index, result) {
+                satisfied += 1;
+            }
+        }
+        if satisfied > 0 {
+            self.cascade(result, None);
+        }
+        satisfied
+    }
+
+    fn should_include(
+        &mut self,
+        result: &mut Words,
+        oid: &Oid,
+        seen: Option<&Words>,
+    ) -> bool {
+        let position = self.ensure_position(oid);
+        if let Some(seen) = seen
+            && seen.get(position as usize)
+        {
+            return false;
+        }
+        if result.get(position as usize) {
+            return false;
+        }
+        if let Some(entry) = self.bitmap.entry_for_commit(oid) {
+            let bitmap = entry.bitmap.clone();
+            self.counters.hits += 1;
+            result.or(&bitmap);
+            return false;
+        }
+        self.counters.misses += 1;
+        result.set(position as usize);
+        let satisfied = self.apply_for_commit(result, position);
+        if satisfied != 0 {
+            self.counters.pseudo_merges_satisfied += satisfied;
+            return false;
+        }
+        true
+    }
+
+    fn fill_in(&mut self, result: &mut Words, pending: &[Oid], seen: Option<&Words>) -> Result<()> {
+        let mut heap: BinaryHeap<(i64, Oid)> = BinaryHeap::new();
+        let mut queued: HashSet<Oid> = HashSet::new();
+        let mut blocked: HashSet<Oid> = HashSet::new();
+        for oid in pending {
+            let commit = self.commit_of(oid)?;
+            let Some(commit) = commit else { continue };
+            let mut key = *oid;
+            match self.kind(oid)? {
+                Some(ObjectKind::Commit) => {}
+                Some(ObjectKind::Tag) => {
+                    match self.odb.peel_tags(oid) {
+                        Ok(Some((peeled, _))) => key = peeled,
+                        Ok(None) => continue,
+                        Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                        Err(ReadError::Failed(error)) => return Err(error),
+                    }
+                }
+                _ => continue,
+            }
+            if queued.insert(key) {
+                heap.push((commit.date, key));
+            }
+        }
+        while let Some((_, oid)) = heap.pop() {
+            let commit = self.commit_of(&oid)?;
+            let Some(commit) = commit else { continue };
+            if !self.should_include(result, &oid, seen) {
+                for parent in &commit.parents {
+                    blocked.insert(*parent);
+                }
+                continue;
+            }
+            for parent in &commit.parents {
+                if blocked.contains(parent) {
+                    continue;
+                }
+                if !queued.insert(*parent) {
+                    continue;
+                }
+                if let Some(parent_commit) = self.commit_of(parent)? {
+                    heap.push((parent_commit.date, *parent));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_objects(&mut self, roots: &[Oid], seen: Option<&Words>) -> Result<Words> {
+        self.unsatisfy_all();
+        let mut base: Option<Words> = None;
+        if !self.bitmap.pseudo_merges.is_empty() {
+            let mut roots_bitmap = Words::new();
+            for oid in roots {
+                if let Some(position) = self.bitmap.object_position(oid) {
+                    roots_bitmap.set(position as usize);
+                }
+            }
+            let mut base_words = Words::new();
+            let satisfied = self.cascade(&mut base_words, Some(&mut roots_bitmap));
+            if satisfied > 0 {
+                self.counters.pseudo_merges_cascades += 1;
+                self.counters.pseudo_merges_satisfied += satisfied;
+            }
+            base = Some(base_words);
+        }
+        let mut existing_bitmaps = false;
+        let mut not_mapped: Vec<Oid> = Vec::new();
+        for oid in roots {
+            if let Some(base_words) = &base
+                && let Some(position) = self.bitmap.object_position(oid)
+                && base_words.get(position as usize)
+            {
+                continue;
+            }
+            if self.kind(oid)? == Some(ObjectKind::Commit) {
+                if let Some(entry) = self.bitmap.entry_for_commit(oid) {
+                    let bitmap = entry.bitmap.clone();
+                    self.counters.hits += 1;
+                    let base_words = base.get_or_insert_with(Words::new);
+                    base_words.or(&bitmap);
+                    existing_bitmaps = true;
+                    continue;
+                }
+            }
+            not_mapped.push(*oid);
+        }
+        if not_mapped.is_empty() {
+            return Ok(base.unwrap_or_default());
+        }
+        if existing_bitmaps {
+            let base_words = base.get_or_insert_with(Words::new);
+            let satisfied = self.cascade(base_words, None);
+            if satisfied > 0 {
+                self.counters.pseudo_merges_cascades += 1;
+                self.counters.pseudo_merges_satisfied += satisfied;
+            }
+        }
+        let mut pending: Vec<Oid> = Vec::new();
+        for oid in &not_mapped {
+            let covered = match (&base, self.bitmap.object_position(oid)) {
+                (Some(base_words), Some(position)) => base_words.get(position as usize),
+                _ => false,
+            };
+            if covered {
+                self.counters.roots_with_bitmap += 1;
+            } else {
+                self.counters.roots_without_bitmap += 1;
+                pending.push(*oid);
+            }
+        }
+        let mut result = base.unwrap_or_default();
+        if !pending.is_empty() {
+            self.fill_in(&mut result, &pending, seen)?;
+        }
+        Ok(result)
+    }
+
+    fn find_boundary_objects(&mut self, roots: &[Oid]) -> Result<Words> {
+        let mut base = Words::new();
+        if !self.bitmap.pseudo_merges.is_empty() {
+            let mut roots_bitmap = Words::new();
+            for oid in roots {
+                if let Some(position) = self.bitmap.object_position(oid) {
+                    roots_bitmap.set(position as usize);
+                }
+            }
+            let satisfied = self.cascade(&mut base, Some(&mut roots_bitmap));
+            if satisfied > 0 {
+                self.counters.pseudo_merges_cascades += 1;
+                self.counters.pseudo_merges_satisfied += satisfied;
+            }
+        }
+        let mut any_missing = false;
+        let mut existing_bitmaps = false;
+        for oid in roots {
+            if self.kind(oid)? != Some(ObjectKind::Commit) {
+                continue;
+            }
+            if self.walk_contains(&base, oid) {
+                continue;
+            }
+            if let Some(entry) = self.bitmap.entry_for_commit(oid) {
+                let bitmap = entry.bitmap.clone();
+                self.counters.hits += 1;
+                base.or(&bitmap);
+                existing_bitmaps = true;
+                continue;
+            }
+            self.counters.misses += 1;
+            any_missing = true;
+        }
+        if !any_missing {
+            return Ok(base);
+        }
+        if existing_bitmaps {
+            let satisfied = self.cascade(&mut base, None);
+            if satisfied > 0 {
+                self.counters.pseudo_merges_cascades += 1;
+                self.counters.pseudo_merges_satisfied += satisfied;
+            }
+        }
+        Ok(base)
+    }
+}
+
+fn split_roots(
+    odb: &Odb,
+    pending: &[(Oid, bool)],
+) -> Result<Option<(Vec<Oid>, Vec<Oid>)>> {
+    let mut wants: Vec<Oid> = Vec::new();
+    let mut haves: Vec<Oid> = Vec::new();
+    for &(oid, uninteresting) in pending {
+        let mut current = oid;
+        let flag = uninteresting;
+        loop {
+            let kind = match odb.info(&current) {
+                Ok(Some(info)) => info.kind,
+                Ok(None) => return Ok(None),
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            if flag {
+                haves.push(current);
+            } else {
+                wants.push(current);
+            }
+            if kind != ObjectKind::Tag {
+                break;
+            }
+            let object = match odb.read(&current) {
+                Ok(Some(object)) => object,
+                Ok(None) => return Ok(None),
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            let Some(tag) = crate::odb::Tag::parse(&current, &object.data)? else {
+                return Ok(None);
+            };
+            current = tag.target;
+        }
+    }
+    wants.reverse();
+    haves.reverse();
+    Ok(Some((wants, haves)))
+}
+
+/// Walks the bitmap index the way upstream `prepare_bitmap_walk` does, counting the bitmap and
+/// pseudo-merge events trace2 reports, without changing the revision output.
+///
+/// `pending` holds the revision's pending objects in the order they were added, paired with
+/// whether they are marked uninteresting. Returns `None` when the walk would not use bitmaps.
+///
+/// # Errors
+///
+/// Returns an error when reading an object or the bitmap fails.
+pub fn bitmap_walk_counters(
+    odb: &Odb,
+    bitmap: &BitmapIndex,
+    pending: &[(Oid, bool)],
+    boundary: bool,
+) -> Result<Option<BitmapWalkCounters>> {
+    let Some((wants, haves)) = split_roots(odb, pending)? else { return Ok(None) };
+    if !boundary && !haves.is_empty() {
+        let mut in_bitmapped_pack = false;
+        for oid in &haves {
+            if bitmap.object_position(oid).is_some() {
+                in_bitmapped_pack = true;
+                break;
+            }
+        }
+        if !in_bitmapped_pack {
+            return Ok(None);
+        }
+    }
+    if wants.is_empty() {
+        return Ok(None);
+    }
+    let mut walk = PseudoWalk::new(bitmap, odb);
+    let haves_bitmap = if haves.is_empty() {
+        None
+    } else if boundary {
+        Some(walk.find_boundary_objects(&haves)?)
+    } else {
+        Some(walk.find_objects(&haves, None)?)
+    };
+    let _wants_bitmap = walk.find_objects(&wants, haves_bitmap.as_ref())?;
+    Ok(Some(walk.counters))
 }
 
 fn root_commit(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {

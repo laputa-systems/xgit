@@ -3,6 +3,7 @@
 //! Ported from upstream Git `pack-bitmap.c`, `pack-bitmap-write.c` and `ewah/`.
 
 mod ewah;
+mod pseudo;
 mod read;
 mod write;
 
@@ -14,7 +15,8 @@ use crate::oid::Oid;
 use crate::Result;
 
 pub use read::{
-    BitmapEntry, BitmapIndex, BitmapRootWalk, BitmapSource, BitmapWalkSummary, open_bitmap,
+    BitmapEntry, BitmapIndex, BitmapRootWalk, BitmapSource, BitmapWalkCounters, BitmapWalkSummary,
+    PseudoCommitEntry, PseudoCommitTarget, PseudoMerge, bitmap_walk_counters, open_bitmap,
     test_bitmap_walk, walk_bitmap_roots,
 };
 pub use write::{BitmapInput, bitmap_bytes, write_midx_bitmap};

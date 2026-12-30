@@ -22,6 +22,7 @@ use crate::{Error, Result};
 use super::advertise::ref_is_hidden;
 use super::config::Settings;
 use super::namespace::Namespace;
+use super::push_cert;
 use super::run_hooks;
 use super::updates::{self, State};
 use super::wire::{self, Diagnostics, Sink};
@@ -177,6 +178,7 @@ pub(super) fn execute_commands(
     skip_connectivity_check: bool,
     unpacker_error: bool,
     quarantine: Option<&mut Quarantine<'_>>,
+    mut certificate: Option<&mut push_cert::Certificate>,
     diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
     if unpacker_error {
@@ -260,7 +262,13 @@ pub(super) fn execute_commands(
         Some(quarantine) => quarantine.environment().clone(),
         None => environment.clone(),
     };
-    let pre_environment = run_hooks::with_push_options(&hook_base, push_options);
+    let mut pre_environment = run_hooks::with_push_options(&hook_base, push_options);
+    if let Some(certificate) = certificate.as_deref_mut()
+        && run_hooks::hook_exists(repository, config, directory, "pre-receive", &hook_base)?
+    {
+        certificate.prepare(config, environment, odb, &mut *diag.err)?;
+        certificate.apply_env(&mut pre_environment);
+    }
     let all: Vec<&Command> = commands.iter().collect();
     let pre_stdin = hook_stdin(&all);
     let hook = run_hooks::run_hook(
@@ -354,8 +362,10 @@ pub(super) fn post_hooks(
     environment: &Environment,
     directory: &Path,
     config: &Config,
+    odb: &Odb,
     commands: &[Command],
     push_options: &[Vec<u8>],
+    mut certificate: Option<&mut push_cert::Certificate>,
     diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
     let valid: Vec<&Command> = commands
@@ -365,7 +375,13 @@ pub(super) fn post_hooks(
     if valid.is_empty() {
         return Ok(());
     }
-    let post_environment = run_hooks::with_push_options(environment, push_options);
+    let mut post_environment = run_hooks::with_push_options(environment, push_options);
+    if let Some(certificate) = certificate.as_deref_mut()
+        && run_hooks::hook_exists(repository, config, directory, "post-receive", environment)?
+    {
+        certificate.prepare(config, environment, odb, &mut *diag.err)?;
+        certificate.apply_env(&mut post_environment);
+    }
     let stdin = hook_stdin(&valid);
     let _ = run_hooks::run_hook(
         repository,

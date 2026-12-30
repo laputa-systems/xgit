@@ -926,6 +926,14 @@ impl<'a> Cli<'a> {
         self.combined_all_paths = false;
         self.merges_imply_patch = false;
         self.merges_need_diff = false;
+        self.diff.remerge_diff = false;
+    }
+
+    fn select_remerge(&mut self) {
+        self.clear_merge_modes();
+        self.merges_need_diff = true;
+        self.diff.remerge_diff = true;
+        self.revision.options_mut().simplify_history = false;
     }
 
     fn select_separate(&mut self) {
@@ -961,9 +969,7 @@ impl<'a> Cli<'a> {
             DiffMergesDefault::FirstParent => self.select_first_parent(),
             DiffMergesDefault::Combined => self.select_combined(),
             DiffMergesDefault::DenseCombined => self.select_dense_combined(),
-            DiffMergesDefault::Remerge => {
-                return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
-            }
+            DiffMergesDefault::Remerge => self.select_remerge(),
         }
         Ok(())
     }
@@ -994,7 +1000,10 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--remerge-diff" {
-            return Err(Error::Unsupported(b"--remerge-diff".to_vec()));
+            self.select_remerge();
+            self.merges_imply_patch = true;
+            self.explicit_diff_merges = true;
+            return Ok(true);
         }
         if arg == b"--no-diff-merges" {
             self.clear_merge_modes();
@@ -1014,9 +1023,7 @@ impl<'a> Cli<'a> {
                 b"c" | b"combined" => self.select_combined(),
                 b"cc" | b"dense-combined" => self.select_dense_combined(),
                 b"m" | b"on" => self.apply_diff_merges_default()?,
-                b"r" | b"remerge" => {
-                    return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
-                }
+                b"r" | b"remerge" => self.select_remerge(),
                 other => {
                     let mut text = b"invalid value for '--diff-merges': '".to_vec();
                     text.extend_from_slice(other);
