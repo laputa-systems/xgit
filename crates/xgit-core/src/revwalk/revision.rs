@@ -118,6 +118,10 @@ pub struct RevOptions {
     pub filter_given: bool,
     pub show_notes: bool,
     pub verbose_header: bool,
+    /// Disambiguate revision words as commits or tags leading to commits.
+    ///
+    /// Upstream `revarg_opt & REVARG_COMMITTISH`.
+    pub revarg_committish: bool,
 }
 
 impl Default for RevOptions {
@@ -181,6 +185,7 @@ impl Default for RevOptions {
             filter_given: false,
             show_notes: false,
             verbose_header: false,
+            revarg_committish: false,
         }
     }
 }
@@ -756,10 +761,11 @@ impl<'a> Revision<'a> {
             rest = base;
         }
         let object_flags = flags ^ local_flags;
+        let hint = if self.options.revarg_committish { Hint::Committish } else { Hint::Any };
         let answer = self.names.resolve(
             rest,
             &NameOptions {
-                hint: Hint::Any,
+                hint,
                 ..NameOptions::default()
             },
         )?;
