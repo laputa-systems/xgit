@@ -832,7 +832,18 @@ fn complete_action(
         return Ok(1);
     }
     let rebased_patches = if apply_mode {
-        Some(open_rebased_patches(session.repository)?)
+        match open_rebased_patches(session.repository) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                // Upstream fails before `git am --rebasing` creates the state directory;
+                // only a saved autostash keeps it.
+                let dir = state::apply_dir(session.repository);
+                if !dir.join("autostash").exists() {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                return Err(error);
+            }
+        }
     } else {
         None
     };
