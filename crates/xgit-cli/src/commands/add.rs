@@ -297,7 +297,11 @@ fn pathspec_options<'a>(
     prefix: &'a [u8],
 ) -> Result<ParseOptions<'a>> {
     Ok(ParseOptions {
-        flags: ParseFlags { prefer_full: true, ..ParseFlags::default() },
+        flags: ParseFlags {
+            prefer_full: true,
+            symlink_leading_path: true,
+            ..ParseFlags::default()
+        },
         globals: Global::from_environment(context)?,
         prefix: (!prefix.is_empty()).then_some(prefix),
         work_tree: repository.work_tree.as_deref(),
