@@ -67,9 +67,21 @@ Every abnormal line of a pure run is classified before it enters a score:
   `scripts/prefix.sh` stages the shell libraries the suite sources through `$(git --exec-path)`
   (`git-sh-i18n`, `git-sh-setup`, `git-mergetool--lib`).
 - `SHAPE(plan N, oracle M)`: the subject ran a different number of cases than the oracle because a
-  command or option is refused (for example the shorter `--list-cmds`/help surface behind t1517,
-  t0012 and t9003). This is a product gap and counts as failing cases.
-- `TIMEOUT`: the script exceeded its limit, usually host load; rerun it alone before counting it.
+  command or option is refused (at `163a9e3` the shorter `--list-cmds`/help surface behind t1517,
+  t0012 and t9003, fixed at `3cc18d3`, `f42f4de` and `76cf4a8`) or because the two baselines record
+  different plan counts (`t1512-rev-parse-disambiguation`, plan 38 in `base` against 3 in `alt` and
+  `next`). This is a product gap and counts as failing cases.
+- `TIMEOUT`: the script exceeded its limit, usually host load; rerun it alone before counting it. An
+  orphaned `fsmonitor--daemon` spawned by `scalar` in `t9210-scalar` holds the inherited stdout pipe
+  under `--verbose-log`, so the script's shell waits after its TAP output is complete until the
+  timeout; killing the daemons whose working directory is under the script's trash directory ends it.
+
+The matrix at pin `773a033` (2026-12-30) is the current measurement (scores in [roadmap](roadmap.md)):
+nine cells, 98.25-98.55%, no `DIED` lines and no regressions. Its abnormal lines are one `next` SHAPE
+(`t1512-rev-parse-disambiguation`, baseline plan-count mismatch), one macOS `alt` `TIMEOUT`
+(`t9210-scalar` 22/23, the orphan daemon above; `scalar diagnose` case 23 is excused in `base` and
+required there), and one environmental `t5584-http-429-retry` SHAPE in macOS `base` (httpd port 5584
+collision with a concurrent run, recovered on conform's retry pass).
 
 Required totals differ between platforms because the oracle itself passes different cases on each;
 each cell is reported over its own oracle-measured denominator. The current difference is a host
