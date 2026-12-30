@@ -9,7 +9,6 @@ t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5510-fetch	41,236
 t5516-fetch-push	125
-t5532-fetch-proxy	4
 t5581-http-curl-verbose	2
 t6050-replace	35-37
 t7810-grep	265
