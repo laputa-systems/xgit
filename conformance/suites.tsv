@@ -653,7 +653,7 @@ t5572-pull-submodule	I	S16	required
 t5573-pull-verify-signatures	E	S08	required	
 t5574-fetch-output	F	S13	required	
 t5580-unc-paths	I	S01	excluded	Windows only: surface.md exclusion
-t5581-http-curl-verbose	F	S13	required	
+t5581-http-curl-verbose	F	S13	required		scripts/verify-deps.sh
 t5582-fetch-negative-refspec	F	S13	required	
 t5583-push-branches	F	S14	required	
 t5584-http-429-retry	F	S13	required	
