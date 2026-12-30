@@ -759,6 +759,15 @@ pub fn connect(
     flags: u8,
 ) -> Result<Connection> {
     let parsed = parse_connect_url(url)?;
+    // Upstream `git_connect` guards every scheme except `git://` before it asks
+    // whether the transport is allowed or starts anything.
+    if parsed.scheme != UrlScheme::Git && looks_like_option(&parsed.path) {
+        return Err(Error::fatal(message([
+            &"strange pathname '" as _,
+            &parsed.path as _,
+            &"' blocked" as _,
+        ])));
+    }
     match parsed.scheme {
         UrlScheme::Local | UrlScheme::File => {
             check_transport_allowed(environment, config, "file")?;
@@ -772,13 +781,6 @@ pub fn connect(
         }
         UrlScheme::Ssh => {
             check_transport_allowed(environment, config, "ssh")?;
-            if looks_like_option(&parsed.path) {
-                return Err(Error::fatal(message([
-                    &"strange pathname '" as _,
-                    &parsed.path as _,
-                    &"' blocked" as _,
-                ])));
-            }
             Ok(Connection::Tunnel(spawn_ssh(
                 environment, config, &parsed.host, &parsed.path, program, version, flags,
             )?))
@@ -854,6 +856,24 @@ mod tests {
         ];
         vars.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
         (root, Environment::new(vars))
+    }
+
+    #[test]
+    fn a_path_that_looks_like_an_option_is_blocked_before_connecting() {
+        let (root, environment) = bare_fixture("dash-path");
+        let config = Config::default();
+        let blocked = |url: &[u8], program: &[u8], path: &[u8]| {
+            let error = connect(&environment, &config, url, program, ProtocolVersion::V2, 0).unwrap_err();
+            assert_eq!(
+                error,
+                Error::Fatal(message([&"strange pathname '" as _, &path as _, &"' blocked" as _])),
+                "{url:?}"
+            );
+        };
+        blocked(b"-repo.git", b"git-upload-pack", b"-repo.git");
+        blocked(b"-repo.git", b"git-receive-pack", b"-repo.git");
+        blocked(b"host:-repo.git", b"git-upload-pack", b"-repo.git");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
