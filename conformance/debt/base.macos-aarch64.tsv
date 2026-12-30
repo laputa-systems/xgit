@@ -63,12 +63,10 @@ t6422-merge-rename-corner-cases	27
 t6427-diff3-conflict-markers	8
 t6430-merge-recursive	12
 t7012-skip-worktree-writing	11
-t7201-co	11-12
 t7400-submodule-basic	69
 t7402-submodule-rebase	6
 t7504-commit-msg-hook	30
 t7505-prepare-commit-msg-hook	16
-t7705-repack-incremental-midx	1
 t7810-grep	265
 t8013-blame-ignore-revs	21
 t9305-fast-import-signatures	12-14,17-19,22-24

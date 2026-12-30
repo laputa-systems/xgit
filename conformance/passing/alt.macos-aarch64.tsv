@@ -527,7 +527,7 @@ t5330-no-lazy-fetch-with-commit-graph	1-3
 t5331-pack-objects-stdin	1-21
 t5332-multi-pack-reuse	1-14
 t5333-pseudo-merge-bitmaps	1-25
-t5334-incremental-multi-pack-index	1-8,11-22,24-25
+t5334-incremental-multi-pack-index	1-25
 t5335-compact-multi-pack-index	1-14
 t5351-unpack-large-objects	1-7
 t5400-send-pack	1-17
@@ -794,7 +794,7 @@ t7423-submodule-symlinks	1-6
 t7424-submodule-mixed-ref-formats	1-7
 t7425-submodule-gitdir-path-extension	1-23
 t7426-submodule-get-default-remote	1-16
-t7427-submodule-object-storage-format	1-4,7
+t7427-submodule-object-storage-format	1-7
 t7450-bad-git-dotfiles	1-44,46-50
 t7500-commit-template-squash-signoff	1-57
 t7501-commit-basic-functionality	1-77
@@ -840,7 +840,7 @@ t7701-repack-unpack-unreachable	1-9
 t7702-repack-cyclic-alternate	1-2
 t7703-repack-geometric	1-18
 t7704-repack-cruft	1-30
-t7705-repack-incremental-midx	2-17
+t7705-repack-incremental-midx	1-17
 t7706-repack-drop-filtered	1-16
 t7810-grep	1-37,39-95,97-192,194-215,217,220-221,227-230,233-241,245-252,255-264
 t7811-grep-open	1-10
