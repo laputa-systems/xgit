@@ -85,10 +85,11 @@ struct MidxLayout {
 
 impl MidxLayout {
     fn build(bitmap: &BitmapIndex) -> Option<Self> {
-        let BitmapSource::Midx { midx, revindex, .. } = &bitmap.source else {
+        let BitmapSource::Midx { midx, .. } = &bitmap.source else {
             return None;
         };
-        if revindex.len() != bitmap.objects_by_pos.len() {
+        let revindex = bitmap.midx_revindex_flat()?;
+        if revindex.len() != bitmap.object_count() as usize {
             return None;
         }
         let mut positions = Vec::with_capacity(revindex.len());
@@ -407,7 +408,7 @@ impl PackWrite<'_> {
         }
         let mut reused_oids: HashSet<Oid> = HashSet::with_capacity(objects as usize);
         for bit in reuse.set_bits() {
-            let Some(oid) = bitmap.objects_by_pos.get(bit).copied() else {
+            let Some(oid) = bitmap.object_oid(bit as u32) else {
                 return Ok(());
             };
             if !reused_oids.insert(oid) {
