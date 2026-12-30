@@ -253,6 +253,11 @@ impl Unpacker<'_> {
         sparse: bool,
     ) -> Result<()> {
         let n = cursors.len();
+        // Upstream `traverse_trees` consumes an entry whose callback failed and
+        // keeps walking while `show_all_errors` is set, returning the failure
+        // once every entry has been seen.
+        let show_all_errors = self.porcelain.is_some();
+        let mut failed = false;
         loop {
             let mut first: Option<Vec<u8>> = None;
             for cursor in cursors.iter() {
@@ -265,7 +270,7 @@ impl Unpacker<'_> {
                     first = Some(entry.name.clone());
                 }
             }
-            let Some(first) = first else { return Ok(()) };
+            let Some(first) = first else { break };
             let mut names: Vec<Option<DirEntry>> = vec![None; n];
             let mut matched: Vec<Option<usize>> = vec![None; n];
             let mut mask = 0_u64;
@@ -281,12 +286,20 @@ impl Unpacker<'_> {
                 }
             }
             if mask == 0 {
-                return Ok(());
+                break;
             }
             let used = if sparse {
-                self.unpack_sparse_callback(n, mask, dirmask, &names, info)?
+                self.unpack_sparse_callback(n, mask, dirmask, &names, info)
             } else {
-                self.unpack_callback(n, mask, dirmask, &names, info)?
+                self.unpack_callback(n, mask, dirmask, &names, info)
+            };
+            let used = match used {
+                Ok(used) => used,
+                Err(Error::Status(128)) if show_all_errors => {
+                    failed = true;
+                    mask
+                }
+                Err(error) => return Err(error),
             };
             for i in 0..n {
                 if used & (1_u64 << i) != 0
@@ -296,6 +309,7 @@ impl Unpacker<'_> {
                 }
             }
         }
+        if failed { Err(Error::Status(128)) } else { Ok(()) }
     }
 
     fn find_cache_entry(&self, info: &TraverseInfo, p_name: &[u8]) -> Option<usize> {
