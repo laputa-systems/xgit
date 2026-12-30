@@ -28,6 +28,7 @@ pub struct Options {
     pub directory_renames: Option<DirectoryRenames>,
     pub rename_limit: Option<i64>,
     pub rename_score: i32,
+    pub subtree_shift: Option<Vec<u8>>,
     pub renormalize: Option<bool>,
     pub mergeability_only: bool,
     pub favor: Favor,
@@ -59,6 +60,7 @@ impl Default for Options {
             directory_renames: None,
             rename_limit: None,
             rename_score: 0,
+            subtree_shift: None,
             renormalize: None,
             mergeability_only: false,
             favor: Favor::None,
@@ -72,6 +74,14 @@ impl Default for Options {
 impl Options {
     /// Upstream `parse_merge_opt`; returns `false` for an unknown option.
     pub fn parse_strategy_option(&mut self, value: &[u8]) -> Result<bool> {
+        if value == b"subtree" {
+            self.subtree_shift = Some(Vec::new());
+            return Ok(true);
+        }
+        if let Some(path) = value.strip_prefix(b"subtree=") {
+            self.subtree_shift = Some(path.to_vec());
+            return Ok(true);
+        }
         if let Some(rest) = value.strip_prefix(b"diff-algorithm=") {
             let ok = match rest.to_ascii_lowercase().as_slice() {
                 b"myers" | b"default" => {
@@ -116,7 +126,7 @@ impl Options {
                 self.favor = Favor::Theirs;
                 true
             }
-            b"subtree" | b"patience" | b"histogram" => true,
+            b"patience" | b"histogram" => true,
             b"ignore-space-change" => {
                 self.xdl_flags |= crate::xdiff::XDF_IGNORE_WHITESPACE_CHANGE;
                 true
@@ -490,7 +500,15 @@ pub fn merge_tree(
         repository.work_tree.as_deref(),
         Some(repository.common_dir.as_path()),
     )?;
-    let mut runner = merge::Runner::new(odb, environment, &writer, &attributes, settings, repository);
+    let mut runner = merge::Runner::new(
+        odb,
+        environment,
+        &writer,
+        &attributes,
+        settings,
+        repository,
+        options.subtree_shift.clone(),
+    );
     runner.run(
         repository,
         environment,
@@ -556,7 +574,15 @@ pub fn merge_nonrecursive_depth(
         repository.work_tree.as_deref(),
         Some(repository.common_dir.as_path()),
     )?;
-    let runner = merge::Runner::new(odb, environment, &writer, &attributes, settings, repository);
+    let runner = merge::Runner::new(
+        odb,
+        environment,
+        &writer,
+        &attributes,
+        settings,
+        repository,
+        options.subtree_shift.clone(),
+    );
     let outcome = runner.nonrecursive(
         base_tree,
         head_tree,
@@ -835,6 +861,11 @@ mod tests {
         assert_eq!(options.detect_renames, Some(true));
         assert!(matches!(options.parse_strategy_option(b"no-renames"), Ok(true)));
         assert_eq!(options.detect_renames, Some(false));
+        assert_eq!(options.subtree_shift, None);
+        assert!(matches!(options.parse_strategy_option(b"subtree=files_subtree"), Ok(true)));
+        assert_eq!(options.subtree_shift.as_deref(), Some(&b"files_subtree"[..]));
+        assert!(matches!(options.parse_strategy_option(b"subtree"), Ok(true)));
+        assert_eq!(options.subtree_shift.as_deref(), Some(&b""[..]));
         assert!(matches!(options.parse_strategy_option(b"unknown"), Ok(false)));
     }
 
