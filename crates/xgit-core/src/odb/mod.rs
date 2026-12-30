@@ -162,6 +162,8 @@ pub struct Odb {
     /// What a lazy fetch needs, when a promisor remote is configured.
     promisor: Option<crate::promisor::Promisor>,
     transaction: RefCell<Option<transaction::Transaction>>,
+    /// The `.keep` files that protect packs a committed transaction has yet to finalize.
+    pack_lockfiles: RefCell<Vec<PathBuf>>,
 }
 
 impl fmt::Debug for Odb {
@@ -220,6 +222,7 @@ impl Odb {
         let promised = crate::promisor::has_remote(repository)?;
         let promisor = promised.then(|| crate::promisor::Promisor::new(repository, environment, directory));
         let transaction = RefCell::new(None);
+        let pack_lockfiles = RefCell::new(Vec::new());
         Ok(Self {
             hash: repository.format.hash,
             mapping,
@@ -235,6 +238,7 @@ impl Odb {
             midx_flags,
             promisor,
             transaction,
+            pack_lockfiles,
         })
     }
 

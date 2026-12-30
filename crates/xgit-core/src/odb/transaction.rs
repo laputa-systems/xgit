@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +32,8 @@ pub(super) struct Transaction {
     shown: PathBuf,
     placement: Placement,
     mappings: BTreeMap<Oid, (Oid, Publishing)>,
+    /// Packs that index-pack wrote into the quarantine under these names.
+    pack_names: Vec<Vec<u8>>,
     store: Store,
     pack: Option<PackFile>,
 }
@@ -93,6 +95,7 @@ impl Transaction {
                         shown,
                         placement,
                         mappings: BTreeMap::new(),
+                        pack_names: Vec::new(),
                         store,
                         pack: None,
                     });
@@ -153,6 +156,7 @@ impl Odb {
             .flush_batched_fsync(durability)
             .and_then(|()| transaction.flush_pack(self.hash))
             .and_then(|()| self.sync_pack_files(&transaction, durability))
+            .and_then(|()| self.write_pack_lockfiles(&transaction))
             .and_then(|()| self.place_transaction(&transaction));
         if let Some(mapping) = self.mapping() {
             mapping.clear_pending();
@@ -257,6 +261,45 @@ impl Odb {
         result
     }
 
+    fn write_pack_lockfiles(&self, transaction: &Transaction) -> Result<()> {
+        if transaction.pack_names.is_empty() {
+            return Ok(());
+        }
+        let (objects, _) = self.directory();
+        let directory = objects.join("pack");
+        fs::create_dir_all(&directory).map_err(|error| Error::io("unable to create", &directory, &error))?;
+        let mut host = crate::system::hostname();
+        if host.is_empty() {
+            host = b"localhost".to_vec();
+        }
+        let mut contents = format!("receive-pack {} on ", std::process::id()).into_bytes();
+        contents.extend_from_slice(&host);
+        contents.push(b'\n');
+        for name in &transaction.pack_names {
+            self.write_pack_lockfile(&directory, name, &contents)?;
+        }
+        Ok(())
+    }
+
+    fn write_pack_lockfile(&self, directory: &Path, name: &[u8], contents: &[u8]) -> Result<()> {
+        let file_name = [&b"pack-"[..], name, b".keep"].concat();
+        let path = directory.join(OsString::from_vec(file_name));
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true).mode(0o600);
+        let mut file = create_temporary(&path, || options.open(&path))
+            .map_err(|error| Error::io("unable to create", &path, &error))?;
+        let written = file
+            .write_all(contents)
+            .map_err(|error| Error::io("unable to write", &path, &error));
+        drop(file);
+        if let Err(error) = written {
+            let _ = finish_temporary(&path, || fs::remove_file(&path));
+            return Err(error);
+        }
+        self.pack_lockfiles.borrow_mut().push(path);
+        Ok(())
+    }
+
     fn place_transaction(&self, transaction: &Transaction) -> Result<()> {
         let (objects, _) = self.directory();
         let placed = migrate(transaction.placement, &transaction.path, objects, false)
@@ -290,6 +333,33 @@ impl Odb {
 
     pub(crate) fn transaction_directory(&self) -> Option<(PathBuf, PathBuf)> {
         self.transaction.borrow().as_ref().map(|transaction| (transaction.path.clone(), transaction.shown.clone()))
+    }
+
+    /// Records a pack index-pack wrote into the transaction so its migration is protected by a
+    /// `.keep` lockfile.
+    pub(crate) fn note_transaction_pack(&self, name: &[u8]) {
+        if let Some(transaction) = self.transaction.borrow_mut().as_mut() {
+            transaction.pack_names.push(name.to_vec());
+        }
+    }
+
+    /// Deletes the `.keep` lockfiles written when a transaction committed its packs.
+    pub(crate) fn finalize_transaction(&self) {
+        let lockfiles: Vec<PathBuf> = std::mem::take(&mut *self.pack_lockfiles.borrow_mut());
+        for path in lockfiles {
+            let removed = finish_temporary(&path, || match fs::remove_file(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            });
+            if let Err(error) = removed {
+                self.notices().warning(message([
+                    &"failed to unlink '" as _,
+                    &path.as_path() as _,
+                    &"': " as _,
+                    &errno_text(&error) as _,
+                ]));
+            }
+        }
     }
 
     pub(crate) fn stage_mapping(&self, native: Oid, compat: Oid, how: Publishing) -> bool {
@@ -888,5 +958,97 @@ mod tests {
         writer.abort_transaction();
         assert!(temporary_directories(&fixture).is_empty());
         assert!(!loose_path(&fixture, oid).exists());
+    }
+
+    #[test]
+    fn committing_received_packs_writes_a_keep_lockfile_until_finalized() {
+        let fixture = Fixture::new("transaction-pack-keep", HashKind::Sha1);
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        let name = "0123456789abcdef0123456789abcdef01234567";
+        writer.begin_transaction().unwrap();
+        odb.note_transaction_pack(name.as_bytes());
+        writer.commit_transaction().unwrap();
+        let keep = fixture.objects().join("pack").join(format!("pack-{name}.keep"));
+        let host = crate::system::hostname();
+        let host = if host.is_empty() { &b"localhost"[..] } else { &host };
+        let mut expected = format!("receive-pack {} on ", std::process::id()).into_bytes();
+        expected.extend_from_slice(host);
+        expected.push(b'\n');
+        assert_eq!(fs::read(&keep).unwrap(), expected);
+        assert!(temporary_directories(&fixture).is_empty());
+        odb.finalize_transaction();
+        assert!(!keep.exists());
+    }
+
+    #[test]
+    fn a_failed_migration_removes_the_lockfile_it_wrote_on_finalize() {
+        let fixture = Fixture::new("transaction-pack-keep-migrate-fails", HashKind::Sha1);
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        let name = "0123456789abcdef0123456789abcdef01234567";
+        writer.begin_transaction().unwrap();
+        let (directory, _) = odb.transaction_directory().unwrap();
+        fs::write(directory.join("pack").join(format!("pack-{name}.pack")), b"incoming").unwrap();
+        let target = fixture.objects().join("pack").join(format!("pack-{name}.pack"));
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"other").unwrap();
+        odb.note_transaction_pack(name.as_bytes());
+        odb.notices().take();
+        assert!(writer.commit_transaction().is_err());
+        let keep = fixture.objects().join("pack").join(format!("pack-{name}.keep"));
+        assert!(keep.exists(), "the lockfile is written before the pack is migrated");
+        odb.finalize_transaction();
+        assert!(!keep.exists(), "finalize removes a lockfile left by a failed migration");
+        assert_eq!(fs::read(&target).unwrap(), b"other");
+    }
+
+    #[test]
+    fn a_received_pack_keeps_an_existing_lockfile_and_does_not_migrate() {
+        let fixture = Fixture::new("transaction-pack-keep-exists", HashKind::Sha1);
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        let name = "0123456789abcdef0123456789abcdef01234567";
+        writer.begin_transaction().unwrap();
+        let (directory, _) = odb.transaction_directory().unwrap();
+        fs::write(directory.join("pack").join(format!("pack-{name}.pack")), b"incoming").unwrap();
+        let keep = fixture.objects().join("pack").join(format!("pack-{name}.keep"));
+        fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        fs::write(&keep, b"baz\n").unwrap();
+        odb.note_transaction_pack(name.as_bytes());
+        odb.notices().take();
+        let error = writer.commit_transaction().unwrap_err();
+        assert_eq!(error, Error::fatal("failed to commit object transaction"));
+        assert!(notice_mentions(&odb.notices().take(), b"unable to create"));
+        assert_eq!(fs::read(&keep).unwrap(), b"baz\n", "the other process keeps its lockfile");
+        assert!(
+            !fixture.objects().join("pack").join(format!("pack-{name}.pack")).exists(),
+            "the pack is not migrated when its lockfile cannot be created"
+        );
+        assert!(temporary_directories(&fixture).is_empty());
+        odb.finalize_transaction();
+        assert_eq!(fs::read(&keep).unwrap(), b"baz\n");
+    }
+
+    #[test]
+    fn a_refused_lockfile_makes_finalize_remove_the_lockfiles_written_before_it() {
+        let fixture = Fixture::new("transaction-pack-keep-later", HashKind::Sha1);
+        let odb = fixture.odb();
+        let writer = writer(&fixture, &odb);
+        let first = "1111111111111111111111111111111111111111";
+        let second = "2222222222222222222222222222222222222222";
+        writer.begin_transaction().unwrap();
+        let keep_first = fixture.objects().join("pack").join(format!("pack-{first}.keep"));
+        let keep_second = fixture.objects().join("pack").join(format!("pack-{second}.keep"));
+        fs::create_dir_all(keep_second.parent().unwrap()).unwrap();
+        fs::write(&keep_second, b"baz\n").unwrap();
+        odb.note_transaction_pack(first.as_bytes());
+        odb.note_transaction_pack(second.as_bytes());
+        odb.notices().take();
+        assert!(writer.commit_transaction().is_err());
+        assert!(keep_first.exists(), "the first lockfile is written before the second is refused");
+        odb.finalize_transaction();
+        assert!(!keep_first.exists());
+        assert_eq!(fs::read(&keep_second).unwrap(), b"baz\n");
     }
 }
