@@ -1120,6 +1120,7 @@ pub fn exchange_refs(
         }
     }
     let config: &Config = &repository.config;
+    crate::pktline::sideband::apply_url_config(config, destination);
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
     let mut effective_args = args.clone();

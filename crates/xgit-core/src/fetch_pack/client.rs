@@ -449,6 +449,7 @@ pub struct Client<'a> {
     pub config: &'a Config,
     pub repository: &'a Repository,
     pub directory: &'a Path,
+    pub url: &'a [u8],
     pub refs: &'a Refs,
     pub odb: &'a Odb,
     pub err: &'a mut dyn Write,
@@ -524,6 +525,7 @@ impl<'a> Client<'a> {
         config: &'a Config,
         repository: &'a Repository,
         directory: &'a Path,
+        url: &'a [u8],
         refs: &'a Refs,
         odb: &'a Odb,
         err: &'a mut dyn Write,
@@ -538,6 +540,7 @@ impl<'a> Client<'a> {
             config,
             repository,
             directory,
+            url,
             refs,
             odb,
             err,
@@ -1598,6 +1601,7 @@ impl Client<'_> {
             directory,
             args,
             odb,
+            url: self.url,
             err: &mut *self.err,
         };
         receive::receive_pack(&mut intake, reader, use_sideband, shallow_path.as_deref(), lockfiles, uri_mode)
@@ -1613,7 +1617,12 @@ impl Client<'_> {
         self.sideband_all = self.caps.supports_feature(b"fetch", b"sideband-all")
             && self.environment.flag("GIT_TEST_SIDEBAND_ALL", true)?;
         if self.sideband_all {
-            reader.use_sideband = true;
+            let display = crate::pktline::sideband::SidebandDisplay::new(
+                self.config,
+                self.environment,
+                Some(self.url),
+            )?;
+            reader.enter_sideband(display);
         }
         let mut packfile_uris: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         self.allow_unadvertised |= ALLOW_REACHABLE_SHA1;

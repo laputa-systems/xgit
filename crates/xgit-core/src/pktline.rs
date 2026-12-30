@@ -8,6 +8,8 @@ use std::io::{self, Read, Write};
 use crate::error::{errno_text, message};
 use crate::trace;
 
+pub(crate) mod sideband;
+
 /// The longest packet, including its length.
 pub const MAX_PACKET: usize = 65520;
 /// The most data one packet holds.
@@ -217,7 +219,9 @@ pub struct Reader<R: Read> {
     /// Whether an `ERR` packet ends the command with its message.
     pub die_on_err: bool,
     /// Whether every packet's first byte is a sideband designator.
-    pub use_sideband: bool,
+    use_sideband: bool,
+    sideband_display: Option<sideband::SidebandDisplay>,
+    sideband_scratch: Vec<u8>,
     /// Whether packet traces hide the path of a packfile URI.
     pub redact_uri_path: bool,
 }
@@ -230,8 +234,25 @@ impl<R: Read> Reader<R> {
             hash,
             die_on_err: false,
             use_sideband: false,
+            sideband_display: None,
+            sideband_scratch: Vec::new(),
             redact_uri_path: false,
         }
+    }
+
+    /// Treats each packet's first byte as a sideband designator and displays band 2 through
+    /// `display`. Upstream `PACKET_READ_USE_SIDEBAND`.
+    pub(crate) fn enter_sideband(&mut self, display: sideband::SidebandDisplay) {
+        self.use_sideband = true;
+        self.sideband_display = Some(display);
+    }
+
+    fn finish_sideband(&mut self) -> Result<(), crate::Error> {
+        let (Some(display), true) = (self.sideband_display.as_ref(), self.use_sideband) else {
+            return Ok(());
+        };
+        let mut stderr = std::io::stderr().lock();
+        display.finish(&mut self.sideband_scratch, &mut stderr)
     }
 
     fn read_raw(&mut self) -> Result<ReadStatus, crate::Error> {
@@ -246,10 +267,17 @@ impl<R: Read> Reader<R> {
                         match band {
                             1 => data = data[1..].to_vec(),
                             2 => {
-                                let _ = std::io::Write::write_all(
-                                    &mut std::io::stderr().lock(),
+                                let Some(display) = self.sideband_display.as_ref() else {
+                                    return Err(crate::Error::fatal(
+                                        "sideband display is not configured",
+                                    ));
+                                };
+                                let mut stderr = std::io::stderr().lock();
+                                display.show_band2(
                                     &data[1..],
-                                );
+                                    &mut self.sideband_scratch,
+                                    &mut stderr,
+                                )?;
                                 continue;
                             }
                             3 => {
@@ -275,10 +303,22 @@ impl<R: Read> Reader<R> {
                     }
                     return Ok(ReadStatus::Normal(data));
                 }
-                Ok(Packet::Flush) => return Ok(ReadStatus::Flush),
-                Ok(Packet::Delim) => return Ok(ReadStatus::Delim),
-                Ok(Packet::ResponseEnd) => return Ok(ReadStatus::ResponseEnd),
-                Err(ReadError::Closed) => return Ok(ReadStatus::Eof),
+                Ok(Packet::Flush) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::Flush);
+                }
+                Ok(Packet::Delim) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::Delim);
+                }
+                Ok(Packet::ResponseEnd) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::ResponseEnd);
+                }
+                Err(ReadError::Closed) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::Eof);
+                }
                 Err(error) => return Err(crate::Error::fatal(error.message())),
             }
         }
