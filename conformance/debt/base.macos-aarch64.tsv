@@ -35,7 +35,6 @@ t3510-cherry-pick-sequence	58-59
 t4025-hunk-header	2
 t4030-diff-textconv	9
 t4054-diff-bogus-tree	14
-t4059-diff-submodule-not-initialized	4-5,8
 t4064-diff-oidfind	4,9
 t4202-log	129-136
 t4204-patch-id	5
