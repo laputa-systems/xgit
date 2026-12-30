@@ -2089,6 +2089,25 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
     }
 }
 
+/// Splits revision input from standard input into lines without the trailing newline or CR.
+pub fn stdin_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let end = bytes[start..].iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |at| start + at);
+        let mut line = &bytes[start..end];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        lines.push(line.to_vec());
+        if end == bytes.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    lines
+}
+
 fn setting_string(config: &Config, key: &str, spelling: &str) -> Result<Option<Vec<u8>>> {
     let Some(entry) = config.get(key) else { return Ok(None) };
     if let Some(value) = &entry.value {

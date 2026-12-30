@@ -84,7 +84,6 @@ t5700-protocol-v1	5,9-10,17
 t5810-proto-disable-local	53
 t6000-rev-list-misc	10,24
 t6001-rev-list-graft	14
-t6017-rev-list-stdin	19,21,23,25,27,29,31
 t6019-rev-list-ancestry-path	4,6,8
 t6030-bisect-porcelain	70-71
 t6050-replace	35-37
