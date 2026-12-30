@@ -82,7 +82,6 @@ t5618-alternate-refs	6,9
 t5619-clone-local-ambiguous-transport	2
 t5700-protocol-v1	5,9-10,17
 t5810-proto-disable-local	53
-t5900-repo-selection	1-8
 t6000-rev-list-misc	10,24
 t6001-rev-list-graft	14
 t6017-rev-list-stdin	19,21,23,25,27,29,31
