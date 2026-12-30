@@ -58,6 +58,18 @@ fn parent_of(pair: &FilePair, combined_all_paths: bool) -> CombinedParent {
     }
 }
 
+/// Whether a diffcore pass forces the generic per-parent scan of a combined diff.
+///
+/// Upstream `diff_tree_combined`'s `need_generic_pathscan`: when false, the multitree paths are
+/// intersected first and filtered with [`objfind_paths`].
+pub fn needs_generic_pathscan(options: &Options) -> bool {
+    options.skip_stat_unmatch
+        || options.break_opt != -1
+        || options.detect_rename != 0
+        || options.pickaxe.is_some()
+        || options.filter.is_some()
+}
+
 /// Upstream `intersect_paths`: keeps the paths every parent touched so far.
 pub fn intersect_paths(
     paths: &mut Vec<CombinedPath>,
