@@ -21,6 +21,14 @@ use xgit_core::{Error, Result};
 use crate::context::Context;
 use crate::options::{self, Event, Opt, Rules, Syntax};
 
+struct FlushNotices(Notices);
+
+impl Drop for FlushNotices {
+    fn drop(&mut self) {
+        let _ = self.0.write_to(&mut io::stderr().lock());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Id {
     Group,
@@ -555,6 +563,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     };
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
+    let _flush_notices = FlushNotices(odb.notices().clone());
     let index_path = Index::path(&repository, &context.environment, &directory);
     let prefix_os = OsStr::from_bytes(&prefix_bytes);
     let policy = WritePolicy::load(&repository, &context.environment, prefix_os, &Notices::default())?;
@@ -598,7 +607,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Err(error)
         }
     };
-    let _ = odb.notices().write_to(&mut io::stderr().lock());
     result
 }
 
