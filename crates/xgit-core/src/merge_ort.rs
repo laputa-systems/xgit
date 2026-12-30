@@ -197,6 +197,14 @@ pub enum MessageKind {
     RenameRename,
     RenameCollides,
     RenameDelete,
+    InfoSubmoduleFastForwarding,
+    ConflictSubmoduleFailedToMerge,
+    ConflictSubmoduleFailedToMergeButPossibleResolution,
+    ConflictSubmoduleNotInitialized,
+    ConflictSubmoduleHistoryNotAvailable,
+    ConflictSubmoduleMayHaveRewinds,
+    ConflictSubmoduleNullMergeBase,
+    ErrorSubmoduleCorrupt,
     ErrorThreeWayContentMergeFailed,
 }
 
@@ -221,6 +229,20 @@ impl MessageKind {
             Self::RenameRename => "CONFLICT (rename/rename)",
             Self::RenameCollides => "CONFLICT (rename involved in collision)",
             Self::RenameDelete => "CONFLICT (rename/delete)",
+            Self::InfoSubmoduleFastForwarding => "Fast forwarding submodule",
+            Self::ConflictSubmoduleFailedToMerge => "CONFLICT (submodule)",
+            Self::ConflictSubmoduleFailedToMergeButPossibleResolution => {
+                "CONFLICT (submodule with possible resolution)"
+            }
+            Self::ConflictSubmoduleNotInitialized => "CONFLICT (submodule not initialized)",
+            Self::ConflictSubmoduleHistoryNotAvailable => {
+                "CONFLICT (submodule history not available)"
+            }
+            Self::ConflictSubmoduleMayHaveRewinds => {
+                "CONFLICT (submodule may have rewinds)"
+            }
+            Self::ConflictSubmoduleNullMergeBase => "CONFLICT (submodule lacks merge base)",
+            Self::ErrorSubmoduleCorrupt => "ERROR (submodule corrupt)",
             Self::ErrorThreeWayContentMergeFailed => {
                 "ERROR (three-way content merge failed)"
             }
@@ -235,12 +257,13 @@ impl MessageKind {
                 | Self::PathUpdatedDueToDirectoryRename
                 | Self::DirectoryRenameSkipped
                 | Self::DirectoryRenameSuggested
+                | Self::InfoSubmoduleFastForwarding
         )
     }
 
     /// Upstream `ERROR_*` types: shown instead of regular conflicts when a merge fails.
     pub fn is_error(self) -> bool {
-        matches!(self, Self::ErrorThreeWayContentMergeFailed)
+        matches!(self, Self::ErrorSubmoduleCorrupt | Self::ErrorThreeWayContentMergeFailed)
     }
 }
 
@@ -251,6 +274,23 @@ pub struct Message {
     pub text: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmoduleConflictFlag {
+    FailedToMerge,
+    FailedToMergeButPossibleResolution,
+    NotInitialized,
+    HistoryNotAvailable,
+    MayHaveRewinds,
+    NullMergeBase,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SubmoduleConflictInfo {
+    pub path: Vec<u8>,
+    pub flag: SubmoduleConflictFlag,
+    pub abbrev: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct MergeOutput {
     pub clean: bool,
@@ -259,6 +299,7 @@ pub struct MergeOutput {
     pub tree: Option<Oid>,
     pub conflicted_files: Vec<ConflictFile>,
     pub messages: Vec<Message>,
+    pub(crate) conflicted_submodules: Vec<SubmoduleConflictInfo>,
 }
 
 /// Upstream `record_conflicted_index_entries`: records the conflicted paths' stages.
@@ -537,6 +578,7 @@ pub fn merge_nonrecursive_depth(
         tree: outcome.tree,
         conflicted_files: outcome.conflicted_files,
         messages: outcome.messages,
+        conflicted_submodules: outcome.conflicted_submodules,
     })
 }
 
@@ -656,6 +698,46 @@ pub fn display_messages(output: &MergeOutput, detailed: bool, out: &mut Vec<u8>)
             out.push(b'\n');
         }
     }
+}
+
+/// Upstream `print_submodule_conflict_suggestion`: the advice text for conflicted submodules.
+pub(crate) fn submodule_conflict_advice(output: &MergeOutput) -> Option<Vec<u8>> {
+    if output.failed || output.conflicted_submodules.is_empty() {
+        return None;
+    }
+    let mut subs = Vec::new();
+    for (at, item) in output.conflicted_submodules.iter().enumerate() {
+        if at > 0 {
+            subs.push(b' ');
+        }
+        subs.extend_from_slice(&item.path);
+    }
+    let mut steps = Vec::new();
+    for item in &output.conflicted_submodules {
+        if matches!(
+            item.flag,
+            SubmoduleConflictFlag::NotInitialized | SubmoduleConflictFlag::HistoryNotAvailable
+        ) {
+            continue;
+        }
+        steps.extend_from_slice(b" - go to submodule (");
+        steps.extend_from_slice(&item.path);
+        steps.extend_from_slice(b"), and either merge commit ");
+        if let Some(abbrev) = &item.abbrev {
+            steps.extend_from_slice(abbrev);
+        }
+        steps.extend_from_slice(
+            b"\n   or update to an existing commit which has merged those changes\n",
+        );
+    }
+    let mut text = b"Recursive merging with submodules currently only supports trivial cases.\nPlease manually handle the merging of each conflicted submodule.\nThis can be accomplished with the following steps:\n".to_vec();
+    text.extend_from_slice(&steps);
+    text.extend_from_slice(b" - come back to superproject and run:\n\n      git add ");
+    text.extend_from_slice(&subs);
+    text.extend_from_slice(
+        b"\n\n   to record the above merge or update\n - resolve any other conflicts in the superproject\n - commit the resulting index in superproject\n",
+    );
+    Some(text)
 }
 
 /// Resolves a tree-ish argument for `--merge-base` mode.

@@ -369,6 +369,14 @@ fn display_merge_messages(session: &mut Session<'_, '_>, output: &merge_ort::Mer
     if !display.is_empty() {
         session.write_out(&display)?;
     }
+    if let Some(text) = merge_ort::submodule_conflict_advice(output) {
+        let advice = crate::advice::Advice::load(session.environment, &session.repository.config)?;
+        advice.give(
+            crate::advice::Topic::SubmoduleMergeConflict,
+            &text,
+            session.odb.notices(),
+        );
+    }
     Ok(())
 }
 
