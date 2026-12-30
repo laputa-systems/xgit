@@ -62,7 +62,7 @@ switch	C	required	checkout	-	14
 checkout	C	required	read-tree,diff-index,branch,merge-file	checkout,crates/xgit-core/src/entry.rs,conformance/commands.tsv	56	
 clean	C	required	ls-files	clean	14	
 worktree	C	required	checkout,update-ref	worktree,cow,crates/xgit-core/src/branch/worktree.rs,crates/xgit-core/src/branch.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/unpack_trees.rs,crates/xgit-core/src/convert.rs,crates/xgit-core/src/system.rs,crates/xgit-core/src/receive_pack/update_worktree.rs,crates/xgit-cli/src/commands/read_tree.rs,crates/xgit-cli/src/commands/merge_recursive.rs,crates/xgit-cli/tests/cow.rs,conformance/commands.tsv,conformance/modules.tsv,LICENSES/git-build.txt,sources.lock.json,crates/xgit-core/src/reset.rs,crates/xgit-core/src/reset/worktree.rs	35	
-log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs,crates/xgit-core/src/diff/patch.rs	36	
+log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs,crates/xgit-core/src/diff/patch.rs,crates/xgit-core/src/revwalk/simplify.rs,conformance/commands.tsv	36	
 show	D	required	log	-	43	
 whatchanged	D	required	log	crates/xgit-cli/src/commands/log.rs,conformance/commands.tsv	0	removed in Git 3.0; keep the profile difference
 shortlog	D	required	log	shortlog,crates/xgit-core/src/format_patch.rs,conformance/commands.tsv	1	
@@ -104,7 +104,7 @@ http-backend	F	required	upload-pack,receive-pack	http-backend	2
 update-server-info	F	required	for-each-ref	server-info	1	
 upload-archive	F	required	archive	upload-archive	0	
 upload-archive--writer	F	required	upload-archive	-	0	
-archive	F	required	ls-tree,rev-parse	archive,Cargo.lock,Cargo.toml,LICENSES/rawzip.txt,conformance/commands.tsv,crates/xgit-cli/tests/workflow.rs,crates/xgit-core/Cargo.toml,sources.lock.json	42	zip via rawzip
+archive	F	required	ls-tree,rev-parse	archive,Cargo.lock,Cargo.toml,LICENSES/rawzip.txt,conformance/commands.tsv,crates/xgit-cli/tests/workflow.rs,crates/xgit-core/Cargo.toml,sources.lock.json,crates/xgit-core/src/archive/run_local.rs	42	zip via rawzip
 bundle	F	required	index-pack,pack-objects	bundle	6	
 shell	F	required	upload-pack,receive-pack	shell	0	
 index-pack	A	required	cat-file	pack,index-pack	0	

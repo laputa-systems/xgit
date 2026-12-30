@@ -1329,6 +1329,7 @@ impl Transport {
             Some(program) => program.to_vec(),
             None => remote.uploadpack.clone().unwrap_or_else(|| b"git-upload-pack".to_vec()),
         };
+        let program = crate::fetch_pack::local_upload_program(&program, &url)?;
         if let Some(name) = helper_for_url(&url, remote.foreign_vcs.as_deref()) {
             if name.as_slice() == b"ext"
                 && let Some((_, command)) = helper_scheme(&url)
