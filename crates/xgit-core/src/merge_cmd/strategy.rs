@@ -141,13 +141,15 @@ pub(crate) fn index_changes(session: &Session<'_, '_>, tree: &Oid) -> Result<Vec
     crate::diff_lib::index_changes_from_tree(session.odb, &index, tree, false)
 }
 
-fn print_local_changes(session: &mut Session<'_, '_>, paths: &[Vec<u8>]) -> Result<()> {
-    let mut text = b"error: Your local changes to the following files would be overwritten by merge:\n".to_vec();
-    for path in paths {
-        text.extend_from_slice(b"  ");
+pub(crate) fn print_local_changes(session: &mut Session<'_, '_>, paths: &[Vec<u8>]) -> Result<()> {
+    let mut text = b"error: Your local changes to the following files would be overwritten by merge:\n  ".to_vec();
+    for (index, path) in paths.iter().enumerate() {
+        if index > 0 {
+            text.push(b' ');
+        }
         text.extend_from_slice(path);
-        text.push(b'\n');
     }
+    text.push(b'\n');
     session.write_err(&text)
 }
 
