@@ -800,7 +800,7 @@ t7500-commit-template-squash-signoff	1-57
 t7501-commit-basic-functionality	1-77
 t7502-commit-porcelain	1-52,54-81
 t7503-pre-commit-and-pre-merge-commit-hooks	1-22
-t7504-commit-msg-hook	1-28
+t7504-commit-msg-hook	1-28,30
 t7505-prepare-commit-msg-hook	1-15,17-23
 t7506-status-submodule	1-40
 t7507-commit-verbose	1-45
