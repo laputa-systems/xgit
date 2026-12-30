@@ -2035,7 +2035,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let has_haves = pending
             .iter()
             .any(|oid| revision.flags_of(oid) & UNINTERESTING != 0);
-        let bitmap = xgit_core::bitmap::open_bitmap(&odb, &repository)?;
+        // Upstream tries the bitmap once each for `--count`, `--disk-usage`, and the
+        // traversal, so a broken bitmap reports its diagnostics once per attempted walk.
+        let attempts = 1 + usize::from(options.count) + usize::from(options.show_disk_usage);
+        let mut bitmap = None;
+        for _ in 0..attempts {
+            bitmap = xgit_core::bitmap::open_bitmap(&odb, &repository)?;
+            if bitmap.is_some() {
+                break;
+            }
+        }
         if bitmap.is_none() {
             let _ = odb.notices().write_to(&mut io::stderr().lock());
             options.bitmap_traversal = false;
