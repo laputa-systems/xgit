@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 use crate::environment::Environment;
 use crate::error::message;
+use crate::lockfile::{Lock, LockOptions};
 use crate::odb::{Commit, Odb};
 use crate::oid::{HashKind, Oid};
+use crate::permissions::Sharing;
 use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::{Error, Result};
@@ -127,6 +129,42 @@ fn parse_ends(text: &[u8], hash: HashKind) -> Result<BTreeSet<Oid>> {
             id.ok_or_else(|| Error::Fatal(message([&"bad shallow line: " as _, &line as _])))
         })
         .collect()
+}
+
+/// Keeps only shallow boundaries whose object is still in the object database.
+///
+/// Upstream `prune_shallow(PRUNE_QUICK)`; removes the shallow file when none is left.
+pub(crate) fn prune_shallow_quick(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+) -> Result<()> {
+    let Some(path) = shallow_path(repository, environment, directory) else { return Ok(()) };
+    let (is_shallow, ends) =
+        repository_shallows(repository, environment, directory, repository.format.hash)?;
+    if !is_shallow {
+        return Ok(());
+    }
+    let mut kept = Vec::new();
+    for oid in &ends {
+        if odb.info(oid).map_err(Error::from)?.is_some() {
+            kept.push(*oid);
+        }
+    }
+    let sharing = Sharing::from_config(&repository.config)?;
+    let mut lock = Lock::acquire(&path, LockOptions { sharing, ..LockOptions::default() })?;
+    if kept.is_empty() {
+        let _ = fs::remove_file(&path);
+        drop(lock);
+        return Ok(());
+    }
+    for oid in kept {
+        lock.write_all(format!("{oid}\n").as_bytes())
+            .map_err(|error| Error::io("unable to write", &path, &error))?;
+    }
+    lock.commit().map_err(|error| Error::io("unable to write", &path, &error))?;
+    Ok(())
 }
 
 /// The shallow points a peer advertised or sent, split into the ones this repository
