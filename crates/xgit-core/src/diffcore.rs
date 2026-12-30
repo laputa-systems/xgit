@@ -9,6 +9,7 @@ mod rename;
 
 pub(crate) use rename::diff_unmodified_pair;
 
+use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::diff::patch::{GITLINK, S_IFMT};
@@ -16,6 +17,7 @@ use crate::diff::{
     FilePair, FileSpec, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
     STATUS_RENAMED, STATUS_TYPE_CHANGED, STATUS_UNKNOWN, STATUS_UNMERGED,
 };
+use crate::merge_dir_rename::DirRenameMap;
 use crate::odb::Odb;
 use crate::oid::Oid;
 use crate::{Error, Result};
@@ -258,8 +260,31 @@ const PREFETCH_OUTPUT_FORMATS: u32 = crate::diff::DIFF_FORMAT_DIFFSTAT
     | crate::diff::DIFF_FORMAT_SHORTSTAT
     | crate::diff::DIFF_FORMAT_DIRSTAT;
 
+/// Why a deleted path is wanted in rename detection. Upstream `enum relevance`.
+pub(crate) const RELEVANT_NO_MORE: u8 = 0;
+pub(crate) const RELEVANT_CONTENT: u8 = 1;
+pub(crate) const RELEVANT_LOCATION: u8 = 2;
+
+/// The merge-ort rename detection inputs and outputs that live beside the diff. Upstream
+/// `diffcore_rename_extended`'s `relevant_sources`, `dirs_removed` and `dir_rename_count`.
+pub(crate) struct RenameContext<'a> {
+    pub(crate) relevant_sources: &'a mut BTreeMap<Vec<u8>, u8>,
+    pub(crate) dirs_removed: &'a mut BTreeMap<Vec<u8>, u8>,
+    pub(crate) dir_rename_count: &'a mut DirRenameMap,
+}
+
 /// The diffcore passes that run for every diff, in upstream `diffcore_std` order.
 pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
+    standard_with(options, pairs, odb, None)
+}
+
+/// The same passes with merge-ort's directory rename state carried through rename detection.
+pub(crate) fn standard_with(
+    options: &mut Options,
+    pairs: &mut Vec<FilePair>,
+    odb: &Odb,
+    context: Option<&mut RenameContext<'_>>,
+) -> Result<()> {
     if odb.has_promisor_remote()
         && (options.output_format & PREFETCH_OUTPUT_FORMATS != 0
             || options.pickaxe.is_some()
@@ -274,7 +299,7 @@ pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> 
         break_pairs::diffcore_break(options, pairs, odb)?;
     }
     if options.detect_rename != 0 {
-        rename::detect(options, pairs, odb)?;
+        rename::detect_with(options, pairs, odb, context)?;
     }
     if options.break_opt != -1 {
         let taken = std::mem::take(pairs);
