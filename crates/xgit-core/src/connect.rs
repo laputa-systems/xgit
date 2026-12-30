@@ -471,14 +471,41 @@ pub(crate) fn spawn_ext(environment: &Environment, arguments: Vec<Vec<u8>>) -> R
     start_child(environment, arguments, false, "remote-ext")
 }
 
+/// A port suffix that C `strtol` accepts as a whole number below 65536.
+fn port_number(text: &[u8]) -> Option<u16> {
+    let mut index = 0;
+    while text.get(index).is_some_and(|&byte| crate::ctype::is_space(byte)) {
+        index += 1;
+    }
+    let negative = match text.get(index) {
+        Some(b'-') => {
+            index += 1;
+            true
+        }
+        Some(b'+') => {
+            index += 1;
+            false
+        }
+        _ => false,
+    };
+    let digits = &text[index..];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut value = 0i64;
+    for &digit in digits {
+        value = value.checked_mul(10)?.checked_add(i64::from(digit - b'0'))?;
+    }
+    if negative {
+        value = -value;
+    }
+    u16::try_from(value).ok()
+}
+
 fn split_port(host: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     if let Some(colon) = host.iter().position(|&byte| byte == b':') {
         let after = &host[colon + 1..];
-        if !after.is_empty()
-            && after.len() <= 5
-            && after.iter().all(u8::is_ascii_digit)
-            && after.iter().fold(0u32, |port, &digit| port * 10 + u32::from(digit - b'0')) < 65536
-        {
+        if !after.is_empty() && port_number(after).is_some() {
             return (host[..colon].to_vec(), Some(after.to_vec()));
         }
         if after.is_empty() {
@@ -499,7 +526,7 @@ fn strip_brackets(host: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
         let rest = &host[close + 1..];
         if rest.first() == Some(&b':') {
             let port = &rest[1..];
-            if !port.is_empty() && port.iter().all(u8::is_ascii_digit) {
+            if !port.is_empty() && port_number(port).is_some() {
                 return (inner, Some(port.to_vec()));
             }
         }
@@ -683,6 +710,79 @@ fn spawn_ssh(
     start_child(&clean, arguments, use_shell, "transport/ssh")
 }
 
+/// The `core.gitproxy` command for `host`, if one is configured. Upstream `git_use_proxy`
+/// and `git_proxy_command_options`.
+fn git_use_proxy(environment: &Environment, config: &Config, host: &[u8]) -> Result<Option<Vec<u8>>> {
+    if let Some(value) = environment.get("GIT_PROXY_COMMAND") {
+        let value = value.as_bytes();
+        return Ok((!value.is_empty()).then(|| value.to_vec()));
+    }
+    for entry in config.get_all("core.gitproxy") {
+        let value = entry.string()?;
+        let matchlen = match value.windows(5).position(|window| window == b" for ") {
+            None => Some(value.len()),
+            Some(for_pos) => {
+                let suffix = &value[for_pos + 5..];
+                if host.len() >= suffix.len()
+                    && host.ends_with(suffix)
+                    && (host.len() == suffix.len() || host[host.len() - suffix.len() - 1] == b'.')
+                {
+                    Some(for_pos)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(matchlen) = matchlen {
+            let selected = if matchlen == 4 && &value[..matchlen] == b"none" {
+                b"" as &[u8]
+            } else {
+                &value[..matchlen]
+            };
+            return Ok((!selected.is_empty()).then(|| selected.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+fn spawn_git_proxy(environment: &Environment, command: &[u8], host: &[u8]) -> Result<Tunnel> {
+    let (host, port) = strip_brackets(host);
+    let port = port.unwrap_or_else(|| b"9418".to_vec());
+    if looks_like_option(&host) {
+        return Err(Error::fatal(message([
+            &"strange hostname '" as _,
+            &host as _,
+            &"' blocked" as _,
+        ])));
+    }
+    if looks_like_option(&port) {
+        return Err(Error::fatal(message([
+            &"strange port '" as _,
+            &port as _,
+            &"' blocked" as _,
+        ])));
+    }
+    let arguments = vec![
+        OsString::from_vec(command.to_vec()),
+        OsString::from_vec(host),
+        OsString::from_vec(port),
+    ];
+    let mut child = ChildProcess::new(environment, arguments);
+    child.shell = false;
+    child.stdin = Stream::Pipe;
+    child.stdout = Stream::Pipe;
+    child.stderr = Stream::Inherit;
+    child.class = Some("transport/git");
+    let notices = Notices::default();
+    match child.start(&notices) {
+        Ok(running) => Ok(Tunnel::from_child(running)),
+        Err(_) => {
+            let _ = notices.write_to(&mut io::stderr().lock());
+            Err(Error::fatal(message([&"cannot start proxy " as _, &command as _])))
+        }
+    }
+}
+
 fn spawn_git_daemon(
     environment: &Environment,
     config: &Config,
@@ -692,39 +792,45 @@ fn spawn_git_daemon(
     version: ProtocolVersion,
     flags: u8,
 ) -> Result<Tunnel> {
-    if environment.get("GIT_PROXY_COMMAND").is_some()
-        || config.string("core.gitproxy")?.is_some_and(|value| !value.is_empty())
-    {
-        return Err(Error::unsupported("a proxy for the git:// protocol"));
-    }
     let target_host = environment
         .get("GIT_OVERRIDE_VIRTUAL_HOST")
         .map_or_else(|| host.to_vec(), |host| host.as_bytes().to_vec());
     if target_host.contains(&b'\n') || path.contains(&b'\n') {
         return Err(Error::fatal("newline is forbidden in git:// hosts and repo paths"));
     }
-    let (name, port) = strip_brackets(host);
-    let port = port.unwrap_or_else(|| b"9418".to_vec());
-    let port: u16 = port.iter().fold(0u16, |value, &digit| value * 10 + u16::from(digit - b'0'));
-    let name = String::from_utf8(name).map_err(|_| {
-        Error::fatal(message([&"unable to look up " as _, &host as _]))
-    })?;
-    let address = format!("{name}:{port}");
-    let unable = || Error::fatal(message([&"unable to connect to " as _, &host as _]));
-    let addresses = address.to_socket_addrs().map_err(|_| unable())?;
-    let socket = addresses
-        .filter(|address| {
-            if flags & CONNECT_IPV4 != 0 {
-                address.is_ipv4()
-            } else if flags & CONNECT_IPV6 != 0 {
-                address.is_ipv6()
-            } else {
-                true
-            }
-        })
-        .find_map(|address| TcpStream::connect(address).ok())
-        .ok_or_else(unable)?;
-    let writer = socket.try_clone().map_err(|_| Error::fatal("unable to connect"))?;
+    let mut tunnel = if let Some(command) = git_use_proxy(environment, config, host)? {
+        spawn_git_proxy(environment, &command, host)?
+    } else {
+        let (name, port) = strip_brackets(host);
+        let port = port.unwrap_or_else(|| b"9418".to_vec());
+        let port = port_number(&port).ok_or_else(|| {
+            Error::fatal(message([&"unknown port " as _, &port as _]))
+        })?;
+        let name = String::from_utf8(name).map_err(|_| {
+            Error::fatal(message([&"unable to look up " as _, &host as _]))
+        })?;
+        let address = format!("{name}:{port}");
+        let unable = || Error::fatal(message([&"unable to connect to " as _, &host as _]));
+        let addresses = address.to_socket_addrs().map_err(|_| unable())?;
+        let socket = addresses
+            .filter(|address| {
+                if flags & CONNECT_IPV4 != 0 {
+                    address.is_ipv4()
+                } else if flags & CONNECT_IPV6 != 0 {
+                    address.is_ipv6()
+                } else {
+                    true
+                }
+            })
+            .find_map(|address| TcpStream::connect(address).ok())
+            .ok_or_else(unable)?;
+        let writer = socket.try_clone().map_err(|_| Error::fatal("unable to connect"))?;
+        Tunnel {
+            read: Some(ReadEnd::Socket(socket)),
+            write: Some(WriteEnd::Socket(writer)),
+            child: None,
+        }
+    };
     let mut request = Vec::new();
     request.extend_from_slice(program);
     request.push(b' ');
@@ -738,11 +844,6 @@ fn spawn_git_daemon(
         request.extend_from_slice(format!("version={}", version.number()).as_bytes());
         request.push(0);
     }
-    let mut tunnel = Tunnel {
-        read: Some(ReadEnd::Socket(socket)),
-        write: Some(WriteEnd::Socket(writer)),
-        child: None,
-    };
     if crate::pktline::write(&mut tunnel, &request).is_err() {
         return Err(Error::fatal("the remote end hung up unexpectedly"));
     }
@@ -834,9 +935,71 @@ mod tests {
     #[test]
     fn hosts_lose_only_a_numeric_port() {
         assert_eq!(split_port(b"host:22"), (b"host".to_vec(), Some(b"22".to_vec())));
+        assert_eq!(split_port(b"host:000022"), (b"host".to_vec(), Some(b"000022".to_vec())));
+        assert_eq!(split_port(b"host:"), (b"host".to_vec(), None));
         assert_eq!(split_port(b"host:abc"), (b"host:abc".to_vec(), None));
+        assert_eq!(split_port(b"host:65536"), (b"host:65536".to_vec(), None));
         assert_eq!(strip_brackets(b"[::1]:22"), (b"::1".to_vec(), Some(b"22".to_vec())));
+        assert_eq!(strip_brackets(b"[::1]:65536"), (b"::1".to_vec(), None));
         assert_eq!(strip_brackets(b"user@host"), (b"user@host".to_vec(), None));
+    }
+
+    fn config_with(name: &str, text: &[u8]) -> (PathBuf, Environment, Config) {
+        let (root, environment) = bare_fixture(name);
+        let path = root.join("settings");
+        fs::write(&path, text).unwrap();
+        let config = Config::from_file(&environment, &path, crate::config::Scope::Local).unwrap();
+        (root, environment, config)
+    }
+
+    #[test]
+    fn gitproxy_commands_match_hosts_by_domain_suffix() {
+        let (root, environment, config) = config_with(
+            "proxy-suffix",
+            b"[core]\n\tgitproxy = first for kernel.org\n\tgitproxy = second for example.com\n\tgitproxy = fallback\n",
+        );
+        let select = |host: &[u8]| git_use_proxy(&environment, &config, host).unwrap();
+        assert_eq!(select(b"www.kernel.org"), Some(b"first".to_vec()));
+        assert_eq!(select(b"kernel.org"), Some(b"first".to_vec()));
+        assert_eq!(select(b"sub.example.com"), Some(b"second".to_vec()));
+        assert_eq!(select(b"notkernel.org"), Some(b"fallback".to_vec()));
+        assert_eq!(select(b"example.com:9418"), Some(b"fallback".to_vec()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitproxy_none_and_environment_win_over_later_entries() {
+        let (root, environment, config) = config_with(
+            "proxy-none",
+            b"[core]\n\tgitproxy = none for example.com\n\tgitproxy = fallback\n",
+        );
+        assert_eq!(git_use_proxy(&environment, &config, b"example.com").unwrap(), None);
+        assert_eq!(git_use_proxy(&environment, &config, b"example.net").unwrap(), Some(b"fallback".to_vec()));
+        let mut with_env = environment.clone();
+        with_env.set("GIT_PROXY_COMMAND", "from-env");
+        assert_eq!(git_use_proxy(&with_env, &config, b"example.net").unwrap(), Some(b"from-env".to_vec()));
+        with_env.set("GIT_PROXY_COMMAND", "");
+        assert_eq!(git_use_proxy(&with_env, &config, b"example.net").unwrap(), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_proxy_does_not_start_for_a_dashed_host() {
+        let (root, environment, config) = config_with("proxy-dash-host", b"[core]\n\tgitproxy = ./proxy\n");
+        let error = connect(
+            &environment,
+            &config,
+            b"git://-remote/repo.git",
+            b"git-upload-pack",
+            ProtocolVersion::V2,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            Error::Fatal(message([&"strange hostname '-remote' blocked" as _]))
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn bare_fixture(name: &str) -> (PathBuf, Environment) {
