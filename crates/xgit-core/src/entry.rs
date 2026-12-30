@@ -220,7 +220,7 @@ impl<'a> Checkout<'a> {
                     return Ok(false);
                 }
                 if self.clone {
-                    self.mark_colliding_entries(index, entry);
+                    self.mark_colliding_entries(index, entry, &meta);
                 }
                 if meta.is_dir() {
                     if entry.mode == Mode::GITLINK {
@@ -255,8 +255,10 @@ impl<'a> Checkout<'a> {
 
     /// Marks `entry` and every entry of `index` whose path collides with it. Upstream
     /// `mark_colliding_entries`.
-    fn mark_colliding_entries(&mut self, index: &Index, entry: &Entry) {
+    fn mark_colliding_entries(&mut self, index: &Index, entry: &Entry, meta: &Metadata) {
         let ignore_case = self.repository.config.flag("core.ignorecase").ok().flatten().unwrap_or(false);
+        // Upstream `trust_ino`: pairs on a case-insensitive filesystem are found by inode.
+        let trust_ino = self.worktree.settings().check_stat;
         self.collided.push(entry.path.clone());
         for dup in index.entries() {
             if self.collided.iter().any(|path| path == &dup.path) {
@@ -265,7 +267,7 @@ impl<'a> Checkout<'a> {
             if dup.assume_valid || dup.skip_worktree {
                 continue;
             }
-            if paths_collide(&entry.path, &dup.path, ignore_case) {
+            if trust_ino && self.worktree.stat_matches(dup, meta) || paths_collide(&entry.path, &dup.path, ignore_case) {
                 self.collided.push(dup.path.clone());
             }
         }

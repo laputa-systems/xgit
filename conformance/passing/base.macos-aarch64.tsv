@@ -191,7 +191,7 @@ t2070-restore	1-15
 t2071-restore-patch	1-15
 t2072-restore-pathspec-file	1-12
 t2080-parallel-checkout-basics	1-11
-t2081-parallel-checkout-collisions	1-5
+t2081-parallel-checkout-collisions	1-6
 t2082-parallel-checkout-attributes	1-5
 t2100-update-cache-badpath	1-5
 t2101-update-index-reupdate	1-7
@@ -774,7 +774,7 @@ t7300-clean	1-35,38-51,53-55
 t7301-clean-interactive	1-22
 t7400-submodule-basic	1-68,70-124
 t7401-submodule-summary	1-25
-t7402-submodule-rebase	1-5
+t7402-submodule-rebase	1-6
 t7403-submodule-sync	1-18
 t7406-submodule-update	1-75
 t7407-submodule-foreach	1-23
