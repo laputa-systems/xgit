@@ -805,7 +805,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let notices = Notices::default();
     let mailmap = match (&repository, &odb, &names) {
         (Some(repository), Some(odb), Some(names)) => {
-            Mailmap::load(repository, environment, &directory, odb, names)?
+            let map = Mailmap::load(repository, environment, &directory, odb, names)?;
+            let _ = odb.notices().write_to(&mut std::io::stderr().lock());
+            map
         }
         _ => {
             let mut map = Mailmap::default();
@@ -815,6 +817,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             {
                 map.load_file(&directory, &path, &notices);
             }
+            let _ = notices.write_to(&mut std::io::stderr().lock());
             map
         }
     };
@@ -949,6 +952,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     {
         let mut revision = Revision::new(odb, repository, environment, &directory, refs, &config);
         apply_revision_settings(&mut revision, &state);
+        let inside_work_tree = repository
+            .work_tree
+            .as_deref()
+            .is_some_and(|root| directory.starts_with(root));
+        let inside_git_dir = directory.starts_with(&repository.git_dir);
         let mut flags = 0u32;
         let mut path_arguments: Vec<Vec<u8>> = Vec::new();
         let mut ambiguous: Option<Vec<u8>> = None;
@@ -968,7 +976,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
             if revision.add_revision_arg(&word, flags)? {
                 let checked = word.strip_prefix(b"^").unwrap_or(word.as_slice());
-                if ambiguous.is_none() && check_filename(checked) {
+                if ambiguous.is_none()
+                    && inside_work_tree
+                    && !inside_git_dir
+                    && checked.first() != Some(&b'-')
+                    && check_filename(checked)
+                {
                     ambiguous = Some(word.clone());
                 }
                 continue;
