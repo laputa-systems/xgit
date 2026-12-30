@@ -3,9 +3,7 @@
 # script	failing
 t0002-gitfile	14
 t0003-attributes	53
-t0004-unwritable	5,9
 t0020-crlf	27
-t0050-filesystem	8,13
 t0055-beyond-symlinks	3
 t0210-trace2-normal	14
 t0410-partial-clone	13,34
@@ -19,7 +17,6 @@ t1901-repo-structure	2
 t2081-parallel-checkout-collisions	6
 t2106-update-index-assume-unchanged	2
 t2201-add-update-typechange	6
-t3420-rebase-autostash	48
 t3438-rebase-broken-files	9
 t3500-cherry	5
 t4025-hunk-header	2
@@ -47,7 +44,6 @@ t6430-merge-recursive	12
 t7012-skip-worktree-writing	11
 t7400-submodule-basic	69
 t7402-submodule-rebase	6
-t7504-commit-msg-hook	30
 t7505-prepare-commit-msg-hook	16
 t7810-grep	265
 t8013-blame-ignore-revs	21

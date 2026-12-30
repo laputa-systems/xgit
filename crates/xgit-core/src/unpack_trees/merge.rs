@@ -570,7 +570,7 @@ impl Unpacker<'_> {
                     }
                     stack.push((child, child_path));
                 } else {
-                    if self.is_tracked(&child) {
+                    if self.is_tracked(&child)? {
                         continue;
                     }
                     if self.is_ignored(&child)? {
@@ -583,8 +583,15 @@ impl Unpacker<'_> {
         Ok(false)
     }
 
-    fn is_tracked(&self, path: &[u8]) -> bool {
-        self.src.iter().any(|source| source.entry.path == path)
+    fn is_tracked(&self, path: &[u8]) -> Result<bool> {
+        let ignore_case = self.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        Ok(self.src.iter().any(|source| {
+            if ignore_case {
+                source.entry.path.eq_ignore_ascii_case(path)
+            } else {
+                source.entry.path == path
+            }
+        }))
     }
 
     fn is_ignored(&mut self, path: &[u8]) -> Result<bool> {
