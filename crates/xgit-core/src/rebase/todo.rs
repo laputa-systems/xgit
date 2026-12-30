@@ -1517,8 +1517,6 @@ pub fn rearrange_squash(session: &mut Session<'_, '_>, list: &mut TodoList) -> S
         let Some(commit) = session.odb.commit(&commit_oid).map_err(Error::from).map_err(Failure::Fatal)? else {
             continue;
         };
-        let output_encoding =
-            pretty::output_encoding(&session.repository.config, None).map_err(Failure::Fatal)?;
         let (converted, _) = pretty::logmsg_reencode(
             &session
                 .odb
@@ -1527,7 +1525,7 @@ pub fn rearrange_squash(session: &mut Session<'_, '_>, list: &mut TodoList) -> S
                 .map_err(Failure::Fatal)?
                 .map(|object| object.data)
                 .unwrap_or_default(),
-            Some(&output_encoding),
+            Some(b"UTF-8"),
         );
         let parsed_commit = crate::commit_object::Commit::parse(&converted, session.hash)
             .map_err(Failure::Fatal)?;

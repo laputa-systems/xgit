@@ -34,7 +34,6 @@ t3438-rebase-broken-files	9
 t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
-t3900-i18n-commit	35-38
 t4025-hunk-header	2
 t4030-diff-textconv	9
 t4054-diff-bogus-tree	14
@@ -79,7 +78,6 @@ t7012-skip-worktree-writing	11
 t7201-co	11-12
 t7400-submodule-basic	69
 t7402-submodule-rebase	6
-t7423-submodule-symlinks	4-6
 t7427-submodule-object-storage-format	5-6
 t7504-commit-msg-hook	30
 t7505-prepare-commit-msg-hook	16

@@ -37,6 +37,7 @@ use xgit_core::object_name::{Answer as NameAnswer, Hint, ObjectNames, Options as
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::pathspec::{Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
+use xgit_core::pretty;
 use xgit_core::refs::{
     LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext,
 };
@@ -424,11 +425,17 @@ fn lookup_commit(
     }
 }
 
-fn read_commit_message(names: &ObjectNames<'_>, odb: &Odb, name: &[u8]) -> Result<Vec<u8>> {
-    match lookup_commit(names, odb, name)? {
-        Some((_, object)) => Ok(object.data),
-        None => Err(Error::Fatal([b"could not lookup commit '".as_slice(), name, b"'"].concat())),
-    }
+fn read_commit_message(
+    names: &ObjectNames<'_>,
+    odb: &Odb,
+    config: &Config,
+    name: &[u8],
+) -> Result<Vec<u8>> {
+    let Some((_, object)) = lookup_commit(names, odb, name)? else {
+        return Err(Error::Fatal([b"could not lookup commit '".as_slice(), name, b"'"].concat()));
+    };
+    let output_encoding = pretty::commit_output_encoding(config)?;
+    Ok(pretty::logmsg_reencode(&object.data, Some(&output_encoding)).0)
 }
 
 struct Head {
@@ -807,14 +814,14 @@ fn validate_options(
     let mut use_message_buffer = None;
     let mut author_message = None;
     if let Some(name) = &use_message {
-        let buffer = read_commit_message(&names, odb, name)?;
+        let buffer = read_commit_message(&names, odb, &repository.config, name)?;
         if !cli.reset_author {
             author_message = Some((name.clone(), buffer.clone()));
         }
         use_message_buffer = Some(buffer);
     }
     if (whence.is_cherry_pick() || whence.is_rebase()) && !cli.reset_author {
-        let buffer = read_commit_message(&names, odb, b"CHERRY_PICK_HEAD")?;
+        let buffer = read_commit_message(&names, odb, &repository.config, b"CHERRY_PICK_HEAD")?;
         author_message = Some((b"CHERRY_PICK_HEAD".to_vec(), buffer));
     }
     if cli.patch {
@@ -1566,7 +1573,9 @@ fn build_message_source(
             let Some((_, object)) = lookup_commit(names, odb, squash)? else {
                 return Err(Error::Fatal([b"could not lookup commit '".as_slice(), squash, b"'"].concat()));
             };
-            let commit = Commit::parse(&object.data, repository.format.hash)?;
+            let output_encoding = pretty::commit_output_encoding(&repository.config)?;
+            let (converted, _) = pretty::logmsg_reencode(&object.data, Some(&output_encoding));
+            let commit = Commit::parse(&converted, repository.format.hash)?;
             sb.extend_from_slice(b"squash! ");
             sb.extend_from_slice(&format_subject(&commit.message, b" "));
             sb.extend_from_slice(b"\n\n");
@@ -1611,7 +1620,9 @@ fn build_message_source(
         let Some((_, object)) = lookup_commit(names, odb, fixup_commit)? else {
             return Err(Error::Fatal([b"could not lookup commit '".as_slice(), fixup_commit, b"'"].concat()));
         };
-        let commit = Commit::parse(&object.data, repository.format.hash)?;
+        let output_encoding = pretty::commit_output_encoding(&repository.config)?;
+        let (converted, _) = pretty::logmsg_reencode(&object.data, Some(&output_encoding));
+        let commit = Commit::parse(&converted, repository.format.hash)?;
         sb.extend_from_slice(validated.fixup_prefix.as_bytes());
         sb.extend_from_slice(b"! ");
         sb.extend_from_slice(&format_subject(&commit.message, b" "));
