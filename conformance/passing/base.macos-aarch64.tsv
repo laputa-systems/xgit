@@ -609,7 +609,7 @@ t5571-pre-push-hook	1-11
 t5572-pull-submodule	1-8,11-22,25-36,39-50,53-69
 t5573-pull-verify-signatures	1-16
 t5574-fetch-output	1-14
-t5581-http-curl-verbose	1
+t5581-http-curl-verbose	1-2
 t5582-fetch-negative-refspec	1-16
 t5583-push-branches	1-8
 t5584-http-429-retry	1-8,10-35

@@ -13,7 +13,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 | platform | base | alt | next |
 |---|---|---|---|
-| macos-aarch64 | 30,449/30,542 (99.70%), 863/883 | 30,388/30,509 (99.60%), 857/883 | 30,071/30,386 (98.96%), 760/882 |
+| macos-aarch64 | 30,450/30,542 (99.70%), 864/883 | 30,389/30,509 (99.61%), 858/883 | 30,071/30,386 (98.96%), 760/882 |
 | linux-x86_64 | 30,356/30,618 (99.14%), 776/882 | 30,298/30,567 (99.12%), 775/882 | 30,142/30,466 (98.94%), 757/881 |
 | linux-aarch64 | 30,354/30,648 (99.04%), 772/881 | 30,298/30,567 (99.12%), 775/882 | 30,142/30,466 (98.94%), 757/881 |
 
@@ -54,7 +54,6 @@ Cross-platform required totals differ because the oracle itself passes different
 
 **Decisions for the owner:**
 
-- `t5581-http-curl-verbose` case 2 needs Smolith `h12tiny-client-sync` to expose the received HTTP status line, or its reason phrase, on the response; 0.11.1 keeps only the status code, so xgit's `GIT_CURL_VERBOSE` trace prints `HTTP/1.1 500 Internal Server Error` where Apache sends `Status: 500 Intentional Breakage`. A new Smolith release (0.11.2+) and an xgit pin bump (`Cargo.toml`, `Cargo.lock`, `scripts/verify-deps.sh`, `docs/dependencies.md`) plus `crates/xgit-core/src/http/client.rs` are all that remain; a parallel raw HTTP backend is forbidden by the consolidation gate.
 - Which consumer moves to git-build 2.98.0 next ([XGIT-1](../work/tickets/XGIT-1.json), decision:XGIT-1/next-consumer). ssh-build was the first ([#59](https://github.com/laputa-systems/ssh-build/pull/59)); it uses Git only in its end-to-end test. A consumer that expects `git` at the top of the archive has to look in `bin/` now.
 
 **Not done yet:**
