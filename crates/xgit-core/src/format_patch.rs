@@ -1151,6 +1151,9 @@ impl<'a> State<'a> {
         let mut diff = DiffOptions::new();
         diff.read_config(request.config, request.environment)?;
         diff.color = false;
+        // Upstream `git_format_config` ignores diff.submodule so patches keep the short format.
+        diff.submodule_log = false;
+        diff.submodule_diff = false;
         diff.set_default_prefix();
         if let Some(prefix) = request.repository.prefix(request.directory)
             && !prefix.is_empty()
