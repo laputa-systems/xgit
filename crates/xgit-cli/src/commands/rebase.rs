@@ -536,7 +536,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if !merge.is_dir() && !apply.is_dir() {
             return Err(Error::fatal("no rebase in progress"));
         }
-        let applied = apply.is_dir() || merge.join("apply-backend").exists();
+        let applied = apply.is_dir();
         let revision: OsString = if applied {
             let oid = std::fs::read_to_string(repository.git_dir.join("REBASE_HEAD"))
                 .or_else(|_| std::fs::read_to_string(apply.join("stopped-sha")))

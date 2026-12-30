@@ -21,7 +21,7 @@ use crate::reffilter::Workspace;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
-use super::options::Options;
+use super::options::{Backend, Options};
 use crate::sequencer::options::{Action as ReplayAction, ReplayOptions};
 use crate::sequencer::{Failure, SResult, Session};
 
@@ -47,6 +47,12 @@ pub fn active_dir(repository: &Repository) -> PathBuf {
 
 pub fn state_path(repository: &Repository, name: &str) -> PathBuf {
     active_dir(repository).join(name)
+}
+
+/// Upstream `git am --rebasing` marks a rebase-apply state directory with `rebasing`;
+/// a plain `git am` writes `applying` instead.
+pub fn is_apply_backend(repository: &Repository) -> bool {
+    state_path(repository, "rebasing").exists()
 }
 
 pub fn write_state(repository: &Repository, name: &str, data: &[u8]) -> Result<()> {
@@ -479,13 +485,15 @@ pub fn read_replay_opts(session: &mut Session<'_, '_>, options: &mut ReplayOptio
     Ok(())
 }
 
-/// Upstream `init_basic_state`.
+/// Upstream `init_basic_state`. The merge backend marks its state `interactive`; the apply
+/// backend is an in-progress `git am`, which writes `rebasing` instead.
 pub fn init_basic_state(
     session: &mut Session<'_, '_>,
     options: &ReplayOptions,
     head_name: &[u8],
     onto: &Oid,
     orig_head: &Oid,
+    backend: Backend,
 ) -> SResult<()> {
     let directory = active_dir(session.repository);
     if !directory.is_dir() {
@@ -498,8 +506,10 @@ pub fn init_basic_state(
         odb: session.odb,
     };
     let _ = session.refs.delete_reflog(b"REBASE_HEAD", &context);
-    write_file(&state_path(session.repository, "interactive"), b"")
-        .map_err(Failure::Fatal)?;
+    if backend != Backend::Apply {
+        write_file(&state_path(session.repository, "interactive"), b"")
+            .map_err(Failure::Fatal)?;
+    }
     write_basic_state(session, options, Some(head_name), Some(onto), Some(orig_head))
 }
 

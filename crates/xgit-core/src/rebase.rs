@@ -620,9 +620,18 @@ fn run_merge_rebase<'a, 'w>(
                     Error::io("could not create", &state::apply_dir(repository), &error)
                 })?;
             }
-            state::init_basic_state(&mut session, &replay, &head_name, &onto, &orig_head).map_err(Failure::into_error)?;
-            if options.backend == Backend::Apply {
-                state::write_state(repository, "apply-backend", b"")?;
+            let apply = options.backend == Backend::Apply;
+            state::init_basic_state(
+                &mut session,
+                &replay,
+                &head_name,
+                &onto,
+                &orig_head,
+                options.backend,
+            )
+            .map_err(Failure::into_error)?;
+            if apply {
+                state::write_state(repository, "rebasing", b"")?;
             }
             if options.upstream.is_none()
                 && let Some(squash_onto) = options.squash_onto
@@ -821,7 +830,7 @@ fn complete_action(
     )
     .map_err(Failure::into_error)?;
     let onto_oid = *onto;
-    let apply_mode = state::state_path(session.repository, "apply-backend").exists();
+    let apply_mode = state::is_apply_backend(session.repository);
     if apply_mode && !session.options.quiet {
         session
             .write_out(b"First, rewinding head to replay your work on top of it...\n")
@@ -848,7 +857,8 @@ fn complete_action(
         None
     };
     let data = format!("{}\n", reparsed.total_nr.max(reparsed.count_commands()));
-    state::write_state(session.repository, "end", data.as_bytes())?;
+    let total_file = if apply_mode { "last" } else { "end" };
+    state::write_state(session.repository, total_file, data.as_bytes())?;
     let mut ctx = ReplayCtx::default();
     let picked = ops::pick_commits(session, &mut reparsed, &mut ctx).map_err(Failure::into_error);
     if let Some(path) = &rebased_patches {
