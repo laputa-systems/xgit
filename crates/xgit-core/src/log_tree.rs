@@ -3,6 +3,7 @@
 //! Decorations are loaded once per invocation and attached to objects the way
 //! `add_name_decoration` prepends them.
 
+pub mod remerge;
 mod show;
 
 // line_log is a crate-root module; lib.rs is outside this unit's owned paths, so declare it here.

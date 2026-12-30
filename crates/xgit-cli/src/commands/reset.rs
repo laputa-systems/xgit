@@ -270,6 +270,12 @@ fn execute(
         ));
     }
 
+    let mut reference: Option<Vec<u8>> = None;
+    if let Some((name, _)) = names.dwim_ref(&rev)?.into_iter().next()
+        && name.starts_with(b"refs/")
+    {
+        reference = Some(name);
+    }
     let head = match refs.resolve(b"HEAD")? {
         Resolution::Found { oid, .. } => Some(oid),
         _ => None,
@@ -433,6 +439,7 @@ fn execute(
                 odb,
                 refs,
                 &mut index,
+                reference.as_deref(),
                 &oid,
                 reset_type,
                 options.quiet,
@@ -455,6 +462,7 @@ fn execute(
                     odb,
                     refs,
                     &mut index,
+                    reference.as_deref(),
                     &oid,
                     Mode::Mixed,
                     options.quiet,

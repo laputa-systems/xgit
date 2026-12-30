@@ -6,6 +6,7 @@ mod config;
 mod execute;
 mod namespace;
 mod proc_receive;
+mod push_cert;
 mod report;
 mod run_hooks;
 mod update_worktree;
@@ -18,6 +19,7 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::connect::ProtocolVersion;
+use crate::date;
 use crate::environment::Environment;
 use crate::fsck_object;
 use crate::index_pack;
@@ -318,6 +320,12 @@ pub fn run(
     }
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
+    let hash = repository.format.hash;
+    let service_dir = directory.as_os_str().as_bytes().to_vec();
+    let issued_nonce = match &settings.cert_nonce_seed {
+        Some(seed) => Some(push_cert::prepare_nonce(hash, &service_dir, date::current_time(), seed)?),
+        None => None,
+    };
     let session_id = if settings.advertise_sid {
         let mut copy = environment.clone();
         Some(trace2::session_id(&mut copy))
@@ -332,9 +340,10 @@ pub fn run(
             &repository.config,
             environment,
             directory,
-            repository.format.hash,
+            hash,
             &settings,
             &namespace,
+            issued_nonce.as_deref(),
             session_id.as_deref(),
             out,
             err,
@@ -348,8 +357,8 @@ pub fn run(
     if options.quiet {
         client.quiet = true;
     }
-    let hash = repository.format.hash;
-    let (mut commands, shallow) = wire::read_head_info(&mut input, hash, &settings, &mut client)?;
+    let (mut commands, shallow, pushed_cert) =
+        wire::read_head_info(&mut input, hash, &settings, &mut client)?;
     if commands.is_empty() {
         return Ok(());
     }
@@ -361,6 +370,22 @@ pub fn run(
     } else {
         Vec::new()
     };
+    let mut certificate = if pushed_cert.is_empty() {
+        None
+    } else {
+        Some(push_cert::Certificate::new(
+            pushed_cert,
+            settings.cert_nonce_seed.clone(),
+            issued_nonce,
+            hash,
+            service_dir,
+            options.stateless_rpc,
+            settings.cert_nonce_slop_limit,
+        ))
+    };
+    if let Some(certificate) = certificate.as_mut() {
+        push_cert::check_push_options(certificate, &push_options, &mut commands);
+    }
     let mut diag = Diagnostics { out, err, use_sideband: client.use_sideband };
     let delete_only = commands.iter().all(|command| command.new_oid.is_null());
     let mut unpack_status: Option<Vec<u8>> = None;
@@ -407,6 +432,7 @@ pub fn run(
         options.skip_connectivity_check,
         unpacker_error,
         quarantine.as_mut(),
+        certificate.as_mut(),
         &mut diag,
     )?;
     if client.version != ReportVersion::Unknown {
@@ -426,8 +452,10 @@ pub fn run(
         environment,
         directory,
         &repository.config,
+        &odb,
         &commands,
         &push_options,
+        certificate.as_mut(),
         &mut diag,
     )?;
     if settings.auto_gc {

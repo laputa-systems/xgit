@@ -23,6 +23,7 @@ const BITMAP_VERSION: u16 = 1;
 const BITMAP_OPT_FULL_DAG: u16 = 0x1;
 const BITMAP_OPT_HASH_CACHE: u16 = 0x4;
 const BITMAP_OPT_LOOKUP_TABLE: u16 = 0x10;
+const BITMAP_OPT_PSEUDO_MERGES: u16 = 0x20;
 const XOR_ROW_NONE: u32 = 0xffff_ffff;
 const MAX_XOR_OFFSET: usize = 10;
 const MUST_REGION: usize = 100;
@@ -52,6 +53,7 @@ pub struct BitmapInput<'a> {
     pub lookup_table: bool,
 }
 
+#[derive(Clone, Copy)]
 struct CommitInfo {
     oid: Oid,
     date: i64,
@@ -552,6 +554,160 @@ fn write_sidecar(
 }
 
 /// The serialized bitmap index for `input`, without writing it.
+struct BuiltPseudoMerge {
+    parents: Words,
+    objects: Words,
+}
+
+struct ReuseData {
+    bitmap: super::read::BitmapIndex,
+    mapping: Vec<Option<u32>>,
+}
+
+fn pseudo_ref_commits(
+    builder: &Builder<'_>,
+    lex: &HashMap<Oid, u32>,
+) -> Result<Vec<super::pseudo::RefCommit>> {
+    let refs = Refs::open(builder.input.repository)?;
+    let mut commits = Vec::new();
+    for reference in refs.list(b"")? {
+        let maybe_peeled = match refs.peel(&reference, &builder.odb) {
+            Ok(Some(oid)) => oid,
+            Ok(None) => reference.oid,
+            Err(_) => continue,
+        };
+        let Some(commit) = builder.resolve_commit(&maybe_peeled)? else { continue };
+        if !lex.contains_key(&commit) {
+            continue;
+        }
+        let Some(object) = builder.commit_object(&commit)? else { continue };
+        commits.push(super::pseudo::RefCommit {
+            name: reference.name,
+            oid: commit,
+            date: object.date,
+        });
+    }
+    Ok(commits)
+}
+
+fn open_reuse(builder: &Builder<'_>) -> Result<Option<ReuseData>> {
+    let Some(bitmap) = super::read::open_bitmap(&builder.odb, builder.input.repository)? else {
+        return Ok(None);
+    };
+    let mapping = bitmap
+        .objects_by_pos
+        .iter()
+        .map(|oid| builder.bitmap_pos(oid))
+        .collect();
+    Ok(Some(ReuseData { bitmap, mapping }))
+}
+
+fn remap_words(source: &Words, mapping: &[Option<u32>]) -> Option<Words> {
+    let mut result = Words::new();
+    for position in source.set_bits() {
+        let target = (*mapping.get(position)?)?;
+        result.set(target as usize);
+    }
+    Some(result)
+}
+
+fn reuse_pseudo_merge(
+    reuse: &ReuseData,
+    parents: &[Oid],
+    used: &mut [bool],
+) -> Option<Words> {
+    let mut old_parents = Words::new();
+    for parent in parents {
+        let position = reuse.bitmap.object_position(parent)?;
+        if position as usize >= reuse.bitmap.objects_by_pos.len() {
+            return None;
+        }
+        old_parents.set(position as usize);
+    }
+    let index = reuse
+        .bitmap
+        .pseudo_merges
+        .iter()
+        .enumerate()
+        .position(|(index, merge)| !used[index] && merge.commits.equals(&old_parents))?;
+    used[index] = true;
+    remap_words(&reuse.bitmap.pseudo_merges[index].bitmap, &reuse.mapping)
+}
+
+fn build_pseudo_objects(reach: &mut Reach<'_, '_>, parents: &[Oid]) -> Result<Words> {
+    let mut words = Words::new();
+    let mut seen: HashSet<Oid> = HashSet::new();
+    for &parent in parents {
+        if !seen.insert(parent) {
+            continue;
+        }
+        let bits = reach.commit_bits(&parent)?;
+        words.or(&bits);
+    }
+    Ok(words)
+}
+
+fn write_pseudo_merges(
+    out: &mut Vec<u8>,
+    merges: &[BuiltPseudoMerge],
+    membership: &HashMap<Oid, Vec<u32>>,
+    builder: &Builder<'_>,
+) -> Result<()> {
+    let start = out.len() as u64;
+    let mut offsets: Vec<u64> = Vec::with_capacity(merges.len());
+    for merge in merges {
+        offsets.push(out.len() as u64);
+        compress_words(&compress(&merge.parents), out);
+        compress_words(&compress(&merge.objects), out);
+    }
+    let mut commits: Vec<(u32, Oid)> = Vec::with_capacity(membership.len());
+    for oid in membership.keys() {
+        let position = builder
+            .bitmap_pos(oid)
+            .ok_or_else(|| Error::fatal(format!("Failed to write bitmap index. Packfile doesn't have full closure (object {oid} is missing)")))?;
+        commits.push((position, *oid));
+    }
+    commits.sort_by_key(|&(position, _)| position);
+    let mut next_ext = out.len() as u64 + commits.len() as u64 * 12;
+    let table_start = out.len() as u64;
+    for (position, oid) in &commits {
+        let list = &membership[oid];
+        out.extend_from_slice(&position.to_be_bytes());
+        if list.len() == 1 {
+            out.extend_from_slice(&offsets[list[0] as usize].to_be_bytes());
+        } else if list.len() > 1 {
+            if next_ext & (1u64 << 63) != 0 {
+                return Err(Error::fatal("too many pseudo-merges"));
+            }
+            out.extend_from_slice(&(next_ext | (1u64 << 63)).to_be_bytes());
+            next_ext += 4 + list.len() as u64 * 8;
+        } else {
+            return Err(Error::fatal(format!(
+                "expected commit '{oid}' to have at least one pseudo-merge"
+            )));
+        }
+    }
+    for (_, oid) in &commits {
+        let list = &membership[oid];
+        if list.len() == 1 {
+            continue;
+        }
+        out.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        for &merge in list {
+            out.extend_from_slice(&offsets[merge as usize].to_be_bytes());
+        }
+    }
+    for offset in &offsets {
+        out.extend_from_slice(&offset.to_be_bytes());
+    }
+    out.extend_from_slice(&(merges.len() as u32).to_be_bytes());
+    out.extend_from_slice(&(commits.len() as u32).to_be_bytes());
+    out.extend_from_slice(&(table_start - start).to_be_bytes());
+    let extension_size = (out.len() as u64 - start) + 8;
+    out.extend_from_slice(&extension_size.to_be_bytes());
+    Ok(())
+}
+
 pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
     let builder = Builder::open(input)?;
     let refs = Refs::open(input.repository)?;
@@ -562,6 +718,20 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
     let lex: HashMap<Oid, u32> =
         input.entries.iter().enumerate().map(|(index, (oid, _, _))| (*oid, index as u32)).collect();
     let selected = builder.select_commits(&roots, &preferred, &lex)?;
+
+    let groups = super::pseudo::load_pseudo_merges(
+        &input.repository.config,
+        input.environment,
+        input.notices,
+    )?;
+    let selection = if groups.is_empty() {
+        super::pseudo::PseudoMergeSelection { merges: Vec::new(), membership: HashMap::new() }
+    } else {
+        let ref_commits = pseudo_ref_commits(&builder, &lex)?;
+        let bitmapped: HashSet<Oid> = selected.iter().map(|info| info.oid).collect();
+        super::pseudo::select_pseudo_merges(&groups, &ref_commits, &bitmapped)
+    };
+
     let trace = crate::trace2::enabled();
     let repository_id = crate::trace2::RepositoryId::of(input.repository);
     if trace {
@@ -570,7 +740,7 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
             "pack-bitmap-write",
             Some(repository_id),
             "num_selected_commits",
-            i64::try_from(selected.len()).unwrap_or(i64::MAX),
+            i64::try_from(selected.len() + selection.merges.len()).unwrap_or(i64::MAX),
         );
         crate::trace2::data_integer(
             "pack-bitmap-write",
@@ -580,7 +750,6 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
         );
     }
 
-    let kind_count = input.pack_order.len();
     let mut commits = Ewah::new();
     let mut trees = Ewah::new();
     let mut blobs = Ewah::new();
@@ -596,13 +765,63 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
             ObjectKind::Tag => tags.set(position),
         }
     }
-    let _ = kind_count;
 
     let mut reach = Reach { builder: &builder, trees: HashMap::new(), commits: HashMap::new() };
     let mut rows: Vec<(CommitInfo, Words)> = Vec::with_capacity(selected.len());
-    for info in selected {
+    for info in &selected {
         let words = reach.commit_bits(&info.oid)?;
-        rows.push((info, words));
+        rows.push((*info, words));
+    }
+
+    let mut built_pseudo: Vec<BuiltPseudoMerge> = Vec::new();
+    if !selection.merges.is_empty() {
+        let reuse = open_reuse(&builder)?;
+        let mut used: Vec<bool> = reuse
+            .as_ref()
+            .map_or_else(Vec::new, |data| vec![false; data.bitmap.pseudo_merges.len()]);
+        let mut reused_nr = 0i64;
+        let mut parents_total = 0i64;
+        for parents in &selection.merges {
+            let mut parent_words = Words::new();
+            for oid in parents {
+                let position = builder
+                    .bitmap_pos(oid)
+                    .ok_or_else(|| Error::fatal(format!("Failed to write bitmap index. Packfile doesn't have full closure (object {oid} is missing)")))?;
+                parent_words.set(position as usize);
+            }
+            let objects = match &reuse {
+                Some(data) => match reuse_pseudo_merge(data, parents, &mut used) {
+                    Some(words) => {
+                        reused_nr += 1;
+                        words
+                    }
+                    None => build_pseudo_objects(&mut reach, parents)?,
+                },
+                None => build_pseudo_objects(&mut reach, parents)?,
+            };
+            built_pseudo.push(BuiltPseudoMerge { parents: parent_words, objects });
+            parents_total += parents.len() as i64;
+        }
+        if trace {
+            crate::trace2::data_integer(
+                "pack-bitmap-write",
+                Some(repository_id),
+                "building_bitmaps_pseudo_merge_reused",
+                reused_nr,
+            );
+            crate::trace2::data_integer(
+                "pack-bitmap-write",
+                Some(repository_id),
+                "pseudo_merge_bitmap_nr",
+                i64::try_from(built_pseudo.len()).unwrap_or(i64::MAX),
+            );
+            crate::trace2::data_integer(
+                "pack-bitmap-write",
+                Some(repository_id),
+                "pseudo_merge_bitmap_parents",
+                parents_total,
+            );
+        }
     }
     rows.sort_by(|a, b| a.0.date.cmp(&b.0.date));
 
@@ -631,6 +850,9 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
     if input.lookup_table {
         options |= BITMAP_OPT_LOOKUP_TABLE;
     }
+    if !built_pseudo.is_empty() {
+        options |= BITMAP_OPT_PSEUDO_MERGES;
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&BITMAP_MAGIC);
     out.extend_from_slice(&BITMAP_VERSION.to_be_bytes());
@@ -656,6 +878,10 @@ pub fn bitmap_bytes(input: &BitmapInput<'_>) -> Result<Vec<u8>> {
         out.push(xor_offset);
         out.push(0u8);
         compress_words(&compress(&best[index].1), &mut out);
+    }
+
+    if !built_pseudo.is_empty() {
+        write_pseudo_merges(&mut out, &built_pseudo, &selection.membership, &builder)?;
     }
 
     if input.lookup_table {

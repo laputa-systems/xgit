@@ -15,6 +15,7 @@ pub use state::{BranchStateOptions, is_merge, refuse_pending_autostash, remove_b
 use std::time::Instant;
 
 use crate::advice::{Advice, Topic};
+use crate::convert::CheckoutMetadata;
 use crate::environment::Environment;
 use crate::error::message;
 use crate::index::{Index, RefreshOptions, Settings, Worktree};
@@ -22,7 +23,7 @@ use crate::odb::{Notices, Odb};
 use crate::oid::Oid;
 use crate::refs::{Refs, Resolution};
 use crate::repository::Repository;
-use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
+use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees_with_metadata};
 use crate::{Error, Result};
 
 /// The kind of reset selected on the command line.
@@ -61,6 +62,7 @@ pub fn reset_index(
     odb: &Odb,
     refs: &Refs,
     index: &mut Index,
+    reference: Option<&[u8]>,
     oid: &Oid,
     reset_type: Mode,
     quiet: bool,
@@ -132,10 +134,15 @@ pub fn reset_index(
         recurse_submodules: false,
         worktree_cow_commit: None,
     };
+    let metadata = CheckoutMetadata {
+        ref_name: reference.map(<[u8]>::to_vec),
+        treeish: Some(*oid),
+        blob: None,
+    };
     let directory = work_tree.unwrap_or(&repository.git_dir);
     let shadow = crate::submodule::worktree::without_submodule_recurse(repository, environment, directory)?;
     let unpack_repository = shadow.as_ref().unwrap_or(repository);
-    unpack_trees(unpack_repository, environment, odb, index, &trees, &options, &settings)?;
+    unpack_trees_with_metadata(unpack_repository, environment, odb, index, &trees, &options, &settings, metadata)?;
     if recurse && let Some(work_tree) = work_tree {
         let gitmodules = crate::submodule::Gitmodules::load(repository, odb, refs, index)?;
         let ctx = crate::submodule::worktree::Ctx {

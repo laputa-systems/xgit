@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 
 
+use crate::convert::CheckoutMetadata;
 use crate::index::{
     Entry, FullIndex, Index, RefreshOptions, Settings as IndexSettings, Stage, Storage,
     Worktree, WritePolicy,
@@ -16,7 +17,9 @@ use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, RefUpdate, SymbolicPolicy};
 use crate::revwalk::Walk;
 use crate::tree::{self, Mode};
-use crate::unpack_trees::{Merge, UnpackOptions, unpack_trees, unpack_trees_porcelain};
+use crate::unpack_trees::{
+    Merge, UnpackOptions, unpack_trees, unpack_trees_porcelain, unpack_trees_porcelain_with_metadata,
+};
 use crate::{Error, Result};
 
 use super::match_trees::{shift_tree, shift_tree_by};
@@ -380,7 +383,7 @@ fn write_failure_messages(
 ) -> Result<()> {
     let mut display = Vec::new();
     for item in messages {
-        if item.error {
+        if item.kind.is_error() {
             display.extend_from_slice(&item.text);
             display.push(b'\n');
         }
@@ -598,10 +601,11 @@ pub(crate) fn checkout_fast_forward(
         kind: Merge::TwoWay,
         ..UnpackOptions::default()
     };
+    let metadata = CheckoutMetadata { ref_name: None, treeish: Some(remote), blob: None };
     let directory = session.repository.work_tree.as_deref().unwrap_or(session.directory);
     let shadow = crate::checkout::without_submodule_recurse(session.repository, session.environment, directory)?;
     let repository = shadow.as_ref().unwrap_or(session.repository);
-    if let Err(error) = unpack_trees_porcelain(
+    if let Err(error) = unpack_trees_porcelain_with_metadata(
         repository,
         session.environment,
         session.odb,
@@ -610,6 +614,7 @@ pub(crate) fn checkout_fast_forward(
         &options,
         &settings,
         b"merge",
+        metadata,
     ) {
         drop(lock);
         session.flush_messages()?;

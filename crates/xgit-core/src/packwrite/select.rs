@@ -595,6 +595,9 @@ impl PackWrite<'_> {
             if base_oid == oid {
                 continue;
             }
+            if !self.in_same_island(&oid, &base_oid) {
+                continue;
+            }
             if let Some(base_at) = self.entries.find(&base_oid) {
                 if base_at == at {
                     continue;

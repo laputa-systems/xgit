@@ -52,89 +52,16 @@ impl OmitSet {
     }
 }
 
-struct SparsePattern {
-    pattern: Vec<u8>,
-    negative: bool,
-    directory_only: bool,
-    anchored: bool,
-}
-
 struct SparseState {
-    patterns: Vec<SparsePattern>,
+    patterns: crate::sparse::PatternList,
     frames: Vec<SparseFrame>,
     shown_trees: HashSet<Oid>,
 }
 
 #[derive(Clone, Copy)]
 struct SparseFrame {
-    default_match: bool,
+    default_match: crate::sparse::Match,
     child_prov_omit: bool,
-}
-
-fn parse_sparse_patterns(data: &[u8]) -> Vec<SparsePattern> {
-    let mut patterns = Vec::new();
-    for line in data.split(|&byte| byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        let mut text = line;
-        let negative = text.first() == Some(&b'!');
-        if negative {
-            text = &text[1..];
-        }
-        let anchored = text.first() == Some(&b'/');
-        if anchored {
-            text = &text[1..];
-        }
-        let directory_only = text.last() == Some(&b'/');
-        if directory_only {
-            text = &text[..text.len() - 1];
-        }
-        if text.is_empty() {
-            continue;
-        }
-        patterns.push(SparsePattern {
-            pattern: text.to_vec(),
-            negative,
-            directory_only,
-            anchored,
-        });
-    }
-    patterns
-}
-
-fn sparse_wildmatch(pattern: &[u8], text: &[u8]) -> bool {
-    crate::wildmatch::matches(pattern, text, crate::wildmatch::Flags::default())
-}
-
-fn sparse_matches(patterns: &[SparsePattern], path: &[u8], is_dir: bool) -> Option<bool> {
-    let mut decided: Option<bool> = None;
-    let basename = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
-    for rule in patterns {
-        if rule.directory_only && !is_dir && !path.starts_with(rule.pattern.as_slice()) {
-            continue;
-        }
-        let matched = if rule.pattern.contains(&b'/') || rule.anchored {
-            if rule.directory_only {
-                path == rule.pattern.as_slice()
-                    || path.starts_with(rule.pattern.as_slice())
-                        && path.get(rule.pattern.len()) == Some(&b'/')
-                    || sparse_wildmatch(&rule.pattern, path)
-            } else {
-                sparse_wildmatch(&rule.pattern, path)
-            }
-        } else if rule.directory_only {
-            basename == rule.pattern.as_slice() || path == rule.pattern.as_slice()
-        } else {
-            basename == rule.pattern.as_slice() || sparse_wildmatch(&rule.pattern, basename)
-        };
-        if !matched {
-            continue;
-        }
-        decided = Some(!rule.negative);
-    }
-    decided
 }
 
 enum NodeState {
@@ -200,10 +127,23 @@ impl FilterInstance {
                     text.extend_from_slice(oid.to_string().as_bytes());
                     return Err(Error::Fatal(text));
                 }
-                let patterns = parse_sparse_patterns(&object.data);
+                let mut patterns = crate::sparse::PatternList::new(false);
+                let notices = rev.odb().notices();
+                let data = object.data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&object.data);
+                for line in data.split(|&byte| byte == b'\n') {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if line.is_empty() || line[0] == b'#' {
+                        continue;
+                    }
+                    let line = crate::ctype::trim_end(line);
+                    patterns.add_plain_line(line, notices);
+                }
                 NodeState::Sparse(SparseState {
                     patterns,
-                    frames: vec![SparseFrame { default_match: false, child_prov_omit: false }],
+                    frames: vec![SparseFrame {
+                        default_match: crate::sparse::Match::NotMatched,
+                        child_prov_omit: false,
+                    }],
                     shown_trees: HashSet::new(),
                 })
             }
@@ -369,8 +309,13 @@ impl FilterInstance {
                 match situation {
                     LOFS_TAG | LOFS_COMMIT => Ok(LOFR_MARK_SEEN | LOFR_DO_SHOW),
                     LOFS_BEGIN_TREE => {
-                        let matched = sparse_matches(&state.patterns, pathname, true)
-                            .unwrap_or_else(|| state.frames.last().is_some_and(|frame| frame.default_match));
+                        let mut matched = state.patterns.matches(pathname, true, filename);
+                        if matched == crate::sparse::Match::Undecided {
+                            matched = state
+                                .frames
+                                .last()
+                                .map_or(crate::sparse::Match::NotMatched, |frame| frame.default_match);
+                        }
                         state.frames.push(SparseFrame { default_match: matched, child_prov_omit: false });
                         if state.shown_trees.contains(&oid) {
                             return Ok(LOFR_ZERO);
@@ -379,23 +324,21 @@ impl FilterInstance {
                         Ok(LOFR_DO_SHOW)
                     }
                     LOFS_END_TREE => {
-                        let frame = state.frames.pop().unwrap_or(SparseFrame {
-                            default_match: false,
-                            child_prov_omit: false,
-                        });
+                        let Some(frame) = state.frames.pop() else { return Ok(LOFR_ZERO) };
                         if let Some(parent) = state.frames.last_mut() {
                             parent.child_prov_omit |= frame.child_prov_omit;
                         }
                         if !frame.child_prov_omit { Ok(LOFR_MARK_SEEN) } else { Ok(LOFR_ZERO) }
                     }
                     LOFS_BLOB => {
-                        let frame = state.frames.last().copied().unwrap_or(SparseFrame {
-                            default_match: false,
-                            child_prov_omit: false,
-                        });
-                        let matched = sparse_matches(&state.patterns, pathname, false)
-                            .unwrap_or(frame.default_match);
-                        if matched {
+                        let mut matched = state.patterns.matches(pathname, false, filename);
+                        if matched == crate::sparse::Match::Undecided {
+                            matched = state
+                                .frames
+                                .last()
+                                .map_or(crate::sparse::Match::NotMatched, |frame| frame.default_match);
+                        }
+                        if matched == crate::sparse::Match::Matched {
                             if collect {
                                 self.omits.remove(&oid);
                             }

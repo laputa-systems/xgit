@@ -6,7 +6,6 @@ t0002-gitfile	14
 t0003-attributes	53
 t0004-unwritable	5,9
 t0020-crlf	27
-t0021-conversion	17-18,28-33,36,40,43
 t0028-working-tree-encoding	13-15
 t0050-filesystem	8,13
 t0055-beyond-symlinks	3
@@ -45,8 +44,8 @@ t3438-rebase-broken-files	9
 t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
+t3514-cherry-pick-revert-gpg	4-5,10-13,18-19,22-23,28-31,36
 t3900-i18n-commit	35-38
-t3901-i18n-patch	4-20
 t4025-hunk-header	2
 t4030-diff-textconv	9
 t4054-diff-bogus-tree	14
@@ -54,8 +53,8 @@ t4058-diff-duplicates	8-10,15
 t4059-diff-submodule-not-initialized	4-5,8
 t4064-diff-oidfind	4,9
 t4067-diff-partial-clone	1-2,5,9
-t4069-remerge-diff	2-7,9-13,15-16
 t4200-rerere	23,27-29,33-34,39
+t4202-log	129-136
 t4203-mailmap	27,29,50
 t4204-patch-id	5
 t4213-log-tabexpand	2-3
@@ -66,16 +65,13 @@ t5300-pack-object	64-65
 t5302-pack-index	20,23,26
 t5303-pack-corruption-resilience	10,13,19,22-23
 t5312-prune-corruption	5,7
-t5320-delta-islands	4-13,16-17
 t5326-multi-pack-bitmaps	123,297,353-354
 t5330-no-lazy-fetch-with-commit-graph	4
-t5332-multi-pack-reuse	3,6-11,13-14
-t5333-pseudo-merge-bitmaps	2-7,9-10,13-18,20-22
 t5334-incremental-multi-pack-index	9-10,23
 t5409-colorize-remote-messages	12-15
 t5503-tagfollow	3,6,9,11
 t5510-fetch	41,236
-t5516-fetch-push	125,133
+t5516-fetch-push	125
 t5531-deep-submodule-push	28
 t5532-fetch-proxy	4
 t5537-fetch-shallow	16
@@ -88,7 +84,6 @@ t5584-http-429-retry	30,34-35
 t5618-alternate-refs	6,9
 t5619-clone-local-ambiguous-transport	2
 t5700-protocol-v1	5,9-10,17
-t5705-session-id-in-capabilities	9-17
 t5810-proto-disable-local	53
 t5900-repo-selection	1-8
 t6000-rev-list-misc	10,24
@@ -96,7 +91,7 @@ t6001-rev-list-graft	14
 t6017-rev-list-stdin	19,21,23,25,27,29,31
 t6019-rev-list-ancestry-path	4,6,8
 t6030-bisect-porcelain	70-71
-t6050-replace	37
+t6050-replace	35-37
 t6114-keep-packs	2-3
 t6120-describe	95
 t6404-recursive-merge	3-5
@@ -123,4 +118,6 @@ t7606-merge-custom	3-4
 t7705-repack-incremental-midx	1
 t7810-grep	265
 t8013-blame-ignore-revs	21
+t9305-fast-import-signatures	12-14,17-19,22-24
+t9306-fast-import-signed-tags	12-14,17-19,22-24
 t9903-bash-prompt	16

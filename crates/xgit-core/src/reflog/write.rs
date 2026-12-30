@@ -1,23 +1,14 @@
-//! Appending one reflog entry. Upstream keeps this in the ref backend, which does not offer a
-//! reflog-only update here, so the files layout is written directly.
+//! Appending one reflog entry. Upstream leaves this to the ref backend, which writes a
+//! reflog-only update in its own format.
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io::{ErrorKind, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
-use crate::environment::Environment;
-use crate::error::message as error_message;
-use crate::ident::{self, IdentFlags, IdentSettings};
-use crate::lockfile::{Lock, LockOptions};
 use crate::oid::Oid;
-use crate::permissions::Sharing;
-use crate::repo::create_parents;
-use crate::repository::{RefFormat, Repository};
-use crate::{Error, Result};
-
-use super::walk::normalize_message;
+use crate::refs::{Refs, UpdateContext};
+use crate::repository::Repository;
+use crate::Result;
 
 /// Upstream `is_root_ref_syntax`.
 fn is_root_syntax(name: &[u8]) -> bool {
@@ -71,48 +62,16 @@ fn files_log_path(repository: &Repository, name: &[u8]) -> Result<PathBuf> {
     Ok(root.join("logs").join(OsStr::from_bytes(bare)))
 }
 
-/// Appends one entry to `name`'s reflog, as `git reflog write` does. The files format is the
-/// one this writes; the reftable backend has no reflog-only update in [`Refs`].
+/// Appends one entry to `name`'s reflog, as `git reflog write` does.
 pub fn append(
-    repository: &Repository,
-    environment: &Environment,
+    refs: &Refs,
+    context: &UpdateContext<'_>,
     name: &[u8],
     old: Oid,
     new: Oid,
     message: &[u8],
 ) -> Result<()> {
-    if repository.format.refs != RefFormat::Files {
-        return Err(Error::unsupported("appending a reflog entry with reftable refs"));
-    }
-    let settings = IdentSettings::from_config(&repository.config)?;
-    let committer = ident::committer_info(environment, &settings, IdentFlags::NONE)
-        .map_err(ident::report_failure)?;
-    let normalized = normalize_message(message);
-    let mut line = Vec::new();
-    line.extend_from_slice(format!("{old} {new} ").as_bytes());
-    line.extend_from_slice(&committer);
-    if !normalized.is_empty() {
-        line.push(b'\t');
-        line.extend_from_slice(&normalized);
-    }
-    line.push(b'\n');
-    let path = files_log_path(repository, name)?;
-    let sharing = Sharing::from_config(&repository.config)?;
-    create_parents(&path, sharing).map_err(|error| Error::io("unable to create directory for", &path, &error))?;
-    let existing = match fs::read(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(error) if error.kind() == ErrorKind::IsADirectory => {
-            let text = "there are still logs under '";
-            return Err(Error::fatal(error_message([&text as _, &path.as_path() as _, &"'" as _])));
-        }
-        Err(error) => return Err(Error::io("unable to append to", &path, &error)),
-    };
-    let mut lock = Lock::acquire(&path, LockOptions { sharing, ..LockOptions::default() })?;
-    lock.write_all(&existing).map_err(|error| Error::io("unable to append to", &path, &error))?;
-    lock.write_all(&line).map_err(|error| Error::io("unable to append to", &path, &error))?;
-    lock.commit().map_err(|error| Error::io("unable to write reflog", &path, &error))?;
-    Ok(())
+    refs.append_reflog(name, old, new, message, context)
 }
 
 /// The log path without opening a [`Refs`], for callers that already hold the repository.
