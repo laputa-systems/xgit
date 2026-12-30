@@ -44,8 +44,8 @@ add	C	required	ls-files,diff-files	add,interactive,crates/xgit-core/src/wt_statu
 stage	C	required	add	-	2	alias of add
 rm	C	required	add	rm	9	
 mv	C	required	add	mv,crates/xgit-core/src/unpack_trees.rs,conformance/commands.tsv	5	
-diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore,crates/xgit-cli/src/commands/diff_files.rs,crates/xgit-cli/src/options.rs,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/range_diff.rs,crates/xgit-cli/tests/workflow.rs	2	
-diff-index	E	required	diff-tree,read-tree	diff-lib,crates/xgit-cli/src/commands/diff_files.rs,crates/xgit-cli/src/options.rs,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/range_diff.rs,crates/xgit-cli/tests/workflow.rs	1	
+diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore,crates/xgit-cli/src/commands/diff_files.rs,crates/xgit-cli/src/options.rs,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/range_diff.rs,crates/xgit-cli/tests/workflow.rs,conformance/commands.tsv	2	
+diff-index	E	required	diff-tree,read-tree	diff-lib,crates/xgit-cli/src/commands/diff_files.rs,crates/xgit-cli/src/options.rs,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/range_diff.rs,crates/xgit-cli/tests/workflow.rs,conformance/commands.tsv	1	
 diff-files	E	required	diff-index	diff-lib	0	
 diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/,crates/xgit-core/src/regex.rs,crates/xgit-core/src/diff_lib.rs,crates/xgit-core/src/wt_status/print_long.rs,crates/xgit-core/src/regex/,crates/xgit-core/src/checkout/patch.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/receive_pack/update_worktree.rs	49	
 diff-pairs	E	required	diff-tree	diff	0	
