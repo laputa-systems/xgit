@@ -325,7 +325,7 @@ t3703-add-magic-pathspec	1-6
 t3704-add-pathspec-file	1-11
 t3705-add-sparse-checkout	1-21
 t3800-mktag	1-151
-t3900-i18n-commit	1-34
+t3900-i18n-commit	1-38
 t3901-i18n-patch	1-20
 t3902-quoted	1-13
 t3903-stash	1-53,56-140,142-150
