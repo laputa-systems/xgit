@@ -24,11 +24,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::advice::{Advice, Topic};
 use crate::commit_graph;
 use crate::commit_object;
 use crate::environment::Environment;
 use crate::error::message;
-use crate::odb::{Odb, ReadError};
+use crate::odb::{Notices, Odb, ReadError};
 use crate::oid::Oid;
 use crate::repository::Repository;
 use crate::shallow::Grafts;
@@ -79,11 +80,6 @@ impl<'a> Walk<'a> {
         environment: &'a Environment,
         directory: &Path,
     ) -> Self {
-        let place = |variable: &str, default: &str| match environment.get(variable) {
-            Some(path) if path.is_empty() => None,
-            Some(path) => Some(directory.join(path)),
-            None => Some(repository.common_dir.join(default)),
-        };
         Self {
             odb,
             repository,
@@ -93,8 +89,8 @@ impl<'a> Walk<'a> {
             grafts: Grafts::new(repository, environment, directory),
             repository_id: Some(RepositoryId::of(repository)),
             commits: HashMap::new(),
-            graft_file: place("GIT_GRAFT_FILE", "info/grafts"),
-            shallow_file: place("GIT_SHALLOW_FILE", "shallow"),
+            graft_file: graft_path(repository, environment, directory),
+            shallow_file: crate::shallow::shallow_path(repository, environment, directory),
             graft_parents: OnceCell::new(),
             shallow_ends: OnceCell::new(),
         }
@@ -117,16 +113,16 @@ impl<'a> Walk<'a> {
         }
         let entry = match self.odb.commit(&oid) {
             Ok(Some(mut headers)) => {
+                let replacement = self.grafted_parents(oid)?;
                 match self.grafts.apply(&oid, &mut headers) {
                     Ok(()) => {}
                     Err(Error::Unsupported(what))
                         if what == b"commit parents in a repository with info/grafts" =>
                     {
-                        let replacement = self.grafted_parents(oid)?;
-                        if let Some(parents) = replacement {
-                            headers.parents = parents;
-                        } else if self.is_shallow_end(oid)? {
+                        if self.is_shallow_end(oid)? {
                             headers.parents.clear();
+                        } else if let Some(parents) = replacement {
+                            headers.parents = parents;
                         }
                     }
                     Err(error) => return Err(error),
@@ -208,7 +204,13 @@ impl<'a> Walk<'a> {
 
     fn grafted_parents(&self, oid: Oid) -> Result<Option<Vec<Oid>>> {
         if self.graft_parents.get().is_none() {
-            let map = read_grafts(self.graft_file.as_deref(), oid.kind())?;
+            let map = match read_grafts(self.graft_file.as_deref(), oid.kind())? {
+                Some(map) => {
+                    advise_graft_file(self.repository, self.environment, self.odb.notices())?;
+                    map
+                }
+                None => HashMap::new(),
+            };
             let _ = self.graft_parents.set(map);
         }
         Ok(self.graft_parents.get().and_then(|map| map.get(&oid).cloned()))
@@ -303,12 +305,59 @@ fn read_shallow(path: &Path, hash: crate::oid::HashKind) -> Result<HashSet<Oid>>
         .collect()
 }
 
-fn read_grafts(path: Option<&Path>, hash: crate::oid::HashKind) -> Result<HashMap<Oid, Vec<Oid>>> {
-    let Some(path) = path else { return Ok(HashMap::new()) };
+/// Upstream `read_graft_file`'s advice when the deprecated file opens.
+const GRAFT_FILE_DEPRECATED: &[u8] =
+    b"Support for <GIT_DIR>/info/grafts is deprecated\n\
+      and will be removed in a future Git version.\n\
+      \n\
+      Please use \"git replace --convert-graft-file\"\n\
+      to convert the grafts into replace refs.\n\
+      \n\
+      Turn this message off by running\n\
+      \"git config set advice.graftFileDeprecated false\"";
+
+fn graft_path(repository: &Repository, environment: &Environment, directory: &Path) -> Option<PathBuf> {
+    match environment.get("GIT_GRAFT_FILE") {
+        Some(path) if path.is_empty() => None,
+        Some(path) => Some(directory.join(path)),
+        None => Some(repository.common_dir.join("info/grafts")),
+    }
+}
+
+fn advise_graft_file(repository: &Repository, environment: &Environment, notices: &Notices) -> Result<()> {
+    let advice = Advice::load(environment, &repository.config)?;
+    if advice.is_enabled(Topic::GraftFileDeprecated) {
+        advice.advise(GRAFT_FILE_DEPRECATED, notices);
+    }
+    Ok(())
+}
+
+/// Reads the deprecated graft file so its advice reaches the notices when a commit is read
+/// outside a [`Walk`]; upstream `prepare_commit_graft`.
+///
+/// # Errors
+///
+/// Returns an error when the graft file cannot be read or parsed, or when the advice settings
+/// cannot be loaded.
+pub fn prepare_commit_graft(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    directory: &Path,
+) -> Result<()> {
+    if read_grafts(graft_path(repository, environment, directory).as_deref(), odb.hash())?.is_some() {
+        advise_graft_file(repository, environment, odb.notices())?;
+    }
+    Ok(())
+}
+
+/// Every graft in the deprecated file, or `None` when the file did not open.
+fn read_grafts(path: Option<&Path>, hash: crate::oid::HashKind) -> Result<Option<HashMap<Oid, Vec<Oid>>>> {
+    let Some(path) = path else { return Ok(None) };
     let text = match fs::read(path) {
         Ok(text) => text,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(HashMap::new());
+            return Ok(None);
         }
         Err(error) => return Err(Error::io("cannot read", path, &error)),
     };
@@ -331,7 +380,7 @@ fn read_grafts(path: Option<&Path>, hash: crate::oid::HashKind) -> Result<HashMa
         }
         grafts.insert(commit, parents);
     }
-    Ok(grafts)
+    Ok(Some(grafts))
 }
 
 impl Walk<'_> {
