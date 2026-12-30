@@ -56,7 +56,6 @@ t6000-rev-list-misc	10,24
 t6001-rev-list-graft	14
 t6030-bisect-porcelain	70-71
 t6050-replace	35-37
-t6114-keep-packs	2-3
 t6120-describe	95
 t6422-merge-rename-corner-cases	27
 t6427-diff3-conflict-markers	8
