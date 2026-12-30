@@ -89,11 +89,11 @@ pub fn reset_index(
         };
         trees.push(tree);
     }
-    let Some(tree) = tree_of(odb, oid)? else {
+    let Some(target_tree) = tree_of(odb, oid)? else {
         odb.notices().error(format!("Failed to find tree of {}.", oid));
         return Err(Error::Status(128));
     };
-    trees.push(tree);
+    trees.push(target_tree);
     let recurse = recurse_submodules && update;
     let work_tree = repository.work_tree.as_deref();
     let old_entries = index.entries().to_vec();
@@ -106,7 +106,7 @@ pub fn reset_index(
             odb,
             work_tree,
         };
-        crate::submodule::worktree::remove_before_switch(&ctx, &gitmodules, &old_entries, tree)?;
+        crate::submodule::worktree::remove_before_switch(&ctx, &gitmodules, &old_entries, target_tree)?;
     }
     let settings = Settings::from_config(&repository.config)?;
     let options = UnpackOptions {
@@ -125,7 +125,7 @@ pub fn reset_index(
         quiet: false,
         exiting_early: false,
         dry_run: false,
-        skip_cache_tree_update: false,
+        skip_cache_tree_update: matches!(reset_type, Mode::Hard | Mode::Mixed),
         reset,
         prefix: None,
         head_idx: 1,
@@ -143,6 +143,9 @@ pub fn reset_index(
     let shadow = crate::submodule::worktree::without_submodule_recurse(repository, environment, directory)?;
     let unpack_repository = shadow.as_ref().unwrap_or(repository);
     unpack_trees_with_metadata(unpack_repository, environment, odb, index, &trees, &options, &settings, metadata)?;
+    if matches!(reset_type, Mode::Hard | Mode::Mixed) {
+        crate::cache_tree::prime_cache_tree(index, odb, &target_tree)?;
+    }
     if recurse && let Some(work_tree) = work_tree {
         let gitmodules = crate::submodule::Gitmodules::load(repository, odb, refs, index)?;
         let ctx = crate::submodule::worktree::Ctx {

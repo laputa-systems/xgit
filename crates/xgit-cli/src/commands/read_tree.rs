@@ -7,10 +7,9 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use xgit_core::cache_tree::{self, Answer, WriteFlags};
+use xgit_core::cache_tree;
 use xgit_core::index::{Index, Settings, Stage, WritePolicy, Worktree};
 use xgit_core::lockfile::Lock;
-use xgit_core::loose;
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{Answer as NameAnswer, ObjectNames, Options as NameOptions};
 use xgit_core::odb::{Notices, Odb};
@@ -366,13 +365,7 @@ fn read_tree(
         return Ok(0);
     }
     if trees.len() == 1 && options.prefix.is_none() {
-        let writer = loose::Writer::open(odb, &repository.config, &context.environment)?;
-        let flags = WriteFlags { missing_ok: true, ..WriteFlags::default() };
-        match cache_tree::write_tree(&mut index, odb, &writer, flags, None)? {
-            Answer::Tree(_) => {}
-            Answer::UnmergedIndex => return Err(Error::fatal("unable to write new index file")),
-            Answer::PrefixNotFound => return Err(Error::fatal("unable to write new index file")),
-        }
+        cache_tree::prime_cache_tree(&mut index, odb, &trees[0])?;
     }
     index.write(lock, &policy, &worktree, odb.notices(), || {
         Error::fatal("unable to write new index file")
