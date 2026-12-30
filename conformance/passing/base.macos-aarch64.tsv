@@ -684,7 +684,7 @@ t6110-rev-list-sparse	1-2
 t6111-rev-list-treesame	1-65
 t6112-rev-list-filters-objects	1-53
 t6113-rev-list-bitmap-filters	1-14
-t6114-keep-packs	1
+t6114-keep-packs	1-3
 t6115-rev-list-du	1-17
 t6120-describe	1-94,96-101,103-104,106-114,123
 t6130-pathspec-noglob	1-21
