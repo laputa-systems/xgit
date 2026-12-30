@@ -970,12 +970,8 @@ fn write_impl(
         return Ok(0);
     }
     if options.incremental {
-        if let Some(midx) = &existing {
-            link_root_to_chain(ctx, midx)?;
-        }
         let checksum = checksum_oid(&built.checksum_hex, ctx.hash);
         let layer_path = split_midx_filename_ext(&ctx.objects_dir, &checksum, "midx");
-        write_layer_file(ctx, &layer_path, &built.bytes)?;
         write_sidecars(
             ctx,
             &options,
@@ -988,6 +984,10 @@ fn write_impl(
             &built.pack_order,
             &built.revindex_bytes,
         )?;
+        if let Some(midx) = &existing {
+            link_root_to_chain(ctx, midx)?;
+        }
+        write_layer_file(ctx, &layer_path, &built.bytes)?;
         if options.no_chain {
             out.write_all(built.checksum_hex.as_bytes())
                 .and_then(|()| out.write_all(b"\n"))
@@ -1012,7 +1012,6 @@ fn write_impl(
     }
     let checksum = checksum_oid(&built.checksum_hex, ctx.hash);
     let root = midx_filename(&ctx.objects_dir);
-    write_locked(ctx, &root, &built.bytes)?;
     write_sidecars(
         ctx,
         &options,
@@ -1025,6 +1024,7 @@ fn write_impl(
         &built.pack_order,
         &built.revindex_bytes,
     )?;
+    write_locked(ctx, &root, &built.bytes)?;
     clear_midx_files(ctx, &[built.checksum_hex.clone()], false)?;
     Ok(0)
 }
