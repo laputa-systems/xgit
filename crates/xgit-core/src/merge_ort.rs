@@ -216,6 +216,7 @@ pub enum MessageKind {
     ConflictSubmoduleNullMergeBase,
     ErrorSubmoduleCorrupt,
     ErrorThreeWayContentMergeFailed,
+    ErrorCollectMergeInfo,
 }
 
 impl MessageKind {
@@ -256,6 +257,7 @@ impl MessageKind {
             Self::ErrorThreeWayContentMergeFailed => {
                 "ERROR (three-way content merge failed)"
             }
+            Self::ErrorCollectMergeInfo => "ERROR (collecting merge info)",
         }
     }
 
@@ -273,7 +275,12 @@ impl MessageKind {
 
     /// Upstream `ERROR_*` types: shown instead of regular conflicts when a merge fails.
     pub fn is_error(self) -> bool {
-        matches!(self, Self::ErrorSubmoduleCorrupt | Self::ErrorThreeWayContentMergeFailed)
+        matches!(
+            self,
+            Self::ErrorSubmoduleCorrupt
+                | Self::ErrorThreeWayContentMergeFailed
+                | Self::ErrorCollectMergeInfo
+        )
     }
 }
 

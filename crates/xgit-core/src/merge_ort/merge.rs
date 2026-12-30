@@ -397,7 +397,11 @@ fn count_tree_level(
     Ok(count)
 }
 
-fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>) -> Result<()> {
+fn flatten_tree(
+    odb: &Odb,
+    tree_oid: Oid,
+    out: &mut BTreeMap<Vec<u8>, FlatEntry>,
+) -> Result<Option<Vec<u8>>> {
     let mut stack = vec![(Vec::new(), tree_oid)];
     while let Some((prefix, oid)) = stack.pop() {
         let Some(object) = odb.read(&oid)? else {
@@ -413,7 +417,9 @@ fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>
             let entry = entry?;
             let mut path = prefix.clone();
             path.extend_from_slice(entry.name);
-            out.insert(path.clone(), FlatEntry { mode: entry.mode.bits(), oid: entry.oid });
+            if out.insert(path.clone(), FlatEntry { mode: entry.mode.bits(), oid: entry.oid }).is_some() {
+                return Ok(Some(path));
+            }
             if entry.mode.is_directory() {
                 let mut child_prefix = path;
                 child_prefix.push(b'/');
@@ -424,7 +430,7 @@ fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>
             stack.push(child);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 impl<'a> MergeState<'a> {
@@ -764,9 +770,46 @@ impl<'a> MergeState<'a> {
     }
 
     fn collect_merge_info(&mut self, base_tree: Oid, side1_tree: Oid, side2_tree: Oid) -> Result<()> {
-        flatten_tree(self.odb, base_tree, &mut self.base_tree)?;
-        flatten_tree(self.odb, side1_tree, &mut self.side_trees[0])?;
-        flatten_tree(self.odb, side2_tree, &mut self.side_trees[1])?;
+        let mut duplicate = flatten_tree(self.odb, base_tree, &mut self.base_tree)?;
+        if duplicate.is_none() {
+            duplicate = flatten_tree(self.odb, side1_tree, &mut self.side_trees[0])?;
+        }
+        if duplicate.is_none() {
+            duplicate = flatten_tree(self.odb, side2_tree, &mut self.side_trees[1])?;
+        }
+        if let Some(path) = duplicate {
+            let first = message([
+                &"error: tree has duplicate entries for '" as _,
+                &path as _,
+                &"'" as _,
+            ]);
+            let base = base_tree.to_string();
+            let side1 = side1_tree.to_string();
+            let side2 = side2_tree.to_string();
+            let second = message([
+                &"error: collecting merge info failed for trees " as _,
+                &base as _,
+                &", " as _,
+                &side1 as _,
+                &", " as _,
+                &side2 as _,
+            ]);
+            let messages = vec![
+                Message {
+                    paths: vec![path.clone()],
+                    kind: MessageKind::ErrorCollectMergeInfo,
+                    text: first,
+                },
+                Message {
+                    paths: vec![path.clone()],
+                    kind: MessageKind::ErrorCollectMergeInfo,
+                    text: second,
+                },
+            ];
+            self.conflicts.insert(path, messages);
+            self.failed = true;
+            return Ok(());
+        }
         let mut all: BTreeSet<Vec<u8>> = BTreeSet::new();
         all.extend(self.base_tree.keys().cloned());
         all.extend(self.side_trees[0].keys().cloned());
@@ -862,12 +905,7 @@ impl<'a> MergeState<'a> {
                 match_mask,
             }
         };
-        if self.paths.insert(path.to_vec(), info).is_some() {
-            return Err(Error::fatal(format!(
-                "tree has duplicate entries for '{}'",
-                String::from_utf8_lossy(path)
-            )));
-        }
+        self.paths.insert(path.to_vec(), info);
         Ok(())
     }
 
