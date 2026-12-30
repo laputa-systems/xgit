@@ -51,7 +51,6 @@ t4058-diff-duplicates	8-10,15
 t4059-diff-submodule-not-initialized	4-5,8
 t4064-diff-oidfind	4,9
 t4067-diff-partial-clone	1-2,5,9
-t4200-rerere	23,27-29,33-34,39
 t4202-log	129-136
 t4203-mailmap	27,29,50
 t4204-patch-id	5
