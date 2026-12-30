@@ -288,6 +288,19 @@ fn add_commented_lines(out: &mut Vec<u8>, comment: &[u8], text: &[u8]) {
     super::todo::add_commented_lines(out, comment, text);
 }
 
+fn add_commented_lines_skipping_existing(out: &mut Vec<u8>, comment: &[u8], text: &[u8]) {
+    let mut rest = text;
+    while !comment.is_empty() && rest.starts_with(comment) {
+        let count = rest
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(rest.len(), |offset| offset + 1);
+        out.extend_from_slice(&rest[..count]);
+        rest = &rest[count..];
+    }
+    add_commented_lines(out, comment, rest);
+}
+
 fn update_comment_bufs(buf1: &mut Vec<u8>, buf2: &mut Vec<u8>, n: usize, comment: &[u8]) {
     buf1.clear();
     buf1.extend_from_slice(comment);
@@ -312,7 +325,7 @@ fn update_squash_message_for_fixup(msg: &mut Vec<u8>, comment: &[u8]) {
     let mut at = 0usize;
     let copy = |out: &mut Vec<u8>, from: usize, to: usize, commented: bool, comment: &[u8]| {
         if commented {
-            add_commented_lines(out, comment, &orig[from..to]);
+            add_commented_lines_skipping_existing(out, comment, &orig[from..to]);
         } else {
             out.extend_from_slice(&orig[from..to]);
         }
@@ -345,7 +358,10 @@ fn update_squash_message_for_fixup(msg: &mut Vec<u8>, comment: &[u8]) {
             i += 1;
             update_comment_bufs(&mut buf1, &mut buf2, i, comment);
         } else {
-            at += 1;
+            at = orig[at..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(orig.len(), |offset| at + offset + 1);
         }
     }
     copy(msg, start, orig.len(), copy_commented, comment);
