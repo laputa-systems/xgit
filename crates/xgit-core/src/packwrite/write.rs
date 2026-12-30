@@ -55,7 +55,7 @@ pub(super) fn write_pack(
     if packer.options.non_empty && packer.entries.nr_result == 0 && reuse.is_none() {
         return Ok(Outcome { written: 0, deltas: 0, bytes: 0, pack_reused: 0, packs_reused: 0 });
     }
-    super::delta_search::prepare(packer)?;
+    super::delta_search::prepare(packer, &mut *stderr)?;
     let order = compute_write_order(packer)?;
     let total = packer.entries.nr_result;
     let reuse_total = reuse.as_ref().map_or(0, |plan| plan.objects as usize);
@@ -366,10 +366,22 @@ fn compute_write_order(packer: &PackWrite<'_>) -> Result<Vec<usize>> {
             children[base].push(at);
         }
     }
+    let layers = packer.pack_layers();
+    let max_layers = if layers.is_some() { 2 } else { 1 };
     let mut order = Vec::with_capacity(count);
     let mut filled = vec![false; count];
-    fn add(at: usize, order: &mut Vec<usize>, filled: &mut [bool], entries: &[Entry]) {
-        if entries[at].preferred_base || filled[at] {
+    let layer_matches = |at: usize, write_layer: usize| -> bool {
+        layers.as_ref().is_none_or(|layers| usize::from(layers.get(at).copied().unwrap_or(1)) == write_layer)
+    };
+    fn add(
+        at: usize,
+        order: &mut Vec<usize>,
+        filled: &mut [bool],
+        entries: &[Entry],
+        write_layer: usize,
+        layer_matches: &impl Fn(usize, usize) -> bool,
+    ) {
+        if entries[at].preferred_base || filled[at] || !layer_matches(at, write_layer) {
             return;
         }
         filled[at] = true;
@@ -381,6 +393,8 @@ fn compute_write_order(packer: &PackWrite<'_>) -> Result<Vec<usize>> {
         filled: &mut [bool],
         entries: &[Entry],
         children: &[Vec<usize>],
+        write_layer: usize,
+        layer_matches: &impl Fn(usize, usize) -> bool,
     ) {
         let mut root = at;
         while let Some(base) = entries[root].delta_base {
@@ -392,43 +406,55 @@ fn compute_write_order(packer: &PackWrite<'_>) -> Result<Vec<usize>> {
             filled: &mut [bool],
             entries: &[Entry],
             children: &[Vec<usize>],
+            write_layer: usize,
+            layer_matches: &impl Fn(usize, usize) -> bool,
         ) {
-            add(at, order, filled, entries);
+            add(at, order, filled, entries, write_layer, layer_matches);
             for &child in &children[at] {
-                visit(child, order, filled, entries, children);
+                visit(child, order, filled, entries, children, write_layer, layer_matches);
             }
         }
-        visit(root, order, filled, entries, children);
+        visit(root, order, filled, entries, children, write_layer, layer_matches);
     }
-    if !tagged.iter().any(|&value| value) {
-        for at in 0..count {
-            add(at, &mut order, &mut filled, entries);
+    for write_layer in 0..max_layers {
+        if !tagged.iter().any(|&value| value) {
+            for at in 0..count {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
+            continue;
         }
-        return Ok(order);
-    }
-    let mut first = 0usize;
-    while first < count && !tagged[first] {
-        add(first, &mut order, &mut filled, entries);
-        first += 1;
-    }
-    for (at, &is_tagged) in tagged.iter().enumerate().skip(first) {
-        if is_tagged {
-            add(at, &mut order, &mut filled, entries);
+        let mut first = 0usize;
+        while first < count && !tagged[first] {
+            add(first, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            first += 1;
         }
-    }
-    for (at, entry) in entries.iter().enumerate().skip(first) {
-        if matches!(entry.kind, Some(ObjectKind::Commit | ObjectKind::Tag)) {
-            add(at, &mut order, &mut filled, entries);
+        for (at, &is_tagged) in tagged.iter().enumerate().skip(first) {
+            if is_tagged {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
         }
-    }
-    for (at, entry) in entries.iter().enumerate().skip(first) {
-        if entry.kind == Some(ObjectKind::Tree) {
-            add(at, &mut order, &mut filled, entries);
+        for (at, entry) in entries.iter().enumerate().skip(first) {
+            if matches!(entry.kind, Some(ObjectKind::Commit | ObjectKind::Tag)) {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
         }
-    }
-    for at in first..count {
-        if !filled[at] {
-            family(at, &mut order, &mut filled, entries, &children);
+        for (at, entry) in entries.iter().enumerate().skip(first) {
+            if entry.kind == Some(ObjectKind::Tree) {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
+        }
+        for at in first..count {
+            if !filled[at] && layer_matches(at, write_layer) {
+                family(
+                    at,
+                    &mut order,
+                    &mut filled,
+                    entries,
+                    &children,
+                    write_layer,
+                    &layer_matches,
+                );
+            }
         }
     }
     Ok(order)

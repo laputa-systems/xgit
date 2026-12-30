@@ -465,11 +465,13 @@ crates/xgit-core/src/pretty/trailers.rs	git	trailer.c	GPL-2.0-only
 crates/xgit-core/src/pretty/utf8.rs	git	utf8.c	GPL-2.0-only
 crates/xgit-cli/src/commands/pack_objects.rs	git	builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite.rs	git	builtin/pack-objects.c pack-objects.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/delta_islands.rs	git	delta-islands.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/delta_search.rs	git	builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/entry.rs	git	builtin/pack-objects.c pack-objects.h	GPL-2.0-only
 crates/xgit-core/src/packwrite/input.rs	git	builtin/pack-objects.c revision.c list-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/modes.rs	git	builtin/pack-objects.c reachable.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/packs.rs	git	packfile.c pack-mtimes.c pack-write.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/path_walk.rs	git	path-walk.c builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/reuse.rs	git	builtin/pack-objects.c pack-bitmap.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/select.rs	git	builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/sparse.rs	git	revision.c list-objects.c	GPL-2.0-only

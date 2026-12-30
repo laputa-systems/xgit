@@ -2,11 +2,13 @@
 //!
 //! Ported from upstream `builtin/pack-objects.c`, `pack-write.c` and `pack-objects.c`.
 
+mod delta_islands;
 mod delta_search;
 mod entry;
 mod input;
 mod packs;
 mod modes;
+mod path_walk;
 mod reuse;
 mod select;
 mod sparse;
@@ -182,7 +184,8 @@ impl Options {
         let experimental = config.flag("feature.experimental")?.unwrap_or(false);
         let sparse_from_config = config.flag("pack.usesparse")?.unwrap_or(true);
         let path_walk_from_config =
-            config.flag("pack.usepathwalk")?.unwrap_or(manyfiles || experimental);
+            config.flag("pack.usepathwalk")?.unwrap_or(manyfiles || experimental)
+                || environment.flag("GIT_TEST_PACK_PATH_WALK", false)?;
         let sparse = match environment.get("GIT_TEST_PACK_SPARSE") {
             Some(value) => parse_bool(value.as_bytes()).ok_or_else(|| {
                 let mut text = b"bad boolean environment value '".to_vec();
@@ -381,6 +384,13 @@ impl Options {
             );
             self.name_hash_version = 1;
         }
+        if !self.path_walk
+            && self.path_walk_from_config
+            && self.use_bitmap_index != Some(true)
+            && self.revs
+        {
+            self.path_walk = true;
+        }
         if self.path_walk && !self.revs {
             self.path_walk = false;
         }
@@ -485,9 +495,6 @@ pub(crate) fn run_with_input(
     out: Output<'_>,
     stderr: &mut dyn Write,
 ) -> Result<u8> {
-    if options.delta_islands && repository.config.get_all("pack.island").next().is_some() {
-        return Err(Error::unsupported("--delta-islands with pack.island"));
-    }
     let refs = Refs::open(repository)?;
     let mut odb = Odb::open(repository, environment, directory, &refs)?.without_replacements();
     if options.exclude_promisor_objects || options.missing != Missing::Error {
@@ -508,6 +515,8 @@ pub(crate) fn run_with_input(
         hash: repository.format.hash,
         packs,
         entries: EntrySet::default(),
+        islands: None,
+        regions: Vec::new(),
         attributes: None,
         pbase_trees: Vec::new(),
         pbase_paths: std::collections::HashSet::new(),
@@ -593,6 +602,8 @@ pub(super) struct PackWrite<'a> {
     pub hash: HashKind,
     pub packs: Packs,
     pub entries: EntrySet,
+    pub islands: Option<delta_islands::Islands>,
+    pub regions: Vec<(usize, usize)>,
     pub attributes: Option<crate::attributes::Attributes>,
     pub pbase_trees: Vec<Oid>,
     pub pbase_paths: std::collections::HashSet<u32>,
@@ -750,5 +761,19 @@ mod tests {
         let (options, stderr) = validated(|options| options.pack_size_limit = 1);
         assert_eq!(options.pack_size_limit, 1024 * 1024);
         assert_eq!(stderr, b"warning: minimum pack size limit is 1 MiB\n");
+    }
+
+    #[test]
+    fn configured_path_walk_turns_off_for_an_incompatible_filter() {
+        let (options, stderr) = validated(|options| {
+            options.path_walk_from_config = true;
+            options.filter = Some(crate::list_filter::FilterOptions::TreeDepth(1));
+        });
+        assert!(!options.path_walk);
+        assert_eq!(stderr, b"warning: cannot use --filter with --path-walk\n");
+
+        let (options, stderr) = validated(|options| options.path_walk_from_config = true);
+        assert!(options.path_walk);
+        assert!(stderr.is_empty());
     }
 }
