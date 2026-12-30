@@ -461,7 +461,7 @@ t4153-am-resume-override-opts	1-6
 t4200-rerere	1-44
 t4201-shortlog	1-34
 t4202-log	1-37,39-80,82-128,137-155
-t4203-mailmap	1-26,28,30-49,51-81
+t4203-mailmap	1-81
 t4204-patch-id	1-4,6-24,26
 t4205-log-pretty-formats	1-15,17-120
 t4206-log-follow-harder-copies	1-7
