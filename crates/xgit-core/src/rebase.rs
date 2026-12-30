@@ -821,7 +821,8 @@ fn complete_action(
     )
     .map_err(Failure::into_error)?;
     let onto_oid = *onto;
-    if state::state_path(session.repository, "apply-backend").exists() && !session.options.quiet {
+    let apply_mode = state::state_path(session.repository, "apply-backend").exists();
+    if apply_mode && !session.options.quiet {
         session
             .write_out(b"First, rewinding head to replay your work on top of it...\n")
             .map_err(Failure::into_error)?;
@@ -830,13 +831,53 @@ fn complete_action(
     if state::worktree_dirty(session, b"rebase", None, true).map_err(Failure::into_error)? {
         return Ok(1);
     }
+    let rebased_patches = if apply_mode {
+        match open_rebased_patches(session.repository) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                // Upstream fails before `git am --rebasing` creates the state directory;
+                // only a saved autostash keeps it.
+                let dir = state::apply_dir(session.repository);
+                if !dir.join("autostash").exists() {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let data = format!("{}\n", reparsed.total_nr.max(reparsed.count_commands()));
     state::write_state(session.repository, "end", data.as_bytes())?;
     let mut ctx = ReplayCtx::default();
-    match ops::pick_commits(session, &mut reparsed, &mut ctx).map_err(Failure::into_error) {
+    let picked = ops::pick_commits(session, &mut reparsed, &mut ctx).map_err(Failure::into_error);
+    if let Some(path) = &rebased_patches {
+        let _ = fs::remove_file(path);
+    }
+    match picked {
         Ok(status) => Ok(i32::from(status)),
         Err(_) => Ok(1),
     }
+}
+
+/// Upstream `run_am` opens `.git/rebased-patches` for writing before it prepares patches.
+fn open_rebased_patches(repository: &Repository) -> Result<std::path::PathBuf> {
+    let path = repository.git_dir.join("rebased-patches");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|error| {
+            let display = repository.setup.git_dir.join("rebased-patches");
+            let mut message = b"could not open '".to_vec();
+            message.extend_from_slice(display.as_os_str().as_bytes());
+            message.extend_from_slice(b"' for writing: ");
+            message.extend_from_slice(crate::error::errno_text(&error).as_bytes());
+            Error::Failed { message, status: 1 }
+        })?;
+    drop(file);
+    Ok(path)
 }
 
 fn skip_unnecessary_picks(
