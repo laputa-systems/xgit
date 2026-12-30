@@ -1047,6 +1047,15 @@ impl<'a> LogTree<'a> {
         let output_format = self.options.diff.output_format;
         let recursive = self.options.diff.recursive;
         self.options.diff.recursive = true;
+        // Upstream `diff_tree_combined` intersects the multitree paths and filters them with
+        // `combined_objfind`, unless another diffcore transformation forces a per-parent scan.
+        let generic_pathscan = diff::combine::needs_generic_pathscan(&self.options.diff)
+            || self.options.follow_renames;
+        let find_object = self.options.diff.find_object;
+        let combined_objfind = find_object.filter(|_| !generic_pathscan);
+        if combined_objfind.is_some() {
+            self.options.diff.find_object = None;
+        }
         let mut paths: Vec<diff::combine::CombinedPath> = Vec::new();
         for (index, parent) in parents.iter().enumerate() {
             let Some(parent_tree) = self.parent_tree(*parent)? else { continue };
@@ -1071,6 +1080,10 @@ impl<'a> LogTree<'a> {
         }
         self.options.diff.output_format = output_format;
         self.options.diff.recursive = recursive;
+        self.options.diff.find_object = find_object;
+        if let Some(object) = combined_objfind {
+            paths = diff::combine::objfind_paths(paths, &object);
+        }
         if paths.is_empty() {
             return Ok(true);
         }
