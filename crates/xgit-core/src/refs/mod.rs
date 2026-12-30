@@ -323,6 +323,46 @@ impl Refs {
         follow(&*self.backend, name, first)
     }
 
+    /// The error for a default revision that does not resolve, upstream `diagnose_missing_default`:
+    /// a symbolic ref leading to a missing ref names the branch that has no commits yet, while a
+    /// broken ref, a badly named target or a non-symbolic miss appears to be broken.
+    pub fn missing_default_error(&self, name: &[u8]) -> Error {
+        let broken = || Error::fatal("your current branch appears to be broken");
+        if !name::is_valid(name) {
+            return broken();
+        }
+        let mut current = name.to_vec();
+        let mut symbolic = false;
+        for _ in 0..MAX_SYMBOLIC_DEPTH {
+            let target = match self.read(&current) {
+                Ok(target) => target,
+                Err(_) => return broken(),
+            };
+            match target {
+                Some(Target::Symbolic(next)) => {
+                    if !name::is_valid(&next) {
+                        return broken();
+                    }
+                    symbolic = true;
+                    current = next;
+                }
+                Some(Target::Oid(_)) | None => {
+                    if !symbolic {
+                        return broken();
+                    }
+                    let branch = current.strip_prefix(b"refs/heads/").unwrap_or(&current);
+                    return Error::fatal(message([
+                        &"your current branch '" as _,
+                        &branch as _,
+                        &"' does not have any commits yet" as _,
+                    ]));
+                }
+                Some(Target::Broken) => return broken(),
+            }
+        }
+        broken()
+    }
+
     /// The refs below `refs/` whose name starts with `prefix`, sorted by name. Refs that do not
     /// resolve are left out; [`Self::list_all`] has them.
     pub fn list(&self, prefix: &[u8]) -> Result<Vec<Reference>> {
