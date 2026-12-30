@@ -557,37 +557,89 @@ fn emit_filepair_lines(
     }
 }
 
+/// Upstream `sane_truncate_line`: the length of the longest prefix of `line` made of complete
+/// UTF-8 characters. Upstream `pick_one_utf8_char` also refuses the two noncharacters.
+fn sane_truncate_line(line: &[u8]) -> usize {
+    let valid = match std::str::from_utf8(line) {
+        Ok(_) => line.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    let prefix = &line[..valid];
+    for (at, &byte) in prefix.iter().enumerate() {
+        if byte == 0xef
+            && prefix.get(at + 1) == Some(&0xbf)
+            && prefix.get(at + 2).is_some_and(|&next| next & 0xfe == 0xbe)
+        {
+            return at;
+        }
+    }
+    valid
+}
+
+/// Upstream `xdl_format_hunk_hdr` followed by `fn_out_consume`'s `sane_truncate_line` and
+/// `emit_hunk_header`.
 fn hunk_header_text(
     options: &Options,
     hunk: &xdiff::Hunk,
     out: &mut Vec<u8>,
     always_counts: bool,
 ) {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"@@ -");
+    raw.extend_from_slice(hunk.old_start.to_string().as_bytes());
+    if always_counts || hunk.old_count != 1 {
+        raw.extend_from_slice(format!(",{}", hunk.old_count).as_bytes());
+    }
+    raw.extend_from_slice(b" +");
+    raw.extend_from_slice(hunk.new_start.to_string().as_bytes());
+    if always_counts || hunk.new_count != 1 {
+        raw.extend_from_slice(format!(",{}", hunk.new_count).as_bytes());
+    }
+    raw.extend_from_slice(b" @@");
+    let header_end = raw.len();
+    if !hunk.func.is_empty() {
+        raw.push(b' ');
+        // Upstream `xdl_format_hunk_hdr` formats into `char buf[128]`, keeping one byte for
+        // the newline; the line-range path uses a strbuf instead.
+        let room = if always_counts { hunk.func.len() } else { 127usize.saturating_sub(raw.len()) };
+        raw.extend_from_slice(&hunk.func[..hunk.func.len().min(room)]);
+    }
+    raw.push(b'\n');
+    let org_len = sane_truncate_line(&raw);
+    let mut len = org_len;
+    for i in 1..3 {
+        if let Some(at) = len.checked_sub(i)
+            && matches!(raw[at], b'\r' | b'\n')
+        {
+            len -= 1;
+        }
+    }
     let frag = options.slot(SLOT_FRAGINFO);
+    let context = options.slot(SLOT_CONTEXT);
+    let func_info = options.slot(SLOT_FUNCINFO);
     let reset = options.reset();
     out.extend_from_slice(&options.line_prefix);
     out.extend_from_slice(frag);
-    out.extend_from_slice(b"@@ -");
-    out.extend_from_slice(hunk.old_start.to_string().as_bytes());
-    if always_counts || hunk.old_count != 1 {
-        out.extend_from_slice(format!(",{}", hunk.old_count).as_bytes());
-    }
-    out.extend_from_slice(b" +");
-    out.extend_from_slice(hunk.new_start.to_string().as_bytes());
-    if always_counts || hunk.new_count != 1 {
-        out.extend_from_slice(format!(",{}", hunk.new_count).as_bytes());
-    }
-    out.extend_from_slice(b" @@");
+    out.extend_from_slice(&raw[..header_end]);
     out.extend_from_slice(reset);
-    if !hunk.func.is_empty() {
-        out.extend_from_slice(options.slot(SLOT_CONTEXT));
-        out.push(b' ');
-        out.extend_from_slice(reset);
-        out.extend_from_slice(options.slot(SLOT_FUNCINFO));
-        out.extend_from_slice(&hunk.func);
+    let mut blank_end = header_end;
+    while blank_end < len && matches!(raw[blank_end], b' ' | b'\t') {
+        blank_end += 1;
+    }
+    if blank_end > header_end {
+        out.extend_from_slice(context);
+        out.extend_from_slice(&raw[header_end..blank_end]);
         out.extend_from_slice(reset);
     }
-    out.push(b'\n');
+    if blank_end < len {
+        out.extend_from_slice(func_info);
+        out.extend_from_slice(&raw[blank_end..len]);
+        out.extend_from_slice(reset);
+    }
+    out.extend_from_slice(&raw[len..org_len]);
+    if out.last() != Some(&b'\n') {
+        out.push(b'\n');
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1875,6 +1927,43 @@ mod tests {
             assert!(line.starts_with(b"XL "), "missing prefix on {line:?}");
         }
         assert!(out.ends_with(b"XL \n"));
+    }
+
+    #[test]
+    fn hunk_header_funcname_ends_on_a_utf8_boundary() {
+        let n = "日本語".as_bytes();
+        let mut func = b"L  ".to_vec();
+        for _ in 0..13 {
+            func.extend_from_slice(n);
+        }
+        func.truncate(80);
+        let hunk = xdiff::Hunk {
+            old_start: 13,
+            old_count: 7,
+            new_start: 13,
+            new_count: 7,
+            func,
+            lines: Vec::new(),
+        };
+        let mut out = Vec::new();
+        hunk_header_text(&Options::new(), &hunk, &mut out, false);
+        let mut expected = b"@@ -13,7 +13,7 @@ L  ".to_vec();
+        for _ in 0..8 {
+            expected.extend_from_slice(n);
+        }
+        expected.extend_from_slice("日".as_bytes());
+        expected.push(b'\n');
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn sane_truncate_line_stops_before_invalid_utf8() {
+        assert_eq!(sane_truncate_line(b"ab\xe6\x97\xa5\xe6\x9c"), 5);
+        assert_eq!(sane_truncate_line(b"ab\xffcd"), 2);
+        assert_eq!(sane_truncate_line(b"ab\xc0\xaf"), 2);
+        assert_eq!(sane_truncate_line(b"\xed\xa0\x80"), 0);
+        assert_eq!(sane_truncate_line(b"ab\xef\xbf\xbe"), 2);
+        assert_eq!(sane_truncate_line("日本語".as_bytes()), 9);
     }
 
     #[test]
