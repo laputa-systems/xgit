@@ -9,7 +9,8 @@ use crate::oid::Oid;
 use crate::tree::{Mode, entries as tree_entries};
 use crate::{Error, Result};
 
-use super::Engine;
+use super::store::LastObject;
+use super::{Engine, MAX_PACK_ID};
 
 pub(crate) const S_IFDIR: u16 = 0o040_000;
 pub(crate) const S_IFREG: u16 = 0o100_000;
@@ -29,6 +30,14 @@ pub(crate) fn is_gitlink(mode: u16) -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Content {
     pub(crate) entries: Vec<Entry>,
+    pub(crate) delta_depth: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TreePrevious {
+    pub(crate) oid: Oid,
+    pub(crate) mode: u16,
+    pub(crate) no_delta: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -37,15 +46,41 @@ pub(crate) struct Entry {
     pub(crate) mode: u16,
     pub(crate) oid: Option<Oid>,
     pub(crate) tree: Option<Box<Content>>,
+    pub(crate) previous: Option<TreePrevious>,
 }
 
 impl Entry {
     pub(crate) fn root() -> Self {
-        Self { name: Vec::new(), mode: S_IFDIR, oid: None, tree: None }
+        Self { name: Vec::new(), mode: S_IFDIR, oid: None, tree: None, previous: None }
     }
 
     pub(crate) fn empty_dir(name: Vec<u8>) -> Self {
-        Self { name, mode: S_IFDIR, oid: None, tree: Some(Box::new(Content::default())) }
+        Self {
+            name,
+            mode: S_IFDIR,
+            oid: None,
+            tree: Some(Box::new(Content::default())),
+            previous: None,
+        }
+    }
+
+    /// The tree is about to change: remember the stored version a delta can base on.
+    fn mark_dirty(&mut self) {
+        let Some(oid) = self.oid.take() else { return };
+        if self.previous.is_none() {
+            self.previous = Some(TreePrevious { oid, mode: self.mode, no_delta: false });
+        }
+    }
+
+    /// A whole subtree is replaced, as upstream `NO_DELTA`: the old version is no base.
+    fn disable_previous_delta(&mut self) {
+        if let Some(previous) = self.previous.as_mut() {
+            previous.no_delta = true;
+            return;
+        }
+        if let Some(oid) = self.oid.take() {
+            self.previous = Some(TreePrevious { oid, mode: self.mode, no_delta: true });
+        }
     }
 }
 
@@ -68,7 +103,7 @@ fn dup_content(source: &Content) -> Box<Content> {
         };
         entries.push(copy);
     }
-    Box::new(Content { entries })
+    Box::new(Content { entries, delta_depth: source.delta_depth })
 }
 
 fn compare(a: &Entry, b: &Entry) -> Ordering {
@@ -78,6 +113,22 @@ fn compare(a: &Entry, b: &Entry) -> Ordering {
     )
 }
 
+fn mark_tree_path_dirty(root: &mut Entry, indices: &[usize]) -> Result<()> {
+    let mut node = root;
+    node.mark_dirty();
+    for &index in indices {
+        let Some(tree) = node.tree.as_deref_mut() else {
+            return Err(Error::fatal("tree missing"));
+        };
+        let Some(next) = tree.entries.get_mut(index) else {
+            return Err(Error::fatal("tree missing"));
+        };
+        node = next;
+        node.mark_dirty();
+    }
+    Ok(())
+}
+
 impl Engine<'_> {
     pub(super) fn load_tree(&mut self, root: &mut Entry) -> Result<()> {
         if root.tree.is_some() {
@@ -85,6 +136,12 @@ impl Engine<'_> {
         }
         let mut content = Content::default();
         if let Some(oid) = root.oid {
+            if let Some(record) = self.objects.get(&oid)
+                && record.pack_id != MAX_PACK_ID
+                && record.kind == ObjectKind::Tree
+            {
+                content.delta_depth = record.depth;
+            }
             let (kind, data) = match self.objects.get(&oid) {
                 Some(record) if record.data.is_some() => {
                     (record.kind, record.data.clone().unwrap_or_default())
@@ -105,6 +162,7 @@ impl Engine<'_> {
                     mode,
                     oid: Some(item.oid),
                     tree: None,
+                    previous: None,
                 });
             }
         }
@@ -125,6 +183,13 @@ impl Engine<'_> {
                 self.store_tree(entry)?;
             }
         }
+        self.store_tree_content(root)
+    }
+
+    /// Writes one tree after its subtrees; kept out of the recursive frame so deep trees fit
+    /// the stack.
+    fn store_tree_content(&mut self, root: &mut Entry) -> Result<()> {
+        let Some(tree) = root.tree.as_deref_mut() else { return Ok(()) };
         tree.entries.sort_by(compare);
         let mut data = Vec::new();
         for entry in &tree.entries {
@@ -140,8 +205,26 @@ impl Engine<'_> {
                 None => data.extend_from_slice(&[0; 32][..self.hash.raw_len()]),
             }
         }
-        let (oid, _) = self.store_object(ObjectKind::Tree, &data, 0)?;
+        let mut last = LastObject::default();
+        if let Some(previous) = &root.previous
+            && is_dir(previous.mode)
+            && !previous.no_delta
+            && let Some(record) = self.objects.get(&previous.oid)
+            && record.pack_id == self.pack_id
+            && record.kind == ObjectKind::Tree
+            && let Some(base) = &record.data
+        {
+            last.data = base.clone();
+            last.offset = record.offset;
+            last.depth = tree.delta_depth;
+        }
+        let (oid, _) = self.store_object_with_last(ObjectKind::Tree, &data, 0, Some(&mut last))?;
+        tree.delta_depth = last.depth;
+        for entry in tree.entries.iter_mut() {
+            entry.previous = None;
+        }
         root.oid = Some(oid);
+        root.previous = None;
         Ok(())
     }
 
@@ -158,6 +241,7 @@ impl Engine<'_> {
         root.mode = mode;
         root.oid = oid;
         root.tree = newtree;
+        root.previous = None;
         Ok(())
     }
 
@@ -169,67 +253,81 @@ impl Engine<'_> {
         mode: u16,
         subtree: Option<Box<Content>>,
     ) -> Result<bool> {
-        let slash = path.iter().position(|&byte| byte == b'/');
-        let n = slash.unwrap_or(path.len());
-        if n == 0 {
-            return Err(Error::fatal("empty path component found in input"));
-        }
-        if slash.is_none() && !is_dir(mode) && subtree.is_some() {
-            return Err(Error::fatal("non-directories cannot have subtrees"));
-        }
-        if root.tree.is_none() {
-            self.load_tree(root)?;
-        }
-        let name = &path[..n];
-        let index = root.tree.as_ref().and_then(|tree| tree.entries.iter().position(|e| e.name == name));
-        if let Some(index) = index {
-            let Some(tree) = root.tree.as_mut() else { return Err(Error::fatal("tree missing")) };
-            let found = &mut tree.entries[index];
-            match slash {
-                None => {
+        let mut indices: Vec<usize> = Vec::new();
+        let mut node: &mut Entry = root;
+        let mut segment = path;
+        loop {
+            let Some(slash) = segment.iter().position(|&byte| byte == b'/') else {
+                if segment.is_empty() {
+                    return Err(Error::fatal("empty path component found in input"));
+                }
+                if !is_dir(mode) && subtree.is_some() {
+                    return Err(Error::fatal("non-directories cannot have subtrees"));
+                }
+                if node.tree.is_none() {
+                    self.load_tree(node)?;
+                }
+                let Some(tree) = node.tree.as_deref_mut() else {
+                    return Err(Error::fatal("tree missing"));
+                };
+                if let Some(index) = tree.entries.iter().position(|entry| entry.name == segment) {
+                    let found = &mut tree.entries[index];
                     if !is_dir(mode) && found.mode == mode && found.oid == oid {
                         return Ok(false);
+                    }
+                    if is_dir(found.mode) {
+                        found.disable_previous_delta();
                     }
                     found.mode = mode;
                     found.oid = oid;
                     found.tree = subtree;
-                    root.oid = None;
-                    return Ok(true);
+                } else {
+                    tree.entries.push(Entry {
+                        name: segment.to_vec(),
+                        mode,
+                        oid,
+                        tree: subtree,
+                        previous: None,
+                    });
                 }
-                Some(slash) => {
+                mark_tree_path_dirty(root, &indices)?;
+                return Ok(true);
+            };
+            if slash == 0 {
+                return Err(Error::fatal("empty path component found in input"));
+            }
+            if node.tree.is_none() {
+                self.load_tree(node)?;
+            }
+            let name = &segment[..slash];
+            let Some(tree) = node.tree.as_deref_mut() else {
+                return Err(Error::fatal("tree missing"));
+            };
+            let index = match tree.entries.iter().position(|entry| entry.name == name) {
+                Some(index) => {
+                    let found = &mut tree.entries[index];
                     if !is_dir(found.mode) {
+                        found.mark_dirty();
                         found.tree = Some(Box::new(Content::default()));
                         found.mode = S_IFDIR;
                     }
                     if found.tree.is_none() {
                         self.load_tree(found)?;
                     }
-                    if self.tree_content_set(found, &path[slash + 1..], oid, mode, subtree)? {
-                        root.oid = None;
-                        return Ok(true);
-                    }
-                    return Ok(false);
+                    index
                 }
-            }
+                None => {
+                    tree.entries.push(Entry::empty_dir(name.to_vec()));
+                    tree.entries.len() - 1
+                }
+            };
+            indices.push(index);
+            let Some(tree) = node.tree.as_deref_mut() else {
+                return Err(Error::fatal("tree missing"));
+            };
+            node = &mut tree.entries[index];
+            segment = &segment[slash + 1..];
         }
-        let mut entry = Entry { name: name.to_vec(), mode: 0, oid: None, tree: None };
-        let result = match slash {
-            Some(slash) => {
-                entry = Entry::empty_dir(name.to_vec());
-                self.tree_content_set(&mut entry, &path[slash + 1..], oid, mode, subtree)?;
-                true
-            }
-            None => {
-                entry.mode = mode;
-                entry.oid = oid;
-                entry.tree = subtree;
-                true
-            }
-        };
-        let Some(tree) = root.tree.as_mut() else { return Err(Error::fatal("tree missing")) };
-        tree.entries.push(entry);
-        root.oid = None;
-        Ok(result)
     }
 
     pub(super) fn tree_content_remove(
@@ -244,17 +342,17 @@ impl Engine<'_> {
         }
         if path.is_empty() && allow_root {
             let Some(leaf) = backup else {
+                root.mark_dirty();
                 root.tree = None;
                 root.mode = 0;
-                root.oid = None;
                 return Ok(true);
             };
             leaf.name = root.name.clone();
             leaf.mode = root.mode;
             leaf.oid = root.oid;
             leaf.tree = root.tree.take();
+            root.mark_dirty();
             root.mode = 0;
-            root.oid = None;
             return Ok(true);
         }
         let slash = path.iter().position(|&byte| byte == b'/');
@@ -277,7 +375,7 @@ impl Engine<'_> {
         if self.tree_content_remove(entry, &path[slash + 1..], child_leaf, false)? {
             let empty = entry.tree.as_ref().is_none_or(|tree| tree.entries.is_empty());
             if !empty {
-                root.oid = None;
+                root.mark_dirty();
                 return Ok(true);
             }
             return self.remove_entry(root, index, None);
@@ -299,7 +397,7 @@ impl Engine<'_> {
             leaf.oid = removed.oid;
             leaf.tree = removed.tree.take();
         }
-        root.oid = None;
+        root.mark_dirty();
         Ok(true)
     }
 

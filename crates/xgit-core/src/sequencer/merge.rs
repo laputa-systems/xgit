@@ -244,6 +244,9 @@ pub(crate) fn do_recursive_merge_trees(
         if !display.is_empty() {
             session.write_out(&display)?;
         }
+        if let Some(text) = merge_ort::submodule_conflict_advice(&output) {
+            session.advise(crate::advice::Topic::SubmoduleMergeConflict, &text)?;
+        }
     }
 
     let action = session.action_name();
