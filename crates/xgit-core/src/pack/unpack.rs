@@ -378,7 +378,7 @@ impl Unpacker<'_> {
 
     fn inflate_loop(&mut self, size: u64, collect: bool, data: &mut Vec<u8>) -> Result<Inflated> {
         let mut reader = crate::zlib::Reader::new(&mut self.input);
-        let mut chunk = [0u8; CHUNK];
+        let mut chunk = vec![0u8; CHUNK];
         let mut total = 0_u64;
         let outcome = loop {
             if reader.finished() {

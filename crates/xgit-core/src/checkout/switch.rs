@@ -445,26 +445,38 @@ pub(super) fn recurse_submodules(session: &Session<'_, '_>, options: &Options) -
     }
 }
 
-/// Upstream `merge_working_tree`. `None` is `MERGE_WORKING_TREE_UNPACK_FAILED`.
-fn merge_working_tree(
-    session: &mut Session<'_, '_>,
+/// The shared state of a switch before its tree is merged into the worktree.
+struct SwitchState<'a> {
+    policy: WritePolicy<'a>,
+    lock: crate::lockfile::Lock,
+    index: Index,
+    worktree: Worktree<'a>,
+    new_tree: Oid,
+    settings: crate::index::Settings,
+    recurse: bool,
+    old_entries: Vec<crate::index::Entry>,
+}
+
+fn prepare_switch_state<'a>(
+    session: &Session<'a, '_>,
     options: &Options,
-    old: &OldHead,
     new: &BranchInfo,
-    quiet: bool,
-) -> Result<Option<u8>> {
+) -> Result<Box<SwitchState<'a>>> {
+    let repository: &'a crate::repository::Repository = session.repository;
+    let environment: &'a crate::environment::Environment = session.environment;
+    let odb: &'a crate::odb::Odb = session.odb;
     let index_path = session.index_path.to_path_buf();
-    let policy = WritePolicy::load(
-        session.repository,
-        session.environment,
+    let policy: WritePolicy<'a> = WritePolicy::load(
+        repository,
+        environment,
         OsStr::from_bytes(&session.prefix),
-        session.odb.notices(),
+        odb.notices(),
     )?;
     let lock = crate::lockfile::Lock::acquire(&index_path, policy.lock_options())?;
     let mut index = Index::read_with_sparsity(
-        session.repository,
-        session.environment,
-        session.odb,
+        repository,
+        environment,
+        odb,
         &index_path,
         crate::index::FullIndex::NotRequired,
     )?;
@@ -476,7 +488,6 @@ fn merge_working_tree(
         match session.tree_of_commit(&commit)? {
             Some(tree) => tree,
             None => {
-                drop(lock);
                 return Err(Error::Failed {
                     message: message([
                         &"unable to read tree (" as _,
@@ -488,185 +499,220 @@ fn merge_working_tree(
             }
         }
     } else {
-        drop(lock);
         return Err(Error::Failed {
             message: b"unable to read tree ()".to_vec(),
             status: 1,
         });
     };
-    let settings = crate::index::Settings::from_config(&session.repository.config)?;
-    let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    let settings = crate::index::Settings::from_config(&repository.config)?;
+    let worktree = Worktree::open(repository, environment, odb)?;
     let recurse = recurse_submodules(session, options)?;
     let old_entries = index.entries().to_vec();
+    Ok(Box::new(SwitchState { policy, lock, index, worktree, new_tree, settings, recurse, old_entries }))
+}
+
+/// Upstream `merge_working_tree`. `None` is `MERGE_WORKING_TREE_UNPACK_FAILED`.
+fn merge_working_tree(
+    session: &mut Session<'_, '_>,
+    options: &Options,
+    old: &OldHead,
+    new: &BranchInfo,
+    quiet: bool,
+) -> Result<Option<u8>> {
+    let state = prepare_switch_state(session, options, new)?;
     if options.discard_changes {
-        let work_tree = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
-        if recurse {
-            let gitmodules = crate::submodule::Gitmodules::load(
-                session.repository,
-                session.odb,
-                session.refs,
-                &index,
-            )?;
-            let ctx = crate::submodule::worktree::Ctx {
-                repository: session.repository,
-                environment: session.environment,
-                refs: session.refs,
-                odb: session.odb,
-                work_tree,
-            };
-            crate::submodule::worktree::remove_before_switch(
-                &ctx,
-                &gitmodules,
-                &old_entries,
-                new_tree,
-            )?;
-        }
-        let metadata = CheckoutMetadata {
-            ref_name: new.refname.clone(),
-            treeish: new.commit,
-            blob: None,
-        };
-        let ok = reset_tree(session, options, &mut index, new_tree, true, &settings, metadata)?;
-        if !ok {
-            drop(lock);
-            return Ok(None);
-        }
-        policy.mark_worktree_updated();
-        if recurse {
-            let gitmodules = crate::submodule::Gitmodules::load(
-                session.repository,
-                session.odb,
-                session.refs,
-                &index,
-            )?;
-            let ctx = crate::submodule::worktree::Ctx {
-                repository: session.repository,
-                environment: session.environment,
-                refs: session.refs,
-                odb: session.odb,
-                work_tree,
-            };
-            crate::submodule::worktree::update_after_switch(
-                &ctx,
-                &gitmodules,
-                &old_entries,
-                index.entries(),
-                true,
-            )?;
-        }
+        discard_changes_tree(session, options, new, state)
     } else {
-        let stale = index.refresh(&worktree, RefreshOptions { ignore_missing: true, ..RefreshOptions::default() })?;
-        for item in &stale {
-            if item.reason == crate::index::Reason::Unmerged {
-                let mut line = item.path.clone();
-                line.extend_from_slice(b": needs merge\n");
-                session.write_out(&line);
-            }
-        }
-        if index.entries().iter().any(|entry| entry.stage != Stage::Merged) {
-            drop(lock);
-            session.error_line(b"you need to resolve your current index first");
-            return Ok(Some(1));
-        }
-        let old_tree = if let Some(commit) = old.commit {
-            match session.tree_of_commit(&commit)? {
-                Some(tree) => tree,
-                None => {
-                    drop(lock);
-                    return Err(Error::Fatal(message([
-                        &"unable to parse commit " as _,
-                        &commit.to_string() as _,
-                    ])));
-                }
-            }
-        } else {
-            empty_tree(session)?
-        };
-        let initial_checkout = index.entries().is_empty() && index.version() == 0;
-        let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
-        if recurse {
-            let gitmodules = crate::submodule::Gitmodules::load(
-                session.repository,
-                session.odb,
-                session.refs,
-                &index,
-            )?;
-            let ctx = crate::submodule::worktree::Ctx {
-                repository: session.repository,
-                environment: session.environment,
-                refs: session.refs,
-                odb: session.odb,
-                work_tree: directory,
-            };
-            crate::submodule::worktree::remove_before_switch(
-                &ctx,
-                &gitmodules,
-                &old_entries,
-                new_tree,
-            )?;
-        }
-        let unpack_options = UnpackOptions {
-            merge: true,
-            update: true,
-            preserve_ignored: !options.overwrite_ignore,
-            initial_checkout,
-            quiet,
-            verbose_update: options.show_progress != 0,
-            kind: Merge::TwoWay,
-            head_idx: 1,
-            recurse_submodules: false,
-            ..UnpackOptions::default()
-        };
-        let metadata = CheckoutMetadata {
-            ref_name: new.refname.clone(),
-            treeish: new.commit.or(new.oid),
-            blob: None,
-        };
-        let shadow = crate::submodule::worktree::without_submodule_recurse(
+        merge_tree(session, options, old, new, quiet, state)
+    }
+}
+
+fn discard_changes_tree(
+    session: &mut Session<'_, '_>,
+    options: &Options,
+    new: &BranchInfo,
+    mut state: Box<SwitchState<'_>>,
+) -> Result<Option<u8>> {
+    let work_tree = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+    if state.recurse {
+        let gitmodules = crate::submodule::Gitmodules::load(
             session.repository,
-            session.environment,
-            directory,
-        )?;
-        let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
-        match unpack_trees_porcelain_with_metadata(
-            unpack_repository,
-            session.environment,
             session.odb,
-            &mut index,
-            &[old_tree, new_tree],
-            &unpack_options,
-            &settings,
-            b"checkout",
-            metadata,
-        ) {
-            Ok(()) => {}
-            Err(Error::Status(128)) => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        policy.mark_worktree_updated();
-        if recurse {
-            let gitmodules = crate::submodule::Gitmodules::load(
-                session.repository,
-                session.odb,
-                session.refs,
-                &index,
-            )?;
-            let ctx = crate::submodule::worktree::Ctx {
-                repository: session.repository,
-                environment: session.environment,
-                refs: session.refs,
-                odb: session.odb,
-                work_tree: directory,
-            };
-            crate::submodule::worktree::update_after_switch(
-                &ctx,
-                &gitmodules,
-                &old_entries,
-                index.entries(),
-                false,
-            )?;
+            session.refs,
+            &state.index,
+        )?;
+        let ctx = crate::submodule::worktree::Ctx {
+            repository: session.repository,
+            environment: session.environment,
+            refs: session.refs,
+            odb: session.odb,
+            work_tree,
+        };
+        crate::submodule::worktree::remove_before_switch(
+            &ctx,
+            &gitmodules,
+            &state.old_entries,
+            state.new_tree,
+        )?;
+    }
+    let metadata = CheckoutMetadata { ref_name: new.refname.clone(), treeish: new.commit, blob: None };
+    let ok = reset_tree(session, options, &mut state.index, state.new_tree, true, &state.settings, metadata)?;
+    if !ok {
+        return Ok(None);
+    }
+    state.policy.mark_worktree_updated();
+    if state.recurse {
+        let gitmodules = crate::submodule::Gitmodules::load(
+            session.repository,
+            session.odb,
+            session.refs,
+            &state.index,
+        )?;
+        let ctx = crate::submodule::worktree::Ctx {
+            repository: session.repository,
+            environment: session.environment,
+            refs: session.refs,
+            odb: session.odb,
+            work_tree,
+        };
+        crate::submodule::worktree::update_after_switch(
+            &ctx,
+            &gitmodules,
+            &state.old_entries,
+            state.index.entries(),
+            true,
+        )?;
+    }
+    finish_working_tree(session, options, new, state)
+}
+
+fn merge_tree(
+    session: &mut Session<'_, '_>,
+    options: &Options,
+    old: &OldHead,
+    new: &BranchInfo,
+    quiet: bool,
+    mut state: Box<SwitchState<'_>>,
+) -> Result<Option<u8>> {
+    let stale = state.index.refresh(&state.worktree, RefreshOptions { ignore_missing: true, ..RefreshOptions::default() })?;
+    for item in &stale {
+        if item.reason == crate::index::Reason::Unmerged {
+            let mut line = item.path.clone();
+            line.extend_from_slice(b": needs merge\n");
+            session.write_out(&line);
         }
     }
+    if state.index.entries().iter().any(|entry| entry.stage != Stage::Merged) {
+        session.error_line(b"you need to resolve your current index first");
+        return Ok(Some(1));
+    }
+    let old_tree = if let Some(commit) = old.commit {
+        match session.tree_of_commit(&commit)? {
+            Some(tree) => tree,
+            None => {
+                return Err(Error::Fatal(message([
+                    &"unable to parse commit " as _,
+                    &commit.to_string() as _,
+                ])));
+            }
+        }
+    } else {
+        empty_tree(session)?
+    };
+    let initial_checkout = state.index.entries().is_empty() && state.index.version() == 0;
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+    if state.recurse {
+        let gitmodules = crate::submodule::Gitmodules::load(
+            session.repository,
+            session.odb,
+            session.refs,
+            &state.index,
+        )?;
+        let ctx = crate::submodule::worktree::Ctx {
+            repository: session.repository,
+            environment: session.environment,
+            refs: session.refs,
+            odb: session.odb,
+            work_tree: directory,
+        };
+        crate::submodule::worktree::remove_before_switch(
+            &ctx,
+            &gitmodules,
+            &state.old_entries,
+            state.new_tree,
+        )?;
+    }
+    let unpack_options = UnpackOptions {
+        merge: true,
+        update: true,
+        preserve_ignored: !options.overwrite_ignore,
+        initial_checkout,
+        quiet,
+        verbose_update: options.show_progress != 0,
+        kind: Merge::TwoWay,
+        head_idx: 1,
+        recurse_submodules: false,
+        ..UnpackOptions::default()
+    };
+    let metadata = CheckoutMetadata {
+        ref_name: new.refname.clone(),
+        treeish: new.commit.or(new.oid),
+        blob: None,
+    };
+    let shadow = crate::submodule::worktree::without_submodule_recurse(
+        session.repository,
+        session.environment,
+        directory,
+    )?;
+    let unpack_repository = shadow.as_ref().unwrap_or(session.repository);
+    match unpack_trees_porcelain_with_metadata(
+        unpack_repository,
+        session.environment,
+        session.odb,
+        &mut state.index,
+        &[old_tree, state.new_tree],
+        &unpack_options,
+        &state.settings,
+        b"checkout",
+        metadata,
+    ) {
+        Ok(()) => {}
+        Err(Error::Status(128)) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    state.policy.mark_worktree_updated();
+    if state.recurse {
+        let gitmodules = crate::submodule::Gitmodules::load(
+            session.repository,
+            session.odb,
+            session.refs,
+            &state.index,
+        )?;
+        let ctx = crate::submodule::worktree::Ctx {
+            repository: session.repository,
+            environment: session.environment,
+            refs: session.refs,
+            odb: session.odb,
+            work_tree: directory,
+        };
+        crate::submodule::worktree::update_after_switch(
+            &ctx,
+            &gitmodules,
+            &state.old_entries,
+            state.index.entries(),
+            false,
+        )?;
+    }
+    finish_working_tree(session, options, new, state)
+}
+
+fn finish_working_tree(
+    session: &mut Session<'_, '_>,
+    options: &Options,
+    new: &BranchInfo,
+    state: Box<SwitchState<'_>>,
+) -> Result<Option<u8>> {
+    let SwitchState { policy, lock, mut index, .. } = *state;
     let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
     index.write(lock, &policy, &worktree, session.odb.notices(), || {
         Error::fatal("unable to write new index file")

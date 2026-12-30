@@ -1245,132 +1245,193 @@ pub fn run(
 
 
     let mut junk = std::mem::replace(&mut early.junk, files::Junk::new());
-    let status = (|| -> Result<u8> {
-        let Early { options, reflog_msg, bare, revision, final_tags, .. } = &*early;
-        let Mid { mut repository, remote_name, branch_single, branch_top, advertised, refs, mapped_option, remote_head, remote_head_points_at, no_checkout, unborn_target, our_head_points_at, .. } = *mid;
-        let bare = *bare;
-        let final_tags = *final_tags;
-        let mapped_empty: Vec<FetchRef> = Vec::new();
-        let mapped: &[FetchRef] = mapped_option.as_deref().unwrap_or(&mapped_empty);
-    let odb = Odb::open(&repository, environment, directory, &refs)?;
-    odb.look_for_new_packs().map_err(Error::from)?;
-    refs::update_remote_refs(
+    let status = finish_clone_worktree(
         environment,
-        &repository,
-        &refs,
-        &odb,
-        &advertised,
-        mapped,
-        remote_head_points_at.as_ref(),
-        &branch_top,
-        &reflog_msg,
-        !is_local,
+        directory,
+        &early,
+        mid,
+        &lockfiles,
+        is_local,
         progress,
-        branch_single,
-        final_tags,
-        bare,
-    )?;
-    refs::update_head(
-        environment,
-        &repository,
-        &refs,
-        &odb,
-        our_head_points_at.as_ref(),
-        remote_head.as_ref(),
-        unborn_target.as_deref(),
-        &reflog_msg,
-        revision.is_some(),
-        bare,
-        &remote_name,
         err,
+        &mut junk,
     )?;
-    setup::unlock_pack(&lockfiles);
-
-    if options.sparse {
-        sparse_checkout_init(&mut repository, environment, &odb)?;
-    }
-    setup::reload(&mut repository, environment)?;
-    drop(odb);
-    if options.dissociate {
-        dissociate_from_references(&repository, environment, err)?;
-    }
-    junk.keep();
-    let checkout_options = checkout::CheckoutOptions {
-        verbosity: options.verbosity,
-        no_checkout,
-        recurse_submodules: &[],
-    };
-    let status = checkout::checkout(environment, &repository, err, &checkout_options)?;
-    if status == 0
-        && !no_checkout
-        && !bare
-        && !options.recurse_submodules.is_empty()
-        && let Some(work_tree) = repository.work_tree.clone()
-    {
-        let update_refs = Refs::open(&repository)?;
-        let update_odb = Odb::open(&repository, environment, &work_tree, &update_refs)?;
-        let index_path = crate::index::Index::path(&repository, environment, &work_tree);
-        let index = crate::index::Index::read_with_sparsity(
-            &repository,
-            environment,
-            &update_odb,
-            &index_path,
-            crate::index::FullIndex::NotRequired,
-        )?;
-        let state = crate::submodule::RepoState {
-            repository: &repository,
-            environment,
-            refs: &update_refs,
-            odb: &update_odb,
-            index: &index,
-            work_tree,
-            prefix: Vec::new(),
-            super_prefix: None,
-        };
-        let filter_submodules = options
-            .also_filter_submodules
-            .or(setup::read_clone_config(&repository.config)?.filter_submodules)
-            .unwrap_or(false);
-        let update_options = crate::submodule::UpdateOptions {
-            require_init: true,
-            init: true,
-            recursive: true,
-            depth: if options.shallow_submodules { 1 } else { 0 },
-            max_jobs: options.max_jobs,
-            progress: options.progress.unwrap_or(false),
-            quiet: options.verbosity < 0,
-            remote: options.remote_submodules,
-            nofetch: options.remote_submodules,
-            filter: if filter_submodules { options.filter.clone() } else { None },
-            single_branch: match options.single_branch {
-                Some(true) => 1,
-                Some(false) => 0,
-                None => -1,
-            },
-            ref_storage_format: options.ref_storage_format.as_ref().map(|value| value.as_bytes().to_vec()),
-            object_storage_format: options
-                .object_storage_format
-                .as_deref()
-                .and_then(|value| crate::repository::object_storage_format_name(value.as_bytes()))
-                .map(<[u8]>::to_vec),
-            ..crate::submodule::UpdateOptions::default()
-        };
-        let mut update_out = Vec::new();
-        let mut update_err = Vec::new();
-        let outcome = crate::submodule::module_update(&state, &update_options, &mut update_out, &mut update_err);
-        let _ = update_odb.notices().write_to(&mut *err);
-        let _ = err.write_all(&update_err);
-        if outcome? != 0 {
-            return Ok(1);
-        }
-    }
-        Ok(status)
-    })()?;
     if status != 0 {
         return Ok(status);
     }
     junk.keep();
     Ok(0)
+}
+
+fn finish_clone_worktree(
+    environment: &Environment,
+    directory: &Path,
+    early: &Early,
+    mut mid: Box<Mid>,
+    lockfiles: &[Vec<u8>],
+    is_local: bool,
+    progress: bool,
+    err: &mut dyn Write,
+    junk: &mut files::Junk,
+) -> Result<u8> {
+    update_cloned_refs(environment, directory, early, &mut mid, lockfiles, is_local, progress, err)?;
+    junk.keep();
+    let status = checkout_initial_worktree(
+        environment,
+        &mid.repository,
+        &early.options,
+        mid.no_checkout,
+        err,
+    )?;
+    if status == 0
+        && !mid.no_checkout
+        && !early.bare
+        && !early.options.recurse_submodules.is_empty()
+        && let Some(work_tree) = mid.repository.work_tree.clone()
+    {
+        if !update_cloned_submodules(environment, &mid.repository, &early.options, work_tree, err)? {
+            return Ok(1);
+        }
+    }
+    Ok(status)
+}
+
+fn update_cloned_refs(
+    environment: &Environment,
+    directory: &Path,
+    early: &Early,
+    mid: &mut Mid,
+    lockfiles: &[Vec<u8>],
+    is_local: bool,
+    progress: bool,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let Early { options, reflog_msg, bare, revision, final_tags, .. } = early;
+    let bare = *bare;
+    let final_tags = *final_tags;
+    let mapped_empty: Vec<FetchRef> = Vec::new();
+    let mapped: &[FetchRef] = mid.mapped_option.as_deref().unwrap_or(&mapped_empty);
+    let odb = Odb::open(&mid.repository, environment, directory, &mid.refs)?;
+    odb.look_for_new_packs().map_err(Error::from)?;
+    refs::update_remote_refs(
+        environment,
+        &mid.repository,
+        &mid.refs,
+        &odb,
+        &mid.advertised,
+        mapped,
+        mid.remote_head_points_at.as_ref(),
+        &mid.branch_top,
+        reflog_msg,
+        !is_local,
+        progress,
+        mid.branch_single,
+        final_tags,
+        bare,
+    )?;
+    refs::update_head(
+        environment,
+        &mid.repository,
+        &mid.refs,
+        &odb,
+        mid.our_head_points_at.as_ref(),
+        mid.remote_head.as_ref(),
+        mid.unborn_target.as_deref(),
+        reflog_msg,
+        revision.is_some(),
+        bare,
+        &mid.remote_name,
+        err,
+    )?;
+    setup::unlock_pack(lockfiles);
+
+    if options.sparse {
+        sparse_checkout_init(&mut mid.repository, environment, &odb)?;
+    }
+    setup::reload(&mut mid.repository, environment)?;
+    drop(odb);
+    if options.dissociate {
+        dissociate_from_references(&mid.repository, environment, err)?;
+    }
+    Ok(())
+}
+
+fn checkout_initial_worktree(
+    environment: &Environment,
+    repository: &Repository,
+    options: &Options,
+    no_checkout: bool,
+    err: &mut dyn Write,
+) -> Result<u8> {
+    let checkout_options = checkout::CheckoutOptions {
+        verbosity: options.verbosity,
+        no_checkout,
+        recurse_submodules: &[],
+    };
+    checkout::checkout(environment, repository, err, &checkout_options)
+}
+
+fn update_cloned_submodules(
+    environment: &Environment,
+    repository: &Repository,
+    options: &Options,
+    work_tree: PathBuf,
+    err: &mut dyn Write,
+) -> Result<bool> {
+    let update_refs = Refs::open(repository)?;
+    let update_odb = Odb::open(repository, environment, &work_tree, &update_refs)?;
+    let index_path = crate::index::Index::path(repository, environment, &work_tree);
+    let index = crate::index::Index::read_with_sparsity(
+        repository,
+        environment,
+        &update_odb,
+        &index_path,
+        crate::index::FullIndex::NotRequired,
+    )?;
+    let state = crate::submodule::RepoState {
+        repository,
+        environment,
+        refs: &update_refs,
+        odb: &update_odb,
+        index: &index,
+        work_tree,
+        prefix: Vec::new(),
+        super_prefix: None,
+    };
+    let filter_submodules = options
+        .also_filter_submodules
+        .or(setup::read_clone_config(&repository.config)?.filter_submodules)
+        .unwrap_or(false);
+    let update_options = crate::submodule::UpdateOptions {
+        require_init: true,
+        init: true,
+        recursive: true,
+        depth: if options.shallow_submodules { 1 } else { 0 },
+        max_jobs: options.max_jobs,
+        progress: options.progress.unwrap_or(false),
+        quiet: options.verbosity < 0,
+        remote: options.remote_submodules,
+        nofetch: options.remote_submodules,
+        filter: if filter_submodules { options.filter.clone() } else { None },
+        single_branch: match options.single_branch {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        },
+        ref_storage_format: options.ref_storage_format.as_ref().map(|value| value.as_bytes().to_vec()),
+        object_storage_format: options
+            .object_storage_format
+            .as_deref()
+            .and_then(|value| crate::repository::object_storage_format_name(value.as_bytes()))
+            .map(<[u8]>::to_vec),
+        ..crate::submodule::UpdateOptions::default()
+    };
+    let mut update_out = Vec::new();
+    let mut update_err = Vec::new();
+    let outcome = crate::submodule::module_update(&state, &update_options, &mut update_out, &mut update_err);
+    let _ = update_odb.notices().write_to(&mut *err);
+    let _ = err.write_all(&update_err);
+    Ok(outcome? == 0)
 }
 
 /// Upstream `dissociate_from_references`: move the objects a clone borrows into its own
