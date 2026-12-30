@@ -344,7 +344,8 @@ impl Refs {
         Ok(found)
     }
 
-    /// Lists the refs a server advertises below `prefix`, sorted by name.
+    /// Lists refs below `prefix` as the server's advertisement and revision walks iterate
+    /// them, sorted by name.
     ///
     /// Broken direct refs appear with the null id when `ref_paranoia` is on
     /// (`GIT_REF_PARANOIA`, the default); dangling symbolic refs are left out.
