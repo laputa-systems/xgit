@@ -48,7 +48,7 @@ impl IgnoreList {
         let mut current = oid;
         let mut expected: Option<ObjectKind> = None;
         loop {
-            let info = match odb.info(&current) {
+            let info = match odb.info_without_lazy_fetch(&current) {
                 Ok(Some(info)) => info,
                 Ok(None) => return Ok(()),
                 Err(_) => return Ok(()),
@@ -65,7 +65,7 @@ impl IgnoreList {
             if info.kind != ObjectKind::Tag {
                 return Ok(());
             }
-            let object = match odb.read(&current) {
+            let object = match odb.read_without_lazy_fetch(&current) {
                 Ok(Some(object)) if object.kind == ObjectKind::Tag => object,
                 _ => return Ok(()),
             };
