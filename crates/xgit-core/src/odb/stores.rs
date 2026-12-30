@@ -32,6 +32,7 @@ pub(super) struct Store {
     midx_flags: crate::midx::ReadFlags,
     midx: OnceCell<Result<Option<crate::midx::MultiPackIndex>, ReadError>>,
     scanned: Cell<bool>,
+    check_crc: Cell<bool>,
     packs: RefCell<Vec<Rc<Slot>>>,
 }
 
@@ -77,7 +78,17 @@ impl Store {
             midx_flags,
             midx: OnceCell::new(),
             scanned: Cell::new(false),
+            check_crc: Cell::new(false),
             packs: RefCell::default(),
+        }
+    }
+
+    pub fn check_packed_crc(&self) {
+        self.check_crc.set(true);
+        for slot in self.packs.borrow().iter() {
+            if let Some(Ok(pack)) = slot.pack.get() {
+                pack.check_packed_crc();
+            }
         }
     }
 
@@ -235,7 +246,13 @@ impl Store {
             };
             let parsed = data.and_then(|data| PackIndex::parse(&display, data, self.hash));
             match parsed {
-                Ok(index) => Ok(Pack::new(slot.path.clone(), index, self.notices.clone())),
+                Ok(index) => {
+                    let pack = Pack::new(slot.path.clone(), index, self.notices.clone());
+                    if self.check_crc.get() {
+                        pack.check_packed_crc();
+                    }
+                    Ok(pack)
+                }
                 Err(problem) => {
                     self.notices.report(problem);
                     Err(unavailable())

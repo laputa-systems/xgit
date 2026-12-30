@@ -148,6 +148,7 @@ pub struct Pack {
     index: PackIndex,
     notices: Notices,
     checked: Cell<bool>,
+    check_crc: Cell<bool>,
     broken: RefCell<HashSet<Oid>>,
 }
 
@@ -160,7 +161,20 @@ impl fmt::Debug for Pack {
 impl Pack {
     /// `path` is the `.pack` file. The file itself is opened and checked at the first read.
     pub fn new(path: PathBuf, index: PackIndex, notices: Notices) -> Self {
-        Self { path, index, notices, checked: Cell::new(false), broken: RefCell::default() }
+        Self {
+            path,
+            index,
+            notices,
+            checked: Cell::new(false),
+            check_crc: Cell::new(false),
+            broken: RefCell::default(),
+        }
+    }
+
+    /// Make every read check its stored CRC-32 where the index records one. Upstream
+    /// `do_check_packed_object_crc`.
+    pub fn check_packed_crc(&self) {
+        self.check_crc.set(true);
     }
 
     pub fn path(&self) -> &Path {
@@ -386,7 +400,7 @@ impl Pack {
         let mut visited = HashSet::new();
         let mut offset = start;
         let mut object = loop {
-            let step = self.entry(file, offset).and_then(|entry| {
+            let step = self.verify_entry_crc(file, offset).and_then(|()| self.entry(file, offset)).and_then(|entry| {
                 if !visited.insert(offset) {
                     return Err(self.cycle(offset));
                 }
@@ -417,6 +431,37 @@ impl Pack {
             };
         }
         Ok(object)
+    }
+
+    /// Checks the stored CRC-32 of the entry at `offset`, when verification is on and the
+    /// index records one. Upstream `unpack_entry`'s `do_check_packed_object_crc` check.
+    fn verify_entry_crc(&self, file: &File, offset: u64) -> Result<()> {
+        if !self.check_crc.get() || self.index.version() != crate::packidx::Version::Two {
+            return Ok(());
+        }
+        let Some(position) = self.index.position_at(offset)? else { return Ok(()) };
+        let Some(expected) = self.index.crc32(position) else { return Ok(()) };
+        let end = match self.index.offset_after(offset)? {
+            Some(next) => next,
+            None => self.end(file)?,
+        };
+        let mut section = Section { file, position: offset, end };
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut crc = 0u32;
+        loop {
+            let count = section
+                .read(&mut chunk)
+                .map_err(|error| Error::io("cannot read", &self.path, &error))?;
+            if count == 0 {
+                break;
+            }
+            crc = crc32(crc, &chunk[..count]);
+        }
+        if crc == expected {
+            return Ok(());
+        }
+        let oid = self.index.oid(position).unwrap_or_else(|| Oid::null(self.index.hash()));
+        Err(Error::failed(format!("bad packed object CRC for {oid}")))
     }
 
     /// Finds another copy of the object at `offset`, which this pack cannot give, or else of
