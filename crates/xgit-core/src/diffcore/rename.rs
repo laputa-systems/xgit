@@ -1,21 +1,177 @@
 //! Rename and copy detection, ported from upstream `diffcore-rename.c`.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::diff::patch::side_bytes;
 use crate::diff::{
     FilePair, FileSpec, Options, DEFAULT_RENAME_SCORE, MAX_SCORE,
+};
+use crate::merge_dir_rename::{
+    update_dir_rename_counts, DirRenameMap, NOT_RELEVANT, RELEVANT_FOR_ANCESTOR,
+    RELEVANT_FOR_SELF,
 };
 use crate::odb::Odb;
 use crate::oid::Oid;
 use crate::Result;
 
 use super::delta::count_changes;
-use super::{add_missing_object, missing_for_prefetch};
+use super::{
+    add_missing_object, missing_for_prefetch, RenameContext, RELEVANT_LOCATION,
+    RELEVANT_NO_MORE,
+};
 
 const S_IFMT: u16 = 0o170_000;
 const S_IFREG: u16 = 0o100_000;
+
+/// Upstream `UNKNOWN_DIR`: a placeholder for a source directory whose rename target is not
+/// yet known, used with the majority rule.
+const UNKNOWN_DIR: &[u8] = b"/";
+
+fn dirname(path: &[u8]) -> Vec<u8> {
+    match path.iter().rposition(|&byte| byte == b'/') {
+        Some(at) => path[..at].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// Upstream `struct dir_rename_info`: the lookup tables `find_basename_matches` uses to
+/// guess a destination for a non-unique basename, and the counters directory renames use.
+struct DirInfo {
+    setup: bool,
+    idx_map: BTreeMap<Vec<u8>, usize>,
+    dir_rename_guess: BTreeMap<Vec<u8>, Vec<u8>>,
+    relevant_sources: Option<BTreeMap<Vec<u8>, u8>>,
+    dirs_removed: Option<BTreeMap<Vec<u8>, u8>>,
+    dir_rename_count: DirRenameMap,
+}
+
+impl DirInfo {
+    fn none() -> Self {
+        Self {
+            setup: false,
+            idx_map: BTreeMap::new(),
+            dir_rename_guess: BTreeMap::new(),
+            relevant_sources: None,
+            dirs_removed: None,
+            dir_rename_count: BTreeMap::new(),
+        }
+    }
+
+    fn from_context(context: &mut RenameContext<'_>) -> Self {
+        Self {
+            setup: true,
+            idx_map: BTreeMap::new(),
+            dir_rename_guess: BTreeMap::new(),
+            relevant_sources: Some(std::mem::take(context.relevant_sources)),
+            dirs_removed: Some(std::mem::take(context.dirs_removed)),
+            dir_rename_count: std::mem::take(context.dir_rename_count),
+        }
+    }
+
+    fn update_counts(&mut self, oldname: &[u8], newname: &[u8]) {
+        if !self.setup {
+            return;
+        }
+        let Some(dirs_removed) = &self.dirs_removed else { return };
+        update_dir_rename_counts(dirs_removed, oldname, newname, &mut self.dir_rename_count);
+    }
+
+    /// Upstream `initialize_dir_rename_info`: maps every still-unpaired destination path to
+    /// its index, counts the directory pairs of the exact renames found so far, and chooses
+    /// each source directory's most frequent destination.
+    fn initialize(&mut self, state: &State, pairs: &[FilePair]) {
+        if !self.setup {
+            return;
+        }
+        for (index, dst) in state.dsts.iter().enumerate() {
+            let pair = &pairs[dst.pair];
+            if !dst.is_rename {
+                self.idx_map.insert(pair.two.path.clone(), index);
+            } else {
+                let (old, new) = (pair.one.path.clone(), pair.two.path.clone());
+                self.update_counts(&old, &new);
+            }
+        }
+        for (source_dir, targets) in &self.dir_rename_count {
+            let mut highest = 0;
+            let mut best: Option<Vec<u8>> = None;
+            for (target_dir, count) in targets {
+                if *count > highest {
+                    highest = *count;
+                    best = Some(target_dir.clone());
+                }
+            }
+            if let Some(best) = best {
+                self.dir_rename_guess.insert(source_dir.clone(), best);
+            }
+        }
+    }
+
+    /// Upstream `idx_possible_rename`: the destination a removed source directory's rename
+    /// guess puts `filename` at, when that path is still an unpaired destination.
+    fn idx_possible_rename(&self, filename: &[u8]) -> Option<usize> {
+        if !self.setup {
+            return None;
+        }
+        let old_dir = dirname(filename);
+        let new_dir = self.dir_rename_guess.get(&old_dir)?;
+        let mut new_path = new_dir.clone();
+        new_path.push(b'/');
+        new_path.extend_from_slice(basename(filename));
+        self.idx_map.get(&new_path).copied()
+    }
+
+    /// Upstream `cleanup_dir_rename_info` keeping the counts: drops every source directory
+    /// that is not relevantly removed and the unknown destination placeholder.
+    fn cleanup(&mut self) {
+        if !self.setup {
+            return;
+        }
+        let Some(dirs_removed) = &self.dirs_removed else { return };
+        let mut to_remove = Vec::new();
+        for (source_dir, targets) in self.dir_rename_count.iter_mut() {
+            let relevance = dirs_removed.get(source_dir).copied().unwrap_or(NOT_RELEVANT);
+            if relevance == NOT_RELEVANT {
+                to_remove.push(source_dir.clone());
+            } else {
+                targets.remove(UNKNOWN_DIR);
+            }
+        }
+        for source_dir in to_remove {
+            self.dir_rename_count.remove(&source_dir);
+        }
+    }
+}
+
+fn increment_count(counts: &mut DirRenameMap, old_dir: &[u8], new_dir: &[u8]) {
+    counts
+        .entry(old_dir.to_vec())
+        .or_default()
+        .entry(new_dir.to_vec())
+        .and_modify(|count| *count += 1)
+        .or_insert(1);
+}
+
+/// Upstream `dir_rename_already_determinable`: whether one destination already has a
+/// majority that no remaining potential rename could overturn.
+fn dir_rename_already_determinable(counts: &BTreeMap<Vec<u8>, i32>) -> bool {
+    let mut first = 0i32;
+    let mut second = 0i32;
+    let mut unknown = 0i32;
+    for (destination_dir, count) in counts {
+        let count = *count;
+        if destination_dir.as_slice() == UNKNOWN_DIR {
+            unknown = count;
+        } else if count >= first {
+            second = first;
+            first = count;
+        } else if count >= second {
+            second = count;
+        }
+    }
+    first > second + unknown
+}
 
 pub fn is_regular(mode: u16) -> bool {
     mode & S_IFMT == S_IFREG
@@ -119,19 +275,96 @@ impl State {
         self.dsts[dst_index].is_rename = true;
     }
 
-    fn cull_sources(&mut self, copies: bool, keep_breaks: bool, pairs: &[FilePair]) {
-        if copies || keep_breaks {
+    /// Upstream `remove_unneeded_paths_from_src`: drops sources already used by a rename,
+    /// and, when `interesting` is given, sources whose path is not relevant.
+    fn remove_unneeded_paths_from_src(
+        &mut self,
+        detecting_copies: bool,
+        break_present: bool,
+        interesting: Option<&BTreeMap<Vec<u8>, u8>>,
+        pairs: &[FilePair],
+    ) {
+        if break_present {
+            return;
+        }
+        if detecting_copies && interesting.is_none() {
             return;
         }
         let mut new_srcs = Vec::new();
         for src in std::mem::take(&mut self.srcs) {
-            let _ = pairs;
-            if pairs[src.pair].one.rename_used.get() != 0 {
+            let one = &pairs[src.pair].one;
+            if !detecting_copies && one.rename_used.get() != 0 {
                 continue;
+            }
+            if let Some(relevant) = interesting {
+                if !relevant.contains_key(&one.path) {
+                    continue;
+                }
             }
             new_srcs.push(src);
         }
         self.srcs = new_srcs;
+    }
+}
+
+impl DirInfo {
+    /// Upstream `handle_early_known_dir_renames`: marks source directories whose majority is
+    /// already certain, and drops location-only sources no longer needed for any of them.
+    fn handle_early_known_dir_renames(&mut self, state: &mut State, pairs: &[FilePair]) {
+        if !self.setup || self.dirs_removed.is_none() || self.relevant_sources.is_none() {
+            return;
+        }
+        for src in &state.srcs {
+            let path = &pairs[src.pair].one.path;
+            let mut old_dir = dirname(path);
+            while !old_dir.is_empty()
+                && self.dirs_removed.as_ref().and_then(|map| map.get(&old_dir)).copied().unwrap_or(NOT_RELEVANT)
+                    != NOT_RELEVANT
+            {
+                increment_count(&mut self.dir_rename_count, &old_dir, UNKNOWN_DIR);
+                old_dir = dirname(&old_dir);
+            }
+        }
+        let Some(dirs_removed) = self.dirs_removed.as_mut() else { return };
+        for (source_dir, targets) in &self.dir_rename_count {
+            if dirs_removed.get(source_dir) == Some(&RELEVANT_FOR_SELF)
+                && dir_rename_already_determinable(targets)
+            {
+                dirs_removed.insert(source_dir.clone(), RELEVANT_FOR_ANCESTOR);
+            }
+        }
+        let Some(relevant) = self.relevant_sources.as_mut() else { return };
+        let Some(dirs_removed) = self.dirs_removed.as_ref() else { return };
+        let mut kept = Vec::new();
+        for src in std::mem::take(&mut state.srcs) {
+            let path = pairs[src.pair].one.path.clone();
+            let value = relevant.get(&path).copied().unwrap_or(255);
+            if value == RELEVANT_LOCATION {
+                let mut removable = true;
+                let mut dir = dirname(&path);
+                loop {
+                    let res = dirs_removed.get(&dir).copied().unwrap_or(NOT_RELEVANT);
+                    if res == NOT_RELEVANT {
+                        break;
+                    }
+                    if res == RELEVANT_FOR_SELF {
+                        removable = false;
+                        break;
+                    }
+                    let next = dirname(&dir);
+                    if next == dir {
+                        break;
+                    }
+                    dir = next;
+                }
+                if removable {
+                    relevant.insert(path, RELEVANT_NO_MORE);
+                    continue;
+                }
+            }
+            kept.push(src);
+        }
+        state.srcs = kept;
     }
 }
 
@@ -228,7 +461,37 @@ fn prefetch_inexact(
     Ok(())
 }
 
-pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
+pub fn detect_with(
+    options: &mut Options,
+    pairs: &mut Vec<FilePair>,
+    odb: &Odb,
+    context: Option<&mut RenameContext<'_>>,
+) -> Result<()> {
+    let mut context = context;
+    let mut info = match context.as_mut() {
+        Some(ctx) => DirInfo::from_context(ctx),
+        None => DirInfo::none(),
+    };
+    let result = detect_inner(options, pairs, odb, &mut info);
+    info.cleanup();
+    if let Some(ctx) = context.as_mut() {
+        if let Some(relevant) = info.relevant_sources.take() {
+            *ctx.relevant_sources = relevant;
+        }
+        if let Some(dirs_removed) = info.dirs_removed.take() {
+            *ctx.dirs_removed = dirs_removed;
+        }
+        *ctx.dir_rename_count = std::mem::take(&mut info.dir_rename_count);
+    }
+    result
+}
+
+fn detect_inner(
+    options: &mut Options,
+    pairs: &mut Vec<FilePair>,
+    odb: &Odb,
+    info: &mut DirInfo,
+) -> Result<()> {
     let want_copies = options.detect_rename == 2;
     let mut minimum_score = options.rename_score;
     if minimum_score == 0 {
@@ -354,12 +617,16 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
     }
 
     if want_copies || has_break {
-        if !has_break {
-            state.cull_sources(want_copies, has_break, pairs);
-        }
+        state.remove_unneeded_paths_from_src(
+            want_copies,
+            has_break,
+            info.relevant_sources.as_ref(),
+            pairs,
+        );
     } else {
         let min_basename_score = minimum_score + (MAX_SCORE - minimum_score) / 2;
-        state.cull_sources(false, has_break, pairs);
+        state.remove_unneeded_paths_from_src(false, has_break, None, pairs);
+        info.initialize(&state, pairs);
         let mut source_names: HashMap<Vec<u8>, i32> = HashMap::new();
         for (index, src) in state.srcs.iter().enumerate() {
             let base = basename(&pairs[src.pair].one.path).to_vec();
@@ -381,18 +648,29 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
         }
         let mut basename_candidates: Vec<(usize, usize)> = Vec::new();
         for index in 0..state.srcs.len() {
-            let filename = &pairs[state.srcs[index].pair].one.path;
-            let base = basename(filename);
-            let src_index = *source_names.get(base).unwrap_or(&-1);
-            let Some(&dst_index_value) = dest_names.get(base) else { continue };
-            if src_index == -1 || dst_index_value == -1 {
+            let filename = pairs[state.srcs[index].pair].one.path.clone();
+            if let Some(relevant) = &info.relevant_sources {
+                if !relevant.contains_key(&filename) {
+                    continue;
+                }
+            }
+            let base = basename(&filename).to_vec();
+            let src_index = *source_names.get(&base).unwrap_or(&-1);
+            let Some(&dest_value) = dest_names.get(&base) else { continue };
+            let (src_choice, dst_choice) = if src_index == -1 || dest_value == -1 {
+                let guessed = info.idx_possible_rename(&filename).map_or(-1, |value| value as i32);
+                (index, guessed)
+            } else {
+                (src_index as usize, dest_value)
+            };
+            if dst_choice < 0 {
                 continue;
             }
-            let dst_index = dst_index_value as usize;
+            let dst_index = dst_choice as usize;
             if state.dsts[dst_index].is_rename {
                 continue;
             }
-            basename_candidates.push((src_index as usize, dst_index));
+            basename_candidates.push((src_choice, dst_index));
         }
         if odb.has_promisor_remote()
             && basename_candidates.iter().any(|&(src_choice, dst_index)| {
@@ -400,8 +678,7 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
                 let two = &pairs[state.dsts[dst_index].pair].two;
                 is_regular(one.mode)
                     && is_regular(two.mode)
-                    && (missing_for_prefetch(odb, one)
-                        || missing_for_prefetch(odb, two))
+                    && (missing_for_prefetch(odb, one) || missing_for_prefetch(odb, two))
             })
         {
             prefetch_basename(odb, pairs, &state, &basename_candidates)?;
@@ -416,10 +693,14 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
             if score < min_basename_score {
                 continue;
             }
+            let one_path = one.path.clone();
+            let two_path = two.path.clone();
             state.record(dst_index, src_choice, score, pairs);
             rename_count += 1;
+            info.update_counts(&one_path, &two_path);
         }
-        state.cull_sources(false, has_break, pairs);
+        state.remove_unneeded_paths_from_src(false, has_break, info.relevant_sources.as_ref(), pairs);
+        info.handle_early_known_dir_renames(&mut state, pairs);
     }
 
     let num_destinations = state.dsts.len() - rename_count;
@@ -513,10 +794,8 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
         mx.extend(m);
     }
     mx.sort_by(score_compare);
-    for copies in [false, want_copies] {
-        if copies && !want_copies {
-            continue;
-        }
+    let passes: &[bool] = if want_copies { &[false, true] } else { &[false] };
+    for &copies in passes {
         for entry in &mx {
             if entry.dst < 0 || entry.score < minimum_score {
                 break;
@@ -530,10 +809,10 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
             if !copies && pairs[source_pair].one.rename_used.get() != 0 {
                 continue;
             }
-            if copies && !want_copies {
-                continue;
-            }
+            let one_path = pairs[source_pair].one.path.clone();
+            let two_path = pairs[state.dsts[dst_index].pair].two.path.clone();
             state.record(dst_index, src_index, entry.score, pairs);
+            info.update_counts(&one_path, &two_path);
         }
     }
     write_back(options, pairs, &mut state)
