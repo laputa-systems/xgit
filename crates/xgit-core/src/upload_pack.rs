@@ -1096,8 +1096,12 @@ impl UploadData {
     }
 }
 
-fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
-    let policy = &service.policy;
+fn v0_capability_text(
+    policy: &Policy,
+    hash: HashKind,
+    head_target: Option<&[u8]>,
+    no_done: bool,
+) -> Vec<u8> {
     let mut caps = V0_CAPABILITIES.as_bytes().to_vec();
     if policy.allow_uor & ALLOW_TIP_SHA1 != 0 {
         caps.extend_from_slice(b" allow-tip-sha1-in-want");
@@ -1105,18 +1109,16 @@ fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
     if policy.allow_uor & ALLOW_REACHABLE_SHA1 != 0 {
         caps.extend_from_slice(b" allow-reachable-sha1-in-want");
     }
-    if data.no_done {
+    if no_done {
         caps.extend_from_slice(b" no-done");
     }
-    if matches!(service.head_oid(), Ok(Some(_)))
-        && let Ok(Some(target)) = service.head_target()
-    {
+    if let Some(target) = head_target {
         let check = RefNameOptions { allow_onelevel: true, refspec_pattern: false };
         if crate::refname::check_refname_format(b"HEAD", check)
-            && crate::refname::check_refname_format(&target, check)
+            && crate::refname::check_refname_format(target, check)
         {
             caps.extend_from_slice(b" symref=HEAD:");
-            caps.extend_from_slice(&target);
+            caps.extend_from_slice(target);
         }
     }
     if policy.allow_filter {
@@ -1127,10 +1129,58 @@ fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
         caps.extend_from_slice(session);
     }
     caps.extend_from_slice(b" object-format=");
-    caps.extend_from_slice(service.hash.name().as_bytes());
+    caps.extend_from_slice(hash.name().as_bytes());
     caps.extend_from_slice(b" agent=");
     caps.extend_from_slice(&policy.user_agent);
     caps
+}
+
+fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
+    let head_target = match service.head_oid() {
+        Ok(Some(_)) => service.head_target().ok().flatten(),
+        _ => None,
+    };
+    v0_capability_text(&service.policy, service.hash, head_target.as_deref(), data.no_done)
+}
+
+/// The v0 ref advertisement lines a protocol v1 server sends after its version line.
+pub(crate) fn v1_advertisement_lines(
+    repository: &Repository,
+    environment: &Environment,
+    refs: &[(Vec<u8>, Oid)],
+    head_symref: Option<&[u8]>,
+) -> Result<Vec<Vec<u8>>> {
+    let protected = Config::load_protected(environment)?;
+    let policy = Policy::read(&repository.config, &protected, environment, &repository.git_dir)?;
+    let hash = repository.format.hash;
+    let caps = v0_capability_text(&policy, hash, head_symref, false);
+    let mut lines = Vec::new();
+    let mut sent_caps = false;
+    for (name, oid) in refs {
+        let mut line = oid.to_string().into_bytes();
+        line.push(b' ');
+        line.extend_from_slice(name);
+        if !sent_caps {
+            line.push(0);
+            line.extend_from_slice(&caps);
+            sent_caps = true;
+        }
+        lines.push(line);
+    }
+    if !sent_caps {
+        let mut line = Oid::null(hash).to_string().into_bytes();
+        line.extend_from_slice(b" capabilities^{}\0");
+        line.extend_from_slice(&caps);
+        lines.push(line);
+    }
+    let (active, shallows) =
+        crate::shallow::repository_shallows(repository, environment, &repository.git_dir, hash)?;
+    if active {
+        for oid in shallows {
+            lines.push(format!("shallow {oid}").into_bytes());
+        }
+    }
+    Ok(lines)
 }
 
 fn write_v0_ref(
