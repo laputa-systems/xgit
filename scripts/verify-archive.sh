@@ -70,65 +70,28 @@ verify_members() {
 check_binary() {
 	cb_binary=$1
 	cb_triple=$2
+	# Linkage and hardening are owned by scripts/verify-binary.sh, which checks the Mach-O
+	# imports or the ELF static PIE properties, symbols and strings for one triple.
+	if [ ! -f "$script_dir/verify-binary.sh" ]; then
+		fail "$script_dir/verify-binary.sh is missing"
+	fi
+	sh "$script_dir/verify-binary.sh" "$cb_binary" "$cb_triple" >/dev/null \
+		|| fail "verify-binary.sh rejected $cb_binary for $cb_triple"
 	case "$cb_triple" in
 	*-apple-darwin)
+		# verify-binary.sh does not check the platform floor or the signature; Rust links
+		# arm64 macOS with a minimum of 11.0, not git-build's own 15.0 deployment target.
 		if command -v otool >/dev/null 2>&1; then
-			cb_libs=$(otool -L "$cb_binary" | sed '1d' | awk '$1 !~ /^\/(usr\/lib|System\/Library)\// { print $1 }')
-			test -z "$cb_libs" || fail "$cb_binary links non-system libraries: $cb_libs"
-			otool -hv "$cb_binary" | grep -q ARM64 || fail "$cb_binary is not arm64"
-			otool -hv "$cb_binary" | grep -q PIE || fail "$cb_binary is not PIE"
-			# Rust links arm64 macOS with a minimum of 11.0; the binary reports the actual value
-			# instead of importing git-build's own 15.0 deployment target.
 			cb_minos=$(otool -l "$cb_binary" | awk '/LC_BUILD_VERSION/{found=1} found && /minos/{print $2; exit}')
 			test -n "$cb_minos" || fail "$cb_binary has no LC_BUILD_VERSION minos"
 			cb_major=${cb_minos%%.*}
 			[ "$cb_major" -ge 11 ] 2>/dev/null || fail "$cb_binary minos $cb_minos is below the 11.0 floor"
 			echo "verify: Mach-O minos $cb_minos" >&2
 		else
-			echo "verify: skipping Mach-O audit (otool is unavailable)" >&2
+			echo "verify: skipping the Mach-O minos check (otool is unavailable)" >&2
 		fi
 		if command -v codesign >/dev/null 2>&1; then
 			codesign -v "$cb_binary" 2>/dev/null || fail "$cb_binary signature is invalid"
-		fi
-		;;
-	*-linux-musl)
-		cb_elf=
-		if command -v readelf >/dev/null 2>&1; then
-			cb_elf=readelf
-		elif command -v llvm-readelf >/dev/null 2>&1; then
-			cb_elf=llvm-readelf
-		fi
-		if [ -n "$cb_elf" ]; then
-			cb_headers=$($cb_elf -lW "$cb_binary")
-			case "$cb_headers" in *INTERP*) fail "$cb_binary has PT_INTERP, want static" ;; esac
-			cb_dynamic=$($cb_elf -dW "$cb_binary" 2>/dev/null || true)
-			case "$cb_dynamic" in *NEEDED*) fail "$cb_binary has DT_NEEDED, want static" ;; esac
-			cb_header=$($cb_elf -h "$cb_binary")
-			cb_type=$(printf '%s\n' "$cb_header" | sed -n 's/^ *Type: *//p')
-			case "$cb_type" in DYN*) ;; *) fail "$cb_binary has ELF type $cb_type, want DYN (static PIE)" ;; esac
-			cb_machine=$(printf '%s\n' "$cb_header" | sed -n 's/^ *Machine: *//p')
-			case "$cb_triple:$cb_machine" in
-			x86_64-unknown-linux-musl:"Advanced Micro Devices X86-64") ;;
-			aarch64-unknown-linux-musl:AArch64) ;;
-			*) fail "$cb_binary has ELF machine $cb_machine, which does not match $cb_triple" ;;
-			esac
-			case "$cb_headers" in *GNU_RELRO*) ;; *) fail "$cb_binary has no GNU_RELRO" ;; esac
-			cb_stack=$(printf '%s\n' "$cb_headers" | awk '$1 == "GNU_STACK" { print $(NF-1)$NF }')
-			case "$cb_stack" in *E*) fail "$cb_binary has an executable stack ($cb_stack)" ;; esac
-			if printf '%s\n' "$cb_headers" | awk '$1 == "LOAD" { flags = ""; for (i = 7; i < NF; i++) flags = flags $i; if (flags ~ /W/ && flags ~ /E/) found = 1 } END { exit !found }'; then
-				fail "$cb_binary has a W+X LOAD segment"
-			fi
-			case "$cb_dynamic" in *TEXTREL*) fail "$cb_binary has text relocations" ;; esac
-			cb_versions=$($cb_elf -VW "$cb_binary" 2>/dev/null || true)
-			case "$cb_versions" in *GLIBC*) fail "$cb_binary references glibc" ;; esac
-		elif command -v objdump >/dev/null 2>&1; then
-			cb_headers=$(objdump -p "$cb_binary" 2>/dev/null || true)
-			case "$cb_headers" in
-			*INTERP*) fail "$cb_binary has PT_INTERP, want static" ;;
-			*NEEDED*) fail "$cb_binary has DT_NEEDED, want static" ;;
-			esac
-		else
-			echo "verify: skipping ELF audit (readelf, llvm-readelf and objdump are unavailable)" >&2
 		fi
 		;;
 	esac
