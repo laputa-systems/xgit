@@ -27,7 +27,7 @@ the resolved feature and linker graph is re-checked.
 | Randomness (temp file names, temp index) | **Evaluate `laputa-fastrand`** | `laputa-fastrand` | Temp path naming policy and collision retry | Low priority; OS randomness via `rustix` today |
 | Tar serialization (`archive/tar.rs`) | **Evaluate** | — | Git PAX headers, `pax_global_header` comment, extended headers, byte-exact output | Retain native; no fleet implementation covers Git's PAX contract |
 | Interactive PTY qualification | **Adopt `ptytest`** | `ptytest` | Test cases and fixtures only | Add to the qualification layer for terminal/interactive cases |
-| Product packaging | **Adopt Buildlib** | Buildlib | Archive contents, helper names (`git-upload-pack` etc.) | At G6/G8 packaging; replaces any bespoke packaging scripts |
+| Product packaging | **Adopt Buildlib** | Buildlib | Archive contents, helper names (`git-upload-pack` etc.) | Adopted: `scripts/package.sh` writes the per-target archive, manifest and `SHA256SUMS` with `release_assets`; `scripts/verify-archive.sh` verifies relocation and lifecycle |
 | Benchmarks | **Adopt `rustybench` when G7 opens** | `rustybench` | Workloads and gates | Held until G6 |
 | Merge engine, object database, index, reftable, revision traversal, pack delta algorithms, configuration semantics, sequencer, Trace2 event model | **Keep native** | — | These are Git semantics and the reason xgit exists | Retain |
 

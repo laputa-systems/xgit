@@ -1,6 +1,6 @@
 CONFORM = target/debug/conform
 
-.PHONY: all sources oracle oracle-reset build prefix prefix-next test lint audit conform next status brief \
+.PHONY: all sources oracle oracle-reset build prefix prefix-next package test lint audit conform next status brief \
 	claim unit land sweep pure pure-matrix matrix verify linux
 
 all: prefix
@@ -24,6 +24,10 @@ prefix:
 
 prefix-next:
 	sh scripts/prefix.sh next
+
+# Package one staged prefix: make package PREFIX=<dir> TRIPLE=<triple> OUT=<dir> [TOOLCHAIN=<text>]
+package:
+	sh scripts/package.sh $(PREFIX) $(TRIPLE) $(OUT) $(TOOLCHAIN)
 
 test:
 	cargo test -q --workspace
