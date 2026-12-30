@@ -527,7 +527,7 @@ pub(crate) fn try_to_commit(
         ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
             .map_err(ident::report_failure)?
     };
-    let oid = write_commit_object(
+    let oid = match write_commit_object(
         session,
         tree,
         parents,
@@ -535,8 +535,17 @@ pub(crate) fn try_to_commit(
         committer,
         &message,
         &mut amended_extra,
-    )?;
-    update_head(session, current.map(|(oid, _)| oid), oid, Some(reflog_action), &message)?;
+    ) {
+        Ok(oid) => oid,
+        Err(Failure::Printed) => return Ok(-1),
+        Err(other) => return Err(other),
+    };
+    if let Err(failure) = update_head(session, current.map(|(oid, _)| oid), oid, Some(reflog_action), &message) {
+        return match failure {
+            Failure::Printed => Ok(-1),
+            other => Err(other),
+        };
+    }
     let _ = run_hook(session, false, "post-commit", &[]);
     let _ = delete_ref(session.repository, session.environment, session.odb, session.refs, b"CHERRY_PICK_HEAD");
     super::unlink(&session.repository.git_dir.join("MERGE_MSG"));
