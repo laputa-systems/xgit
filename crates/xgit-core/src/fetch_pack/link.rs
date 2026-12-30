@@ -36,6 +36,7 @@ impl LocalLink {
         let thread = std::thread::Builder::new()
             .name("upload-pack".into())
             .spawn(move || {
+                crate::trace::packet_trace_identity("upload-pack");
                 let mut input = server_read;
                 let mut out = server_write;
                 let result = (|| -> Result<()> {

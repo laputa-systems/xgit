@@ -546,7 +546,7 @@ t5413-connectivity-check	1-72
 t5500-fetch-pack	1-145,148,150-242,245,247-339,342,344-359,362-378
 t5501-fetch-push-alternates	1-3
 t5502-quickfetch	1-7
-t5503-tagfollow	1-2,4-5,7-8,10,12
+t5503-tagfollow	1-12
 t5504-fetch-receive-strict	1-29
 t5505-remote	1-26,28-137
 t5506-remote-groups	1-10
