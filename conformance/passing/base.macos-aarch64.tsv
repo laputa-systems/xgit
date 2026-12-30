@@ -78,6 +78,7 @@ t1015-read-index-unmerged	1-6
 t1016-compatObjectFormat	1-205
 t1017-cat-file-remote-object-info	1-35
 t1020-subdirectory	1-15
+t1022-read-tree-partial-clone	1
 t1050-large	1-30
 t1051-large-conversion	1-10
 t1060-object-corruption	1-13,15-18
