@@ -14,7 +14,6 @@ t0211-trace2-perf	10,13
 t0410-partial-clone	13,34
 t0411-clone-from-partial	5,7
 t0600-reffiles-backend	23-24
-t0610-reftable-basics	43,56,79-80,92
 t1011-read-tree-sparse-checkout	21
 t1022-read-tree-partial-clone	1
 t1300-config	151,412
