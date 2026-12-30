@@ -26,6 +26,51 @@ pub(crate) struct ObjectRecord {
     pub(crate) kind: ObjectKind,
     pub(crate) data: Option<Vec<u8>>,
     pub(crate) pack_id: u32,
+    pub(crate) depth: u32,
+    pub(crate) offset: u64,
+}
+
+/// The last object a delta chain can be based on, as upstream `struct last_object`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LastObject {
+    pub(crate) data: Vec<u8>,
+    pub(crate) offset: u64,
+    pub(crate) depth: u32,
+}
+
+impl LastObject {
+    pub(crate) fn clear(&mut self) {
+        self.data.clear();
+        self.offset = 0;
+        self.depth = 0;
+    }
+}
+
+fn delta_header(size: u64) -> Vec<u8> {
+    let mut header = Vec::new();
+    let mut byte = 6u8 << 4 | (size & 15) as u8;
+    let mut rest = size >> 4;
+    while rest > 0 {
+        header.push(byte | 0x80);
+        byte = (rest & 0x7f) as u8;
+        rest >>= 7;
+    }
+    header.push(byte);
+    header
+}
+
+fn delta_offset(mut ofs: u64) -> Vec<u8> {
+    let mut out = vec![(ofs & 127) as u8];
+    loop {
+        ofs >>= 7;
+        if ofs == 0 {
+            break;
+        }
+        ofs -= 1;
+        out.push((0x80 | (ofs & 127)) as u8);
+    }
+    out.reverse();
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +195,16 @@ impl Engine<'_> {
     }
 
     pub(super) fn store_object(&mut self, kind: ObjectKind, data: &[u8], mark: u64) -> Result<(Oid, bool)> {
+        self.store_object_with_last(kind, data, mark, None)
+    }
+
+    pub(super) fn store_object_with_last(
+        &mut self,
+        kind: ObjectKind,
+        data: &[u8],
+        mark: u64,
+        last: Option<&mut LastObject>,
+    ) -> Result<(Oid, bool)> {
         let oid = object::hash_object(self.hash, kind, data)?;
         if mark != 0 {
             self.insert_mark(mark, oid);
@@ -161,32 +216,66 @@ impl Engine<'_> {
         if self.odb.packed(&oid)? {
             self.objects.insert(
                 oid,
-                ObjectRecord { kind, data: None, pack_id: MAX_PACK_ID },
+                ObjectRecord { kind, data: None, pack_id: MAX_PACK_ID, depth: 0, offset: 0 },
             );
             self.duplicate_count[kind_index(kind)] += 1;
             return Ok((oid, true));
         }
+        let raw_len = self.hash.raw_len();
+        let mut delta = None;
+        if let Some(base) = last.as_deref() {
+            if !base.data.is_empty() && u64::from(base.depth) < self.options.max_depth && data.len() > raw_len {
+                self.delta_attempts[kind_index(kind)] += 1;
+                delta = crate::delta::encode_delta(&base.data, data, data.len() - raw_len);
+            }
+        }
         let level = pack_compression_level(&self.repository.config)?;
-        let compressed = compress(data, level)?;
-        let header = pack::object_header(kind, data.len() as u64);
-        let threshold = (self.hash.raw_len() * 3) as u64;
+        let mut compressed = compress(delta.as_deref().unwrap_or(data), level)?;
+        let threshold = (raw_len * 3) as u64;
         let next = self.pack.size.saturating_add(threshold).saturating_add(compressed.len() as u64);
         if self.options.max_packsize != 0
             && (next > self.options.max_packsize || next < self.pack.size)
         {
+            let had_delta = delta.is_some();
+            delta = None;
             self.end_packfile()?;
+            if had_delta {
+                compressed = compress(data, level)?;
+            }
         }
         let offset = self.pack.size;
-        let mut bytes = header;
+        let mut bytes = Vec::new();
+        let depth = if let Some(delta) = delta.as_deref() {
+            let base = last.as_deref().ok_or_else(|| Error::fatal("delta without base object"))?;
+            self.delta_count[kind_index(kind)] += 1;
+            bytes.extend_from_slice(&delta_header(delta.len() as u64));
+            bytes.extend_from_slice(&delta_offset(offset - base.offset));
+            base.depth + 1
+        } else {
+            bytes.extend_from_slice(&pack::object_header(kind, data.len() as u64));
+            0
+        };
         bytes.extend_from_slice(&compressed);
         let crc32 = pack::crc32(0, &bytes);
         self.pack.size += bytes.len() as u64;
         self.pack.entries.push(PackEntry { oid, offset, crc32, bytes });
         self.objects.insert(
             oid,
-            ObjectRecord { kind, data: Some(data.to_vec()), pack_id: self.pack_id },
+            ObjectRecord {
+                kind,
+                data: Some(data.to_vec()),
+                pack_id: self.pack_id,
+                depth,
+                offset,
+            },
         );
         self.object_count_by_type[kind_index(kind)] += 1;
+        if let Some(base) = last {
+            base.data.clear();
+            base.data.extend_from_slice(data);
+            base.offset = offset;
+            base.depth = depth;
+        }
         Ok((oid, false))
     }
 
@@ -209,6 +298,7 @@ impl Engine<'_> {
     }
 
     pub(super) fn end_packfile(&mut self) -> Result<()> {
+        self.last_blob.clear();
         let entries = std::mem::take(&mut self.pack.entries);
         self.pack.reset();
         if entries.is_empty() {
@@ -348,7 +438,10 @@ impl Engine<'_> {
                     let Some(kind) = self.odb.info(&oid)?.map(|info| info.kind) else {
                         return Err(Error::fatal(format!("object not found: {oid}")));
                     };
-                    self.objects.insert(oid, ObjectRecord { kind, data: None, pack_id: MAX_PACK_ID });
+                    self.objects.insert(
+                        oid,
+                        ObjectRecord { kind, data: None, pack_id: MAX_PACK_ID, depth: 0, offset: 0 },
+                    );
                 }
                 self.insert_mark(mark, oid);
             }

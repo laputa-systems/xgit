@@ -270,10 +270,15 @@ impl Engine<'_> {
         let mut buf = Vec::new();
         match self.parse_data(self.options.big_file_threshold, &mut buf)? {
             DataResult::Stored => {
-                let (oid, _) = self.store_object(ObjectKind::Blob, &buf, mark)?;
+                let mut last = std::mem::take(&mut self.last_blob);
+                let result =
+                    self.store_object_with_last(ObjectKind::Blob, &buf, mark, Some(&mut last));
+                self.last_blob = last;
+                let (oid, _) = result?;
                 Ok(oid)
             }
             DataResult::Streamed(len) => {
+                self.last_blob.clear();
                 let bytes = match self.input.exact(len)? {
                     Ok(bytes) => bytes,
                     Err(remaining) => {
