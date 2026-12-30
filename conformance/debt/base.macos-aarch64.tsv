@@ -76,7 +76,6 @@ t5537-fetch-shallow	16
 t5538-push-shallow	2-8
 t5539-fetch-http-shallow	3
 t5547-push-quarantine	7-8
-t5563-simple-http-auth	3-5,9-19
 t5581-http-curl-verbose	2
 t5584-http-429-retry	30,34-35
 t5618-alternate-refs	6,9
