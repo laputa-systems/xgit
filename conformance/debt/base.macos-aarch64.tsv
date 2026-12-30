@@ -30,7 +30,6 @@ t3427-rebase-subtree	2-3
 t3436-rebase-more-options	2,14
 t3437-rebase-fixup-options	8,14
 t3438-rebase-broken-files	9
-t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
 t4025-hunk-header	2
