@@ -87,29 +87,13 @@ impl<'a> ZipArchive<'a> {
                 [text.as_bytes(), oid.to_string().as_bytes(), b")"].concat(),
             ));
         }
-        let attr2 = if kind == 0o120000 {
-            (bits | 0o777) << 16
-        } else if bits & 0o111 != 0 {
-            bits << 16
-        } else {
-            0
-        };
-        let creator_version = if kind == 0o120000 || bits & 0o111 != 0 { 0x0317 } else { 0 };
         let Some(content) = buffer else {
             let Some(stream) = stream else {
                 return Err(Error::unsupported("streaming zip entries"));
             };
-            return self.write_stream_entry(
-                path,
-                utf8,
-                kind,
-                attr2,
-                creator_version,
-                size,
-                binary,
-                stream,
-            );
+            return self.write_stream_entry(path, utf8, mode, size, binary, stream);
         };
+        let (attr2, creator_version) = mode_attributes(bits, kind);
         let internal = match binary {
             None => 0u16,
             Some(false) => 1,
@@ -172,18 +156,18 @@ impl<'a> ZipArchive<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn write_stream_entry(
         &mut self,
         path: &[u8],
         utf8: bool,
-        kind: u32,
-        attr2: u32,
-        creator_version: u16,
+        mode: Mode,
         size: u64,
         binary: Option<bool>,
         mut stream: ObjectStream,
     ) -> Result<()> {
+        let bits = u32::from(mode.bits());
+        let kind = bits & 0o170000;
+        let (attr2, creator_version) = mode_attributes(bits, kind);
         let mut method = CompressionMethod::STORE;
         if kind == 0o100000 && self.compression_level != 0 && size > 0 {
             method = CompressionMethod::DEFLATE;
@@ -352,6 +336,18 @@ fn dos_datetime(timestamp: i64) -> Result<DosDateTime> {
     let date = local.day + local.month * 32 + (local.year - 1980) * 512;
     let time = local.second / 2 + local.minute * 32 + local.hour * 2048;
     Ok(DosDateTime::from_raw(time as u16, date as u16))
+}
+
+fn mode_attributes(bits: u32, kind: u32) -> (u32, u16) {
+    let attr2 = if kind == 0o120000 {
+        (bits | 0o777) << 16
+    } else if bits & 0o111 != 0 {
+        bits << 16
+    } else {
+        0
+    };
+    let creator_version = if kind == 0o120000 || bits & 0o111 != 0 { 0x0317 } else { 0 };
+    (attr2, creator_version)
 }
 
 fn feed_stream<W: io::Write>(
