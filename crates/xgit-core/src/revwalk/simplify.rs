@@ -127,7 +127,12 @@ impl Revision<'_> {
                 (None, None) => unreachable!(),
             };
             if !self.prune_data.items.is_empty() {
-                let interesting = self.prune_data.tree_entry_interesting(&name, mode, base);
+                let interesting = self.prune_data.tree_entry_interesting_with_attrs(
+                    &name,
+                    mode,
+                    base,
+                    self.prune_attrs,
+                )?;
                 if interesting == Interesting::AllEntriesNotInteresting
                     || interesting == Interesting::EntryNotInteresting
                 {

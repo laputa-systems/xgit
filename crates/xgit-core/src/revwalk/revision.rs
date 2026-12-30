@@ -17,7 +17,7 @@ use crate::object::ObjectKind;
 use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
 use crate::odb::{Odb, ReadError, Tag};
 use crate::oid::Oid;
-use crate::pathspec::{Magic, Pathspec};
+use crate::pathspec::{AttrLookup, Magic, Pathspec};
 use crate::refs::{Refs, Resolution};
 use crate::reflog::walk::ReflogWalk;
 use crate::repository::{Discovery, Repository};
@@ -263,6 +263,7 @@ pub struct Revision<'a> {
     pub(super) children_of: HashMap<Oid, Vec<Oid>>,
     pub(super) saved_parents: HashMap<Oid, Vec<Oid>>,
     pub(super) prune_data: Pathspec,
+    pub(super) prune_attrs: Option<AttrLookup<'a>>,
     pub(super) reflog: Option<ReflogWalk>,
     pub(super) reflog_time: Option<i64>,
     pub(super) rev_input_given: bool,
@@ -326,6 +327,7 @@ impl<'a> Revision<'a> {
             children_of: HashMap::new(),
             saved_parents: HashMap::new(),
             prune_data: Pathspec::default(),
+            prune_attrs: None,
             reflog: None,
             reflog_time: None,
             rev_input_given: false,
@@ -1552,6 +1554,11 @@ impl<'a> Revision<'a> {
 
     pub fn set_prune_data(&mut self, pathspec: Pathspec) {
         self.prune_data = pathspec;
+    }
+
+    /// Attributes consulted while matching a pruned pathspec's `:(attr:...)` conditions.
+    pub fn set_prune_attrs(&mut self, attrs: AttrLookup<'a>) {
+        self.prune_attrs = Some(attrs);
     }
 
     pub fn max_tree_depth(&self) -> Result<i64> {

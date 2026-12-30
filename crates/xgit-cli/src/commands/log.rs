@@ -24,7 +24,7 @@ use xgit_core::notes::{self, DisplayOptions, Notes};
 use xgit_core::object_name::{Answer, ObjectNames};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
-use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
+use xgit_core::pathspec::{self, AttrLookup, Magic, ParseOptions, Pathspec};
 use xgit_core::pretty::{self, CommitFormat, FormatSpec, PrettyCommit, ReflogView};
 use xgit_core::refs::Refs;
 use xgit_core::revwalk::{stdin_lines, Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
@@ -1640,6 +1640,9 @@ fn run_inner(
         }
         let mut revision = Revision::new(&odb, &repository, environment, &directory, &refs, &config);
         revision.options_mut().revarg_committish = true;
+        // Declared before `cli` so the revision's borrowed attribute lookup is dropped first.
+        let mut attributes;
+        let index;
         let mut cli = Cli {
             environment,
             odb: &odb,
@@ -1803,7 +1806,7 @@ fn run_inner(
         let mut pathspec = if path_refs.is_empty() {
             Pathspec::default()
         } else {
-            Pathspec::parse(&parse_options, Magic::NONE, &path_refs)?
+            Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &path_refs)?
         };
         pathspec.recursive = true;
         let has_paths = !pathspec.items.is_empty();
@@ -2062,7 +2065,7 @@ fn run_inner(
             cli.source = true;
         }
         // Attributes and index for diff output.
-        let mut attributes = Attributes::load(
+        attributes = Attributes::load(
             environment,
             &config,
             repository.work_tree.as_deref(),
@@ -2071,11 +2074,21 @@ fn run_inner(
         if repository.work_tree.is_none() && !config.flag("core.bare")?.unwrap_or(false) {
             attributes.set_direction(Direction::Index);
         }
-        let index = Index::read(
+        index = Index::read(
             &Index::path(&repository, environment, &directory),
             odb.hash(),
             odb.notices(),
         )?;
+        if pathspec.magic.contains(Magic::ATTR) {
+            cli.revision.set_prune_attrs(AttrLookup {
+                attributes: &attributes,
+                sources: xgit_core::attributes::Sources {
+                    repository: Some(&repository),
+                    odb: Some(&odb),
+                    index: Some(&index),
+                },
+            });
+        }
         let deferred_age = (
             cli.revision.options().min_age,
             cli.revision.options().max_age_as_filter,

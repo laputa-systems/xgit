@@ -2,7 +2,7 @@ use crate::error::message;
 use crate::object::ObjectKind;
 use crate::odb::{Commit, Odb};
 use crate::oid::Oid;
-use crate::pathspec::{Interesting, Pathspec};
+use crate::pathspec::{AttrLookup, Interesting, Pathspec};
 use crate::{Error, Result};
 
 use super::{entries, Entry, Mode};
@@ -29,8 +29,28 @@ pub fn read_tree<F>(
 where
     F: FnMut(&Entry<'_>, &[u8], &[u8]) -> Result<Visit>,
 {
+    read_tree_with_attrs(odb, tree, pathspec, None, max_depth, visit)
+}
+
+/// Like [`read_tree`], testing `:(attr:...)` pathspec conditions against `attrs`.
+///
+/// # Errors
+///
+/// Fails when the tree cannot be read, or when `pathspec` has attribute conditions and
+/// `attrs` is `None`.
+pub fn read_tree_with_attrs<F>(
+    odb: &Odb,
+    tree: &Oid,
+    pathspec: &Pathspec,
+    attrs: Option<AttrLookup<'_>>,
+    max_depth: i64,
+    visit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&Entry<'_>, &[u8], &[u8]) -> Result<Visit>,
+{
     let mut base = Vec::new();
-    read_tree_at(odb, *tree, &mut base, 0, pathspec, max_depth, visit)
+    read_tree_at(odb, *tree, &mut base, 0, pathspec, attrs, max_depth, visit)
 }
 
 fn read_tree_at<F>(
@@ -39,6 +59,7 @@ fn read_tree_at<F>(
     base: &mut Vec<u8>,
     depth: i64,
     pathspec: &Pathspec,
+    attrs: Option<AttrLookup<'_>>,
     max_depth: i64,
     visit: &mut F,
 ) -> Result<()>
@@ -59,7 +80,7 @@ where
     for entry in entries(&object.data, oid.kind()) {
         let entry = entry?;
         if state != Interesting::AllEntriesInteresting {
-            state = pathspec.tree_entry_interesting(entry.name, entry.mode, base);
+            state = pathspec.tree_entry_interesting_with_attrs(entry.name, entry.mode, base, attrs)?;
             if state == Interesting::AllEntriesNotInteresting {
                 break;
             }
@@ -77,7 +98,7 @@ where
             Visit::Recurse => match entry.mode {
                 Mode::DIRECTORY => {
                     base.push(b'/');
-                    read_tree_at(odb, entry.oid, base, depth + 1, pathspec, max_depth, visit)?;
+                    read_tree_at(odb, entry.oid, base, depth + 1, pathspec, attrs, max_depth, visit)?;
                     base.truncate(base_len);
                 }
                 Mode::GITLINK => {
@@ -109,6 +130,7 @@ where
                         base,
                         depth + 1,
                         pathspec,
+                        attrs,
                         max_depth,
                         visit,
                     )?;
