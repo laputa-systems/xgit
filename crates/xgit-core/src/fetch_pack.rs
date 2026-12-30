@@ -86,44 +86,6 @@ pub(crate) fn trace_git_child(arguments: &[Vec<u8>]) -> crate::trace2::Child {
     })
 }
 
-/// Reports the `git fetch` subprocess upstream spawns for a lazy fetch, with the arguments
-/// it carries, since this implementation fetches in-process.
-fn trace_promisor_fetch(args: &Args, dest: &[u8]) -> crate::trace2::Child {
-    let dest = args.promisor_remote_name.as_deref().unwrap_or(dest);
-    let mut arguments: Vec<Vec<u8>> = vec![
-        b"-c".to_vec(),
-        b"fetch.negotiationAlgorithm=noop".to_vec(),
-        b"fetch".to_vec(),
-        dest.to_vec(),
-        b"--no-tags".to_vec(),
-        b"--no-write-fetch-head".to_vec(),
-        b"--recurse-submodules=no".to_vec(),
-        b"--filter=blob:none".to_vec(),
-        b"--stdin".to_vec(),
-    ];
-    if args.quiet {
-        arguments.push(b"--quiet".to_vec());
-    }
-    trace_git_child(&arguments)
-}
-
-/// Ends the traced lazy fetch with its exit status, or 128 when the fetch failed.
-struct TracedPromisorFetch(Option<crate::trace2::Child>);
-
-impl TracedPromisorFetch {
-    fn finish(&mut self, code: i32) {
-        if let Some(child) = self.0.take() {
-            child.exit(None, code);
-        }
-    }
-}
-
-impl Drop for TracedPromisorFetch {
-    fn drop(&mut self) {
-        self.finish(128);
-    }
-}
-
 /// Upstream `sq_quote_buf_pretty`: quotes a word only when it has bytes outside letters,
 /// digits and `+,-./:=@_^`; the empty word becomes `''`.
 fn quote_pretty(word: &[u8], out: &mut Vec<u8>) {
@@ -294,8 +256,6 @@ pub struct Args {
     pub negotiation_restrict_tips: Vec<Oid>,
     pub negotiation_include_tips: Vec<Oid>,
     pub filter: Filter,
-    /// The promisor remote name a lazy fetch represents, for its trace line.
-    pub promisor_remote_name: Option<Vec<u8>>,
 }
 
 impl Default for Args {
@@ -329,7 +289,6 @@ impl Default for Args {
             negotiation_restrict_tips: Vec::new(),
             negotiation_include_tips: Vec::new(),
             filter: Filter::None,
-            promisor_remote_name: None,
         }
     }
 }
@@ -485,8 +444,6 @@ pub fn run_sought(
     out: &mut dyn FnMut(&[u8]) -> Result<()>,
     err: &mut dyn Write,
 ) -> Result<u8> {
-    let lazy = args.from_promisor && environment.get(crate::promisor::LAZY_FETCH_DEPTH).is_some();
-    let mut traced = TracedPromisorFetch(lazy.then(|| trace_promisor_fetch(args, dest)));
     let config: &Config = &repository.config;
     let mut held_session = crate::transport::take_http_session(dest);
     if let Some(session) = &held_session {
@@ -521,7 +478,6 @@ pub fn run_sought(
                     entry.status = MatchStatus::Matched;
                 }
             }
-            traced.finish(0);
             return Ok(0);
         }
     }
@@ -635,11 +591,6 @@ pub fn run_sought(
     };
     let link = session.link.take().ok_or_else(|| Error::fatal("fetch link missing"))?;
     let result = finish_sought(link, &session.effective_args, outcome, sought, out, err);
-    let code = match &result {
-        Ok(code) => i32::from(*code),
-        Err(_) => 128,
-    };
-    traced.finish(code);
     result
 }
 
