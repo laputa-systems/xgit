@@ -27,7 +27,7 @@ use crate::Result;
 
 use input::Input;
 pub use options::Options;
-use store::{ObjectRecord, PackBuilder};
+use store::{LastObject, ObjectRecord, PackBuilder};
 pub use options::SignMode;
 use tree::Entry;
 
@@ -125,6 +125,7 @@ pub(crate) struct Engine<'a> {
     pub(super) checkpoint_requested: bool,
     pub(super) sub_oid_map: HashMap<Oid, Oid>,
     pub(super) query_file: Option<(i32, File)>,
+    pub(super) last_blob: LastObject,
 }
 
 pub fn run(
@@ -173,6 +174,7 @@ pub fn run(
         checkpoint_requested: false,
         sub_oid_map: HashMap::new(),
         query_file: None,
+        last_blob: LastObject::default(),
     };
     let result = engine.run_stream();
     if result.is_err() {

@@ -221,6 +221,7 @@ impl Engine<'_> {
         if let Some(source) = self.branches.get(objectish) {
             b.oid = source.oid;
             b.tree.oid = source.tree.oid;
+            b.tree.previous = None;
         } else if objectish.first() == Some(&b':') {
             let mark = self.parse_mark_ref_eol(objectish)?;
             let oid = self.find_mark(mark)?;
@@ -254,6 +255,7 @@ impl Engine<'_> {
         }
         if b.tree.tree.is_some() && old_tree_oid != b.tree.oid {
             b.tree.tree = None;
+            b.tree.previous = None;
         }
         self.read_next_command()?;
         Ok(true)
@@ -322,16 +324,19 @@ impl Engine<'_> {
             return Err(Error::fatal(format!("the commit {oid} is corrupt")));
         };
         b.tree.oid = Some(tree);
+        b.tree.previous = None;
         Ok(())
     }
 
     pub(super) fn parse_from_existing(&mut self, b: &mut Branch) -> Result<()> {
         let Some(oid) = b.oid else {
             b.tree.oid = None;
+            b.tree.previous = None;
             return Ok(());
         };
         if oid.is_null() {
             b.tree.oid = None;
+            b.tree.previous = None;
             return Ok(());
         }
         match self.read_peeled_commit(&oid)? {
@@ -414,6 +419,7 @@ impl Engine<'_> {
                 branch.oid = None;
                 branch.tree.oid = None;
                 branch.tree.tree = None;
+                branch.tree.previous = None;
                 branch
             }
             None => self.new_branch_value(name.clone())?,

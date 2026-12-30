@@ -254,7 +254,13 @@ impl Engine<'_> {
     }
 
     pub(super) fn file_change_deleteall(&mut self, b: &mut Branch) {
-        b.tree = Entry { name: Vec::new(), mode: S_IFDIR, oid: None, tree: Some(Box::new(Content::default())) };
+        b.tree = Entry {
+            name: Vec::new(),
+            mode: S_IFDIR,
+            oid: None,
+            tree: Some(Box::new(Content::default())),
+            previous: None,
+        };
         b.num_notes = 0;
     }
 
@@ -312,7 +318,8 @@ impl Engine<'_> {
         let path = self.parse_path_eol(p, "path")?;
         let mut leaf = Leaf::default();
         self.tree_content_get(root, &path, &mut leaf, true)?;
-        let mut entry = Entry { name: leaf.name, mode: leaf.mode, oid: leaf.oid, tree: leaf.tree };
+        let mut entry =
+            Entry { name: leaf.name, mode: leaf.mode, oid: leaf.oid, tree: leaf.tree, previous: None };
         if is_dir(entry.mode) {
             self.store_tree(&mut entry)?;
         }
@@ -330,6 +337,7 @@ impl Engine<'_> {
             mode: S_IFDIR,
             oid: if oid.is_null() { None } else { Some(oid) },
             tree: None,
+            previous: None,
         };
         self.load_tree(&mut root)?;
         self.ls_common(&mut root, p)
@@ -346,6 +354,7 @@ impl Engine<'_> {
             mode: S_IFDIR,
             oid: if oid.is_null() { None } else { Some(oid) },
             tree: None,
+            previous: None,
         };
         self.load_tree(&mut root)?;
         self.ls_common(&mut root, p)
