@@ -611,7 +611,7 @@ t5574-fetch-output	1-14
 t5581-http-curl-verbose	1
 t5582-fetch-negative-refspec	1-16
 t5583-push-branches	1-8
-t5584-http-429-retry	1-8,10-29,31-33
+t5584-http-429-retry	1-8,10-35
 t5600-clone-fail-cleanup	1-14
 t5601-clone	1-68,70-123
 t5602-clone-remote-exec	1-3

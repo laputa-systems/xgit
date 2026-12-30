@@ -625,7 +625,7 @@ impl RemoteCurl<'_> {
                     &"'" as _,
                 ])));
             }
-            status if crate::http::client::is_retryable_status(&self.client.settings, status) => {
+            429 if response.rate_limit_exhausted => {
                 show_http_message(&content_type, charset.as_deref(), &body);
                 let retry_after = crate::http::client::parse_retry_after(&response);
                 if let Some(seconds) = retry_after.filter(|seconds| *seconds > 0) {
