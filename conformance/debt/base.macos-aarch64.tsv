@@ -3,12 +3,10 @@
 # script	failing
 t0210-trace2-normal	14
 t0410-partial-clone	13,34
-t3500-cherry	5
 t4202-log	129-136
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5510-fetch	41,236
-t5516-fetch-push	125
 t5581-http-curl-verbose	2
 t6050-replace	35-37
 t7810-grep	265
