@@ -269,6 +269,7 @@ fn update(
     commands: &mut [Command],
     index: usize,
     transaction: &mut refs::Transaction<'_>,
+    shallow: &mut super::shallow::ShallowState,
     diag: &mut Diagnostics<'_>,
 ) -> Result<Option<Vec<u8>>> {
     let name = commands[index].ref_name.clone();
@@ -412,6 +413,18 @@ fn update(
         };
         add_failure(transaction, change, true, diag)
     } else {
+        if shallow.pending(&commands[index])
+            && !shallow.update_shallow_ref(
+                &commands[index],
+                state.repository,
+                state.config,
+                state.refs,
+                state.odb,
+                diag,
+            )?
+        {
+            return Ok(Some(b"shallow error".to_vec()));
+        }
         let change = RefUpdate {
             name: namespaced_name,
             new: Some(NewValue::Oid(new_oid)),
@@ -433,6 +446,7 @@ fn should_process(command: &Command) -> bool {
 pub(super) fn execute_non_atomic(
     state: &State<'_>,
     commands: &mut [Command],
+    shallow: &mut super::shallow::ShallowState,
     diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
     for phase in 0..2u8 {
@@ -456,7 +470,7 @@ pub(super) fn execute_non_atomic(
             let Some(current) = transaction.as_mut() else {
                 return Err(Error::fatal("BUG: transaction is missing"));
             };
-            let outcome = update(state, commands, index, current, diag)?;
+            let outcome = update(state, commands, index, current, shallow, diag)?;
             commands[index].error_string = outcome;
         }
         let Some(mut current) = transaction.take() else { continue };
@@ -499,6 +513,7 @@ fn fail_atomic(commands: &mut [Command], reported: &[u8]) {
 pub(super) fn execute_atomic(
     state: &State<'_>,
     commands: &mut [Command],
+    shallow: &mut super::shallow::ShallowState,
     diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
     let context = UpdateContext {
@@ -511,7 +526,7 @@ pub(super) fn execute_atomic(
         if !should_process(&commands[index]) {
             continue;
         }
-        let outcome = update(state, commands, index, &mut transaction, diag)?;
+        let outcome = update(state, commands, index, &mut transaction, shallow, diag)?;
         let failed = outcome.is_some();
         commands[index].error_string = outcome;
         if failed {
