@@ -337,10 +337,19 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(usage(USAGE, false));
     }
     if arguments.is_empty() {
-        let _ = context.repository()?;
+        let _ = setup_repository(context)?;
         return Ok(0);
     }
     run_command(context, arguments)
+}
+
+/// Upstream `git rev-parse` reads the default configuration once the repository is set up.
+/// `core.bare` is read as a boolean there, so an invalid value is fatal even when the command
+/// never asks whether the repository is bare.
+fn setup_repository(context: &mut Context<'_>) -> Result<Repository> {
+    let repository = context.repository()?;
+    repository.config.flag("core.bare")?;
+    Ok(repository)
 }
 
 fn run_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
@@ -370,7 +379,7 @@ fn run_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> 
         return Ok(0);
     }
     let original_directory = context.directory()?.to_owned();
-    let repository = context.repository()?;
+    let repository = setup_repository(context)?;
     let setup_prefix = repository.prefix(&original_directory);
     context.follow_setup(&repository)?;
     let directory = context.directory()?.to_owned();
