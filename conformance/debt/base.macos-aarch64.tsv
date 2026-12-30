@@ -2,7 +2,6 @@
 # not in a full run yet: 
 # script	failing
 t0002-gitfile	14
-t0003-attributes	53
 t0210-trace2-normal	14
 t0410-partial-clone	13,34
 t3500-cherry	5
