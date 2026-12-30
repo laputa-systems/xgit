@@ -1331,7 +1331,7 @@ impl Materializer<'_, '_> {
 
     fn hash_path(&mut self, path: &[u8], meta: &Metadata) -> Result<Oid> {
         self.start()?;
-        self.worktree.hash_file(self.index, path, meta, Storage::Write)
+        self.worktree.hash_file(self.index, path, meta, Storage::Temporary)
     }
 
     fn materialize(&mut self, spec: &mut FileSpec) -> Result<()> {

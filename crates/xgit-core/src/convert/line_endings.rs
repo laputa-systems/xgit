@@ -104,7 +104,7 @@ impl Settings {
         }
         let keeps_crlf = is_auto && staged.map_or(Ok(false), |staged| staged.has_crlf(path))?;
         let converts = old.crlf > 0 && !keeps_crlf;
-        if storage == Storage::Write && self.safe_crlf != SafeCrlf::False {
+        if matches!(storage, Storage::Write | Storage::Temporary) && self.safe_crlf != SafeCrlf::False {
             let mut new = old;
             if converts {
                 new.lone_lf += std::mem::take(&mut new.crlf);
@@ -112,7 +112,7 @@ impl Settings {
             if new.gets_crlf(action) {
                 new.crlf += std::mem::take(&mut new.lone_lf);
             }
-            self.check_round_trip(path, &old, &new, notices)?;
+            self.check_round_trip(path, &old, &new, notices, storage == Storage::Write)?;
         }
         if converts {
             // A lone CR would have made the content binary, so guessed text loses every CR.
@@ -130,7 +130,14 @@ impl Settings {
     }
 
     /// Upstream `check_global_conv_flags_eol`.
-    fn check_round_trip(&self, path: &[u8], old: &Statistics, new: &Statistics, notices: &Notices) -> Result<()> {
+    fn check_round_trip(
+        &self,
+        path: &[u8],
+        old: &Statistics,
+        new: &Statistics,
+        notices: &Notices,
+        die: bool,
+    ) -> Result<()> {
         let (from, to) = if old.crlf > 0 && new.crlf == 0 {
             ("CRLF", "LF")
         } else if old.lone_lf > 0 && new.lone_lf == 0 {
@@ -138,7 +145,7 @@ impl Settings {
         } else {
             return Ok(());
         };
-        if self.safe_crlf == SafeCrlf::True {
+        if die && self.safe_crlf == SafeCrlf::True {
             return Err(Error::Fatal(message([&format!("{from} would be replaced by {to} in ") as _, &path as _])));
         }
         notices.warning(message([

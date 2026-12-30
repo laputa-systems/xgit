@@ -97,8 +97,9 @@ impl Converter {
     }
 
     /// The content of a file as a blob. Line endings that depend on the content are compared with
-    /// the blob in the index of `sources`; without it the path counts as new. Only with [`Storage::Write`] are
-    /// losses in a round trip reported and failed encodings fatal. Upstream `convert_to_git`.
+    /// the blob in the index of `sources`; without it the path counts as new. With [`Storage::Write`]
+    /// a lossy encoding round trip is checked and failed encodings are fatal; other storages report
+    /// them and keep the content. Upstream `convert_to_git`.
     pub fn convert_to_git(
         &self,
         sources: Sources<'_>,
