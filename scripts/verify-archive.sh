@@ -275,11 +275,13 @@ verify_prefix() {
 eval "exec $2"
 EOF
 	chmod 755 "$vp_dir/ssh"
-	if ! env -i PATH="$vp_prefix/bin" HOME="$vp_home" TMPDIR="$vp_tmp" \
+	# Run outside any repository so repository discovery cannot pick up an enclosing checkout;
+	# the bare repository is named by the ssh URL and opened by the remote helper.
+	if ! (cd "$vp_dir" && env -i PATH="$vp_prefix/bin" HOME="$vp_home" TMPDIR="$vp_tmp" \
 		GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 LC_ALL=C TZ=UTC \
 		GIT_SSH_COMMAND="$vp_dir/ssh" GIT_SSH_VARIANT=simple \
 		"$vp_bin" archive --remote="ssh://fixture$vp_dir/remote.git" --format=tar HEAD \
-		>"$vp_dir/remote-archive.tar" 2>"$vp_dir/remote-archive.err"; then
+		>"$vp_dir/remote-archive.tar" 2>"$vp_dir/remote-archive.err"); then
 		cat "$vp_dir/remote-archive.err" >&2
 		fail "archive --remote through the packaged upload-archive helper failed"
 	fi
