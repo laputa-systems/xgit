@@ -1140,6 +1140,7 @@ struct State<'a> {
     range_diff: Option<Vec<u8>>,
     range_diff_notes: Option<Vec<Vec<u8>>>,
     max_count_given: bool,
+    encoding_explicit: Option<Vec<u8>>,
     graph: bool,
     separate_merges: bool,
 }
@@ -1218,6 +1219,7 @@ impl<'a> State<'a> {
             range_diff: None,
             range_diff_notes: None,
             max_count_given: false,
+            encoding_explicit: None,
             graph: false,
             separate_merges: false,
         })
@@ -1681,6 +1683,10 @@ impl<'a> State<'a> {
             self.revision.options_mut().skip_count = parse_number(&value, "skip")?;
             return Ok(true);
         }
+        if let Some(value) = long_value(args, i, "encoding", arg)? {
+            self.encoding_explicit = Some(if value == b"none" { Vec::new() } else { value });
+            return Ok(true);
+        }
         if arg == b"-i" || arg == b"--regexp-ignore-case" {
             self.grep.ignore_case = true;
             self.diff.pickaxe_ignore_case = true;
@@ -1967,6 +1973,7 @@ impl<'a> State<'a> {
             range_diff,
             range_diff_notes,
             max_count_given,
+            encoding_explicit,
             graph,
             separate_merges,
         } = self;
@@ -2214,7 +2221,7 @@ impl<'a> State<'a> {
             Some(notes) => Some(notes::load_display_notes(notes, Some(&cfg.notes))?),
             None => None,
         };
-        let output_encoding = pretty::output_encoding(request.config, None)?;
+        let output_encoding = pretty::output_encoding(request.config, encoding_explicit.as_deref())?;
         let naming = PatchNaming {
             suffix: suffix.clone(),
             patch_name_max: cfg.fmt_patch_name_max,
