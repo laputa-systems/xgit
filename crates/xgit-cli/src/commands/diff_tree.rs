@@ -840,6 +840,14 @@ impl<'a> Runner<'a> {
         let output_format = self.cli.diff.output_format;
         let recursive = self.cli.diff.recursive;
         self.cli.diff.recursive = true;
+        // Upstream `diff_tree_combined` intersects the multitree paths and filters them with
+        // `combined_objfind`, unless another diffcore transformation forces a per-parent scan.
+        let generic_pathscan = diff::combine::needs_generic_pathscan(&self.cli.diff);
+        let find_object = self.cli.diff.find_object;
+        let combined_objfind = find_object.filter(|_| !generic_pathscan);
+        if combined_objfind.is_some() {
+            self.cli.diff.find_object = None;
+        }
         let mut paths: Vec<diff::combine::CombinedPath> = Vec::new();
         for (index, parent) in parents.iter().enumerate() {
             let Some(parent_tree) = self.commit_tree(parent)? else { continue };
@@ -862,6 +870,10 @@ impl<'a> Runner<'a> {
         }
         self.cli.diff.output_format = output_format;
         self.cli.diff.recursive = recursive;
+        self.cli.diff.find_object = find_object;
+        if let Some(object) = combined_objfind {
+            paths = diff::combine::objfind_paths(paths, &object);
+        }
         if paths.is_empty() {
             return Ok(());
         }

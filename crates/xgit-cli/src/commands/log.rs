@@ -1478,6 +1478,12 @@ impl<'a> Cli<'a> {
                     self.quiet = true;
                     at += 1;
                 }
+                't' => {
+                    self.diff_enabled = true;
+                    self.diff.recursive = true;
+                    self.diff.tree_in_recursive = true;
+                    at += 1;
+                }
                 'S' | 'G' => {
                     let (value, took_next) = if !rest.is_empty() {
                         (rest.to_vec(), false)
