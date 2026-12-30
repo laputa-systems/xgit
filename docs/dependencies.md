@@ -73,8 +73,8 @@ leaking the connection.
 ## Dependency pins and graph
 
 - Pins follow fleet releases: the workspace uses `laputa-rustix` (registry `mycrates`),
-  `h12tiny-client-sync = "=0.11.0"` (features `tls`, `decode`),
-  `h12tiny-tls-system = "=0.11.0"`, `laputa-rustls-graviola = "=0.4.0"`, `rustls`,
+  `h12tiny-client-sync = "=0.11.1"` (features `tls`, `decode`),
+  `h12tiny-tls-system = "=0.11.1"`, `laputa-rustls-graviola = "=0.4.0"`, `rustls`,
   `signal-hook`, `zlib-rs`, `lexopt` (once added through Smolith crates the versions are
   pinned to the Smolith release).
 - `ring` appears in `Cargo.lock` only as an unresolved optional dependency of
