@@ -10,6 +10,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use xgit_core::add;
 use xgit_core::advice::{Advice, Topic};
 use xgit_core::cache_tree::{self, Answer, WriteFlags};
 use xgit_core::commit::{
@@ -1057,61 +1058,6 @@ fn report_path_error(pathspec: &Pathspec, seen: &[Match], status: u8) -> Result<
     Err(Error::Status(status))
 }
 
-fn stage_tracked_changes(
-    index: &mut Index,
-    worktree: &Worktree<'_>,
-    pathspec: Option<&Pathspec>,
-) -> Result<()> {
-    let mut seen = pathspec.map(|pathspec| vec![Match::NONE; pathspec.items.len()]);
-    let paths: Vec<Vec<u8>> = {
-        let mut unique = Vec::new();
-        for entry in index.entries() {
-            if unique.last().map(Vec::as_slice) != Some(entry.path.as_slice()) {
-                unique.push(entry.path.clone());
-            }
-        }
-        unique
-    };
-    for path in paths {
-        if let Some(pathspec) = pathspec {
-            let matched = pathspec.match_pathspec(&path, 0, seen.as_deref_mut(), false);
-            if !matched.is_matched() {
-                continue;
-            }
-        }
-        let stages = index.stages(&path)?.to_vec();
-        if stages.is_empty() {
-            continue;
-        }
-        if stages.iter().any(|entry| entry.stage != Stage::Merged) {
-            match worktree.lstat(&path) {
-                Ok(meta) => add_worktree_entry(index, worktree, &path, &meta)?,
-                Err(_) => index.remove(&path)?,
-            }
-            continue;
-        }
-        let entry = &stages[0];
-        if entry.skip_worktree {
-            continue;
-        }
-        match worktree.lstat(&path) {
-            Ok(meta) => {
-                let modified = entry.intent_to_add || worktree.ie_modified(index, entry, &meta)?;
-                if modified {
-                    add_worktree_entry(index, worktree, &path, &meta)?;
-                }
-            }
-            Err(_) => index.remove(&path)?,
-        }
-    }
-    if let (Some(pathspec), Some(seen)) = (pathspec, seen.as_ref())
-        && !pathspec.items.is_empty()
-    {
-        report_path_error(pathspec, seen, 128)?;
-    }
-    Ok(())
-}
-
 fn list_paths(
     odb: &Odb,
     index: &Index,
@@ -1421,8 +1367,18 @@ fn prepare_index(
 
     if cli.all || (cli.include && !pathspec.items.is_empty()) {
         let mut index = index0;
-        let stage_spec = if cli.all { None } else { Some(&pathspec) };
-        stage_tracked_changes(&mut index, context.worktree, stage_spec)?;
+        let stage_spec = if cli.all { Pathspec::default() } else { pathspec.clone() };
+        let seen = add::add_files_to_cache(
+            repository,
+            environment,
+            odb,
+            &mut index,
+            context.worktree,
+            &stage_spec,
+        )?;
+        if !cli.all {
+            report_path_error(&pathspec, &seen, 128)?;
+        }
         refresh_cache_or_die(&mut index, context.worktree, is_status, context.advice)?;
         let _ = update_cache_tree(&mut index, odb, context.writer, true)?;
         let temp = repository.git_dir.join(format!("index-commit-{}", std::process::id()));
