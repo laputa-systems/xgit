@@ -2022,12 +2022,14 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         && bitmap_filter_compatible(revision.options().filter.as_ref())
         && bitmap_index_usable(&odb, &repository.config)?;
     let mut bitmap_region: Option<&'static str> = None;
+    let mut bitmap_for_walk = None;
     if options.bitmap_traversal {
-        let has_haves = revision
-            .pending_oids()
-            .into_iter()
-            .any(|oid| revision.flags_of(&oid) & UNINTERESTING != 0);
-        if xgit_core::bitmap::open_bitmap(&odb, &repository)?.is_none() {
+        let pending = revision.pending_oids();
+        let has_haves = pending
+            .iter()
+            .any(|oid| revision.flags_of(oid) & UNINTERESTING != 0);
+        let bitmap = xgit_core::bitmap::open_bitmap(&odb, &repository)?;
+        if bitmap.is_none() {
             let _ = odb.notices().write_to(&mut io::stderr().lock());
             options.bitmap_traversal = false;
         } else if has_haves {
@@ -2036,6 +2038,23 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             } else {
                 "haves/classic"
             });
+        }
+        bitmap_for_walk = bitmap;
+    }
+    if let Some(bitmap) = &bitmap_for_walk {
+        let pending: Vec<(Oid, bool)> = revision
+            .pending_oids()
+            .into_iter()
+            .map(|oid| {
+                let uninteresting = revision.flags_of(&oid) & UNINTERESTING != 0;
+                (oid, uninteresting)
+            })
+            .collect();
+        let boundary = xgit_core::bitmap::boundary_traversal(environment, &repository.config)?;
+        if let Some(counters) =
+            xgit_core::bitmap::bitmap_walk_counters(&odb, bitmap, &pending, boundary)?
+        {
+            counters.trace(&repository);
         }
     }
 

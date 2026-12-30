@@ -241,6 +241,14 @@ impl Words {
         })
     }
 
+    /// Whether every set bit of `self` is also set in `other`.
+    pub fn is_subset_of(&self, other: &Words) -> bool {
+        self.words
+            .iter()
+            .enumerate()
+            .all(|(at, &word)| word & !other.words.get(at).copied().unwrap_or(0) == 0)
+    }
+
     pub fn set_bits(&self) -> impl Iterator<Item = usize> + '_ {
         self.words.iter().enumerate().flat_map(|(block, &word)| {
             let mut word = word;
