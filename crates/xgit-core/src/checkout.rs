@@ -1093,12 +1093,12 @@ pub(super) mod autostash {
             drop(lock);
             return Ok(ApplyResult::Error);
         };
-        let reset_options = UnpackOptions {
+        let unpack_options = UnpackOptions {
             merge: true,
             update: true,
             preserve_ignored: false,
-            reset: Reset::OverwriteUntracked,
-            kind: Merge::OneWay,
+            reset: Reset::None,
+            kind: Merge::TwoWay,
             head_idx: 1,
             quiet: true,
             skip_unmerged: false,
@@ -1112,8 +1112,8 @@ pub(super) mod autostash {
             session.environment,
             session.odb,
             &mut index,
-            &[target_tree],
-            &reset_options,
+            &[c_tree, target_tree],
+            &unpack_options,
             &settings,
         )
         .is_err()
