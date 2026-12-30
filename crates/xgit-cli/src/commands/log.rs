@@ -1638,7 +1638,8 @@ fn run_inner(
         if let Some(value) = &cfg.default_date_mode {
             date_mode = date::parse_date_format(value, false)?;
         }
-        let revision = Revision::new(&odb, &repository, environment, &directory, &refs, &config);
+        let mut revision = Revision::new(&odb, &repository, environment, &directory, &refs, &config);
+        revision.options_mut().revarg_committish = true;
         let mut cli = Cli {
             environment,
             odb: &odb,

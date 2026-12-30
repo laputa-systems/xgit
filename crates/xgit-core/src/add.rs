@@ -322,8 +322,60 @@ fn skip_submodule(
     Ok(true)
 }
 
+/// Stages changes to tracked files as `commit -a` and `commit --include` do.
+///
+/// Modified files, type changes and removals are staged; untracked files are not. Ported
+/// from upstream `add_files_to_cache`. Returns the pathspec matches seen in the index, one
+/// per item in `pathspec`.
+///
+/// # Errors
+///
+/// Returns an error when the index cannot be updated, an object cannot be written, or a
+/// configuration, attribute or ignore file cannot be read.
+pub fn add_files_to_cache(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    worktree: &Worktree<'_>,
+    pathspec: &Pathspec,
+) -> Result<Vec<Match>> {
+    let notices = odb.notices();
+    let advice = Advice::load(environment, &repository.config)?;
+    let sparse = SparsePaths::load(repository, environment, notices)?;
+    let gitmodules = Gitmodules::load(repository, odb, index)?;
+    let writer = loose::Writer::open(odb, &repository.config, environment)?;
+    let attributes = Attributes::load(
+        environment,
+        &repository.config,
+        repository.work_tree.as_deref(),
+        Some(repository.common_dir.as_path()),
+    )?;
+    let mut seen = vec![Match::NONE; pathspec.items.len()];
+    stage_worktree_changes(
+        repository,
+        environment,
+        odb,
+        index,
+        worktree,
+        pathspec,
+        &sparse,
+        &attributes,
+        &Options::default(),
+        StageFlags::default(),
+        false,
+        &mut seen,
+        &writer,
+        &mut std::io::sink(),
+        notices,
+        &advice,
+        &gitmodules,
+    )?;
+    Ok(seen)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn add_files_to_cache(
+fn stage_worktree_changes(
     repository: &Repository,
     environment: &Environment,
     odb: &Odb,
@@ -1300,7 +1352,7 @@ pub fn run(
         exit_status |= renormalized;
     } else {
         let mut ps_seen = vec![Match::NONE; pathspec.items.len()];
-        let cached = add_files_to_cache(
+        let cached = stage_worktree_changes(
             repository,
             environment,
             odb,

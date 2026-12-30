@@ -4,15 +4,11 @@
 t0002-gitfile	14
 t0003-attributes	53
 t0020-crlf	27
-t0055-beyond-symlinks	3
 t0210-trace2-normal	14
 t0410-partial-clone	13,34
 t1011-read-tree-sparse-checkout	21
-t1022-read-tree-partial-clone	1
-t1512-rev-parse-disambiguation	14
 t1901-repo-structure	2
 t2081-parallel-checkout-collisions	6
-t2201-add-update-typechange	6
 t3500-cherry	5
 t4025-hunk-header	2
 t4202-log	129-136
