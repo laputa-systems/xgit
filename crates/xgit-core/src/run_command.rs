@@ -29,6 +29,39 @@ pub mod parallel;
 const SHELL: &str = "/bin/sh";
 const SHELL_SYNTAX: &[u8] = b"|&;<>()$`\\\"' \t\n*?[#~=%";
 
+/// The `git` multicall binary this process belongs to.
+///
+/// `std::env::current_exe` can name a symlink such as `bin/git-receive-pack`, which the
+/// dispatcher treats as that dashed command. Resolving the symlink and mapping the install
+/// directories back to the prefix keeps re-executed subcommands on the multicall binary.
+///
+/// # Errors
+///
+/// Returns an error when the path of the current executable cannot be read.
+pub fn git_executable() -> io::Result<PathBuf> {
+    Ok(git_binary(std::env::current_exe()?))
+}
+
+fn git_binary(exe: PathBuf) -> PathBuf {
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let directory = exe.parent().unwrap_or_else(|| Path::new("/"));
+    let prefix = ["libexec/git-core", "bin"].iter().find(|suffix| directory.ends_with(suffix)).map_or(
+        directory,
+        |suffix| {
+            directory.ancestors().nth(Path::new(suffix).components().count()).unwrap_or(directory)
+        },
+    );
+    let installed = prefix.join("bin/git");
+    if installed.is_file() {
+        return installed;
+    }
+    let sibling = directory.join("git");
+    if sibling.is_file() {
+        return sibling;
+    }
+    exe
+}
+
 /// The children a signal must end along with this process.
 static CHILDREN: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
 

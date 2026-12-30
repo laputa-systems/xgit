@@ -337,8 +337,8 @@ fn spawn_git(environment: &Environment, arguments: &[OsString], capture_stdout: 
         shell: false,
         arguments,
     });
-    let exe = match std::env::current_exe() {
-        Ok(exe) => fs::canonicalize(&exe).unwrap_or(exe),
+    let exe = match xgit_core::run_command::git_executable() {
+        Ok(exe) => exe,
         Err(error) => {
             trace.exit(None, -1);
             write_error(format!("cannot run git: {error}").as_bytes());
