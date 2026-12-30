@@ -243,6 +243,21 @@ pub fn packet_trace_identity(program: &str) {
     });
 }
 
+/// Restores the previous packet trace identity when dropped.
+pub(crate) struct PacketTraceIdentity(Option<Vec<u8>>);
+
+/// Sets the packet trace identity until the guard is dropped.
+pub(crate) fn packet_trace_identity_guard(program: &str) -> PacketTraceIdentity {
+    let previous = IDENTITY.with(|identity| identity.borrow_mut().replace(program.as_bytes().to_vec()));
+    PacketTraceIdentity(previous)
+}
+
+impl Drop for PacketTraceIdentity {
+    fn drop(&mut self) {
+        IDENTITY.with(|identity| *identity.borrow_mut() = self.0.take());
+    }
+}
+
 fn identity() -> Vec<u8> {
     IDENTITY.with(|identity| identity.borrow().clone()).unwrap_or_else(|| DEFAULT_IDENTITY.to_vec())
 }

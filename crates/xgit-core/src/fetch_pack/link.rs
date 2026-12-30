@@ -172,6 +172,9 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 pub enum Link {
     Local(Box<LocalLink>),
     Tunnel(Tunnel),
+    /// Protocol v2 over a smart HTTP helper's `stateless-connect` session.
+    HttpV2(Box<RemoteHelper>),
+    /// Protocol v0/v1 over a smart HTTP helper's `stateless-rpc` session.
     Http(Box<RemoteHelper>),
     Stdio(StdioStream),
 }
@@ -190,7 +193,7 @@ impl Link {
         let mut helper = session.helper;
         if let Some(streaming) = session.streaming {
             return Ok((
-                Self::Http(Box::new(helper)),
+                Self::HttpV2(Box::new(helper)),
                 Some(HttpResume {
                     caps_lines: streaming.caps_lines,
                     advertisement: streaming.advertisement,
@@ -219,7 +222,7 @@ impl Link {
                     return Err(Error::fatal(format!("remote helper '{}' aborted session", helper.name())));
                 };
                 if response.is_empty() {
-                    return Ok(Self::Http(Box::new(helper)));
+                    return Ok(Self::HttpV2(Box::new(helper)));
                 }
                 if response != b"fallback" {
                     return Err(Error::fatal(message([
@@ -256,7 +259,7 @@ impl Link {
     }
 
     pub fn is_stateless(&self) -> bool {
-        matches!(self, Self::Http(_) | Self::Stdio(_))
+        matches!(self, Self::Http(_) | Self::HttpV2(_) | Self::Stdio(_))
     }
 
     /// Closes our writing end, as upstream does before reading a protocol v2 pack.
@@ -266,7 +269,7 @@ impl Link {
                 local.output.take();
             }
             Self::Tunnel(tunnel) => tunnel.close_write(),
-            Self::Http(helper) => helper.close_write(),
+            Self::Http(helper) | Self::HttpV2(helper) => helper.close_write(),
             Self::Stdio(_) => {}
         }
     }
@@ -277,7 +280,7 @@ impl Link {
         match self {
             Self::Local(mut local) => local.terminate(),
             Self::Tunnel(tunnel) => tunnel.finish(),
-            Self::Http(helper) => helper.finish(),
+            Self::Http(helper) | Self::HttpV2(helper) => helper.finish(),
             Self::Stdio(_) => 0,
         }
     }
@@ -286,7 +289,7 @@ impl Link {
     pub fn take_error(&mut self) -> Option<Error> {
         match self {
             Self::Local(local) => local.take_outcome(false),
-            Self::Tunnel(_) | Self::Http(_) | Self::Stdio(_) => None,
+            Self::Tunnel(_) | Self::Http(_) | Self::HttpV2(_) | Self::Stdio(_) => None,
         }
     }
 }
@@ -306,7 +309,7 @@ impl Read for Link {
         match self {
             Self::Local(local) => local.read(buffer),
             Self::Tunnel(tunnel) => tunnel.read(buffer),
-            Self::Http(helper) => helper.read(buffer),
+            Self::Http(helper) | Self::HttpV2(helper) => helper.read(buffer),
             Self::Stdio(stdio) => stdio.read(buffer),
         }
     }
@@ -317,7 +320,7 @@ impl Write for Link {
         match self {
             Self::Local(local) => local.write(bytes),
             Self::Tunnel(tunnel) => tunnel.write(bytes),
-            Self::Http(helper) => helper.write(bytes),
+            Self::Http(helper) | Self::HttpV2(helper) => helper.write(bytes),
             Self::Stdio(stdio) => stdio.write(bytes),
         }
     }
@@ -326,7 +329,7 @@ impl Write for Link {
         match self {
             Self::Local(local) => local.flush(),
             Self::Tunnel(tunnel) => tunnel.flush(),
-            Self::Http(helper) => helper.flush(),
+            Self::Http(helper) | Self::HttpV2(helper) => helper.flush(),
             Self::Stdio(stdio) => stdio.flush(),
         }
     }
