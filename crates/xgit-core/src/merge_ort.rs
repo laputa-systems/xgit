@@ -644,6 +644,9 @@ fn virtual_merge_base(
         }
         2 => {
             let inner = merge_bases(repository, environment, directory, odb, bases[0], bases[1])?;
+            // Merge-base lookups come newest first; reverse them to match
+            // merge_ort_internal(), while a caller-supplied list keeps its own order.
+            let inner: Vec<Oid> = inner.into_iter().rev().collect();
             let (inner_tree, inner_ancestor) = virtual_merge_base(
                 repository,
                 environment,
