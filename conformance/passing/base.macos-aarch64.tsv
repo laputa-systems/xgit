@@ -496,7 +496,7 @@ t5100-mailinfo	1-52
 t5200-update-server-info	1-8
 t5300-pack-object	1-50,53-65
 t5301-sliding-window	1-6
-t5302-pack-index	1-19,21-22,24-25,27-36
+t5302-pack-index	1-36
 t5303-pack-corruption-resilience	1-36
 t5304-prune	1-32
 t5305-include-tag	1-15
@@ -828,7 +828,7 @@ t7602-merge-octopus-many	1-5
 t7603-merge-reduce-heads	1-13
 t7604-merge-custom-message	1-8
 t7605-merge-resolve	1-4
-t7606-merge-custom	1-2
+t7606-merge-custom	1-4
 t7607-merge-state	1
 t7608-merge-messages	1-5
 t7611-merge-abort	1-19
