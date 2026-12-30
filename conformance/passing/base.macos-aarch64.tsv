@@ -3,7 +3,7 @@ t0000-basic	1-95
 t0001-init	1-47,50-114,117-131
 t0002-gitfile	1-13
 t0003-attributes	1-42,44-45,48-52,54-55
-t0004-unwritable	1-4,6-8
+t0004-unwritable	1-9
 t0005-signals	1-5
 t0006-date	1-151
 t0007-git-var	1-2,4-16,18-41,43-45
