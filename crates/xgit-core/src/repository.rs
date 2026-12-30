@@ -726,6 +726,22 @@ pub(crate) fn object_storage(value: &[u8]) -> Option<Option<PathBuf>> {
     (name == b"files").then(|| location.filter(|location| !location.as_os_str().is_empty()))
 }
 
+/// Upstream `object_storage_format_to_name`: the canonical name of a format URI, without its
+/// payload.
+pub(crate) fn object_storage_format_name(value: &[u8]) -> Option<&'static [u8]> {
+    let (name, _) = split_uri(value);
+    (name == b"files").then_some(b"files".as_slice())
+}
+
+/// Upstream `object_storage_format_by_name`: a bare format name, refusing a URI payload.
+pub(crate) fn object_storage_by_name(value: &[u8]) -> Option<&'static [u8]> {
+    let (name, location) = split_uri(value);
+    if location.is_some() {
+        return None;
+    }
+    object_storage_format_name(name)
+}
+
 /// The ref storage that the environment chooses over the configured one.
 fn ref_storage_from(environment: &Environment) -> Result<Option<(RefFormat, Option<PathBuf>)>> {
     let chosen = ["GIT_REF_STORAGE_FORMAT", "GIT_REFERENCE_BACKEND"].into_iter().find_map(|name| environment.get(name));

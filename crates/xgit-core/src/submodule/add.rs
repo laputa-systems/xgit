@@ -58,7 +58,7 @@ pub fn module_add(
         return Err(Error::Fatal(super::bytes(&[b"unknown ref storage format '", format, b"'"])));
     }
     if let Some(format) = &options.object_storage_format
-        && crate::repository::object_storage(format).is_none()
+        && crate::repository::object_storage_by_name(format).is_none()
     {
         return Err(Error::Fatal(super::bytes(&[b"unknown object storage format '", format, b"'"])));
     }
