@@ -156,18 +156,18 @@ dependencies = [
 
 [[package]]
 name = "h12tiny-client-normalize"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5fa609ecc215a2ad255b7fbb0ccde917f48d2acf2af795d4689f04847b50e1e"
+checksum = "a6666ab8572af2d07aa477899c11382abef542bdb8f096ed660567c64aa61bb9"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "h12tiny-client-sync"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fdd7d54b9a6f1832c036a1fe78290d6a541942caf7000ca21806e6a7242e150"
+checksum = "7fd130ccf8eaf19ba93999103e1ddc22391d247aec6d4acf5cd608f057358b74"
 dependencies = [
  "h12tiny-client-normalize",
  "h12tiny-tls-system",
@@ -180,9 +180,9 @@ dependencies = [
 
 [[package]]
 name = "h12tiny-tls-system"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "293a87b5d77a54c50e5cd3d817052df8f2fae67fbe6d363c2100865bca7fc37a"
+checksum = "f49edeb6777e4fa0a2f000c78f630b83ef4432e4715c3a244b2b060c81afe5a2"
 dependencies = [
  "base64",
  "laputa-graviola",
