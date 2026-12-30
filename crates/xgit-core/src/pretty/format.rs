@@ -712,7 +712,7 @@ impl<'a, 'b> FormatContext<'a, 'b> {
                 return Ok(1);
             }
             b'm' => {
-                let mark = crate::pretty::revision_mark(self.commit.flags, false, false, false);
+                let mark = crate::pretty::revision_mark(self.commit.flags, false, true, false);
                 out.extend_from_slice(mark);
                 return Ok(1);
             }

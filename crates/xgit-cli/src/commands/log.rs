@@ -796,6 +796,10 @@ impl<'a> Cli<'a> {
             self.revision.options_mut().boundary = 1;
             return Ok(true);
         }
+        if arg == b"--maximal-only" {
+            self.revision.options_mut().maximal_only = true;
+            return Ok(true);
+        }
         if arg == b"--left-right" {
             self.revision.options_mut().left_right = true;
             return Ok(true);
