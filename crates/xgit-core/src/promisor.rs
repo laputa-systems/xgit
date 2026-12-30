@@ -8,7 +8,9 @@ pub use backfill::{BackfillOptions, backfill};
 pub use capability::{mark_promisor_remotes_as_accepted, promisor_remote_construct_filter, promisor_remote_info, promisor_remote_reply};
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal as _, Write};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -319,8 +321,7 @@ fn try_remotes(promisor: &Promisor, odb: &Odb, remaining: &mut Vec<Oid>) -> Resu
     let remotes = remotes(&promisor.repository)?;
     for accepted_only in [true, false] {
         for remote in remotes.iter().filter(|remote| remote.accepted == accepted_only) {
-            let Some(url) = remote_url(&promisor.repository, &remote.name)? else { continue };
-            if fetch_remote(promisor, odb, &remote.name, &url, remaining)? {
+            if fetch_remote(promisor, odb, &remote.name, remaining)? {
                 return Ok(true);
             }
             if remaining.len() == 1 {
@@ -341,35 +342,58 @@ fn try_remotes(promisor: &Promisor, odb: &Odb, remaining: &mut Vec<Oid>) -> Resu
     Ok(false)
 }
 
-fn remote_url(repository: &Repository, name: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut key = b"remote.".to_vec();
-    key.extend_from_slice(name);
-    key.extend_from_slice(b".url");
-    let value = repository.config.entries().iter().find(|entry| entry.key == key).and_then(|entry| entry.value.clone());
-    Ok(value)
+/// A relative local URL in a lazy fetch resolves from the directory its `git fetch`
+/// subprocess would run in: `promisor.directory`, which is the git directory for an
+/// in-process upload-pack and the caller's directory otherwise.
+fn resolve_local_url(url: &[u8], directory: &Path) -> Vec<u8> {
+    if crate::url::is_url(url) || !crate::url::url_is_local_not_ssh(url) {
+        return url.to_vec();
+    }
+    let path = Path::new(OsStr::from_bytes(url));
+    if path.is_absolute() || url.first() == Some(&b'~') {
+        return url.to_vec();
+    }
+    directory.join(path).as_os_str().as_bytes().to_vec()
 }
 
 /// Fetches `oids` from one promisor remote the way upstream's lazy `git fetch` does: the
-/// objects are wanted by id, the pack is filtered to leave out blobs, and nothing is
-/// negotiated. Returns whether the fetch succeeded.
+/// remote is resolved from configuration, the objects are wanted by id, the pack is
+/// filtered to leave out blobs, and nothing is negotiated. Returns whether the fetch
+/// succeeded.
 fn fetch_remote(
     promisor: &Promisor,
     odb: &Odb,
     remote_name: &[u8],
-    url: &[u8],
     oids: &[Oid],
 ) -> Result<bool> {
     let quiet = promisor.repository.config.flag("promisor.quiet")?.unwrap_or(false);
+    let environment = fetch_environment(promisor)?;
+    let repository = fresh_repository(&promisor.repository, &environment)?;
+    let mut err = match crate::system::stderr_file() {
+        Some(file) => file,
+        None => return Ok(false),
+    };
+    let mut state = crate::remote::State::load(&environment, &repository, &mut err)?;
+    let Some(remote) = state.remote_get(
+        &environment,
+        &repository,
+        repository.format.hash,
+        Some(remote_name),
+        &mut err,
+    )? else {
+        return Ok(false);
+    };
+    let Some(url) = remote.url.first() else { return Ok(false) };
+    let url = resolve_local_url(url, &promisor.directory);
+    let uploadpack = remote.uploadpack.clone().unwrap_or_else(|| b"git-upload-pack".to_vec());
+    crate::fetch::register_lazy_promisor(&environment, &repository, remote_name)?;
     let mut sought: Vec<Sought> = Vec::with_capacity(oids.len());
     for oid in oids {
         fetch_pack::add_sought_entry(&mut sought, odb.hash(), oid.to_string().as_bytes());
     }
-    let environment = fetch_environment(promisor)?;
-    let repository = fresh_repository(&promisor.repository, &environment)?;
-    crate::fetch::register_lazy_promisor(&environment, &repository, remote_name)?;
     let progress = !quiet && io::stderr().is_terminal();
     let args = fetch_pack::Args {
-        uploadpack: b"git-upload-pack".to_vec(),
+        uploadpack,
         quiet,
         use_thin_pack: true,
         from_promisor: true,
@@ -383,11 +407,7 @@ fn fetch_remote(
     trace2::data_integer("promisor", Some(repo_id), "fetch_count", oids.len() as i64);
     crate::trace::packet_trace_identity("fetch");
     let mut out = |_bytes: &[u8]| -> Result<()> { Ok(()) };
-    let mut err = match crate::system::stderr_file() {
-        Some(file) => file,
-        None => return Ok(false),
-    };
-    match fetch_pack::run(&args, &environment, &repository, &promisor.directory, url, sought, &mut out, &mut err) {
+    match fetch_pack::run(&args, &environment, &repository, &promisor.directory, &url, sought, &mut out, &mut err) {
         Ok(0) => Ok(true),
         Ok(_) => Ok(false),
         Err(error) => {

@@ -13,7 +13,7 @@ The owner asked on 2026-12-24 for this roadmap to be carried to completion. The 
 
 | platform | base | alt | next |
 |---|---|---|---|
-| macos-aarch64 | 30,400/30,542 (99.54%), 821/883 | 30,341/30,509 (99.45%), 819/883 | 30,071/30,386 (98.96%), 760/882 |
+| macos-aarch64 | 30,405/30,542 (99.55%), 822/883 | 30,346/30,509 (99.47%), 820/883 | 30,071/30,386 (98.96%), 760/882 |
 | linux-x86_64 | 30,356/30,618 (99.14%), 776/882 | 30,298/30,567 (99.12%), 775/882 | 30,142/30,466 (98.94%), 757/881 |
 | linux-aarch64 | 30,354/30,648 (99.04%), 772/881 | 30,298/30,567 (99.12%), 775/882 | 30,142/30,466 (98.94%), 757/881 |
 
@@ -73,7 +73,7 @@ Cross-platform required totals differ because the oracle itself passes different
     - `verify-commit` for OpenPGP checks, t7510 3-9, 11-15, 25, 27 and 29, t6050 33 and 34, and the signature cases that t6300 and t1461 share: `log --format=%G?%GG%GT` and `show --show-signature` for the result, `verify-tag` with `--raw` and `gpg.minTrustLevel` for the exit status.
     - `bugreport` as a probe of `hook_exists`, t1800 41 and 42: a push to a repository whose `receive-pack` hooks are disabled, and `prepare-commit-msg` in the sequencer, ask the same function. Not tried yet.
     - `replay` after `backfill`, t5620 23: `merge-tree --write-tree --merge-base=...` in the same partial clone.*
-    - `http-fetch` for trace2 in a dashed command, t0211 14: t0211 13 checks the same with `remote-http`.
+    - `http-fetch` for trace2 in a dashed command, t0211 14: t0211 13 checks the same with `remote-http`, which xgit now runs as a dashed helper; case 14 is the only pure miss left in t0211.
   - No command in scope reaches these, and they are given up in `excluded-cases.tsv`:
     - `replay` for rename caching across picks, t6429 1-9, 11 and 12. Upstream's sequencer drops the cache after each pick, and `merge-tree` starts every merge without one. Case 10 uses `rebase` and stays required.
     - `%G` and `%V` of `ext::` with `git daemon --inetd`, t5802 7 and 8. Both sides are excluded commands.
