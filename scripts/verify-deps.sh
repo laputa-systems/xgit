@@ -68,8 +68,8 @@ is_allowed() {
 }
 
 # Required direct/fleet pins: "name version".
-pins='h12tiny-client-sync v0.11.1
-h12tiny-tls-system v0.11.1
+pins='h12tiny-client-sync v0.11.2
+h12tiny-tls-system v0.11.2
 laputa-rustls-graviola v0.4.0
 laputa-graviola v0.4.5
 laputa-rustix v1.1.7
@@ -126,7 +126,7 @@ EOF
 	fi
 	feature_graph=$("$cargo" tree --locked -p xgit-cli --target "$triple" --prefix none --format '{p} {f}')
 	printf '%s\n' "$feature_graph" >"$scratch"
-	feature_names=$(awk '$1 == "h12tiny-client-sync" && $2 == "v0.11.1" { text = $3; gsub(/,/, " ", text); print text; exit }' "$scratch")
+	feature_names=$(awk '$1 == "h12tiny-client-sync" && $2 == "v0.11.2" { text = $3; gsub(/,/, " ", text); print text; exit }' "$scratch")
 	case " $feature_names " in
 	*' tls '*) ;;
 	*) violation "$triple h12tiny-client-sync does not enable the tls feature ($feature_names)" ;;

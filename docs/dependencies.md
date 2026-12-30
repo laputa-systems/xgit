@@ -73,8 +73,8 @@ leaking the connection.
 ## Dependency pins and graph
 
 - Pins follow fleet releases: the workspace uses `laputa-rustix` 1.1.7 (registry `mycrates`),
-  `h12tiny-client-sync = "=0.11.1"` (features `tls`, `decode`),
-  `h12tiny-tls-system = "=0.11.1"`, `laputa-rustls-graviola = "=0.4.0"`, `rustls` 0.23,
+  `h12tiny-client-sync = "=0.11.2"` (features `tls`, `decode`),
+  `h12tiny-tls-system = "=0.11.2"`, `laputa-rustls-graviola = "=0.4.0"`, `rustls` 0.23,
   `signal-hook` 0.4, `zlib-rs` 0.6, `rawzip` 0.7.0 at
   `a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d`, `sha1-checked` 0.10, `sha2` 0.10 and `libc`
   0.2. `lexopt` is not a dependency; `crates/xgit-cli/src/options.rs` owns the Git option
