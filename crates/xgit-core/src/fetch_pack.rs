@@ -616,6 +616,7 @@ pub fn run_sought(
                 config,
                 repository,
                 directory,
+                dest,
                 &refs,
                 &odb,
                 err,

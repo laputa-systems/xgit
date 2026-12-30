@@ -38,6 +38,7 @@ pub struct Intake<'a> {
     pub directory: &'a Path,
     pub args: &'a Args,
     pub odb: &'a Odb,
+    pub url: &'a [u8],
     pub err: &'a mut dyn Write,
 }
 
@@ -47,17 +48,21 @@ struct Sideband<'a, R: Read> {
     position: usize,
     done: bool,
     failure: Rc<RefCell<Option<Error>>>,
+    display: crate::pktline::sideband::SidebandDisplay,
+    scratch: Vec<u8>,
     progress: Vec<u8>,
 }
 
 impl<'a, R: Read> Sideband<'a, R> {
-    fn new(input: &'a mut R) -> Self {
+    fn new(input: &'a mut R, display: crate::pktline::sideband::SidebandDisplay) -> Self {
         Self {
             input,
             buffer: Vec::new(),
             position: 0,
             done: false,
             failure: Rc::new(RefCell::new(None)),
+            display,
+            scratch: Vec::new(),
             progress: Vec::new(),
         }
     }
@@ -96,7 +101,13 @@ impl<R: Read> Read for Sideband<'_, R> {
                             self.buffer = payload.to_vec();
                             self.position = 0;
                         }
-                        2 => self.progress.extend_from_slice(payload),
+                        2 => {
+                            if let Err(error) =
+                                self.display.show_band2(payload, &mut self.scratch, &mut self.progress)
+                            {
+                                return Err(self.fail(error));
+                            }
+                        }
                         3 => {
                             let mut text = b"remote error: ".to_vec();
                             text.extend_from_slice(payload);
@@ -108,6 +119,9 @@ impl<R: Read> Read for Sideband<'_, R> {
                     }
                 }
                 Ok(crate::pktline::Packet::Flush) => {
+                    if let Err(error) = self.display.finish(&mut self.scratch, &mut self.progress) {
+                        return Err(self.fail(error));
+                    }
                     self.done = true;
                 }
                 Ok(_) => {
@@ -329,38 +343,6 @@ fn parse_lockfile(output: &[u8], objects_display: &[u8]) -> Result<Option<Vec<u8
     Ok(Some(path))
 }
 
-/// Upstream `demultiplex_sideband` display of band 2: every line carries the
-/// `remote: ` prefix, and non-tty output pads each nonempty line.
-fn remote_progress(raw: &[u8]) -> Vec<u8> {
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let dumb_term = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
-    let (prefix, suffix): (&[u8], &[u8]) = if tty && !dumb_term {
-        (b"\x1b[Kremote: ", b"")
-    } else {
-        (b"remote: ", b"        ")
-    };
-    let mut out = Vec::with_capacity(raw.len() + 32);
-    let mut pending = Vec::new();
-    for &byte in raw {
-        if byte == b'\n' || byte == b'\r' {
-            out.extend_from_slice(prefix);
-            if !pending.is_empty() {
-                out.extend_from_slice(&pending);
-                out.extend_from_slice(suffix);
-            }
-            out.push(byte);
-            pending.clear();
-        } else {
-            pending.push(byte);
-        }
-    }
-    if !pending.is_empty() {
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(&pending);
-    }
-    out
-}
-
 pub fn receive_pack<R: Read + Write>(
     intake: &mut Intake<'_>,
     reader: &mut crate::pktline::Reader<R>,
@@ -377,7 +359,12 @@ pub fn receive_pack<R: Read + Write>(
     let limit = unpack_limit(intake.config)?;
     let do_keep = intake.args.keep_pack;
     if use_sideband > 0 {
-        let mut stream = Sideband::new(reader.input_mut());
+        let display = crate::pktline::sideband::SidebandDisplay::new(
+            intake.config,
+            intake.environment,
+            Some(intake.url),
+        )?;
+        let mut stream = Sideband::new(reader.input_mut(), display);
         let failure = stream.failure.clone();
         let result = receive_stream(
             intake,
@@ -394,10 +381,10 @@ pub fn receive_pack<R: Read + Write>(
             let mut drain = vec![0u8; 4096];
             while matches!(stream.read(&mut drain), Ok(count) if count > 0) {}
         }
+        let _ = stream.display.finish(&mut stream.scratch, &mut stream.progress);
         let output = std::mem::take(&mut stream.progress);
         if !output.is_empty() {
-            let text = remote_progress(&output);
-            let _ = intake.err.write_all(&text);
+            let _ = intake.err.write_all(&output);
         }
         if let Some(error) = failure.borrow_mut().take() {
             return Err(error);

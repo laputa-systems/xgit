@@ -1334,6 +1334,7 @@ impl Transport {
                 && let Some((_, command)) = helper_scheme(&url)
             {
                 connect::check_transport_allowed(environment, config, "ext")?;
+                crate::pktline::sideband::apply_url_config(config, &url);
                 let ext = Some(command.to_vec());
                 return Ok(Self {
                     environment: environment.clone(),
@@ -1360,6 +1361,7 @@ impl Transport {
             let kind = std::str::from_utf8(&name)
                 .map_err(|_| Error::unsupported("a remote helper name that is not UTF-8"))?;
             connect::check_transport_allowed(environment, config, kind)?;
+            crate::pktline::sideband::apply_url_config(config, &url);
             let helper = helper::Helper::new(name, remote.name.clone(), &url);
             return Ok(Self {
                 environment: environment.clone(),
@@ -1411,6 +1413,7 @@ impl Transport {
                 &" transport" as _,
             ])));
         }
+        crate::pktline::sideband::apply_url_config(config, &url);
         Ok(Self {
             environment: environment.clone(),
             config: config.clone(),

@@ -3,12 +3,10 @@
 //! `get_remote_heads`) and `send-pack.c`.
 
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
-use crate::color::{self, ColorBool};
-use crate::config::Config;
 use crate::date;
 use crate::connect::{ProtocolVersion, Tunnel};
 use crate::transport::{RemoteHelper, StdioStream};
@@ -17,12 +15,13 @@ use crate::gpg::{self, SigningKey};
 use crate::odb::{Notices, Odb, ReadError};
 use crate::oid::{HashKind, Oid};
 use crate::pktline;
+use crate::pktline::sideband::SidebandDisplay;
 use crate::repository::Repository;
 use crate::run_command::{ChildProcess, Stream};
 use crate::error::message;
 use crate::{Error, Result};
 
-use super::{put, warning_line, Args, PushReport, Ref, RefStatus};
+use super::{warning_line, Args, PushReport, Ref, RefStatus};
 
 fn object_exists(odb: &Odb, oid: &Oid) -> Result<bool> {
     match odb.exists(oid) {
@@ -409,183 +408,6 @@ fn flush(out: &mut Vec<u8>) -> Result<()> {
     pktline::write_flush(out).map_err(|error| Error::fatal(format!("write failure: {error}")))
 }
 
-struct SidebandDisplay {
-    colored: bool,
-    prefix: Vec<u8>,
-    suffix: Vec<u8>,
-    reset: Vec<u8>,
-    /// `(keyword, color)` in upstream's order: hint, warning, success, error.
-    keywords: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-fn final_color_bool(config: &Config, key: &[u8]) -> Result<Option<ColorBool>> {
-    let mut chosen = None;
-    for entry in config.entries() {
-        if entry.key == key {
-            chosen = Some(ColorBool::from_entry(entry)?);
-        }
-    }
-    Ok(chosen)
-}
-
-impl SidebandDisplay {
-    fn new(config: &Config, environment: &Environment) -> Result<Self> {
-        let when = match final_color_bool(config, b"color.remote")? {
-            Some(when) => when,
-            None => match final_color_bool(config, b"color.ui")? {
-                Some(when) => when,
-                None => ColorBool::Auto,
-            },
-        };
-        let colored = when.wants_color(environment, std::io::IsTerminal::is_terminal(&std::io::stderr()))?;
-        let mut keywords: Vec<(Vec<u8>, Vec<u8>)> = vec![
-            (b"hint".to_vec(), color::parse(b"yellow").unwrap_or_default()),
-            (b"warning".to_vec(), color::parse(b"bold yellow").unwrap_or_default()),
-            (b"success".to_vec(), color::parse(b"bold green").unwrap_or_default()),
-            (b"error".to_vec(), color::parse(b"bold red").unwrap_or_default()),
-        ];
-        for (keyword, value) in &mut keywords {
-            let mut key = b"color.remote.".to_vec();
-            key.extend_from_slice(keyword);
-            let mut chosen: Option<&[u8]> = None;
-            for entry in config.entries() {
-                if entry.key == key {
-                    chosen = Some(entry.string()?);
-                }
-            }
-            if let Some(value_bytes) = chosen
-                && let Some(parsed) = color::parse(value_bytes)
-            {
-                *value = parsed;
-            }
-        }
-        let tty = std::io::IsTerminal::is_terminal(&std::io::stderr())
-            && environment.get("TERM").is_none_or(|term| term != OsStr::new("dumb"));
-        let (prefix, suffix) = if tty {
-            (b"\x1b[Kremote: ".to_vec(), Vec::new())
-        } else {
-            (b"remote: ".to_vec(), b"        ".to_vec())
-        };
-        Ok(Self {
-            colored,
-            prefix,
-            suffix,
-            reset: color::parse(b"reset").unwrap_or_default(),
-            keywords,
-        })
-    }
-
-    fn colorize(&self, line: &[u8], out: &mut Vec<u8>) {
-        let mut at = 0usize;
-        while at < line.len() && crate::ctype::is_space(line[at]) {
-            out.push(line[at]);
-            at += 1;
-        }
-        if self.colored {
-            for (keyword, color) in &self.keywords {
-                let rest = &line[at..];
-                if rest.len() >= keyword.len()
-                    && rest[..keyword.len()].eq_ignore_ascii_case(keyword)
-                    && (rest.len() == keyword.len() || !rest[keyword.len()].is_ascii_alphanumeric())
-                {
-                    out.extend_from_slice(color);
-                    out.extend_from_slice(&rest[..keyword.len()]);
-                    out.extend_from_slice(&self.reset);
-                    at += keyword.len();
-                    break;
-                }
-            }
-        }
-        sanitize_sideband(&line[at..], out);
-    }
-
-    fn show(&self, line: &[u8], newline: bool, err: &mut dyn Write) -> Result<()> {
-        let mut shown = self.prefix.clone();
-        self.colorize(line, &mut shown);
-        if !line.is_empty() {
-            shown.extend_from_slice(&self.suffix);
-        }
-        if newline {
-            shown.push(b'\n');
-        }
-        put(err, &shown)
-    }
-}
-
-/// Keeps tabs and printable bytes, allows ANSI SGR color sequences, and escapes other controls.
-fn sanitize_sideband(text: &[u8], out: &mut Vec<u8>) {
-    let mut at = 0usize;
-    while at < text.len() {
-        let byte = text[at];
-        if byte == 0x1b
-            && let Some(length) = ansi_color_sequence(&text[at..])
-        {
-            out.extend_from_slice(&text[at..at + length]);
-            at += length;
-            continue;
-        }
-        if byte == b'\t' || (0x20..0x7f).contains(&byte) {
-            out.push(byte);
-        } else if byte == 0x7f {
-            out.extend_from_slice(b"^?");
-        } else if byte < 0x20 {
-            out.push(b'^');
-            out.push(0x40 + byte);
-        } else {
-            out.push(byte);
-        }
-        at += 1;
-    }
-}
-
-fn ansi_color_sequence(text: &[u8]) -> Option<usize> {
-    if text.len() < 3 || text[0] != 0x1b || text[1] != b'[' {
-        return None;
-    }
-    let mut at = 2usize;
-    while at < text.len() {
-        let byte = text[at];
-        if byte == b'm' {
-            return Some(at + 1);
-        }
-        if !(byte.is_ascii_digit() || byte == b':' || byte == b';') {
-            return None;
-        }
-        at += 1;
-    }
-    None
-}
-
-fn feed_sideband(
-    pending: &mut Vec<u8>,
-    data: &[u8],
-    display: &SidebandDisplay,
-    err: &mut dyn Write,
-) -> Result<()> {
-    pending.extend_from_slice(data);
-    while let Some(position) = pending.iter().position(|&byte| byte == b'\n') {
-        let mut line = pending[..position].to_vec();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        pending.drain(..=position);
-        display.show(&line, true, err)?;
-    }
-    Ok(())
-}
-
-fn finish_sideband(
-    pending: &mut Vec<u8>,
-    display: &SidebandDisplay,
-    err: &mut dyn Write,
-) -> Result<()> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let line = std::mem::take(pending);
-    display.show(&line, true, err)
-}
-
 fn collect_report<R: Read>(
     tunnel: &mut R,
     use_sideband: bool,
@@ -609,7 +431,7 @@ fn collect_report<R: Read>(
         return Ok(Some(packets));
     }
     let mut report = Vec::new();
-    let mut pending = Vec::new();
+    let mut scratch = Vec::new();
     loop {
         match pktline::read(tunnel) {
             Ok(pktline::Packet::Data(data)) => {
@@ -618,7 +440,7 @@ fn collect_report<R: Read>(
                 };
                 match band {
                     1 => report.extend_from_slice(payload),
-                    2 | 3 => feed_sideband(&mut pending, payload, display, err)?,
+                    2 | 3 => display.show_band2(payload, &mut scratch, err)?,
                     other => {
                         let text = format!("send-pack: protocol error: bad band #{other}").into_bytes();
                         return Err(Error::Fatal(text));
@@ -629,7 +451,7 @@ fn collect_report<R: Read>(
             | Ok(pktline::Packet::Delim)
             | Ok(pktline::Packet::ResponseEnd) => break,
             Err(pktline::ReadError::Closed) => {
-                finish_sideband(&mut pending, display, err)?;
+                display.finish(&mut scratch, err)?;
                 return Err(Error::fatal(
                     "send-pack: unexpected disconnect while reading sideband packet",
                 ));
@@ -637,7 +459,7 @@ fn collect_report<R: Read>(
             Err(error) => return Err(Error::fatal(error.message())),
         }
     }
-    finish_sideband(&mut pending, display, err)?;
+    display.finish(&mut scratch, err)?;
     let mut cursor = Cursor::new(report);
     loop {
         match pktline::read(&mut cursor) {
@@ -945,7 +767,7 @@ pub fn exchange<S: WireStream>(
     err: &mut dyn Write,
 ) -> Result<i32> {
     let config = &repository.config;
-    let display = SidebandDisplay::new(config, environment)?;
+    let display = SidebandDisplay::new(config, environment, (!args.url.is_empty()).then_some(args.url.as_slice()))?;
     let mut disable_bitmaps = args.disable_bitmaps;
     if let Some(use_bitmaps) = config.flag("push.usebitmaps")? {
         disable_bitmaps = !use_bitmaps;
