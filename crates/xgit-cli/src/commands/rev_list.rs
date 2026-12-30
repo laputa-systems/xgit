@@ -23,7 +23,8 @@ use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
 use xgit_core::system::Iconv;
 use xgit_core::revwalk::{
-    RevCommit, Revision, SortOrder, BOTTOM, BOUNDARY, PATCHSAME, SYMMETRIC_LEFT, UNINTERESTING,
+    RevCommit, Revision, SortOrder, BOTTOM, BOUNDARY, KEPT_PACK_IN_CORE, KEPT_PACK_ON_DISK,
+    PATCHSAME, SYMMETRIC_LEFT, UNINTERESTING,
 };
 use xgit_core::{Error, Result};
 
@@ -2917,6 +2918,23 @@ fn handle_revision_option(
     }
     if arg.starts_with(b"--unpacked=") {
         return Err(fatal("--unpacked=<packfile> no longer supported"));
+    }
+    if arg == b"--no-kept-objects" {
+        let options_mut = revision.options_mut();
+        options_mut.no_kept_objects = true;
+        options_mut.keep_pack_cache_flags |= KEPT_PACK_IN_CORE | KEPT_PACK_ON_DISK;
+        return Ok(true);
+    }
+    if let Some(mode) = arg.strip_prefix(b"--no-kept-objects=") {
+        let options_mut = revision.options_mut();
+        options_mut.no_kept_objects = true;
+        if mode == b"in-core" {
+            options_mut.keep_pack_cache_flags |= KEPT_PACK_IN_CORE;
+        }
+        if mode == b"on-disk" {
+            options_mut.keep_pack_cache_flags |= KEPT_PACK_ON_DISK;
+        }
+        return Ok(true);
     }
     if arg == b"--reverse" {
         let value = revision.options().reverse;

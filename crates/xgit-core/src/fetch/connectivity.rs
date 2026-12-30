@@ -124,9 +124,7 @@ fn rev_list_arguments(options: &Options, has_promisor: bool, mode_name: &[u8]) -
         argv.push(b"--all".to_vec());
     }
     argv.push(b"--alternate-refs".to_vec());
-    if options.quiet {
-        argv.push(b"--quiet".to_vec());
-    }
+    argv.push(b"--quiet".to_vec());
     let mut mode = b"--connectivity-check=".to_vec();
     mode.extend_from_slice(mode_name);
     argv.push(mode);
@@ -756,7 +754,7 @@ pub fn exists_and_connected(
         environment,
         directory,
         &roots,
-        &Options { quiet: true, ..Options::default() },
+        &Options::default(),
     )
 }
 
