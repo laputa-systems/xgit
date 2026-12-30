@@ -282,6 +282,7 @@ fn remove_gitlinks(
 /// Upstream `submodule_move_head(path, super_prefix, "HEAD", NULL, ...)`: clears the
 /// submodule worktree and index, removes its gitfile/directory and unsets core.worktree.
 fn remove_submodule_worktree(ctx: &Ctx<'_>, path: &[u8], name: &[u8]) -> Result<()> {
+    super::validate_submodule_path(ctx.work_tree, path)?;
     let work = ctx.work_tree.join(OsStr::from_bytes(path));
     let gitdir = match ensure_gitdir(ctx, path, name)? {
         Some(gitdir) => gitdir,
@@ -394,6 +395,7 @@ fn update_submodules(
         if !is_active(ctx, &name, path)? {
             continue;
         }
+        super::validate_submodule_path(ctx.work_tree, path)?;
         let work = ctx.work_tree.join(OsStr::from_bytes(path));
         let was_populated = has_git(&work);
         let gitdir = match ensure_gitdir(ctx, path, &name)? {
