@@ -159,6 +159,7 @@ impl PackWrite<'_> {
         name: &[u8],
         exclude: bool,
     ) -> Result<Option<usize>> {
+        self.seen += 1;
         if self.entries.have_duplicate(&oid, exclude).is_some() {
             return Ok(None);
         }
@@ -181,6 +182,7 @@ impl PackWrite<'_> {
         name: &[u8],
         mtime: u32,
     ) -> Result<Option<usize>> {
+        self.seen += 1;
         if self.entries.have_duplicate(&oid, false).is_some() {
             return Ok(None);
         }

@@ -14,9 +14,10 @@ mod trailer;
 mod values;
 mod worktree;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 
+use crate::commit_graph;
 use crate::environment::Environment;
 use crate::mailmap::Mailmap;
 use crate::object_name::ObjectNames;
@@ -143,6 +144,7 @@ pub struct Workspace<'a> {
     pub directory: &'a Path,
     refs: Refs,
     odb: Odb,
+    commit_graph: OnceCell<Option<commit_graph::CommitGraph>>,
     mailmap: RefCell<Option<Mailmap>>,
     worktrees: RefCell<Option<WorktreeList>>,
     diagnostics: RefCell<Vec<Vec<u8>>>,
@@ -166,6 +168,7 @@ impl<'a> Workspace<'a> {
             directory,
             refs,
             odb,
+            commit_graph: OnceCell::new(),
             mailmap: RefCell::new(None),
             worktrees: RefCell::new(None),
             diagnostics: RefCell::new(Vec::new()),
@@ -191,6 +194,27 @@ impl<'a> Workspace<'a> {
     /// The object hash of the repository.
     pub fn hash(&self) -> HashKind {
         self.repository.format.hash
+    }
+
+    /// The commit graph when this repository has a usable one. Upstream
+    /// `prepare_commit_graph`.
+    pub(crate) fn commit_graph(&self) -> Option<&commit_graph::CommitGraph> {
+        self.commit_graph
+            .get_or_init(|| {
+                let (primary, _) = self.odb.directory();
+                let mut object_dirs = vec![primary.to_owned()];
+                object_dirs.extend(self.odb.alternates());
+                commit_graph::prepare_commit_graph(
+                    self.repository,
+                    self.environment,
+                    &self.refs,
+                    self.odb.notices(),
+                    &object_dirs,
+                )
+                .ok()
+                .flatten()
+            })
+            .as_ref()
     }
 
     fn apply_mailmap(&self, data: &[u8], keys: &[&[u8]]) -> Vec<u8> {

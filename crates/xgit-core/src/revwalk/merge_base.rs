@@ -3,6 +3,9 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use crate::commit_graph::{
+    GENERATION_NUMBER_INFINITY, GENERATION_NUMBER_V1_MAX,
+};
 use crate::oid::Oid;
 use crate::trace2;
 use crate::Result;
@@ -19,6 +22,7 @@ const P1_P2: u8 = PARENT1 | PARENT2;
 
 #[derive(Clone, Copy, Debug)]
 struct QueueCommit {
+    generation: u64,
     date: i64,
     oid: Oid,
 }
@@ -39,7 +43,7 @@ impl PartialOrd for QueueCommit {
 
 impl Ord for QueueCommit {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.date.cmp(&self.date)
+        other.generation.cmp(&self.generation).then_with(|| other.date.cmp(&self.date))
     }
 }
 
@@ -52,15 +56,11 @@ struct Counts {
 
 impl Counts {
     fn update(&mut self, flags: u8, add: bool) {
-        let masked = flags & (PARENT1 | PARENT2 | STALE);
-        let field = if masked == PARENT1 {
-            &mut self.parent1
-        } else if masked == PARENT2 {
-            &mut self.parent2
-        } else if masked == P1_P2 {
-            &mut self.candidates
-        } else {
-            return;
+        let field = match flags & (PARENT1 | PARENT2 | STALE) {
+            PARENT1 => &mut self.parent1,
+            PARENT2 => &mut self.parent2,
+            P1_P2 => &mut self.candidates,
+            _ => return,
         };
         if add {
             *field += 1;
@@ -75,18 +75,29 @@ struct Paint {
     queue: PrioQueue<QueueCommit>,
     counts: Counts,
     result: Vec<Oid>,
+    min_generation: u64,
+    last_gen: u64,
+    topo_ceiling: u64,
 }
 
 impl Paint {
-    fn new() -> Self {
-        Self { flags: HashMap::new(), queue: PrioQueue::new(), counts: Counts::default(), result: Vec::new() }
+    fn new(min_generation: u64, topo_ceiling: u64) -> Self {
+        Self {
+            flags: HashMap::new(),
+            queue: PrioQueue::new(),
+            counts: Counts::default(),
+            result: Vec::new(),
+            min_generation,
+            last_gen: GENERATION_NUMBER_INFINITY,
+            topo_ceiling,
+        }
     }
 
     fn flags_of(&self, oid: &Oid) -> u8 {
         self.flags.get(oid).copied().unwrap_or(0)
     }
 
-    fn put(&mut self, oid: Oid, date: i64, added: u8) {
+    fn put(&mut self, oid: Oid, generation: u64, date: i64, added: u8) {
         let old = self.flags_of(&oid);
         let new = old | added;
         if old & ENQUEUED != 0 {
@@ -95,7 +106,7 @@ impl Paint {
             self.flags.insert(oid, new);
         } else {
             self.flags.insert(oid, new | ENQUEUED);
-            self.queue.push(QueueCommit { date, oid });
+            self.queue.push(QueueCommit { generation, date, oid });
             self.counts.update(new, true);
         }
     }
@@ -105,8 +116,20 @@ impl Paint {
         let oid = entry.oid;
         let flags = self.flags_of(&oid) & !ENQUEUED;
         self.flags.insert(oid, flags);
-        if self.counts.candidates == 0 && self.counts.parent1 == 0 && self.counts.parent2 == 0 {
+        let generation = entry.generation;
+        self.last_gen = generation;
+        if generation < self.min_generation {
             return None;
+        }
+        if self.counts.candidates == 0 {
+            if self.counts.parent1 == 0 && self.counts.parent2 == 0 {
+                return None;
+            }
+            if (self.counts.parent1 == 0 || self.counts.parent2 == 0)
+                && generation < self.topo_ceiling
+            {
+                return None;
+            }
         }
         self.counts.update(flags, false);
         Some(oid)
@@ -116,18 +139,31 @@ impl Paint {
 impl Walk<'_> {
     /// Upstream `paint_down_to_common`. Both sides of the walk are painted from `one` and
     /// `twos`; commits that see both colors become candidates and mark their ancestors stale.
-    fn paint_down_to_common(&mut self, one: Oid, twos: &[Oid]) -> Result<Paint> {
-        let mut paint = Paint::new();
+    fn paint_down_to_common(
+        &mut self,
+        one: Oid,
+        twos: &[Oid],
+        min_generation: u64,
+        find_all: bool,
+    ) -> Result<Paint> {
+        let topo_ceiling = if self.corrected_commit_dates_enabled() {
+            GENERATION_NUMBER_INFINITY
+        } else {
+            GENERATION_NUMBER_V1_MAX
+        };
+        let mut paint = Paint::new(min_generation, topo_ceiling);
         if twos.is_empty() {
             paint.flags.insert(one, PARENT1);
             paint.result.push(one);
             return Ok(paint);
         }
+        let generation = self.generation(one)?;
         let date = self.commit(one)?.date;
-        paint.put(one, date, PARENT1);
+        paint.put(one, generation, date, PARENT1);
         for &two in twos {
+            let generation = self.generation(two)?;
             let date = self.commit(two)?.date;
-            paint.put(two, date, PARENT2);
+            paint.put(two, generation, date, PARENT2);
         }
         let mut steps: i64 = 0;
         while let Some(oid) = paint.get() {
@@ -135,9 +171,13 @@ impl Walk<'_> {
             let masked = paint.flags_of(&oid) & (PARENT1 | PARENT2 | STALE);
             let mut propagate = masked;
             if masked == P1_P2 {
-                if (paint.flags_of(&oid) & RESULT) == 0 {
-                    paint.flags.insert(oid, paint.flags_of(&oid) | RESULT);
+                if paint.flags_of(&oid) & RESULT == 0 {
+                    let current = paint.flags_of(&oid);
+                    paint.flags.insert(oid, current | RESULT);
                     paint.result.push(oid);
+                    if !find_all && paint.last_gen < paint.topo_ceiling {
+                        break;
+                    }
                 }
                 propagate |= STALE;
             }
@@ -146,8 +186,9 @@ impl Walk<'_> {
                 if (paint.flags_of(&parent) & propagate) == propagate {
                     continue;
                 }
+                let generation = self.generation(parent)?;
                 let date = self.commit(parent)?.date;
-                paint.put(parent, date, propagate);
+                paint.put(parent, generation, date, propagate);
             }
         }
         trace2::data_integer("paint_down_to_common", self.repository_id, "steps", steps);
@@ -155,9 +196,12 @@ impl Walk<'_> {
         Ok(paint)
     }
 
-    /// Every merge base of `one` and the union of the histories of `twos`. Upstream
-    /// `repo_get_merge_bases_many`.
-    pub fn merge_bases_many(&mut self, one: Oid, twos: &[Oid]) -> Result<Vec<Oid>> {
+    fn merge_bases_many_search(
+        &mut self,
+        one: Oid,
+        twos: &[Oid],
+        find_all: bool,
+    ) -> Result<Vec<Oid>> {
         for &two in twos {
             if two == one {
                 return Ok(vec![one]);
@@ -167,13 +211,33 @@ impl Walk<'_> {
         for &two in twos {
             self.commit(two)?;
         }
-        let paint = self.paint_down_to_common(one, twos)?;
-        let result: Vec<Oid> =
-            paint.result.iter().copied().filter(|oid| (paint.flags_of(oid) & STALE) == 0).collect();
+        let paint = self.paint_down_to_common(one, twos, 0, find_all)?;
+        let result: Vec<Oid> = paint
+            .result
+            .iter()
+            .copied()
+            .filter(|oid| (paint.flags_of(oid) & STALE) == 0)
+            .collect();
         if result.len() <= 1 {
             return Ok(result);
         }
         self.remove_redundant(&result)
+    }
+
+    /// Every merge base of `one` and the union of the histories of `twos`. Upstream
+    /// `repo_get_merge_bases_many`.
+    pub fn merge_bases_many(&mut self, one: Oid, twos: &[Oid]) -> Result<Vec<Oid>> {
+        self.merge_bases_many_search(one, twos, true)
+    }
+
+    /// Merge bases of `one` and `twos`, stopping early once the first candidate is found.
+    /// Upstream `repo_get_merge_bases_many_dirty` without `MERGE_BASE_FIND_ALL`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a commit cannot be parsed or the walk fails.
+    pub fn merge_bases_many_first(&mut self, one: Oid, twos: &[Oid]) -> Result<Vec<Oid>> {
+        self.merge_bases_many_search(one, twos, false)
     }
 
     /// Every merge base of two commits. Upstream `repo_get_merge_bases`.
@@ -193,6 +257,7 @@ impl Walk<'_> {
             if redundant[i] {
                 continue;
             }
+            let mut min_generation = self.generation(array[i])?;
             let mut work = Vec::with_capacity(count - 1);
             let mut filled_index = Vec::with_capacity(count - 1);
             for j in 0..count {
@@ -201,8 +266,12 @@ impl Walk<'_> {
                 }
                 filled_index.push(j);
                 work.push(array[j]);
+                let generation = self.generation(array[j])?;
+                if generation < min_generation {
+                    min_generation = generation;
+                }
             }
-            let paint = self.paint_down_to_common(array[i], &work)?;
+            let paint = self.paint_down_to_common(array[i], &work, min_generation, true)?;
             if (paint.flags_of(&array[i]) & PARENT2) != 0 {
                 redundant[i] = true;
             }
@@ -240,11 +309,16 @@ impl Walk<'_> {
         self.remove_redundant(&unique)
     }
 
-    /// Whether `ancestor` is reachable from `descendant`. Upstream `repo_in_merge_bases`.
+    /// Whether `ancestor` is reachable from `descendant`. Upstream `repo_in_merge_bases_many`.
     pub fn is_ancestor(&mut self, ancestor: Oid, descendant: Oid) -> Result<bool> {
         self.commit(ancestor)?;
         self.commit(descendant)?;
-        let paint = self.paint_down_to_common(ancestor, &[descendant])?;
+        let max_generation = self.generation(descendant)?;
+        let generation = self.generation(ancestor)?;
+        if generation > max_generation {
+            return Ok(false);
+        }
+        let paint = self.paint_down_to_common(ancestor, &[descendant], generation, true)?;
         Ok((paint.flags_of(&ancestor) & PARENT2) != 0)
     }
 }
