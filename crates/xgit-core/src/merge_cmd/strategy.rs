@@ -421,6 +421,9 @@ fn merge_base_tree(
                 bases[0],
                 bases[1],
             )?;
+            // `repo_get_merge_bases` orders newest first; merge-ort reverses it before
+            // choosing the first virtual-merge-base side.
+            let inner: Vec<Oid> = inner.into_iter().rev().collect();
             let (inner_tree, inner_ancestor) = match inner.len() {
                 0 => (session.empty_tree()?, b"empty tree".to_vec()),
                 1 => (tree_of_commit(session, &inner[0])?, abbreviated_oid(session, &inner[0])),
@@ -492,7 +495,16 @@ fn merge_two_head(
             if only_first_base {
                 (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0]))
             } else {
-                let tree = match merge_base_tree(session, &mut options, common, 1, subtree.as_deref())? {
+                // builtin/merge.c reverses the merge-base list before passing it on, so
+                // the first virtual base merged is the oldest of them.
+                let reversed: Vec<Oid> = common.iter().rev().copied().collect();
+                let tree = match merge_base_tree(
+                    session,
+                    &mut options,
+                    &reversed,
+                    1,
+                    subtree.as_deref(),
+                )? {
                     BaseTree::Tree(tree) => tree,
                     BaseTree::Failed(messages) => {
                         session.flush_messages()?;

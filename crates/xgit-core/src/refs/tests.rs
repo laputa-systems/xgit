@@ -143,6 +143,25 @@ fn names_that_leave_the_ref_store_are_never_opened() {
 }
 
 #[test]
+fn badly_named_safe_refs_are_read_only_when_allowed() {
+    let fixture = Fixture::new("refs-bad-names", HashKind::Sha1);
+    let a = id(HashKind::Sha1, 'a');
+    fixture.file("refs/heads/broken...ref", format!("{a}\n"));
+    fixture.file("refs/heads/broken...symref", "ref: refs/heads/main\n");
+    let refs = fixture.refs();
+    assert_eq!(refs.read(b"refs/heads/broken...ref"), Ok(None));
+    assert_eq!(refs.read(b"refs/heads/broken...symref"), Ok(None));
+    assert_eq!(refs.read_allow_bad_name(b"refs/heads/broken...ref"), Ok(Some(Target::Broken)));
+    assert_eq!(
+        refs.read_allow_bad_name(b"refs/heads/broken...symref"),
+        Ok(Some(Target::Symbolic(b"refs/heads/main".to_vec())))
+    );
+    assert_eq!(refs.read_allow_bad_name(b"refs/../outside"), Ok(None));
+    assert_eq!(refs.read_allow_bad_name(b"../outside"), Ok(None));
+    assert_eq!(refs.read_allow_bad_name(b"refs/heads/missing"), Ok(None));
+}
+
+#[test]
 fn a_linked_worktree_has_its_own_head_and_shares_branches() {
     let mut fixture = Fixture::new("refs-worktree", HashKind::Sha1);
     let [a, b, c] = ['a', 'b', 'c'].map(|digit| id(HashKind::Sha1, digit));
