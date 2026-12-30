@@ -104,6 +104,18 @@ pub(crate) trait Backend {
     fn list_root(&self) -> Result<Vec<Stored>>;
     fn read_log(&self, name: &[u8]) -> Result<Option<Reflog>>;
 
+    /// Appends one entry between `old` and `new` to `name`'s reflog, creating the reflog when
+    /// it is missing. Upstream `ref_transaction_update_reflog` with `REF_LOG_ONLY` and
+    /// `REF_LOG_USE_PROVIDED_OIDS`.
+    fn append_log(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()>;
+
     /// Every name with a reflog, in the order of upstream.
     fn log_names(&self) -> Result<Vec<Vec<u8>>>;
 
@@ -397,6 +409,28 @@ impl Refs {
     /// next to it, so `a/b` is before `a-b`.
     pub fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
         self.backend.log_names()
+    }
+
+    /// Appends one entry from `old` to `new` to `name`'s reflog, as `git reflog write` does.
+    /// The message is normalized into one line. Upstream `ref_transaction_update_reflog`.
+    pub fn append_reflog(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()> {
+        if name::is_pseudo(name) {
+            let start = "refusing to update reflog for pseudoref '";
+            return Err(Error::Fatal(crate::error::message([&start as _, &name as _, &"'" as _])));
+        }
+        let allowed = if new.is_null() { name::is_safe(name) } else { name::is_valid(name) };
+        if !allowed {
+            let start = "refusing to update reflog with bad name '";
+            return Err(Error::Fatal(crate::error::message([&start as _, &name as _, &"'" as _])));
+        }
+        self.backend.append_log(name, old, new, &transaction::normalize(message), context)
     }
 
     /// Begins a transaction whose updates the caller adds one at a time.

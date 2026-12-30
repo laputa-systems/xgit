@@ -73,7 +73,7 @@ impl Files {
     }
 
     /// Upstream `files_log_ref_write`.
-    pub(super) fn append_log(
+    pub(super) fn write_log(
         &self,
         settings: &Settings<'_>,
         change: &Change,

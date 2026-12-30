@@ -231,7 +231,8 @@ fn write_command(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8
             &"' does not exist" as _,
         ])));
     }
-    write::append(&repository, &context.environment, refname, old, new, parsed.arguments[3].as_bytes())?;
+    let update_context = UpdateContext { repository: &repository, environment: &context.environment, odb: &odb };
+    write::append(&refs, &update_context, refname, old, new, parsed.arguments[3].as_bytes())?;
     Ok(0)
 }
 
