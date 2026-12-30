@@ -631,7 +631,7 @@ t5547-push-quarantine	F	S14	required
 t5548-push-porcelain	F	S14	required	
 t5549-fetch-push-http	F	S14	required	
 t5550-http-fetch-dumb	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
-t5551-http-fetch-smart	F	S13	required	
+t5551-http-fetch-smart	F	S13	required		parallel-checkout,convert,cow,attributes
 t5552-skipping-fetch-negotiator	F	S13	required	
 t5553-set-upstream	F	S12	required	
 t5554-noop-fetch-negotiator	F	S13	required	
