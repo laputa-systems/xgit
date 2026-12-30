@@ -365,6 +365,7 @@ fn parse_cli(
         tail: Vec::new(),
     };
     let mut index = 0usize;
+    let mut end_of_options = false;
     while index < arguments.len() {
         let arg = arguments[index].clone();
         if arg == b"--" {
@@ -372,9 +373,14 @@ fn parse_cli(
             parsed.tail = arguments[index + 1..].to_vec();
             break;
         }
-        if arg.starts_with(b"--") && arg.len() > 2 {
+        if !end_of_options && arg == b"--end-of-options" {
+            end_of_options = true;
+            index += 1;
+            continue;
+        }
+        if !end_of_options && arg.starts_with(b"--") && arg.len() > 2 {
             parse_long_option(&mut parsed, arguments, &mut index, &arg)?;
-        } else if arg.starts_with(b"-") && arg.len() > 1 {
+        } else if !end_of_options && arg.starts_with(b"-") && arg.len() > 1 {
             parse_short_options(&mut parsed, arguments, &mut index, &arg)?;
         } else {
             parsed.operands.push(arg);
