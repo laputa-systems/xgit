@@ -34,7 +34,6 @@ t3438-rebase-broken-files	9
 t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
-t3900-i18n-commit	35-38
 t4025-hunk-header	2
 t4030-diff-textconv	9
 t4054-diff-bogus-tree	14
