@@ -6,7 +6,6 @@ t0002-gitfile	14
 t0003-attributes	53
 t0004-unwritable	5,9
 t0020-crlf	27
-t0021-conversion	17-18,28-33,36,40,43
 t0028-working-tree-encoding	13-15
 t0050-filesystem	8,13
 t0055-beyond-symlinks	3
