@@ -249,6 +249,7 @@ struct Cli<'a> {
     date_mode: DateMode,
     date_mode_explicit: bool,
     expand_tabs: i64,
+    expand_tabs_default: i64,
     encoding_explicit: Option<Vec<u8>>,
     color_choice: Option<ColorBool>,
     decoration_style: DecorationStyle,
@@ -438,8 +439,8 @@ impl<'a> Cli<'a> {
 
     fn set_format(&mut self, arg: Option<&[u8]>) -> Result<()> {
         let spec = pretty::parse_format(arg, self.config)?;
-        if self.expand_tabs < 0 {
-            self.expand_tabs = spec.expand_tabs_default as i64;
+        if arg.is_some_and(format_is_named) {
+            self.expand_tabs_default = spec.expand_tabs_default as i64;
         }
         if let Some(kind) = spec.default_date_mode
             && !self.date_mode_explicit
@@ -1621,8 +1622,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         diff.set_runtime(environment, &repository, odb.notices())?;
         let mut date_mode = DateMode::default();
         let mut format = FormatSpec::default();
+        let mut expand_tabs_default = 8i64;
         if let Some(fmt) = &cfg.fmt_pretty {
             format = pretty::parse_format(Some(fmt), &config)?;
+            if format_is_named(fmt) {
+                expand_tabs_default = format.expand_tabs_default as i64;
+            }
             if let Some(kind) = format.default_date_mode {
                 date_mode = DateMode::from_type(kind);
             }
@@ -1650,6 +1655,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             date_mode,
             date_mode_explicit: false,
             expand_tabs: -1,
+            expand_tabs_default,
             encoding_explicit: None,
             color_choice: None,
             decoration_style: cfg.decoration_style,
@@ -1947,7 +1953,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         cli.diff.finalize(odb.hash(), &config)?;
         cli.diff.pickaxe_regex = restore_pickaxe_regex;
         if cli.expand_tabs < 0 {
-            cli.expand_tabs = cli.format.expand_tabs_default as i64;
+            cli.expand_tabs = cli.expand_tabs_default;
         }
         grep::compile_patterns(&mut cli.grep)?;
         let output_encoding = pretty::output_encoding(&config, cli.encoding_explicit.as_deref())?;
@@ -2878,6 +2884,15 @@ fn simplify_by_decorations(
     }
     *commits = kept;
     Ok(())
+}
+
+// Upstream `get_commit_format` leaves `rev->expand_tabs_in_log_default`
+// unchanged for `--pretty` without a name and for user formats.
+fn format_is_named(arg: &[u8]) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with(b"format:")
+        && !arg.starts_with(b"tformat:")
+        && !arg.contains(&b'%')
 }
 
 fn regex_escape(pattern: &[u8]) -> Vec<u8> {

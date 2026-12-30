@@ -36,11 +36,9 @@ t4030-diff-textconv	9
 t4064-diff-oidfind	4,9
 t4202-log	129-136
 t4204-patch-id	5
-t4213-log-tabexpand	2-3
 t4216-log-bloom	131
 t4255-am-submodule	32-33
 t5000-tar-tree	89-91,93
-t5312-prune-corruption	5,7
 t5330-no-lazy-fetch-with-commit-graph	4
 t5510-fetch	41,236
 t5516-fetch-push	125
