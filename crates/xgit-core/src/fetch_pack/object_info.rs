@@ -91,13 +91,7 @@ fn build_request(
         let agent = format!("agent=git/{}", crate::COMPATIBLE_WITH);
         client::push_line(&mut request, agent.as_bytes());
     }
-    if config.flag("transfer.advertisesid")?.unwrap_or(false) && caps.v2_supports(b"session-id") {
-        let mut copy = environment.clone();
-        let session = crate::trace2::session_id(&mut copy);
-        let mut line = b"session-id=".to_vec();
-        line.extend_from_slice(&session);
-        client::push_line(&mut request, &line);
-    }
+    client::push_session_id(&mut request, environment, config, caps)?;
     if !server_options.is_empty() {
         if !caps.v2_supports(b"server-option") {
             return Err(Error::fatal("server doesn't support 'server-option'"));
