@@ -16,7 +16,7 @@ the resolved feature and linker graph is re-checked.
 | Generic HTTP/1.1 client, connections, TLS, trust, pinning, client identity, protocol selection | **Replace** | Smolith `h12tiny-client-sync` (features `tls`, `decode`), `h12tiny-tls-system`, Rustls with `laputa-rustls-graviola` | Git config (`http.*`, `http.<url>.*`), credentials, pkt-line framing, smart v0/v1/v2 discovery and stateless-connect, negotiation and transport policy, redirect/cookie/retry policy, `GIT_TRACE_CURL` redaction | Migrated: `http/client.rs` sends through h12tiny; `http/tls.rs` deleted; negative controls in `http::client` tests |
 | Generic TLS hardening (CA dir/file fail closed, public-key pinning, protocol-version selection, client identities, insecure opt-in) | **Fold into Smolith** | `h12tiny-tls-system` | Only the Git config mapping (`http.sslVerify`, `sslCAInfo`, `sslCAPath`, `sslCert`, `sslKey`, `pinnedPubKey`, `sslVersion`) | Migrated: `http/tls.rs` deleted; config mapping stays, tested in `http::config` |
 | ZIP archive serialization (`archive/zip.rs`) | **Replace, extending rawzip where Git needs it** | `laputa-systems/rawzip` 0.7.0 (rev `a7a9f078`, MIT) | Git archive policy: `export-ignore`/`export-subst`, path prefix, compression level mapping, byte-exact stream order | Migrated: `7a911933`, `c1d2aaaa`; `archive/zip.rs` uses rawzip for local headers, central directory and ZIP64; unit and workflow tests cover Git layout, boundaries and fail-closed path/stream/output errors; `t5001-archive-attr` passes 44/44 in the recorded macOS baseline |
-| CoW worktree clone | **Reuse the existing git-build implementation** | git-build `worktree-cow.c` + `src/worktree_cow.rs` (MIT donor, notices preserved) | `crates/xgit-core/src/cow.rs` interface, `worktree add --cow/--no-cow`, `worktree.cow` config, trace2 `worktree-cow` region | Migrated: `dcf4eada` ports the git-build implementation without C callbacks; `crates/xgit-cli/tests/cow.rs` covers APFS/XFS sharing, isolation, metadata and fallback (APFS run on macOS; XFS run pending) |
+| CoW worktree clone | **Reuse the existing git-build implementation** | git-build `worktree-cow.c` + `src/worktree_cow.rs` (MIT donor, notices preserved) | `crates/xgit-core/src/cow.rs` and `cow/clone.rs`, `worktree add --cow/--no-cow`, `worktree.cow` config, trace2 `worktree-cow` region | Migrated: APFS, XFS reflink=1 and ext4 fallback qualified by `crates/xgit-cli/tests/cow.rs` via `scripts/cow.sh` |
 | CLI argument parsing | **Retain native parser** | `lexopt` is the fleet preference but is not in the resolved graph | Git option grammar: abbreviation, negation, usage output, option tables (`crates/xgit-cli/src/options.rs`) | Native parser; no `lexopt` dependency |
 | Collision-detecting SHA-1 | **Keep `sha1-checked`** | — | Git requires collision detection; not a generic digest replacement | Retain (`sha1-checked` 0.10.0 on `sha1` 0.10.7) |
 | SHA-256 | **Evaluate Graviola** | `graviola` (fleet crypto backend) | Object hashing and oid code stay in xgit | Evaluated: object hashing uses RustCrypto `sha2` 0.10.9; `laputa-graviola` 0.4.5 is linked through the TLS provider; one digest provider not unified |
@@ -140,10 +140,10 @@ Mach-O with unapproved imports; a missing inspection tool exits 2).
   `tls_settings_keep_paths_and_versions`. ZIP negative controls in `archive/zip.rs`:
   `oversized_paths_and_streaming_entries_fail_closed`,
   `output_failures_are_preserved_through_rawzip`. CoW controls in
-  `crates/xgit-cli/tests/cow.rs`:
+  `crates/xgit-cli/tests/cow.rs`, qualified on APFS, XFS reflink=1 and ext4 through
+  `scripts/cow.sh`:
   `cow_rejects_corrupt_and_failed_clones_and_compatibility_fallbacks`,
-  `cow_filter_fallback_smudges_once` and `cow_worktree_lifecycle_is_native_and_verified`
-  on APFS.
+  `cow_filter_fallback_smudges_once` and `cow_worktree_lifecycle_is_native_and_verified`.
 - **aarch64-apple-darwin.** `cargo build --release --locked -p xgit-cli` with the pinned
   `nightly-2026-11-09` toolchain (rustc 1.102.0-nightly 5b7b37aef). `sh
   scripts/verify-binary.sh target/release/xgit aarch64-apple-darwin` passes: `otool -hv`
@@ -176,5 +176,4 @@ Mach-O with unapproved imports; a missing inspection tool exits 2).
   lacks `static-position-independent-executables` (unlike x86_64), so a plain `cargo
   build --target aarch64-unknown-linux-musl` links ET_EXEC; the release build must carry
   the static-PIE link setting that this lane's wrapper supplied, and re-run the check.
-  CoW XFS evidence is pending (APFS verified; no XFS filesystem available on this lane's
-  hosts); `ptytest` integration and Buildlib release packaging are not in this tree.
+  `ptytest` integration and Buildlib release packaging are not in this tree.
