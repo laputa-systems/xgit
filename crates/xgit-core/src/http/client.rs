@@ -31,6 +31,8 @@ use crate::{Error, Result};
 const TLS12_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
 const TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
+const MAX_AUTH_RETRIES: usize = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -129,6 +131,9 @@ pub struct Client {
     pub cookie_save: bool,
     pub cookie_path: Option<std::path::PathBuf>,
     pub redirected: bool,
+    negotiate_allowed: bool,
+    empty_auth_try_negotiate: bool,
+    empty_auth_negotiate_attempted: bool,
     tls: Option<rustls::ClientConfig>,
 }
 
@@ -166,6 +171,9 @@ impl Client {
             cookie_save: false,
             cookie_path: None,
             redirected: false,
+            negotiate_allowed: true,
+            empty_auth_try_negotiate: false,
+            empty_auth_negotiate_attempted: false,
             tls: None,
         };
         client.user_agent = client
@@ -875,6 +883,15 @@ impl Client {
         }
     }
 
+    fn always_auth_proactively(&self) -> bool {
+        matches!(self.settings.proactive_auth, ProactiveAuth::Auto | ProactiveAuth::Basic)
+    }
+
+    fn has_credentials(&self) -> bool {
+        (self.auth.username.is_some() && self.auth.password.is_some())
+            || (self.auth.authtype.is_some() && self.auth.credential.is_some())
+    }
+
     fn proactive_fill(&mut self) -> Result<()> {
         match self.settings.proactive_auth {
             ProactiveAuth::None => return Ok(()),
@@ -1048,11 +1065,13 @@ impl Client {
             )?;
             let status = response.status;
             if status == 401 {
-                for value in response.header_values(b"www-authenticate") {
-                    self.auth.wwwauth_headers.push(value.to_vec());
-                }
-                if auth_header.is_some() {
-                    if self.auth.multistage && auth_retries < 4 {
+                self.auth.wwwauth_headers = response
+                    .header_values(b"www-authenticate")
+                    .into_iter()
+                    .map(|value| value.to_vec())
+                    .collect();
+                if self.has_credentials() {
+                    if self.auth.multistage && auth_retries < MAX_AUTH_RETRIES {
                         self.auth.clear_secrets();
                         let notices = std::mem::take(&mut self.notices);
                         let result = credential::fill(
@@ -1073,22 +1092,49 @@ impl Client {
                     let _ = notices.write_to(&mut std::io::stderr().lock());
                     self.notices = notices;
                     result?;
+                    if self.always_auth_proactively() {
+                        self.settings.proactive_auth = ProactiveAuth::None;
+                    }
                     return Ok(response);
                 }
-                if strip_sensitive || auth_retries >= 4 {
+                if strip_sensitive || auth_retries >= MAX_AUTH_RETRIES {
                     return Ok(response);
                 }
-                let notices = std::mem::take(&mut self.notices);
-                let result = credential::fill(
-                    &mut self.auth,
-                    &self.environment,
-                    &self.config,
-                    &notices,
-                    req.all_capabilities,
-                );
-                let _ = notices.write_to(&mut std::io::stderr().lock());
-                self.notices = notices;
-                result?;
+                let negotiate_offered = offers_negotiate(&self.auth.wwwauth_headers);
+                if self.settings.empty_auth.is_none()
+                    && !self.empty_auth_try_negotiate
+                    && negotiate_offered
+                {
+                    self.empty_auth_try_negotiate = true;
+                } else if self.empty_auth_try_negotiate
+                    && !self.empty_auth_negotiate_attempted
+                    && self.negotiate_allowed
+                {
+                    // No GSSAPI ticket exists for the Negotiate attempt, so it carries no
+                    // authorization; retry once to reflect that failed attempt.
+                    self.empty_auth_negotiate_attempted = true;
+                    auth_retries += 1;
+                    continue;
+                } else {
+                    self.negotiate_allowed = false;
+                }
+                let waiting_for_negotiate = self.empty_auth_try_negotiate
+                    && self.auth.password.is_none()
+                    && self.auth.credential.is_none()
+                    && self.negotiate_allowed;
+                if !waiting_for_negotiate {
+                    let notices = std::mem::take(&mut self.notices);
+                    let result = credential::fill(
+                        &mut self.auth,
+                        &self.environment,
+                        &self.config,
+                        &notices,
+                        req.all_capabilities,
+                    );
+                    let _ = notices.write_to(&mut std::io::stderr().lock());
+                    self.notices = notices;
+                    result?;
+                }
                 auth_retries += 1;
                 continue;
             }
@@ -1156,6 +1202,15 @@ impl Client {
             return Ok(response);
         }
     }
+}
+
+fn offers_negotiate(challenges: &[Vec<u8>]) -> bool {
+    challenges.iter().any(|challenge| {
+        challenge
+            .split(|&byte| byte == b' ' || byte == b'\t')
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"negotiate"))
+    })
 }
 
 fn redirect_scheme(base: &HttpUrl, location: &[u8]) -> Vec<u8> {
@@ -1591,6 +1646,62 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
         assert!(message.contains("unable to access 'https://localhost:"), "{message}");
         assert!(message.contains("TLS"), "{message}");
         drop(server.join());
+    }
+
+    #[test]
+    fn basic_challenge_fills_credentials_and_retries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("credential");
+        let helper = dir.write(
+            "helper.sh",
+            b"#!/bin/sh\nif test \"$1\" = get\nthen\n\techo username=alice\n\techo password=secret\nfi\n",
+        );
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_http(
+            listener,
+            vec![
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"example.com\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/repo.git");
+        let mut env = environment();
+        env.push_config(b"credential.helper", Some(helper.to_str().unwrap().as_bytes()));
+        let mut client = client_for(&env, &url).unwrap();
+        let mut body = Vec::new();
+        let mut sink = |chunk: &[u8]| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        };
+        let response = client.execute(&request(&url), &mut sink).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(body, b"ok");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = String::from_utf8_lossy(&requests[0]).to_ascii_lowercase();
+        let second = String::from_utf8_lossy(&requests[1]).to_ascii_lowercase();
+        assert!(!first.contains("authorization:"), "{first}");
+        assert!(second.contains("authorization: basic"), "{second}");
+        assert_eq!(client.auth.username.as_deref(), Some(&b"alice"[..]));
+        assert_eq!(client.auth.password.as_deref(), Some(&b"secret"[..]));
+    }
+
+    #[test]
+    fn negotiate_challenge_scheme_is_recognized_case_insensitively() {
+        assert!(offers_negotiate(&[
+            b"Basic realm=\"example.com\"".to_vec(),
+            b"NeGoTiAtE".to_vec(),
+        ]));
+        assert!(!offers_negotiate(&[
+            b"Basic realm=\"example.com\"".to_vec(),
+            b"Bearer authorize_uri=\"id.example.com\"".to_vec(),
+        ]));
     }
 
     #[test]
