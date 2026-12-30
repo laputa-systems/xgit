@@ -252,6 +252,11 @@ impl<'a> Worktree<'a> {
         Ok(!self.compare(index, entry, meta, trust)?.any())
     }
 
+    /// Whether the entry's recorded stat data equals the file's. Upstream `match_stat_data`.
+    pub(crate) fn stat_matches(&self, entry: &Entry, meta: &Metadata) -> bool {
+        !entry.stat.compare(&Stat::from_metadata(meta), &self.settings).any()
+    }
+
     /// Whether the file differs from what the entry records, reading the content when the
     /// status alone cannot tell. Upstream `ie_modified` with no options.
     pub fn ie_modified(&self, index: &Index, entry: &Entry, meta: &Metadata) -> Result<bool> {
