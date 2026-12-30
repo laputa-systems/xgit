@@ -198,7 +198,7 @@ pub fn delete_branches(
                 continue;
             }
         }
-        let (target, oid, is_symref, is_broken) = match workspace.refs().read(&name)? {
+        let (target, oid, is_symref, is_broken) = match workspace.refs().read_allow_bad_name(&name)? {
             Some(Target::Symbolic(target)) => (Some(target), null, true, false),
             Some(Target::Oid(oid)) => (Some(name.clone()), oid, false, false),
             Some(Target::Broken) => (Some(name.clone()), null, false, true),
@@ -212,7 +212,7 @@ pub fn delete_branches(
                 );
             } else {
                 let virtual_name = [b"refs/remotes/".as_slice(), &bname].concat();
-                let virtual_exists = workspace.refs().read(&virtual_name)?.is_some();
+                let virtual_exists = workspace.refs().read_allow_bad_name(&virtual_name)?.is_some();
                 if virtual_exists {
                     error_line(
                         err,
