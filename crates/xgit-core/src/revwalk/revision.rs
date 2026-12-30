@@ -1880,6 +1880,11 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
     }
 
     fn run(&mut self) -> Result<()> {
+        if self.rev.options.ancestry_path {
+            for oid in self.rev.options.ancestry_path_bottoms.clone() {
+                self.rev.set_flag(oid, ANCESTRY_PATH);
+            }
+        }
         let initial = self.rev.initial_commits.clone();
         for oid in initial {
             self.queue_oid(oid);
@@ -1975,20 +1980,28 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
     }
 
     fn limit_to_ancestry(&mut self) -> Result<()> {
-        let mut bottoms = self.rev.options.ancestry_path_bottoms.clone();
+        let mut bottoms = Vec::new();
+        for bottom in self.rev.options.ancestry_path_bottoms.clone() {
+            let Some(commit) = self.rev.peel_to_commit(bottom)? else {
+                return Err(Error::Failed {
+                    message: format!("could not get commit for --ancestry-path argument {bottom}")
+                        .into_bytes(),
+                    status: 128,
+                });
+            };
+            bottoms.push(commit);
+        }
         if self.rev.options.ancestry_path_implicit_bottoms {
-            let mut found = Vec::new();
             for &commit in &self.rev.initial_commits {
                 if self.rev.flags(commit) & BOTTOM != 0 {
-                    found.push(commit);
+                    bottoms.push(commit);
                 }
             }
-            if found.is_empty() {
+            if bottoms.is_empty() {
                 return Err(Error::Fatal(
                     b"--ancestry-path given but there are no bottom commits".to_vec(),
                 ));
             }
-            bottoms = found;
         }
         for &bottom in &bottoms {
             let flags = self.rev.flags(bottom);
