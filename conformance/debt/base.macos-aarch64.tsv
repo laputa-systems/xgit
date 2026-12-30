@@ -33,7 +33,6 @@ t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
 t4025-hunk-header	2
 t4030-diff-textconv	9
-t4064-diff-oidfind	4,9
 t4202-log	129-136
 t4204-patch-id	5
 t4216-log-bloom	131
