@@ -145,6 +145,83 @@ pub fn prepare_commit_graph(
     Ok(None)
 }
 
+/// The configured commitGraph.generationVersion, defaulting to 2. Upstream
+/// `get_configured_generation_version`.
+pub(crate) fn configured_generation_version(config: &crate::config::Config) -> i64 {
+    config.integer("commitgraph.generationversion").ok().flatten().unwrap_or(2)
+}
+
+/// The generation a commit gets from its parents' maximum, for version 1 topological levels or
+/// version 2 corrected commit dates. Upstream `compute_generation_from_max`.
+pub(crate) fn compute_generation_from_max(date: i64, max_gen: u64, version: i64) -> u64 {
+    match version {
+        1 => {
+            let capped = if max_gen > GENERATION_NUMBER_V1_MAX - 1 {
+                GENERATION_NUMBER_V1_MAX - 1
+            } else {
+                max_gen
+            };
+            capped + 1
+        }
+        _ => {
+            let mut maximum = max_gen;
+            if date != 0 && date as u64 > maximum {
+                maximum = date as u64 - 1;
+            }
+            maximum + 1
+        }
+    }
+}
+
+/// The commit data a walk provides while missing generation numbers are filled in.
+pub(crate) trait GenerationSource {
+    /// The stored generation, with 0 meaning it has not been computed yet.
+    fn raw_generation(&mut self, oid: Oid) -> crate::Result<u64>;
+    fn set_generation(&mut self, oid: Oid, generation: u64) -> crate::Result<()>;
+    fn generation_date(&mut self, oid: Oid) -> crate::Result<i64>;
+    fn generation_parents(&mut self, oid: Oid) -> crate::Result<Vec<Oid>>;
+}
+
+/// Fills in generation numbers for every ancestor of `seeds` that has none, as version 1
+/// topological levels or version 2 corrected commit dates. Upstream `ensure_generations_valid`.
+pub(crate) fn ensure_generations_valid(
+    source: &mut dyn GenerationSource,
+    seeds: &[Oid],
+    version: i64,
+) -> crate::Result<()> {
+    let mut stack: Vec<Oid> = Vec::new();
+    for &seed in seeds {
+        let raw = source.raw_generation(seed)?;
+        if raw != GENERATION_NUMBER_ZERO && raw != GENERATION_NUMBER_INFINITY {
+            continue;
+        }
+        stack.push(seed);
+        while let Some(&current) = stack.last() {
+            let parents = source.generation_parents(current)?;
+            let mut all_parents_computed = true;
+            let mut max_gen = 0u64;
+            for parent in parents {
+                let generation = source.raw_generation(parent)?;
+                if generation == GENERATION_NUMBER_ZERO {
+                    all_parents_computed = false;
+                    stack.push(parent);
+                    break;
+                }
+                if generation > max_gen {
+                    max_gen = generation;
+                }
+            }
+            if all_parents_computed {
+                stack.pop();
+                let date = source.generation_date(current)?;
+                let generation = compute_generation_from_max(date, max_gen, version);
+                source.set_generation(current, generation)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Upstream `parse_commit_in_graph` and the paranoia check of `repo_parse_commit_internal`.
 /// `None` means the commit is not in the graph, the graph chunk that holds it is unreadable,
 /// or paranoia found its object missing; in the last case the notice is recorded.

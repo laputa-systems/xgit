@@ -4,7 +4,6 @@
 //! computes the same limited list, history simplification, topological ordering and boundary
 //! output.
 
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -231,7 +230,6 @@ pub struct Revision<'a> {
     pub(super) refs: &'a Refs,
     pub(super) names: ObjectNames<'a>,
     pub(super) walk: Walk<'a>,
-    commit_graph: OnceCell<Option<commit_graph::CommitGraph>>,
     pub(super) config: &'a Config,
     pub options: RevOptions,
     pub(super) nodes: Vec<Node>,
@@ -291,7 +289,6 @@ impl<'a> Revision<'a> {
             refs,
             names: ObjectNames::new(repository, environment, directory, refs, odb),
             walk: Walk::new(odb, repository, environment, directory),
-            commit_graph: OnceCell::new(),
             config,
             options: RevOptions::default(),
             nodes: Vec::new(),
@@ -461,22 +458,7 @@ impl<'a> Revision<'a> {
     }
 
     fn graph(&self) -> Option<&commit_graph::CommitGraph> {
-        self.commit_graph
-            .get_or_init(|| {
-                let (primary, _) = self.odb.directory();
-                let mut object_dirs = vec![primary.to_owned()];
-                object_dirs.extend(self.odb.alternates());
-                commit_graph::prepare_commit_graph(
-                    self.repository,
-                    self.environment,
-                    self.refs,
-                    self.odb.notices(),
-                    &object_dirs,
-                )
-                .ok()
-                .flatten()
-            })
-            .as_ref()
+        self.walk.graph()
     }
 
     fn object_kind(&self, oid: &Oid) -> Result<Option<ObjectKind>> {
