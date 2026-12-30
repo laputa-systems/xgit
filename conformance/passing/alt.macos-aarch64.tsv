@@ -85,7 +85,7 @@ t1090-sparse-checkout-scope	1-7
 t1091-sparse-checkout-builtin	1-32,34-49,51-77
 t1092-sparse-checkout-compatibility	1-89,91-102,104-117
 t1100-commit-tree-options	1-5
-t1300-config	1-128,130-150,152-389,391-411,413-527
+t1300-config	1-128,130-389,391-527
 t1301-shared-repo	1-24
 t1302-repo-version	1-18
 t1303-wacky-config	1-11
