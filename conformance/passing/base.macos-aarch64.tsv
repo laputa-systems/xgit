@@ -488,7 +488,7 @@ t4257-am-interactive	1-4
 t4258-am-quoted-cr	1-4
 t4300-merge-tree	1-22
 t4301-merge-tree-write-tree	1-44
-t5000-tar-tree	1-11,13-17,19-23,25-28,30-33,35-39,41-48,50-89,94,96-97
+t5000-tar-tree	1-11,13-17,19-23,25-28,30-33,35-39,41-48,50-91,93-94,96-97
 t5001-archive-attr	1-44
 t5002-archive-attr-pattern	1-19
 t5003-archive-zip	1-83

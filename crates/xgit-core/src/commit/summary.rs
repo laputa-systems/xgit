@@ -114,6 +114,7 @@ pub fn print_commit_summary(
     };
     let mut options = DiffOptions::new();
     options.read_basic_config(&repository.config)?;
+    options.set_runtime(environment, repository, odb.notices())?;
     options.output_format = diff::DIFF_FORMAT_SHORTSTAT | diff::DIFF_FORMAT_SUMMARY;
     options.detect_rename = 1;
     if options.rename_limit < 0 {

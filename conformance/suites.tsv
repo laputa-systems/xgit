@@ -522,7 +522,7 @@ t4257-am-interactive	E	S09	required
 t4258-am-quoted-cr	E	S09	required	
 t4300-merge-tree	E	S11	required	
 t4301-merge-tree-write-tree	E	S11	required	
-t5000-tar-tree	F	S15	required	
+t5000-tar-tree	F	S15	required		crates/xgit-core/src/odb/,crates/xgit-core/src/zlib.rs
 t5001-archive-attr	F	S15	required	
 t5002-archive-attr-pattern	F	S15	required	
 t5003-archive-zip	F	S15	required	

@@ -16,7 +16,7 @@ use crate::packidx::{OidPrefix, PackIndex};
 use crate::Error;
 
 use super::{
-    loose, GarbageKind, Info, Notices, Object, PackFile, PackGarbage, ReadError, ReadResult, Storage,
+    loose, GarbageKind, Info, Notices, Object, ObjectStream, PackFile, PackGarbage, ReadError, ReadResult, Storage,
 };
 
 const NOW: Timespec = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
@@ -115,6 +115,10 @@ impl Store {
 
     pub fn part(&self, part: Part) -> Place<'_> {
         Place { store: self, part }
+    }
+
+    pub(super) fn stream(&self, oid: &Oid) -> Option<ObjectStream> {
+        loose::stream(&self.path, oid)
     }
 
     pub fn with_prefix(&self, prefix: &OidPrefix, found: &mut Vec<Oid>) -> ReadResult<()> {

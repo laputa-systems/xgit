@@ -1,5 +1,8 @@
 //! Tar output, ported from upstream `archive-tar.c`.
 
+use std::io::Read as _;
+
+use crate::odb::ObjectStream;
 use crate::oid::Oid;
 use crate::tree::Mode;
 use crate::{Error, Result};
@@ -170,6 +173,7 @@ impl<'a> TarArchive<'a> {
         path: &[u8],
         mode: Mode,
         buffer: Option<&[u8]>,
+        stream: Option<ObjectStream>,
         size: u64,
     ) -> Result<()> {
         let mut header = [0u8; 512];
@@ -231,10 +235,32 @@ impl<'a> TarArchive<'a> {
         }
         self.write_blocked(&header)?;
         if bits & 0o170000 == 0o100000 && size > 0 {
-            let data = buffer.unwrap_or_default();
-            self.write_blocked(data)?;
+            match (buffer, stream) {
+                (Some(data), _) => self.write_blocked(data)?,
+                (None, Some(stream)) => self.stream_blocked(stream)?,
+                (None, None) => {
+                    return Err(Error::Failed {
+                        message: format!("cannot stream blob {oid}").into_bytes(),
+                        status: 255,
+                    });
+                }
+            }
         }
         Ok(())
+    }
+
+    fn stream_blocked(&mut self, mut stream: ObjectStream) -> Result<()> {
+        let mut buffer = [0u8; BLOCKSIZE];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => {
+                    self.finish_record()?;
+                    return Ok(());
+                }
+                Ok(count) => self.do_write_blocked(&buffer[..count])?,
+                Err(_) => return Err(Error::Status(255)),
+            }
+        }
     }
 
     pub fn finish(mut self) -> Result<()> {

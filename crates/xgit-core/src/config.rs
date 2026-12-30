@@ -13,6 +13,8 @@ use crate::odb::Notices;
 use crate::repository::{Repository, RepositoryView};
 use crate::{Error, Result};
 
+pub(crate) const DEFAULT_BIG_FILE_THRESHOLD: u64 = 512 * 1024 * 1024;
+
 mod number;
 mod parse;
 mod paths;
@@ -196,7 +198,7 @@ impl Config {
 
     /// The size from which a file is streamed instead of read whole.
     pub fn big_file_threshold(&self) -> Result<u64> {
-        Ok(self.size("core.bigfilethreshold")?.unwrap_or(512 * 1024 * 1024))
+        Ok(self.size("core.bigfilethreshold")?.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD))
     }
 
     /// A setting whose value is a string; a bare name is an error.
