@@ -18,7 +18,7 @@ fn parse_pathspec(
         work_tree: repository.work_tree.as_deref(),
         git_dir: Some(repository.git_dir.as_path()),
     };
-    let mut parsed = Pathspec::parse(&options, Magic::NONE, &arguments)?;
+    let mut parsed = Pathspec::parse_with_attrs(&options, Magic::NONE, &arguments)?;
     parsed.recursive = true;
     Ok(parsed)
 }
@@ -30,27 +30,35 @@ fn path_exists(
     tree_oid: &Oid,
     cwd_prefix: &[u8],
     path: &[u8],
+    attrs: Option<crate::pathspec::AttrLookup<'_>>,
     max_depth: i64,
 ) -> Result<bool> {
     let single = parse_pathspec(environment, repository, cwd_prefix, &[path.to_vec()])?;
     if !cwd_prefix.is_empty() {
-        tree::read_tree(odb, tree_oid, &single, max_depth, &mut |entry, _base, full_path| {
-            if entry.mode.is_directory() {
-                return Ok(Visit::Recurse);
-            }
-            let rel = relative_path(full_path, cwd_prefix);
-            if rel.starts_with(b"../") {
-                return Err(Error::fatal(
-                    [b"pathspec '".as_slice(), path, b"' matches files outside the current directory"].concat(),
-                ));
-            }
-            Ok(Visit::Skip)
-        })?;
+        tree::read_tree_with_attrs(
+            odb,
+            tree_oid,
+            &single,
+            attrs,
+            max_depth,
+            &mut |entry, _base, full_path| {
+                if entry.mode.is_directory() {
+                    return Ok(Visit::Recurse);
+                }
+                let rel = relative_path(full_path, cwd_prefix);
+                if rel.starts_with(b"../") {
+                    return Err(Error::fatal(
+                        [b"pathspec '".as_slice(), path, b"' matches files outside the current directory"].concat(),
+                    ));
+                }
+                Ok(Visit::Skip)
+            },
+        )?;
     }
     let mut found = false;
-    tree::read_tree(odb, tree_oid, &single, max_depth, &mut |entry, _base, full_path| {
+    tree::read_tree_with_attrs(odb, tree_oid, &single, attrs, max_depth, &mut |entry, _base, full_path| {
         if entry.mode.is_directory() {
-            if single.matches(full_path, true) {
+            if single.matches_with_attrs(full_path, true, attrs)? {
                 found = true;
                 return Ok(Visit::Skip);
             }
@@ -142,32 +150,43 @@ fn write_archive_entries(
         backend.write_entry(tree_oid, &base[..len], Mode::DIRECTORY, None, 0, None)?;
     }
     let mut queued: Vec<QueuedDir> = Vec::new();
-    tree::read_tree(context.odb, tree_oid, pathspec, max_depth, &mut |entry, parent_base, full_path| {
-        while let Some(top) = queued.last() {
-            let mut with_slash = top.path.clone();
-            with_slash.push(b'/');
-            if parent_base.starts_with(&with_slash) {
-                break;
+    let attrs = Some(crate::pathspec::AttrLookup {
+        attributes: context.attributes,
+        sources: context.sources,
+    });
+    tree::read_tree_with_attrs(
+        context.odb,
+        tree_oid,
+        pathspec,
+        attrs,
+        max_depth,
+        &mut |entry, parent_base, full_path| {
+            while let Some(top) = queued.last() {
+                let mut with_slash = top.path.clone();
+                with_slash.push(b'/');
+                if parent_base.starts_with(&with_slash) {
+                    break;
+                }
+                queued.pop();
             }
-            queued.pop();
-        }
-        if entry.mode.is_directory() {
-            let mut attr_path = full_path.to_vec();
-            attr_path.push(b'/');
-            let values = context.attributes.get(context.sources, &attr_path)?;
-            if values.get(b"export-ignore".as_slice()) == Some(&Value::True) {
-                return Ok(Visit::Skip);
+            if entry.mode.is_directory() {
+                let mut attr_path = full_path.to_vec();
+                attr_path.push(b'/');
+                let values = context.attributes.get(context.sources, &attr_path)?;
+                if values.get(b"export-ignore".as_slice()) == Some(&Value::True) {
+                    return Ok(Visit::Skip);
+                }
+                queued.push(QueuedDir { oid: entry.oid, path: full_path.to_vec() });
+                return Ok(Visit::Recurse);
             }
-            queued.push(QueuedDir { oid: entry.oid, path: full_path.to_vec() });
-            return Ok(Visit::Recurse);
-        }
-        let dirs = std::mem::take(&mut queued);
-        for dir in dirs {
-            write_tree_entry(context, backend, &dir.oid, &dir.path, Mode::DIRECTORY)?;
-        }
-        write_tree_entry(context, backend, &entry.oid, full_path, entry.mode)?;
-        Ok(Visit::Skip)
-    })?;
+            let dirs = std::mem::take(&mut queued);
+            for dir in dirs {
+                write_tree_entry(context, backend, &dir.oid, &dir.path, Mode::DIRECTORY)?;
+            }
+            write_tree_entry(context, backend, &entry.oid, full_path, entry.mode)?;
+            Ok(Visit::Skip)
+        },
+    )?;
     Ok(())
 }
 
@@ -257,11 +276,21 @@ pub fn write_local(
     let diff_binary = load_diff_binary(config)?;
     let sources = Sources { repository: Some(repository), odb: Some(&odb), index: Some(&index) };
     let pathspec = parse_pathspec(environment, repository, &cwd_prefix, &request.paths)?;
+    let attrs = Some(crate::pathspec::AttrLookup { attributes: &attributes, sources });
     for path in &request.paths {
         if path.is_empty() {
             continue;
         }
-        if !path_exists(environment, repository, &odb, &tree_oid, &cwd_prefix, path, max_depth)? {
+        if !path_exists(
+            environment,
+            repository,
+            &odb,
+            &tree_oid,
+            &cwd_prefix,
+            path,
+            attrs,
+            max_depth,
+        )? {
             return Err(Error::fatal(
                 [b"pathspec '".as_slice(), path.as_slice(), b"' did not match any files"].concat(),
             ));

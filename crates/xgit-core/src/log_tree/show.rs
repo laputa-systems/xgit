@@ -18,7 +18,7 @@ use crate::object::ObjectKind;
 use crate::object_name::ObjectNames;
 use crate::odb::Odb;
 use crate::oid::Oid;
-use crate::pathspec::{Magic, ParseFlags, ParseOptions, Pathspec};
+use crate::pathspec::{AttrLookup, Magic, ParseFlags, ParseOptions, Pathspec};
 use crate::pretty::{
     self, CommitFormat, PrettyCommit, PrettyContext, ReflogView,
 };
@@ -811,7 +811,14 @@ impl<'a> LogTree<'a> {
     fn diff_pairs(&mut self, old_tree: Option<Oid>, new_tree: Option<Oid>) -> Result<Vec<diff::FilePair>> {
         let mut pairs = Vec::new();
         let mut pathspec = self.options.diff.pathspec.clone();
-        diff::diff_trees(
+        // `diff::diff_trees` tests no attributes, so walk with the same patterns minus attr
+        // conditions and keep the pairs the full pathspec selects. Remove once
+        // `diff::diff_trees` takes attributes as `diff_lib::collect_at` does.
+        let attr_conditions = pathspec.magic.contains(Magic::ATTR);
+        if attr_conditions {
+            self.options.diff.pathspec = pathspec_without_attr(&pathspec);
+        }
+        let walked = diff::diff_trees(
             self.odb,
             &mut pairs,
             old_tree,
@@ -819,7 +826,22 @@ impl<'a> LogTree<'a> {
             b"",
             &mut self.options.diff,
             self.max_depth,
-        )?;
+        );
+        if attr_conditions {
+            self.options.diff.pathspec = pathspec.clone();
+        }
+        walked?;
+        if attr_conditions {
+            let attrs = Some(self.attr_lookup());
+            let mut selected = Vec::with_capacity(pairs.len());
+            for pair in pairs {
+                let path = if pair.two.is_valid() { &pair.two.path } else { &pair.one.path };
+                if pathspec.match_pathspec_with_attrs(path, 0, None, false, attrs)?.is_matched() {
+                    selected.push(pair);
+                }
+            }
+            pairs = selected;
+        }
         let mut followed = false;
         if self.options.follow_renames {
             followed = try_to_follow_renames(
@@ -936,12 +958,20 @@ impl<'a> LogTree<'a> {
         self.flush_pairs_formatted(pairs, out)
     }
 
-    fn flush_pairs_formatted(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<()> {
-        let sources = crate::attributes::Sources {
+    fn attribute_sources(&self) -> crate::attributes::Sources<'a> {
+        crate::attributes::Sources {
             repository: Some(self.repository),
             odb: Some(self.odb),
             index: self.index,
-        };
+        }
+    }
+
+    fn attr_lookup(&self) -> AttrLookup<'a> {
+        AttrLookup { attributes: self.attributes, sources: self.attribute_sources() }
+    }
+
+    fn flush_pairs_formatted(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<()> {
+        let sources = self.attribute_sources();
         let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
         let env = diff::DiffEnv {
             odb: self.odb,
@@ -1092,11 +1122,7 @@ impl<'a> LogTree<'a> {
             & (diff::DIFF_FORMAT_RAW | diff::DIFF_FORMAT_NAME | diff::DIFF_FORMAT_NAME_STATUS)
             != 0
         {
-            let sources = crate::attributes::Sources {
-                repository: Some(self.repository),
-                odb: Some(self.odb),
-                index: self.index,
-            };
+            let sources = self.attribute_sources();
             let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
             let env = diff::DiffEnv {
                 odb: self.odb,
@@ -1121,11 +1147,7 @@ impl<'a> LogTree<'a> {
                 out.extend_from_slice(&self.options.diff.line_prefix);
                 out.push(self.options.diff.line_termination);
             }
-            let sources = crate::attributes::Sources {
-                repository: Some(self.repository),
-                odb: Some(self.odb),
-                index: self.index,
-            };
+            let sources = self.attribute_sources();
             let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
             let env = diff::DiffEnv {
                 odb: self.odb,
@@ -1220,11 +1242,7 @@ impl<'a> LogTree<'a> {
         entries: &[(diff::FilePair, Vec<(i64, i64)>)],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let sources = crate::attributes::Sources {
-            repository: Some(self.repository),
-            odb: Some(self.odb),
-            index: self.index,
-        };
+        let sources = self.attribute_sources();
         let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
         let env = diff::DiffEnv {
             odb: self.odb,
@@ -1351,9 +1369,23 @@ impl<'a> LogTree<'a> {
         let writer = crate::loose::Writer::open(self.odb, self.config, self.environment)?;
         writer.begin_transaction()?;
         let saved_headers = self.options.diff.additional_path_headers.take();
+        let pathspec = self.options.diff.pathspec.clone();
+        let attr_conditions = pathspec.magic.contains(Magic::ATTR);
+        // `remerge` filters conflict headers with the non-attr matcher; when the pathspec tests
+        // attributes, collect every header and filter them here with the shared matcher.
+        let passed = if attr_conditions { Pathspec::default() } else { pathspec.clone() };
         let outcome = (|| -> Result<bool> {
-            let result =
-                super::remerge::remerge(&request, parents, &self.options.diff.pathspec)?;
+            let mut result = super::remerge::remerge(&request, parents, &passed)?;
+            if attr_conditions && let Some(headers) = result.headers.take() {
+                let attrs = Some(self.attr_lookup());
+                let mut selected = std::collections::BTreeMap::new();
+                for (path, lines) in headers {
+                    if pathspec.match_pathspec_with_attrs(&path, 0, None, false, attrs)?.is_matched() {
+                        selected.insert(path, lines);
+                    }
+                }
+                result.headers = (!selected.is_empty()).then_some(selected);
+            }
             self.options.diff.additional_path_headers = result.headers;
             let pairs = self.diff_pairs(Some(result.tree), Some(commit.tree))?;
             let show = !pairs.is_empty() || self.options.diff.include_conflict_headers();
@@ -1547,6 +1579,21 @@ fn single_path(pathspec: &Pathspec) -> Option<Vec<u8>> {
     }
 }
 
+fn pathspec_without_attr(pathspec: &Pathspec) -> Pathspec {
+    let mut plain = pathspec.clone();
+    // An attr-tested exclude item only narrows the result; drop it for the walk and let the
+    // full pathspec's post-filter apply it.
+    plain.items.retain(|item| item.attr_match.is_empty() || !item.magic.contains(Magic::EXCLUDE));
+    let mut magic = Magic::NONE;
+    for item in &mut plain.items {
+        item.magic = item.magic.without(Magic::ATTR);
+        item.attr_match.clear();
+        magic |= item.magic;
+    }
+    plain.magic = magic;
+    plain
+}
+
 fn literal_pathspec(path: &[u8]) -> Result<Pathspec> {
     let options = ParseOptions {
         flags: ParseFlags { literal_path: true, ..Default::default() },
@@ -1620,5 +1667,28 @@ mod tests {
         assert!(matches(first));
         assert!(!matches(second));
         assert!(!matches(third));
+    }
+
+    #[test]
+    fn walk_pathspec_drops_attr_conditions_and_attr_tested_excludes() {
+        let parsed = Pathspec::parse_with_attrs(
+            &ParseOptions::default(),
+            Magic::NONE,
+            &[
+                b":(attr:label)dir".as_slice(),
+                b":(exclude,attr:-hidden)skip",
+                b":(exclude)gone",
+            ],
+        )
+        .unwrap();
+        let plain = pathspec_without_attr(&parsed);
+        assert_eq!(plain.items.len(), 2);
+        assert_eq!(plain.items[0].pattern, b"dir");
+        assert!(plain.items[0].magic.is_empty());
+        assert!(plain.items[0].attr_match.is_empty());
+        assert_eq!(plain.items[1].pattern, b"gone");
+        assert!(plain.items[1].magic.contains(Magic::EXCLUDE));
+        assert!(plain.magic.contains(Magic::EXCLUDE));
+        assert!(!plain.magic.contains(Magic::ATTR));
     }
 }
