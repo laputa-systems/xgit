@@ -333,20 +333,128 @@ fn unpack_trees_impl(
     let recurse = options.recurse_submodules && options.update && !options.dry_run;
     let old_entries = if recurse { index.entries().to_vec() } else { Vec::new() };
     let refs = if recurse && original.work_tree.is_some() { Some(Refs::open(original)?) } else { None };
-    if let (Some(refs), Some(work_tree), Some(target_tree)) =
-        (refs.as_ref(), original.work_tree.as_deref(), trees.last().copied())
-    {
-        let gitmodules = Gitmodules::load(original, odb, refs, index)?;
-        let ctx = worktree::Ctx { repository: original, environment, refs, odb, work_tree };
-        worktree::remove_before_switch(&ctx, &gitmodules, &old_entries, target_tree)?;
+    if recurse {
+        remove_submodules_before_switch(
+            original,
+            environment,
+            odb,
+            index,
+            refs.as_ref(),
+            &old_entries,
+            trees.last().copied(),
+        )?;
     }
     let original_cwd = original.original_cwd(environment);
+    let mut unpacker = prepare_unpacker(
+        repository,
+        environment,
+        odb,
+        index,
+        options,
+        settings,
+        trees.len(),
+        original_cwd,
+        command,
+        metadata,
+    )?;
+    let outcome = unpacker.run(index, trees);
+    if let Err(error) = outcome {
+        unpacker.display_rejects();
+        return Err(error);
+    }
+    if recurse {
+        update_submodules_after_switch(
+            original,
+            environment,
+            odb,
+            index,
+            refs.as_ref(),
+            &old_entries,
+            options.reset != Reset::None,
+        )?;
+    }
+    Ok(())
+}
+
+fn remove_submodules_before_switch(
+    original: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &Index,
+    refs: Option<&Refs>,
+    old_entries: &[Entry],
+    target_tree: Option<Oid>,
+) -> Result<()> {
+    let (Some(refs), Some(work_tree), Some(target_tree)) =
+        (refs, original.work_tree.as_deref(), target_tree)
+    else {
+        return Ok(());
+    };
+    let gitmodules = Gitmodules::load(original, odb, refs, index)?;
+    let ctx = worktree::Ctx { repository: original, environment, refs, odb, work_tree };
+    worktree::remove_before_switch(&ctx, &gitmodules, old_entries, target_tree)?;
+    Ok(())
+}
+
+fn prepare_unpacker<'a>(
+    repository: &'a Repository,
+    environment: &'a Environment,
+    odb: &'a Odb,
+    index: &mut Index,
+    options: &'a UnpackOptions,
+    settings: &'a Settings,
+    merge_size: usize,
+    original_cwd: Option<Vec<u8>>,
+    command: Option<&[u8]>,
+    metadata: CheckoutMetadata,
+) -> Result<Box<Unpacker<'a>>> {
     let worktree = Worktree::open(repository, environment, odb)?;
     let ignore = if options.preserve_ignored || repository.work_tree.is_none() {
         None
     } else {
         Some(IgnoreMatcher::new(environment, repository, None, Some(odb), odb.notices())?)
     };
+    ensure_prefix_in_sparse_index(repository, environment, odb, index, options)?;
+    let src_index = index.clone();
+    let src = build_sources(&src_index, options, odb.hash());
+    let patterns = sparse_patterns(repository, options, odb)?;
+    let skip_sparse_checkout = patterns.is_none();
+    let porcelain = command.map(<[u8]>::to_vec);
+    let advice = if porcelain.is_some() {
+        Some(crate::advice::Advice::load(environment, &repository.config)?)
+    } else {
+        None
+    };
+    Ok(Box::new(Unpacker {
+        repository,
+        environment,
+        odb,
+        settings,
+        options,
+        worktree,
+        ignore,
+        src_index,
+        src,
+        result: Vec::new(),
+        nontrivial_merge: false,
+        skip_sparse_checkout,
+        patterns,
+        merge_size,
+        porcelain,
+        rejects: Vec::new(),
+        advice,
+        original_cwd,
+        metadata,
+    }))
+}
+
+fn ensure_prefix_in_sparse_index(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &mut Index,
+    options: &UnpackOptions,
+) -> Result<()> {
     if index.sparsity() != crate::index::sparse::Sparsity::Expanded
         && let Some(prefix) = &options.prefix
         && !prefix.is_empty()
@@ -372,60 +480,39 @@ fn unpack_trees_impl(
             crate::index::ensure_full_index(index, repository, environment, odb)?;
         }
     }
-    let src_index = index.clone();
-    let src = build_sources(&src_index, options, odb.hash());
+    Ok(())
+}
+
+fn sparse_patterns(
+    repository: &Repository,
+    options: &UnpackOptions,
+    odb: &Odb,
+) -> Result<Option<PatternList>> {
     let apply_sparse = options.update && repository.config.flag("core.sparsecheckout")?.unwrap_or(false);
-    let patterns = if apply_sparse && !options.skip_sparse_checkout {
+    if apply_sparse && !options.skip_sparse_checkout {
         let cone = repository.config.flag("core.sparsecheckoutcone")?.unwrap_or(false);
         let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
-        PatternList::from_repository(&repository.git_dir, cone, ignore_case, odb.notices())?
+        PatternList::from_repository(&repository.git_dir, cone, ignore_case, odb.notices())
     } else {
-        None
-    };
-    let skip_sparse_checkout = patterns.is_none();
-    let porcelain = command.map(<[u8]>::to_vec);
-    let advice = if porcelain.is_some() {
-        Some(crate::advice::Advice::load(environment, &repository.config)?)
-    } else {
-        None
-    };
-    let mut unpacker = Unpacker {
-        repository,
-        environment,
-        odb,
-        settings,
-        options,
-        worktree,
-        ignore,
-        src_index,
-        src,
-        result: Vec::new(),
-        nontrivial_merge: false,
-        skip_sparse_checkout,
-        patterns,
-        merge_size: trees.len(),
-        porcelain,
-        rejects: Vec::new(),
-        advice,
-        original_cwd,
-        metadata,
-    };
-    let outcome = unpacker.run(index, trees);
-    if let Err(error) = outcome {
-        unpacker.display_rejects();
-        return Err(error);
+        Ok(None)
     }
-    if let (Some(refs), Some(work_tree)) = (refs.as_ref(), original.work_tree.as_deref()) {
-        let gitmodules = Gitmodules::load(original, odb, refs, index)?;
-        let ctx = worktree::Ctx { repository: original, environment, refs, odb, work_tree };
-        worktree::update_after_switch(
-            &ctx,
-            &gitmodules,
-            &old_entries,
-            index.entries(),
-            options.reset != Reset::None,
-        )?;
-    }
+}
+
+fn update_submodules_after_switch(
+    original: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+    index: &Index,
+    refs: Option<&Refs>,
+    old_entries: &[Entry],
+    reset: bool,
+) -> Result<()> {
+    let (Some(refs), Some(work_tree)) = (refs, original.work_tree.as_deref()) else {
+        return Ok(());
+    };
+    let gitmodules = Gitmodules::load(original, odb, refs, index)?;
+    let ctx = worktree::Ctx { repository: original, environment, refs, odb, work_tree };
+    worktree::update_after_switch(&ctx, &gitmodules, old_entries, index.entries(), reset)?;
     Ok(())
 }
 
@@ -479,6 +566,19 @@ fn unreadable_tree(hash: crate::oid::HashKind, error: Error) -> Error {
         .and_then(|oid| Oid::from_hex(hash, oid));
     let Some(oid) = oid else { return error };
     Error::fatal(format!("unable to read tree ({oid})"))
+}
+
+struct UpdateState<'a> {
+    checkout: Box<Checkout<'a>>,
+    parallel: Option<Box<crate::parallel_checkout::ParallelCheckout<'a>>>,
+    parallel_configs: crate::parallel_checkout::Configs,
+    clones: Option<Box<crate::cow::Prepared>>,
+    destination: Option<&'a std::path::Path>,
+    failed: bool,
+    verified: usize,
+    clone_rejected: usize,
+    verification_rejected: usize,
+    filter_fallback: usize,
 }
 
 impl<'a> Unpacker<'a> {
@@ -1018,6 +1118,13 @@ impl<'a> Unpacker<'a> {
             self.result.retain(|pending| !pending.remove);
             return Ok(());
         }
+        let updates = self.prepare_updates()?;
+        let state = self.prepare_update_state(&updates)?;
+        self.write_updates(state, index, &updates)?;
+        Ok(())
+    }
+
+    fn prepare_updates(&mut self) -> Result<Vec<Entry>> {
         let removed: Vec<Vec<u8>> = self
             .result
             .iter()
@@ -1025,7 +1132,13 @@ impl<'a> Unpacker<'a> {
             .map(|pending| pending.entry.path.clone())
             .collect();
         for path in &removed {
-            self.unlink_entry(path, self.result.iter().find(|p| p.wt_remove && &p.entry.path == path).map(|p| p.entry.mode).unwrap_or(Mode::FILE))?;
+            let mode = self
+                .result
+                .iter()
+                .find(|p| p.wt_remove && &p.entry.path == path)
+                .map(|p| p.entry.mode)
+                .unwrap_or(Mode::FILE);
+            self.unlink_entry(path, mode)?;
         }
         self.remove_scheduled_dirs(&removed);
         self.result.retain(|pending| !pending.remove);
@@ -1045,20 +1158,28 @@ impl<'a> Unpacker<'a> {
                 self.odb.fetch_promised(&to_fetch)?;
             }
         }
+        Ok(updates)
+    }
+
+    fn prepare_update_state(&self, updates: &[Entry]) -> Result<Box<UpdateState<'a>>> {
         let destination = self.repository.work_tree.as_deref();
         let clones = match (self.options.worktree_cow_commit, destination) {
             (Some(commit), Some(root)) => crate::cow::prepare(
                 self.repository,
                 self.environment,
                 self.odb,
-                &updates,
+                updates,
                 root,
                 commit,
-            )?,
+            )?
+            .map(Box::new),
             (Some(_), None) => return Err(Error::fatal("this operation must be run in a work tree")),
             (None, _) => None,
         };
-        let mut checkout = Checkout::new(self.repository, self.environment, self.odb)?;
+        let repository = self.repository;
+        let environment = self.environment;
+        let odb = self.odb;
+        let mut checkout = Box::new(Checkout::new(repository, environment, odb)?);
         checkout.set_attribute_direction(AttributeDirection::Checkout);
         checkout.force = true;
         checkout.quiet = true;
@@ -1066,58 +1187,108 @@ impl<'a> Unpacker<'a> {
         checkout.clone = self.options.clone;
         checkout.metadata = self.metadata.clone();
         checkout.enable_delayed_checkout();
-        let parallel_configs =
-            crate::parallel_checkout::configs(self.environment, &self.repository.config)?;
-        let mut parallel = if parallel_configs.workers > 1 {
-            Some(crate::parallel_checkout::ParallelCheckout::new(
-                self.repository,
-                self.environment,
-                self.odb,
-            )?)
+        let parallel_configs = crate::parallel_checkout::configs(environment, &repository.config)?;
+        let parallel = if parallel_configs.workers > 1 {
+            Some(Box::new(crate::parallel_checkout::ParallelCheckout::new(
+                repository, environment, odb,
+            )?))
         } else {
             None
         };
-        let mut failed = false;
-        let mut verified = 0usize;
-        let mut clone_rejected = 0usize;
-        let mut verification_rejected = 0usize;
-        let mut filter_fallback = 0usize;
+        Ok(Box::new(UpdateState {
+            checkout,
+            parallel,
+            parallel_configs,
+            clones,
+            destination,
+            failed: false,
+            verified: 0,
+            clone_rejected: 0,
+            verification_rejected: 0,
+            filter_fallback: 0,
+        }))
+    }
+
+    fn write_updates(
+        &mut self,
+        mut state: Box<UpdateState<'a>>,
+        index: &mut Index,
+        updates: &[Entry],
+    ) -> Result<()> {
         for (pos, entry) in updates.iter().enumerate() {
-            let outcome = match (clones.as_ref(), destination) {
-                (Some(prepared), Some(root)) => crate::cow::accept(
-                    prepared,
-                    pos,
-                    entry,
-                    self.repository,
-                    self.odb,
-                    index,
-                    self.settings,
-                    root,
-                )?,
-                _ => crate::cow::Outcome::NotCandidate,
-            };
-            match outcome {
-                crate::cow::Outcome::Verified => verified += 1,
-                crate::cow::Outcome::CloneRejected => clone_rejected += 1,
-                crate::cow::Outcome::VerificationRejected => verification_rejected += 1,
-                crate::cow::Outcome::FilterFallback => filter_fallback += 1,
-                crate::cow::Outcome::NotCandidate => {}
-            }
-            if outcome != crate::cow::Outcome::Verified {
-                let wrote = match parallel.as_mut() {
-                    Some(parallel) => match parallel.checkout_entry(&mut checkout, index, entry)? {
-                        crate::parallel_checkout::Outcome::Sequential(wrote) => wrote,
-                        crate::parallel_checkout::Outcome::Enqueued => true,
-                    },
-                    None => checkout.checkout_entry(index, entry, None)?,
-                };
-                if !wrote {
-                    failed = true;
+            if state.clones.is_none() && state.parallel.is_none() {
+                if !state.checkout.checkout_entry(index, entry, None)? {
+                    state.failed = true;
                 }
+            } else {
+                self.write_update_rare(&mut state, pos, entry, index)?;
             }
         }
+        self.finish_updates(state, index)
+    }
+
+    fn write_update_rare(
+        &mut self,
+        state: &mut UpdateState<'a>,
+        pos: usize,
+        entry: &Entry,
+        index: &mut Index,
+    ) -> Result<()> {
+        let UpdateState { checkout, parallel, clones, destination, .. } = state;
+        let outcome = match (clones.as_deref(), *destination) {
+            (Some(prepared), Some(root)) => crate::cow::accept(
+                prepared,
+                pos,
+                entry,
+                self.repository,
+                self.odb,
+                index,
+                self.settings,
+                root,
+            )?,
+            _ => crate::cow::Outcome::NotCandidate,
+        };
+        match outcome {
+            crate::cow::Outcome::Verified => state.verified += 1,
+            crate::cow::Outcome::CloneRejected => state.clone_rejected += 1,
+            crate::cow::Outcome::VerificationRejected => state.verification_rejected += 1,
+            crate::cow::Outcome::FilterFallback => state.filter_fallback += 1,
+            crate::cow::Outcome::NotCandidate => {}
+        }
+        if outcome != crate::cow::Outcome::Verified {
+            let wrote = match parallel.as_mut() {
+                Some(parallel) => match parallel.checkout_entry(&mut **checkout, index, entry)? {
+                    crate::parallel_checkout::Outcome::Sequential(wrote) => wrote,
+                    crate::parallel_checkout::Outcome::Enqueued => true,
+                },
+                None => checkout.checkout_entry(index, entry, None)?,
+            };
+            if !wrote {
+                state.failed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_updates(
+        &mut self,
+        state: Box<UpdateState<'a>>,
+        index: &mut Index,
+    ) -> Result<()> {
+        let UpdateState {
+            mut checkout,
+            parallel,
+            parallel_configs,
+            clones,
+            destination: _,
+            mut failed,
+            verified,
+            clone_rejected,
+            verification_rejected,
+            filter_fallback,
+        } = *state;
         if let Some(parallel) = parallel {
-            let run = parallel.run(&mut checkout, index, &parallel_configs)?;
+            let run = (*parallel).run(&mut *checkout, index, &parallel_configs)?;
             if run.failed {
                 failed = true;
             }
