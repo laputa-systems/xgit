@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use crate::environment::Environment;
 use crate::reffilter::Workspace;
 use crate::repository::Repository;
 use crate::Result;
@@ -218,6 +219,50 @@ fn repair_worktree_at_path(
             &path_from(&gitdir),
             relative_paths,
         )?;
+    }
+    Ok(())
+}
+
+/// Repairs linked worktree linking files after the common directory moves from `old_path`.
+///
+/// Upstream `repair_worktrees_after_gitdir_move`.
+///
+/// # Errors
+///
+/// Returns an error when a worktree's linking files cannot be resolved or rewritten.
+pub fn repair_worktrees_after_gitdir_move(
+    repository: &Repository,
+    environment: &Environment,
+    old_path: &Path,
+) -> Result<()> {
+    let directory = repository.common_dir.join("worktrees");
+    let Ok(entries) = fs::read_dir(&directory) else { return Ok(()) };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let gitdir_file = directory.join(&name).join("gitdir");
+        let Ok(contents) = fs::read(&gitdir_file) else { continue };
+        if contents.is_empty() {
+            continue;
+        }
+        let gitdir = real_path_die(&gitdir_file, false)?;
+        let mut dotgit = crate::ctype::trim_end(&contents).to_vec();
+        let relative = !is_absolute(&dotgit);
+        if relative {
+            let mut joined = bytes(old_path).to_vec();
+            joined.extend_from_slice(b"/worktrees/");
+            joined.extend_from_slice(name.as_os_str().as_bytes());
+            joined.push(b'/');
+            joined.extend_from_slice(&dotgit);
+            dotgit = match real_path(&path_from(&joined), true) {
+                Some(resolved) => bytes(&resolved).to_vec(),
+                None => joined,
+            };
+        }
+        let dotgit_path = path_from(&dotgit);
+        if !file_exists(&dotgit_path) {
+            continue;
+        }
+        write_worktree_linking_files(environment, repository, &dotgit_path, &gitdir, relative)?;
     }
     Ok(())
 }
