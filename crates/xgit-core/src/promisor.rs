@@ -8,16 +8,16 @@ pub use backfill::{BackfillOptions, backfill};
 pub use capability::{mark_promisor_remotes_as_accepted, promisor_remote_construct_filter, promisor_remote_info, promisor_remote_reply};
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
-use std::io::{self, IsTerminal as _, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Path, PathBuf};
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::{self, Config};
 use crate::environment::Environment;
-use crate::fetch_pack::{self, Filter, Sought};
 use crate::object::ObjectKind;
 use crate::odb::{Odb, ReadError, Tag};
 use crate::oid::Oid;
@@ -224,17 +224,15 @@ pub fn is_promisor_object(odb: &Odb, oid: &Oid) -> Result<bool> {
 /// and how many lazy fetches led to it.
 pub struct Promisor {
     environment: Environment,
-    directory: PathBuf,
     repository: Repository,
     depth: u64,
 }
 
 impl Promisor {
     /// Captures the repository and environment for the lazy fetches of one object database.
-    pub fn new(repository: &Repository, environment: &Environment, directory: &Path) -> Self {
+    pub fn new(repository: &Repository, environment: &Environment) -> Self {
         Self {
             environment: environment.clone(),
-            directory: directory.to_owned(),
             repository: snapshot(repository),
             depth: depth_of(environment),
         }
@@ -342,24 +340,9 @@ fn try_remotes(promisor: &Promisor, odb: &Odb, remaining: &mut Vec<Oid>) -> Resu
     Ok(false)
 }
 
-/// A relative local URL in a lazy fetch resolves from the directory its `git fetch`
-/// subprocess would run in: `promisor.directory`, which is the git directory for an
-/// in-process upload-pack and the caller's directory otherwise.
-fn resolve_local_url(url: &[u8], directory: &Path) -> Vec<u8> {
-    if crate::url::is_url(url) || !crate::url::url_is_local_not_ssh(url) {
-        return url.to_vec();
-    }
-    let path = Path::new(OsStr::from_bytes(url));
-    if path.is_absolute() || url.first() == Some(&b'~') {
-        return url.to_vec();
-    }
-    directory.join(path).as_os_str().as_bytes().to_vec()
-}
-
-/// Fetches `oids` from one promisor remote the way upstream's lazy `git fetch` does: the
-/// remote is resolved from configuration, the objects are wanted by id, the pack is
-/// filtered to leave out blobs, and nothing is negotiated. Returns whether the fetch
-/// succeeded.
+/// Spawns the lazy `git fetch` subprocess upstream's `fetch_objects` runs: filtered,
+/// non-negotiating, wanting `oids` by id on standard input, one fetch depth deeper.
+/// Returns whether the fetch succeeded.
 fn fetch_remote(
     promisor: &Promisor,
     odb: &Odb,
@@ -367,93 +350,82 @@ fn fetch_remote(
     oids: &[Oid],
 ) -> Result<bool> {
     let quiet = promisor.repository.config.flag("promisor.quiet")?.unwrap_or(false);
-    let environment = fetch_environment(promisor)?;
-    let repository = fresh_repository(&promisor.repository, &environment)?;
-    let mut err = match crate::system::stderr_file() {
-        Some(file) => file,
-        None => return Ok(false),
-    };
-    let mut state = crate::remote::State::load(&environment, &repository, &mut err)?;
-    let Some(remote) = state.remote_get(
-        &environment,
-        &repository,
-        repository.format.hash,
-        Some(remote_name),
-        &mut err,
-    )? else {
-        return Ok(false);
-    };
-    let Some(url) = remote.url.first() else { return Ok(false) };
-    let url = resolve_local_url(url, &promisor.directory);
-    let uploadpack = remote.uploadpack.clone().unwrap_or_else(|| b"git-upload-pack".to_vec());
-    crate::fetch::register_lazy_promisor(&environment, &repository, remote_name)?;
-    let mut sought: Vec<Sought> = Vec::with_capacity(oids.len());
-    for oid in oids {
-        fetch_pack::add_sought_entry(&mut sought, odb.hash(), oid.to_string().as_bytes());
+    let mut arguments: Vec<OsString> = vec![
+        OsString::from("-c"),
+        OsString::from("fetch.negotiationAlgorithm=noop"),
+        OsString::from("fetch"),
+        OsStr::from_bytes(remote_name).to_os_string(),
+        OsString::from("--no-tags"),
+        OsString::from("--no-write-fetch-head"),
+        OsString::from("--recurse-submodules=no"),
+        OsString::from("--filter=blob:none"),
+        OsString::from("--stdin"),
+    ];
+    if quiet {
+        arguments.push(OsString::from("--quiet"));
     }
-    let progress = !quiet && io::stderr().is_terminal();
-    let args = fetch_pack::Args {
-        uploadpack,
-        quiet,
-        use_thin_pack: true,
-        from_promisor: true,
-        filter: Filter::BlobNone,
-        ref_prefixes: Some(Vec::new()),
-        no_progress: !progress,
-        promisor_remote_name: Some(remote_name.to_vec()),
-        ..fetch_pack::Args::default()
-    };
-    let repo_id = RepositoryId::of(&repository);
-    trace2::data_integer("promisor", Some(repo_id), "fetch_count", oids.len() as i64);
-    crate::trace::packet_trace_identity("fetch");
-    let mut out = |_bytes: &[u8]| -> Result<()> { Ok(()) };
-    match fetch_pack::run(&args, &environment, &repository, &promisor.directory, &url, sought, &mut out, &mut err) {
-        Ok(0) => Ok(true),
-        Ok(_) => Ok(false),
-        Err(error) => {
-            report_error(&mut err, &error);
-            Ok(false)
-        }
-    }
-}
-
-/// The environment of the fetch subprocess upstream spawns: `-c fetch.negotiationAlgorithm=noop`
-/// and one more level of lazy-fetch depth.
-fn fetch_environment(promisor: &Promisor) -> Result<Environment> {
     let mut environment = promisor.environment.clone();
-    environment.push_config(b"fetch.negotiationAlgorithm", Some(b"noop"));
     environment.set(LAZY_FETCH_DEPTH, (promisor.depth + 1).to_string());
-    Ok(environment)
-}
-
-fn fresh_repository(repository: &Repository, environment: &Environment) -> Result<Repository> {
-    let mut fresh = snapshot(repository);
-    fresh.config = Config::load(environment, Some((&fresh).into()))?;
-    Ok(fresh)
-}
-
-fn report_error(err: &mut dyn Write, error: &Error) {
-    match error {
-        Error::Fatal(text) => {
-            let _ = err.write_all(b"fatal: ");
-            let _ = err.write_all(text);
-            let _ = err.write_all(b"\n");
+    let exe = crate::run_command::git_executable().map_err(|error| {
+        Error::fatal(format!("promisor-remote: unable to fork off fetch subprocess: {error}"))
+    })?;
+    let trace = trace2::child_start(&trace2::ChildCommand {
+        class: None,
+        hook: None,
+        directory: None,
+        git: true,
+        shell: false,
+        arguments: &arguments,
+    });
+    let mut command = environment.command(&exe);
+    command.args(&arguments);
+    // Upstream Git changes into the repository root before running commands, and the lazy
+    // fetch inherits that directory; xgit keeps the caller's directory and discovers the
+    // repository from it, which is not enough while clone fetches before its worktree is
+    // the caller's directory.
+    let directory = promisor.repository.work_tree.as_deref().unwrap_or(&promisor.repository.git_dir);
+    command.current_dir(directory);
+    command.stdin(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            trace.exit(None, -1);
+            return Err(Error::fatal(format!(
+                "promisor-remote: unable to fork off fetch subprocess: {error}"
+            )));
         }
-        Error::Failed { message, .. } => {
-            let _ = err.write_all(b"error: ");
-            let _ = err.write_all(message);
-            let _ = err.write_all(b"\n");
+    };
+    let pid = child.id();
+    trace2::data_integer(
+        "promisor",
+        Some(RepositoryId::of(&promisor.repository)),
+        "fetch_count",
+        oids.len() as i64,
+    );
+    if let Some(mut stdin) = child.stdin.take() {
+        for oid in oids {
+            if let Err(error) = writeln!(stdin, "{oid}") {
+                let _ = child.kill();
+                drop(stdin);
+                let _ = child.wait();
+                trace.exit(Some(pid), 128);
+                return Err(Error::fatal(format!(
+                    "promisor-remote: could not write to fetch subprocess: {error}"
+                )));
+            }
         }
-        Error::Unsupported(what) => {
-            let _ = err.write_all(b"xgit: unsupported: ");
-            let _ = err.write_all(what);
-            let _ = err.write_all(b"\n");
-        }
-        Error::Usage { text, .. } => {
-            let _ = err.write_all(text);
-        }
-        Error::Status(_) | Error::ClosedOutput => {}
     }
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            trace.exit(Some(pid), -1);
+            return Err(Error::fatal(format!("wait error: {error}")));
+        }
+    };
+    let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+    trace.exit(Some(pid), code);
+    odb.look_for_new_packs().map_err(Error::from)?;
+    Ok(code == 0)
 }
 
 

@@ -220,7 +220,7 @@ impl Odb {
         let alternates = RefCell::new(alternates::Reload::new(primary_path.clone(), ignore_case));
         let replacements = Replacements::load(repository, environment, refs)?;
         let promised = crate::promisor::has_remote(repository)?;
-        let promisor = promised.then(|| crate::promisor::Promisor::new(repository, environment, directory));
+        let promisor = promised.then(|| crate::promisor::Promisor::new(repository, environment));
         let transaction = RefCell::new(None);
         let pack_lockfiles = RefCell::new(Vec::new());
         Ok(Self {

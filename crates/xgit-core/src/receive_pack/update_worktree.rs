@@ -94,12 +94,14 @@ fn push_to_deploy(
         crate::repository::Discovery::Found(repository) => repository,
         crate::repository::Discovery::NotFound(error) => return Err(error),
     };
-    let original_directory = std::env::current_dir().map_err(|error| Error::io("cannot read", worktree_path, &error))?;
-    std::env::set_current_dir(worktree_path).map_err(|error| Error::io("cannot change to", worktree_path, &error))?;
+    // The commands upstream runs here move to the worktree `core.worktree` names.
+    let root = repository.work_tree.as_deref().unwrap_or(worktree_path);
+    let original_directory = std::env::current_dir().map_err(|error| Error::io("cannot read", root, &error))?;
+    std::env::set_current_dir(root).map_err(|error| Error::io("cannot change to", root, &error))?;
     let _restore = RestoreDirectory(original_directory);
     let refs = Refs::open(&repository)?;
-    let odb = Odb::open(&repository, &view_environment, worktree_path, &refs)?;
-    let index_path = Index::path(&repository, &view_environment, worktree_path);
+    let odb = Odb::open(&repository, &view_environment, root, &refs)?;
+    let index_path = Index::path(&repository, &view_environment, root);
     let notices = odb.notices().clone();
     let worktree = Worktree::open(&repository, &view_environment, &odb)?;
 
