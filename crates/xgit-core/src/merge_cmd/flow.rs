@@ -63,11 +63,21 @@ fn resolve_conflict_message(session: &Session<'_, '_>, action: &str, refname: &s
     text.extend_from_slice(refname.as_bytes());
     text.extend_from_slice(b" exists).");
     if session.advice_enabled(crate::advice::Topic::ResolveConflict) {
-        text.extend_from_slice(b"\nPlease, commit your changes before you ");
-        text.extend_from_slice(action.as_bytes());
-        text.push(b'.');
+        text.extend_from_slice(b"\nPlease, commit your changes before you merge.");
     }
     text
+}
+
+fn die_resolve_conflict(session: &mut Session<'_, '_>) -> Result<u8> {
+    let advice = crate::advice::Advice::load(session.environment, &session.repository.config)?;
+    session.odb.notices().error("Merging is not possible because you have unmerged files.");
+    if advice.is_enabled(crate::advice::Topic::ResolveConflict) {
+        advice.advise(
+            b"Fix them up in the work tree, and then use 'git add/rm <file>'\nas appropriate to mark resolution and make a commit.\n",
+            session.odb.notices(),
+        );
+    }
+    Err(Error::fatal("Exiting because of an unresolved conflict."))
 }
 
 fn config_strings(config: &Config, key: &[u8]) -> Result<Vec<Vec<u8>>> {
@@ -409,7 +419,7 @@ fn suggest_conflicts(session: &mut Session<'_, '_>) -> Result<u8> {
 pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Result<u8> {
     let head_commit = resolve_head_commit(session)?;
     if index_has_unmerged(session)? {
-        return Err(Error::Fatal(resolve_conflict_message(session, "merge", "MERGE_HEAD")));
+        return die_resolve_conflict(session);
     }
     if session.repository.git_dir.join("MERGE_HEAD").exists() {
         return Err(Error::Fatal(resolve_conflict_message(session, "merge", "MERGE_HEAD")));
@@ -628,15 +638,7 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
             strategy::refresh_index_and_write(session)?;
             let changed = strategy::index_changes(session, &head_tree)?;
             if !changed.is_empty() {
-                let mut text =
-                    b"error: Your local changes to the following files would be overwritten by merge:\n"
-                        .to_vec();
-                for path in &changed {
-                    text.extend_from_slice(b"  ");
-                    text.extend_from_slice(path);
-                    text.push(b'\n');
-                }
-                session.write_err(&text)?;
+                strategy::print_local_changes(session, &changed)?;
                 return Ok(2);
             }
             let _ = ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)

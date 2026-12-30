@@ -3,9 +3,11 @@
 //! Behavior follows upstream `builtin/name-rev.c`. The walk assigns each reachable commit
 //! the best ref-derived name, preferring tags, then fewer hops, then older ref dates.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::commit_graph::{self, CommitGraph, GENERATION_NUMBER_INFINITY};
 use crate::commit_object::Headers;
 use crate::environment::Environment;
 use crate::object::ObjectKind;
@@ -133,11 +135,15 @@ impl Parsed {
 #[derive(Debug)]
 pub struct Session<'a> {
     odb: &'a Odb,
+    repository: &'a Repository,
+    environment: &'a Environment,
     refs: &'a Refs,
     names: &'a ObjectNames<'a>,
     grafts: Grafts,
     options: Options,
+    commit_graph: OnceCell<Option<CommitGraph>>,
     cutoff: u64,
+    generation_cutoff: u64,
     rev_names: HashMap<Oid, RevName>,
     tips: Vec<TipEntry>,
     exact: Vec<(Oid, Vec<u8>)>,
@@ -151,8 +157,8 @@ pub struct Session<'a> {
 impl<'a> Session<'a> {
     /// Starts a run that resolves revisions and then collects names from `refs`.
     pub fn new(
-        repository: &Repository,
-        environment: &Environment,
+        repository: &'a Repository,
+        environment: &'a Environment,
         directory: &Path,
         refs: &'a Refs,
         odb: &'a Odb,
@@ -161,11 +167,15 @@ impl<'a> Session<'a> {
     ) -> Self {
         Self {
             odb,
+            repository,
+            environment,
             refs,
             names,
             grafts: Grafts::new(repository, environment, directory),
             options,
+            commit_graph: OnceCell::new(),
             cutoff: TIME_MAX,
+            generation_cutoff: GENERATION_NUMBER_INFINITY,
             rev_names: HashMap::new(),
             tips: Vec::new(),
             exact: Vec::new(),
@@ -180,6 +190,36 @@ impl<'a> Session<'a> {
     /// Turns off the commit date cutoff, for `--all` and `--annotate-stdin`.
     pub fn disable_cutoff(&mut self) {
         self.cutoff = 0;
+        self.generation_cutoff = 0;
+    }
+
+    fn graph(&self) -> Option<&CommitGraph> {
+        self.commit_graph
+            .get_or_init(|| {
+                let (primary, _) = self.odb.directory();
+                let mut object_dirs = vec![primary.to_owned()];
+                object_dirs.extend(self.odb.alternates());
+                commit_graph::prepare_commit_graph(
+                    self.repository,
+                    self.environment,
+                    self.refs,
+                    self.odb.notices(),
+                    &object_dirs,
+                )
+                .ok()
+                .flatten()
+            })
+            .as_ref()
+    }
+
+    /// Upstream `commit_graph_generation`: the commit's generation, INFINITY when absent.
+    fn graph_generation(&self, oid: &Oid) -> u64 {
+        let Some(graph) = self.graph() else { return GENERATION_NUMBER_INFINITY };
+        let Some(position) = graph.find_position(oid) else { return GENERATION_NUMBER_INFINITY };
+        match graph.fill_commit(*oid, position) {
+            Ok(commit) if commit.generation != 0 => commit.generation,
+            _ => GENERATION_NUMBER_INFINITY,
+        }
     }
 
     fn index(&mut self, oid: &Oid, kind: ObjectKind) {
@@ -281,6 +321,20 @@ impl<'a> Session<'a> {
         let date = self.commit_date(commit);
         if self.cutoff > date {
             self.cutoff = date;
+        }
+        if self.generation_cutoff != 0 {
+            let generation = self.graph_generation(commit);
+            if self.generation_cutoff > generation {
+                self.generation_cutoff = generation;
+            }
+        }
+    }
+
+    fn commit_is_before_cutoff(&self, commit: &Oid) -> bool {
+        if self.generation_cutoff < GENERATION_NUMBER_INFINITY {
+            self.generation_cutoff != 0 && self.graph_generation(commit) < self.generation_cutoff
+        } else {
+            self.commit_date(commit) < self.cutoff
         }
     }
 
@@ -478,7 +532,7 @@ impl<'a> Session<'a> {
         deref: bool,
     ) -> Result<()> {
         self.parse_commit(&start_commit)?;
-        if self.commit_date(&start_commit) < self.cutoff {
+        if self.commit_is_before_cutoff(&start_commit) {
             return Ok(());
         }
         let mut start_tip = tip_name.to_vec();
@@ -495,7 +549,7 @@ impl<'a> Session<'a> {
             for (index, parent) in self.commit_parents(&commit).into_iter().enumerate() {
                 let parent_number = (index + 1) as i64;
                 self.parse_commit(&parent)?;
-                if self.commit_date(&parent) < self.cutoff {
+                if self.commit_is_before_cutoff(&parent) {
                     continue;
                 }
                 let (generation, distance) = if parent_number > 1 {

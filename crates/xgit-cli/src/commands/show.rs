@@ -2179,6 +2179,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 None
             };
             let pending = std::mem::take(&mut cli.pending_names);
+            let mut graft_file_prepared = false;
             'objects: for name in pending {
                 let named = match cli.names.resolve(&name, &resolve_options)? {
                     Answer::Found(named) => named,
@@ -2274,6 +2275,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                             continue;
                         }
                         ObjectKind::Commit => {
+                            if !graft_file_prepared {
+                                xgit_core::revwalk::prepare_commit_graft(
+                                    &repository,
+                                    environment,
+                                    &odb,
+                                    &directory,
+                                )?;
+                                graft_file_prepared = true;
+                            }
                             if !tree.commit_matches(&oid, None, &output_encoding)? {
                                 break;
                             }

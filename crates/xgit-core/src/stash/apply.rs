@@ -51,6 +51,7 @@ fn unpack_two_way(
     trees: &[Oid],
     update: bool,
     kind: Merge,
+    porcelain: Option<&[u8]>,
 ) -> Result<()> {
     let settings = IndexSettings::from_config(&repository.config)?;
     let options = UnpackOptions {
@@ -66,7 +67,7 @@ fn unpack_two_way(
         initial_checkout: false,
         diff_index_cached: false,
         skip_sparse_checkout: false,
-        quiet: true,
+        quiet: false,
         exiting_early: false,
         dry_run: false,
         skip_cache_tree_update: false,
@@ -78,7 +79,19 @@ fn unpack_two_way(
         recurse_submodules: false,
         worktree_cow_commit: None,
     };
-    unpack_trees::unpack_trees(repository, environment, odb, index, trees, &options, &settings)
+    match porcelain {
+        Some(command) => unpack_trees::unpack_trees_porcelain(
+            repository,
+            environment,
+            odb,
+            index,
+            trees,
+            &options,
+            &settings,
+            command,
+        ),
+        None => unpack_trees::unpack_trees(repository, environment, odb, index, trees, &options, &settings),
+    }
 }
 
 fn record_conflicts(
@@ -99,7 +112,7 @@ pub fn reset_index_to_tree(
     index: &mut Index,
     tree: &Oid,
 ) -> Result<()> {
-    unpack_two_way(repository, environment, odb, index, &[*tree], false, Merge::OneWay)
+    unpack_two_way(repository, environment, odb, index, &[*tree], false, Merge::OneWay, None)
 }
 
 /// Upstream `unstage_changes_unless_new`: after a clean merge, restore the original index
@@ -294,6 +307,7 @@ fn merge_state(
         &[*c_tree, result_tree],
         true,
         Merge::TwoWay,
+        Some(b"merge"),
     );
     let conflict = !output.clean;
     let mut outcome = Outcome { status: u8::from(conflict), messages, ..Outcome::default() };
