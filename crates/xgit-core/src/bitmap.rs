@@ -7,6 +7,8 @@ mod pseudo;
 mod read;
 mod write;
 
+pub(crate) use ewah::Words;
+
 use std::path::Path;
 
 use crate::config::Config;
@@ -16,9 +18,10 @@ use crate::Result;
 
 pub use read::{
     BitmapEntry, BitmapIndex, BitmapRootWalk, BitmapSource, BitmapWalkCounters, BitmapWalkSummary,
-    PseudoCommitEntry, PseudoCommitTarget, PseudoMerge, bitmap_walk_counters, open_bitmap,
-    test_bitmap_walk, walk_bitmap_roots,
+    PseudoCommitEntry, PseudoCommitTarget, PseudoMerge, bitmap_walk_counters,
+    open_bitmap, test_bitmap_walk, walk_bitmap_roots,
 };
+pub(crate) use read::BitmappedPack;
 pub use write::{BitmapInput, bitmap_bytes, write_midx_bitmap};
 
 pub fn midx_bitmap_exists(objects_dir: &Path, has_chain: bool, checksum: &Oid) -> bool {

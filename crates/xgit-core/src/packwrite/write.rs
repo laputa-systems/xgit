@@ -71,7 +71,7 @@ pub(super) fn write_pack(
         deltas: 0,
         bytes: 0,
         pack_reused: reuse.as_ref().map_or(0, |plan| plan.objects),
-        packs_reused: u32::from(reuse.is_some()),
+        packs_reused: reuse.as_ref().map_or(0, |plan| plan.packs_used),
     };
     let mut next = 0usize;
     let mut last_mtime: Option<SystemTime> = None;
@@ -327,7 +327,7 @@ pub(super) fn encode_header(code: u8, size: u64) -> Vec<u8> {
     header
 }
 
-fn encode_offset(mut ofs: u64) -> Vec<u8> {
+pub(super) fn encode_offset(mut ofs: u64) -> Vec<u8> {
     let mut out = vec![(ofs & 127) as u8];
     loop {
         ofs >>= 7;

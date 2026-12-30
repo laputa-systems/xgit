@@ -212,6 +212,23 @@ impl MultiPackIndex {
         self.layers.iter().position(|layer| layer.checksum.to_string() == checksum)
     }
 
+    /// Whether the tip layer carries a bitmapped-packs chunk.
+    pub(crate) fn btmp_chunk_present(&self) -> bool {
+        self.tip().is_some_and(|layer| layer.btmp_chunk().is_some())
+    }
+
+    /// The `(bitmap_pos, bitmap_nr)` of a pack in the multi-pack bitmap order.
+    pub(crate) fn pack_btmp(&self, global_pack_id: u32) -> Option<(u32, u32)> {
+        for layer in &self.layers {
+            if global_pack_id >= layer.num_packs_in_base
+                && global_pack_id < layer.num_packs_in_base + layer.num_packs
+            {
+                return layer.btmp_values(global_pack_id - layer.num_packs_in_base);
+            }
+        }
+        None
+    }
+
     pub fn contains_pack(&self, idx_or_pack_name: &[u8]) -> bool {
         self.layers.iter().any(|layer| {
             layer

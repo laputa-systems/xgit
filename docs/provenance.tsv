@@ -472,7 +472,7 @@ crates/xgit-core/src/packwrite/input.rs	git	builtin/pack-objects.c revision.c li
 crates/xgit-core/src/packwrite/modes.rs	git	builtin/pack-objects.c reachable.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/packs.rs	git	packfile.c pack-mtimes.c pack-write.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/path_walk.rs	git	path-walk.c builtin/pack-objects.c	GPL-2.0-only
-crates/xgit-core/src/packwrite/reuse.rs	git	builtin/pack-objects.c pack-bitmap.c	GPL-2.0-only
+crates/xgit-core/src/packwrite/reuse.rs	git	builtin/pack-objects.c pack-bitmap.c midx.c pack-revindex.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/select.rs	git	builtin/pack-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/sparse.rs	git	revision.c list-objects.c	GPL-2.0-only
 crates/xgit-core/src/packwrite/write.rs	git	builtin/pack-objects.c pack-write.c	GPL-2.0-only
