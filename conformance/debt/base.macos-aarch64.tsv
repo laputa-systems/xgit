@@ -10,7 +10,6 @@ t0410-partial-clone	13,34
 t1011-read-tree-sparse-checkout	21
 t1022-read-tree-partial-clone	1
 t1410-reflog	47
-t1416-ref-transaction-hooks	10
 t1512-rev-parse-disambiguation	14
 t1600-index	11
 t1901-repo-structure	2
