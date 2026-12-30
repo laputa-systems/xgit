@@ -518,7 +518,7 @@ t5321-pack-large-objects	1-2
 t5322-pack-objects-sparse	1-11
 t5324-split-commit-graph	1-22,24-43
 t5325-reverse-index	1-17
-t5326-multi-pack-bitmaps	1-122,124-296,298-352,355-357
+t5326-multi-pack-bitmaps	1-357
 t5327-multi-pack-bitmaps-rev	1-314
 t5328-commit-graph-64bit-time	1-7
 t5329-pack-objects-cruft	1-25
@@ -538,7 +538,7 @@ t5405-send-pack-rewind	1-3
 t5406-remote-rejects	1-3
 t5407-post-rewrite-hook	1-18
 t5408-send-pack-stdin	1-13
-t5409-colorize-remote-messages	1-11
+t5409-colorize-remote-messages	1-15
 t5410-receive-pack	1-6
 t5411-proc-receive-hook	1-354
 t5412-receive-report-hook	1-11
