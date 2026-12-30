@@ -163,6 +163,7 @@ fn metainfo(
     options: &Options,
     pair: &FilePair,
     env: &DiffEnv<'_>,
+    userdiff: &UserDiff,
 ) -> Result<(Vec<u8>, bool)> {
     let odb = env.odb;
     let quote_path = env.quote_path;
@@ -239,14 +240,18 @@ fn metainfo(
             abbrev = hex_len;
         }
         if options.binary {
-            let threshold = env.config.big_file_threshold()?;
-            let one_binary = side_bytes(options, odb, &pair.one)
-                .map(|data| data.len() as u64 > threshold || xdiff::is_binary(&data))
-                .unwrap_or(false);
-            let two_binary = side_bytes(options, odb, &pair.two)
-                .map(|data| data.len() as u64 > threshold || xdiff::is_binary(&data))
-                .unwrap_or(false);
-            if one_binary || two_binary {
+            // Upstream fills the mmfile without `check_binary`, so only the driver or a NUL
+            // in the first 8000 bytes makes a side binary; the size threshold is not applied.
+            let side_is_binary = |spec: &FileSpec| -> Result<bool> {
+                let Ok(data) = side_bytes(options, odb, spec) else {
+                    return Ok(false);
+                };
+                match driver_for(userdiff, env, spec)?.binary {
+                    Some(binary) => Ok(binary),
+                    None => Ok(spec.is_valid() && xdiff::is_binary(&data)),
+                }
+            };
+            if side_is_binary(&pair.one)? || side_is_binary(&pair.two)? {
                 abbrev = hex_len;
             }
         }
@@ -1705,7 +1710,7 @@ fn process_pair_impl(
         let xfrm = if other.is_some() {
             let mut plain = options.clone();
             plain.color = false;
-            let (msg, _) = metainfo(&plain, pair, env)?;
+            let (msg, _) = metainfo(&plain, pair, env, userdiff)?;
             (!msg.is_empty()).then_some(msg)
         } else {
             None
@@ -1751,7 +1756,7 @@ fn process_pair_impl(
         }
         return Ok(true);
     }
-    let (msg, mut must_show_header) = metainfo(options, pair, env)?;
+    let (msg, mut must_show_header) = metainfo(options, pair, env, userdiff)?;
     let (a_prefix, b_prefix) = prefixes(options);
     let name_a = if one.is_valid() { &one.path } else { &two.path };
     let name_b = if two.is_valid() { &two.path } else { &one.path };
@@ -1914,6 +1919,49 @@ fn process_pair_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_attribute_makes_metainfo_index_full_length() {
+        use crate::attributes::{Attributes, Sources};
+        use crate::object::ObjectKind;
+        use crate::oid::HashKind;
+        use crate::tree::Mode;
+        let fixture = crate::odb::tests::Fixture::new("diff-metainfo-binary", HashKind::Sha1);
+        let old = fixture.put(ObjectKind::Blob, b"ab cd\n");
+        let new = fixture.put(ObjectKind::Blob, b"ab cd\nb\n");
+        std::fs::write(fixture.root().join(".gitattributes"), b"foo binary\n").unwrap();
+        let attributes = Attributes::load(
+            &fixture.environment,
+            &fixture.repository.config,
+            Some(fixture.root()),
+            Some(&fixture.repository.common_dir),
+        )
+        .unwrap();
+        let odb = fixture.odb();
+        let config = &fixture.repository.config;
+        let env = DiffEnv {
+            odb: &odb,
+            config,
+            attributes: Some(&attributes),
+            sources: Sources {
+                repository: Some(&fixture.repository),
+                odb: Some(&odb),
+                index: None,
+            },
+            quote_path: true,
+            ellipsis: false,
+        };
+        let userdiff = UserDiff::load(config).unwrap();
+        let mut options = Options::new();
+        options.binary = true;
+        let pair = FilePair::new(
+            FileSpec::present(b"foo".to_vec(), Mode::from_bits(0o100644), old),
+            FileSpec::present(b"foo".to_vec(), Mode::from_bits(0o100644), new),
+        );
+        let (msg, _) = metainfo(&options, &pair, &env, &userdiff).unwrap();
+        let expected = format!("index {old}..{new} 100644\n");
+        assert!(String::from_utf8_lossy(&msg).contains(&expected), "{msg:?}");
+    }
 
     #[test]
     fn binary_body_lines_carry_the_line_prefix() {

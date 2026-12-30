@@ -4,6 +4,7 @@
 //! Ported from upstream `fetch-pack.c`, the client side of `connect.c`, and the
 //! `get_remote_refs` / `process_ack` paths of protocol v2.
 
+use std::cell::OnceCell;
 use std::collections::{BinaryHeap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
@@ -11,6 +12,7 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
+use crate::commit_graph;
 use crate::config::Config;
 use crate::connect::ProtocolVersion;
 use crate::environment::Environment;
@@ -443,6 +445,13 @@ pub fn get_remote_refs_v2<R: Read + Write>(
     Ok(refs)
 }
 
+/// Upstream `die_in_commit_graph_only`.
+fn die_in_commit_graph_only(oid: &Oid) -> Error {
+    Error::fatal(format!(
+        "You are attempting to fetch {oid}, which is in the commit graph file but not in the object database.\nThis is probably due to repo corruption.\nIf you are attempting to repair this repo corruption by refetching the missing object, use 'git fetch --refetch' with the missing object."
+    ))
+}
+
 pub struct Client<'a> {
     pub args: &'a Args,
     pub environment: &'a Environment,
@@ -476,6 +485,7 @@ pub struct Client<'a> {
     recent_sequence: u64,
     sideband_all: bool,
     gitmodules_found: HashSet<Oid>,
+    commit_graph: OnceCell<Option<commit_graph::CommitGraph>>,
 }
 
 pub struct FetchResult {
@@ -567,6 +577,7 @@ impl<'a> Client<'a> {
             recent_sequence: 0,
             sideband_all: false,
             gitmodules_found: HashSet::new(),
+            commit_graph: OnceCell::new(),
         })
     }
 
@@ -591,7 +602,52 @@ impl<'a> Client<'a> {
         self.odb.read_without_lazy_fetch(oid).map_err(Error::from)
     }
 
+    fn commit_graph(&self) -> Option<&commit_graph::CommitGraph> {
+        self.commit_graph
+            .get_or_init(|| {
+                let (primary, _) = self.odb.directory();
+                let mut object_dirs = vec![primary.to_owned()];
+                object_dirs.extend(self.odb.alternates());
+                commit_graph::prepare_commit_graph(
+                    self.repository,
+                    self.environment,
+                    self.refs,
+                    self.odb.notices(),
+                    &object_dirs,
+                )
+                .ok()
+                .flatten()
+            })
+            .as_ref()
+    }
+
+    /// Upstream `lookup_commit_in_graph`: `oid` when the commit graph names it and paranoia
+    /// does not find its object missing.
+    fn lookup_commit_in_graph(&self, oid: &Oid) -> Result<Option<Oid>> {
+        let Some(graph) = self.commit_graph() else { return Ok(None) };
+        let Some(pos) = graph.find_position(oid) else { return Ok(None) };
+        if self.environment.flag(commit_graph::GIT_COMMIT_GRAPH_PARANOIA, false)?
+            && !self.odb.exists(oid).map_err(Error::from)?
+        {
+            return Ok(None);
+        }
+        match graph.fill_commit(*oid, pos) {
+            Ok(_) => Ok(Some(*oid)),
+            Err(commit_graph::FillFailure::ExtraEdgesOutOfBounds) => {
+                self.odb.notices().error("commit-graph extra-edges pointer out of bounds");
+                Ok(None)
+            }
+            Err(failure) => Err(failure.into_error()),
+        }
+    }
+
     fn deref_commit(&mut self, oid: &Oid, mark_tags: bool) -> Result<Option<Oid>> {
+        if let Some(commit) = self.lookup_commit_in_graph(oid)? {
+            if mark_tags && !self.odb.exists(oid).map_err(Error::from)? {
+                return Err(die_in_commit_graph_only(oid));
+            }
+            return Ok(Some(commit));
+        }
         let mut current = *oid;
         let mut expected: Option<ObjectKind> = None;
         for _ in 0..100 {
