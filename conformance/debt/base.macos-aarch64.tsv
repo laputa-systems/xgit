@@ -56,7 +56,6 @@ t5326-multi-pack-bitmaps	123,297,353-354
 t5330-no-lazy-fetch-with-commit-graph	4
 t5334-incremental-multi-pack-index	9-10,23
 t5409-colorize-remote-messages	12-15
-t5503-tagfollow	3,6,9,11
 t5510-fetch	41,236
 t5516-fetch-push	125
 t5531-deep-submodule-push	28
