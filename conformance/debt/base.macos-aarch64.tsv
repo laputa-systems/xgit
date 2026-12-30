@@ -66,7 +66,6 @@ t7012-skip-worktree-writing	11
 t7201-co	11-12
 t7400-submodule-basic	69
 t7402-submodule-rebase	6
-t7427-submodule-object-storage-format	5-6
 t7504-commit-msg-hook	30
 t7505-prepare-commit-msg-hook	16
 t7705-repack-incremental-midx	1
