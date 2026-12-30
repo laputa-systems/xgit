@@ -281,6 +281,7 @@ pub fn advertisement<R: Read>(tunnel: &mut R, repository_hash: HashKind) -> Resu
         }
         ProtocolVersion::V0 => {}
     }
+    crate::trace2::data_integer("transfer", None, "negotiated-version", i64::from(version.number()));
     let mut hash = repository_hash;
     let mut reader_hash = HashKind::Sha1;
     reader.hash = reader_hash;
@@ -366,6 +367,9 @@ pub fn advertisement<R: Read>(tunnel: &mut R, repository_hash: HashKind) -> Resu
     }
     let _ = shallow;
     let _ = hash;
+    if let Some(sid) = feature_value(&capabilities, b"session-id") {
+        crate::trace2::data("transfer", None, "server-sid", sid);
+    }
     Ok(Advertised { refs, extra_have, capabilities })
 }
 
