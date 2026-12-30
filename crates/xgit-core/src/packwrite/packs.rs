@@ -187,29 +187,50 @@ impl Packs {
     }
 }
 
-fn load_directory(directory: &Path, local: bool, hash: HashKind, list: &mut Vec<PackInfo>) -> Result<()> {
+fn sorted_pack_paths(directory: &Path) -> Result<Vec<PathBuf>> {
     let pack_dir = directory.join("pack");
     let entries = match fs::read_dir(&pack_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(Error::io("unable to read", &pack_dir, &error)),
     };
-    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut paths = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| Error::io("unable to read", &pack_dir, &error))?;
-        let name = entry.file_name();
-        let bytes = name.as_bytes();
-        if !bytes.ends_with(b".pack") {
+        let path = entry.path();
+        if !entry.file_name().as_bytes().ends_with(b".pack") {
             continue;
         }
-        let idx = entry.path().with_extension("idx");
-        if idx.is_file() {
-            names.push(bytes.to_vec());
+        if path.with_extension("idx").is_file() {
+            paths.push(path);
         }
     }
-    names.sort();
-    for name in names {
-        let path = pack_dir.join(std::ffi::OsStr::from_bytes(&name));
+    paths.sort();
+    Ok(paths)
+}
+
+pub(crate) fn kept_pack_indices(odb: &Odb, flags: u32) -> Result<Vec<PackIndex>> {
+    if flags & crate::revwalk::KEPT_PACK_ON_DISK == 0 {
+        return Ok(Vec::new());
+    }
+    let hash = odb.hash();
+    let mut directories = vec![odb.directory().0.to_path_buf()];
+    directories.extend(odb.alternates());
+    let mut indices = Vec::new();
+    for directory in &directories {
+        for path in sorted_pack_paths(directory)? {
+            if path.with_extension("keep").is_file() {
+                indices.push(PackIndex::open(&path.with_extension("idx"), hash)?);
+            }
+        }
+    }
+    Ok(indices)
+}
+
+fn load_directory(directory: &Path, local: bool, hash: HashKind, list: &mut Vec<PackInfo>) -> Result<()> {
+    for path in sorted_pack_paths(directory)? {
+        let Some(name) = path.file_name() else { continue };
+        let name = name.as_bytes().to_vec();
         let index = PackIndex::open(&path.with_extension("idx"), hash)?;
         let offset_order = index.by_offset()?.to_vec();
         let mtime = fs::metadata(&path)

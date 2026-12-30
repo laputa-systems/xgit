@@ -31,6 +31,7 @@ use crate::repository::Repository;
 use crate::{Error, Result};
 
 use entry::EntrySet;
+pub(crate) use packs::kept_pack_indices;
 use packs::Packs;
 use reuse::ReusePlan;
 
