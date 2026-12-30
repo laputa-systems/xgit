@@ -48,7 +48,7 @@ pub(crate) fn local_upload_program(program: &[u8], url: &[u8]) -> Result<Vec<u8>
         b"git-upload-pack" => Some(b" upload-pack"),
         _ => return Ok(program.to_vec()),
     };
-    let exe = std::env::current_exe()
+    let exe = crate::run_command::git_executable()
         .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
     let mut command = b"exec ".to_vec();
     crate::quote::shell_if_needed(exe.as_os_str().as_encoded_bytes(), &mut command);

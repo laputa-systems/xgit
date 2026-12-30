@@ -321,7 +321,7 @@ pub(super) fn spawn_git_streams(
         shell: false,
         arguments: &words,
     });
-    let exe = std::env::current_exe().map_err(|error| Error::fatal(format!("cannot locate git: {error}")))?;
+    let exe = crate::run_command::git_executable().map_err(|error| Error::fatal(format!("cannot locate git: {error}")))?;
     let mut command = environment.command(&exe);
     command.args(&words);
     command.current_dir(directory);
@@ -391,7 +391,7 @@ pub(super) fn spawn_git_child(
         shell: false,
         arguments: &words,
     });
-    let exe = std::env::current_exe().map_err(|error| Error::fatal(format!("cannot locate git: {error}")))?;
+    let exe = crate::run_command::git_executable().map_err(|error| Error::fatal(format!("cannot locate git: {error}")))?;
     let mut command = environment.command(&exe);
     command.args(&words);
     command.current_dir(directory);

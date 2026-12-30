@@ -57,7 +57,7 @@ impl std::fmt::Debug for RemoteHelper {
 }
 
 pub(crate) fn git_program(environment: &mut Environment) -> OsString {
-    let exe = std::env::current_exe().ok();
+    let exe = crate::run_command::git_executable().ok();
     let sibling = exe.as_ref().and_then(|exe| exe.parent()).filter(|directory| directory.join("git").is_file());
     let Some(directory) = sibling else {
         return exe.map_or_else(|| OsString::from("git"), |exe| exe.into_os_string());

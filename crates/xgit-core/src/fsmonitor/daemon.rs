@@ -440,7 +440,8 @@ pub fn start(
     if watching(repository) {
         return Err(already_running(repository));
     }
-    let exe = std::env::current_exe().map_err(|error| Error::failed(format!("cannot locate current executable: {error}")))?;
+    let exe = crate::run_command::git_executable()
+        .map_err(|error| Error::failed(format!("cannot locate current executable: {error}")))?;
     let arguments: Vec<OsString> = vec![
         OsString::from("fsmonitor--daemon"),
         OsString::from("run"),

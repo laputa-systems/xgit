@@ -1,5 +1,6 @@
 use super::*;
 use crate::odb::tests::Scratch;
+use std::os::unix::fs::symlink;
 
 fn environment() -> Environment {
     let mut environment = Environment::default();
@@ -105,6 +106,33 @@ fn only_the_child_sees_changes_of_its_environment() {
     let mut child = process.start(&Notices::default()).unwrap();
     assert_eq!(child.exchange(b"").output, b"yes-\n");
     assert!(environment.get("XGIT_ADDED").is_none() && environment.get("XGIT_REMOVED").is_some());
+}
+
+#[test]
+fn reexecution_resolves_dashed_symlinks_to_the_multicall_binary() {
+    let scratch = Scratch::new("run-command-git");
+    let bin = scratch.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("git"), "").unwrap();
+    symlink("git", bin.join("git-receive-pack")).unwrap();
+    assert_eq!(git_binary(bin.join("git-receive-pack")), bin.join("git"));
+
+    let libexec = scratch.path().join("libexec/git-core");
+    fs::create_dir_all(&libexec).unwrap();
+    fs::write(libexec.join("git-receive-pack"), "").unwrap();
+    assert_eq!(git_binary(libexec.join("git-receive-pack")), bin.join("git"));
+
+    let elsewhere = scratch.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("git"), "").unwrap();
+    fs::write(elsewhere.join("git-receive-pack"), "").unwrap();
+    assert_eq!(git_binary(elsewhere.join("git-receive-pack")), elsewhere.join("git"));
+
+    let solo = scratch.path().join("solo");
+    fs::create_dir_all(&solo).unwrap();
+    let alone = solo.join("xgit");
+    fs::write(&alone, "").unwrap();
+    assert_eq!(git_binary(alone.clone()), alone);
 }
 
 #[test]
