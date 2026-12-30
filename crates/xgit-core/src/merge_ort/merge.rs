@@ -23,7 +23,8 @@ use crate::xmerge::{self, Favor as XFavor};
 use crate::{Error, Result};
 
 use super::{
-    DirectoryRenames, Favor, Message, MergeOutput, Settings, ConflictFile, empty_tree,
+    DirectoryRenames, Favor, Message, MessageKind, MergeOutput, Settings, ConflictFile,
+    empty_tree,
 };
 
 const S_IFMT: u16 = 0o170_000;
@@ -325,15 +326,11 @@ impl<'a> MergeState<'a> {
         }
     }
 
-    fn path_msg(&mut self, kind: &'static str, paths: &[&[u8]], text: Vec<u8>) {
-        self.push_path_msg(false, kind, paths, text);
+    fn path_msg(&mut self, kind: MessageKind, paths: &[&[u8]], text: Vec<u8>) {
+        self.push_path_msg(kind, paths, text);
     }
 
-    fn path_msg_error(&mut self, kind: &'static str, paths: &[&[u8]], text: Vec<u8>) {
-        self.push_path_msg(true, kind, paths, text);
-    }
-
-    fn push_path_msg(&mut self, error: bool, kind: &'static str, paths: &[&[u8]], mut text: Vec<u8>) {
+    fn push_path_msg(&mut self, kind: MessageKind, paths: &[&[u8]], mut text: Vec<u8>) {
         if self.call_depth > 0 && self.settings.verbosity < 5 {
             return;
         }
@@ -348,7 +345,7 @@ impl<'a> MergeState<'a> {
         for path in paths {
             all_paths.push(path.to_vec());
         }
-        let message = Message { paths: all_paths, kind, text, error };
+        let message = Message { paths: all_paths, kind, text };
         self.conflicts.entry(primary.to_vec()).or_default().push(message);
     }
 
@@ -649,7 +646,7 @@ impl<'a> MergeState<'a> {
                 &source_dir as _,
                 &" to; it was renamed to multiple other directories, with no destination getting a majority of the files." as _,
             ]);
-            self.path_msg("CONFLICT (directory rename split)", &[&source_dir], text);
+            self.path_msg(MessageKind::DirectoryRenameSplit, &[&source_dir], text);
             clean = false;
         }
         self.dir_renames[side] = renames;
@@ -724,7 +721,7 @@ impl<'a> MergeState<'a> {
             for file in &sources {
                 paths.push(file.as_slice());
             }
-            self.path_msg("CONFLICT (file in way of directory rename)", &paths, text);
+            self.path_msg(MessageKind::DirectoryRenameFileInWay, &paths, text);
             clean = false;
         } else if multiple {
             let collision_paths = join_files(&sources);
@@ -738,7 +735,7 @@ impl<'a> MergeState<'a> {
             for file in &sources {
                 paths.push(file.as_slice());
             }
-            self.path_msg("CONFLICT(directory rename collision)", &paths, text);
+            self.path_msg(MessageKind::DirectoryRenameCollision, &paths, text);
             clean = false;
         }
         if clean { Some(new_path) } else { None }
@@ -776,7 +773,7 @@ impl<'a> MergeState<'a> {
                 &" itself was renamed." as _,
             ]);
             self.path_msg(
-                "Directory rename skipped since directory was renamed on both sides",
+                MessageKind::DirectoryRenameSkipped,
                 &[&rename_info.0, path, &new_dir],
                 text,
             );
@@ -905,7 +902,7 @@ impl<'a> MergeState<'a> {
                 ])
             };
             self.path_msg(
-                "Path updated due to directory rename",
+                MessageKind::PathUpdatedDueToDirectoryRename,
                 &[&new_path, &old_path],
                 text,
             );
@@ -939,7 +936,7 @@ impl<'a> MergeState<'a> {
                 ])
             };
             self.path_msg(
-                "CONFLICT (directory rename suggested)",
+                MessageKind::DirectoryRenameSuggested,
                 &[&new_path, &old_path],
                 text,
             );
@@ -1185,7 +1182,7 @@ impl<'a> MergeState<'a> {
                 &name2 as _,
                 &")" as _,
             ]);
-            self.path_msg("CONFLICT (binary)", &[path], text);
+            self.path_msg(MessageKind::BinaryConflict, &[path], text);
         }
         Ok((status, data))
     }
@@ -1222,8 +1219,8 @@ impl<'a> MergeState<'a> {
                     &"error: failed to execute internal merge for " as _,
                     &path as _,
                 ]);
-                self.path_msg_error(
-                    "ERROR (three-way content merge failed)",
+                self.path_msg(
+                    MessageKind::ErrorThreeWayContentMergeFailed,
                     &[&pathnames[0], &pathnames[1], &pathnames[2]],
                     text,
                 );
@@ -1239,7 +1236,7 @@ impl<'a> MergeState<'a> {
                 clean = false;
             }
             let text = message([&"Auto-merging " as _, &path as _]);
-            self.path_msg("Auto-merging", &[path], text);
+            self.path_msg(MessageKind::AutoMerging, &[path], text);
         } else if is_gitlink(a.mode) {
             clean = false;
             result.oid = if self.call_depth > 0 { o.oid } else { a.oid };
@@ -1365,7 +1362,7 @@ impl<'a> MergeState<'a> {
                     &"." as _,
                 ]);
                 self.path_msg(
-                    "CONFLICT (rename/rename)",
+                    MessageKind::RenameRename,
                     &[&pathnames[0], &pathnames[1], &pathnames[2]],
                     text,
                 );
@@ -1437,7 +1434,7 @@ impl<'a> MergeState<'a> {
                         &" has content conflicts AND collides with another path; this may result in nested conflict markers." as _,
                     ]);
                     self.path_msg(
-                        "CONFLICT (rename involved in collision)",
+                        MessageKind::RenameCollides,
                         &[&newpath, &oldpath],
                         text,
                     );
@@ -1456,7 +1453,7 @@ impl<'a> MergeState<'a> {
                     &"." as _,
                 ]);
                 self.path_msg(
-                    "CONFLICT (rename/delete)",
+                    MessageKind::RenameDelete,
                     &[&newpath, &oldpath],
                     text,
                 );
@@ -1481,7 +1478,7 @@ impl<'a> MergeState<'a> {
                         &"." as _,
                     ]);
                     self.path_msg(
-                        "CONFLICT (rename/delete)",
+                        MessageKind::RenameDelete,
                         &[&newpath, &oldpath],
                         text,
                     );
@@ -1673,7 +1670,7 @@ impl<'a> MergeState<'a> {
                 &" instead." as _,
             ]);
             self.path_msg(
-                "CONFLICT (file/directory)",
+                MessageKind::FileDirectory,
                 &[&new_path, &old_path],
                 text,
             );
@@ -1754,7 +1751,7 @@ impl<'a> MergeState<'a> {
                 if let Some(b) = &b_path {
                     msg_paths.push(b.as_slice());
                 }
-                self.path_msg("CONFLICT (distinct modes)", &msg_paths, text);
+                self.path_msg(MessageKind::DistinctModes, &msg_paths, text);
                 ci.merged.clean = false;
                 let mut new_ci = ci.clone();
                 new_ci.merged.result.mode = ci.stages[2].mode;
@@ -1826,7 +1823,7 @@ impl<'a> MergeState<'a> {
                     &"): Merge conflict in " as _,
                     &path as _,
                 ]);
-                self.path_msg("CONFLICT (contents)", &[&path], text);
+                self.path_msg(MessageKind::ContentConflict, &[&path], text);
             }
         } else if ci.filemask == 3 || ci.filemask == 5 {
             let side = if ci.filemask == 5 { 2 } else { 1 };
@@ -1849,7 +1846,7 @@ impl<'a> MergeState<'a> {
                     &path as _,
                     &" left in tree." as _,
                 ]);
-                self.path_msg("CONFLICT (modify/delete)", &[&path], text);
+                self.path_msg(MessageKind::ModifyDelete, &[&path], text);
             }
         } else if ci.filemask == 2 || ci.filemask == 4 {
             let side = if ci.filemask == 4 { 2 } else { 1 };

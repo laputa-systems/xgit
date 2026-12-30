@@ -82,13 +82,7 @@ fn match_filter(filter: u32, pair: &FilePair) -> bool {
 /// Upstream `diffcore_apply_filter`.
 pub fn apply_filter(options: &Options, pairs: &mut Vec<FilePair>) {
     let Some(filter) = options.filter else { return };
-    let mut bits = filter.include;
-    if filter.exclude != 0 {
-        if bits == 0 {
-            bits = !filter_bit(b'*');
-        }
-        bits &= !filter.exclude;
-    }
+    let bits = filter.bits();
     if bits == 0 {
         return;
     }
