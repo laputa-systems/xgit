@@ -1002,7 +1002,9 @@ fn read_populate_todo(session: &mut Session<'_, '_>) -> SResult<TodoList> {
     }
     list.total_nr = list.done_nr + list.count_commands();
     let data = format!("{}\n", list.total_nr);
-    rebase_state::write_state(session.repository, "end", data.as_bytes()).map_err(Failure::Fatal)?;
+    let total_file = if rebase_state::is_apply_backend(session.repository) { "last" } else { "end" };
+    rebase_state::write_state(session.repository, total_file, data.as_bytes())
+        .map_err(Failure::Fatal)?;
     Ok(list)
 }
 
@@ -1188,7 +1190,7 @@ pub fn pick_commits(
         session.refs,
         b"REBASE_HEAD",
     );
-    let apply_mode = rebase_state::state_path(session.repository, "apply-backend").exists();
+    let apply_mode = rebase_state::is_apply_backend(session.repository);
     let mut reschedule = false;
     while list.current < list.items.len() {
         let item = list.items[list.current].clone();
@@ -1197,8 +1199,9 @@ pub fn pick_commits(
         save_todo_rebase(session, list, reschedule)?;
         if item.command != TodoCommand::Comment {
             list.done_nr += 1;
-            let msgnum = format!("{}\n", list.done_nr);
-            rebase_state::write_state(session.repository, "msgnum", msgnum.as_bytes())
+            let count = format!("{}\n", list.done_nr);
+            let count_file = if apply_mode { "next" } else { "msgnum" };
+            rebase_state::write_state(session.repository, count_file, count.as_bytes())
                 .map_err(Failure::Fatal)?;
             if !session.options.quiet && !apply_mode {
                 let mut text = format!("Rebasing ({}/{})", list.done_nr, list.total_nr).into_bytes();
@@ -1425,8 +1428,7 @@ pub fn commit_staged_changes(
     ctx: &mut ReplayCtx,
     todo_list: &TodoList,
 ) -> SResult<i32> {
-    let apply_mode =
-        rebase_state::state_path(session.repository, "apply-backend").exists();
+    let apply_mode = rebase_state::is_apply_backend(session.repository);
     let mut flags = ALLOW_EMPTY | EDIT_MSG;
     if apply_mode {
         // `git am --resolved` commits the saved message without opening an editor,
