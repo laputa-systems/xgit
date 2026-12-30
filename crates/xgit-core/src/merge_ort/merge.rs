@@ -137,6 +137,7 @@ struct MergeState<'a> {
     base_tree: BTreeMap<Vec<u8>, FlatEntry>,
     side_trees: [BTreeMap<Vec<u8>, FlatEntry>; 2],
     dirs_removed: [BTreeMap<Vec<u8>, u8>; 2],
+    relevant_sources: [BTreeMap<Vec<u8>, u8>; 2],
     dir_rename_count: [DirRenameMap; 2],
     dir_renames: [DirRenames; 2],
     pairs: [Vec<FilePair>; 2],
@@ -469,6 +470,7 @@ impl<'a> MergeState<'a> {
             base_tree: BTreeMap::new(),
             side_trees: [BTreeMap::new(), BTreeMap::new()],
             dirs_removed: [BTreeMap::new(), BTreeMap::new()],
+            relevant_sources: [BTreeMap::new(), BTreeMap::new()],
             dir_rename_count: [BTreeMap::new(), BTreeMap::new()],
             dir_renames: [BTreeMap::new(), BTreeMap::new()],
             pairs: [Vec::new(), Vec::new()],
@@ -769,7 +771,7 @@ impl<'a> MergeState<'a> {
         for path in all {
             self.collect_path(&path)?;
         }
-        self.compute_dirs_removed();
+        self.collect_rename_info();
         Ok(())
     }
 
@@ -866,114 +868,169 @@ impl<'a> MergeState<'a> {
         Ok(())
     }
 
-    fn compute_dirs_removed(&mut self) {
-        for side in 0..2 {
-            let mut removed: BTreeMap<Vec<u8>, u8> = BTreeMap::new();
-            for (path, entry) in &self.base_tree {
+    /// Upstream `collect_rename_info`: which deleted paths each side's rename detection
+    /// wants and why, and which directories were removed on each side and how relevant
+    /// directory rename detection is for them.
+    fn collect_rename_info(&mut self) {
+        let mut all: BTreeSet<Vec<u8>> = BTreeSet::new();
+        all.extend(self.base_tree.keys().cloned());
+        all.extend(self.side_trees[0].keys().cloned());
+        all.extend(self.side_trees[1].keys().cloned());
+        let mut entries = Vec::with_capacity(all.len());
+        for path in all {
+            let base = self.base_tree.get(&path).copied();
+            let side0 = self.side_trees[0].get(&path).copied();
+            let side1 = self.side_trees[1].get(&path).copied();
+            let mut mask = 0u8;
+            let mut dirmask = 0u8;
+            if let Some(entry) = base {
+                mask |= 1;
                 if is_dir(entry.mode) {
-                    let present = self.side_trees[side]
-                        .get(path)
-                        .is_some_and(|other| is_dir(other.mode));
-                    if !present {
-                        removed.insert(path.clone(), NOT_RELEVANT);
-                    }
+                    dirmask |= 1;
                 }
             }
-            for (path, entry) in &self.side_trees[1 - side] {
+            if let Some(entry) = side0 {
+                mask |= 2;
                 if is_dir(entry.mode) {
-                    continue;
-                }
-                let base_has_file =
-                    self.base_tree.get(path).is_some_and(|base| !is_dir(base.mode));
-                if base_has_file {
-                    continue;
-                }
-                let dir = parent_dir(path);
-                if let Some(slot) = removed.get_mut(&dir) {
-                    *slot = RELEVANT_FOR_SELF;
+                    dirmask |= 2;
                 }
             }
-            let self_dirs: Vec<Vec<u8>> = removed
-                .iter()
-                .filter(|(_, value)| **value == RELEVANT_FOR_SELF)
-                .map(|(key, _)| key.clone())
-                .collect();
-            if !self_dirs.is_empty() {
-                for (dir, value) in removed.iter_mut() {
-                    if *value != NOT_RELEVANT {
-                        continue;
-                    }
-                    let mut current = dir.clone();
-                    let mut found = false;
-                    while let Some(at) = current.iter().rposition(|&byte| byte == b'/') {
-                        current.truncate(at);
-                        if self_dirs.iter().any(|candidate| candidate == &current) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if found {
-                        *value = RELEVANT_FOR_ANCESTOR;
-                    }
+            if let Some(entry) = side1 {
+                mask |= 4;
+                if is_dir(entry.mode) {
+                    dirmask |= 4;
                 }
             }
-            self.dirs_removed[side] = removed;
-        }
-    }
-}
-
-impl<'a> MergeState<'a> {
-    fn relevant_sources(&self, side: usize) -> BTreeSet<Vec<u8>> {
-        let mut relevant = BTreeSet::new();
-        let entry_at = |map: &BTreeMap<Vec<u8>, FlatEntry>, path: &[u8]| -> Option<(u16, Oid)> {
-            map.get(path).map(|entry| (entry.mode, entry.oid))
-        };
-        for (path, base) in &self.base_tree {
-            if is_dir(base.mode) {
-                continue;
-            }
-            if self.side_trees[side].get(path).is_some_and(|entry| !is_dir(entry.mode)) {
-                continue;
-            }
-            let base_spec = Some((base.mode, base.oid));
-            let side0 = entry_at(&self.side_trees[0], path);
-            let side1 = entry_at(&self.side_trees[1], path);
-            let side0_matches_base = side0.is_some() && side0 == base_spec;
-            let side1_matches_base = side1.is_some() && side1 == base_spec;
-            let sides_match = side0.is_some() && side0 == side1;
-            let match_mask = if side0_matches_base {
-                if side1_matches_base { 7 } else { 3 }
-            } else if side1_matches_base {
+            let mbase_null = mask & 1 == 0;
+            let side0_null = mask & 2 == 0;
+            let side1_null = mask & 4 == 0;
+            let side0_matches_mbase = !side0_null && !mbase_null && side0 == base;
+            let side1_matches_mbase = !side1_null && !mbase_null && side1 == base;
+            let sides_match = !side0_null && !side1_null && side0 == side1;
+            let match_mask = if side0_matches_mbase {
+                if side1_matches_mbase { 7 } else { 3 }
+            } else if side1_matches_mbase {
                 5
             } else if sides_match {
                 6
             } else {
                 0
             };
-            let mut filemask = 1u8;
-            if self.side_trees[0].get(path).is_some_and(|entry| !is_dir(entry.mode)) {
-                filemask |= 2;
+            let filemask = mask & !dirmask;
+            entries.push(CollectEntry { path, dirmask, filemask, match_mask });
+        }
+        let mut children: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            children.entry(parent_dir(&entry.path)).or_default().push(index);
+        }
+        let mut dirs_removed = [BTreeMap::new(), BTreeMap::new()];
+        let mut relevant_sources = [BTreeMap::new(), BTreeMap::new()];
+        walk_rename_level(
+            &entries,
+            &children,
+            b"",
+            0,
+            &mut dirs_removed,
+            &mut relevant_sources,
+        );
+        self.dirs_removed = dirs_removed;
+        self.relevant_sources = relevant_sources;
+    }
+}
+
+struct CollectEntry {
+    path: Vec<u8>,
+    dirmask: u8,
+    filemask: u8,
+    match_mask: u8,
+}
+
+/// Mirrors upstream `collect_rename_info` while walking the merged trees: tracks the
+/// directory rename mask of the subtree being visited, records removed directories and
+/// collects the deleted paths rename detection must consider, with the reason.
+fn walk_rename_level(
+    entries: &[CollectEntry],
+    children: &BTreeMap<Vec<u8>, Vec<usize>>,
+    dir_path: &[u8],
+    incoming_mask: u8,
+    dirs_removed: &mut [BTreeMap<Vec<u8>, u8>; 2],
+    relevant_sources: &mut [BTreeMap<Vec<u8>, u8>; 2],
+) {
+    let Some(list) = children.get(dir_path) else { return };
+    for &entry_index in list {
+        let entry = &entries[entry_index];
+        let dirmask = entry.dirmask;
+        let filemask = entry.filemask;
+        let match_mask = entry.match_mask;
+        let full_path = entry.path.clone();
+        let mut current_mask = incoming_mask;
+        if current_mask != 7 && (dirmask == 3 || dirmask == 5) {
+            current_mask = dirmask & !1;
+        }
+        if dirmask == 1 || dirmask == 3 || dirmask == 5 {
+            let sides = (7 - dirmask) / 2;
+            let relevance = if current_mask == 7 {
+                RELEVANT_FOR_ANCESTOR
+            } else {
+                NOT_RELEVANT
+            };
+            if sides & 1 != 0 {
+                dirs_removed[0].insert(full_path.clone(), relevance);
             }
-            if self.side_trees[1].get(path).is_some_and(|entry| !is_dir(entry.mode)) {
-                filemask |= 4;
-            }
-            let content_relevant = match_mask & filemask == 0;
-            let mut ancestor = parent_dir(path);
-            let mut location_relevant = false;
-            while !ancestor.is_empty() {
-                if self.dirs_removed[side].get(&ancestor) == Some(&RELEVANT_FOR_SELF) {
-                    location_relevant = true;
-                    break;
-                }
-                ancestor = parent_dir(&ancestor);
-            }
-            if content_relevant || location_relevant {
-                relevant.insert(path.clone());
+            if sides & 2 != 0 {
+                dirs_removed[1].insert(full_path.clone(), relevance);
             }
         }
-        relevant
+        if current_mask == 7 && (filemask == 2 || filemask == 4) {
+            let side = if filemask == 2 { 1 } else { 0 };
+            dirs_removed[side].insert(dir_path.to_vec(), RELEVANT_FOR_SELF);
+        }
+        if filemask != 0 && filemask != 7 {
+            for side in 0..2 {
+                let side_mask = 1u8 << (side + 1);
+                if filemask & 1 != 0 && filemask & side_mask == 0 {
+                    let content_relevant = match_mask & filemask == 0;
+                    let location_relevant = current_mask == 7;
+                    if content_relevant || location_relevant {
+                        let value = if content_relevant {
+                            diffcore::RELEVANT_CONTENT
+                        } else {
+                            diffcore::RELEVANT_LOCATION
+                        };
+                        relevant_sources[side].insert(full_path.clone(), value);
+                    }
+                }
+            }
+        }
+        if dirmask != 0 {
+            let child_mask = if current_mask == 0 || current_mask == 7 {
+                current_mask
+            } else {
+                let mut trigger = false;
+                if let Some(grandchildren) = children.get(full_path.as_slice()) {
+                    for &child_index in grandchildren {
+                        let child = &entries[child_index];
+                        if child.filemask != 0 && child.filemask == current_mask {
+                            trigger = true;
+                            break;
+                        }
+                    }
+                }
+                if trigger { 7 } else { current_mask }
+            };
+            walk_rename_level(
+                entries,
+                children,
+                &full_path,
+                child_mask,
+                dirs_removed,
+                relevant_sources,
+            );
+        }
     }
+}
 
+impl<'a> MergeState<'a> {
     fn detect_regular_renames(&mut self, side: usize) -> Result<()> {
         let mut options = DiffOptions {
             recursive: true,
@@ -992,8 +1049,7 @@ impl<'a> MergeState<'a> {
             output_format: diff::DIFF_FORMAT_NO_OUTPUT,
             ..DiffOptions::default()
         };
-        let relevant = self.relevant_sources(side);
-        if relevant.is_empty() {
+        if self.relevant_sources[side].is_empty() {
             options.detect_rename = 0;
             let mut pairs = Vec::new();
             diff::diff_trees(
@@ -1022,27 +1078,30 @@ impl<'a> MergeState<'a> {
             &mut options,
             DEFAULT_MAX_TREE_DEPTH,
         )?;
-        diffcore::standard(&mut options, &mut pairs, self.odb)?;
+        let mut relevant = std::mem::take(&mut self.relevant_sources[side]);
+        let mut dirs_removed = std::mem::take(&mut self.dirs_removed[side]);
+        let mut counts = std::mem::take(&mut self.dir_rename_count[side]);
+        counts.clear();
+        let result = diffcore::standard_with(
+            &mut options,
+            &mut pairs,
+            self.odb,
+            Some(&mut diffcore::RenameContext {
+                relevant_sources: &mut relevant,
+                dirs_removed: &mut dirs_removed,
+                dir_rename_count: &mut counts,
+            }),
+        );
+        self.relevant_sources[side] = relevant;
+        self.dirs_removed[side] = dirs_removed;
+        self.dir_rename_count[side] = counts;
+        result?;
         self.pairs[side] = pairs
             .into_iter()
             .filter(|pair| {
                 pair.status == diff::STATUS_ADDED || pair.status == diff::STATUS_RENAMED
             })
             .collect();
-        let dirs_removed = &self.dirs_removed[side];
-        let mut counts: DirRenameMap = BTreeMap::new();
-        for pair in &self.pairs[side] {
-            if pair.status == diff::STATUS_RENAMED && pair.one.path != pair.two.path {
-                merge_dir_rename::update_dir_rename_counts(
-                    dirs_removed,
-                    &pair.one.path,
-                    &pair.two.path,
-                    &mut counts,
-                );
-            }
-        }
-        counts.retain(|dir, _| dirs_removed.get(dir).copied().unwrap_or(NOT_RELEVANT) != NOT_RELEVANT);
-        self.dir_rename_count[side] = counts;
         Ok(())
     }
 
@@ -2394,6 +2453,47 @@ impl<'a> MergeState<'a> {
 }
 
 impl<'a> MergeState<'a> {
+    /// Fetches every missing blob a content merge will read, in one request. Upstream
+    /// `prefetch_for_content_merges`.
+    fn prefetch_for_content_merges(&self, keys: &[Vec<u8>]) -> Result<()> {
+        if !self.odb.has_promisor_remote() {
+            return Ok(());
+        }
+        let mut to_fetch = Vec::new();
+        for path in keys.iter().rev() {
+            let Some(ci) = self.paths.get(path) else { continue };
+            if ci.merged.clean
+                || ci.match_mask != 0
+                || ci.filemask < 6
+                || !is_reg(ci.stages[1].mode)
+                || !is_reg(ci.stages[2].mode)
+                || ci.stages[1].oid == ci.stages[2].oid
+            {
+                continue;
+            }
+            if ci.filemask == 7
+                && is_reg(ci.stages[0].mode)
+                && (ci.stages[0].oid == ci.stages[1].oid || ci.stages[0].oid == ci.stages[2].oid)
+            {
+                continue;
+            }
+            for index in 0..3 {
+                let side_mask = 1u8 << index;
+                let version = &ci.stages[index];
+                if ci.filemask & side_mask == 0 || !is_reg(version.mode) {
+                    continue;
+                }
+                if !matches!(self.odb.info_without_lazy_fetch(&version.oid), Ok(Some(_))) {
+                    to_fetch.push(version.oid);
+                }
+            }
+        }
+        if !to_fetch.is_empty() {
+            self.odb.fetch_promised(&to_fetch)?;
+        }
+        Ok(())
+    }
+
     fn process_entries(&mut self) -> Result<Option<Oid>> {
         if self.paths.is_empty() {
             return Ok(Some(empty_tree(self.odb)?));
@@ -2404,6 +2504,7 @@ impl<'a> MergeState<'a> {
         if self.settings.renormalize {
             self.initialize_attr_index()?;
         }
+        self.prefetch_for_content_merges(&keys)?;
         let mut meta = DirMetadata::default();
         for path in keys.into_iter().rev() {
             let Some(info) = self.paths.get(&path) else { continue };
@@ -2475,7 +2576,7 @@ impl<'a> Runner<'a> {
             let after = state.paths.len();
             if before > 0
                 && after / before >= 3
-                && (!state.relevant_sources(0).is_empty() || !state.relevant_sources(1).is_empty())
+                && (!state.relevant_sources[0].is_empty() || !state.relevant_sources[1].is_empty())
             {
                 let reset = crate::trace2::Region::new("merge", "reset_maps", repo_id);
                 crate::trace2::region_enter(&reset);
