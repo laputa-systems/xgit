@@ -139,7 +139,7 @@ pub fn create(request: &Request<'_>, environment: &Environment, notices: &Notice
             // Nothing may be refused as unsupported once the repository has moved.
             check_defaults(&Config::load(environment, None)?)?;
             Template::open(request.template, environment, &Notices::default())?;
-            separate(environment, &link, &target)?;
+            separate(environment, request.directory, work_tree.as_deref(), &link, &target)?;
             target
         }
         None => resolve(environment, &link)?,
@@ -217,27 +217,48 @@ fn sharing_value(sharing: Sharing) -> String {
 }
 
 /// Moves the repository at `link`, if there is one, to `target` and leaves a file that names it.
-fn separate(environment: &Environment, link: &Path, target: &Path) -> Result<()> {
+fn separate(
+    environment: &Environment,
+    directory: &Path,
+    work_tree: Option<&Path>,
+    link: &Path,
+    target: &Path,
+) -> Result<()> {
     if let Ok(metadata) = fs::metadata(link) {
         if !metadata.is_file() && !metadata.is_dir() {
             return Err(Error::fatal(format!("unable to handle file type {}", metadata.permissions().mode())));
         }
         let source = resolve(environment, link)?;
         let common = common_dir(environment, &source)?;
-        let worktrees = fs::read_dir(common.join("worktrees"));
-        if worktrees.is_ok_and(|mut entries| entries.next().is_some()) {
-            return Err(Error::unsupported("--separate-git-dir for a repository with linked worktrees"));
-        }
         let layout = Config::from_file(environment, &common.join("config"), Scope::Local)?;
         check_defaults(&layout)?;
-        if let Verdict::Unsupported { reason, .. } = Format::read(&layout)? {
-            return Err(reason);
-        }
+        let format = match Format::read(&layout)? {
+            Verdict::Supported(format) => format,
+            Verdict::Unversioned | Verdict::Rejected(_) => Format::UNVERSIONED,
+            Verdict::Unsupported { reason, .. } => return Err(reason),
+        };
         fs::rename(&source, target).map_err(|error| {
             let end = format!(": {}", errno_text(&error));
             let parts = [&"unable to move " as _, &source.as_path() as _, &" to " as _, &target as _, &end as _];
             Error::Fatal(message(parts))
         })?;
+        // Relative worktree links resolve through the old location, which must not be a gitfile yet.
+        let common_dir = common_dir(environment, target)?;
+        let setup = SetupPaths {
+            directory: directory.to_owned(),
+            git_dir: target.to_owned(),
+            common_dir: common_dir.clone(),
+        };
+        let repository = Repository {
+            git_dir: target.to_owned(),
+            common_dir,
+            work_tree: work_tree.map(Path::to_owned),
+            worktree_config_is_bogus: false,
+            format,
+            config: layout,
+            setup,
+        };
+        crate::worktree::repair_worktrees_after_gitdir_move(&repository, environment, &source)?;
     }
     fs::write(link, message([&"gitdir: " as _, &target as _, &"\n" as _]))
         .map_err(|error| Error::io("could not write to", link, &error))

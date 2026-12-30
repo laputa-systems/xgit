@@ -23,7 +23,7 @@ pub use list::{
     should_prune_worktree, worktree_refs,
 };
 pub use manage::{move_worktree, remove_worktree};
-pub use repair::repair;
+pub use repair::{repair, repair_worktrees_after_gitdir_move};
 pub use ops::{
     ListOptions, PruneOptions, delete_git_dir, delete_worktrees_dir_if_empty, list, lock, main_path,
     prune, unlock,
