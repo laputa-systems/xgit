@@ -45,6 +45,7 @@ t3438-rebase-broken-files	9
 t3440-rebase-trailer	3-5
 t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
+t3514-cherry-pick-revert-gpg	4-5,10-13,18-19,22-23,28-31,36
 t3900-i18n-commit	35-38
 t3901-i18n-patch	4-20
 t4025-hunk-header	2
@@ -56,6 +57,7 @@ t4064-diff-oidfind	4,9
 t4067-diff-partial-clone	1-2,5,9
 t4069-remerge-diff	2-7,9-13,15-16
 t4200-rerere	23,27-29,33-34,39
+t4202-log	129-136
 t4203-mailmap	27,29,50
 t4204-patch-id	5
 t4213-log-tabexpand	2-3
@@ -96,7 +98,7 @@ t6001-rev-list-graft	14
 t6017-rev-list-stdin	19,21,23,25,27,29,31
 t6019-rev-list-ancestry-path	4,6,8
 t6030-bisect-porcelain	70-71
-t6050-replace	37
+t6050-replace	35-37
 t6114-keep-packs	2-3
 t6120-describe	95
 t6404-recursive-merge	3-5
@@ -123,4 +125,6 @@ t7606-merge-custom	3-4
 t7705-repack-incremental-midx	1
 t7810-grep	265
 t8013-blame-ignore-revs	21
+t9305-fast-import-signatures	12-14,17-19,22-24
+t9306-fast-import-signed-tags	12-14,17-19,22-24
 t9903-bash-prompt	16
