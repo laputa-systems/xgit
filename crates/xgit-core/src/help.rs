@@ -32,7 +32,7 @@ pub use lists::{
 #[doc(inline)]
 pub use unknown::{Unknown, unknown_command};
 #[doc(inline)]
-pub use usage::unimplemented_usage;
+pub use usage::{HelpKind, HelpOutput, UnimplementedUsage, unimplemented_usage};
 
 /// Upstream `git_usage_string`.
 pub const USAGE: &str = "\
