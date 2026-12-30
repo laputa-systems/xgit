@@ -25,11 +25,9 @@ t2081-parallel-checkout-collisions	6
 t2106-update-index-assume-unchanged	2
 t2201-add-update-typechange	6
 t3420-rebase-autostash	48
-t3427-rebase-subtree	2-3
 t3436-rebase-more-options	2,14
 t3438-rebase-broken-files	9
 t3500-cherry	5
-t3510-cherry-pick-sequence	58-59
 t4025-hunk-header	2
 t4030-diff-textconv	9
 t4202-log	129-136

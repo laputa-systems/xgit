@@ -197,7 +197,7 @@ fn splice_tree(
 
 /// Upstream `shift_tree`: move `hash2` so its shape matches `hash1`, either down by the
 /// prefix of a matching subtree in `hash1` or up by picking `hash2`'s matching subtree.
-pub(super) fn shift_tree(
+pub(crate) fn shift_tree(
     odb: &Odb,
     writer: &loose::Writer<'_>,
     hash1: &Oid,
@@ -231,7 +231,7 @@ pub(super) fn shift_tree(
 }
 
 /// Upstream `shift_tree_by`: move `hash2` using a path the user named.
-pub(super) fn shift_tree_by(
+pub(crate) fn shift_tree_by(
     odb: &Odb,
     writer: &loose::Writer<'_>,
     hash1: &Oid,

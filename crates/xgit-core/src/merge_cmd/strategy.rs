@@ -22,7 +22,6 @@ use crate::unpack_trees::{
 };
 use crate::{Error, Result};
 
-use super::match_trees::{shift_tree, shift_tree_by};
 use super::message::Remote;
 use super::state;
 use super::Session;
@@ -327,37 +326,37 @@ enum SubtreeMode {
     Allowed(Option<Vec<u8>>),
 }
 
+fn unknown_strategy_option(xopt: &[u8]) -> Error {
+    let mut text = b"unknown strategy option: -X".to_vec();
+    text.extend_from_slice(xopt);
+    Error::Fatal(text)
+}
+
 fn strategy_options(
     session: &Session<'_, '_>,
     detect_renames: Option<bool>,
     subtree_mode: SubtreeMode,
-) -> Result<(MergeOptions, Option<Vec<u8>>)> {
+) -> Result<MergeOptions> {
     let mut options = MergeOptions::default();
     if let Some(detect) = detect_renames {
         options.detect_renames = Some(detect);
     }
-    let (parse_subtree, mut subtree) = match subtree_mode {
-        SubtreeMode::Disabled => (false, None),
-        SubtreeMode::Allowed(default) => (true, default),
+    let subtree_allowed = match subtree_mode {
+        SubtreeMode::Disabled => false,
+        SubtreeMode::Allowed(default) => {
+            options.subtree_shift = default;
+            true
+        }
     };
     for xopt in &session.options.xopts {
-        if parse_subtree {
-            if xopt.as_slice() == b"subtree" {
-                subtree = Some(Vec::new());
-                continue;
-            }
-            if let Some(path) = xopt.strip_prefix(b"subtree=") {
-                subtree = Some(path.to_vec());
-                continue;
-            }
+        if !subtree_allowed && (xopt.as_slice() == b"subtree" || xopt.starts_with(b"subtree=")) {
+            return Err(unknown_strategy_option(xopt));
         }
         if !options.parse_strategy_option(xopt)? {
-            let mut text = b"unknown strategy option: -X".to_vec();
-            text.extend_from_slice(xopt);
-            return Err(Error::Fatal(text));
+            return Err(unknown_strategy_option(xopt));
         }
     }
-    Ok((options, subtree))
+    Ok(options)
 }
 
 fn display_merge_messages(session: &mut Session<'_, '_>, output: &merge_ort::MergeOutput) -> Result<()> {
@@ -407,7 +406,6 @@ fn merge_base_tree(
     options: &mut MergeOptions,
     bases: &[Oid],
     call_depth: usize,
-    subtree: Option<&[u8]>,
 ) -> Result<BaseTree> {
     match bases.len() {
         0 => Ok(BaseTree::Tree(session.empty_tree()?)),
@@ -439,27 +437,16 @@ fn merge_base_tree(
                 // `repo_get_merge_bases` orders newest first; merge-ort reverses it before
                 // choosing the first virtual-merge-base side.
                 let inner: Vec<Oid> = inner.into_iter().rev().collect();
-                let (mut inner_tree, inner_ancestor) = match inner.len() {
+                let (inner_tree, inner_ancestor) = match inner.len() {
                     0 => (session.empty_tree()?, b"empty tree".to_vec()),
                     1 => (tree_of_commit(session, &inner[0])?, abbreviated_oid(session, &inner[0])),
-                    _ => match merge_base_tree(session, options, &inner, call_depth + 1, subtree)? {
+                    _ => match merge_base_tree(session, options, &inner, call_depth + 1)? {
                         BaseTree::Tree(tree) => (tree, b"merged common ancestors".to_vec()),
                         BaseTree::Failed(messages) => return Ok(BaseTree::Failed(messages)),
                     },
                 };
                 let left_tree = merged_tree;
-                let mut right_tree = tree_of_commit(session, &next)?;
-                if let Some(prefix) = subtree {
-                    if prefix.is_empty() {
-                        right_tree = shift_tree(session.odb, &session.writer, &left_tree, &right_tree, 0)?;
-                        inner_tree = shift_tree(session.odb, &session.writer, &left_tree, &inner_tree, 0)?;
-                    } else {
-                        right_tree =
-                            shift_tree_by(session.odb, &session.writer, &left_tree, &right_tree, prefix)?;
-                        inner_tree =
-                            shift_tree_by(session.odb, &session.writer, &left_tree, &inner_tree, prefix)?;
-                    }
-                }
+                let right_tree = tree_of_commit(session, &next)?;
                 let output = merge_ort::merge_nonrecursive_depth(
                     session.repository,
                     session.environment,
@@ -501,9 +488,9 @@ fn merge_two_head(
         print_local_changes(session, &changed)?;
         return Ok(StrategyResult::Unhandled { ret: 2 });
     }
-    let (mut options, subtree) = strategy_options(session, detect_renames, subtree_mode)?;
-    let mut remote_tree = tree_of_commit(session, &remote.commit)?;
-    let (mut base_tree, ancestor) = match common.len() {
+    let mut options = strategy_options(session, detect_renames, subtree_mode)?;
+    let remote_tree = tree_of_commit(session, &remote.commit)?;
+    let (base_tree, ancestor) = match common.len() {
         0 => (session.empty_tree()?, b"empty tree".to_vec()),
         1 => (tree_of_commit(session, &common[0])?, abbreviated_oid(session, &common[0])),
         _ => {
@@ -513,13 +500,7 @@ fn merge_two_head(
                 // builtin/merge.c reverses the merge-base list before passing it on, so
                 // the first virtual base merged is the oldest of them.
                 let reversed: Vec<Oid> = common.iter().rev().copied().collect();
-                let tree = match merge_base_tree(
-                    session,
-                    &mut options,
-                    &reversed,
-                    1,
-                    subtree.as_deref(),
-                )? {
+                let tree = match merge_base_tree(session, &mut options, &reversed, 1)? {
                     BaseTree::Tree(tree) => tree,
                     BaseTree::Failed(messages) => {
                         session.flush_messages()?;
@@ -531,16 +512,6 @@ fn merge_two_head(
             }
         }
     };
-    if let Some(prefix) = subtree.as_deref() {
-        if prefix.is_empty() {
-            remote_tree = shift_tree(session.odb, &session.writer, &head_tree, &remote_tree, 0)?;
-            base_tree = shift_tree(session.odb, &session.writer, &head_tree, &base_tree, 0)?;
-        } else {
-            remote_tree =
-                shift_tree_by(session.odb, &session.writer, &head_tree, &remote_tree, prefix)?;
-            base_tree = shift_tree_by(session.odb, &session.writer, &head_tree, &base_tree, prefix)?;
-        }
-    }
     let output = match merge_ort::merge_nonrecursive(
         session.repository,
         session.environment,
@@ -785,7 +756,7 @@ fn octopus(
         line.push(b'\n');
         session.write_out(&line)?;
         let remote_tree = tree_of_commit(session, &remote.commit)?;
-        let (mut options, _subtree) = strategy_options(session, None, SubtreeMode::Disabled)?;
+        let mut options = strategy_options(session, None, SubtreeMode::Disabled)?;
         let ancestor = abbreviated_oid(session, &base);
         let output = merge_ort::merge_nonrecursive(
             session.repository,

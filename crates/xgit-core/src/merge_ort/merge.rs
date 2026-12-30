@@ -14,6 +14,7 @@ use crate::index::{
     AddOptions, Entry, FullIndex, Index, Settings as IndexSettings, Stage,
 };
 use crate::loose;
+use crate::merge_cmd::match_trees;
 use crate::merge_dir_rename::{
     self, CollisionMap, DirRenameMap, DirRenames, NOT_RELEVANT,
     RELEVANT_FOR_ANCESTOR, RELEVANT_FOR_SELF,
@@ -280,6 +281,7 @@ pub(crate) struct Runner<'a> {
     attributes: &'a Attributes,
     settings: Settings,
     repository: &'a Repository,
+    subtree_shift: Option<Vec<u8>>,
 }
 
 impl<'a> Runner<'a> {
@@ -290,8 +292,9 @@ impl<'a> Runner<'a> {
         attributes: &'a Attributes,
         settings: Settings,
         repository: &'a Repository,
+        subtree_shift: Option<Vec<u8>>,
     ) -> Self {
-        Self { odb, environment, writer, attributes, settings, repository }
+        Self { odb, environment, writer, attributes, settings, repository, subtree_shift }
     }
 }
 
@@ -2557,6 +2560,17 @@ impl<'a> Runner<'a> {
         ancestor: Vec<u8>,
         call_depth: usize,
     ) -> Result<CoreOutcome> {
+        let (base_tree, side2_tree) = match self.subtree_shift.as_deref() {
+            Some(prefix) if prefix.is_empty() => (
+                match_trees::shift_tree(self.odb, self.writer, &side1_tree, &base_tree, 0)?,
+                match_trees::shift_tree(self.odb, self.writer, &side1_tree, &side2_tree, 0)?,
+            ),
+            Some(prefix) => (
+                match_trees::shift_tree_by(self.odb, self.writer, &side1_tree, &base_tree, prefix)?,
+                match_trees::shift_tree_by(self.odb, self.writer, &side1_tree, &side2_tree, prefix)?,
+            ),
+            None => (base_tree, side2_tree),
+        };
         let repo_id = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
         let mut state = MergeState::new(
             self,

@@ -792,6 +792,7 @@ fn finish(
         environment: context.environment.clone(),
         is_forced_bare: context.is_forced_bare,
     };
+    let runs_maintenance = !matches!(invocation, Invocation::Abort | Invocation::Quit);
     let mut err = io::stderr().lock();
     let outcome = {
         let out = &mut *context.out;
@@ -812,7 +813,19 @@ fn finish(
     drop(err);
     let _ = odb.notices().write_to(&mut io::stderr().lock());
     match outcome {
-        Ok(Outcome::Status(status)) => Ok(status),
+        Ok(Outcome::Status(status)) => {
+            if status == 0 && runs_maintenance {
+                // Upstream ignores auto maintenance failures; the child's diagnostics reach the user.
+                let _ = xgit_core::maintenance::run_auto_maintenance(
+                    repository,
+                    &context.environment,
+                    directory,
+                    options.quiet,
+                    false,
+                );
+            }
+            Ok(status)
+        }
         Ok(Outcome::Failed) => {
             let mut text = Action::Pick.name().to_vec();
             text.extend_from_slice(b" failed");
