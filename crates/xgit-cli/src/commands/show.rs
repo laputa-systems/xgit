@@ -2,7 +2,7 @@
 //! `builtin/log.c` with the revision options of `revision.c`.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Read as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -304,6 +304,10 @@ struct Cli<'a> {
     simplify_by_decoration: bool,
     source_map: HashMap<Oid, Vec<u8>>,
     ambiguous_args: Vec<Vec<u8>>,
+    /// Upstream `is_inside_work_tree`: the starting directory is inside the worktree.
+    inside_work_tree: bool,
+    /// Upstream `is_inside_git_dir`: the starting directory is inside the git dir.
+    inside_git_dir: bool,
     path_arguments: Vec<Vec<u8>>,
     seen_dashdash: bool,
     end_of_options: bool,
@@ -358,9 +362,13 @@ impl<'a> Cli<'a> {
         let accepted = self.revision.add_revision_arg(arg, self.flags)?;
         if accepted {
             self.pending_names.push(arg.to_vec());
-            if !self.seen_dashdash && !self.end_of_options {
+            if !self.seen_dashdash
+                && !self.end_of_options
+                && self.inside_work_tree
+                && !self.inside_git_dir
+            {
                 let check_name = if let Some(rest) = arg.strip_prefix(b"^") { rest } else { arg };
-                if self.check_filename(check_name) {
+                if check_name.first() != Some(&b'-') && self.check_filename(check_name) {
                     self.ambiguous_args.push(arg.to_vec());
                 }
             }
@@ -1585,12 +1593,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let repository = context.repository()?;
     let directory = context.directory()?.to_owned();
     let prefix = repository.prefix(&directory);
+    let git_prefix = prefix.as_ref().map(|value| value.as_bytes().to_vec()).unwrap_or_default();
+    let mut prefixed_environment = context.environment.clone();
+    prefixed_environment.set("GIT_PREFIX", OsStr::from_bytes(&git_prefix));
     let interactive = std::io::stdout().is_terminal()
         || context.environment.flag("GIT_PAGER_IN_USE", false)?;
     let config = repository.config.clone();
     {
-        let Context { environment, out, .. } = context;
-        let environment: &Environment = environment;
+        let Context { out, .. } = context;
+        let environment: &Environment = &prefixed_environment;
         let out: &mut dyn Write = &mut **out;
         let refs = Refs::open(&repository)?;
         let odb = Odb::open(&repository, environment, &directory, &refs)?;
@@ -1694,6 +1705,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             simplify_by_decoration: false,
             source_map: HashMap::new(),
             ambiguous_args: Vec::new(),
+            inside_work_tree: repository
+                .work_tree
+                .as_deref()
+                .is_some_and(|root| directory.starts_with(root)),
+            inside_git_dir: directory.starts_with(&repository.git_dir),
             path_arguments: Vec::new(),
             seen_dashdash: false,
             end_of_options: false,
