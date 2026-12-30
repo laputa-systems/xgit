@@ -19,6 +19,7 @@ use crate::odb::{Odb, ReadError, Tag};
 use crate::oid::Oid;
 use crate::pathspec::{Magic, Pathspec};
 use crate::refs::{Refs, Resolution};
+use crate::reflog::walk::ReflogWalk;
 use crate::repository::{Discovery, Repository};
 use crate::run_command::{ChildProcess, Stream};
 use crate::wildmatch;
@@ -249,6 +250,8 @@ pub struct Revision<'a> {
     pub(super) children_of: HashMap<Oid, Vec<Oid>>,
     pub(super) saved_parents: HashMap<Oid, Vec<Oid>>,
     pub(super) prune_data: Pathspec,
+    pub(super) reflog: Option<ReflogWalk>,
+    pub(super) reflog_time: Option<i64>,
     pub(super) rev_input_given: bool,
     pub(super) boundary_commits: Vec<Oid>,
     pub(super) boundary_queue: VecDeque<Oid>,
@@ -308,6 +311,8 @@ impl<'a> Revision<'a> {
             children_of: HashMap::new(),
             saved_parents: HashMap::new(),
             prune_data: Pathspec::default(),
+            reflog: None,
+            reflog_time: None,
             rev_input_given: false,
             boundary_commits: Vec::new(),
             boundary_queue: VecDeque::new(),
@@ -342,6 +347,42 @@ impl<'a> Revision<'a> {
 
     pub fn environment(&self) -> &'a Environment {
         self.environment
+    }
+
+    /// Enables `--walk-reflogs` for this walk, as upstream `init_reflog_walk`.
+    pub fn start_reflog_walk(&mut self) {
+        self.reflog.get_or_insert_with(ReflogWalk::default);
+    }
+
+    /// Whether this walk visits reflogs.
+    pub fn walk_reflogs(&self) -> bool {
+        self.reflog.is_some()
+    }
+
+    /// Upstream `add_reflog_for_walk` reached through `handle_revision_arg`: the argument
+    /// names the log and selector a `--walk-reflogs` walk starts from.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the argument or its reflog cannot be read.
+    pub fn add_reflog_argument(&mut self, arg: &[u8], force_date: bool) -> Result<()> {
+        let name = crate::object_name::copy_branchname(
+            self.refs,
+            self.repository,
+            arg,
+            crate::object_name::BranchKind::Any,
+        )?;
+        let now = crate::date::now(self.environment);
+        self.reflog
+            .get_or_insert_with(ReflogWalk::default)
+            .add(self.refs, &name, now, force_date)?;
+        self.rev_input_given = true;
+        Ok(())
+    }
+
+    /// The reflog entry behind the commit [`Self::next_commit`] returned last.
+    pub fn reflog_view(&self) -> Option<&crate::reflog::walk::WalkEntry> {
+        self.reflog.as_ref().and_then(ReflogWalk::last)
     }
 
     pub fn rev_input_given(&self) -> bool {
@@ -1503,6 +1544,14 @@ impl<'a> Revision<'a> {
         if self.options.show_notes {
             return Err(Error::Fatal(b"rev-list does not support display of notes".to_vec()));
         }
+        if self.reflog.is_some() {
+            if self.options.limited {
+                return Err(Error::Fatal(
+                    b"cannot combine --walk-reflogs with history-limiting options".to_vec(),
+                ));
+            }
+            return Ok(());
+        }
         let pending = std::mem::take(&mut self.pending);
         for entry in pending {
             self.handle_pending(entry)?;
@@ -2471,11 +2520,32 @@ impl<'a> Revision<'a> {
 
     fn get_revision_1(&mut self) -> Result<Option<Oid>> {
         loop {
-            let Some(oid) = self.work.pop_front() else { return Ok(None) };
-            if self.no_walk_mode {
-                self.bloom_before_simplify(oid)?;
+            let oid = if self.reflog.is_some() {
+                let odb = self.odb;
+                let entry = match self.reflog.as_mut() {
+                    Some(walk) => walk.next(odb)?,
+                    None => None,
+                };
+                let Some(entry) = entry else { return Ok(None) };
+                let oid = entry.oid;
+                if !self.load_node(oid, false)? {
+                    continue;
+                }
+                self.clear_flag(oid, SHOWN | SEEN);
+                if self.options.max_age != -1 && entry.entry.time < self.options.max_age {
+                    continue;
+                }
+                self.reflog_time = Some(entry.entry.time);
                 self.try_to_simplify_commit(oid)?;
-            }
+                oid
+            } else {
+                let Some(oid) = self.work.pop_front() else { return Ok(None) };
+                if self.no_walk_mode {
+                    self.bloom_before_simplify(oid)?;
+                    self.try_to_simplify_commit(oid)?;
+                }
+                oid
+            };
             if self.simplify_commit(oid)? {
                 return Ok(Some(oid));
             }
@@ -2513,10 +2583,11 @@ impl<'a> Revision<'a> {
             return Ok(false);
         }
         let node = &self.nodes[self.index[&oid]];
-        if self.options.min_age != -1 && node.date > self.options.min_age {
+        let date = self.reflog_time.unwrap_or(node.date);
+        if self.options.min_age != -1 && date > self.options.min_age {
             return Ok(false);
         }
-        if self.options.max_age_as_filter != -1 && node.date < self.options.max_age_as_filter {
+        if self.options.max_age_as_filter != -1 && date < self.options.max_age_as_filter {
             return Ok(false);
         }
         if self.options.min_parents != 0 || self.options.max_parents >= 0 {

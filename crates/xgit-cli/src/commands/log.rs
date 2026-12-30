@@ -21,14 +21,13 @@ use xgit_core::index::Index;
 use xgit_core::log_tree::{self, DecorationFilter, LogTree, LogTreeOptions};
 use xgit_core::mailmap::Mailmap;
 use xgit_core::notes::{self, DisplayOptions, Notes};
-use xgit_core::object_name::{Answer, BranchKind, ObjectNames, copy_branchname};
+use xgit_core::object_name::{Answer, ObjectNames};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
 use xgit_core::repository::Repository;
 use xgit_core::pretty::{self, CommitFormat, FormatSpec, PrettyCommit, ReflogView};
 use xgit_core::refs::{Refs, Resolution, Target};
-use xgit_core::reflog::walk::{self, Selector};
 use xgit_core::revwalk::{stdin_lines, Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
 use xgit_core::{Error, Result};
 
@@ -2296,46 +2295,25 @@ fn run_inner(
             if args.is_empty() {
                 args.push(b"HEAD".to_vec());
             }
-            let now = date::now(environment);
-            let mut entries: Vec<(ReflogView, Oid)> = Vec::new();
             for arg in args {
-                let arg = copy_branchname(&refs, &repository, &arg, BranchKind::Any)?;
-                let split = walk::split_name(&arg, now);
-                let log = walk::read_for_walk(&refs, &split.branch)?;
-                let Some(start) = log.start(&split.selector) else { continue };
-                let short = refs.shorten(&log.display, false)?;
-                let selector_is_date = matches!(split.selector, Selector::Date { .. })
-                    || (matches!(split.selector, Selector::None) && cli.date_mode_explicit);
-                for index in (0..=start).rev() {
-                    let entry = &log.entries[index];
-                    let view = ReflogView {
-                        display_ref: log.display.clone(),
-                        short_ref: short.clone(),
-                        selector_index: log.entries.len() - 1 - index,
-                        selector_is_date,
-                        entry: entry.clone(),
-                    };
-                    entries.push((view, entry.new));
-                }
+                cli.revision.add_reflog_argument(&arg, cli.date_mode_explicit)?;
             }
-            // Stable newest-first by reflog timestamp across logs.
-            entries.sort_by_key(|entry| std::cmp::Reverse(entry.0.entry.time));
-            for (view, oid) in entries {
-                if oid.is_null() {
-                    continue;
-                }
-                let Some((_, object)) = odb.read_peeled(&oid, xgit_core::object::ObjectKind::Commit)? else {
-                    continue;
-                };
-                if object.kind != xgit_core::object::ObjectKind::Commit {
-                    continue;
-                }
+            cli.revision.prepare()?;
+            while let Some(commit) = cli.revision.next_commit()? {
+                let oid = commit.oid;
+                let Some(view) = cli.revision.reflog_view().cloned() else { continue };
                 let reflog_message = cli.use_reflog_filter.then_some(view.entry.message.as_slice());
                 if !tree.commit_matches(&oid, reflog_message, &output_encoding)? {
                     continue;
                 }
                 let mut commit = PrettyCommit::load(&odb, oid, 0)?;
-                commit.reflog = Some(view);
+                commit.reflog = Some(ReflogView {
+                    display_ref: view.display,
+                    short_ref: view.short,
+                    selector_index: view.selector_index,
+                    selector_is_date: view.selector_is_date,
+                    entry: view.entry,
+                });
                 if log_max_count >= 0 && displayed as i64 >= log_max_count {
                     break;
                 }
