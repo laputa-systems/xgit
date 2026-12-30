@@ -191,7 +191,7 @@ t2070-restore	1-15
 t2071-restore-patch	1-15
 t2072-restore-pathspec-file	1-12
 t2080-parallel-checkout-basics	1-11
-t2081-parallel-checkout-collisions	1-5
+t2081-parallel-checkout-collisions	1-6
 t2082-parallel-checkout-attributes	1-5
 t2100-update-cache-badpath	1-5
 t2101-update-index-reupdate	1-7
@@ -774,7 +774,7 @@ t7300-clean	1-35,38-51,53-55
 t7301-clean-interactive	1-22
 t7400-submodule-basic	1-68,70-124
 t7401-submodule-summary	1-25
-t7402-submodule-rebase	1-5
+t7402-submodule-rebase	1-6
 t7403-submodule-sync	1-18
 t7406-submodule-update	1-75
 t7407-submodule-foreach	1-23
@@ -802,7 +802,7 @@ t7501-commit-basic-functionality	1-77
 t7502-commit-porcelain	1-52,54-81
 t7503-pre-commit-and-pre-merge-commit-hooks	1-22
 t7504-commit-msg-hook	1-28,30
-t7505-prepare-commit-msg-hook	1-15,17-23
+t7505-prepare-commit-msg-hook	1-23
 t7506-status-submodule	1-40
 t7507-commit-verbose	1-45
 t7508-status	1-42,51-130
