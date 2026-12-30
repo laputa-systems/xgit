@@ -1608,6 +1608,7 @@ impl Transport {
                         return Err(Error::fatal("stateless-connect did not select protocol v2"));
                     }
                     let caps = capabilities.unwrap_or(V2Caps { lines: Vec::new() });
+                    emit_server_sid(caps.feature_value(b"session-id"));
                     let reply = self.accept_promisor_advertisement(&caps)?;
                     let advertisement = handshake_v2(&caps, &mut reader, options, server_options.as_deref(), reply.as_deref(), true)?;
                     (advertisement, caps.lines.clone())
@@ -2145,7 +2146,7 @@ fn discover_version<R: Read>(
         }
         pktline::ReadStatus::Normal(line) => determine_client_version(&line)?,
     };
-    match version {
+    let caps = match version {
         ProtocolVersion::V2 => {
             let mut lines = Vec::new();
             loop {
@@ -2155,13 +2156,21 @@ fn discover_version<R: Read>(
                     _ => return Err(Error::fatal("expected flush after capabilities")),
                 }
             }
-            Ok((ProtocolVersion::V2, Some(V2Caps { lines })))
+            Some(V2Caps { lines })
         }
         ProtocolVersion::V1 => {
             let _ = reader.read()?;
-            Ok((ProtocolVersion::V1, None))
+            None
         }
-        ProtocolVersion::V0 => Ok((ProtocolVersion::V0, None)),
+        ProtocolVersion::V0 => None,
+    };
+    crate::trace2::data_integer("transfer", None, "negotiated-version", i64::from(version.number()));
+    Ok((version, caps))
+}
+
+fn emit_server_sid(sid: Option<&[u8]>) {
+    if let Some(sid) = sid {
+        crate::trace2::data("transfer", None, "server-sid", sid);
     }
 }
 
@@ -2350,6 +2359,7 @@ fn handshake<R: Read + Write>(
                 None => None,
             };
             let caps = caps.unwrap_or(V2Caps { lines: Vec::new() });
+            emit_server_sid(caps.feature_value(b"session-id"));
             handshake_v2(&caps, &mut reader, options, server_options, promisor_reply, false)
         }
         ProtocolVersion::V0 | ProtocolVersion::V1 => {
@@ -2358,6 +2368,8 @@ fn handshake<R: Read + Write>(
             let mut captured_caps = None;
             let mut refs = get_remote_heads(&mut reader, &mut hash, &mut captured_caps)?;
             if let Some(caps) = &captured_caps {
+                let mut offset = 0;
+                emit_server_sid(next_feature_value(caps, b"session-id", &mut offset));
                 annotate_symrefs(caps, &mut refs);
             }
             Ok(RefsAdvertisement { hash, refs, unborn_head: None })
