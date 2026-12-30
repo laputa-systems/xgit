@@ -52,6 +52,32 @@ fn loose_refs_win_over_packed_ones_and_lists_are_sorted() {
 }
 
 #[test]
+fn missing_default_names_an_unborn_branch_or_reports_broken() {
+    let fixture = Fixture::new("refs-missing-default", HashKind::Sha1);
+    let oid = id(HashKind::Sha1, 'a');
+    fixture.file("refs/heads/x", format!("{oid}\n"));
+    fixture.file("refs/heads/junk", "not an id\n");
+    fixture.file("refs/heads/invalid", "ref: refs/heads/bad.lock\n");
+    fixture.file("refs/heads/chain", "ref: refs/heads/x\n");
+    fixture.file("refs/heads/dangling", "ref: refs/heads/none\n");
+    let refs = fixture.refs();
+    let broken = Error::Fatal(b"your current branch appears to be broken".to_vec());
+    let unborn = |branch: &str| Error::Fatal(format!("your current branch '{branch}' does not have any commits yet").into_bytes());
+    assert_eq!(refs.missing_default_error(b"HEAD"), unborn("main"));
+    assert_eq!(refs.missing_default_error(b"refs/heads/dangling"), unborn("none"));
+    assert_eq!(refs.missing_default_error(b"refs/heads/chain"), unborn("x"));
+    for name in [
+        &b"refs/heads/junk"[..],
+        b"refs/heads/invalid",
+        b"refs/heads/x",
+        b"totally-bogus",
+        b"refs/heads/bad.lock",
+    ] {
+        assert_eq!(refs.missing_default_error(name), broken, "{}", name.escape_ascii());
+    }
+}
+
+#[test]
 fn symbolic_refs_end_somewhere_or_say_why_not() {
     let fixture = Fixture::new("refs-symbolic", HashKind::Sha1);
     let oid = id(HashKind::Sha1, 'a');

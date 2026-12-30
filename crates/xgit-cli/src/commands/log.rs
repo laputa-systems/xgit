@@ -26,7 +26,7 @@ use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
 use xgit_core::pretty::{self, CommitFormat, FormatSpec, PrettyCommit, ReflogView};
-use xgit_core::refs::{Refs, Target};
+use xgit_core::refs::Refs;
 use xgit_core::revwalk::{stdin_lines, Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
 use xgit_core::{Error, Result};
 
@@ -316,6 +316,8 @@ struct Cli<'a> {
     read_stdin_done: bool,
     i_still_use_this: bool,
     line_log_args: Vec<Vec<u8>>,
+    /// The revision resolved when none is given; `--default`, else `HEAD`.
+    default_revision: Option<Vec<u8>>,
 }
 
 impl<'a> Cli<'a> {
@@ -595,6 +597,17 @@ impl<'a> Cli<'a> {
     }
 
     fn revision_option(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
+        if arg == b"--default" {
+            let Some(value) = argv.get(*i + 1) else {
+                return Err(Error::Failed {
+                    message: b"error: bad --default argument".to_vec(),
+                    status: 128,
+                });
+            };
+            *i += 1;
+            self.default_revision = Some(value.clone());
+            return Ok(true);
+        }
         if let Some(value) = long_value(argv, i, "max-count", arg)? {
             if self.max_count_type == 1 {
                 return Err(fatal(
@@ -1708,6 +1721,7 @@ fn run_inner(
             read_stdin_done: false,
             i_still_use_this: false,
             line_log_args: Vec::new(),
+            default_revision: None,
         };
         if whatchanged {
             cli.revision.options_mut().simplify_history = false;
@@ -2038,22 +2052,9 @@ fn run_inner(
             None
         };
         if !cli.walk_reflogs && !cli.revision.rev_input_given() && !cli.revision.has_pending() {
-            let default_ok = cli.revision.add_revision_arg(b"HEAD", 0)?;
-            if !default_ok {
-                if let Some(Target::Symbolic(target)) = refs.read(b"HEAD")? {
-                    let branch = target.strip_prefix(b"refs/heads/").unwrap_or(&target);
-                    return Err(Error::fatal(
-                        [
-                            b"your current branch '".as_slice(),
-                            branch,
-                            b"' does not have any commits yet",
-                        ]
-                        .concat(),
-                    ));
-                }
-                return Err(Error::fatal(
-                    b"ambiguous argument 'HEAD': unknown revision or path not in the working tree.".to_vec(),
-                ));
+            let default = cli.default_revision.clone().unwrap_or_else(|| b"HEAD".to_vec());
+            if !cli.revision.add_revision_arg(&default, 0)? {
+                return Err(refs.missing_default_error(&default));
             }
         }
         let show_source = cli.source || want.source;
