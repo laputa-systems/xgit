@@ -711,7 +711,7 @@ t6412-merge-large-rename	1-10
 t6413-merge-crlf	1-3
 t6414-merge-rename-nocruft	1-3
 t6415-merge-dir-to-symlink	1-13,15-24
-t6416-recursive-corner-cases	1-5,8-16,19-21,23-31,33-35,37,39
+t6416-recursive-corner-cases	1-5,8-16,19-21,23-35,37,39
 t6417-merge-ours-theirs	1-7
 t6418-merge-text-auto	1-2,6-9
 t6419-merge-ignorecase	1-2
