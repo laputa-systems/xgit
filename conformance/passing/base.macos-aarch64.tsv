@@ -23,7 +23,7 @@ t0024-crlf-archive	1-3
 t0025-crlf-renormalize	1-3
 t0026-eol-config	1-5
 t0027-auto-crlf	1-1872
-t0028-working-tree-encoding	1-13,16-22
+t0028-working-tree-encoding	1-22
 t0030-stripspace	1-30
 t0031-lockfile-pid	1-7
 t0033-safe-directory	1-22
