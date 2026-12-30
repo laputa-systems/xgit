@@ -91,27 +91,17 @@ pub fn module_update(
         });
     }
     let requested_jobs = options.max_jobs;
-    if let Some(jobs) = requested_jobs
-        && jobs < 0
-    {
-        return Err(Error::Fatal(b"'--jobs' cannot be negative".to_vec()));
+    let mut configured_jobs = fetch_jobs_from_gitmodules(state)?;
+    if let Some(entry) = state.repository.config.get("submodule.fetchjobs") {
+        configured_jobs = Some(normalize_fetch_jobs(entry.small_integer()?)?);
     }
-    let mut jobs_choice = requested_jobs;
-    if jobs_choice.is_none()
-        && let Some(jobs) = state.repository.config.integer("submodule.fetchjobs")?
-    {
-        if jobs < 0 {
-            return Err(Error::Fatal(
-                b"negative values not allowed for submodule.fetchJobs".to_vec(),
-            ));
+    options.max_jobs = Some(match requested_jobs {
+        Some(jobs) if jobs < 0 => {
+            return Err(Error::Fatal(b"'--jobs' cannot be negative".to_vec()));
         }
-        jobs_choice = Some(jobs);
-    }
-    options.max_jobs = Some(match jobs_choice {
-        None => 1,
-        Some(0) => std::thread::available_parallelism()
-            .map_or(1, |count| count.get() as i64),
+        Some(0) => online_cpus(),
         Some(jobs) => jobs,
+        None => configured_jobs.unwrap_or(1),
     });
     if let Some(format) = &options.ref_storage_format
         && crate::repository::ref_storage(format).is_none()
@@ -160,6 +150,76 @@ struct UpdateEntry {
     path: Vec<u8>,
     oid: Oid,
     just_cloned: bool,
+}
+
+fn online_cpus() -> i64 {
+    std::thread::available_parallelism().map_or(1, |count| count.get() as i64)
+}
+
+fn normalize_fetch_jobs(jobs: i64) -> Result<i64> {
+    if jobs < 0 {
+        return Err(Error::Fatal(
+            b"negative values not allowed for submodule.fetchJobs".to_vec(),
+        ));
+    }
+    Ok(if jobs == 0 { online_cpus() } else { jobs })
+}
+
+fn fetch_jobs_from_gitmodules(state: &RepoState<'_>) -> Result<Option<i64>> {
+    let Some(data) = gitmodules_config_text(state)? else { return Ok(None) };
+    let (entries, error) = crate::config::parse_text(&data);
+    if let Some(line) = error {
+        return Err(Error::Fatal(super::bytes(&[
+            b"bad config line ",
+            line.to_string().as_bytes(),
+            b" in file .gitmodules",
+        ])));
+    }
+    let mut jobs = None;
+    for entry in &entries {
+        if entry.key != b"submodule.fetchjobs" {
+            continue;
+        }
+        let config_entry = crate::config::Entry {
+            key: entry.key.clone(),
+            value: entry.value.clone(),
+            scope: crate::config::Scope::Local,
+            origin: crate::config::Origin::File {
+                path: std::path::Path::new(".gitmodules").into(),
+                line: entry.line,
+            },
+        };
+        jobs = Some(normalize_fetch_jobs(config_entry.small_integer()?)?);
+    }
+    Ok(jobs)
+}
+
+/// The `.gitmodules` contents as `config_from_gitmodules` reads them: the worktree file, else
+/// the index blob, else the blob in `HEAD`.
+fn gitmodules_config_text(state: &RepoState<'_>) -> Result<Option<Vec<u8>>> {
+    let path = state.work_tree.join(".gitmodules");
+    match fs::read(&path) {
+        Ok(data) => return Ok(Some(data)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+        Err(error) => return Err(Error::io("could not read", &path, &error)),
+    }
+    if let Some(entry) = state.index.find(b".gitmodules", crate::index::Stage::Merged)?
+        && entry.mode.object_kind() == crate::object::ObjectKind::Blob
+        && let Some(object) = state.odb.read(&entry.oid)?
+        && object.kind == crate::object::ObjectKind::Blob
+    {
+        return Ok(Some(object.data));
+    }
+    let Resolution::Found { oid, .. } = state.refs.resolve(b"HEAD")? else { return Ok(None) };
+    let Some(commit) = state.odb.commit(&oid)? else { return Ok(None) };
+    let Some(located) = crate::tree::find(state.odb, &commit.tree, b".gitmodules").map_err(Error::from)? else {
+        return Ok(None);
+    };
+    let Some(object) = state.odb.read(&located.oid)? else { return Ok(None) };
+    if object.kind != crate::object::ObjectKind::Blob {
+        return Ok(None);
+    }
+    Ok(Some(object.data))
 }
 
 struct PendingClone {
@@ -779,7 +839,7 @@ fn run_update_command(
                         b"'",
                     ]),
                 )?;
-                return Err(Error::Status(if status > 0 { status as u8 } else { 1 }));
+                return Err(Error::Status(128));
             }
             if !quiet {
                 let mut line = b"Submodule path '".to_vec();
@@ -793,7 +853,73 @@ fn run_update_command(
             }
         }
         UpdateStrategy::Merge => {
-            return Err(Error::unsupported("submodule update --merge without the merge command"));
+            let Some((repository, environment, refs)) = open_submodule_repository(state, &entry.path)? else {
+                super::write_fatal_line(
+                    err,
+                    &super::bytes(&[
+                        b"Unable to merge '",
+                        oid_text.as_bytes(),
+                        b"' in submodule path '",
+                        displaypath,
+                        b"'",
+                    ]),
+                )?;
+                return Err(Error::Status(128));
+            };
+            let work = repository.work_tree.clone().unwrap_or_else(|| {
+                state.work_tree.join(OsStr::from_bytes(&entry.path))
+            });
+            let odb = Odb::open(&repository, &environment, &work, &refs)?;
+            let branch = crate::merge_cmd::current_branch(&refs)?;
+            let settings = crate::merge_cmd::Settings::load(&repository.config, branch.as_deref())?;
+            let mut merge_options = crate::merge_cmd::Options::default();
+            merge_options.apply_settings(&settings);
+            if quiet {
+                merge_options.verbosity -= 1;
+            }
+            merge_options.finalize(&settings, &environment)?;
+            let arguments = vec![oid_text.as_bytes().to_vec()];
+            let result = crate::merge_cmd::run(
+                &repository,
+                &environment,
+                &work,
+                &refs,
+                &odb,
+                merge_options,
+                settings,
+                &arguments,
+                out,
+                err,
+            );
+            let _ = odb.notices().write_to(err);
+            let status = match result {
+                Ok(status) => status,
+                Err(error) => {
+                    super::write_error_line(err, &error)?;
+                    1
+                }
+            };
+            if status != 0 {
+                super::write_fatal_line(
+                    err,
+                    &super::bytes(&[
+                        b"Unable to merge '",
+                        oid_text.as_bytes(),
+                        b"' in submodule path '",
+                        displaypath,
+                        b"'",
+                    ]),
+                )?;
+                return Err(Error::Status(128));
+            }
+            if !quiet {
+                let mut line = b"Submodule path '".to_vec();
+                line.extend_from_slice(displaypath);
+                line.extend_from_slice(b"': merged in '");
+                line.extend_from_slice(oid_text.as_bytes());
+                line.extend_from_slice(b"'\n");
+                let _ = out.write_all(&line);
+            }
         }
         UpdateStrategy::Rebase => {
             let Some((repository, environment, refs)) = open_submodule_repository(state, &entry.path)? else {
@@ -807,7 +933,7 @@ fn run_update_command(
                         b"'",
                     ]),
                 )?;
-                return Err(Error::Status(1));
+                return Err(Error::Status(128));
             };
             let work = repository.work_tree.clone().unwrap_or_else(|| {
                 state.work_tree.join(OsStr::from_bytes(&entry.path))
@@ -835,7 +961,13 @@ fn run_update_command(
                 err,
             );
             let _ = odb.notices().write_to(err);
-            let status = result?;
+            let status = match result {
+                Ok(status) => status,
+                Err(error) => {
+                    super::write_error_line(err, &error)?;
+                    1
+                }
+            };
             if status != 0 {
                 super::write_fatal_line(
                     err,
@@ -847,7 +979,7 @@ fn run_update_command(
                         b"'",
                     ]),
                 )?;
-                return Err(Error::Status(status));
+                return Err(Error::Status(128));
             }
             if !quiet {
                 let mut line = b"Submodule path '".to_vec();
