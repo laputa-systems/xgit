@@ -1782,7 +1782,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                             }
                         }
                     }
-                    if !revision.add_revision_arg(line, local_flags)? {
+                    if revision.walk_reflogs() {
+                        revision.add_reflog_argument(line, false)?;
+                    } else if !revision.add_revision_arg(line, local_flags)? {
                         return Err(fatal([b"bad revision '".as_slice(), line, b"'"].concat()));
                     }
                 }
@@ -1804,6 +1806,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 continue;
             }
             leftovers.push(arg);
+            i += 1;
+            continue;
+        }
+        if revision.walk_reflogs() {
+            revision.add_reflog_argument(&arg, false)?;
             i += 1;
             continue;
         }
@@ -2635,6 +2642,10 @@ fn handle_revision_option(
     options: &mut OutputOptions,
     arg: &[u8],
 ) -> Result<bool> {
+    if arg == b"-g" || arg == b"--walk-reflogs" {
+        revision.start_reflog_walk();
+        return Ok(true);
+    }
     if let Some(value) = long_value(argv, i, "max-count", arg)? {
         let number = parse_count(&value)?;
         revision.options_mut().max_count = number;
