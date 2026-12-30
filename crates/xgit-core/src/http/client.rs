@@ -12,6 +12,7 @@ use h12tiny_client_sync::http::{
 };
 use h12tiny_client_sync::{
     Client as H12Client, Error as H12Error, ErrorKind as H12ErrorKind, Proxy as H12Proxy, Resolver,
+    ResponseHead,
 };
 use h12tiny_tls_system::SystemClientConfigBuilder;
 use rustls::SupportedProtocolVersion;
@@ -832,27 +833,33 @@ impl Client {
         let status = status_code.as_u16();
         let version = response.version();
         let headers = header_map_to_vec(response.headers());
-        let mut raw_block = Vec::new();
-        raw_block.extend_from_slice(match version {
-            Version::HTTP_10 => b"HTTP/1.0".as_slice(),
-            _ => b"HTTP/1.1".as_slice(),
-        });
-        raw_block.push(b' ');
-        raw_block.extend_from_slice(status.to_string().as_bytes());
-        if let Some(reason) = status_code.canonical_reason() {
-            raw_block.push(b' ');
-            raw_block.extend_from_slice(reason.as_bytes());
-        }
-        raw_block.extend_from_slice(b"\r\n");
-        for (name, value) in &headers {
-            raw_block.extend_from_slice(name);
-            raw_block.extend_from_slice(b": ");
-            raw_block.extend_from_slice(value);
-            raw_block.extend_from_slice(b"\r\n");
-        }
-        raw_block.extend_from_slice(b"\r\n");
-        self.trace.recv_headers(&raw_block);
-        self.cookies.add_from_response(url, &raw_block);
+        let mut synthesized_head = Vec::new();
+        let raw_block = match ResponseHead::from_response(&response) {
+            Some(head) => head.as_bytes(),
+            None => {
+                synthesized_head.extend_from_slice(match version {
+                    Version::HTTP_10 => b"HTTP/1.0".as_slice(),
+                    _ => b"HTTP/1.1".as_slice(),
+                });
+                synthesized_head.push(b' ');
+                synthesized_head.extend_from_slice(status.to_string().as_bytes());
+                if let Some(reason) = status_code.canonical_reason() {
+                    synthesized_head.push(b' ');
+                    synthesized_head.extend_from_slice(reason.as_bytes());
+                }
+                synthesized_head.extend_from_slice(b"\r\n");
+                for (name, value) in &headers {
+                    synthesized_head.extend_from_slice(name);
+                    synthesized_head.extend_from_slice(b": ");
+                    synthesized_head.extend_from_slice(value);
+                    synthesized_head.extend_from_slice(b"\r\n");
+                }
+                synthesized_head.extend_from_slice(b"\r\n");
+                synthesized_head.as_slice()
+            }
+        };
+        self.trace.recv_headers(raw_block);
+        self.cookies.add_from_response(url, raw_block);
         let mut body_reader = response.into_body();
         if let Some(timeout) = timeout {
             body_reader
