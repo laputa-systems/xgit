@@ -624,6 +624,17 @@ fn open_midx_bitmap(
     if source_label == "midx" {
         trace2_source(repository, b"midx");
     }
+    for pack_id in 0..midx.num_packs() {
+        let Some(name) = midx.pack_name(pack_id) else { continue };
+        let idx_path = objects_dir.join("pack").join(std::ffi::OsStr::from_bytes(name));
+        let pack_path = pack_path_from_name(objects_dir, name);
+        if !idx_path.is_file() || !pack_path.is_file() {
+            let mut text = b"could not open pack ".to_vec();
+            text.extend_from_slice(name);
+            notices.warning(text);
+            return Ok(None);
+        }
+    }
     let Some((objects_by_pos, positions)) =
         build_midx_positions(objects_dir, &midx, &revindex, notices)
     else {

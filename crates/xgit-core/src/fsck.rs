@@ -174,9 +174,10 @@ impl Run<'_> {
         } else {
             let loose_errors = self.scan_loose(full)?;
             let pack_errors = self.scan_packs(full)?;
+            let bitmap_errors = self.verify_bitmap_files(full)?;
             let midx_errors = self.verify_midx(full)?;
             let graph_errors = self.verify_commit_graphs(full)?;
-            if loose_errors || pack_errors || midx_errors || graph_errors {
+            if loose_errors || pack_errors || bitmap_errors || midx_errors || graph_errors {
                 self.errors |= ERROR_OBJECT;
             }
             let odb = &self.odb;
