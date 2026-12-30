@@ -729,10 +729,10 @@ t6432-merge-recursive-space-options	1-11
 t6433-merge-toplevel	1-15
 t6434-merge-recursive-rename-options	1-29
 t6435-merge-sparse	1-6
-t6436-merge-overwrite	1-10,14-18
+t6436-merge-overwrite	1-18
 t6437-submodule-merge	1-17,19,21-25
 t6438-submodule-directory-file-conflicts	1-8,11-22,25-36,39-50,53-56
-t6439-merge-co-error-msgs	1
+t6439-merge-co-error-msgs	1-6
 t6500-gc	1-10,12-35
 t6501-freshen-objects	1-42
 t6600-test-reach	1-63
