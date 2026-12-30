@@ -83,6 +83,11 @@ pub enum BitmapSource {
 #[derive(Debug)]
 pub struct BitmapIndex {
     pub source: BitmapSource,
+    /// The bitmap index of the MIDX layer preceding this one, when this
+    /// index belongs to an incremental MIDX chain.
+    base: Option<Box<BitmapIndex>>,
+    /// Global bitmap position of this layer's first object in the chain.
+    num_objects_in_base: u32,
     pub version: u16,
     pub options: u16,
     pub entry_count: u32,
@@ -101,32 +106,54 @@ pub struct BitmapIndex {
 }
 
 impl BitmapIndex {
+    /// Total number of objects covered by this layer and its base layers.
+    pub(crate) fn object_count(&self) -> u32 {
+        self.num_objects_in_base + self.objects_by_pos.len() as u32
+    }
+
     pub fn len(&self) -> u32 {
-        self.objects_by_pos.len() as u32
+        self.object_count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.objects_by_pos.is_empty()
+        self.object_count() == 0
+    }
+
+    fn total_entry_count(&self) -> u32 {
+        self.entry_count + self.base.as_deref().map_or(0, BitmapIndex::total_entry_count)
     }
 
     pub fn object_oid(&self, position: u32) -> Option<Oid> {
-        self.objects_by_pos.get(position as usize).copied()
+        if position < self.num_objects_in_base {
+            return self.base.as_deref()?.object_oid(position);
+        }
+        self.objects_by_pos.get((position - self.num_objects_in_base) as usize).copied()
     }
 
     pub fn object_position(&self, oid: &Oid) -> Option<u32> {
-        self.positions.get(oid).copied()
+        self.positions
+            .get(oid)
+            .copied()
+            .or_else(|| self.base.as_deref().and_then(|base| base.object_position(oid)))
+    }
+
+    fn layer_for_position(&self, position: u32) -> Option<&BitmapIndex> {
+        if position < self.num_objects_in_base {
+            return self.base.as_deref()?.layer_for_position(position);
+        }
+        (position < self.object_count()).then_some(self)
     }
 
     pub fn object_kind_at(&self, position: u32) -> Option<ObjectKind> {
-        let pos = position as usize;
+        let layer = self.layer_for_position(position)?;
         let mut found = None;
         for (words, kind) in [
-            (&self.commits, ObjectKind::Commit),
-            (&self.trees, ObjectKind::Tree),
-            (&self.blobs, ObjectKind::Blob),
-            (&self.tags, ObjectKind::Tag),
+            (&layer.commits, ObjectKind::Commit),
+            (&layer.trees, ObjectKind::Tree),
+            (&layer.blobs, ObjectKind::Blob),
+            (&layer.tags, ObjectKind::Tag),
         ] {
-            if words.get(pos) {
+            if words.get(position as usize) {
                 if found.is_some() {
                     return None;
                 }
@@ -136,9 +163,45 @@ impl BitmapIndex {
         found
     }
 
+    fn find_entry_for_commit(&self, oid: &Oid) -> Option<(&BitmapEntry, &BitmapIndex)> {
+        if let Some(at) = self.entries_by_oid.get(oid)
+            && let Some(entry) = self.entries.get(*at)
+        {
+            return Some((entry, self));
+        }
+        self.base.as_deref()?.find_entry_for_commit(oid)
+    }
+
     pub fn entry_for_commit(&self, oid: &Oid) -> Option<&BitmapEntry> {
-        let at = self.entries_by_oid.get(oid)?;
-        self.entries.get(*at)
+        self.find_entry_for_commit(oid).map(|(entry, _)| entry)
+    }
+
+    fn oldest_layer(&self) -> &BitmapIndex {
+        let mut layer = self;
+        while let Some(base) = layer.base.as_deref() {
+            layer = base;
+        }
+        layer
+    }
+
+    /// The MIDX reverse index of every layer, oldest first, mapping global
+    /// bitmap position to global MIDX object position.
+    pub(crate) fn midx_revindex_flat(&self) -> Option<Vec<u32>> {
+        let mut layers = Vec::new();
+        let mut current = Some(self);
+        while let Some(layer) = current {
+            layers.push(layer);
+            current = layer.base.as_deref();
+        }
+        layers.reverse();
+        let mut values = Vec::new();
+        for layer in layers {
+            match &layer.source {
+                BitmapSource::Midx { revindex, .. } => values.extend_from_slice(revindex),
+                BitmapSource::Pack { .. } => return None,
+            }
+        }
+        Some(values)
     }
 
     /// The pack a single-pack reuse may copy wholesale, as upstream `midx_preferred_pack`
@@ -146,7 +209,11 @@ impl BitmapIndex {
     pub fn reuse_pack_path(&self) -> Option<PathBuf> {
         match &self.source {
             BitmapSource::Pack { pack_path, .. } => Some(pack_path.clone()),
-            BitmapSource::Midx { objects_dir, midx, revindex } => {
+            BitmapSource::Midx { .. } => {
+                let oldest = self.oldest_layer();
+                let BitmapSource::Midx { objects_dir, midx, revindex } = &oldest.source else {
+                    return None;
+                };
                 let first = *revindex.first()?;
                 let pack_id = midx.object_pack_id(first).ok().flatten()?;
                 let name = midx.pack_name(pack_id)?;
@@ -158,11 +225,15 @@ impl BitmapIndex {
     /// The preferred pack of a multi-pack bitmap, as upstream `midx_preferred_pack`.
     pub(crate) fn midx_preferred_pack_id(&self) -> Option<u32> {
         match &self.source {
-            BitmapSource::Midx { midx, revindex, .. } => {
+            BitmapSource::Pack { .. } => None,
+            BitmapSource::Midx { .. } => {
+                let oldest = self.oldest_layer();
+                let BitmapSource::Midx { midx, revindex, .. } = &oldest.source else {
+                    return None;
+                };
                 let first = *revindex.first()?;
                 midx.object_pack_id(first).ok().flatten()
             }
-            BitmapSource::Pack { .. } => None,
         }
     }
 
@@ -186,7 +257,7 @@ impl BitmapIndex {
 
     pub fn located_midx_checksum(&self) -> Option<Oid> {
         match &self.source {
-            BitmapSource::Midx { midx, .. } => midx.tip().map(|layer| layer.checksum),
+            BitmapSource::Midx { .. } => Some(self.checksum),
             BitmapSource::Pack { .. } => None,
         }
     }
@@ -341,12 +412,11 @@ fn build_pack_positions(index: &PackIndex) -> Result<(Vec<Oid>, HashMap<Oid, u32
 }
 
 fn build_midx_positions(
-    objects_dir: &Path,
     midx: &MultiPackIndex,
     revindex: &[u32],
+    base_objects: u32,
     notices: &Notices,
 ) -> Option<(Vec<Oid>, HashMap<Oid, u32>)> {
-    let _ = objects_dir;
     let mut objects = Vec::with_capacity(revindex.len());
     let mut positions = HashMap::with_capacity(revindex.len());
     for (position, &value) in revindex.iter().enumerate() {
@@ -355,7 +425,7 @@ fn build_midx_positions(
             return None;
         };
         objects.push(oid);
-        positions.insert(oid, position as u32);
+        positions.insert(oid, base_objects + position as u32);
     }
     Some((objects, positions))
 }
@@ -542,6 +612,8 @@ fn parse_body(
     }
     Some(BitmapIndex {
         source,
+        base: None,
+        num_objects_in_base: 0,
         version: header.version,
         options: header.options,
         entry_count: header.entry_count,
@@ -558,6 +630,100 @@ fn parse_body(
         pseudo_merges,
         pseudo_commits,
     })
+}
+
+fn open_midx_bitmap_layer(
+    objects_dir: &Path,
+    repository: &Repository,
+    notices: &Notices,
+    hash: HashKind,
+    midx: &MultiPackIndex,
+    layer_index: usize,
+) -> Result<Option<BitmapIndex>> {
+    let Some(layer) = midx.layers.get(layer_index) else { return Ok(None) };
+    let checksum = layer.checksum;
+    let num_objects = layer.num_objects;
+    let has_chain = midx.has_chain;
+    let path = midx::midx_sidecar_path(objects_dir, &checksum, has_chain, "bitmap");
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            notices.warning(format!("cannot open '{}': {error}", path.display()));
+            return Ok(None);
+        }
+    };
+    let Some(header) = parse_header(&data, hash, num_objects, notices) else { return Ok(None) };
+    if header.checksum != checksum {
+        notices.error("checksum doesn't match in MIDX and bitmap");
+        return Ok(None);
+    }
+
+    let chunk_values = layer.revindex_chunk().and_then(|(start, size)| {
+        if size != num_objects as usize * 4 {
+            notices.error("multi-pack-index reverse-index chunk is the wrong size");
+            return None;
+        }
+        let mut values = Vec::with_capacity(num_objects as usize);
+        for index in 0..num_objects as usize {
+            values.push(read_be32(&layer.data, start + index * 4)?);
+        }
+        Some(values)
+    });
+    let revindex = if let Some(values) = chunk_values {
+        trace2_source(repository, b"midx");
+        values
+    } else {
+        trace2_source(repository, b"rev");
+        let rev_path = midx::midx_sidecar_path(objects_dir, &checksum, has_chain, "rev");
+        let Some(values) = read_revindex_file(&rev_path, hash, num_objects, notices) else {
+            notices.warning("multi-pack bitmap is missing required reverse index");
+            return Ok(None);
+        };
+        values
+    };
+    for pack_id in 0..layer.num_packs_in_base + layer.num_packs {
+        let Some(name) = midx.pack_name(pack_id) else { continue };
+        let idx_path = objects_dir.join("pack").join(std::ffi::OsStr::from_bytes(name));
+        let pack_path = pack_path_from_name(objects_dir, name);
+        if !idx_path.is_file() || !pack_path.is_file() {
+            let mut text = b"could not open pack ".to_vec();
+            text.extend_from_slice(name);
+            notices.warning(text);
+            return Ok(None);
+        }
+    }
+    let Some((objects_by_pos, positions)) =
+        build_midx_positions(midx, &revindex, layer.num_objects_in_base, notices)
+    else {
+        return Ok(None);
+    };
+    let source = BitmapSource::Midx {
+        objects_dir: objects_dir.to_path_buf(),
+        midx: midx.clone(),
+        revindex,
+    };
+    let Some(mut parsed) = parse_body(data, header, hash, source, objects_by_pos, positions, notices)
+    else {
+        return Ok(None);
+    };
+    parsed.num_objects_in_base = layer.num_objects_in_base;
+    if layer_index > 0 {
+        let Some(base) = open_midx_bitmap_layer(
+            objects_dir,
+            repository,
+            notices,
+            hash,
+            midx,
+            layer_index - 1,
+        )?
+        else {
+            notices.warning("could not open bitmap for base MIDX");
+            return Ok(None);
+        };
+        parsed.base = Some(Box::new(base));
+    }
+    Ok(Some(parsed))
 }
 
 fn open_midx_bitmap(
@@ -577,75 +743,15 @@ fn open_midx_bitmap(
     else {
         return Ok(None);
     };
-    if midx.layers.len() > 1 {
-        return Ok(None);
-    }
-    let Some(tip) = midx.tip() else { return Ok(None) };
-    let checksum = tip.checksum;
-    let num_objects = tip.num_objects;
-    let has_chain = midx.has_chain;
-    let path = midx::midx_sidecar_path(objects_dir, &checksum, has_chain, "bitmap");
-    let data = match fs::read(&path) {
-        Ok(data) => data,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            notices.warning(format!("cannot open '{}': {error}", path.display()));
-            return Ok(None);
-        }
-    };
-    let Some(header) = parse_header(&data, hash, num_objects, notices) else { return Ok(None) };
-    if header.checksum != checksum {
-        notices.error("checksum doesn't match in MIDX and bitmap");
-        return Ok(None);
-    }
-
-    let chunk_values = tip.revindex_chunk().and_then(|(start, size)| {
-        if size != num_objects as usize * 4 {
-            notices.error("multi-pack-index reverse-index chunk is the wrong size");
-            return None;
-        }
-        let mut values = Vec::with_capacity(num_objects as usize);
-        for index in 0..num_objects as usize {
-            values.push(read_be32(&tip.data, start + index * 4)?);
-        }
-        Some(values)
-    });
-    let (source_label, revindex) = if let Some(values) = chunk_values {
-        ("midx", values)
-    } else {
-        trace2_source(repository, b"rev");
-        let rev_path = midx::midx_sidecar_path(objects_dir, &checksum, has_chain, "rev");
-        let Some(values) = read_revindex_file(&rev_path, hash, num_objects, notices) else {
-            notices.warning("multi-pack bitmap is missing required reverse index");
-            return Ok(None);
-        };
-        ("rev", values)
-    };
-    if source_label == "midx" {
-        trace2_source(repository, b"midx");
-    }
-    for pack_id in 0..midx.num_packs() {
-        let Some(name) = midx.pack_name(pack_id) else { continue };
-        let idx_path = objects_dir.join("pack").join(std::ffi::OsStr::from_bytes(name));
-        let pack_path = pack_path_from_name(objects_dir, name);
-        if !idx_path.is_file() || !pack_path.is_file() {
-            let mut text = b"could not open pack ".to_vec();
-            text.extend_from_slice(name);
-            notices.warning(text);
-            return Ok(None);
-        }
-    }
-    let Some((objects_by_pos, positions)) =
-        build_midx_positions(objects_dir, &midx, &revindex, notices)
-    else {
-        return Ok(None);
-    };
-    let source = BitmapSource::Midx {
-        objects_dir: objects_dir.to_path_buf(),
-        midx,
-        revindex,
-    };
-    Ok(parse_body(data, header, hash, source, objects_by_pos, positions, notices))
+    let Some(tip_index) = midx.layers.len().checked_sub(1) else { return Ok(None) };
+    open_midx_bitmap_layer(
+        objects_dir,
+        repository,
+        notices,
+        hash,
+        &midx,
+        tip_index,
+    )
 }
 
 fn trace2_source(repository: &Repository, source: &[u8]) {
@@ -871,13 +977,23 @@ fn collect_reachable(odb: &Odb, root: Oid) -> Result<Vec<(Oid, ObjectKind)>> {
 }
 
 fn type_bitmap(bitmap: &BitmapIndex, position: usize) -> Result<ObjectKind> {
+    let mut layer = bitmap;
+    let pos = position as u32;
+    while pos < layer.num_objects_in_base {
+        layer = layer.base.as_deref().ok_or_else(|| {
+            Error::fatal(format!(
+                "object '{}' not found in type bitmaps",
+                bitmap.object_oid(pos).unwrap_or_else(|| Oid::null(bitmap.checksum.kind()))
+            ))
+        })?;
+    }
     let mut found = None;
     let mut count = 0usize;
     for (words, kind) in [
-        (&bitmap.commits, ObjectKind::Commit),
-        (&bitmap.trees, ObjectKind::Tree),
-        (&bitmap.blobs, ObjectKind::Blob),
-        (&bitmap.tags, ObjectKind::Tag),
+        (&layer.commits, ObjectKind::Commit),
+        (&layer.trees, ObjectKind::Tree),
+        (&layer.blobs, ObjectKind::Blob),
+        (&layer.tags, ObjectKind::Tag),
     ] {
         if words.get(position) {
             found = Some(kind);
@@ -887,13 +1003,13 @@ fn type_bitmap(bitmap: &BitmapIndex, position: usize) -> Result<ObjectKind> {
     if count == 0 {
         return Err(Error::fatal(format!(
             "object '{}' not found in type bitmaps",
-            bitmap.object_oid(position as u32).unwrap_or_else(|| Oid::null(bitmap.checksum.kind()))
+            bitmap.object_oid(pos).unwrap_or_else(|| Oid::null(bitmap.checksum.kind()))
         )));
     }
     if count > 1 {
         return Err(Error::fatal(format!(
             "object '{}' does not have a unique type",
-            bitmap.object_oid(position as u32).unwrap_or_else(|| Oid::null(bitmap.checksum.kind()))
+            bitmap.object_oid(pos).unwrap_or_else(|| Oid::null(bitmap.checksum.kind()))
         )));
     }
     Ok(found.unwrap_or(ObjectKind::Commit))
@@ -906,7 +1022,7 @@ pub fn test_bitmap_walk(
     odb: &Odb,
     root: Oid,
 ) -> Result<BitmapWalkSummary> {
-    let Some(entry) = bitmap.entry_for_commit(&root) else {
+    let Some((entry, found)) = bitmap.find_entry_for_commit(&root) else {
         return Err(Error::fatal(format!("commit '{root}' doesn't have an indexed bitmap")));
     };
     let reachable = collect_reachable(odb, root)?;
@@ -938,12 +1054,12 @@ pub fn test_bitmap_walk(
         version: bitmap.version,
         entry_count: bitmap.entry_count,
         table_lookup: bitmap.table_lookup,
-        total_entries: bitmap.entry_count,
+        total_entries: bitmap.total_entry_count(),
         commit: root,
         bit_size: entry.bit_size,
         checksum: crc,
-        located_midx: bitmap.located_midx_checksum(),
-        located_pack: bitmap.located_pack_path().map(|path| path.to_path_buf()),
+        located_midx: found.located_midx_checksum(),
+        located_pack: found.located_pack_path().map(|path| path.to_path_buf()),
     })
 }
 
@@ -1064,7 +1180,7 @@ impl<'a> PseudoWalk<'a> {
         if let Some(&position) = self.positions.get(oid) {
             return position;
         }
-        let position = self.bitmap.objects_by_pos.len() as u32 + self.positions.len() as u32;
+        let position = self.bitmap.object_count() + self.positions.len() as u32;
         self.positions.insert(*oid, position);
         position
     }

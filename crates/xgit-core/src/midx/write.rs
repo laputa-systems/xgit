@@ -827,6 +827,11 @@ fn write_impl(
         list.sort();
     }
     let version = read_version(ctx, false)?;
+    if options.incremental {
+        let dir = midx_chain_dirname(&ctx.objects_dir);
+        fs::create_dir_all(&dir)
+            .map_err(|error| Error::io("unable to create leading directories of", &dir, &error))?;
+    }
     let loaded = load_multi_pack_index(&ctx.objects_dir, ctx.hash, ctx.notices)?;
     let disk_midx = loaded.clone();
     let mut existing = loaded;
@@ -868,6 +873,9 @@ fn write_impl(
     )?;
     if let Some(bar) = progress {
         bar.stop(stderr);
+    }
+    if options.incremental && infos.is_empty() {
+        return Ok(0);
     }
     if packs_to_drop.is_empty()
         && let Some(disk) = &disk_midx

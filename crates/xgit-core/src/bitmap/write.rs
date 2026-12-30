@@ -594,10 +594,12 @@ fn open_reuse(builder: &Builder<'_>) -> Result<Option<ReuseData>> {
     let Some(bitmap) = super::read::open_bitmap(&builder.odb, builder.input.repository)? else {
         return Ok(None);
     };
-    let mapping = bitmap
-        .objects_by_pos
-        .iter()
-        .map(|oid| builder.bitmap_pos(oid))
+    let mapping = (0..bitmap.object_count())
+        .map(|position| {
+            bitmap
+                .object_oid(position)
+                .and_then(|oid| builder.bitmap_pos(&oid))
+        })
         .collect();
     Ok(Some(ReuseData { bitmap, mapping }))
 }
@@ -619,7 +621,7 @@ fn reuse_pseudo_merge(
     let mut old_parents = Words::new();
     for parent in parents {
         let position = reuse.bitmap.object_position(parent)?;
-        if position as usize >= reuse.bitmap.objects_by_pos.len() {
+        if position >= reuse.bitmap.object_count() {
             return None;
         }
         old_parents.set(position as usize);
