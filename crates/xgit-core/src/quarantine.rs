@@ -89,6 +89,16 @@ impl<'a> Quarantine<'a> {
         &self.environment
     }
 
+    /// Records a pack written into the quarantine so a `.keep` lockfile protects it.
+    pub fn note_pack(&self, name: &[u8]) {
+        self.odb.note_transaction_pack(name);
+    }
+
+    /// Removes the `.keep` lockfiles once the refs that name the received objects are updated.
+    pub fn finalize(&self) {
+        self.odb.finalize_transaction();
+    }
+
     /// Moves the received objects into the real object database and removes the quarantine.
     ///
     /// # Errors
@@ -134,6 +144,7 @@ impl Drop for Quarantine<'_> {
         if !self.committed {
             self.odb.abort_transaction();
         }
+        self.odb.finalize_transaction();
     }
 }
 
