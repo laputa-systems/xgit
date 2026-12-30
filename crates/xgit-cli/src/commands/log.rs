@@ -29,7 +29,7 @@ use xgit_core::repository::Repository;
 use xgit_core::pretty::{self, CommitFormat, FormatSpec, PrettyCommit, ReflogView};
 use xgit_core::refs::{Refs, Resolution, Target};
 use xgit_core::reflog::walk::{self, Selector};
-use xgit_core::revwalk::{Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
+use xgit_core::revwalk::{stdin_lines, Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -472,9 +472,15 @@ impl<'a> Cli<'a> {
         Ok(true)
     }
 
-    fn revision_pseudo(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
+    fn revision_pseudo(
+        &mut self,
+        argv: &[Vec<u8>],
+        i: &mut usize,
+        arg: &[u8],
+        flags: &mut u32,
+    ) -> Result<bool> {
         if arg == b"--all" {
-            self.revision.add_all_refs(self.flags)?;
+            self.revision.add_all_refs(*flags)?;
             for reference in self.refs.list(b"refs/")? {
                 let oid = self.peeled_oid(reference.oid);
                 self.source_map.insert(oid, reference.name.clone());
@@ -485,7 +491,7 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--branches" {
-            self.revision.add_branch_refs(None, self.flags)?;
+            self.revision.add_branch_refs(None, *flags)?;
             for reference in self.refs.list(b"refs/heads/")? {
                 if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
                     let oid = self.peeled_oid(reference.oid);
@@ -495,7 +501,7 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--branches=") {
-            self.revision.add_branch_refs(Some(pattern), self.flags)?;
+            self.revision.add_branch_refs(Some(pattern), *flags)?;
             for reference in self.refs.list(b"refs/heads/")? {
                 if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
                     let oid = self.peeled_oid(reference.oid);
@@ -505,7 +511,7 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--tags" {
-            self.revision.add_tag_refs(None, self.flags)?;
+            self.revision.add_tag_refs(None, *flags)?;
             for reference in self.refs.list(b"refs/tags/")? {
                 if let Some(short) = reference.name.strip_prefix(b"refs/tags/") {
                     let oid = self.peeled_oid(reference.oid);
@@ -515,19 +521,19 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--tags=") {
-            self.revision.add_tag_refs(Some(pattern), self.flags)?;
+            self.revision.add_tag_refs(Some(pattern), *flags)?;
             return Ok(true);
         }
         if arg == b"--remotes" {
-            self.revision.add_remote_refs(None, self.flags)?;
+            self.revision.add_remote_refs(None, *flags)?;
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--remotes=") {
-            self.revision.add_remote_refs(Some(pattern), self.flags)?;
+            self.revision.add_remote_refs(Some(pattern), *flags)?;
             return Ok(true);
         }
         if let Some(value) = long_value(argv, i, "glob", arg)? {
-            self.revision.add_glob_refs(&value, self.flags)?;
+            self.revision.add_glob_refs(&value, *flags)?;
             return Ok(true);
         }
         if let Some(value) = long_value(argv, i, "exclude", arg)? {
@@ -539,7 +545,7 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--bisect" {
-            self.revision.add_bisect_refs(self.flags)?;
+            self.revision.add_bisect_refs(*flags)?;
             let terms_path = self.repository.git_dir.join("BISECT_TERMS");
             let (bad, good) = match std::fs::read(&terms_path) {
                 Ok(data) => {
@@ -564,11 +570,22 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--reflog" {
-            self.revision.add_reflogs_to_pending(self.flags)?;
+            self.revision.add_reflogs_to_pending(*flags)?;
+            return Ok(true);
+        }
+        if arg == b"--indexed-objects" {
+            self.revision.add_indexed_objects(*flags)?;
+            return Ok(true);
+        }
+        if arg == b"--alternate-refs" {
+            self.revision.add_alternate_refs(*flags)?;
+            return Ok(true);
+        }
+        if arg == b"--single-worktree" {
             return Ok(true);
         }
         if arg == b"--not" {
-            self.flags ^= UNINTERESTING | BOTTOM;
+            *flags ^= UNINTERESTING | BOTTOM;
             return Ok(true);
         }
         if arg == b"--no-walk" {
@@ -594,6 +611,70 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn read_stdin_revisions(&mut self) -> Result<()> {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|error| Error::io("cannot read", Path::new("<stdin>"), &error))?;
+        let lines = stdin_lines(&bytes);
+        let mut flags = 0u32;
+        let mut end_of_options = false;
+        let mut seen_dashdash = false;
+        let mut index = 0usize;
+        while index < lines.len() {
+            let line = &lines[index];
+            index += 1;
+            if line.is_empty() {
+                break;
+            }
+            if line == b"--" {
+                seen_dashdash = true;
+                break;
+            }
+            if !end_of_options && line.starts_with(b"-") {
+                if line == b"--end-of-options" {
+                    end_of_options = true;
+                    continue;
+                }
+                let one = vec![line.clone()];
+                let mut at = 0usize;
+                let handled = match self.revision_pseudo(&one, &mut at, line, &mut flags) {
+                    Ok(handled) => handled,
+                    Err(Error::Failed { message, .. })
+                        if message == b"invalid argument to --no-walk" =>
+                    {
+                        return Err(Error::Failed {
+                            message: [
+                                b"invalid argument to --no-walk\nfatal: invalid option '".as_slice(),
+                                line,
+                                b"' in --stdin mode",
+                            ]
+                            .concat(),
+                            status: 128,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                };
+                if handled {
+                    continue;
+                }
+                return Err(fatal(
+                    [b"invalid option '".as_slice(), line, b"' in --stdin mode"].concat(),
+                ));
+            }
+            if !self.revision.add_revision_arg(line, flags)? {
+                return Err(fatal([b"bad revision '".as_slice(), line, b"'"].concat()));
+            }
+            self.add_source(line, flags);
+        }
+        if seen_dashdash {
+            for line in lines.iter().skip(index) {
+                self.path_arguments.push(line.clone());
+            }
+        }
+        Ok(())
     }
 
     fn revision_option(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
@@ -878,37 +959,7 @@ impl<'a> Cli<'a> {
                 return Err(fatal("--stdin given twice?"));
             }
             self.read_stdin_done = true;
-            let mut bytes = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut bytes)
-                .map_err(|error| Error::io("cannot read", Path::new("<stdin>"), &error))?;
-            let mut end = false;
-            for line in bytes.split(|&byte| byte == b'\n') {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if line.is_empty() {
-                    break;
-                }
-                if line == b"--" {
-                    end = true;
-                    continue;
-                }
-                if end {
-                    self.path_arguments.push(line.to_vec());
-                    continue;
-                }
-                if line == b"--end-of-options" {
-                    self.end_of_options = true;
-                    continue;
-                }
-                if line.starts_with(b"-") {
-                    return Err(fatal(
-                        [b"invalid option '".as_slice(), line, b"' in --stdin mode"].concat(),
-                    ));
-                }
-                if !self.add_revision_arg(line)? {
-                    return Err(fatal([b"bad revision '".as_slice(), line, b"'"].concat()));
-                }
-            }
+            self.read_stdin_revisions()?;
             return Ok(true);
         }
         if arg == b"--no-walk" {
@@ -1046,7 +1097,9 @@ impl<'a> Cli<'a> {
             self.i_still_use_this = false;
             return Ok(true);
         }
-        if self.revision_pseudo(argv, i, arg)? {
+        let mut flags = self.flags;
+        if self.revision_pseudo(argv, i, arg, &mut flags)? {
+            self.flags = flags;
             return Ok(true);
         }
         if arg == b"--source" {
@@ -1460,9 +1513,6 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if self.revision_option(argv, i, arg)? {
-            return Ok(true);
-        }
-        if self.read_stdin_done && arg == b"--stdin" {
             return Ok(true);
         }
         if arg.starts_with(b"--") {
