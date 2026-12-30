@@ -3,7 +3,6 @@
 # script	failing
 t0410-partial-clone	13,34
 t4202-log	129-136
-t5000-tar-tree	90-91,93
 t5510-fetch	41,236
 t6050-replace	35-37
 t7810-grep	265
