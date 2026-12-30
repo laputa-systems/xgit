@@ -474,6 +474,7 @@ pub fn read_gitfile(path: &Path) -> Option<PathBuf> {
 /// location if it is not populated.
 pub fn submodule_to_gitdir(repository: &Repository, odb: &crate::odb::Odb, refs: &crate::refs::Refs, index: &Index, path: &[u8]) -> Result<Option<PathBuf>> {
     let Some(work_tree) = repository.work_tree.as_deref() else { return Ok(None) };
+    validate_submodule_path(work_tree, path)?;
     let dot_git = work_tree.join(OsStr::from_bytes(path)).join(".git");
     if let Some(target) = read_gitfile(&dot_git) {
         return Ok(Some(target));
