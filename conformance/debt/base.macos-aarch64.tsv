@@ -21,7 +21,6 @@ t5532-fetch-proxy	4
 t5537-fetch-shallow	16
 t5539-fetch-http-shallow	3
 t5581-http-curl-verbose	2
-t5619-clone-local-ambiguous-transport	2
 t5810-proto-disable-local	53
 t6050-replace	35-37
 t7810-grep	265

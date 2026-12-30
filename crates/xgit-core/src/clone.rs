@@ -261,7 +261,6 @@ struct Early {
     repo_name: Vec<u8>,
     filter: Option<Filter>,
     deepen: bool,
-    source_path: Option<PathBuf>,
     is_bundle: bool,
     repo_url: Vec<u8>,
     config_tags: bool,
@@ -286,6 +285,8 @@ struct Early {
 
 struct Mid {
     early_url: Vec<u8>,
+    source_path: Option<PathBuf>,
+    is_bundle: bool,
     repository: Repository,
     remote_bundles: Option<crate::clone::uri::BundleList>,
     reject_shallow: bool,
@@ -594,6 +595,12 @@ pub fn run(
             &errno_text(&error) as _,
         ]))
     })?;
+    let repository_dir = match &real_git_bytes {
+        Some(raw) => join_path(directory, raw.as_slice()),
+        None => git_dir_path.clone(),
+    };
+    // Upstream creates the repository before its second lookup of the remote URL.
+    files::mkdir_if_missing(&repository_dir)?;
     start_late_trace2(environment);
 
     if options.verbosity >= 0 {
@@ -614,7 +621,6 @@ pub fn run(
             repo_name,
             filter,
             deepen,
-            source_path,
             is_bundle,
             repo_url,
             config_tags,
@@ -690,6 +696,16 @@ pub fn run(
     )?
     .ok_or_else(|| Error::fatal(message([&"bad repository '" as _, repo_name as _, &"'" as _])))?;
     let early_url = early_remote.url.first().cloned().unwrap_or_else(|| repo_url.clone());
+    // Upstream looks the remote URL up again and hands the path it finds to the transport.
+    let lookup = urls::get_repo_path(environment, &early_url)?;
+    let (source_path, is_bundle) = match lookup {
+        Some((path, bundle)) => (Some(path), bundle),
+        None => (None, early.is_bundle),
+    };
+    let transport_url = source_path.as_ref().map_or_else(
+        || early_url.clone(),
+        |path| path.as_os_str().as_bytes().to_vec(),
+    );
     let configured_specs_early = configured_fetch_specs(&early_config, &preview_remote);
     let default_spec_early = if revision.is_none() {
         let mut spec = b"+".to_vec();
@@ -719,7 +735,6 @@ pub fn run(
     } else {
         Some(options.server_options.clone())
     };
-    let transport_url = early_remote.url.first().cloned().unwrap_or_else(|| repo_url.clone());
     let helper_name = crate::transport::helper_for_url(&transport_url, early_remote.foreign_vcs.as_deref());
     let ext_scheme = helper_name.as_deref() == Some(b"ext".as_slice())
         && crate::transport::helper_scheme(&transport_url).is_some();
@@ -734,10 +749,12 @@ pub fn run(
     } else {
         directory.join(&git_dir_path)
     };
+    let mut transport_remote = early_remote.clone();
+    transport_remote.url = vec![transport_url];
     let mut transport = Transport::get(
         &early_env,
         &early_config,
-        &early_remote,
+        &transport_remote,
         Some(&options.upload_pack),
         server_options,
     )?;
@@ -799,8 +816,8 @@ pub fn run(
 
     setup::write_configs(environment, &repository, &submodule_entries)?;
     setup::reload(&mut repository, environment)?;
-    if early.is_bundle
-        && let Some(path) = &early.source_path
+    if is_bundle
+        && let Some(path) = &source_path
         && let Ok((header, _file)) = crate::bundle::read_bundle_header(path)
         && header.filter.is_some()
     {
@@ -1003,6 +1020,8 @@ pub fn run(
 
         Ok(Box::new(Mid {
             early_url,
+            source_path,
+            is_bundle,
             repository,
             remote_bundles,
             reject_shallow,
@@ -1024,8 +1043,8 @@ pub fn run(
     })()?;
 
     let (is_local, progress) = (|| -> Result<_> {
-        let Early { options, filter, source_path, is_bundle, .. } = &*early;
-        let Mid { repository, reject_shallow, .. } = &*mid;
+        let Early { options, filter, .. } = &*early;
+        let Mid { repository, reject_shallow, source_path, is_bundle, .. } = &*mid;
         let is_bundle = *is_bundle;
         let reject_shallow = *reject_shallow;
     let mut is_local = options.local != Some(false) && source_path.is_some() && !is_bundle;
@@ -1083,8 +1102,8 @@ pub fn run(
         Ok((is_local, progress))
     })()?;
     let lockfiles = (|| -> Result<Vec<Vec<u8>>> {
-        let Early { options, filter, deepen, source_path, depth_value, is_bundle, .. } = &*early;
-        let Mid { early_url, repository, remote_bundles, reject_shallow, branch_single, mapped_option, helper_transport, helper_fetched_early, helper_lockfiles, .. } = &mut *mid;
+        let Early { options, filter, deepen, depth_value, .. } = &*early;
+        let Mid { early_url, source_path, is_bundle, repository, remote_bundles, reject_shallow, branch_single, mapped_option, helper_transport, helper_fetched_early, helper_lockfiles, .. } = &mut *mid;
         let deepen = *deepen;
         let depth_value = *depth_value;
         let is_bundle = *is_bundle;
@@ -1187,7 +1206,7 @@ pub fn run(
                     return Err(Error::Status(128));
                 }
             } else {
-                let fetch_url = match &source_path {
+                let fetch_url = match source_path.as_ref() {
                     Some(path) => path.as_os_str().as_bytes().to_vec(),
                     None => early_url.clone(),
                 };
