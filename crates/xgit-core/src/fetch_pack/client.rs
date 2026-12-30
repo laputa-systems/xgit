@@ -123,6 +123,24 @@ impl Caps {
     }
 }
 
+/// Adds the client's trace2 session id to a v2 command's capabilities when configured and
+/// advertised by the server.
+pub(super) fn push_session_id(
+    request: &mut Vec<u8>,
+    environment: &Environment,
+    config: &Config,
+    caps: &Caps,
+) -> Result<()> {
+    if config.flag("transfer.advertisesid")?.unwrap_or(false) && caps.v2_supports(b"session-id") {
+        let mut copy = environment.clone();
+        let session = crate::trace2::session_id(&mut copy);
+        let mut line = b"session-id=".to_vec();
+        line.extend_from_slice(&session);
+        push_line(request, &line);
+    }
+    Ok(())
+}
+
 fn parse_hex_oid(hash: HashKind, text: &[u8]) -> Option<(Oid, &[u8])> {
     let hex_len = hash.hex_len();
     let (head, rest) = text.split_at_checked(hex_len)?;
@@ -160,6 +178,7 @@ pub fn discover_version<R: Read>(reader: &mut pktline::Reader<R>) -> Result<(Pro
         }
         ProtocolVersion::V0 => {}
     }
+    crate::trace2::data_integer("transfer", None, "negotiated-version", i64::from(version.number()));
     Ok((version, caps))
 }
 
@@ -1171,53 +1190,56 @@ impl Client<'_> {
                 continue;
             }
             if fetching == 0 {
-                let mut caps = String::new();
+                let mut caps: Vec<u8> = Vec::new();
                 if self.multi_ack == 2 {
-                    caps.push_str(" multi_ack_detailed");
+                    caps.extend_from_slice(b" multi_ack_detailed");
                 }
                 if self.multi_ack == 1 {
-                    caps.push_str(" multi_ack");
+                    caps.extend_from_slice(b" multi_ack");
                 }
                 if self.no_done {
-                    caps.push_str(" no-done");
+                    caps.extend_from_slice(b" no-done");
                 }
                 if self.use_sideband == 2 {
-                    caps.push_str(" side-band-64k");
+                    caps.extend_from_slice(b" side-band-64k");
                 } else if self.use_sideband == 1 {
-                    caps.push_str(" side-band");
+                    caps.extend_from_slice(b" side-band");
                 }
                 if self.args.deepen_relative {
-                    caps.push_str(" deepen-relative");
+                    caps.extend_from_slice(b" deepen-relative");
                 }
                 if self.use_thin_pack {
-                    caps.push_str(" thin-pack");
+                    caps.extend_from_slice(b" thin-pack");
                 }
                 if self.no_progress {
-                    caps.push_str(" no-progress");
+                    caps.extend_from_slice(b" no-progress");
                 }
                 if self.include_tag {
-                    caps.push_str(" include-tag");
+                    caps.extend_from_slice(b" include-tag");
                 }
                 if self.prefer_ofs_delta {
-                    caps.push_str(" ofs-delta");
+                    caps.extend_from_slice(b" ofs-delta");
                 }
                 if self.deepen_since_ok {
-                    caps.push_str(" deepen-since");
+                    caps.extend_from_slice(b" deepen-since");
                 }
                 if self.deepen_not_ok {
-                    caps.push_str(" deepen-not");
+                    caps.extend_from_slice(b" deepen-not");
                 }
                 if self.agent_supported {
-                    caps.push_str(&format!(" agent=git/{}", crate::COMPATIBLE_WITH));
+                    caps.extend_from_slice(format!(" agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
                 }
                 if advertise_sid && self.caps.supports(b"session-id") {
-                    caps.push_str(" session-id=00000000000000000000000000000000");
+                    let mut copy = self.environment.clone();
+                    let session = crate::trace2::session_id(&mut copy);
+                    caps.extend_from_slice(b" session-id=");
+                    caps.extend_from_slice(&session);
                 }
                 if self.args.filter != Filter::None {
-                    caps.push_str(" filter");
+                    caps.extend_from_slice(b" filter");
                 }
                 let mut line = format!("want {}", reference.oid).into_bytes();
-                line.extend_from_slice(caps.as_bytes());
+                line.extend_from_slice(&caps);
                 push_line(&mut request, &line);
             } else {
                 push_line(&mut request, format!("want {}", reference.oid).as_bytes());
@@ -1777,6 +1799,7 @@ impl Client<'_> {
         if self.caps.v2_supports(b"agent") {
             push_line(request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
         }
+        push_session_id(request, self.environment, self.config, &self.caps)?;
         if let Some(name) = self.caps.v2_value(b"object-format").map(<[u8]>::to_vec) {
             if HashKind::from_name(&name) != Some(self.client_hash) {
                 return Err(Error::fatal(message([
@@ -2225,7 +2248,6 @@ pub(super) fn negotiate_only<R: Transport>(
             restrict_commits.push(commit);
         }
     }
-    let _ = environment;
     let _ = repository;
     let _ = directory;
     let _ = refs;
@@ -2237,6 +2259,7 @@ pub(super) fn negotiate_only<R: Transport>(
         if caps.v2_supports(b"agent") {
             push_line(&mut request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
         }
+        push_session_id(&mut request, environment, config, caps)?;
         if let Some(name) = caps.v2_value(b"object-format") {
             push_line(&mut request, format!("object-format={}", String::from_utf8_lossy(name)).as_bytes());
         }
