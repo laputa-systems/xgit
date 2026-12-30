@@ -51,7 +51,7 @@ crates/xgit-cli/src/commands/verify_pack.rs	git	builtin/verify-pack.c	GPL-2.0-on
 crates/xgit-cli/src/commands/version.rs	git	help.c	GPL-2.0-only
 crates/xgit-cli/src/commands/write_tree.rs	git	builtin/write-tree.c	GPL-2.0-only
 crates/xgit-cli/src/context.rs	git	trace.c	GPL-2.0-only
-crates/xgit-cli/src/main.rs	git	git.c	GPL-2.0-only
+crates/xgit-cli/src/main.rs	git	git.c imap-send.c	GPL-2.0-only
 crates/xgit-cli/src/options.rs	git	parse-options.c	GPL-2.0-only
 crates/xgit-cli/tests/config.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/fsmonitor_daemon.rs	original	-	GPL-2.0-only
@@ -321,7 +321,7 @@ crates/xgit-core/src/help/levenshtein.rs	git	levenshtein.c	GPL-2.0-only
 crates/xgit-core/src/help/lists.rs	git	help.c git.c	GPL-2.0-only
 crates/xgit-core/src/help/table.rs	git	command-list.h git.c	GPL-2.0-only
 crates/xgit-core/src/help/unknown.rs	git	help.c levenshtein.c	GPL-2.0-only
-crates/xgit-core/src/help/usage.rs	git	builtin/bugreport.c builtin/credential-cache.c builtin/credential-cache--daemon.c builtin/diagnose.c builtin/difftool.c builtin/name-rev.c builtin/history.c builtin/interpret-trailers.c builtin/pack-redundant.c builtin/remote-ext.c builtin/remote-fd.c builtin/replay.c builtin/verify-commit.c	GPL-2.0-only
+crates/xgit-core/src/help/usage.rs	git	builtin/bugreport.c builtin/credential-cache.c builtin/credential-cache--daemon.c builtin/diagnose.c builtin/difftool.c builtin/name-rev.c builtin/history.c builtin/interpret-trailers.c builtin/pack-redundant.c builtin/remote-ext.c builtin/remote-fd.c builtin/replay.c builtin/verify-commit.c git-mergetool.sh git-quiltimport.sh git-request-pull.sh git-web--browse.sh imap-send.c	GPL-2.0-only
 crates/xgit-core/src/help/width.rs	git	utf8.c unicode-width.h	GPL-2.0-only
 crates/xgit-cli/src/commands/grep.rs	git	builtin/grep.c	GPL-2.0-only
 crates/xgit-core/src/grep.rs	git	grep.c	GPL-2.0-only

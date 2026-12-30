@@ -5,7 +5,7 @@ mod context;
 mod options;
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufWriter, Write as _};
+use std::io::{self, BufWriter, Read as _, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,6 +26,7 @@ use xgit_core::{Error, Result, trace2};
 
 use crate::commands::{COMMANDS, Setup, UPSTREAM, setup};
 use crate::context::{Context, write_error};
+use crate::options::{Opt, Rules, Syntax};
 
 const USAGE: &str = "\
 usage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]
@@ -254,16 +255,30 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
             if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| command == *candidate) {
                 return run_builtin(context, &command, &arguments, *run);
             }
-            if matches!(arguments.as_slice(), [word] if word == "-h") {
-                if let Some(usage) = help::unimplemented_usage(command.as_bytes()) {
-                    return Err(Error::Usage { text: usage.to_vec(), requested: true });
+            if let [word] = arguments.as_slice() {
+                if word == "-h" || word == "--help-all" {
+                    let kind = if word == "--help-all" { help::HelpKind::All } else { help::HelpKind::Short };
+                    if let Some(usage) = help::unimplemented_usage(command.as_bytes(), kind) {
+                        match usage.output {
+                            help::HelpOutput::Stdout => {
+                                return Err(Error::Usage { text: usage.text.to_vec(), requested: true });
+                            }
+                            help::HelpOutput::Stderr => {
+                                let _ = io::stderr().lock().write_all(usage.text);
+                                return Ok(1);
+                            }
+                        }
+                    }
                 }
-                if command == "pickaxe" {
+                if word == "-h" && command == "pickaxe" {
                     // Upstream's undocumented alias of blame, whose usage `-h` prints.
                     if let Some((_, run)) = COMMANDS.iter().find(|(candidate, _)| *candidate == "blame") {
                         return run_builtin(context, &command, &arguments, *run);
                     }
                 }
+            }
+            if command.as_bytes() == b"imap-send" {
+                return imap_send(context, &arguments);
             }
             if UPSTREAM.lines().any(|candidate| command == candidate) {
                 return Err(Error::Unsupported(message([&"command " as _, &command.as_bytes() as _])));
@@ -324,6 +339,115 @@ fn dispatch(context: &mut Context<'_>, name: &OsStr, arguments: &[OsString]) -> 
         let _ = io::stderr().lock().write_all(&text);
         return Ok(1);
     }
+}
+
+/// `git imap-send` before it opens the store. xgit excludes sending mail, but upstream still
+/// validates the command line, configuration and input first, so answer those failures the way
+/// upstream does and refuse only once there is a message to send.
+fn imap_send(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ImapOption {
+        Verbose,
+        Quiet,
+        Curl,
+        Draft,
+        Folder,
+        List,
+    }
+    static SYNTAX: Syntax<ImapOption> = Syntax {
+        usage: &[
+            "git imap-send [-v] [-q] [--[no-]curl] [--[no-]draft] [(--folder|-f) <folder>] < <mbox>",
+            "git imap-send --list",
+        ],
+        options: &[
+            Opt::new(ImapOption::Verbose, "v", "verbose", "be more verbose"),
+            Opt::new(ImapOption::Quiet, "q", "quiet", "be more quiet"),
+            Opt::new(ImapOption::Curl, "", "curl", "use libcurl to communicate with the IMAP server"),
+            Opt::new(ImapOption::Draft, "", "draft", "mark uploaded messages with the IMAP \\Draft flag"),
+            Opt::new(ImapOption::Folder, "f", "folder", "specify the IMAP folder").takes("folder"),
+            Opt::new(ImapOption::List, "", "list", "list all folders on the IMAP server"),
+        ],
+        rules: Rules { keep_dashdash: false, stop_at_non_option: false, keep_unknown: false },
+    };
+    const NO_HOST: &[u8] = b"error: no IMAP host specified\nhint: set the IMAP host with 'git config imap.host <host>'.\nhint: (e.g., 'git config imap.host imaps://imap.example.com')\n";
+    const NO_FOLDER: &[u8] = b"error: no IMAP folder specified\nhint: set the target folder with 'git config imap.folder <folder>'.\nhint: (e.g., 'git config imap.folder Drafts')\n";
+    let parsed = SYNTAX.parse(&context.environment, arguments)?;
+    if !parsed.arguments.is_empty() {
+        return Err(SYNTAX.misuse(None));
+    }
+    let mut folder = false;
+    let mut list = false;
+    for event in parsed.events {
+        match event.id {
+            ImapOption::Folder => folder = event.value.is_some(),
+            ImapOption::List => list = !event.negated,
+            ImapOption::Verbose | ImapOption::Quiet | ImapOption::Curl | ImapOption::Draft => {}
+        }
+    }
+
+    let config = context.config()?;
+    if config.string("imap.host")?.is_none() && config.string("imap.tunnel")?.is_none() {
+        let _ = io::stderr().lock().write_all(NO_HOST);
+        return Ok(1);
+    }
+    if list {
+        return Err(Error::unsupported(message([&"command " as _, &"imap-send" as _])));
+    }
+    if !folder && config.string("imap.folder")?.is_none() {
+        let _ = io::stderr().lock().write_all(NO_FOLDER);
+        return Ok(1);
+    }
+    let mut input = Vec::new();
+    io::stdin().lock().read_to_end(&mut input).map_err(|error| Error::Failed {
+        message: message([&"could not read from stdin: " as _, &errno_text(&error).as_bytes() as _]),
+        status: 1,
+    })?;
+    if input.is_empty() {
+        let _ = io::stderr().lock().write_all(b"nothing to send\n");
+        return Ok(1);
+    }
+    if imap_message_count(&input) == 0 {
+        let _ = io::stderr().lock().write_all(b"no messages found to send\n");
+        return Ok(1);
+    }
+    Err(Error::unsupported(message([&"command " as _, &"imap-send" as _])))
+}
+
+fn imap_message_count(input: &[u8]) -> usize {
+    let mut count = 0;
+    let mut start = 0;
+    loop {
+        if input[start..].starts_with(b"From ") && imap_has_headers(&input[start..]) {
+            count += 1;
+        }
+        let Some(rest) = input.get(start + 5..) else { break };
+        let Some(offset) = rest.windows(6).position(|window| window == b"\nFrom ") else { break };
+        start += 5 + offset + 1;
+    }
+    count
+}
+
+/// Upstream `has_required_headers`: `From: `, `Date: ` and `Subject: ` before the blank line.
+fn imap_has_headers(message: &[u8]) -> bool {
+    let (mut from, mut date, mut subject) = (false, false, false);
+    let mut lines = message.split(|&byte| byte == b'\n');
+    let _ = lines.next();
+    for line in lines {
+        if line.is_empty() || line == b"\r" {
+            break;
+        }
+        let starts = |prefix: &[u8]| {
+            line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+        };
+        if starts(b"From: ") {
+            from = true;
+        } else if starts(b"Date: ") {
+            date = true;
+        } else if starts(b"Subject: ") {
+            subject = true;
+        }
+    }
+    from && date && subject
 }
 
 fn is_deprecated(command: &OsStr) -> bool {
