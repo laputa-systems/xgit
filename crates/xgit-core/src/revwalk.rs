@@ -10,9 +10,10 @@ mod prio_queue;
 mod revision;
 mod simplify;
 
+#[doc(inline)]
 pub use revision::{
     Flags, RevCommit, RevOptions, Revision, SortOrder, ANCESTRY_PATH, BOUNDARY, NOT_USER_GIVEN,
-    BOTTOM, PATCHSAME, SEEN, SHOWN, SYMMETRIC_LEFT, TREESAME, UNINTERESTING,
+    BOTTOM, PATCHSAME, SEEN, SHOWN, SYMMETRIC_LEFT, TREESAME, UNINTERESTING, stdin_lines,
 };
 pub(crate) use revision::Pending;
 

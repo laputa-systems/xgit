@@ -1743,7 +1743,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 read_from_stdin = true;
                 let mut bytes = Vec::new();
                 io::stdin().read_to_end(&mut bytes).map_err(|error| Error::io("cannot read", std::path::Path::new("<stdin>"), &error))?;
-                let lines = split_stdin_lines(&bytes);
+                let lines = xgit_core::revwalk::stdin_lines(&bytes);
                 let mut local_flags: u32 = 0;
                 let mut local_end_of_options = false;
                 let mut seen_stdin_dashdash = false;
@@ -2455,24 +2455,6 @@ fn bitmap_index_usable(odb: &Odb, config: &Config) -> Result<bool> {
         }
         None => Ok(false),
     }
-}
-
-fn split_stdin_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let end = bytes[start..].iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |at| start + at);
-        let mut line = &bytes[start..end];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
-        lines.push(line.to_vec());
-        if end == bytes.len() {
-            break;
-        }
-        start = end + 1;
-    }
-    lines
 }
 
 fn long_value(argv: &[Vec<u8>], i: &mut usize, name: &str, arg: &[u8]) -> Result<Option<Vec<u8>>> {
