@@ -50,7 +50,6 @@ t5537-fetch-shallow	16
 t5539-fetch-http-shallow	3
 t5547-push-quarantine	7-8
 t5581-http-curl-verbose	2
-t5618-alternate-refs	6,9
 t5619-clone-local-ambiguous-transport	2
 t5810-proto-disable-local	53
 t6000-rev-list-misc	10,24

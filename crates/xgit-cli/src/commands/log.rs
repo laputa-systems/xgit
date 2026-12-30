@@ -25,9 +25,8 @@ use xgit_core::object_name::{Answer, ObjectNames};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
-use xgit_core::repository::Repository;
 use xgit_core::pretty::{self, CommitFormat, FormatSpec, PrettyCommit, ReflogView};
-use xgit_core::refs::{Refs, Resolution, Target};
+use xgit_core::refs::{Refs, Target};
 use xgit_core::revwalk::{stdin_lines, Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
 use xgit_core::{Error, Result};
 
@@ -235,9 +234,7 @@ fn read_log_config(config: &Config, interactive: bool) -> Result<LogConfig> {
 }
 
 struct Cli<'a> {
-    repository: &'a Repository,
     environment: &'a Environment,
-    refs: &'a Refs,
     odb: &'a Odb,
     names: &'a ObjectNames<'a>,
     config: &'a Config,
@@ -305,7 +302,6 @@ struct Cli<'a> {
     default_follow: FollowMode,
     graph_indent_config: bool,
     simplify_by_decoration: bool,
-    source_map: HashMap<Oid, Vec<u8>>,
     ambiguous_args: Vec<Vec<u8>>,
     /// Upstream `is_inside_work_tree`: the starting directory is inside the worktree.
     inside_work_tree: bool,
@@ -323,44 +319,6 @@ struct Cli<'a> {
 }
 
 impl<'a> Cli<'a> {
-    fn peeled_oid(&self, oid: Oid) -> Oid {
-        match self.odb.peel_tags(&oid) {
-            Ok(Some((peeled, _))) => peeled,
-            _ => oid,
-        }
-    }
-
-    fn add_source(&mut self, arg: &[u8], flags: u32) {
-        let _ = flags;
-        if arg.contains(&b'.') {
-            let bytes = arg;
-            if let Some(at) = bytes.windows(2).position(|pair| pair == b"..") {
-                let mut right = &bytes[at + 2..];
-                let symmetric = right.first() == Some(&b'.');
-                if symmetric {
-                    right = &right[1..];
-                }
-                let left = if at == 0 { b"HEAD".as_slice() } else { &bytes[..at] };
-                if let Ok(Some(oid)) = self.revision.resolve_committish(left) {
-                    let oid = self.peeled_oid(oid);
-                    self.source_map.insert(oid, left.to_vec());
-                }
-                let _ = symmetric;
-                let right_name = if right.is_empty() { b"HEAD".as_slice() } else { right };
-                if let Ok(Some(oid)) = self.revision.resolve_committish(right_name) {
-                    let oid = self.peeled_oid(oid);
-                    self.source_map.insert(oid, right_name.to_vec());
-                }
-                return;
-            }
-        }
-        let name = if let Some(rest) = arg.strip_prefix(b"^") { rest } else { arg };
-        if let Ok(Some(oid)) = self.revision.resolve_committish(name) {
-            let oid = self.peeled_oid(oid);
-            self.source_map.insert(oid, name.to_vec());
-        }
-    }
-
     fn add_revision_arg(&mut self, arg: &[u8]) -> Result<bool> {
         let accepted = self.revision.add_revision_arg(arg, self.flags)?;
         if accepted {
@@ -374,7 +332,6 @@ impl<'a> Cli<'a> {
                     self.ambiguous_args.push(arg.to_vec());
                 }
             }
-            self.add_source(arg, self.flags);
         }
         Ok(accepted)
     }
@@ -488,43 +445,18 @@ impl<'a> Cli<'a> {
     ) -> Result<bool> {
         if arg == b"--all" {
             self.revision.add_all_refs(*flags)?;
-            for reference in self.refs.list(b"refs/")? {
-                let oid = self.peeled_oid(reference.oid);
-                self.source_map.insert(oid, reference.name.clone());
-            }
-            if let Resolution::Found { oid, .. } = self.refs.resolve(b"HEAD")? {
-                self.source_map.insert(oid, b"HEAD".to_vec());
-            }
             return Ok(true);
         }
         if arg == b"--branches" {
             self.revision.add_branch_refs(None, *flags)?;
-            for reference in self.refs.list(b"refs/heads/")? {
-                if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
-                    let oid = self.peeled_oid(reference.oid);
-                    self.source_map.insert(oid, short.to_vec());
-                }
-            }
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--branches=") {
             self.revision.add_branch_refs(Some(pattern), *flags)?;
-            for reference in self.refs.list(b"refs/heads/")? {
-                if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
-                    let oid = self.peeled_oid(reference.oid);
-                    self.source_map.insert(oid, short.to_vec());
-                }
-            }
             return Ok(true);
         }
         if arg == b"--tags" {
             self.revision.add_tag_refs(None, *flags)?;
-            for reference in self.refs.list(b"refs/tags/")? {
-                if let Some(short) = reference.name.strip_prefix(b"refs/tags/") {
-                    let oid = self.peeled_oid(reference.oid);
-                    self.source_map.insert(oid, short.to_vec());
-                }
-            }
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--tags=") {
@@ -553,27 +485,6 @@ impl<'a> Cli<'a> {
         }
         if arg == b"--bisect" {
             self.revision.add_bisect_refs(*flags)?;
-            let terms_path = self.repository.git_dir.join("BISECT_TERMS");
-            let (bad, good) = match std::fs::read(&terms_path) {
-                Ok(data) => {
-                    let mut lines = data.split(|&byte| byte == b'\n');
-                    let bad = lines.next().unwrap_or_default().to_vec();
-                    let good = lines.next().unwrap_or_default().to_vec();
-                    (bad, good)
-                }
-                Err(_) => (b"bad".to_vec(), b"good".to_vec()),
-            };
-            for term in [bad, good] {
-                let mut prefix = b"refs/bisect/".to_vec();
-                prefix.extend_from_slice(&term);
-                for reference in self.refs.list(&prefix)? {
-                    let oid = match self.refs.resolve(&reference.name)? {
-                        Resolution::Found { oid, .. } => oid,
-                        _ => continue,
-                    };
-                    self.source_map.entry(oid).or_insert(reference.name.clone());
-                }
-            }
             return Ok(true);
         }
         if arg == b"--reflog" {
@@ -674,7 +585,6 @@ impl<'a> Cli<'a> {
             if !self.revision.add_revision_arg(line, flags)? {
                 return Err(fatal([b"bad revision '".as_slice(), line, b"'"].concat()));
             }
-            self.add_source(line, flags);
         }
         if seen_dashdash {
             for line in lines.iter().skip(index) {
@@ -1705,9 +1615,7 @@ fn run_inner(
         }
         let revision = Revision::new(&odb, &repository, environment, &directory, &refs, &config);
         let mut cli = Cli {
-            repository: &repository,
             environment,
-            refs: &refs,
             odb: &odb,
             names: &names,
             config: &config,
@@ -1775,7 +1683,6 @@ fn run_inner(
             default_follow: cfg.default_follow,
             graph_indent_config: cfg.graph_indent,
             simplify_by_decoration: false,
-            source_map: HashMap::new(),
             ambiguous_args: Vec::new(),
             inside_work_tree: repository
                 .work_tree
@@ -2138,18 +2045,8 @@ fn run_inner(
                     b"ambiguous argument 'HEAD': unknown revision or path not in the working tree.".to_vec(),
                 ));
             }
-            if let Ok(Some(oid)) = cli.revision.resolve_committish(b"HEAD") {
-                let oid = cli.peeled_oid(oid);
-                cli.source_map.insert(oid, b"HEAD".to_vec());
-            }
         }
-        let source_map = if cli.walk_reflogs { HashMap::new() } else { std::mem::take(&mut cli.source_map) };
         let show_source = cli.source || want.source;
-        let sources = if show_source && !cli.walk_reflogs {
-            Some(source_map)
-        } else {
-            None
-        };
         if show_source {
             cli.source = true;
         }
@@ -2278,7 +2175,7 @@ fn run_inner(
             &config,
             mailmap.as_ref(),
             decorations.as_ref(),
-            sources,
+            None,
             Some(&cli.grep),
             notes.as_ref(),
             display_notes,
@@ -2326,6 +2223,9 @@ fn run_inner(
             }
         } else {
             cli.revision.prepare()?;
+            if show_source {
+                tree.sources = Some(cli.revision.take_sources());
+            }
             let mut commits = Vec::new();
             while let Some(commit) = cli.revision.next_commit()? {
                 commits.push(commit);

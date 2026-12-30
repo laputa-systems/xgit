@@ -243,6 +243,7 @@ pub struct Revision<'a> {
     pub(super) nodes: Vec<Node>,
     pub(super) index: HashMap<Oid, usize>,
     pub(super) object_flags: HashMap<Oid, u32>,
+    pub(super) sources: HashMap<Oid, Vec<u8>>,
     pub(super) pending: Vec<Pending>,
     pub(super) objects_pending: Vec<Pending>,
     pub(super) ref_excluded: Vec<Vec<u8>>,
@@ -305,6 +306,7 @@ impl<'a> Revision<'a> {
             nodes: Vec::new(),
             index: HashMap::new(),
             object_flags: HashMap::new(),
+            sources: HashMap::new(),
             pending: Vec::new(),
             objects_pending: Vec::new(),
             ref_excluded: Vec::new(),
@@ -420,6 +422,11 @@ impl<'a> Revision<'a> {
 
     pub fn object_flags(&self, oid: &Oid) -> u32 {
         self.object_flags.get(oid).copied().unwrap_or(0)
+    }
+
+    /// Upstream `revs->sources`: the name each commit was reached by first.
+    pub fn take_sources(&mut self) -> HashMap<Oid, Vec<u8>> {
+        std::mem::take(&mut self.sources)
     }
 
     pub fn set_object_flags(&mut self, oid: Oid, bits: u32) {
@@ -1685,6 +1692,9 @@ impl<'a> Revision<'a> {
                 }
                 self.set_flag(oid, SEEN);
                 self.set_flag(oid, flags);
+                if !name.is_empty() {
+                    self.sources.entry(oid).or_insert(name);
+                }
                 if flags & UNINTERESTING != 0 {
                     self.mark_parents_uninteresting(oid)?;
                     self.options.limited = true;

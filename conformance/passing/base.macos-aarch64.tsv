@@ -629,7 +629,7 @@ t5614-clone-submodules-shallow	1-9
 t5615-alternate-env	1-10
 t5616-partial-clone	1-49
 t5617-clone-submodules-remote	1-9
-t5618-alternate-refs	1-8,10-11
+t5618-alternate-refs	1-11
 t5619-clone-local-ambiguous-transport	1
 t5620-backfill	1-22,24-26
 t5621-clone-revision	1-13
