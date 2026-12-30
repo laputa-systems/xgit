@@ -820,3 +820,45 @@ fn check_hooks(format: RefFormat) {
     world.git(&["config", "hook.mine.command", ": true"]);
     assert_eq!(fails(&world), None);
 }
+
+#[test]
+fn deleting_refs_runs_the_packed_transaction_hook() {
+    let pair = Pair::new("packed-hook", RefFormat::Files, HashKind::Sha1);
+    let zero = Oid::null(HashKind::Sha1).to_string();
+    let [one, two] = [1, 2].map(|number| pair.commit(number));
+    pair.update(&[set("refs/heads/packed", one)]);
+    for world in [&pair.upstream, &pair.xgit] {
+        world.git(&["pack-refs", "--all"]);
+    }
+    pair.update(&[set("refs/heads/fresh", two)]);
+    for world in [&pair.upstream, &pair.xgit] {
+        let hook = world.root().join(".git/hooks/reference-transaction");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho \"$*\" >>actual\nwhile read -r line; do printf \"%s\\n\" \"$line\"; done >>actual\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let recorded = |world: &World| fs::read_to_string(world.root().join("actual")).unwrap();
+    let line = |name: &str| format!("{zero} {zero} {name}\n");
+    let packed_line = line("refs/heads/packed");
+    pair.update(&[delete("refs/heads/packed")]);
+    let packed = format!(
+        "preparing\n{packed_line}preparing\n{packed_line}prepared\n{packed_line}prepared\n\
+         {packed_line}committed\n{packed_line}committed\n{packed_line}"
+    );
+    assert_eq!(recorded(&pair.upstream), packed, "upstream runtime");
+    assert_eq!(recorded(&pair.xgit), packed);
+    for world in [&pair.upstream, &pair.xgit] {
+        fs::remove_file(world.root().join("actual")).unwrap();
+    }
+    let fresh_line = line("refs/heads/fresh");
+    pair.update(&[delete("refs/heads/fresh")]);
+    let fresh = format!(
+        "preparing\n{fresh_line}aborted\n{fresh_line}prepared\n{fresh_line}committed\n{fresh_line}"
+    );
+    assert_eq!(recorded(&pair.upstream), fresh, "upstream runtime");
+    assert_eq!(recorded(&pair.xgit), fresh);
+}
