@@ -11,7 +11,7 @@ use crate::index::Index;
 use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::Oid;
-use crate::refs::{Refs, Resolution};
+use crate::refs::{Refs, Resolution, Target};
 use crate::repository::Repository;
 use crate::{Error, Result};
 
@@ -259,6 +259,49 @@ pub(crate) fn push_unpushed_submodules(
         return Ok(true);
     }
     let Some(work_tree) = options.repository.work_tree.as_deref() else { return Ok(true) };
+    if options.remote_configured {
+        let superproject_head = match options.refs.read(b"HEAD")? {
+            Some(Target::Symbolic(name)) => name,
+            Some(Target::Oid(_)) => b"HEAD".to_vec(),
+            _ => return Err(Error::fatal("Failed to resolve HEAD as a valid ref.")),
+        };
+        for path in &needs_pushing {
+            super::validate_submodule_path(work_tree, path)?;
+            let Some(sub) = open_submodule(
+                options.environment,
+                options.repository,
+                options.refs,
+                options.odb,
+                options.directory,
+                path,
+            )?
+            else {
+                continue;
+            };
+            if let Err(error) = super::misc::check_push(
+                &sub.repository,
+                &sub.refs,
+                &superproject_head,
+                options.remote_name,
+                options.refspecs,
+            ) {
+                let (prefix, text): (&[u8], &[u8]) = match &error {
+                    Error::Fatal(text) => (b"fatal: ", text),
+                    Error::Failed { message, .. } => (b"error: ", message),
+                    Error::Unsupported(what) => (b"xgit: unsupported: ", what),
+                    _ => return Err(error),
+                };
+                let _ = err.write_all(prefix);
+                let _ = err.write_all(&crate::ctype::without_controls(text));
+                let _ = err.write_all(b"\n");
+                return Err(Error::fatal(message([
+                    &"process for submodule '" as _,
+                    &path.as_slice() as _,
+                    &"' failed" as _,
+                ])));
+            }
+        }
+    }
     for path in needs_pushing {
         super::validate_submodule_path(work_tree, &path)?;
         let mut line = b"Pushing submodule '".to_vec();
