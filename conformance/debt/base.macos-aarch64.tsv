@@ -47,7 +47,6 @@ t3500-cherry	5
 t3510-cherry-pick-sequence	58-59
 t3514-cherry-pick-revert-gpg	4-5,10-13,18-19,22-23,28-31,36
 t3900-i18n-commit	35-38
-t3901-i18n-patch	4-20
 t4025-hunk-header	2
 t4030-diff-textconv	9
 t4054-diff-bogus-tree	14
