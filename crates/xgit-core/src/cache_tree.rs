@@ -220,10 +220,9 @@ impl CacheTree {
     }
 
     /// Whether this tree and every subtree of it have their object in the database. Upstream
-    /// `cache_tree_fully_valid`. A tree object that a promisor remote promised counts as missing,
-    /// because xgit cannot fetch it.
+    /// `cache_tree_fully_valid`.
     pub fn fully_valid(&self, odb: &Odb) -> Result<bool> {
-        if self.entry_count < 0 || !contains(odb, &self.oid)? {
+        if self.entry_count < 0 || !contains_or_fetch(odb, &self.oid)? {
             return Ok(false);
         }
         for child in &self.children {
@@ -249,6 +248,9 @@ impl CacheTree {
         }
         if !verify_cache(index, flags.silent, odb.notices()) {
             return Ok(false);
+        }
+        if !flags.missing_ok && odb.has_promisor_remote() {
+            prefetch_entries(odb, index)?;
         }
         let hash = odb.hash();
         let empty_tree = object::hash_object(hash, ObjectKind::Tree, b"")?;
@@ -352,9 +354,35 @@ impl Input<'_> {
     }
 }
 
-/// Whether `oid` is in the object database, as the upstream checks that do not fetch asked.
+/// Fetches, in one request, the objects of the entries whose existence `CacheTree::update` will
+/// check. Upstream `prefetch_cache_entries(istate, must_check_existence, repo)`.
+fn prefetch_entries(odb: &Odb, index: &Index) -> Result<()> {
+    let mut to_fetch: Vec<Oid> = Vec::new();
+    for entry in index.entries() {
+        if entry.mode == Mode::GITLINK || entry.skip_worktree {
+            continue;
+        }
+        if matches!(odb.info_without_lazy_fetch(&entry.oid), Ok(Some(_))) {
+            continue;
+        }
+        to_fetch.push(entry.oid);
+    }
+    if !to_fetch.is_empty() {
+        odb.fetch_promised(&to_fetch)?;
+    }
+    Ok(())
+}
+
+/// Whether `oid` is in the object database without asking a promisor remote for it. Upstream
+/// `odb_has_object` with `ODB_HAS_OBJECT_RECHECK_PACKED`.
 fn contains(odb: &Odb, oid: &Oid) -> Result<bool> {
     odb.exists(oid).map_err(Error::from)
+}
+
+/// Whether `oid` is in the object database, fetching it from a promisor remote if it is not.
+/// Upstream `odb_has_object` with `ODB_HAS_OBJECT_RECHECK_PACKED | ODB_HAS_OBJECT_FETCH_PROMISOR`.
+fn contains_or_fetch(odb: &Odb, oid: &Oid) -> Result<bool> {
+    Ok(odb.info(oid).map_err(Error::from)?.is_some())
 }
 
 /// Upstream `verify_cache`, whose result is whether the index may become a tree. A `false` comes
@@ -462,7 +490,7 @@ fn update_one(
         tree.oid = first.oid;
         return Ok(Consumed::Entries(1));
     }
-    if tree.entry_count >= 0 && contains(context.odb, &tree.oid)? {
+    if tree.entry_count >= 0 && contains_or_fetch(context.odb, &tree.oid)? {
         return Ok(Consumed::Entries(tree.entry_count as usize));
     }
     for child in &mut tree.children {
@@ -550,13 +578,8 @@ fn update_one(
             || context.odb.has_promisor_remote() && entry.skip_worktree;
         let present = if oid.is_null() {
             false
-        } else if missing_ok || contains(context.odb, &oid)? {
-            true
-        } else if context.odb.has_promisor_remote() {
-            let text = format!("fetching the missing object {oid} from a promisor remote");
-            return Err(Error::unsupported(text));
         } else {
-            false
+            missing_ok || contains_or_fetch(context.odb, &oid)?
         };
         if !present {
             if expected_missing {
@@ -1046,6 +1069,37 @@ mod tests {
         let answer = write_tree(&mut index, &odb, &writer, flags, None).unwrap();
         let expected = tree_oid(HashKind::Sha1, &[("100644", "a", blob), ("100644", "gone", missing)]);
         assert_eq!(answer, Answer::Tree(expected));
+    }
+
+    #[test]
+    fn a_promisor_remote_covers_skipped_entries_and_does_not_hide_missing_objects() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut fixture = Fixture::new("cache-tree-promisor", hash);
+            fixture.configure("[remote \"o\"]\n\tpromisor = true\n");
+            let blob = fixture.put(ObjectKind::Blob, b"x");
+            let missing = object::hash_object(hash, ObjectKind::Blob, b"absent").unwrap();
+            let odb = fixture.odb();
+            assert!(odb.has_promisor_remote());
+            let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+
+            let mut index = index_with(&fixture, &[(b"a", Mode::FILE, blob), (b"gone", Mode::FILE, missing)]);
+            let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
+            assert_eq!(answer, Answer::UnmergedIndex);
+            assert_eq!(
+                texts(&odb),
+                format!("error: invalid object 100644 {missing} for 'gone'\n").into_bytes()
+            );
+
+            let settings = Settings::from_config(&fixture.repository.config).unwrap();
+            let mut index = index_with(&fixture, &[(b"a", Mode::FILE, blob)]);
+            let mut skipped = Entry::new(b"gone".to_vec(), Stage::Merged, Mode::FILE, missing);
+            skipped.skip_worktree = true;
+            index.add(skipped, AddOptions { add: true, replace: true }, &settings).unwrap();
+            let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
+            let expected = tree_oid(hash, &[("100644", "a", blob), ("100644", "gone", missing)]);
+            assert_eq!(answer, Answer::Tree(expected));
+            assert!(texts(&odb).is_empty());
+        }
     }
 
     #[test]
