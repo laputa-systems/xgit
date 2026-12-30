@@ -52,11 +52,19 @@ pub(crate) fn extra_headers_without_signatures(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The author identity with the date ignored, as `--reset-author-date`/`--ignore-date` asks.
-pub(crate) fn author_without_date(
+/// The current time as an identity date; one reading is shared by an author and a
+/// committer whose dates are reset, as upstream's cached `ident_default_date`.
+pub(crate) fn reset_date() -> Vec<u8> {
+    crate::date::datestamp(crate::date::current_time())
+}
+
+/// The author identity with the date reset to `date`, as `--reset-author-date`/`--ignore-date`
+/// asks.
+pub(crate) fn author_with_date(
     environment: &Environment,
     settings: &IdentSettings,
     author: &[u8],
+    date: &[u8],
 ) -> SResult<Vec<u8>> {
     let Some(split) = ident::split_ident_line(author) else {
         let mut text = b"invalid author identity '".to_vec();
@@ -70,7 +78,24 @@ pub(crate) fn author_without_date(
         Some(split.name),
         Some(split.mail),
         ident::Role::Author,
-        None,
+        Some(date),
+        IdentFlags::STRICT,
+    )
+    .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
+}
+
+fn committer_with_date(
+    environment: &Environment,
+    settings: &IdentSettings,
+    date: &[u8],
+) -> SResult<Vec<u8>> {
+    ident::fmt_ident(
+        environment,
+        settings,
+        environment.get("GIT_COMMITTER_NAME").map(OsStr::as_bytes),
+        environment.get("GIT_COMMITTER_EMAIL").map(OsStr::as_bytes),
+        ident::Role::Committer,
+        Some(date),
         IdentFlags::STRICT,
     )
     .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
@@ -80,39 +105,22 @@ pub(crate) fn author_without_date(
 pub(crate) fn committer_with_author_date(
     environment: &Environment,
     settings: &IdentSettings,
-    author: Option<&[u8]>,
-    ignore_date: bool,
+    author: &[u8],
 ) -> SResult<Vec<u8>> {
-    let mut date = None;
-    if !ignore_date {
-        let Some(author) = author else {
-            return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
-        };
-        let Some(split) = ident::split_ident_line(author) else {
-            return Err(Failure::Fatal(Error::Fatal(format!(
-                "invalid author identity '{}'",
-                String::from_utf8_lossy(author)
-            ).into_bytes())));
-        };
-        let (Some(author_date), Some(tz)) = (split.date, split.tz) else {
-            return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
-        };
-        let mut value = b"@".to_vec();
-        value.extend_from_slice(author_date);
-        value.push(b' ');
-        value.extend_from_slice(tz);
-        date = Some(value);
-    }
-    ident::fmt_ident(
-        environment,
-        settings,
-        environment.get("GIT_COMMITTER_NAME").map(OsStr::as_bytes),
-        environment.get("GIT_COMMITTER_EMAIL").map(OsStr::as_bytes),
-        ident::Role::Committer,
-        date.as_deref(),
-        IdentFlags::STRICT,
-    )
-    .map_err(|failure| Failure::Fatal(ident::report_failure(failure)))
+    let Some(split) = ident::split_ident_line(author) else {
+        return Err(Failure::Fatal(Error::Fatal(format!(
+            "invalid author identity '{}'",
+            String::from_utf8_lossy(author)
+        ).into_bytes())));
+    };
+    let (Some(author_date), Some(tz)) = (split.date, split.tz) else {
+        return Err(Failure::Fatal(Error::Fatal(b"corrupt author: missing date information".to_vec())));
+    };
+    let mut date = b"@".to_vec();
+    date.extend_from_slice(author_date);
+    date.push(b' ');
+    date.extend_from_slice(tz);
+    committer_with_date(environment, settings, &date)
 }
 
 const UTF8_COMMIT_WARNING: &[u8] = b"Warning: commit message did not conform to UTF-8.\n\
@@ -472,14 +480,19 @@ pub(crate) fn try_to_commit(
     };
     let options = session.options.clone();
     if options.ignore_date {
-        author_ident = author_without_date(session.environment, &session.ident_settings, &author_ident)?;
+        let date = reset_date();
+        author_ident = author_with_date(
+            session.environment,
+            &session.ident_settings,
+            &author_ident,
+            &date,
+        )?;
     }
     let committer = if options.committer_date_is_author_date {
         committer_with_author_date(
             session.environment,
             &session.ident_settings,
-            Some(&author_ident),
-            options.ignore_date,
+            &author_ident,
         )?
     } else {
         ident::committer_info(session.environment, &session.ident_settings, IdentFlags::STRICT)
@@ -715,12 +728,14 @@ fn run_git_commit(
     }
     let committer_date_is_author_date = session.options.committer_date_is_author_date;
     let ignore_date = session.options.ignore_date;
-    if committer_date_is_author_date {
-        let date = if ignore_date { Vec::new() } else { author_date.unwrap_or_default() };
-        environment.set("GIT_COMMITTER_DATE", OsString::from_vec(date));
-    }
     if ignore_date {
-        environment.set("GIT_AUTHOR_DATE", OsString::new());
+        let date = reset_date();
+        environment.set("GIT_AUTHOR_DATE", OsString::from_vec(date.clone()));
+        if committer_date_is_author_date {
+            environment.set("GIT_COMMITTER_DATE", OsString::from_vec(date));
+        }
+    } else if committer_date_is_author_date {
+        environment.set("GIT_COMMITTER_DATE", OsString::from_vec(author_date.unwrap_or_default()));
     }
     let mut arguments: Vec<OsString> = vec![OsString::from("commit")];
     if flags & VERIFY_MSG == 0 {
@@ -875,4 +890,31 @@ pub(crate) fn continue_single_pick(session: &mut Session<'_, '_>, edit: i32) -> 
         push_argument(&mut arguments, b"--cleanup=strip");
     }
     spawn_commit_child(session, &environment, &arguments, CommitChildOutput::Inherit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_dates_share_one_clock_reading() {
+        let mut environment = Environment::default();
+        environment.set("GIT_AUTHOR_NAME", "A U Thor");
+        environment.set("GIT_AUTHOR_EMAIL", "author@example.com");
+        environment.set("GIT_AUTHOR_DATE", "1112912113 -0700");
+        environment.set("GIT_COMMITTER_NAME", "C O Mitter");
+        environment.set("GIT_COMMITTER_EMAIL", "committer@example.com");
+        environment.set("GIT_COMMITTER_DATE", "1112912999 -0700");
+        let settings = IdentSettings::default();
+        let original = b"A U Thor <author@example.com> 123456 +0300";
+        let date = b"1700000000 -0800";
+        let author = author_with_date(&environment, &settings, original, date)
+            .ok()
+            .expect("reset author");
+        let committer = committer_with_author_date(&environment, &settings, &author)
+            .ok()
+            .expect("copy date");
+        assert_eq!(author, b"A U Thor <author@example.com> 1700000000 -0800");
+        assert_eq!(committer, b"C O Mitter <committer@example.com> 1700000000 -0800");
+    }
 }

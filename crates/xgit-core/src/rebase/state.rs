@@ -276,10 +276,17 @@ pub fn write_basic_state(
         }
         write("trailer", &data)?;
     }
+    let mut apply_opts = Vec::new();
     if let Some(whitespace) = &options.whitespace {
         let mut token = b"--whitespace=".to_vec();
         token.extend_from_slice(whitespace);
-        let mut data = quote_cmdline(std::slice::from_ref(&token));
+        apply_opts.push(token);
+    }
+    if options.apply_ignore_whitespace {
+        apply_opts.push(b"--ignore-whitespace".to_vec());
+    }
+    if !apply_opts.is_empty() {
+        let mut data = quote_cmdline(&apply_opts);
         data.push(b'\n');
         write("apply-opt", &data)?;
     }
@@ -407,6 +414,8 @@ pub fn read_replay_opts(session: &mut Session<'_, '_>, options: &mut ReplayOptio
         for word in words {
             if let Some(action) = word.strip_prefix(b"--whitespace=") {
                 options.whitespace = Some(action.to_vec());
+            } else if word == b"--ignore-whitespace" {
+                options.apply_ignore_whitespace = true;
             }
         }
     }
@@ -1007,6 +1016,8 @@ pub fn replay_options(options: &Options, config: &crate::config::Config) -> Resu
         .git_am_opts
         .iter()
         .find_map(|option| option.strip_prefix(b"--whitespace=").map(<[u8]>::to_vec));
+    replay.apply_ignore_whitespace =
+        options.git_am_opts.iter().any(|option| option == b"--ignore-whitespace");
     Ok(replay)
 }
 
