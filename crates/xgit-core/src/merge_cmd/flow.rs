@@ -2,11 +2,13 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::PathBuf;
 
 use crate::commit::{self, CleanupMode};
 use crate::config::Config;
 use crate::convert::CheckoutMetadata;
 use crate::error::message;
+use crate::help;
 use crate::ident::{self, IdentFlags};
 use crate::index::{FullIndex, Index, Stage, Worktree, WritePolicy};
 use crate::lockfile::Lock;
@@ -21,7 +23,7 @@ use crate::{Error, Result};
 use super::commit as merging;
 use super::message as merge_message;
 use super::state;
-use super::strategy::{self, StrategyResult};
+use super::strategy;
 use super::{FastForward, Session};
 
 fn resolve_head_commit(session: &Session<'_, '_>) -> Result<Option<Oid>> {
@@ -178,10 +180,42 @@ fn strategy_attrs(name: &[u8]) -> Option<StrategyAttrs> {
     }
 }
 
-fn fail_unknown_strategy(session: &mut Session<'_, '_>, name: &[u8]) -> Result<u8> {
+/// Upstream `get_strategy`'s command list: `git-merge-*` in the exec path and on `$PATH`,
+/// keeping only the compiled strategies in the main list.
+fn strategy_commands(session: &Session<'_, '_>) -> Result<help::CommandNames> {
+    let exec_path = match session.environment.get("GIT_EXEC_PATH").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let path = help::installation_path("libexec/git-core")?;
+            PathBuf::from(std::ffi::OsString::from_vec(path))
+        }
+    };
+    let mut commands = help::load_command_list(session.environment, Some(&exec_path), b"git-merge-");
+    commands.main.retain(|name| strategy_attrs(name).is_some());
+    Ok(commands)
+}
+
+fn fail_unknown_strategy(
+    session: &mut Session<'_, '_>,
+    name: &[u8],
+    commands: &help::CommandNames,
+) -> Result<u8> {
     let mut text = b"Could not find merge strategy '".to_vec();
     text.extend_from_slice(name);
-    text.extend_from_slice(b"'.\n");
+    text.extend_from_slice(b"'.\nAvailable strategies are:");
+    for strategy in &commands.main {
+        text.push(b' ');
+        text.extend_from_slice(strategy);
+    }
+    text.extend_from_slice(b".\n");
+    if !commands.other.is_empty() {
+        text.extend_from_slice(b"Available custom strategies are:");
+        for strategy in &commands.other {
+            text.push(b' ');
+            text.extend_from_slice(strategy);
+        }
+        text.extend_from_slice(b".\n");
+    }
     session.write_err(&text)?;
     Ok(1)
 }
@@ -481,14 +515,25 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     } else {
         strategies = session.options.strategies.clone();
     }
-    for name in &strategies {
-        if strategy_attrs(name).is_none() {
-            return fail_unknown_strategy(session, name);
+    if strategies.iter().any(|name| strategy_attrs(name).is_none()) {
+        let commands = strategy_commands(session)?;
+        for name in &strategies {
+            if strategy_attrs(name).is_some() {
+                continue;
+            }
+            let known = commands.main.iter().any(|command| command == name)
+                || commands.other.iter().any(|command| command == name);
+            if !known {
+                return fail_unknown_strategy(session, name, &commands);
+            }
         }
     }
     let mut allow_trivial = true;
     for name in &strategies {
-        let attrs = strategy_attrs(name).expect("validated");
+        let attrs = strategy_attrs(name).unwrap_or(StrategyAttrs {
+            no_fast_forward: false,
+            no_trivial: true,
+        });
         if attrs.no_fast_forward {
             session.options.fast_forward = FastForward::No;
         }
@@ -633,7 +678,6 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
 
     let mut merge_was_ok = false;
     let mut best: Option<(usize, usize, Vec<u8>)> = None;
-    let mut clean_tree: Option<Oid> = None;
     let mut wt_strategy: Option<Vec<u8>> = None;
     let mut last_index = 0usize;
     for (index, name) in strategies.iter().enumerate() {
@@ -653,9 +697,6 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
         let ret = result.code();
         if ret < 2 {
             if ret == 0 {
-                if let StrategyResult::Clean { tree, .. } = &result {
-                    clean_tree = Some(*tree);
-                }
                 merge_was_ok = true;
                 best = Some((0, index, name.clone()));
                 break;
@@ -672,9 +713,8 @@ pub(crate) fn run(session: &mut Session<'_, '_>, arguments: &[Vec<u8>]) -> Resul
     }
 
     if merge_was_ok && session.options.option_commit != 0 {
-        let tree = clean_tree.unwrap_or(head_tree);
         let wt = wt_strategy.unwrap_or_default();
-        let status = merging::finish_automerge(session, head, head_subsumed, &remotes, tree, &wt)?;
+        let status = merging::finish_automerge(session, head, head_subsumed, &remotes, &wt)?;
         state::clear_saved_state(session);
         return Ok(status);
     }
