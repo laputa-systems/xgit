@@ -52,7 +52,6 @@ t4255-am-submodule	32-33
 t5000-tar-tree	89-91,93
 t5302-pack-index	20,23,26
 t5312-prune-corruption	5,7
-t5326-multi-pack-bitmaps	123,297,353-354
 t5330-no-lazy-fetch-with-commit-graph	4
 t5334-incremental-multi-pack-index	9-10,23
 t5510-fetch	41,236
