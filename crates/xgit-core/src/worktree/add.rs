@@ -761,18 +761,41 @@ fn copy_filtered_worktree_config(workspace: &Workspace<'_>, wt_git_dir: &Path, e
 }
 
 fn make_ref_storage(workspace: &Workspace<'_>, wt_git_dir: &Path) -> Result<()> {
-    let sharing = crate::permissions::Sharing::from_config(&workspace.repository.config)?;
+    let repository = workspace.repository;
+    let sharing = crate::permissions::Sharing::from_config(&repository.config)?;
     let notices = Notices::default();
-    match workspace.repository.format.refs {
+    if let Some(location) = &repository.format.ref_location {
+        let (_, shared) = repository.ref_directories()?;
+        let id = wt_git_dir.file_name().ok_or_else(|| Error::fatal("BUG: worktree path has no name"))?;
+        let alternate = shared.join("worktrees");
+        crate::repo::create_directory(&alternate, sharing, &notices)?;
+        let alternate = alternate.join(id);
+        crate::repo::create_directory(&alternate, sharing, &notices)?;
+        let store = match repository.format.refs {
+            crate::repository::RefFormat::Files => alternate.join("refs"),
+            crate::repository::RefFormat::Reftable => alternate.join("reftable"),
+        };
+        crate::repo::create_directory(&store, sharing, &notices)?;
+        crate::repo::create_directory(&wt_git_dir.join("refs"), sharing, &notices)?;
+        super::ops::write_locked_file(repository, &wt_git_dir.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
+        let mut notice = b"this worktree stores references in ".to_vec();
+        notice.extend_from_slice(location.as_os_str().as_bytes());
+        notice.extend_from_slice(b"/worktrees/");
+        notice.extend_from_slice(id.as_bytes());
+        notice.push(b'\n');
+        super::ops::write_locked_file(repository, &wt_git_dir.join("refs/heads"), &notice)?;
+        return Ok(());
+    }
+    match repository.format.refs {
         crate::repository::RefFormat::Files => {
             crate::repo::create_directory(&wt_git_dir.join("refs"), sharing, &notices)?;
         }
         crate::repository::RefFormat::Reftable => {
             crate::repo::create_directory(&wt_git_dir.join("reftable"), sharing, &notices)?;
-            super::ops::write_locked_file(workspace.repository, &wt_git_dir.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
+            super::ops::write_locked_file(repository, &wt_git_dir.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
             crate::repo::create_directory(&wt_git_dir.join("refs"), sharing, &notices)?;
             super::ops::write_locked_file(
-                workspace.repository,
+                repository,
                 &wt_git_dir.join("refs/heads"),
                 b"this repository uses the reftable format\n",
             )?;
@@ -998,9 +1021,6 @@ fn add_worktree(
     err: &mut dyn std::io::Write,
 ) -> Result<u8> {
     let repository = workspace.repository;
-    if repository.format.ref_location.is_some() {
-        return Err(Error::unsupported("linked worktrees with alternate reference storage"));
-    }
     check_candidate_path(workspace, path, options.force, "add", err)?;
     let refs = workspace.refs();
     let symref = branch_ref(Some(refs), refname)?;

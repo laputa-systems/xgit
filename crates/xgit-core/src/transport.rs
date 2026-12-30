@@ -27,6 +27,22 @@ use crate::{BREAKING_CHANGES, Error, Result};
 
 pub(crate) mod helper;
 
+const LOCAL_SERVICE_STORAGE_ENV: [&str; 3] = [
+    "GIT_REF_STORAGE_FORMAT",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_OBJECT_STORAGE_FORMAT",
+];
+
+/// The repository a local service names keeps its own storage, not one the environment
+/// overrides for the repository of this process. Upstream opens it through `enter_repo`.
+pub(crate) fn local_repository_environment(environment: &Environment) -> Environment {
+    let mut clean = environment.clone();
+    for name in LOCAL_SERVICE_STORAGE_ENV {
+        clean.remove(name);
+    }
+    clean
+}
+
 pub(crate) struct RemoteHelper {
     name: Vec<u8>,
     output: Option<ChildStdin>,
@@ -1533,8 +1549,20 @@ impl Transport {
                 let connection = if let Some(command) = &self.ext {
                     Connection::Tunnel(spawn_ext_upload(&self.environment, command, &self.program)?)
                 } else {
+                    let local = self.program == b"git-upload-pack"
+                        && matches!(
+                            connect::parse_connect_url(&self.url).map(|parsed| parsed.scheme),
+                            Ok(url::UrlScheme::Local | url::UrlScheme::File)
+                        );
+                    let clean;
+                    let environment = if local {
+                        clean = local_repository_environment(&self.environment);
+                        &clean
+                    } else {
+                        &self.environment
+                    };
                     connect::connect(
-                        &self.environment,
+                        environment,
                         &self.config,
                         &self.url,
                         &self.program,

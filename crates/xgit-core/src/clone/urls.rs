@@ -307,12 +307,13 @@ fn open_source_repository(
     if is_bundle {
         return None;
     }
+    let clean = crate::transport::local_repository_environment(environment);
     if let Some(path) = source_path {
-        return crate::connect::open_local_repository(environment, path.as_os_str().as_bytes()).ok();
+        return crate::connect::open_local_repository(&clean, path.as_os_str().as_bytes()).ok();
     }
     let parsed = crate::connect::parse_connect_url(repo_name).ok()?;
     if matches!(parsed.scheme, crate::url::UrlScheme::Local | crate::url::UrlScheme::File) {
-        return crate::connect::open_local_repository(environment, &parsed.path).ok();
+        return crate::connect::open_local_repository(&clean, &parsed.path).ok();
     }
     None
 }

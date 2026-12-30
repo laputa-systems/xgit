@@ -24,7 +24,6 @@ t1300-config	151,412
 t1410-reflog	47
 t1414-reflog-walk	4-7,10
 t1416-ref-transaction-hooks	10
-t1423-ref-backend	6,9,13,16,23,26,30,33,39
 t1430-bad-ref-name	5-6,18,25,27
 t1512-rev-parse-disambiguation	14
 t1600-index	11
