@@ -26,7 +26,6 @@ t1901-repo-structure	2
 t2081-parallel-checkout-collisions	6
 t2106-update-index-assume-unchanged	2
 t2201-add-update-typechange	6
-t3417-rebase-whitespace-fix	1-4
 t3420-rebase-autostash	48
 t3427-rebase-subtree	2-3
 t3436-rebase-more-options	2,14
