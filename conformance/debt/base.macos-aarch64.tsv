@@ -24,7 +24,6 @@ t5581-http-curl-verbose	2
 t5619-clone-local-ambiguous-transport	2
 t5810-proto-disable-local	53
 t6050-replace	35-37
-t6422-merge-rename-corner-cases	27
 t7810-grep	265
 t9305-fast-import-signatures	12-14,17-19,22-24
 t9306-fast-import-signed-tags	12-14,17-19,22-24
