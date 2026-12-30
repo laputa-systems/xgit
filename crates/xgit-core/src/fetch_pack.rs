@@ -549,6 +549,9 @@ pub fn run_sought(
         };
         Ok(Box::new(FetchSession { effective_args, resume, link: Some(link) }))
     })()?;
+    // The stateless-rpc helper exchange runs in upstream's spawned `git fetch-pack` child.
+    let _packet_identity = matches!(session.link.as_ref(), Some(link::Link::Http(_)))
+        .then(|| crate::trace::packet_trace_identity_guard("fetch-pack"));
     let outcome = {
         let FetchSession { effective_args, resume, link } = &mut *session;
         let link = link.as_mut().ok_or_else(|| Error::fatal("fetch link missing"))?;
