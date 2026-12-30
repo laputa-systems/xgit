@@ -595,7 +595,7 @@ fn fetch_bundles_by_token(ctx: &mut Context, list: &mut BundleList) -> Result<u8
     }
     if cur < 0 {
         let value = new_max_creation_token.to_string();
-        if super::setup::set_config(
+        if super::setup::set_config_gently(
             ctx.environment,
             ctx.repository,
             b"fetch.bundlecreationtoken",

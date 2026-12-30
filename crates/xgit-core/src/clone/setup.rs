@@ -41,13 +41,26 @@ fn write_config_value(
     result
 }
 
-pub fn set_config(
+/// Upstream `repo_config_set_multivar_gently`: changes the file without reporting a setting.
+pub fn set_config_gently(
     environment: &Environment,
     repository: &Repository,
     key: &[u8],
     value: &[u8],
 ) -> Result<()> {
     write_config_value(environment, repository, key, Some(value), Pattern::Any)
+}
+
+/// Upstream `repo_config_set`: writes the setting and reports it to trace2 as a parameter.
+pub fn set_config(
+    environment: &Environment,
+    repository: &Repository,
+    key: &[u8],
+    value: &[u8],
+) -> Result<()> {
+    set_config_gently(environment, repository, key, value)?;
+    crate::trace2::setting_written(key, Some(value));
+    Ok(())
 }
 
 

@@ -1108,7 +1108,7 @@ pub fn run(
             let _ = err.write_all(bytes);
             let _ = err.write_all(b"'\n");
         } else if has_heuristic {
-            let _ = setup::set_config(environment, repository, b"fetch.bundleuri", bytes);
+            let _ = setup::set_config_gently(environment, repository, b"fetch.bundleuri", bytes);
         }
     } else if let Some(mut bundles) = remote_bundles.clone() {
         if !bundles.bundles.is_empty() {

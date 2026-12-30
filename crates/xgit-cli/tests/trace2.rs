@@ -180,7 +180,7 @@ fn usage_errors_and_queries() {
         let [normal, ..] = fixture.traces(words, &[]);
         normal[2..normal.len() - 2].join("; ") + &normal[normal.len() - 1].replace("atexit elapsed:T code", "; ")
     };
-    let cases: [(&[&str], &str); 12] = [
+    let cases: [(&[&str], &str); 15] = [
         (&["check-ref-format"], "cmd_name check-ref-format (check-ref-format); cmd_name _usage_ (check-ref-format/_usage_); :129"),
         (&["check-ref-format", "a..b"], "cmd_name check-ref-format (check-ref-format); :1"),
         (&["check-ref-format", "-h"], "cmd_name check-ref-format (check-ref-format); :0"),
@@ -190,6 +190,9 @@ fn usage_errors_and_queries() {
         (&["version", "--build-options=1"], "cmd_name version (version); error option `build-options' takes no value; :129"),
         (&["version", "-h"], "cmd_name version (version); :0"),
         (&["--exec-path"], "cmd_name _query_ (_query_); :0"),
+        (&["--html-path"], "cmd_name _query_ (_query_); :0"),
+        (&["--man-path"], "cmd_name _query_ (_query_); :0"),
+        (&["--info-path"], "cmd_name _query_ (_query_); :0"),
         (&["--list-cmds=builtins"], "cmd_name _query_ (_query_); :0"),
         (
             &["hash-object", "nofile"],
@@ -244,6 +247,40 @@ fn only_system_and_global_configuration_choose_targets() {
     command.env("GIT_CONFIG_SYSTEM", fixture.root.join("system")).env("GIT_CONFIG_NOSYSTEM", "0");
     assert!(command.status().unwrap().success());
     assert!(fixture.trace().starts_with("version 2.98.0 "));
+}
+
+#[test]
+fn a_dashed_helper_reports_its_own_command_name_and_parameters() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new("dashed");
+    fixture.global("[cfg \"prop\"]\n\tfoo = red\n");
+    let exec = fixture.root.join("exec");
+    std::fs::create_dir_all(&exec).unwrap();
+    symlink(PROGRAM, exec.join("git-remote-http")).unwrap();
+    let mut command = fixture.command(&["remote-http", "x", "y"]);
+    command
+        .env("GIT_EXEC_PATH", &exec)
+        .env("GIT_TRACE2_PERF", fixture.root.join("trace"))
+        .env("GIT_TRACE2_PERF_BRIEF", "1")
+        .env("GIT_TRACE2_CONFIG_PARAMS", "cfg.prop.*")
+        .env("GIT_TRACE2_ENV_VARS", "ENV_PROP")
+        .env("ENV_PROP", "blue")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    assert!(!command.status().unwrap().success());
+    let trace = fixture.trace();
+    let lines: Vec<&str> = trace.lines().collect();
+    let named = |suffix: &str| {
+        lines.iter().any(|line| line.contains(r#"| cmd_name"#) && line.ends_with(suffix))
+    };
+    assert!(named("_run_dashed_ (_run_dashed_)"), "{trace}");
+    assert!(named("remote-curl (_run_dashed_/remote-curl)"), "{trace}");
+    let reported = |param: &str| {
+        lines.iter().filter(|line| line.contains(r#"| def_param"#) && line.ends_with(param)).count()
+    };
+    assert_eq!(reported("cfg.prop.foo:red"), 2, "{trace}");
+    assert_eq!(reported("ENV_PROP:blue"), 2, "{trace}");
 }
 
 fn shell(fixture: &Fixture, script: &str, value: &str) -> Output {
