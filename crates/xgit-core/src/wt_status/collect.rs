@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::attributes::{Attributes, Sources};
+use crate::cache_tree::{self, CacheTree};
 use crate::diff::{self, FilePair, FileSpec, Options as DiffOptions};
 use crate::dir::{self, Dir, Flags};
 use crate::pathspec::{AttrLookup, Pathspec};
@@ -167,16 +168,39 @@ fn status_options(status: &Status<'_>) -> Result<DiffOptions> {
     Ok(options)
 }
 
-fn tree_leaves(status: &Status<'_>, tree_oid: &Oid) -> Result<Vec<TreeLeaf>> {
+fn tree_leaves(
+    status: &Status<'_>,
+    tree_oid: &Oid,
+    index: &Index,
+    entries: &[Entry],
+    attrs: AttrLookup<'_>,
+) -> Result<Vec<TreeLeaf>> {
     let max_depth = status
         .repository
         .config
         .integer("core.maxtreedepth")?
         .unwrap_or(diff::DEFAULT_MAX_TREE_DEPTH);
+    // Sparse cache trees count a sparse directory as one entry while status walks the expanded
+    // entries, so only an expanded index uses the cache-tree fast path.
+    let cache_tree = match index.extension(cache_tree::EXTENSION).filter(|_| !index.is_sparse()) {
+        Some(data) => CacheTree::read(data, status.odb.hash())?,
+        None => None,
+    };
     let mut leaves = Vec::new();
     let pathspec = status.pathspec.clone();
     let mut visit = |entry: &tree::Entry<'_>, _base: &[u8], path: &[u8]| -> Result<Visit> {
         if entry.mode.is_directory() {
+            if let Some(cache) = cache_tree.as_ref()
+                && let Some((pos, count)) = cache.matched_entries(path, &entry.oid, entries)
+            {
+                let end = pos.saturating_add(count).min(entries.len());
+                for ce in &entries[pos..end] {
+                    if matched(&pathspec, &ce.path, false, attrs)? {
+                        leaves.push(TreeLeaf { path: ce.path.clone(), mode: ce.mode, oid: ce.oid });
+                    }
+                }
+                return Ok(Visit::Skip);
+            }
             return Ok(Visit::Recurse);
         }
         leaves.push(TreeLeaf { path: path.to_vec(), mode: entry.mode, oid: entry.oid });
@@ -296,9 +320,9 @@ fn collect_changes_index(
     let Some(commit) = status.odb.commit(&oid)? else {
         return Err(Error::fatal(format!("Could not read {oid}")));
     };
-    let leaves = tree_leaves(status, &commit.tree)?;
     let pathspec = status.pathspec.clone();
     let attrs = attr_lookup(status.repository, status.odb, index, attributes);
+    let leaves = tree_leaves(status, &commit.tree, index, entries, attrs)?;
     let mut pairs: Vec<FilePair> = Vec::new();
     let mut unmerged_paths: Vec<(Vec<u8>, Vec<Entry>)> = Vec::new();
     let mut li = 0usize;

@@ -12,6 +12,7 @@ use crate::oid::Oid;
 use crate::Result;
 
 use super::delta::count_changes;
+use super::{add_missing_object, missing_for_prefetch};
 
 const S_IFMT: u16 = 0o170_000;
 const S_IFREG: u16 = 0o100_000;
@@ -179,6 +180,54 @@ pub(crate) fn diff_unmodified_pair(pair: &FilePair) -> bool {
     !pair.one.oid_valid && !pair.two.oid_valid
 }
 
+/// Fetches the blobs of the basename-matched pairs in one request. Upstream
+/// `basename_prefetch`.
+fn prefetch_basename(
+    odb: &Odb,
+    pairs: &[FilePair],
+    state: &State,
+    candidates: &[(usize, usize)],
+) -> Result<()> {
+    let mut to_fetch = Vec::new();
+    for &(src_choice, dst_index) in candidates {
+        let one = &pairs[state.srcs[src_choice].pair].one;
+        let two = &pairs[state.dsts[dst_index].pair].two;
+        add_missing_object(odb, &mut to_fetch, two);
+        add_missing_object(odb, &mut to_fetch, one);
+    }
+    if !to_fetch.is_empty() {
+        odb.fetch_promised(&to_fetch)?;
+    }
+    Ok(())
+}
+
+/// Fetches the blobs of the remaining rename sources and destinations in one request.
+/// Upstream `inexact_prefetch`.
+fn prefetch_inexact(
+    odb: &Odb,
+    pairs: &[FilePair],
+    state: &State,
+    skip_unmodified: bool,
+) -> Result<()> {
+    let mut to_fetch = Vec::new();
+    for dst in &state.dsts {
+        if dst.is_rename {
+            continue;
+        }
+        add_missing_object(odb, &mut to_fetch, &pairs[dst.pair].two);
+    }
+    for src in &state.srcs {
+        if skip_unmodified && diff_unmodified_pair(&pairs[src.pair]) {
+            continue;
+        }
+        add_missing_object(odb, &mut to_fetch, &pairs[src.pair].one);
+    }
+    if !to_fetch.is_empty() {
+        odb.fetch_promised(&to_fetch)?;
+    }
+    Ok(())
+}
+
 pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
     let want_copies = options.detect_rename == 2;
     let mut minimum_score = options.rename_score;
@@ -330,25 +379,37 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
                 .and_modify(|slot| *slot = -1)
                 .or_insert(index as i32);
         }
+        let mut basename_candidates: Vec<(usize, usize)> = Vec::new();
         for index in 0..state.srcs.len() {
-            let filename = pairs[state.srcs[index].pair].one.path.clone();
-            let base = basename(&filename).to_vec();
-            let src_index = *source_names.get(&base).unwrap_or(&-1);
-            let Some(&dest_index_value) = dest_names.get(&base) else { continue };
-            let mut src_choice = src_index;
-            let mut dst_choice = dest_index_value;
-            if src_choice == -1 || dst_choice == -1 {
-                src_choice = index as i32;
-                dst_choice = -1;
-            }
-            if dst_choice == -1 {
+            let filename = &pairs[state.srcs[index].pair].one.path;
+            let base = basename(filename);
+            let src_index = *source_names.get(base).unwrap_or(&-1);
+            let Some(&dst_index_value) = dest_names.get(base) else { continue };
+            if src_index == -1 || dst_index_value == -1 {
                 continue;
             }
-            let dst_index = dst_choice as usize;
+            let dst_index = dst_index_value as usize;
             if state.dsts[dst_index].is_rename {
                 continue;
             }
-            let src_choice = src_choice as usize;
+            basename_candidates.push((src_index as usize, dst_index));
+        }
+        if odb.has_promisor_remote()
+            && basename_candidates.iter().any(|&(src_choice, dst_index)| {
+                let one = &pairs[state.srcs[src_choice].pair].one;
+                let two = &pairs[state.dsts[dst_index].pair].two;
+                is_regular(one.mode)
+                    && is_regular(two.mode)
+                    && (missing_for_prefetch(odb, one)
+                        || missing_for_prefetch(odb, two))
+            })
+        {
+            prefetch_basename(odb, pairs, &state, &basename_candidates)?;
+        }
+        for (src_choice, dst_index) in basename_candidates {
+            if state.dsts[dst_index].is_rename {
+                continue;
+            }
             let one = pairs[state.srcs[src_choice].pair].one.clone();
             let two = pairs[state.dsts[dst_index].pair].two.clone();
             let score = estimate_similarity(options, odb, &one, &two, min_basename_score)?;
@@ -389,6 +450,41 @@ pub fn detect(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Re
         }
     }
 
+    if odb.has_promisor_remote() {
+        let mut has_regular_src = false;
+        let mut missing_src = false;
+        for src in &state.srcs {
+            if skip_unmodified && diff_unmodified_pair(&pairs[src.pair]) {
+                continue;
+            }
+            let one = &pairs[src.pair].one;
+            if is_regular(one.mode) {
+                has_regular_src = true;
+                if missing_for_prefetch(odb, one) {
+                    missing_src = true;
+                    break;
+                }
+            }
+        }
+        let mut has_regular_dst = false;
+        let mut missing_dst = false;
+        for dst in &state.dsts {
+            if dst.is_rename {
+                continue;
+            }
+            let two = &pairs[dst.pair].two;
+            if is_regular(two.mode) {
+                has_regular_dst = true;
+                if missing_for_prefetch(odb, two) {
+                    missing_dst = true;
+                    break;
+                }
+            }
+        }
+        if has_regular_src && has_regular_dst && (missing_src || missing_dst) {
+            prefetch_inexact(odb, pairs, &state, skip_unmodified)?;
+        }
+    }
     let mut mx: Vec<Score> = Vec::new();
     for dst_index in 0..state.dsts.len() {
         if state.dsts[dst_index].is_rename {

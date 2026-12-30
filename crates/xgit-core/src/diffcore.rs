@@ -11,11 +11,13 @@ pub(crate) use rename::diff_unmodified_pair;
 
 use std::os::unix::ffi::OsStrExt as _;
 
+use crate::diff::patch::{GITLINK, S_IFMT};
 use crate::diff::{
-    FilePair, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
+    FilePair, FileSpec, Options, STATUS_ADDED, STATUS_COPIED, STATUS_DELETED, STATUS_MODIFIED,
     STATUS_RENAMED, STATUS_TYPE_CHANGED, STATUS_UNKNOWN, STATUS_UNMERGED,
 };
 use crate::odb::Odb;
+use crate::oid::Oid;
 use crate::{Error, Result};
 
 fn filter_letters() -> [u8; 10] {
@@ -185,10 +187,55 @@ pub fn count_changes(src: &[u8], dst: &[u8]) -> (u64, u64) {
     delta::count_changes(src, dst)
 }
 
+/// Whether `spec` is a non-gitlink object that `odb` does not hold. Upstream
+/// `OBJECT_INFO_FOR_PREFETCH`.
+pub(crate) fn missing_for_prefetch(odb: &Odb, spec: &FileSpec) -> bool {
+    if !spec.oid_valid || spec.mode & S_IFMT == GITLINK {
+        return false;
+    }
+    !matches!(odb.info_without_lazy_fetch(&spec.oid), Ok(Some(_)))
+}
+
+/// Adds `spec`'s object to `to_fetch` when it has an id, is not a gitlink and is absent
+/// locally, without triggering a lazy fetch. Upstream `diff_add_if_missing`.
+pub(crate) fn add_missing_object(odb: &Odb, to_fetch: &mut Vec<Oid>, spec: &FileSpec) {
+    if missing_for_prefetch(odb, spec) {
+        to_fetch.push(spec.oid);
+    }
+}
+
+/// Fetches every missing blob of the queued pairs from the promisor remotes in one request.
+/// Upstream `diff_queued_diff_prefetch`.
+pub(crate) fn prefetch_queued(odb: &Odb, pairs: &[FilePair]) -> Result<()> {
+    if !odb.has_promisor_remote() {
+        return Ok(());
+    }
+    let mut to_fetch = Vec::new();
+    for pair in pairs {
+        add_missing_object(odb, &mut to_fetch, &pair.one);
+        add_missing_object(odb, &mut to_fetch, &pair.two);
+    }
+    if !to_fetch.is_empty() {
+        odb.fetch_promised(&to_fetch)?;
+    }
+    Ok(())
+}
+
 /// Upstream `diffcore_skip_stat_unmatch`: drops the pairs whose sides are the same bytes in
 /// the same mode. Only `--no-index` and stat-only dirtiness set the option.
-fn skip_stat_unmatch(options: &Options, pairs: &mut Vec<FilePair>, odb: &Odb) {
+fn skip_stat_unmatch(options: &Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
     use crate::diff::patch::side_bytes;
+    if odb.has_promisor_remote()
+        && pairs.iter().any(|pair| {
+            pair.one.is_valid()
+                && pair.two.is_valid()
+                && pair.one.mode == pair.two.mode
+                && !(pair.one.oid_valid && pair.two.oid_valid)
+                && (missing_for_prefetch(odb, &pair.one) || missing_for_prefetch(odb, &pair.two))
+        })
+    {
+        prefetch_queued(odb, pairs)?;
+    }
     pairs.retain(|pair| {
         if !pair.one.is_valid() || !pair.two.is_valid() || pair.one.mode != pair.two.mode {
             return true;
@@ -200,12 +247,28 @@ fn skip_stat_unmatch(options: &Options, pairs: &mut Vec<FilePair>, odb: &Odb) {
         let Ok(two) = side_bytes(options, odb, &pair.two) else { return true };
         one != two
     });
+    Ok(())
 }
+
+/// Output formats whose bytes require blob content, so a partial clone fetches the blobs in
+/// one batch before formatting. Upstream `diffcore_std`'s `output_formats_to_prefetch`.
+const PREFETCH_OUTPUT_FORMATS: u32 = crate::diff::DIFF_FORMAT_DIFFSTAT
+    | crate::diff::DIFF_FORMAT_NUMSTAT
+    | crate::diff::DIFF_FORMAT_PATCH
+    | crate::diff::DIFF_FORMAT_SHORTSTAT
+    | crate::diff::DIFF_FORMAT_DIRSTAT;
 
 /// The diffcore passes that run for every diff, in upstream `diffcore_std` order.
 pub fn standard(options: &mut Options, pairs: &mut Vec<FilePair>, odb: &Odb) -> Result<()> {
+    if odb.has_promisor_remote()
+        && (options.output_format & PREFETCH_OUTPUT_FORMATS != 0
+            || options.pickaxe.is_some()
+            || options.find_object.is_some())
+    {
+        prefetch_queued(odb, pairs)?;
+    }
     if options.skip_stat_unmatch {
-        skip_stat_unmatch(options, pairs, odb);
+        skip_stat_unmatch(options, pairs, odb)?;
     }
     if options.break_opt != -1 {
         break_pairs::diffcore_break(options, pairs, odb)?;

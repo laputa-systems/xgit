@@ -9,6 +9,7 @@ use crate::odb::Odb;
 use crate::Result;
 
 use super::delta::count_changes;
+use super::{missing_for_prefetch, prefetch_queued};
 
 const S_IFMT: u16 = 0o170_000;
 const S_IFREG: u16 = 0o100_000;
@@ -21,6 +22,13 @@ fn object_type_is_blob(mode: u16) -> bool {
 
 fn is_regular(mode: u16) -> bool {
     mode & S_IFMT == S_IFREG
+}
+
+/// Whether `should_break` reads both blobs before deciding. Upstream `should_break` skips
+/// the read when only one side is regular or the ids are equal.
+fn reads_blobs(one: &FileSpec, two: &FileSpec) -> bool {
+    is_regular(one.mode) == is_regular(two.mode)
+        && !(one.oid_valid && two.oid_valid && one.oid == two.oid)
 }
 
 fn should_break(
@@ -89,6 +97,20 @@ pub fn diffcore_break(
         merge_score = DEFAULT_MERGE_SCORE;
     }
     let hash = odb.hash();
+    if odb.has_promisor_remote()
+        && pairs.iter().any(|pair| {
+            pair.one.is_valid()
+                && pair.two.is_valid()
+                && object_type_is_blob(pair.one.mode)
+                && object_type_is_blob(pair.two.mode)
+                && pair.one.path == pair.two.path
+                && reads_blobs(&pair.one, &pair.two)
+                && (missing_for_prefetch(odb, &pair.one)
+                    || missing_for_prefetch(odb, &pair.two))
+        })
+    {
+        prefetch_queued(odb, pairs)?;
+    }
     let mut out = Vec::new();
     for pair in pairs.drain(..) {
         let breakable = pair.one.is_valid()

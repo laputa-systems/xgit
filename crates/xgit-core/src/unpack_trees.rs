@@ -503,6 +503,11 @@ impl<'a> Unpacker<'a> {
         }
         self.transfer(index)?;
         self.check_updates(index)?;
+        if self.environment.flag("GIT_TEST_CHECK_CACHE_TREE", false)?
+            && !crate::cache_tree::verify(index, self.repository, self.environment, self.odb)?
+        {
+            return Err(Error::Status(128));
+        }
         if !self.options.skip_cache_tree_update {
             let writer = loose::Writer::open(self.odb, &self.repository.config, self.environment)?;
             let flags = WriteFlags { silent: true, repair: true, ..WriteFlags::default() };

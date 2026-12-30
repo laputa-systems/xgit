@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use crate::cache_tree::{self, CacheTree};
 use crate::diff::combine::{self, CombinedParent, CombinedPath};
 use crate::config::TextEntry;
 use crate::diff::options::handle_ignore_submodules_arg;
@@ -19,7 +20,7 @@ use crate::index::{Entry, Index, Stage, Storage, Trust, Worktree, is_missing};
 use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
-use crate::pathspec::{AttrLookup, Interesting, Pathspec};
+use crate::pathspec::{AttrLookup, Interesting};
 use crate::refs::Refs;
 use crate::repository::{Discovery, Repository};
 use crate::tree::{self, Mode};
@@ -53,15 +54,30 @@ struct TreeLeaf {
 }
 
 
+fn entry_selected(
+    options: &DiffOptions,
+    path: &[u8],
+    attrs: Option<AttrLookup<'_>>,
+) -> Result<bool> {
+    Ok(prefix_matches(options, path)
+        && options
+            .pathspec
+            .match_pathspec_with_attrs(path, 0, None, false, attrs)?
+            .is_matched())
+}
+
 fn collect_at(
     odb: &Odb,
     oid: &Oid,
     data: &[u8],
     base: &mut Vec<u8>,
     depth: i64,
-    pathspec: &Pathspec,
+    options: &DiffOptions,
     max_depth: i64,
     attrs: Option<AttrLookup<'_>>,
+    cache_tree: Option<&CacheTree>,
+    entries: &[Entry],
+    diff_index_cached: bool,
     out: &mut Vec<TreeLeaf>,
 ) -> Result<()> {
     if depth > max_depth {
@@ -71,8 +87,9 @@ fn collect_at(
     for entry in tree::entries(data, oid.kind()) {
         let entry = entry?;
         if state != Interesting::AllEntriesInteresting {
-            state =
-                pathspec.tree_entry_interesting_with_attrs(entry.name, entry.mode, base, attrs)?;
+            state = options
+                .pathspec
+                .tree_entry_interesting_with_attrs(entry.name, entry.mode, base, attrs)?;
             if state == Interesting::AllEntriesNotInteresting {
                 break;
             }
@@ -83,6 +100,26 @@ fn collect_at(
         let base_len = base.len();
         base.extend_from_slice(entry.name);
         if entry.mode == Mode::DIRECTORY {
+            if let Some(cache) = cache_tree
+                && let Some((pos, count)) = cache.matched_entries(base, &entry.oid, entries)
+            {
+                if !diff_index_cached && pos.saturating_add(count) > entries.len() {
+                    odb.notices().error("corrupted cache-tree has entries not present in index");
+                    return Err(Error::Status(128));
+                }
+                let end = pos.saturating_add(count).min(entries.len());
+                for ce in &entries[pos..end] {
+                    if entry_selected(options, &ce.path, attrs)? {
+                        out.push(TreeLeaf {
+                            path: ce.path.clone(),
+                            mode: ce.mode,
+                            oid: ce.oid,
+                        });
+                    }
+                }
+                base.truncate(base_len);
+                continue;
+            }
             base.push(b'/');
             let Some((child_oid, child)) = odb.read_peeled(&entry.oid, ObjectKind::Tree)? else {
                 return Err(Error::fatal(format!("unable to read tree ({})", entry.oid)));
@@ -93,9 +130,12 @@ fn collect_at(
                 &child.data,
                 base,
                 depth + 1,
-                pathspec,
+                options,
                 max_depth,
                 attrs,
+                cache_tree,
+                entries,
+                diff_index_cached,
                 out,
             )?;
             base.truncate(base_len);
@@ -710,6 +750,15 @@ pub fn run_diff_index(
         attributes,
         sources: diff_env.sources,
     });
+    let expanded = expand_index(odb, index)?;
+    let entries = expanded.as_slice();
+    // Sparse cache trees count a sparse directory as one entry while the diff walks expanded
+    // entries, so only an expanded index uses the cache-tree fast path.
+    let cache_tree = match index.extension(cache_tree::EXTENSION).filter(|_| !index.is_sparse()) {
+        Some(data) => CacheTree::read(data, odb.hash())?,
+        None => None,
+    };
+    let diff_index_cached = flags.cached && !options.find_copies_harder;
     let mut leaves = Vec::new();
     let mut base = Vec::new();
     collect_at(
@@ -718,9 +767,12 @@ pub fn run_diff_index(
         &root_object.data,
         &mut base,
         0,
-        &options.pathspec,
+        options,
         max_depth,
         attrs,
+        cache_tree.as_ref(),
+        entries,
+        diff_index_cached,
         &mut leaves,
     )?;
     leaves.retain(|leaf| prefix_matches(options, &leaf.path));
@@ -730,9 +782,6 @@ pub fn run_diff_index(
     } else {
         Some(Worktree::open(repository, environment, odb)?)
     };
-
-    let expanded = expand_index(odb, index)?;
-    let entries = expanded.as_slice();
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut at = 0usize;
     while at < entries.len() {

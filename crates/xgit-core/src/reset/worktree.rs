@@ -295,10 +295,10 @@ pub fn reset_working_tree(
         };
         trees.push(tree);
     }
-    let Some(tree) = tree_of(odb, &target)? else {
+    let Some(target_tree) = tree_of(odb, &target)? else {
         return Err(Error::failed(format!("failed to find tree of {}", target)));
     };
-    trees.push(tree);
+    trees.push(target_tree);
     let recurse = repository.config.flag("submodule.recurse")?.unwrap_or(false);
     let unpack_options = UnpackOptions {
         merge: true,
@@ -316,7 +316,7 @@ pub fn reset_working_tree(
         quiet: false,
         exiting_early: false,
         dry_run: flags.dry_run,
-        skip_cache_tree_update: false,
+        skip_cache_tree_update: flags.hard,
         reset: if flags.hard { Reset::ProtectUntracked } else { Reset::None },
         prefix: None,
         head_idx: 1,
@@ -345,6 +345,9 @@ pub fn reset_working_tree(
     )?;
     if flags.dry_run {
         return Ok(());
+    }
+    if flags.hard {
+        crate::cache_tree::prime_cache_tree(&mut index, odb, &target_tree)?;
     }
     let worktree = Worktree::open(repository, environment, odb)?;
     let Some(policy) = policy else {

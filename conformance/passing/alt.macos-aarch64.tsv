@@ -394,7 +394,7 @@ t4054-diff-bogus-tree	1-13
 t4055-diff-context	1-11
 t4056-diff-order	1-23
 t4057-diff-combined-paths	1-4
-t4058-diff-duplicates	1-7,12-13
+t4058-diff-duplicates	1-10,12-13,15
 t4059-diff-submodule-not-initialized	1-3,6-7
 t4060-diff-submodule-option-diff-format	1-51
 t4061-diff-indent	1-33
@@ -403,7 +403,7 @@ t4063-diff-blobs	1-18
 t4064-diff-oidfind	1-3,5-8,10
 t4065-diff-anchored	1-7
 t4066-diff-emit-delay	1-2
-t4067-diff-partial-clone	3-4,6-8
+t4067-diff-partial-clone	1-9
 t4068-diff-symmetric-merge-base	1-36
 t4069-remerge-diff	1-16
 t4070-diff-pairs	1-7
