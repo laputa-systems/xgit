@@ -102,6 +102,8 @@ pub struct Settings {
     pub hidden_refs: Vec<Vec<u8>>,
     pub unpack_limit: u64,
     pub proc_receive_refs: Vec<ProcReceiveRef>,
+    pub cert_nonce_seed: Option<Vec<u8>>,
+    pub cert_nonce_slop_limit: u64,
 }
 
 impl Settings {
@@ -124,6 +126,8 @@ impl Settings {
             hidden_refs: Vec::new(),
             unpack_limit: 100,
             proc_receive_refs: Vec::new(),
+            cert_nonce_seed: None,
+            cert_nonce_slop_limit: 0,
         };
         for key in ["transfer.unpacklimit", "receive.unpacklimit"] {
             if let Some(entry) = config.get(key)
@@ -132,8 +136,6 @@ impl Settings {
                 settings.unpack_limit = value;
             }
         }
-        let mut cert_nonce_seed = None;
-        let mut cert_nonce_slop = None;
         let mut auto_update_server_info = false;
         let mut shallow_update = false;
         for entry in config.entries() {
@@ -161,8 +163,10 @@ impl Settings {
                 b"receive.updateserverinfo" => auto_update_server_info = entry.flag()?,
                 b"receive.autogc" => settings.auto_gc = entry.flag()?,
                 b"receive.shallowupdate" => shallow_update = entry.flag()?,
-                b"receive.certnonceseed" => cert_nonce_seed = Some(require_value(entry)?.to_vec()),
-                b"receive.certnonceslop" => cert_nonce_slop = Some(entry.size()?),
+                b"receive.certnonceseed" => {
+                    settings.cert_nonce_seed = Some(require_value(entry)?.to_vec());
+                }
+                b"receive.certnonceslop" => settings.cert_nonce_slop_limit = entry.size()?,
                 b"receive.advertiseatomic" => settings.advertise_atomic_push = entry.flag()?,
                 b"receive.advertisepushoptions" => settings.advertise_push_options = entry.flag()?,
                 b"receive.keepalive" => {
@@ -182,9 +186,6 @@ impl Settings {
                     }
                 }
             }
-        }
-        if cert_nonce_seed.is_some() || cert_nonce_slop.is_some() {
-            return Err(Error::unsupported("push certificates in receive-pack"));
         }
         if auto_update_server_info {
             return Err(Error::unsupported("receive.updateServerInfo in receive-pack"));

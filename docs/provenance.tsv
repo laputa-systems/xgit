@@ -556,6 +556,7 @@ crates/xgit-core/src/receive_pack/advertise.rs	git	builtin/receive-pack.c odb.c 
 crates/xgit-core/src/receive_pack/config.rs	git	builtin/receive-pack.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/execute.rs	git	builtin/receive-pack.c connected.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/proc_receive.rs	git	builtin/receive-pack.c pkt-line.c	GPL-2.0-only
+crates/xgit-core/src/receive_pack/push_cert.rs	git	builtin/receive-pack.c gpg-interface.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/report.rs	git	builtin/receive-pack.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/run_hooks.rs	git	builtin/receive-pack.c hook.c	GPL-2.0-only
 crates/xgit-core/src/receive_pack/updates.rs	git	builtin/receive-pack.c refs.c	GPL-2.0-only

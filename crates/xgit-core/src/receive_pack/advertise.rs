@@ -61,13 +61,22 @@ pub(super) fn ref_is_hidden(refname: Option<&[u8]>, refname_full: &[u8], rules: 
     false
 }
 
-fn capabilities(hash: HashKind, settings: &Settings, session_id: Option<&[u8]>) -> Vec<u8> {
+fn capabilities(
+    hash: HashKind,
+    settings: &Settings,
+    push_cert_nonce: Option<&[u8]>,
+    session_id: Option<&[u8]>,
+) -> Vec<u8> {
     let mut caps = b"report-status report-status-v2 delete-refs side-band-64k quiet".to_vec();
     if settings.advertise_atomic_push {
         caps.extend_from_slice(b" atomic");
     }
     if settings.prefer_ofs_delta {
         caps.extend_from_slice(b" ofs-delta");
+    }
+    if let Some(nonce) = push_cert_nonce {
+        caps.extend_from_slice(b" push-cert=");
+        caps.extend_from_slice(nonce);
     }
     if settings.advertise_push_options {
         caps.extend_from_slice(b" push-options");
@@ -112,11 +121,12 @@ pub(super) fn write_head_info(
     hash: HashKind,
     settings: &Settings,
     namespace: &super::namespace::Namespace,
+    push_cert_nonce: Option<&[u8]>,
     session_id: Option<&[u8]>,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> Result<()> {
-    let caps = capabilities(hash, settings, session_id);
+    let caps = capabilities(hash, settings, push_cert_nonce, session_id);
     let mut seen = std::collections::HashSet::new();
     let mut sent_capabilities = false;
     for reference in refs.list(b"refs/")? {
