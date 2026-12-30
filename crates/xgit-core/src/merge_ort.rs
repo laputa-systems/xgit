@@ -179,13 +179,76 @@ pub struct ConflictFile {
     pub stage: u8,
 }
 
+/// Upstream `enum conflict_and_info_types`: what a recorded merge message is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageKind {
+    AutoMerging,
+    PathUpdatedDueToDirectoryRename,
+    DirectoryRenameSkipped,
+    DirectoryRenameSuggested,
+    DirectoryRenameSplit,
+    DirectoryRenameFileInWay,
+    DirectoryRenameCollision,
+    BinaryConflict,
+    ContentConflict,
+    ModifyDelete,
+    FileDirectory,
+    DistinctModes,
+    RenameRename,
+    RenameCollides,
+    RenameDelete,
+    ErrorThreeWayContentMergeFailed,
+}
+
+impl MessageKind {
+    /// Upstream `type_short_descriptions`.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::AutoMerging => "Auto-merging",
+            Self::PathUpdatedDueToDirectoryRename => "Path updated due to directory rename",
+            Self::DirectoryRenameSkipped => {
+                "Directory rename skipped since directory was renamed on both sides"
+            }
+            Self::DirectoryRenameSuggested => "CONFLICT (directory rename suggested)",
+            Self::DirectoryRenameSplit => "CONFLICT (directory rename split)",
+            Self::DirectoryRenameFileInWay => "CONFLICT (file in way of directory rename)",
+            Self::DirectoryRenameCollision => "CONFLICT(directory rename collision)",
+            Self::BinaryConflict => "CONFLICT (binary)",
+            Self::ContentConflict => "CONFLICT (contents)",
+            Self::ModifyDelete => "CONFLICT (modify/delete)",
+            Self::FileDirectory => "CONFLICT (file/directory)",
+            Self::DistinctModes => "CONFLICT (distinct modes)",
+            Self::RenameRename => "CONFLICT (rename/rename)",
+            Self::RenameCollides => "CONFLICT (rename involved in collision)",
+            Self::RenameDelete => "CONFLICT (rename/delete)",
+            Self::ErrorThreeWayContentMergeFailed => {
+                "ERROR (three-way content merge failed)"
+            }
+        }
+    }
+
+    /// Upstream `omittable_hint`: hints are not recorded in remerge conflict headers.
+    pub fn omittable_hint(self) -> bool {
+        matches!(
+            self,
+            Self::AutoMerging
+                | Self::PathUpdatedDueToDirectoryRename
+                | Self::DirectoryRenameSkipped
+                | Self::DirectoryRenameSuggested
+        )
+    }
+
+    /// Upstream `ERROR_*` types: shown instead of regular conflicts when a merge fails.
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::ErrorThreeWayContentMergeFailed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Message {
     pub paths: Vec<Vec<u8>>,
-    pub kind: &'static str,
+    pub kind: MessageKind,
     pub text: Vec<u8>,
-    /// Upstream `ERROR_*` types: shown instead of regular conflicts when a merge fails.
-    pub error: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -477,6 +540,102 @@ pub fn merge_nonrecursive_depth(
     })
 }
 
+/// Upstream `merge_incore_recursive`: remerge the parents of a merge commit from their
+/// merge bases, collapsing multiple bases into a virtual merge base first.
+///
+/// # Errors
+///
+/// Fails when a commit or tree cannot be read, an inner merge fails, or more than two
+/// merge bases need collapsing.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_recursive(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+    options: &mut Options,
+    bases: &[Oid],
+    side1: Oid,
+    side2: Oid,
+    branch1: &[u8],
+    branch2: &[u8],
+) -> Result<MergeOutput> {
+    let side1_tree = tree_of_commit(odb, &side1)?;
+    let side2_tree = tree_of_commit(odb, &side2)?;
+    let (base_tree, ancestor) =
+        virtual_merge_base(repository, environment, directory, odb, options, bases, 1)?;
+    merge_nonrecursive_depth(
+        repository,
+        environment,
+        odb,
+        options,
+        base_tree,
+        side1_tree,
+        side2_tree,
+        &ancestor,
+        branch1,
+        branch2,
+        0,
+    )
+}
+
+fn virtual_merge_base(
+    repository: &Repository,
+    environment: &Environment,
+    directory: &Path,
+    odb: &Odb,
+    options: &mut Options,
+    bases: &[Oid],
+    call_depth: usize,
+) -> Result<(Oid, Vec<u8>)> {
+    match bases.len() {
+        0 => Ok((
+            object::hash_object(odb.hash(), ObjectKind::Tree, b"")?,
+            b"empty tree".to_vec(),
+        )),
+        1 => {
+            let tree = tree_of_commit(odb, &bases[0])?;
+            let hex = bases[0].to_string();
+            let digits = odb.unique_digits(&bases[0], crate::diff::DEFAULT_ABBREV)?;
+            let short = hex.into_bytes()[..digits].to_vec();
+            Ok((tree, short))
+        }
+        2 => {
+            let inner = merge_bases(repository, environment, directory, odb, bases[0], bases[1])?;
+            let (inner_tree, inner_ancestor) = virtual_merge_base(
+                repository,
+                environment,
+                directory,
+                odb,
+                options,
+                &inner,
+                call_depth + 1,
+            )?;
+            let left_tree = tree_of_commit(odb, &bases[0])?;
+            let right_tree = tree_of_commit(odb, &bases[1])?;
+            let output = merge_nonrecursive_depth(
+                repository,
+                environment,
+                odb,
+                options,
+                inner_tree,
+                left_tree,
+                right_tree,
+                &inner_ancestor,
+                b"Temporary merge branch 1",
+                b"Temporary merge branch 2",
+                call_depth,
+            )?;
+            if output.failed {
+                return Err(Error::fatal("failure to merge"));
+            }
+            let tree = output.tree.ok_or_else(|| Error::fatal("failure to merge"))?;
+            Ok((tree, b"merged common ancestors".to_vec()))
+        }
+        _ => Err(Error::unsupported("recursive merge with more than two merge bases")),
+    }
+}
+
 /// Upstream `merge_display_update_messages` into `out`.
 pub fn display_messages(output: &MergeOutput, detailed: bool, out: &mut Vec<u8>) {
     for item in &output.messages {
@@ -487,7 +646,7 @@ pub fn display_messages(output: &MergeOutput, detailed: bool, out: &mut Vec<u8>)
                 out.extend_from_slice(path);
                 out.push(0);
             }
-            out.extend_from_slice(item.kind.as_bytes());
+            out.extend_from_slice(item.kind.description().as_bytes());
             out.push(0);
             out.extend_from_slice(&item.text);
             out.push(b'\n');

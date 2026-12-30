@@ -380,7 +380,7 @@ fn write_failure_messages(
 ) -> Result<()> {
     let mut display = Vec::new();
     for item in messages {
-        if item.error {
+        if item.kind.is_error() {
             display.extend_from_slice(&item.text);
             display.push(b'\n');
         }
