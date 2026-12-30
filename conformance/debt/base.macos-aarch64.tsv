@@ -19,7 +19,6 @@ t1410-reflog	47
 t1416-ref-transaction-hooks	10
 t1512-rev-parse-disambiguation	14
 t1600-index	11
-t1601-index-bogus	3-4
 t1901-repo-structure	2
 t2081-parallel-checkout-collisions	6
 t2106-update-index-assume-unchanged	2
