@@ -294,6 +294,7 @@ fn unpack_pack(
                     && first[5..].iter().all(u8::is_ascii_hexdigit)
                     && !first[5..].is_empty();
                 if valid {
+                    quarantine.note_pack(&first[5..]);
                     Ok(None)
                 } else {
                     Ok(Some(b"index-pack failed to report pack name".to_vec()))
@@ -452,6 +453,9 @@ pub fn run(
         certificate.as_mut(),
         &mut diag,
     )?;
+    if let Some(quarantine) = quarantine.as_ref() {
+        quarantine.finalize();
+    }
     if client.version != ReportVersion::Unknown {
         report::report(
             repository,
