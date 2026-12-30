@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -49,6 +49,33 @@ impl PackInfo {
             .unwrap_or(self.mtime)
     }
 
+    /// Whether the entry at `position` matches the CRC-32 its version 2 index records.
+    pub fn crc_matches(&self, position: u32) -> Result<bool> {
+        let Some(expected) = self.index.crc32(position) else { return Ok(true) };
+        let offset = self.index.offset(position)?;
+        let end = match self.index.offset_after(offset)? {
+            Some(next) => next,
+            None => self.pack_end(self.index.hash())?,
+        };
+        let file = fs::File::open(&self.path)
+            .map_err(|error| Error::io("cannot open", &self.path, &error))?;
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut crc = 0u32;
+        let mut at = offset;
+        while at < end {
+            let wanted = usize::try_from(end - at).unwrap_or(usize::MAX).min(chunk.len());
+            let count = file
+                .read_at(&mut chunk[..wanted], at)
+                .map_err(|error| Error::io("cannot read", &self.path, &error))?;
+            if count == 0 {
+                return Err(Error::fatal("unexpected end of pack file"));
+            }
+            crc = pack::crc32(crc, &chunk[..count]);
+            at += count as u64;
+        }
+        Ok(crc == expected)
+    }
+
     /// Reads the stored entry of `oid` in this pack: its kind header and the inflated
     /// delta bytes when it is a delta.
     pub fn read_delta(
@@ -89,7 +116,6 @@ impl PackInfo {
 }
 
 fn read_exact_at(file: &fs::File, buffer: &mut [u8], offset: u64, path: &Path) -> Result<()> {
-    use std::os::unix::fs::FileExt as _;
     let mut done = 0usize;
     while done < buffer.len() {
         let count = file

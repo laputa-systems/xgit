@@ -573,7 +573,12 @@ impl PackWrite<'_> {
             let oid = self.entries.entries[at].oid;
             let mut found = None;
             for pack_index in 0..self.packs.list.len() {
-                if self.packs.list[pack_index].holds(&oid).is_none() {
+                let Some(position) = self.packs.list[pack_index].holds(&oid) else {
+                    continue;
+                };
+                if !self.options.stdout
+                    && !self.packs.list[pack_index].crc_matches(position)?
+                {
                     continue;
                 }
                 // A damaged stored delta is not fatal: the entry is packed afresh from the

@@ -179,6 +179,25 @@ fn a_pack_cut_at_any_length_never_gives_wrong_content() {
 }
 
 #[test]
+fn crc_verification_rejects_an_entry_whose_recorded_crc_differs() {
+    let hash = HashKind::Sha1;
+    let scratch = Scratch::new("pack-crc");
+    let oid = blob(hash, b"base text");
+    let path = write(scratch.path(), "crc", hash, &[(oid, Packed::Plain(ObjectKind::Blob, b"base text"))]);
+    let mut index = fs::read(path.with_extension("idx")).unwrap();
+    let crc_at = 8 + 256 * 4 + hash.raw_len();
+    index[crc_at] ^= 0xff;
+    fs::write(path.with_extension("idx"), index).unwrap();
+    let pack = open(&path, hash);
+    let position = pack.index().find(&oid).unwrap();
+    assert!(pack.info(position, &nowhere).is_ok());
+    assert!(pack.read(position, &nowhere).is_ok());
+    pack.check_packed_crc();
+    assert!(matches!(pack.read(position, &nowhere), Err(ReadError::Corrupt(_))));
+    assert_eq!(errors(&pack), format!("bad packed object CRC for {oid}"));
+}
+
+#[test]
 fn offsets_outside_the_pack_are_errors() {
     let hash = HashKind::Sha1;
     let scratch = Scratch::new("pack-offsets");

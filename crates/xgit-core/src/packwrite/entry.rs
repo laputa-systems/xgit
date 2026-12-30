@@ -108,7 +108,7 @@ pub fn compare_for_delta(
             cmp.cmp(&0)
         })
         .then_with(|| b.size.cmp(&a.size))
-        .then_with(|| b_index.cmp(&a_index))
+        .then_with(|| a_index.cmp(&b_index))
 }
 
 pub fn pack_name_hash(name: &[u8]) -> u32 {
@@ -163,6 +163,14 @@ mod tests {
             hash
         });
         assert_eq!(pack_name_hash_v2(b"dir/file"), pack_name_hash_v2(b"dir/file"));
+    }
+
+    #[test]
+    fn equal_entries_keep_input_order_for_delta_compression() {
+        let oid = Oid::from_raw(HashKind::Sha1, &[1; 20]).unwrap();
+        let entry = || Entry::new(oid, Some(ObjectKind::Blob));
+        assert_eq!(compare_for_delta(&entry(), &entry(), None, 3, 7), std::cmp::Ordering::Less);
+        assert_eq!(compare_for_delta(&entry(), &entry(), None, 7, 3), std::cmp::Ordering::Greater);
     }
 
     #[test]
