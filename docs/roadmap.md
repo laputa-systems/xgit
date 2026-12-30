@@ -72,7 +72,6 @@ Cross-platform required totals differ because the oracle itself passes different
     - `ext::` as a `connect` helper, t5802 2-5: a `git-remote-NAME` script on `PATH` that offers `connect`.* This needs third-party remote helpers (t5801).
     - `ext::` for protocol policy, t5814 3-27: t5810, t5812 and t5813 run the same cases over file, http and ssh. Only the default of `never` for ext is its own, and xgit has no ext to allow.
     - `ext::` in submodules, t5815 3-8: ssh with `protocol.ssh.allow=user`, which `submodule update` refuses and `GIT_ALLOW_PROTOCOL=ssh` allows.*
-    - `verify-commit` for OpenPGP checks, t7510 3-9, 11-15, 25, 27 and 29, t6050 33 and 34, and the signature cases that t6300 and t1461 share: `log --format=%G?%GG%GT` and `show --show-signature` for the result, `verify-tag` with `--raw` and `gpg.minTrustLevel` for the exit status.
     - `bugreport` as a probe of `hook_exists`, t1800 41 and 42: a push to a repository whose `receive-pack` hooks are disabled, and `prepare-commit-msg` in the sequencer, ask the same function. Not tried yet.
     - `replay` after `backfill`, t5620 23: `merge-tree --write-tree --merge-base=...` in the same partial clone.*
     - `http-fetch` for trace2 in a dashed command, t0211 14: t0211 13 checks the same with `remote-http`, which xgit now runs as a dashed helper; case 14 is the only pure miss left in t0211.
@@ -81,7 +80,7 @@ Cross-platform required totals differ because the oracle itself passes different
     - `%G` and `%V` of `ext::` with `git daemon --inetd`, t5802 7 and 8. Both sides are excluded commands.
   - Fixed at `3cc18d3`: t0012 and t1517 make one case per command that `git --list-cmds` prints, and xgit's shorter list changed their shape so none of their cases counted in a pure run; `--list-cmds` now matches upstream (`builtins`, `main`, `parseopt` and the rest), xgit's finished-command table moved to `--list-cmds=implemented` for the router and prefix, and `t0012`/`t1517`/`t9003` pass pure (201/201, 216/243 with only excluded-command cases missing, 10/10) along with usage for the excluded compiled builtins and dispatch of aliases, `git-*` programs on PATH and unknown-command autocorrect. What remains of that shape class: shell aliases (`!command`) and aliases starting with global options (t0014-alias, claimed; runs the shell only as an explicitly configured child process via `run_command`), and `--help-all` for excluded builtins.
   - Nothing to do: t3427 names `filter-branch` only in a comment, and `request-pull` in t7006 70-74 needs a terminal, which no measured platform offers, so those cases are in no baseline.
-- OpenPGP signatures: closed as out of scope by the owner on 2026-12-30. The measured machine has no gpg, so upstream skipped those cases and they are not in the base; the signature rows of t4202, t6050, t9305 and t9306 stay debt and no gpg support or `verify-commit` is implemented.
+- The owner excluded OpenPGP signing and verification on 2026-12-30. The 29 cases across t4202, t6050, t9305 and t9306 remain in the measured debt ledger for reproducibility. They require no further conformance work.
 
 Sources: [donors](donors.md), [pins](../sources.lock.json), [git-build upgrade](git-build-upgrade.md), [surface](surface.md), [qualification](qualification.md).
 

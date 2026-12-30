@@ -83,15 +83,8 @@ nine cells, 98.25-98.55%, no `DIED` lines and no regressions. Its abnormal lines
 required there), and one environmental `t5584-http-429-retry` SHAPE in macOS `base` (httpd port 5584
 collision with a concurrent run, recovered on conform's retry pass).
 
-Required totals differ between platforms because the oracle itself passes different cases on each;
-each cell is reported over its own oracle-measured denominator. The current difference is a host
-prerequisite: the Linux image installs `gnupg` (`tools/linux/Dockerfile`) and its oracle runs the
-GPG and SSH-signature tests, while this macOS host has no `gpg` in the confined `PATH`
-(`/usr/bin:/bin:/usr/sbin:/sbin`), so the macOS oracle skips those families (458 required cases in
-`base`). Reaching macOS parity would mean installing gnupg into a directory in that `PATH` and
-re-recording the three macOS baselines with `conform baseline`, then re-running the pure sweeps.
-The owner closed OpenPGP/gpg as out of scope on 2026-12-30, so that is not done and the signature
-rows of t4202, t6050, t9305 and t9306 stay debt.
+Each platform uses its own oracle-measured denominator. The macOS baselines were refreshed with gnupg installed. On 2026-12-30 the owner excluded OpenPGP signing and verification from qualification. The debt ledger retains the 29 affected cases across t4202, t6050, t9305 and t9306 so the measured totals remain comparable. SSH signature checks remain required.
+
 The baseline files were also brought to the same 891 required scripts: rows of scripts that became
 excluded were dropped from `base.macos-aarch64.tsv`, `alt.macos-aarch64.tsv`,
 `base.linux-aarch64.tsv` and the `t5534-push-signed` debt row. `base.linux-aarch64.tsv` is missing
