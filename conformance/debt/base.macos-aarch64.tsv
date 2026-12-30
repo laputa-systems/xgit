@@ -10,7 +10,6 @@ t1011-read-tree-sparse-checkout	21
 t3500-cherry	5
 t4025-hunk-header	2
 t4202-log	129-136
-t4204-patch-id	5
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
 t5330-no-lazy-fetch-with-commit-graph	4
