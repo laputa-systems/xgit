@@ -86,7 +86,7 @@ Use pinned Git Documentation/BreakingChanges.adoc and its WITH_BREAKING_CHANGES 
 
 Windows, GUI/Tcl/Tk, Gitweb, CVS/SVN/P4 bridges, email send/IMAP, gettext/localization, Perl/Python runtime, dumb HTTP push, FTP, NTLM, HTTP/2, LFS implementation (external helper if required), external third-party Git implementation.
 
-The census found no caller for 16 commands, and the owner excluded them on 2026-12-24: interpret-trailers, verify-commit, credential-cache with its daemon, daemon, filter-branch, history, replay, difftool, mergetool, bugreport, diagnose, format-rev, request-pull, remote-ext and remote-fd. xgit refuses each with `xgit: unsupported: command <name>` and status 128. The library behind a command stays in scope where another command needs it: trailers for `commit --trailer`, OpenPGP checks for verify-tag and `log --show-signature`.
+The census found no caller for 16 commands, and the owner excluded them on 2026-12-24: interpret-trailers, verify-commit, credential-cache with its daemon, daemon, filter-branch, history, replay, difftool, mergetool, bugreport, diagnose, format-rev, request-pull, remote-ext and remote-fd. xgit refuses each with `xgit: unsupported: command <name>` and status 128. The library behind a command stays in scope where another command needs it: trailers for `commit --trailer`, OpenPGP checks for verify-tag and `log --show-signature`. By the owner's decision of 2026-12-30 OpenPGP/gpg support is out of scope: neither `verify-commit` nor gpg verification is implemented, and the signature rows of t4202, t6050, t9305 and t9306 stay as debt.
 
 The census found no caller for some options and formats either. They were decided on 2026-12-24, with the owner's approval, and no script is undecided now:
 
