@@ -567,6 +567,38 @@ fn split_index_writes_a_shared_base_and_round_trips() {
 }
 
 #[test]
+fn split_index_keeps_replacements_equal_to_the_shared_base() {
+    for hash in HASHES {
+        let mut fixture = Fixture::new("index-split-keep-replacement", hash);
+        fixture.configure("[core]\nsplitIndex=true\n[splitIndex]\nmaxPercentChange=100\n");
+        let path = fixture.repository.git_dir.join("index");
+        let odb = fixture.odb();
+        let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+        let split_policy = policy(&fixture).unwrap();
+        let mut index = Index::empty(hash);
+        for name in ["a", "b"] {
+            fs::write(fixture.root().join(name), name).unwrap();
+            add_file(&mut index, &worktree, name);
+        }
+        split_policy.prepare(&mut index).unwrap();
+        let write = |index: &mut Index| {
+            let lock = Lock::acquire(&path, split_policy.lock_options()).unwrap();
+            index.write(lock, &split_policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+        };
+        write(&mut index);
+        let mut read = Index::read(&path, hash, odb.notices()).unwrap();
+        let same = read.entries()[0].clone();
+        assert_eq!(read.add(same, REPLACE, worktree.settings()), Ok(true));
+        write(&mut read);
+        let with_replacement = fs::read(&path).unwrap();
+        let mut reread = Index::read(&path, hash, odb.notices()).unwrap();
+        let _ = reread.refresh(&worktree, RefreshOptions::default()).unwrap();
+        write(&mut reread);
+        assert_eq!(fs::read(&path).unwrap(), with_replacement);
+    }
+}
+
+#[test]
 fn split_index_finds_its_shared_file_in_the_git_dir_or_beside_the_index() {
     for hash in HASHES {
         let mut fixture = Fixture::new("index-split-locate", hash);

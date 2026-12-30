@@ -123,6 +123,9 @@ pub struct Entry {
     /// One plus the position in the shared index, or 0 for an entry added since. Upstream
     /// `cache_entry.index`.
     pub(crate) base_index: u32,
+    /// Kept in the split index as a replacement of its shared base entry. Upstream
+    /// `CE_UPDATE_IN_BASE`.
+    pub(crate) update_in_base: bool,
 }
 
 impl Entry {
@@ -140,6 +143,7 @@ impl Entry {
             uptodate: false,
             fsmonitor_valid: false,
             base_index: 0,
+            update_in_base: false,
         }
     }
 }

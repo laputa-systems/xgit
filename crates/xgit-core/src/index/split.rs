@@ -176,6 +176,7 @@ pub(super) fn prepare(
         shared.entries = index.entries.clone();
         for entry in &mut shared.entries {
             entry.base_index = 0;
+            entry.update_in_base = false;
         }
         let mut shared_policy = policy.clone();
         shared_policy.skip_hash = false;
@@ -194,6 +195,7 @@ pub(super) fn prepare(
             .cloned()
             .map(|mut entry| {
                 entry.base_index = 0;
+                entry.update_in_base = false;
                 entry
             })
             .collect();
@@ -206,6 +208,7 @@ pub(super) fn prepare(
         for (at, entry) in index.entries.iter_mut().enumerate() {
             entry.base_index =
                 u32::try_from(at + 1).map_err(|_| Error::unsupported("an index with too many entries"))?;
+            entry.update_in_base = false;
         }
         shared_out = Some(SharedIndex { bytes, oid: trailer });
     }
@@ -239,6 +242,7 @@ fn split_plan(index: &mut Index, worktree: &Worktree<'_>) -> Result<(Vec<Entry>,
     }
     for at in clear {
         index.entries[at].base_index = 0;
+        index.entries[at].update_in_base = false;
     }
     let Some(split) = index.split.as_ref() else {
         return Ok((Vec::new(), link_bytes(hash, None, &[], &[])));
@@ -257,13 +261,14 @@ fn split_plan(index: &mut Index, worktree: &Worktree<'_>) -> Result<(Vec<Entry>,
         match matched[pos] {
             Some(at) => {
                 let entry = &index.entries[at];
-                let differs = entry_differs(entry, &base[pos]);
+                let differs = entry_differs(entry, &base[pos]) || entry.update_in_base;
                 let racy = !entry.uptodate && index.is_racy(entry, settings);
                 if differs || racy {
                     replace.push(pos);
                     let mut stripped = entry.clone();
                     stripped.path.clear();
                     stripped.base_index = 0;
+                    stripped.update_in_base = false;
                     replacements.push(stripped);
                 }
             }

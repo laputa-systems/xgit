@@ -268,6 +268,7 @@ fn finish_parse(
                 let mut entry = main_entries[at].clone();
                 entry.path = base_entries[position].path.clone();
                 entry.base_index = u32::try_from(position + 1).unwrap_or(u32::MAX);
+                entry.update_in_base = true;
                 slots[position] = Some(entry);
             }
             for &position in &link.delete {
@@ -284,6 +285,7 @@ fn finish_parse(
                 .into_iter()
                 .map(|mut entry| {
                     entry.base_index = 0;
+                    entry.update_in_base = false;
                     entry
                 })
                 .collect();
