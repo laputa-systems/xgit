@@ -509,7 +509,7 @@ t4212-log-corrupt	D	S06	required
 t4213-log-tabexpand	D	S06	required	
 t4214-log-graph-octopus	D	S06	required	
 t4215-log-skewed-merges	D	S06	required	
-t4216-log-bloom	G	S17	required	
+t4216-log-bloom	G	S17	required		crates/xgit-core/src/archive/run_local.rs
 t4217-log-limit	D	S06	required	
 t4218-log-graph-indentation	D	S06	required	
 t4219-log-follow-merge	D	S06	required	
