@@ -103,6 +103,9 @@ pub struct ParseFlags {
     pub prefer_full: bool,
     /// Treat every element literally and parse no magic (internal callers).
     pub literal_path: bool,
+    /// Refuse pathspecs whose leading directory components traverse a symlink.
+    /// Upstream `PATHSPEC_SYMLINK_LEADING_PATH`.
+    pub symlink_leading_path: bool,
 }
 
 /// Everything parsing needs beyond the arguments themselves.
@@ -310,6 +313,14 @@ impl Pathspec {
             let unsupported = item.magic.intersection(magic_mask);
             if !unsupported.is_empty() {
                 return Err(unsupported_magic(argument, unsupported));
+            }
+            if options.flags.symlink_leading_path
+                && crate::index::is_beyond_symlink(options.work_tree, &item.pattern)
+            {
+                let mut text = b"pathspec '".to_vec();
+                text.extend_from_slice(argument);
+                text.extend_from_slice(b"' is beyond a symbolic link");
+                return Err(Error::fatal(text));
             }
             if item.nowildcard_len < item.pattern.len() {
                 pathspec.has_wildcard = true;

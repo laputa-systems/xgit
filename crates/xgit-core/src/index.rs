@@ -59,6 +59,7 @@ pub use stat::Stat;
 pub use verify::{entry_mode, verify_index_path, verify_path};
 #[doc(inline)]
 pub use worktree::{checked_out_commit, is_missing, Storage, Trust, Worktree};
+pub(crate) use worktree::is_beyond_symlink;
 #[doc(inline)]
 pub use sparse::{
     FullIndex, MissingIndexPath, SparseIndexPath, SparseWrite, expand_index, ensure_full_index,
