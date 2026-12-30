@@ -24,12 +24,14 @@ use xgit_core::convert::Precompose;
 use xgit_core::editor;
 use xgit_core::environment::Environment;
 use xgit_core::error::errno_text;
+use xgit_core::grep::{self, GrepOptions, HeaderField};
 use xgit_core::hooks::{self, Hooks, Place, RunOptions};
 use xgit_core::ident::{self, IdentFlags, IdentSettings};
 use xgit_core::index::{
     AddOptions, Entry, FullIndex, Index, RefreshOptions, Stage, Storage, Worktree, WritePolicy,
 };
 use xgit_core::lockfile::Lock;
+use xgit_core::mailmap::Mailmap;
 use xgit_core::wt_status::{Format, Status, Whence};
 use xgit_core::loose;
 use xgit_core::object::ObjectKind;
@@ -42,7 +44,7 @@ use xgit_core::refs::{
     LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext,
 };
 use xgit_core::repository::Repository;
-use xgit_core::revwalk::Walk;
+use xgit_core::revwalk::{Revision, Walk};
 use xgit_core::tempfile;
 use xgit_core::trailer;
 use xgit_core::tree::{self, Mode, Visit};
@@ -466,45 +468,42 @@ fn read_error(error: xgit_core::odb::ReadError) -> Error {
 fn find_author_by_nickname(
     repository: &Repository,
     environment: &Environment,
+    config: &Config,
     odb: &Odb,
     refs: &Refs,
+    names: &ObjectNames<'_>,
     directory: &Path,
     name: &[u8],
 ) -> Result<Vec<u8>> {
-    let walk = Walk::new(odb, repository, environment, directory);
-    let refs_list = refs.list(b"refs/")?;
-    let mut heads: Vec<Oid> = refs_list.into_iter().map(|reference| reference.oid).collect();
-    if let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? {
-        heads.push(oid);
-    }
-    let needle = name;
-    for oid in heads {
-        let mut current = Some(oid);
-        let mut seen = std::collections::HashSet::new();
-        while let Some(commit_oid) = current {
-            if !seen.insert(commit_oid) {
-                break;
-            }
-            let Some((_, object)) = odb.read_peeled(&commit_oid, ObjectKind::Commit).map_err(read_error)? else { break };
-            let commit = Commit::parse(&object.data, repository.format.hash)?;
-            let split = ident::split_ident_line(&commit.author);
-            if let Some(split) = split {
-                let matches = split.name.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
-                    || split.mail.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle));
-                if matches {
-                    let mut out = Vec::new();
-                    out.extend_from_slice(split.name);
-                    out.extend_from_slice(b" <");
-                    out.extend_from_slice(split.mail);
-                    out.push(b'>');
-                    return Ok(out);
-                }
-            }
-            let headers = xgit_core::commit_object::Headers::parse(&commit_oid, &object.data)?;
-            current = headers.parents.first().copied();
+    let mailmap = Mailmap::load(repository, environment, directory, odb, names)?;
+    let _ = odb.notices().write_to(&mut io::stderr().lock());
+    let mut options = GrepOptions::new(environment)?;
+    options.ignore_case = true;
+    grep::append_header_pattern(&mut options, HeaderField::Author, name);
+    grep::compile_patterns(&mut options)?;
+    let output_encoding = pretty::output_encoding(config, None)?;
+    let mut revision = Revision::new(odb, repository, environment, directory, refs, config);
+    revision.add_all_refs(0)?;
+    revision.prepare()?;
+    while let Some(commit) = revision.next_commit()? {
+        let Some(object) = odb.read(&commit.oid)? else { continue };
+        let (message, _) = pretty::logmsg_reencode(&object.data, Some(&output_encoding));
+        let buffer = mailmap.rewrite_headers(&message, &[b"author ", b"committer "]);
+        let mut sink = Vec::new();
+        if !grep::grep_buffer(&mut options, &buffer, &mut sink)? {
+            continue;
         }
+        let parsed = Commit::parse(&message, repository.format.hash)?;
+        let Some(split) = ident::split_ident_line(&parsed.author) else { continue };
+        let (mapped_name, mapped_mail) =
+            mailmap.map(split.name, split.mail).unwrap_or((split.name, split.mail));
+        let mut identity = Vec::new();
+        identity.extend_from_slice(mapped_name);
+        identity.extend_from_slice(b" <");
+        identity.extend_from_slice(mapped_mail);
+        identity.push(b'>');
+        return Ok(identity);
     }
-    let _ = walk;
     Err(Error::Fatal(
         [b"--author '".as_slice(), name, b"' is not 'Name <email>' and matches no existing author"].concat(),
     ))
@@ -748,8 +747,10 @@ fn validate_options(
         force_author = Some(find_author_by_nickname(
             repository,
             environment,
+            config,
             odb,
             refs,
+            &names,
             directory,
             author,
         )?);
