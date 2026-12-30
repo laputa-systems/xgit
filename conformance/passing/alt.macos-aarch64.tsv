@@ -671,7 +671,7 @@ t6019-rev-list-ancestry-path	1-18
 t6020-bundle-misc	1-25,27-37
 t6021-rev-list-exclude-hidden	1-62
 t6022-rev-list-missing	1-47
-t6030-bisect-porcelain	1-69,72-105
+t6030-bisect-porcelain	1-105
 t6040-tracking-info	1-49
 t6041-bisect-submodule	1-8,11-14
 t6050-replace	1-32,34
