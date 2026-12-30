@@ -615,6 +615,13 @@ fn run_inner(
             )?;
         }
         install::prune_packed(repository, environment, directory, show_progress, stderr)?;
+        if !options.keep_unreachable
+            && (flags & LOOSEN_UNREACHABLE == 0 || options.unpack_unreachable.is_some())
+        {
+            let refs = Refs::open(repository)?;
+            let grafts_odb = Odb::open(repository, environment, directory, &refs)?;
+            crate::shallow::prune_shallow_quick(repository, environment, directory, &grafts_odb)?;
+        }
     }
 
     if settings.update_server_info {
