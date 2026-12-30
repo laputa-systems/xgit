@@ -1329,7 +1329,11 @@ pub fn run(
                 None => -1,
             },
             ref_storage_format: options.ref_storage_format.as_ref().map(|value| value.as_bytes().to_vec()),
-            object_storage_format: options.object_storage_format.as_ref().map(|value| value.as_bytes().to_vec()),
+            object_storage_format: options
+                .object_storage_format
+                .as_deref()
+                .and_then(|value| crate::repository::object_storage_format_name(value.as_bytes()))
+                .map(<[u8]>::to_vec),
             ..crate::submodule::UpdateOptions::default()
         };
         let mut update_out = Vec::new();
