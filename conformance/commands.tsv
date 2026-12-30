@@ -18,7 +18,7 @@ symbolic-ref	B	required	init	refs	10
 update-ref	B	required	symbolic-ref,var	refs,reftable,reflog	10	
 show-ref	B	required	update-ref	-	1	
 pack-refs	B	required	update-ref	refs,reftable	1	
-refs	B	required	update-ref,pack-refs,for-each-ref	refs-migrate	6	
+refs	B	required	update-ref,pack-refs,for-each-ref	refs-migrate,fsck	6	
 reflog	B	required	update-ref,rev-parse	reflog	1	
 commit-tree	A	required	hash-object,var	commit-object	4	
 rev-parse	D	required	update-ref,cat-file	object-name,parseopts-cmd,date	94	
