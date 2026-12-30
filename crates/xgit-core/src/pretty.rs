@@ -27,7 +27,8 @@ use crate::reflog::ReflogEntry;
 use crate::tree;
 use crate::{Error, Result};
 
-pub use encode::{is_utf8_encoding, logmsg_reencode, output_encoding};
+#[doc(inline)]
+pub use encode::{commit_output_encoding, is_utf8_encoding, logmsg_reencode, output_encoding};
 pub use format::format_commit_message;
 pub use message::{
     format_sanitized_subject, format_subject, pretty_print_commit, render_cover_letter,

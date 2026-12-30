@@ -420,7 +420,7 @@ pub fn update_squash_messages(
 ) -> SResult<()> {
     let comment = session.comment_line.clone();
     let output_encoding =
-        pretty::output_encoding(&session.repository.config, None).map_err(Failure::Fatal)?;
+        pretty::commit_output_encoding(&session.repository.config).map_err(Failure::Fatal)?;
     let mut buf = Vec::new();
     let mut ctx = ctx;
     if ctx.current_fixup_count > 0 {
