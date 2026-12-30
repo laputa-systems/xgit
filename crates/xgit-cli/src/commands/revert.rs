@@ -488,7 +488,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if options.strategy.is_none() {
         options.strategy = options.default_strategy.take();
     }
-    options.validate_signing(&context.environment)?;
     let _ = notices.write_to(&mut io::stderr().lock());
 
     if let Some(command) = command {

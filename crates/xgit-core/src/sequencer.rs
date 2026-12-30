@@ -160,7 +160,6 @@ pub fn run<'a, 'w>(
     out: &'w mut dyn Write,
     err: &'w mut dyn Write,
 ) -> Result<Outcome> {
-    options.validate_signing(environment)?;
     let mut session = open(
         repository,
         environment,

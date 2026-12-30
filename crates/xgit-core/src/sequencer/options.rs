@@ -144,13 +144,6 @@ impl ReplayOptions {
         self.strategy.as_deref().or(self.default_strategy.as_deref())
     }
 
-    pub fn validate_signing(&self, _environment: &Environment) -> Result<()> {
-        if self.gpg_sign.is_some() {
-            return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
-        }
-        Ok(())
-    }
-
     pub fn effective_cleanup(&self) -> CleanupMode {
         self.default_msg_cleanup
     }

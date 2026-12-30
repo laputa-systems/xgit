@@ -738,7 +738,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
         }
     }
-    options.validate_signing(&context.environment)?;
     validate_strategy_and_options(&options)?;
     let _ = notices.write_to(&mut io::stderr().lock());
 
