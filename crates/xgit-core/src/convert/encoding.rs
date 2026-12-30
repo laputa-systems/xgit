@@ -51,17 +51,25 @@ pub fn to_git(
     });
     match encoded {
         Ok(encoded) => {
-            if storage == Storage::Write
-                && is_listed(encoding, checked)
-                && reencode(&encoded, b"UTF-8", encoding).as_ref() != Some(&data)
-            {
-                return Err(Error::Fatal(message([
-                    &"encoding '" as _,
-                    &path as _,
-                    &"' from " as _,
-                    &encoding as _,
-                    &" to UTF-8 and back is not the same" as _,
-                ])));
+            if storage == Storage::Write && is_listed(encoding, checked) {
+                let back = reencode(&encoded, b"UTF-8", encoding);
+                if crate::trace::TRACE.want() {
+                    let line = message([
+                        &"Checking roundtrip encoding for " as _,
+                        &encoding as _,
+                        &"..." as _,
+                    ]);
+                    crate::trace::TRACE.printf(&line);
+                }
+                if back.as_ref() != Some(&data) {
+                    return Err(Error::Fatal(message([
+                        &"encoding '" as _,
+                        &path as _,
+                        &"' from " as _,
+                        &encoding as _,
+                        &" to UTF-8 and back is not the same" as _,
+                    ])));
+                }
             }
             Ok(encoded)
         }

@@ -164,7 +164,7 @@ impl<'a> Worktree<'a> {
             {
                 return match storage {
                     Storage::HashOnly => self.hash_large_file(path, meta.len(), &failed),
-                    Storage::Write => {
+                    Storage::Write | Storage::Temporary => {
                         let file_path = self.file(path).map_err(|error| failed("open", &error))?;
                         let mut file = File::open(file_path).map_err(|error| failed("open", &error))?;
                         self.writer.write_blob_file(&mut file, meta.len(), || {
@@ -183,7 +183,7 @@ impl<'a> Worktree<'a> {
         };
         match storage {
             Storage::HashOnly => object::hash_object(self.odb.hash(), ObjectKind::Blob, &data),
-            Storage::Write => {
+            Storage::Write | Storage::Temporary => {
                 self.writer.write(ObjectKind::Blob, &data, || about(": failed to insert into database"))
             }
         }
@@ -368,8 +368,13 @@ pub fn checked_out_commit(directory: &Path) -> Result<Option<Oid>> {
 /// What becomes of the object that a file is turned into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Storage {
+    /// Written as when staging an index entry, so conversion problems are fatal.
     Write,
+    /// Only hashed; conversion problems are reported and the content is kept.
     HashOnly,
+    /// Written only for a later step of the same command, with comparison conversion:
+    /// conversion problems are reported and line-ending loss warns instead of failing.
+    Temporary,
 }
 
 /// Whether the error means that there is no such file. Upstream `is_missing_file_error`.
