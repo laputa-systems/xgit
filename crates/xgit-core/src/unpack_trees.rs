@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 
+use crate::attributes::Direction as AttributeDirection;
 use crate::cache_tree::{self, WriteFlags};
 use crate::convert::CheckoutMetadata;
 use crate::entry::Checkout;
@@ -539,18 +540,67 @@ impl<'a> Unpacker<'a> {
         self.odb.notices()
     }
 
-    fn sparse_msg(&self, kind: Reject, path: &[u8]) {
+    fn sparse_msg(&mut self, kind: Reject, path: &[u8]) {
         if self.options.quiet {
             return;
         }
         let shown = self.display_path(path);
-        self.notices().error(reject_text(kind, &shown, &[]));
+        if self.porcelain.is_some() {
+            self.rejects.push((kind, shown));
+        } else {
+            self.notices().error(reject_text(kind, &shown, &[]));
+        }
+    }
+
+    fn display_warnings(&mut self) {
+        let groups: [(Reject, &str); 2] = [
+            (
+                Reject::SparseNotUptodateFile,
+                "The following paths are not up to date and were left despite sparse patterns:",
+            ),
+            (
+                Reject::SparseOrphanedNotOverwritten,
+                "The following paths were already present and thus not updated despite sparse patterns:",
+            ),
+        ];
+        let mut shown = false;
+        for (kind, title) in groups {
+            let mut text = Vec::new();
+            let mut any = false;
+            for (rejected, path) in &self.rejects {
+                if *rejected != kind {
+                    continue;
+                }
+                if !any {
+                    text.extend_from_slice(title.as_bytes());
+                    text.push(b'\n');
+                    any = true;
+                }
+                text.push(b'\t');
+                text.extend_from_slice(path);
+                text.push(b'\n');
+            }
+            if any {
+                shown = true;
+                self.notices().warning(text);
+            }
+        }
+        self.rejects.retain(|(kind, _)| {
+            !matches!(kind, Reject::SparseNotUptodateFile | Reject::SparseOrphanedNotOverwritten)
+        });
+        if shown {
+            self.notices().push(Notice::Plain(
+                b"After fixing the above paths, you may want to run `git sparse-checkout reapply`."
+                    .to_vec(),
+            ));
+        }
     }
 
     fn sparse_loop2(&mut self) -> Result<()> {
         let Some(patterns) = self.patterns.clone() else { return Ok(()) };
         sparse::mark_result(&mut self.result, &patterns);
         let count = self.result.len();
+        let mut warned = false;
         for idx in 0..count {
             if self.result[idx].added {
                 let arg = Arg {
@@ -558,7 +608,9 @@ impl<'a> Unpacker<'a> {
                     conflicted: false,
                     new_skip_worktree: self.result[idx].new_skip_worktree,
                 };
-                self.verify_absent_sparse_check(&arg, Reject::SparseOrphanedNotOverwritten)?;
+                if self.verify_absent_sparse_check(&arg, Reject::SparseOrphanedNotOverwritten)? {
+                    warned = true;
+                }
             }
             let was = self.result[idx].entry.skip_worktree;
             let new_skip = self.result[idx].new_skip_worktree;
@@ -573,6 +625,7 @@ impl<'a> Unpacker<'a> {
                     let update = self.result[idx].update;
                     if !update && !self.verify_uptodate_sparse(&arg) {
                         self.result[idx].entry.skip_worktree = false;
+                        warned = true;
                         continue;
                     }
                     self.result[idx].wt_remove = true;
@@ -583,8 +636,12 @@ impl<'a> Unpacker<'a> {
                         conflicted: false,
                         new_skip_worktree: new_skip,
                     };
-                    let warned = self.verify_absent_sparse_check(&arg, Reject::SparseOrphanedNotOverwritten)?;
-                    self.result[idx].update = !warned;
+                    let warned_absent =
+                        self.verify_absent_sparse_check(&arg, Reject::SparseOrphanedNotOverwritten)?;
+                    if warned_absent {
+                        warned = true;
+                    }
+                    self.result[idx].update = !warned_absent;
                 }
             }
             if was && new_skip {
@@ -593,6 +650,9 @@ impl<'a> Unpacker<'a> {
                     self.result[idx].wt_remove = false;
                 }
             }
+        }
+        if warned && self.porcelain.is_some() {
+            self.display_warnings();
         }
         Ok(())
     }
@@ -999,6 +1059,7 @@ impl<'a> Unpacker<'a> {
             (None, _) => None,
         };
         let mut checkout = Checkout::new(self.repository, self.environment, self.odb)?;
+        checkout.set_attribute_direction(AttributeDirection::Checkout);
         checkout.force = true;
         checkout.quiet = true;
         checkout.refresh_cache = true;

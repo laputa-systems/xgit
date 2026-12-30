@@ -24,7 +24,7 @@ use crate::environment::Environment;
 use crate::error::message;
 use crate::index::{Index, Stage, Storage};
 use crate::object::ObjectKind;
-use crate::odb::{Notices, Odb};
+use crate::odb::{Notice, Notices, Odb};
 use crate::oid::HashKind;
 use crate::repository::Repository;
 use crate::{Error, Result};
@@ -288,10 +288,16 @@ impl Converter {
 
     /// Upstream `convert_attrs`.
     fn actions(&self, sources: Sources<'_>, path: &[u8]) -> Result<Actions<'_>> {
-        let (values, warnings) = self.attributes.get_with_warnings(sources, path)?;
-        for warning in warnings {
-            if self.warned.borrow_mut().insert(warning.clone()) {
-                self.notices.warning(warning);
+        let (values, notices) = self.attributes.get_with_notices(sources, path)?;
+        for notice in notices {
+            let text = match &notice {
+                Notice::Error(text)
+                | Notice::Warning(text)
+                | Notice::Plain(text)
+                | Notice::Hint(text) => text.clone(),
+            };
+            if self.warned.borrow_mut().insert(text) {
+                self.notices.push(notice);
             }
         }
         Actions::resolve(&values, &self.line_endings, &self.filters)

@@ -2,22 +2,15 @@
 # not in a full run yet: 
 # script	failing
 t0002-gitfile	14
-t0003-attributes	53
-t0020-crlf	27
 t0210-trace2-normal	14
 t0410-partial-clone	13,34
-t1011-read-tree-sparse-checkout	21
 t3500-cherry	5
-t4025-hunk-header	2
 t4202-log	129-136
 t4216-log-bloom	131
 t5000-tar-tree	89-91,93
-t5330-no-lazy-fetch-with-commit-graph	4
 t5510-fetch	41,236
 t5516-fetch-push	125
-t5531-deep-submodule-push	28
 t5532-fetch-proxy	4
-t5537-fetch-shallow	16
 t5581-http-curl-verbose	2
 t6050-replace	35-37
 t7810-grep	265
