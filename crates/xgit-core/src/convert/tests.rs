@@ -641,3 +641,13 @@ fn cached_and_worktree_stats_look_at_the_right_content() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(worktree_convert_stats_ascii(&path), "");
 }
+
+#[test]
+fn invalid_attribute_names_print_without_a_prefix() {
+    let world = World::new("invalid-attr", "", "foo* builtin_foo\n");
+    assert_eq!(world.clean(b"foo", b"x").unwrap(), b"x");
+    assert_eq!(
+        world.notices(),
+        "builtin_foo is not a valid attribute name: .gitattributes:1\n"
+    );
+}
