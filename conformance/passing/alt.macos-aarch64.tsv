@@ -114,7 +114,7 @@ t1412-reflog-loop	1-3
 t1413-reflog-detach	1-7
 t1414-reflog-walk	1-12
 t1415-worktree-refs	1-10
-t1416-ref-transaction-hooks	1-9
+t1416-ref-transaction-hooks	1-10
 t1417-reflog-updateref	1-21
 t1418-reflog-exists	1-6
 t1419-exclude-refs	1-13
@@ -367,7 +367,7 @@ t4026-color	1-34
 t4027-diff-submodule	1-20
 t4028-format-patch-mime-headers	1-3
 t4029-diff-trailing-space	1
-t4030-diff-textconv	1-8,10-19
+t4030-diff-textconv	1-19
 t4031-diff-rewrite-binary	1-8
 t4032-diff-inter-hunk-context	1-38
 t4033-diff-patience	1-11
