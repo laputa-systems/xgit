@@ -2607,15 +2607,6 @@ pub(crate) fn partial_clone_register(
     Ok(())
 }
 
-/// Registers the `--filter=blob:none` lazy fetch uses, as the `git fetch` it mirrors does.
-pub(crate) fn register_lazy_promisor(
-    environment: &Environment,
-    repository: &Repository,
-    remote_name: &[u8],
-) -> Result<()> {
-    partial_clone_register(environment, repository, remote_name, &Filter::BlobNone)
-}
-
 fn deref_commit(odb: &Odb, oid: &Oid) -> Result<Option<Oid>> {
     let mut current = *oid;
     for _ in 0..100 {
