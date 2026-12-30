@@ -981,6 +981,17 @@ impl<'a> Unpacker<'a> {
         checkout.clone = self.options.clone;
         checkout.metadata = self.metadata.clone();
         checkout.enable_delayed_checkout();
+        let parallel_configs =
+            crate::parallel_checkout::configs(self.environment, &self.repository.config)?;
+        let mut parallel = if parallel_configs.workers > 1 {
+            Some(crate::parallel_checkout::ParallelCheckout::new(
+                self.repository,
+                self.environment,
+                self.odb,
+            )?)
+        } else {
+            None
+        };
         let mut failed = false;
         let mut verified = 0usize;
         let mut clone_rejected = 0usize;
@@ -1007,9 +1018,22 @@ impl<'a> Unpacker<'a> {
                 crate::cow::Outcome::FilterFallback => filter_fallback += 1,
                 crate::cow::Outcome::NotCandidate => {}
             }
-            if outcome != crate::cow::Outcome::Verified
-                && !checkout.checkout_entry(index, entry, None)?
-            {
+            if outcome != crate::cow::Outcome::Verified {
+                let wrote = match parallel.as_mut() {
+                    Some(parallel) => match parallel.checkout_entry(&mut checkout, index, entry)? {
+                        crate::parallel_checkout::Outcome::Sequential(wrote) => wrote,
+                        crate::parallel_checkout::Outcome::Enqueued => true,
+                    },
+                    None => checkout.checkout_entry(index, entry, None)?,
+                };
+                if !wrote {
+                    failed = true;
+                }
+            }
+        }
+        if let Some(parallel) = parallel {
+            let run = parallel.run(&mut checkout, index, &parallel_configs)?;
+            if run.failed {
                 failed = true;
             }
         }

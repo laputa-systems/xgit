@@ -427,7 +427,7 @@ fn reset_tree(
     }
 }
 
-fn recurse_submodules(session: &Session<'_, '_>, options: &Options) -> Result<bool> {
+pub(super) fn recurse_submodules(session: &Session<'_, '_>, options: &Options) -> Result<bool> {
     match &options.recurse_submodules {
         Some(Some(value)) => match value.as_slice() {
             b"checkout" | b"true" => Ok(true),

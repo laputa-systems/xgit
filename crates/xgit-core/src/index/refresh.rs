@@ -98,11 +98,21 @@ impl Index {
     /// Takes the status data of a file just written from `entry`. Upstream
     /// `update_ce_after_write`.
     pub fn record_written(&mut self, entry: &Entry, meta: &Metadata, settings: &Settings) {
+        self.write_stat(entry, Stat::from_metadata(meta), meta.is_file(), settings);
+    }
+
+    /// [`Self::record_written`] with the status a checkout worker reported as its own
+    /// `struct stat`; the worker wrote a regular file, so it is up to date.
+    pub(crate) fn record_written_stat(&mut self, entry: &Entry, stat: Stat, settings: &Settings) {
+        self.write_stat(entry, stat, true, settings);
+    }
+
+    fn write_stat(&mut self, entry: &Entry, stat: Stat, uptodate: bool, settings: &Settings) {
         let Ok(at) = self.position(&entry.path, entry.stage) else { return };
         let entry = &mut self.entries[at];
-        entry.stat = Stat::from_metadata(meta);
+        entry.stat = stat;
         entry.assume_valid |= settings.assume_unchanged;
-        entry.uptodate = meta.is_file();
+        entry.uptodate = uptodate;
         self.changed = true;
     }
 
