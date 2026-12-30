@@ -93,7 +93,6 @@ t6422-merge-rename-corner-cases	27
 t6427-diff3-conflict-markers	8
 t6430-merge-recursive	12
 t6436-merge-overwrite	11-13
-t6439-merge-co-error-msgs	2-6
 t7012-skip-worktree-writing	11
 t7201-co	11-12
 t7400-submodule-basic	69
