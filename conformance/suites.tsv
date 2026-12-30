@@ -141,7 +141,7 @@ t1417-reflog-updateref	B	S05	required
 t1418-reflog-exists	B	S05	required	
 t1419-exclude-refs	B	S05	required	
 t1420-lost-found	A	S03	required	
-t1421-reflog-write	B	S05	required	
+t1421-reflog-write	B	S05	required		refs,reftable
 t1422-show-ref-exists	B	S05	required	
 t1423-ref-backend	B	S05	required	
 t1430-bad-ref-name	B	S05	required	
@@ -621,7 +621,7 @@ t5537-fetch-shallow	F	S13	required
 t5538-push-shallow	F	S14	required	
 t5539-fetch-http-shallow	F	S13	required	
 t5540-http-push-webdav	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
-t5541-http-push-smart	F	S14	required	
+t5541-http-push-smart	F	S14	required		receive-pack
 t5542-push-http-shallow	F	S14	required	
 t5543-atomic-push	F	S14	required	
 t5544-pack-objects-hook	F	S14	required	
