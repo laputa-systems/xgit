@@ -1,7 +1,7 @@
 //! Commit walks: reading commits, walking parents and merge bases.
 //!
 //! Behavior follows upstream `commit.c`, `commit-reach.c`, `revision.c` and `prio-queue.c`.
-//! A commit-graph is only a cache of the same objects, so walks read commits directly.
+//! A commit-graph supplies generation numbers when present; walks read commits directly.
 
 mod cherry;
 mod fork_point;
@@ -23,6 +23,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::commit_graph;
 use crate::commit_object;
 use crate::environment::Environment;
 use crate::error::message;
@@ -57,6 +58,10 @@ pub(crate) struct CommitData {
 /// deprecated graft file itself until that module takes it over.
 pub struct Walk<'a> {
     odb: &'a Odb,
+    repository: &'a Repository,
+    environment: &'a Environment,
+    commit_graph: OnceCell<Option<commit_graph::CommitGraph>>,
+    generations: HashMap<Oid, u64>,
     grafts: Grafts,
     repository_id: Option<RepositoryId>,
     commits: HashMap<Oid, Option<WalkCommit>>,
@@ -69,8 +74,8 @@ pub struct Walk<'a> {
 impl<'a> Walk<'a> {
     pub fn new(
         odb: &'a Odb,
-        repository: &Repository,
-        environment: &Environment,
+        repository: &'a Repository,
+        environment: &'a Environment,
         directory: &Path,
     ) -> Self {
         let place = |variable: &str, default: &str| match environment.get(variable) {
@@ -80,6 +85,10 @@ impl<'a> Walk<'a> {
         };
         Self {
             odb,
+            repository,
+            environment,
+            commit_graph: OnceCell::new(),
+            generations: HashMap::new(),
             grafts: Grafts::new(repository, environment, directory),
             repository_id: Some(RepositoryId::of(repository)),
             commits: HashMap::new(),
@@ -140,6 +149,60 @@ impl<'a> Walk<'a> {
         };
         self.commits.insert(oid, entry);
         Ok(())
+    }
+
+    /// The commit graph when this repository has a usable one. Upstream `prepare_commit_graph`.
+    pub(super) fn graph(&self) -> Option<&commit_graph::CommitGraph> {
+        self.commit_graph
+            .get_or_init(|| {
+                let (primary, _) = self.odb.directory();
+                let mut object_dirs = vec![primary.to_owned()];
+                object_dirs.extend(self.odb.alternates());
+                let refs = crate::refs::Refs::open(self.repository).ok()?;
+                commit_graph::prepare_commit_graph(
+                    self.repository,
+                    self.environment,
+                    &refs,
+                    self.odb.notices(),
+                    &object_dirs,
+                )
+                .ok()
+                .flatten()
+            })
+            .as_ref()
+    }
+
+    /// Upstream `commit_graph_generation_from_graph`: the stored generation, 0 when the commit
+    /// is not in the graph or the graph cannot read it.
+    fn graph_raw_generation(&self, oid: &Oid) -> u64 {
+        let Some(graph) = self.graph() else { return 0 };
+        let Some(pos) = graph.find_position(oid) else { return 0 };
+        match graph.fill_commit(*oid, pos) {
+            Ok(commit) => commit.generation,
+            Err(_) => 0,
+        }
+    }
+
+    /// Upstream `commit_graph_data`'s stored generation: 0 when not computed yet.
+    fn raw_generation(&mut self, oid: Oid) -> Result<u64> {
+        self.commit(oid)?;
+        if let Some(&generation) = self.generations.get(&oid) {
+            return Ok(generation);
+        }
+        let generation = self.graph_raw_generation(&oid);
+        self.generations.insert(oid, generation);
+        Ok(generation)
+    }
+
+    /// Upstream `commit_graph_generation`: the commit's generation, INFINITY when absent.
+    fn generation(&mut self, oid: Oid) -> Result<u64> {
+        let raw = self.raw_generation(oid)?;
+        Ok(if raw == 0 { commit_graph::GENERATION_NUMBER_INFINITY } else { raw })
+    }
+
+    /// Upstream `corrected_commit_dates_enabled`.
+    fn corrected_commit_dates_enabled(&self) -> bool {
+        self.graph().is_some_and(commit_graph::CommitGraph::corrected_commit_dates_enabled)
     }
 
     fn grafted_parents(&self, oid: Oid) -> Result<Option<Vec<Oid>>> {

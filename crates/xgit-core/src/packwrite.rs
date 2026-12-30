@@ -515,6 +515,7 @@ pub(crate) fn run_with_input(
         hash: repository.format.hash,
         packs,
         entries: EntrySet::default(),
+        seen: 0,
         islands: None,
         regions: Vec::new(),
         attributes: None,
@@ -538,10 +539,9 @@ pub(crate) fn run_with_input(
     packer.plan_reuse()?;
     let reuse_count = packer.reuse.as_ref().map_or(0usize, |plan| plan.objects as usize);
     if let Some(progress) = enumerating.as_mut() {
-        let total = packer.entries.nr_result + reuse_count;
+        let total = packer.seen + reuse_count as u64;
         if total > 0 {
-            let count = u64::try_from(total).unwrap_or(u64::MAX);
-            progress.update(stderr, count);
+            progress.update(stderr, total);
         }
     }
     if let Some(progress) = enumerating {
@@ -602,6 +602,8 @@ pub(super) struct PackWrite<'a> {
     pub hash: HashKind,
     pub packs: Packs,
     pub entries: EntrySet,
+    /// Upstream `nr_seen`: every `add_object_entry` call, including preferred bases.
+    pub seen: u64,
     pub islands: Option<delta_islands::Islands>,
     pub regions: Vec<(usize, usize)>,
     pub attributes: Option<crate::attributes::Attributes>,

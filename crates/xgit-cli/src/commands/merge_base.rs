@@ -182,7 +182,11 @@ fn handle_show_merge_base(
     out: &mut dyn Write,
 ) -> Result<u8> {
     let commits = resolve_arguments(arguments, names, odb, refs)?;
-    let bases = walk.merge_bases_many(commits[0], &commits[1..])?;
+    let bases = if show_all {
+        walk.merge_bases_many(commits[0], &commits[1..])?
+    } else {
+        walk.merge_bases_many_first(commits[0], &commits[1..])?
+    };
     print_bases(&bases, show_all, out)
 }
 

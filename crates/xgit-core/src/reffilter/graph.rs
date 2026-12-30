@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use crate::commit_graph::{self, GENERATION_NUMBER_INFINITY};
 use crate::object::ObjectKind;
 use crate::oid::Oid;
 use crate::{Error, Result};
@@ -131,6 +132,7 @@ pub fn ahead_behind(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct QueueItem {
+    generation: u64,
     date: i64,
     order: u64,
     oid: Oid,
@@ -138,7 +140,61 @@ struct QueueItem {
 
 impl Ord for QueueItem {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.date.cmp(&self.date).then_with(|| other.order.cmp(&self.order))
+        self.generation
+            .cmp(&other.generation)
+            .then_with(|| self.date.cmp(&other.date))
+            .then_with(|| other.order.cmp(&self.order))
+    }
+}
+
+fn raw_generation(
+    workspace: &Workspace,
+    raw: &mut HashMap<Oid, u64>,
+    oid: Oid,
+) -> u64 {
+    if let Some(&value) = raw.get(&oid) {
+        return value;
+    }
+    let value = match workspace.commit_graph() {
+        Some(graph) => match graph.find_position(&oid) {
+            Some(pos) => graph.fill_commit(oid, pos).map_or(0, |commit| commit.generation),
+            None => 0,
+        },
+        None => 0,
+    };
+    raw.insert(oid, value);
+    value
+}
+
+fn generation_of(workspace: &Workspace, raw: &mut HashMap<Oid, u64>, oid: Oid) -> u64 {
+    let value = raw_generation(workspace, raw, oid);
+    if value == 0 { GENERATION_NUMBER_INFINITY } else { value }
+}
+
+struct GraphGenerations<'a, 'b> {
+    workspace: &'a Workspace<'b>,
+    cache: &'a mut HashMap<Oid, Option<CommitEntry>>,
+    raw: &'a mut HashMap<Oid, u64>,
+}
+
+impl commit_graph::GenerationSource for GraphGenerations<'_, '_> {
+    fn raw_generation(&mut self, oid: Oid) -> Result<u64> {
+        Ok(raw_generation(self.workspace, self.raw, oid))
+    }
+
+    fn set_generation(&mut self, oid: Oid, generation: u64) -> Result<()> {
+        self.raw.insert(oid, generation);
+        Ok(())
+    }
+
+    fn generation_date(&mut self, oid: Oid) -> Result<i64> {
+        let entry = load_commit(self.workspace, self.cache, oid)?;
+        Ok(entry.map_or(0, |entry| entry.date))
+    }
+
+    fn generation_parents(&mut self, oid: Oid) -> Result<Vec<Oid>> {
+        let entry = load_commit(self.workspace, self.cache, oid)?;
+        Ok(entry.map_or_else(Vec::new, |entry| entry.parents))
     }
 }
 
@@ -158,7 +214,7 @@ pub fn counts_between(workspace: &Workspace, ours: Oid, theirs: Oid) -> Result<(
     Ok((ahead, behind))
 }
 
-/// Upstream `get_branch_base_for_tip`, walking first parents with a date-ordered queue.
+/// Upstream `get_branch_base_for_tip`, walking first parents with a generation-ordered queue.
 pub fn get_branch_base_for_tip(
     workspace: &Workspace,
     tip: Oid,
@@ -167,15 +223,38 @@ pub fn get_branch_base_for_tip(
     if bases.is_empty() {
         return Ok(None);
     }
-    let mut cache = HashMap::new();
+    let mut cache: HashMap<Oid, Option<CommitEntry>> = HashMap::new();
+    let mut raw: HashMap<Oid, u64> = HashMap::new();
+    let mut found_missing_gen = false;
+    load_commit(workspace, &mut cache, tip)?;
+    if generation_of(workspace, &mut raw, tip) == GENERATION_NUMBER_INFINITY {
+        found_missing_gen = true;
+    }
+    for &base in bases {
+        load_commit(workspace, &mut cache, base)?;
+        if generation_of(workspace, &mut raw, base) == GENERATION_NUMBER_INFINITY {
+            found_missing_gen = true;
+        }
+    }
+    if found_missing_gen {
+        let version = commit_graph::configured_generation_version(&workspace.repository.config);
+        let mut seeds = bases.to_vec();
+        seeds.push(tip);
+        let mut source = GraphGenerations {
+            workspace,
+            cache: &mut cache,
+            raw: &mut raw,
+        };
+        commit_graph::ensure_generations_valid(&mut source, &seeds, version)?;
+    }
     let mut best: HashMap<Oid, i32> = HashMap::new();
     let mut queue: BinaryHeap<QueueItem> = BinaryHeap::new();
     let mut counter = 0u64;
-    let mut best_index: Option<usize> = None;
+    let mut best_index: i32 = -1;
     best.insert(tip, -1);
-    let tip_entry = load_commit(workspace, &mut cache, tip)?;
-    if let Some(entry) = tip_entry {
-        queue.push(QueueItem { date: entry.date, order: counter, oid: tip });
+    if let Some(entry) = load_commit(workspace, &mut cache, tip)? {
+        let generation = generation_of(workspace, &mut raw, tip);
+        queue.push(QueueItem { generation, date: entry.date, order: counter, oid: tip });
         counter += 1;
     }
     for (index, &base) in bases.iter().enumerate() {
@@ -189,7 +268,8 @@ pub fn get_branch_base_for_tip(
         }
         best.insert(base, (index + 1) as i32);
         if let Some(entry) = load_commit(workspace, &mut cache, base)? {
-            queue.push(QueueItem { date: entry.date, order: counter, oid: base });
+            let generation = generation_of(workspace, &mut raw, base);
+            queue.push(QueueItem { generation, date: entry.date, order: counter, oid: base });
             counter += 1;
         }
     }
@@ -204,10 +284,16 @@ pub fn get_branch_base_for_tip(
         let Some(&parent) = entry.parents.first() else { continue };
         let parent_entry = load_commit(workspace, &mut cache, parent)?;
         let parent_date = parent_entry.map_or(0, |entry| entry.date);
+        let parent_generation = generation_of(workspace, &mut raw, parent);
         let best_for_p = best.get(&parent).copied().unwrap_or(0);
         if best_for_p == 0 {
             best.insert(parent, best_for_c);
-            queue.push(QueueItem { date: parent_date, order: counter, oid: parent });
+            queue.push(QueueItem {
+                generation: parent_generation,
+                date: parent_date,
+                order: counter,
+                oid: parent,
+            });
             counter += 1;
             continue;
         }
@@ -218,11 +304,11 @@ pub fn get_branch_base_for_tip(
             continue;
         }
         let positive = if best_for_c < 0 { best_for_p } else { best_for_c };
-        if best_index.is_none_or(|current| (positive as usize) < current + 1) && positive > 0 {
-            best_index = Some(positive as usize - 1);
+        if best_index < 0 || positive < best_index {
+            best_index = positive;
         }
         best.insert(parent, -1);
         branch_point = Some(parent);
     }
-    Ok(best_index)
+    Ok(if best_index > 0 { Some((best_index - 1) as usize) } else { None })
 }
