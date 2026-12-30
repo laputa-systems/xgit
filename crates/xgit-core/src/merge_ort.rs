@@ -581,8 +581,7 @@ pub fn merge_nonrecursive_depth(
 ///
 /// # Errors
 ///
-/// Fails when a commit or tree cannot be read, an inner merge fails, or more than two
-/// merge bases need collapsing.
+/// Fails when a commit or tree cannot be read or an inner merge fails.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_recursive(
     repository: &Repository,
@@ -636,42 +635,62 @@ fn virtual_merge_base(
             let short = hex.into_bytes()[..digits].to_vec();
             Ok((tree, short))
         }
-        2 => {
-            let inner = merge_bases(repository, environment, directory, odb, bases[0], bases[1])?;
-            // Merge-base lookups come newest first; reverse them to match
-            // merge_ort_internal(), while a caller-supplied list keeps its own order.
-            let inner: Vec<Oid> = inner.into_iter().rev().collect();
-            let (inner_tree, inner_ancestor) = virtual_merge_base(
-                repository,
-                environment,
-                directory,
-                odb,
-                options,
-                &inner,
-                call_depth + 1,
-            )?;
-            let left_tree = tree_of_commit(odb, &bases[0])?;
-            let right_tree = tree_of_commit(odb, &bases[1])?;
-            let output = merge_nonrecursive_depth(
-                repository,
-                environment,
-                odb,
-                options,
-                inner_tree,
-                left_tree,
-                right_tree,
-                &inner_ancestor,
-                b"Temporary merge branch 1",
-                b"Temporary merge branch 2",
-                call_depth,
-            )?;
-            if output.failed {
-                return Err(Error::fatal("failure to merge"));
+        _ => {
+            let mut merged_tree = tree_of_commit(odb, &bases[0])?;
+            let mut processed: Vec<Oid> = vec![bases[0]];
+            for &next in &bases[1..] {
+                // The virtual merge commit's parents are every processed base; its merge
+                // bases with `next` are those of `next` against that union.
+                let inner = if processed.len() == 1 {
+                    merge_bases(
+                        repository,
+                        environment,
+                        directory,
+                        odb,
+                        processed[0],
+                        next,
+                    )?
+                } else {
+                    let mut walk = Walk::new(odb, repository, environment, directory);
+                    walk.merge_bases_many(next, &processed)?
+                };
+                // Merge-base lookups come newest first; reverse them to match
+                // merge_ort_internal(), while a caller-supplied list keeps its own order.
+                let inner: Vec<Oid> = inner.into_iter().rev().collect();
+                let (inner_tree, inner_ancestor) = virtual_merge_base(
+                    repository,
+                    environment,
+                    directory,
+                    odb,
+                    options,
+                    &inner,
+                    call_depth + 1,
+                )?;
+                let left_tree = merged_tree;
+                let right_tree = tree_of_commit(odb, &next)?;
+                let output = merge_nonrecursive_depth(
+                    repository,
+                    environment,
+                    odb,
+                    options,
+                    inner_tree,
+                    left_tree,
+                    right_tree,
+                    &inner_ancestor,
+                    b"Temporary merge branch 1",
+                    b"Temporary merge branch 2",
+                    call_depth,
+                )?;
+                if output.failed {
+                    return Err(Error::fatal("failure to merge"));
+                }
+                merged_tree = output
+                    .tree
+                    .ok_or_else(|| Error::fatal("failure to merge"))?;
+                processed.push(next);
             }
-            let tree = output.tree.ok_or_else(|| Error::fatal("failure to merge"))?;
-            Ok((tree, b"merged common ancestors".to_vec()))
+            Ok((merged_tree, b"merged common ancestors".to_vec()))
         }
-        _ => Err(Error::unsupported("recursive merge with more than two merge bases")),
     }
 }
 
@@ -879,5 +898,50 @@ mod tests {
         assert!(text.contains("<<<<<<< HEAD"), "{text}");
         assert!(text.contains("||||||| parent of deadbeef (base)"), "{text}");
         assert!(text.contains(">>>>>>> deadbeef (topic)"), "{text}");
+    }
+
+    #[test]
+    fn multiple_merge_bases_collapse_into_a_virtual_ancestor() {
+        use crate::odb::tests::Fixture;
+
+        let fixture = Fixture::new("merge-virtual-base", crate::oid::HashKind::Sha1);
+        let odb = fixture.odb();
+        let blob = |text: &[u8]| fixture.put(ObjectKind::Blob, text);
+        let tree = |text: &[u8]| fixture.tree(&[("100644", "foo", blob(text))]);
+        let root = fixture.commit(tree(b"1\n"), &[], 1, "root");
+        let base_a = fixture.commit(tree(b"A\n"), &[root], 2, "A");
+        let base_b = fixture.commit(tree(b"B\n"), &[root], 3, "B");
+        let base_c = fixture.commit(tree(b"C\n"), &[root], 4, "C");
+        let side1 = fixture.commit(tree(b"F\n"), &[base_a, base_b, base_c], 5, "side1");
+        let side2 = fixture.commit(tree(b"G\n"), &[base_a, base_b, base_c], 6, "side2");
+        let mut options = Options::default();
+        let output = merge_recursive(
+            &fixture.repository,
+            &fixture.environment,
+            fixture.root(),
+            &odb,
+            &mut options,
+            &[base_c, base_b, base_a],
+            side1,
+            side2,
+            b"HEAD",
+            b"side2",
+        )
+        .unwrap();
+        assert!(!output.clean);
+        let ancestor = output
+            .conflicted_files
+            .iter()
+            .find(|conflict| conflict.stage == 1)
+            .expect("virtual merge base stage");
+        let object = odb.read(&ancestor.oid).unwrap().expect("stage 1 blob");
+        let text = String::from_utf8(object.data).unwrap();
+        let lt = "<".repeat(9);
+        let gt = ">".repeat(9);
+        let eq = "=".repeat(9);
+        let expected = format!(
+            "{lt} Temporary merge branch 1\n{lt} Temporary merge branch 1\nC\n{eq}\nB\n{gt} Temporary merge branch 2\n{eq}\nA\n{gt} Temporary merge branch 2\n"
+        );
+        assert_eq!(text, expected);
     }
 }

@@ -412,62 +412,77 @@ fn merge_base_tree(
     match bases.len() {
         0 => Ok(BaseTree::Tree(session.empty_tree()?)),
         1 => Ok(BaseTree::Tree(tree_of_commit(session, &bases[0])?)),
-        2 => {
-            let inner = merge_ort::merge_bases(
-                session.repository,
-                session.environment,
-                session.directory,
-                session.odb,
-                bases[0],
-                bases[1],
-            )?;
-            // `repo_get_merge_bases` orders newest first; merge-ort reverses it before
-            // choosing the first virtual-merge-base side.
-            let inner: Vec<Oid> = inner.into_iter().rev().collect();
-            let (inner_tree, inner_ancestor) = match inner.len() {
-                0 => (session.empty_tree()?, b"empty tree".to_vec()),
-                1 => (tree_of_commit(session, &inner[0])?, abbreviated_oid(session, &inner[0])),
-                _ => match merge_base_tree(session, options, &inner, call_depth + 1, subtree)? {
-                    BaseTree::Tree(tree) => (tree, b"merged common ancestors".to_vec()),
-                    BaseTree::Failed(messages) => return Ok(BaseTree::Failed(messages)),
-                },
-            };
-            let left_tree = tree_of_commit(session, &bases[0])?;
-            let mut right_tree = tree_of_commit(session, &bases[1])?;
-            let mut inner_tree = inner_tree;
-            if let Some(prefix) = subtree {
-                if prefix.is_empty() {
-                    right_tree = shift_tree(session.odb, &session.writer, &left_tree, &right_tree, 0)?;
-                    inner_tree = shift_tree(session.odb, &session.writer, &left_tree, &inner_tree, 0)?;
+        _ => {
+            let mut merged_tree = tree_of_commit(session, &bases[0])?;
+            let mut processed: Vec<Oid> = vec![bases[0]];
+            for &next in &bases[1..] {
+                // The virtual merge commit's parents are every processed base; its merge
+                // bases with `next` are those of `next` against that union.
+                let inner = if processed.len() == 1 {
+                    merge_ort::merge_bases(
+                        session.repository,
+                        session.environment,
+                        session.directory,
+                        session.odb,
+                        processed[0],
+                        next,
+                    )?
                 } else {
-                    right_tree =
-                        shift_tree_by(session.odb, &session.writer, &left_tree, &right_tree, prefix)?;
-                    inner_tree =
-                        shift_tree_by(session.odb, &session.writer, &left_tree, &inner_tree, prefix)?;
+                    let mut walk = Walk::new(
+                        session.odb,
+                        session.repository,
+                        session.environment,
+                        session.directory,
+                    );
+                    walk.merge_bases_many(next, &processed)?
+                };
+                // `repo_get_merge_bases` orders newest first; merge-ort reverses it before
+                // choosing the first virtual-merge-base side.
+                let inner: Vec<Oid> = inner.into_iter().rev().collect();
+                let (mut inner_tree, inner_ancestor) = match inner.len() {
+                    0 => (session.empty_tree()?, b"empty tree".to_vec()),
+                    1 => (tree_of_commit(session, &inner[0])?, abbreviated_oid(session, &inner[0])),
+                    _ => match merge_base_tree(session, options, &inner, call_depth + 1, subtree)? {
+                        BaseTree::Tree(tree) => (tree, b"merged common ancestors".to_vec()),
+                        BaseTree::Failed(messages) => return Ok(BaseTree::Failed(messages)),
+                    },
+                };
+                let left_tree = merged_tree;
+                let mut right_tree = tree_of_commit(session, &next)?;
+                if let Some(prefix) = subtree {
+                    if prefix.is_empty() {
+                        right_tree = shift_tree(session.odb, &session.writer, &left_tree, &right_tree, 0)?;
+                        inner_tree = shift_tree(session.odb, &session.writer, &left_tree, &inner_tree, 0)?;
+                    } else {
+                        right_tree =
+                            shift_tree_by(session.odb, &session.writer, &left_tree, &right_tree, prefix)?;
+                        inner_tree =
+                            shift_tree_by(session.odb, &session.writer, &left_tree, &inner_tree, prefix)?;
+                    }
                 }
+                let output = merge_ort::merge_nonrecursive_depth(
+                    session.repository,
+                    session.environment,
+                    session.odb,
+                    options,
+                    inner_tree,
+                    left_tree,
+                    right_tree,
+                    &inner_ancestor,
+                    b"Temporary merge branch 1",
+                    b"Temporary merge branch 2",
+                    call_depth,
+                )?;
+                if output.failed {
+                    return Ok(BaseTree::Failed(output.messages));
+                }
+                merged_tree = output
+                    .tree
+                    .ok_or_else(|| Error::fatal("failure to merge"))?;
+                processed.push(next);
             }
-            let output = merge_ort::merge_nonrecursive_depth(
-                session.repository,
-                session.environment,
-                session.odb,
-                options,
-                inner_tree,
-                left_tree,
-                right_tree,
-                &inner_ancestor,
-                b"Temporary merge branch 1",
-                b"Temporary merge branch 2",
-                call_depth,
-            )?;
-            if output.failed {
-                return Ok(BaseTree::Failed(output.messages));
-            }
-            output
-                .tree
-                .map(BaseTree::Tree)
-                .ok_or_else(|| Error::fatal("failure to merge"))
+            Ok(BaseTree::Tree(merged_tree))
         }
-        _ => Err(Error::unsupported("recursive merge with more than two merge bases")),
     }
 }
 
