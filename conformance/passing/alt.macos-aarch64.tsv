@@ -55,7 +55,7 @@ t0500-progress-display	1-16
 t0600-reffiles-backend	1-18,20-22,25-29,31-36
 t0601-reffiles-pack-refs	1-47
 t0602-reffiles-fsck	1-25
-t0610-reftable-basics	1-42,44-55,57-78,81-91
+t0610-reftable-basics	1-92
 t0611-reftable-httpd	1
 t0613-reftable-write-options	1-12
 t0614-reftable-fsck	1-7
@@ -632,7 +632,7 @@ t5618-alternate-refs	1-8,10-11
 t5619-clone-local-ambiguous-transport	1
 t5620-backfill	1-22,24-26
 t5621-clone-revision	1-5,7-9,11-13
-t5700-protocol-v1	1-8,10-24
+t5700-protocol-v1	1-24
 t5701-git-serve	1-30
 t5702-protocol-v2	1-54,56-86,88-89
 t5703-upload-pack-ref-in-want	1-28
