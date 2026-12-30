@@ -9,6 +9,7 @@ use std::mem::{offset_of, size_of};
 use std::os::unix::fs::MetadataExt as _;
 
 use crate::error::message;
+use crate::index::Stat;
 use crate::oid::{HashKind, Oid};
 use crate::{Error, Result};
 
@@ -111,6 +112,115 @@ pub fn parse_item(data: &[u8]) -> Result<Item> {
         status: PcItemStatus::Pending,
         stat: None,
     })
+}
+
+/// The fixed bytes before the two strings of an item, for the size check in
+/// `is_eligible_for_parallel_checkout`.
+pub(super) fn fixed_size() -> usize {
+    FIXED_SIZE
+}
+
+/// Writes one item as upstream `send_one_item` sends it. `name` and the encoding are the two
+/// strings after the fixed portion.
+pub(super) fn encode_item(item: &Item) -> Vec<u8> {
+    let encoding: &[u8] = item.working_tree_encoding.as_deref().unwrap_or_default();
+    let mut out = vec![0; FIXED_SIZE + encoding.len() + item.name.len()];
+    put(&mut out, ID_OFFSET, size_of::<usize>(), item.id as u64);
+    let hash = item.oid.as_raw();
+    out[HASH_OFFSET..HASH_OFFSET + hash.len()].copy_from_slice(hash);
+    let algo = match item.oid.kind() {
+        HashKind::Sha1 => 1,
+        HashKind::Sha256 => 2,
+    };
+    put(&mut out, ALGO_OFFSET, 4, algo);
+    put(&mut out, CE_MODE_OFFSET, 4, item.ce_mode as u64);
+    put(&mut out, CRLF_ACTION_OFFSET, 4, item.crlf_action.wire() as u64);
+    put(&mut out, IDENT_OFFSET, 4, u64::from(item.ident));
+    put(&mut out, ENCODING_LEN_OFFSET, size_of::<usize>(), encoding.len() as u64);
+    put(&mut out, NAME_LEN_OFFSET, size_of::<usize>(), item.name.len() as u64);
+    let strings = &mut out[FIXED_SIZE..];
+    strings[..encoding.len()].copy_from_slice(encoding);
+    strings[encoding.len()..].copy_from_slice(&item.name);
+    out
+}
+
+fn take(bytes: &[u8], offset: usize, width: usize, what: &str) -> Result<u64> {
+    let Some(field) = bytes.get(offset..offset + width) else {
+        return Err(Error::fatal(message([&"BUG: " as _, &what as _])));
+    };
+    let mut raw = [0_u8; 8];
+    if cfg!(target_endian = "little") {
+        raw[..width].copy_from_slice(field);
+    } else {
+        raw[8 - width..].copy_from_slice(field);
+    }
+    Ok(u64::from_ne_bytes(raw))
+}
+
+/// Reads the `struct stat` a worker sent back into the fields the index keeps. Upstream
+/// `parse_and_save_result` copies the structure; the parent and worker share its layout.
+pub(super) fn decode_stat(bytes: &[u8]) -> Result<Stat> {
+    if bytes.len() != STAT_SIZE {
+        return Err(Error::fatal("BUG: checkout worker result has the wrong stat size"));
+    }
+    let get = |offset: usize, width: usize, what: &str| take(bytes, offset, width, what);
+    let size = get(offset_of!(libc::stat, st_size), size_of::<libc::off_t>(), "stat size")?;
+    Ok(Stat {
+        changed: (
+            get(offset_of!(libc::stat, st_ctime), size_of::<libc::time_t>(), "stat ctime")? as u32,
+            get(offset_of!(libc::stat, st_ctime_nsec), size_of::<libc::c_long>(), "stat ctime nsec")? as u32,
+        ),
+        modified: (
+            get(offset_of!(libc::stat, st_mtime), size_of::<libc::time_t>(), "stat mtime")? as u32,
+            get(offset_of!(libc::stat, st_mtime_nsec), size_of::<libc::c_long>(), "stat mtime nsec")? as u32,
+        ),
+        device: get(offset_of!(libc::stat, st_dev), size_of::<libc::dev_t>(), "stat dev")? as u32,
+        inode: get(offset_of!(libc::stat, st_ino), size_of::<libc::ino_t>(), "stat ino")? as u32,
+        user: get(offset_of!(libc::stat, st_uid), size_of::<libc::uid_t>(), "stat uid")? as u32,
+        group: get(offset_of!(libc::stat, st_gid), size_of::<libc::gid_t>(), "stat gid")? as u32,
+        size: match size as u32 {
+            0 if size != 0 => 0x8000_0000,
+            size => size,
+        },
+    })
+}
+
+/// Reads one result packet. Upstream `parse_and_save_result`.
+pub(super) fn decode_result(data: &[u8]) -> Result<(usize, PcItemStatus, Option<Stat>)> {
+    if data.len() < RESULT_BASE_SIZE {
+        return Err(Error::fatal(format!(
+            "BUG: too short result from checkout worker (got {}B, exp >={}B)",
+            data.len(),
+            RESULT_BASE_SIZE
+        )));
+    }
+    let id = usize::from_ne_bytes(bytes(data, offset_of!(ResultLayout, id), "checkout worker result id")?);
+    let status = match u32::from_ne_bytes(bytes(data, offset_of!(ResultLayout, status), "checkout worker result status")?) {
+        1 => PcItemStatus::Written,
+        2 => PcItemStatus::Collided,
+        3 => PcItemStatus::Failed,
+        _ => return Err(Error::fatal("BUG: checkout worker result has an unknown status")),
+    };
+    let stat = if status == PcItemStatus::Written {
+        if data.len() != RESULT_SIZE {
+            return Err(Error::fatal(format!(
+                "BUG: wrong result size from checkout worker (got {}B, exp {}B)",
+                data.len(),
+                RESULT_SIZE
+            )));
+        }
+        Some(decode_stat(&data[RESULT_BASE_SIZE..])?)
+    } else {
+        if data.len() != RESULT_BASE_SIZE {
+            return Err(Error::fatal(format!(
+                "BUG: wrong result size from checkout worker (got {}B, exp {}B)",
+                data.len(),
+                RESULT_BASE_SIZE
+            )));
+        }
+        None
+    };
+    Ok((id, status, stat))
 }
 
 fn put(bytes: &mut [u8], offset: usize, width: usize, value: u64) {

@@ -399,7 +399,19 @@ fn checkout_worktree(
         blob: None,
     };
     state.enable_delayed_checkout();
+    let parallel_configs =
+        crate::parallel_checkout::configs(session.environment, &session.repository.config)?;
+    let mut parallel = if parallel_configs.workers > 1 {
+        Some(crate::parallel_checkout::ParallelCheckout::new(
+            checkout_repository,
+            session.environment,
+            session.odb,
+        )?)
+    } else {
+        None
+    };
     let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    let recurse = super::switch::recurse_submodules(session, options)?;
     let mut checkouts = Vec::new();
     let mut conflicts = Vec::new();
     let mut removed = Vec::new();
@@ -420,9 +432,14 @@ fn checkout_worktree(
                 continue;
             }
             if entry.stage == Stage::Merged {
+                if recurse && entry.mode == Mode::GITLINK {
+                    update_checkout_submodule(session, index, &entry)?;
+                    at = end;
+                    continue;
+                }
                 let changed = file_would_change(&worktree, index, &entry)?;
-                let wrote = state.checkout_entry(index, &entry, None)?;
-                if wrote && changed && !state.is_delayed_path(&entry.path) {
+                let result = checkout_one(&mut state, parallel.as_mut(), index, &entry)?;
+                if result.wrote && changed && !state.is_delayed_path(&entry.path) && !result.enqueued {
                     checkouts.push(entry.path.clone());
                 }
             } else if options.writeout_stage != 0 {
@@ -432,8 +449,8 @@ fn checkout_worktree(
                     .cloned();
                 if let Some(stage_entry) = found {
                     let changed = file_would_change(&worktree, index, &stage_entry)?;
-                    let wrote = state.checkout_entry(index, &stage_entry, None)?;
-                    if wrote && changed && !state.is_delayed_path(&stage_entry.path) {
+                    let result = checkout_one(&mut state, parallel.as_mut(), index, &stage_entry)?;
+                    if result.wrote && changed && !state.is_delayed_path(&stage_entry.path) && !result.enqueued {
                         checkouts.push(stage_entry.path.clone());
                     }
                 } else if !options.overlay() {
@@ -456,9 +473,49 @@ fn checkout_worktree(
         }
         remove_scheduled_dirs(session.repository, session.environment, &removed);
     }
+    let mut errs = false;
+    if let Some(parallel) = parallel {
+        let run = parallel.run(&mut state, index, &parallel_configs)?;
+        checkouts.extend(run.written);
+        errs = run.failed;
+    }
     let finished = state.finish_delayed_checkout(index, options.show_progress != 0)?;
     checkouts.extend(finished.written);
-    Ok((checkouts, conflicts, finished.errs))
+    Ok((checkouts, conflicts, errs || finished.errs))
+}
+
+struct CheckoutOne {
+    wrote: bool,
+    enqueued: bool,
+}
+
+fn checkout_one<'a>(
+    state: &mut Checkout<'a>,
+    parallel: Option<&mut crate::parallel_checkout::ParallelCheckout<'a>>,
+    index: &mut Index,
+    entry: &Entry,
+) -> Result<CheckoutOne> {
+    match parallel {
+        Some(parallel) => match parallel.checkout_entry(state, index, entry)? {
+            crate::parallel_checkout::Outcome::Sequential(wrote) => Ok(CheckoutOne { wrote, enqueued: false }),
+            crate::parallel_checkout::Outcome::Enqueued => Ok(CheckoutOne { wrote: true, enqueued: true }),
+        },
+        None => Ok(CheckoutOne { wrote: state.checkout_entry(index, entry, None)?, enqueued: false }),
+    }
+}
+
+fn update_checkout_submodule(session: &mut Session<'_, '_>, index: &Index, entry: &Entry) -> Result<()> {
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+    let gitmodules =
+        crate::submodule::Gitmodules::load(session.repository, session.odb, session.refs, index)?;
+    let ctx = crate::submodule::worktree::Ctx {
+        repository: session.repository,
+        environment: session.environment,
+        refs: session.refs,
+        odb: session.odb,
+        work_tree: directory,
+    };
+    crate::submodule::worktree::update_after_switch(&ctx, &gitmodules, &[], std::slice::from_ref(entry), true)
 }
 
 fn file_would_change(worktree: &Worktree<'_>, index: &Index, entry: &Entry) -> Result<bool> {
