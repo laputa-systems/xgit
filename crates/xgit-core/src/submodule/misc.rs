@@ -6,7 +6,10 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::refs::Target;
+use crate::refname::RefNameOptions;
+use crate::refs::{Refs, Target};
+use crate::refspec::Refspec;
+use crate::repository::Repository;
 use crate::{Error, Result};
 
 use super::{RepoState, SubRepo};
@@ -332,50 +335,98 @@ pub fn module_push_check(state: &RepoState<'_>, options: &PushCheckOptions) -> R
             b"submodule--helper push-check requires at least 2 arguments".to_vec(),
         ));
     };
-    let head = match state.refs.read(b"HEAD")? {
+    check_push(
+        state.repository,
+        state.refs,
+        superproject_head,
+        remote,
+        &options.refspecs,
+    )?;
+    Ok(0)
+}
+
+/// Whether a superproject push can propagate its remote and refspecs into this repository.
+/// Upstream `submodule--helper push-check`.
+pub(crate) fn check_push(
+    repository: &Repository,
+    refs: &Refs,
+    superproject_head: &[u8],
+    remote: &[u8],
+    refspecs: &[Vec<u8>],
+) -> Result<()> {
+    let (head, detached) = match refs.read(b"HEAD")? {
         Some(Target::Symbolic(name)) => (name, false),
         Some(Target::Oid(_)) => (b"HEAD".to_vec(), true),
         _ => return Err(Error::Fatal(b"Failed to resolve HEAD as a valid ref.".to_vec())),
     };
-    let configured = state.repository.config.entries().iter().any(|entry| {
+    let configured = repository.config.entries().iter().any(|entry| {
         let Some(rest) = entry.key.strip_prefix(b"remote.") else { return false };
         rest.len() > remote.len() && rest.starts_with(remote) && rest.get(remote.len()) == Some(&b'.')
     });
     if !configured {
         return Err(Error::Fatal(super::bytes(&[b"remote '", remote, b"' not configured"])));
     }
-    if !options.refspecs.is_empty() {
-        let local: Vec<Vec<u8>> = state
-            .refs
-            .list(b"refs/heads/")?
-            .into_iter()
-            .map(|reference| reference.name)
-            .collect();
-        for spec in &options.refspecs {
-            let src = spec.split(|&byte| byte == b':').next().unwrap_or(b"");
-            if src.contains(&b'*') {
-                continue;
-            }
-            let matched = local.iter().filter(|name| name.as_slice() == src).count();
-            if matched == 1 {
-                continue;
-            }
-            if matched == 0 && src == b"HEAD" {
-                if !head.1 && head.0.as_slice() == superproject_head {
+    if refspecs.is_empty() {
+        return Ok(());
+    }
+    let mut parsed = Refspec::new_push(repository.format.hash);
+    for spec in refspecs {
+        parsed.append(spec)?;
+    }
+    let local: Vec<Vec<u8>> = refs
+        .list(b"refs/")?
+        .into_iter()
+        .map(|reference| reference.name)
+        .filter(|name| {
+            name.len() > 5
+                && crate::refname::check_refname_format(&name[5..], RefNameOptions::default())
+        })
+        .collect();
+    for item in parsed.items() {
+        if item.pattern || item.matching {
+            continue;
+        }
+        let src = item.src.as_deref().unwrap_or(b"");
+        match count_refspec_match(src, &local) {
+            1 => {}
+            0 if src == b"HEAD" => {
+                if !detached && head.as_slice() == superproject_head {
                     continue;
                 }
                 return Err(Error::Fatal(
                     b"HEAD does not match the named branch in the superproject".to_vec(),
                 ));
             }
-            return Err(Error::Fatal(super::bytes(&[
-                b"src refspec '",
-                src,
-                b"' must name a ref",
-            ])));
+            _ => {
+                return Err(Error::Fatal(super::bytes(&[
+                    b"src refspec '",
+                    src,
+                    b"' must name a ref",
+                ])));
+            }
         }
     }
-    Ok(0)
+    Ok(())
+}
+
+fn count_refspec_match(pattern: &[u8], local: &[Vec<u8>]) -> usize {
+    let mut strong = 0usize;
+    let mut weak = 0usize;
+    for name in local {
+        if crate::remote::refname_match(pattern, name) == 0 {
+            continue;
+        }
+        let is_strong = name.len() == pattern.len()
+            || (name.len() > 5 && pattern.len() == name.len() - 5)
+            || name.starts_with(b"refs/heads/")
+            || name.starts_with(b"refs/tags/");
+        if is_strong {
+            strong += 1;
+        } else {
+            weak += 1;
+        }
+    }
+    if strong > 0 { strong } else { weak }
 }
 
 pub fn module_create_branch(
