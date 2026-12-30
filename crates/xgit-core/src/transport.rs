@@ -1238,8 +1238,38 @@ fn local_refs(
     let advertisement = RefsAdvertisement { hash: repository.format.hash, refs: advertised, unborn_head: None };
     if version == ProtocolVersion::V2 {
         trace_local_v2_refs(&advertisement);
+    } else if version == ProtocolVersion::V1 {
+        trace_local_v1(service, &advertisement, head.as_ref().and_then(|head| head.symref.as_deref()));
     }
     Ok(advertisement)
+}
+
+fn trace_local_v1(
+    service: &LocalService,
+    advertisement: &RefsAdvertisement,
+    head_symref: Option<&[u8]>,
+) {
+    if !trace::PACKET.want() {
+        return;
+    }
+    let refs: Vec<(Vec<u8>, Oid)> = advertisement
+        .refs
+        .iter()
+        .map(|reference| (reference.name.clone(), reference.oid))
+        .collect();
+    let Ok(lines) = crate::upload_pack::v1_advertisement_lines(
+        &service.repository,
+        &service.environment,
+        &refs,
+        head_symref,
+    ) else {
+        return;
+    };
+    trace::packet_trace(b"version 1", false);
+    for line in &lines {
+        trace::packet_trace(line, false);
+    }
+    trace::packet_trace(b"0000", false);
 }
 
 /// A chosen transport, ready to list a remote's refs. Upstream `struct transport`.
