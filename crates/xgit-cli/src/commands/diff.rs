@@ -1530,6 +1530,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Precompose::from_config(&config)?
         }
     };
+    let startup_prefix = found.as_ref().and_then(|repository| repository.prefix(&original_directory));
+    let mut environment = context.environment.clone();
+    let git_prefix = startup_prefix
+        .as_ref()
+        .map(|prefix| precompose.bytes(prefix.as_bytes()))
+        .unwrap_or_default();
+    environment.set("GIT_PREFIX", OsStr::from_bytes(&git_prefix));
     let words: Vec<Vec<u8>> = arguments.iter().map(|arg| precompose.bytes(arg.as_bytes())).collect();
     let mut no_index = NoIndex::None;
     let mut scan = 0usize;
@@ -1551,8 +1558,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let outside = match &found {
             None => true,
             Some(repository) => {
-                let prefix = repository.prefix(&original_directory);
-                let prefix_bytes = prefix.as_ref().map(|value| value.as_bytes().to_vec()).unwrap_or_default();
+                let prefix_bytes =
+                    startup_prefix.as_ref().map(|value| value.as_bytes().to_vec()).unwrap_or_default();
                 words.len() == scan + 2
                     && (!path_inside_repo(repository, &prefix_bytes, &words[scan])
                         || !path_inside_repo(repository, &prefix_bytes, &words[scan + 1]))
@@ -1562,7 +1569,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             no_index = NoIndex::Implicit;
         }
     }
-    let environment = context.environment.clone();
     let repository = match found {
         Some(repository) => repository,
         None => detached_repository(&environment, &original_directory)?,
