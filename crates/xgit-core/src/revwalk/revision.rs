@@ -988,10 +988,11 @@ impl<'a> Revision<'a> {
                 status: 129,
             });
         }
+        let ref_paranoia = self.environment.flag("GIT_REF_PARANOIA", true)?;
         match (kind, pattern) {
             (PseudoRef::All, Some(pattern)) => {
                 let real = normalize_glob_pattern(pattern, b"");
-                let all = self.refs.list(b"refs/")?;
+                let all = self.refs.list_advertised(b"refs/", ref_paranoia)?;
                 for reference in all {
                     if !wildmatch::matches(&real, &reference.name, wildmatch::Flags::default()) {
                         continue;
@@ -1004,7 +1005,7 @@ impl<'a> Revision<'a> {
                 }
             }
             (PseudoRef::All, None) => {
-                let all = self.refs.list(b"refs/")?;
+                let all = self.refs.list_advertised(b"refs/", ref_paranoia)?;
                 for reference in all {
                     if self.ref_excluded(&reference.name) {
                         continue;
@@ -1026,7 +1027,7 @@ impl<'a> Revision<'a> {
                     PseudoRef::All => b"",
                 };
                 let real = pattern.map(|pattern| normalize_glob_pattern(pattern, prefix));
-                let all = self.refs.list(prefix)?;
+                let all = self.refs.list_advertised(prefix, ref_paranoia)?;
                 for reference in all {
                     if let Some(real) = &real
                         && !wildmatch::matches(real, &reference.name, wildmatch::Flags::default())
