@@ -1750,7 +1750,7 @@ fn receive_program(program: &[u8], destination: &[u8]) -> Result<Vec<u8>> {
     let word = &rest[..end];
     let base = word.rsplit(|&byte| byte == b'/').next().unwrap_or(word);
     if base == b"git-receive-pack" || base == b"git" {
-        let exe = std::env::current_exe()
+        let exe = crate::run_command::git_executable()
             .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
         let mut command = b"exec ".to_vec();
         crate::quote::shell_if_needed(exe.as_os_str().as_encoded_bytes(), &mut command);

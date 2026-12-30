@@ -34,7 +34,7 @@ pub fn spawn_process(
     input: Option<&[u8]>,
     stderr: &mut dyn Write,
 ) -> Result<(i32, Vec<u8>)> {
-    let exe = std::env::current_exe()
+    let exe = crate::run_command::git_executable()
         .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
     let mut trace_arguments: Vec<OsString> = vec![OsString::from("pack-objects")];
     trace_arguments.extend(flags.iter().cloned());

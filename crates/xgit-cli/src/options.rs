@@ -386,6 +386,24 @@ fn unknown_in_steps(option: Unknown<'_>) -> Vec<u8> {
     }
 }
 
+/// Consumes the `--end-of-options` separator in a command's own argument loop.
+/// Upstream `setup_revisions` and `parse_options` stop treating words starting
+/// with `-` as options after it.
+pub fn end_of_options(word: &[u8], seen: &mut bool) -> bool {
+    if !*seen && word == b"--end-of-options" {
+        *seen = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// Upstream `verify_filename`: a word that still looks like an option after
+/// options have ended cannot be a path argument.
+pub fn option_must_precede(word: &[u8]) -> Error {
+    Error::Fatal([b"option '".as_slice(), word, b"' must come before non-option arguments"].concat())
+}
+
 /// What the parser found at the front of the words.
 enum Advance<'a> {
     /// Options, which it took and recorded.
@@ -746,6 +764,17 @@ mod tests {
         assert_eq!(failure(&["-m"]), "error: switch `m' requires a value\n");
         assert_eq!(events(&["-all"]).len(), 3);
         assert_eq!(failure(&["-depth"]), "error: did you mean `--depth` (with two dashes)?\n");
+    }
+
+    #[test]
+    fn end_of_options_stops_option_parsing() {
+        let parsed = parse(&["-a", "--end-of-options", "--delete", "-x", "--", "-m"]).unwrap();
+        assert_eq!(parsed.arguments, ["--delete", "-x", "--", "-m"]);
+        assert_eq!(events(&["-a", "--end-of-options", "--delete"]), [(Id::All, false, None)]);
+        let mut seen = false;
+        assert!(end_of_options(b"--end-of-options", &mut seen));
+        assert!(seen);
+        assert!(!end_of_options(b"--end-of-options", &mut seen));
     }
 
     #[test]

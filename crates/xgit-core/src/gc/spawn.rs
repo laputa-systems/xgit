@@ -13,7 +13,9 @@ use crate::environment::Environment;
 use crate::{Error, Result};
 
 fn locate() -> Result<OsString> {
-    std::env::current_exe().map(OsString::from).map_err(|error| Error::fatal(format!("cannot locate git: {error}")))
+    crate::run_command::git_executable()
+        .map(OsString::from)
+        .map_err(|error| Error::fatal(format!("cannot locate git: {error}")))
 }
 
 fn words(arguments: &[Vec<u8>]) -> Vec<OsString> {

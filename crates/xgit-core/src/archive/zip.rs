@@ -436,4 +436,41 @@ mod tests {
         assert_eq!(le32(&bytes, record), 0x0606_4b50);
         assert_eq!(u64::from_le_bytes(bytes[record + 32..record + 40].try_into().unwrap()), 65536);
     }
+
+    #[test]
+    fn oversized_paths_and_streaming_entries_fail_closed() {
+        let (mut zip, _bytes) = open(LATE, 6);
+        let oversized = vec![b'a'; 0x10000];
+        let error = zip.write_entry(&oid(), &oversized, Mode::FILE, Some(b""), 0, Some(true)).unwrap_err();
+        match error {
+            Error::Failed { message, status } => {
+                assert_eq!(status, 1);
+                assert!(message.starts_with(b"path too long (65536 chars, SHA1: "), "{message:?}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let (mut zip, _bytes) = open(LATE, 6);
+        let error = zip.write_entry(&oid(), b"stream", Mode::FILE, None, 0, Some(true)).unwrap_err();
+        assert_eq!(error, Error::Unsupported(b"streaming zip entries".to_vec()));
+    }
+
+    struct Failing;
+
+    impl Output for Failing {
+        fn write_all(&mut self, _bytes: &[u8]) -> Result<()> {
+            Err(Error::fatal("archive write failed"))
+        }
+    }
+
+    #[test]
+    fn output_failures_are_preserved_through_rawzip() {
+        let mut zip = ZipArchive::new(Box::new(Failing), LATE, 6).unwrap();
+        let error = zip.write_entry(&oid(), b"f", Mode::FILE, Some(b"x"), 1, Some(true)).unwrap_err();
+        assert_eq!(error, Error::Fatal(b"archive write failed".to_vec()));
+
+        let zip = ZipArchive::new(Box::new(Failing), LATE, 6).unwrap();
+        let error = zip.finish(None).unwrap_err();
+        assert_eq!(error, Error::Fatal(b"archive write failed".to_vec()));
+    }
 }

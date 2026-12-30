@@ -1232,3 +1232,65 @@ fn linked_worktree_submodule_uses_its_own_git_dir() {
     );
     assert!(main.ok_in(&linked_sub_gitdir, &["log", "--format=%s"]).contains("file1"));
 }
+
+/// `--end-of-options` stops option parsing for diff-tree, diff-index, diff-files and rev-list,
+/// while `--` still separates paths and dashed ref names remain revisions.
+#[test]
+fn end_of_options_stops_diff_option_parsing() {
+    let workspace = Workspace::new("end-of-options");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "a.txt", "b.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.write("a.txt", "alpha two\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &second]);
+    repo.ok(&["update-ref", "refs/heads/--source", &second]);
+
+    let tree_diff = repo.ok(&["diff-tree", "HEAD"]);
+    assert!(tree_diff.contains("a.txt"), "{tree_diff}");
+    assert_eq!(repo.ok(&["diff-tree", "--end-of-options", "HEAD"]), tree_diff);
+    assert_eq!(repo.ok(&["diff-tree", "--end-of-options", "HEAD", "--", "a.txt"]), tree_diff);
+    assert_eq!(repo.ok(&["diff-tree", "HEAD", "--end-of-options"]), tree_diff);
+    assert_eq!(repo.ok(&["diff-tree", "--end-of-options", "--source"]), tree_diff);
+
+    repo.write("a.txt", "alpha three\n");
+    let index_diff = repo.ok(&["diff-index", "HEAD"]);
+    assert!(index_diff.contains("a.txt"), "{index_diff}");
+    assert_eq!(repo.ok(&["diff-index", "--end-of-options", "HEAD"]), index_diff);
+    assert_eq!(repo.ok(&["diff-index", "--end-of-options", "HEAD", "--", "a.txt"]), index_diff);
+    assert_eq!(repo.ok(&["diff-index", "HEAD", "--end-of-options"]), index_diff);
+
+    let files_diff = repo.ok(&["diff-files"]);
+    assert!(files_diff.contains("a.txt"), "{files_diff}");
+    assert_eq!(repo.ok(&["diff-files", "--end-of-options"]), files_diff);
+    assert_eq!(repo.ok(&["diff-files", "--end-of-options", "--", "a.txt"]), files_diff);
+
+    let range_diff = repo.ok(&["range-diff", "--end-of-options", "HEAD~1..HEAD", "HEAD~1..HEAD"]);
+    assert!(range_diff.contains("="), "{range_diff}");
+
+    for (arguments, option) in [
+        (["diff-tree", "--end-of-options", "-x"].as_slice(), "-x"),
+        (["diff-index", "--end-of-options", "--cached", "HEAD"].as_slice(), "--cached"),
+        (["diff-index", "--end-of-options", "-x"].as_slice(), "-x"),
+        (["diff-files", "--end-of-options", "-x"].as_slice(), "-x"),
+        (["rev-list", "--end-of-options", "-x"].as_slice(), "-x"),
+    ] {
+        let failed = repo.run(arguments);
+        assert_eq!(failed.status.code(), Some(128), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&failed.stderr),
+            format!("fatal: option '{option}' must come before non-option arguments\n"),
+            "{arguments:?}"
+        );
+    }
+}

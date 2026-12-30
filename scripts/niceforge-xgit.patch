@@ -1,0 +1,17 @@
+diff --git a/apps/forge/src/hosting/trusted-git.ts b/apps/forge/src/hosting/trusted-git.ts
+index 4897d4bc..db180cb7 100644
+--- a/apps/forge/src/hosting/trusted-git.ts
++++ b/apps/forge/src/hosting/trusted-git.ts
+@@ -54,6 +54,12 @@ function stamp(directory: string): string {
+ }
+ 
+ export function trustedGit(root: string): TrustedGit {
++  // Disposable qualification copy: select the xgit prefix supplied by the harness.
++  const xgitPrefix = process.env["NICEFORGE_XGIT_PREFIX"];
++  if (xgitPrefix !== undefined && xgitPrefix !== "") {
++    const directory = join(xgitPrefix, "bin");
++    return { executable: join(directory, "git"), environment: { PATH: `${directory}:/usr/bin:/bin`, GIT_EXEC_PATH: join(xgitPrefix, "libexec", "git-core"), ...isolation } };
++  }
+   const known = verified.get(root);
+   if (known !== undefined) {
+     try { if (stamp(known.directory) === known.stamp) return known.git; }

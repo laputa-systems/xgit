@@ -1141,7 +1141,8 @@ fn run_pack_objects_for_repack(
 ) -> Result<()> {
     let delta_base_offset = config_flag_default(ctx, "repack.usedeltabaseoffset", true);
     let delta_islands = config_flag_default(ctx, "repack.usedeltaislands", false);
-    let exe = std::env::current_exe().map_err(|error| Error::fatal(format!("could not locate git: {error}")))?;
+    let exe = crate::run_command::git_executable()
+        .map_err(|error| Error::fatal(format!("could not locate git: {error}")))?;
     let mut command = std::process::Command::new(exe);
     command.arg("pack-objects").arg(base);
     if delta_base_offset {

@@ -625,7 +625,7 @@ fn spawn_commit_child(
 ) -> SResult<i32> {
     let _ = session.out.flush();
     let _ = session.err.flush();
-    let exe = std::env::current_exe()
+    let exe = crate::run_command::git_executable()
         .map_err(|error| Failure::Fatal(Error::fatal(format!("cannot locate git: {error}"))))?;
     let trace = crate::trace2::child_start(&crate::trace2::ChildCommand {
         class: None,
