@@ -285,6 +285,7 @@ int main(int argc, char **argv) {
     map->fm_start = offset;
     map->fm_length = 1;
     map->fm_extent_count = 1;
+    map->fm_flags = FIEMAP_FLAG_SYNC;
     if (ioctl(fd, FS_IOC_FIEMAP, map) || !map->fm_mapped_extents) return 1;
     printf("%llu %u\n", (unsigned long long)map->fm_extents[0].fe_physical, map->fm_extents[0].fe_flags);
 #endif
