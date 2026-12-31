@@ -277,16 +277,21 @@ impl Entry {
 
 pub const AUTO_COMMENT_CHAR_WARNING_ENV: &str = "GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN";
 
-/// Upstream `check_auto_comment_char_config` warning and advice for commands that opt in.
-pub fn auto_comment_char_warning(
-    config: &Config,
-    environment: &crate::environment::Environment,
-) -> Option<Vec<u8>> {
+struct AutoCommentChar {
+    last_key_string: bool,
+    auto_set: bool,
+    auto_set_in_file: bool,
+    file_items: Vec<(bool, Scope, Vec<u8>)>,
+}
+
+fn auto_comment_char_state(config: &Config) -> AutoCommentChar {
     use std::os::unix::ffi::OsStrExt as _;
-    let mut last_key_string = false;
-    let mut auto_set = false;
-    let mut auto_set_in_file = false;
-    let mut file_items: Vec<(bool, Scope, Vec<u8>)> = Vec::new();
+    let mut state = AutoCommentChar {
+        last_key_string: false,
+        auto_set: false,
+        auto_set_in_file: false,
+        file_items: Vec::new(),
+    };
     for entry in config.entries() {
         let key_string = if entry.key == b"core.commentchar" {
             false
@@ -295,28 +300,23 @@ pub fn auto_comment_char_warning(
         } else {
             continue;
         };
-        last_key_string = key_string;
-        auto_set = entry.value.as_deref() == Some(b"auto");
+        state.last_key_string = key_string;
+        state.auto_set = entry.value.as_deref() == Some(b"auto");
         if let Origin::File { path, .. } = &entry.origin {
-            file_items.push((key_string, entry.scope, path.as_os_str().as_bytes().to_vec()));
-            auto_set_in_file = auto_set;
+            state.file_items.push((key_string, entry.scope, path.as_os_str().as_bytes().to_vec()));
+            state.auto_set_in_file = state.auto_set;
         }
     }
-    if !auto_set {
-        return None;
-    }
-    if let Some(value) = environment.get(AUTO_COMMENT_CHAR_WARNING_ENV)
-        && parse_bool(value.as_bytes()) == Some(true)
-    {
-        return None;
-    }
-    let key_name: &[u8] = if last_key_string { b"core.commentString" } else { b"core.commentChar" };
-    let mut out = b"warning: Support for '".to_vec();
-    out.extend_from_slice(key_name);
-    out.extend_from_slice(b"=auto' is deprecated and will be removed in Git 3.0\n");
-    if !auto_set_in_file {
-        return Some(out);
-    }
+    state
+}
+
+fn auto_comment_char_key_name(state: &AutoCommentChar) -> &'static str {
+    if state.last_key_string { "core.commentString" } else { "core.commentChar" }
+}
+
+/// Upstream `add_unset_auto_comment_char_advice` and `add_comment_char_advice`, as the
+/// `hint:` lines upstream's `advise()` prints.
+fn auto_comment_char_advice(state: &AutoCommentChar) -> Vec<u8> {
     let scope_arg = |scope: Scope| -> &'static [u8] {
         match scope {
             Scope::System => b"--system ",
@@ -329,8 +329,8 @@ pub fn auto_comment_char_warning(
         if string { b"core.commentString" } else { b"core.commentChar" }
     };
     let mut advice = b"\nTo use the default comment string (#) please run\n\n".to_vec();
-    for (index, (string, scope, path)) in file_items.iter().enumerate() {
-        let repeated = file_items[..index]
+    for (index, (string, scope, path)) in state.file_items.iter().enumerate() {
+        let repeated = state.file_items[..index]
             .iter()
             .any(|(other_string, other_scope, other_path)| {
                 other_string == string && other_scope == scope && other_path == path
@@ -343,15 +343,17 @@ pub fn auto_comment_char_warning(
         advice.extend_from_slice(key_of(*string));
         advice.push(b'\n');
     }
-    let (string, scope) = file_items
+    let (string, scope) = state
+        .file_items
         .last()
         .map(|(string, scope, _)| (*string, *scope))
-        .unwrap_or((last_key_string, Scope::Local));
+        .unwrap_or((state.last_key_string, Scope::Local));
     advice.extend_from_slice(b"\nTo set a custom comment string please run\n\n");
     advice.extend_from_slice(b"    git config set ");
     advice.extend_from_slice(scope_arg(scope));
     advice.extend_from_slice(key_of(string));
     advice.extend_from_slice(b" <comment string>\n\nwhere '<comment string>' is the string you wish to use.\n");
+    let mut out = Vec::new();
     let mut at = 0usize;
     while at < advice.len() {
         let end = advice[at..]
@@ -365,6 +367,53 @@ pub fn auto_comment_char_warning(
         }
         out.push(b'\n');
         at = if end < advice.len() { end + 1 } else { end };
+    }
+    out
+}
+
+/// Upstream `check_auto_comment_char_config` warning and advice for commands that opt in.
+pub fn auto_comment_char_warning(
+    config: &Config,
+    environment: &crate::environment::Environment,
+) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let state = auto_comment_char_state(config);
+    if !state.auto_set {
+        return None;
+    }
+    if let Some(value) = environment.get(AUTO_COMMENT_CHAR_WARNING_ENV)
+        && parse_bool(value.as_bytes()) == Some(true)
+    {
+        return None;
+    }
+    let mut out = format!(
+        "warning: Support for '{}=auto' is deprecated and will be removed in Git 3.0\n",
+        auto_comment_char_key_name(&state)
+    )
+    .into_bytes();
+    if state.auto_set_in_file {
+        out.extend_from_slice(&auto_comment_char_advice(&state));
+    }
+    Some(out)
+}
+
+/// The `fatal:` message, without its prefix, and advice lines that upstream's
+/// `check_auto_comment_char_config` dies with in the Git 3.0 build.
+pub fn auto_comment_char_removed(config: &Config) -> Option<Vec<u8>> {
+    let state = auto_comment_char_state(config);
+    if !state.auto_set {
+        return None;
+    }
+    let mut out = format!(
+        "Support for '{}=auto' has been removed in Git 3.0\n",
+        auto_comment_char_key_name(&state)
+    )
+    .into_bytes();
+    if state.auto_set_in_file {
+        out.extend_from_slice(&auto_comment_char_advice(&state));
+    }
+    if out.last() == Some(&b'\n') {
+        out.pop();
     }
     Some(out)
 }

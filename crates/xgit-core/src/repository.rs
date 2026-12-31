@@ -263,17 +263,28 @@ impl Repository {
 
     fn open(environment: &Environment, location: Location, directory: &Path) -> Result<Self> {
         match Inspection::new(environment, location, directory)? {
-            Inspection::Accepted(place, format) => Self::load(environment, place, format?),
+            Inspection::Accepted(place, format) => Self::load(environment, place, format?, true),
             Inspection::Rejected(reason) => Err(Error::Fatal(reason)),
         }
     }
 
-    fn load(environment: &Environment, place: Place, format: Format) -> Result<Self> {
+    fn load(
+        environment: &Environment,
+        place: Place,
+        format: Format,
+        check_deprecated_config: bool,
+    ) -> Result<Self> {
         let Place { git_dir, common_dir, work_tree, worktree_config_is_bogus, setup, .. } = place;
         let config = Config::default();
         let mut repository =
             Self { git_dir, common_dir, work_tree, worktree_config_is_bogus, format, config, setup };
         repository.config = Config::load(environment, Some(RepositoryView::from(&repository)))?;
+        if check_deprecated_config
+            && BREAKING_CHANGES
+            && let Some(text) = crate::config::auto_comment_char_removed(&repository.config)
+        {
+            return Err(Error::Fatal(text));
+        }
         Ok(repository)
     }
 
@@ -466,7 +477,8 @@ impl RepositoryForConfig {
         let Search::Found(location) = Repository::search(environment, directory)? else { return Ok(None) };
         Ok(match Inspection::new(environment, location, directory)? {
             Inspection::Accepted(place, Ok(format)) => {
-                Some(Self(Access::Full(Repository::load(environment, place, format)?)))
+                // `git config` must be able to change a setting that repository setup refuses.
+                Some(Self(Access::Full(Repository::load(environment, place, format, false)?)))
             }
             Inspection::Accepted(place, Err(reason @ Error::Unsupported(_))) => {
                 Some(Self(Access::FilesOnly { place, reason }))
