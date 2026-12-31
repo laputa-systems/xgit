@@ -101,7 +101,7 @@ for name in $names; do
 done
 
 for triple in $targets; do
-	graph=$("$cargo" tree --locked -p xgit-cli --target "$triple" --prefix none --format '{p}')
+	graph=$("$cargo" tree --locked -p xgit-cli --target "$triple" -e normal,build --prefix none --format '{p}')
 	printf '%s\n' "$graph" >"$scratch"
 	names=$(awk '!seen[$1]++ { print $1 }' "$scratch")
 	count=$(awk '!seen[$1]++ { n++ } END { print n + 0 }' "$scratch")
@@ -124,7 +124,7 @@ EOF
 	if ! awk '$1 == "rawzip" && $2 == "v0.7.0" && /rev=a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d/ { found = 1 } END { exit !found }' "$scratch"; then
 		violation "$triple rawzip is not pinned to a7a9f078edb37e9bada2e370e00a6b29dcfcfd6d"
 	fi
-	feature_graph=$("$cargo" tree --locked -p xgit-cli --target "$triple" --prefix none --format '{p} {f}')
+	feature_graph=$("$cargo" tree --locked -p xgit-cli --target "$triple" -e normal,build --prefix none --format '{p} {f}')
 	printf '%s\n' "$feature_graph" >"$scratch"
 	feature_names=$(awk '$1 == "h12tiny-client-sync" && $2 == "v0.11.2" { text = $3; gsub(/,/, " ", text); print text; exit }' "$scratch")
 	case " $feature_names " in

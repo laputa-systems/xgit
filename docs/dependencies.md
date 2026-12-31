@@ -26,7 +26,7 @@ the resolved feature and linker graph is re-checked.
 | Process management and signals | **Keep `rustix`/`signal-hook`** | `rustix`, `signal-hook` are fleet preferences | Hook/helper execution, environment, `GIT_PREFIX` | Already compliant |
 | Randomness (temp file names, temp index) | **Evaluate `laputa-fastrand`** | `laputa-fastrand` | Temp path naming policy and collision retry | Low priority; OS randomness via `rustix` today |
 | Tar serialization (`archive/tar.rs`) | **Evaluate** | — | Git PAX headers, `pax_global_header` comment, extended headers, byte-exact output | Retain native; no fleet implementation covers Git's PAX contract |
-| Interactive PTY qualification | **Adopt `ptytest`** | `ptytest` | Test cases and fixtures only | Pending: no `ptytest` integration in this tree |
+| Interactive PTY qualification | **Adopt `ptytest`** | `ptytest` | Test cases and fixtures only | Adopted: `crates/xgit-cli/tests/pty.rs` drives the compiled `xgit` binary through kernel PTYs using `laputa-ptytest` 0.5.0 as a crates.io dev-dependency; six tests cover `add -p`, `add -i` update flow, `reset -p`, `clean -i` ask-each, `stash push -p`, and Ctrl-C prompt abort, asserting semantic prompts, exit status and index/worktree/stash state; `cargo test -q -p xgit-cli --test pty` passes 6/6 |
 | Product packaging | **Adopt Buildlib** | Buildlib | Archive contents, helper names (`git-upload-pack` etc.) | Adopted: `scripts/package.sh` writes the per-target archive, manifest and `SHA256SUMS` with `release_assets`; `scripts/verify-archive.sh` verifies relocation and lifecycle |
 | Benchmarks | **Adopt `rustybench` when G7 opens** | `rustybench` | Workloads and gates | Held until G6 |
 | Merge engine, object database, index, reftable, revision traversal, pack delta algorithms, configuration semantics, sequencer, Trace2 event model | **Keep native** | — | These are Git semantics and the reason xgit exists | Retain |
@@ -178,4 +178,11 @@ Mach-O with unapproved imports; a missing inspection tool exits 2).
   binaries for macOS arm64, x86_64-unknown-linux-musl and aarch64-unknown-linux-musl pass
   `scripts/verify-binary.sh`. Buildlib release packaging is in this tree
   (`scripts/package.sh`, `scripts/verify-archive.sh`) and the three candidate archives pass
-  verification. `ptytest` interactive qualification is still not integrated.
+  verification. Interactive PTY qualification is adopted: `laputa-ptytest` 0.5.0 (crates.io,
+  checksum `7517a97d204c93f422baac74e1c6aeb4b65de7f5ad102b0da061d7b20805f433`) is an
+  `xgit-cli` dev-dependency and `crates/xgit-cli/tests/pty.rs` exercises `add -p`, `add -i`,
+  `reset -p`, `clean -i`, `stash push -p` and a Ctrl-C prompt abort through real kernel PTYs.
+  Its locked dev-only packages are `rustix` 1.1.7 (crates.io, separate from `laputa-rustix`),
+  `vt100` 0.18.1, `vte` 0.15.0, `unicode-width` 0.2.3, `arrayvec` 0.7.9 and `memchr` 2.8.4;
+  none enter the product binary graph, which `scripts/verify-deps.sh` checks with
+  `-e normal,build`.
