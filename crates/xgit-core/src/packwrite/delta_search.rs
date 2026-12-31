@@ -119,6 +119,40 @@ fn prepare_regions(
 
 fn run_order(packer: &mut PackWrite<'_>, order: &[usize], window: usize, depth: u32) -> Result<()> {
     let hash_len = packer.hash.raw_len() as i64;
+    // Chains of reused deltas already under each entry, as upstream `check_delta_limit`:
+    // a new delta under an entry must leave room for them within `--depth`.
+    let count = packer.entries.entries.len();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (index, entry) in packer.entries.entries.iter().enumerate() {
+        if let Some(base) = entry.delta_base
+            && base < count
+            && base != index
+        {
+            children[base].push(index);
+        }
+    }
+    let mut below = vec![0u32; count];
+    let mut computed = vec![false; count];
+    for start in 0..count {
+        if computed[start] {
+            continue;
+        }
+        let mut stack = vec![(start, 0usize)];
+        while let Some((node, next)) = stack.last_mut() {
+            if *next < children[*node].len() {
+                let child = children[*node][*next];
+                *next += 1;
+                if !computed[child] {
+                    stack.push((child, 0));
+                }
+            } else {
+                let deepest = children[*node].iter().map(|&child| 1 + below[child]).max().unwrap_or(0);
+                below[*node] = deepest;
+                computed[*node] = true;
+                stack.pop();
+            }
+        }
+    }
     let window_memory = packer.options.window_memory;
     let mut slots: Vec<Slot> = (0..window + 1).map(|_| Slot::new()).collect();
     let mut slot = 0usize;
@@ -131,6 +165,11 @@ fn run_order(packer: &mut PackWrite<'_>, order: &[usize], window: usize, depth: 
         slots[slot].entry = Some(target);
         slots[slot].depth = packer.entries.entries[target].depth;
         if preferred {
+            slot = (slot + 1) % slots.len();
+            continue;
+        }
+        let max_depth = depth.saturating_sub(below[target]);
+        if max_depth == 0 {
             slot = (slot + 1) % slots.len();
             continue;
         }
@@ -149,7 +188,7 @@ fn run_order(packer: &mut PackWrite<'_>, order: &[usize], window: usize, depth: 
             if source_kind != kind {
                 break;
             }
-            if slots[source].depth >= depth {
+            if slots[source].depth >= max_depth {
                 continue;
             }
             let current = best_delta.as_ref().map_or((None, 0i64), |delta| (Some(delta.len() as i64), target_depth as i64));
@@ -159,8 +198,8 @@ fn run_order(packer: &mut PackWrite<'_>, order: &[usize], window: usize, depth: 
                 Some(len) => len,
             };
             let ref_depth = if existing_len.is_none() { 1 } else { existing_depth as u32 };
-            let remaining = depth - slots[source].depth;
-            let denominator = depth as i64 - ref_depth as i64 + 1;
+            let remaining = max_depth - slots[source].depth;
+            let denominator = max_depth as i64 - ref_depth as i64 + 1;
             max_size = max_size * remaining as i64 / denominator.max(1);
             if max_size <= 0 {
                 continue;
