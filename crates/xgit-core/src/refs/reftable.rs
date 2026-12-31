@@ -28,8 +28,9 @@ use crate::{Error, Result};
 use super::files::{is_missing, parse_loose};
 use super::name::{self, Owner};
 use super::transaction::{
-    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, Refusal, Rejected, SymbolicPolicy,
-    TransactionFailure, UpdateContext, check_available, check_old, fatal, peel, split_head, split_symbolic,
+    Change, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, ReflogWrite, Refusal, Rejected,
+    SymbolicPolicy, TransactionFailure, UpdateContext, check_available, check_old, fatal, peel, split_head,
+    split_symbolic,
 };
 use super::{
     Backend, Duplication, Effort, OptimizeOptions, Original, Peeled, ReflogExpiry, Resolution, Stored, Target, follow,
@@ -154,6 +155,7 @@ struct Locked {
     stack: SharedStack,
     addition: Addition,
     queued: Vec<Queued>,
+    reflogs: Vec<ReflogWrite>,
 }
 
 struct Transaction<'a> {
@@ -186,6 +188,12 @@ fn direct(oid: Oid, peeled: Option<Oid>) -> RefValue {
         Some(target) => RefValue::Peeled { value: oid, target },
         None => RefValue::Oid(oid),
     }
+}
+
+/// The minutes east of UTC for a reflog entry's `[+-]HHMM` time zone.
+fn log_offset(zone: i32) -> Result<i16> {
+    let minutes = crate::date::tz_to_minutes(zone);
+    i16::try_from(minutes).map_err(|_| Error::fatal("reflog entry has an invalid time zone"))
 }
 
 /// The line to store for a message, which is cut to fit into a block. Upstream allows it half
@@ -316,6 +324,36 @@ impl Reftable {
             };
             batch.refs.push(RefRecord { name: name.clone(), update_index, value });
         }
+        for write in &locked.reflogs {
+            let ReflogWrite { name, entry, index } = write;
+            let split = ident::split_ident_line(&entry.committer).ok_or_else(|| {
+                Error::Fatal(crate::error::message([
+                    &"malformed committer identity '" as _,
+                    &entry.committer as _,
+                    &"'" as _,
+                ]))
+            })?;
+            let time = u64::try_from(entry.time)
+                .map_err(|_| Error::fatal("reflog entry has a negative timestamp"))?;
+            let offset = log_offset(entry.zone)?;
+            let record_index = update_index
+                .checked_add(*index)
+                .ok_or_else(|| Error::fatal("reflog update index overflow"))?;
+            let message = log_message(&entry.message, options);
+            batch.logs.push(LogRecord {
+                name: name.clone(),
+                update_index: record_index,
+                value: LogValue::Update(LogUpdate {
+                    old: entry.old,
+                    new: entry.new,
+                    name: split.name.to_vec(),
+                    email: split.mail.to_vec(),
+                    time,
+                    offset,
+                    message,
+                }),
+            });
+        }
         Ok(batch)
     }
 }
@@ -329,7 +367,7 @@ impl Transaction<'_> {
         }
         let stack = self.refs.stack(&directory)?;
         let addition = begin(&stack, self.options)?;
-        self.locked.push(Locked { directory, stack, addition, queued: Vec::new() });
+        self.locked.push(Locked { directory, stack, addition, queued: Vec::new(), reflogs: Vec::new() });
         Ok(self.locked.len() - 1)
     }
 
@@ -396,9 +434,6 @@ impl Transaction<'_> {
                 _ => {}
             }
             if !replaces {
-                if !name::is_valid(target) {
-                    return Err(refuse(Refusal::Generic, b"error reading reference"));
-                }
                 self.pending.push_back(split_symbolic(&mut self.names, &mut pending, target, local == b"HEAD")?);
             }
         }
@@ -446,13 +481,20 @@ impl PreparedTransaction for PreparedReftable<'_> {
                     break;
                 }
             };
-            let last = match locked.stack.borrow().next_update_index() {
+            let mut last = match locked.stack.borrow().next_update_index() {
                 Ok(last) => last,
                 Err(failure) => {
                     result = Err(unwritable(failure));
                     break;
                 }
             };
+            if let Some(max) = locked.reflogs.iter().map(|write| write.index).max() {
+                let Some(raised) = last.checked_add(max) else {
+                    result = Err(Error::fatal("reflog update index overflow"));
+                    break;
+                };
+                last = raised;
+            }
             if let Err(error) = finish(&locked.stack, locked.addition, last, batch) {
                 result = Err(error);
                 break;
@@ -661,6 +703,7 @@ impl Backend for Reftable {
     fn prepare<'a>(
         &'a self,
         changes: Vec<Change>,
+        reflogs: Vec<ReflogWrite>,
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
@@ -682,6 +725,11 @@ impl Backend for Reftable {
         };
         for name in transaction.names.clone() {
             transaction.lock(&name).map_err(TransactionFailure::generic)?;
+        }
+        for write in reflogs {
+            let position = transaction.lock(&write.name).map_err(TransactionFailure::generic)?;
+            let local = transaction.refs.locate(&write.name).1.to_vec();
+            transaction.locked[position].reflogs.push(ReflogWrite { name: local, ..write });
         }
         if let Some(Target::Symbolic(target)) = self.read(b"HEAD").map_err(TransactionFailure::generic)? {
             transaction.head = Some(target);

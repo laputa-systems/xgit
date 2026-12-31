@@ -21,7 +21,7 @@ use crate::odb::{Odb, ReadError};
 use crate::oid::{HashKind, Oid};
 use crate::permissions::Sharing;
 use crate::refs::{
-    LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, Target, UpdateContext,
+    LogPolicy, NewValue, OldValue, RefUpdate, Refs, ReflogWrite, Resolution, SymbolicPolicy, Target, UpdateContext,
 };
 use crate::refspec::{self, RefspecItem};
 use crate::repository::{RefFormat, Repository};
@@ -1569,7 +1569,43 @@ fn migrate_file(context: &mut Context<'_>, remote: &Remote) -> Result<u8> {
 
 struct RenamePlan {
     updates: Vec<RefUpdate>,
+    /// Reflog entries a reftable transaction writes with the ref updates.
+    reflog_writes: Vec<ReflogWrite>,
     logs: Vec<(Vec<u8>, Vec<u8>, Vec<crate::reflog::ReflogEntry>, Oid)>,
+}
+
+fn malformed_identity(line: &[u8]) -> Error {
+    Error::Fatal(message([&"malformed committer identity '" as _, &line as _, &"'" as _]))
+}
+
+/// The reflog entry that records a remote rename, as upstream `rename_one_reflog`.
+fn rename_log_entry(
+    oid: Oid,
+    committer_info: &[u8],
+    old_ref: &[u8],
+    new_ref: &[u8],
+) -> Result<crate::reflog::ReflogEntry> {
+    let split = ident::split_ident_line(committer_info)
+        .ok_or_else(|| malformed_identity(committer_info))?;
+    let date = split.date.ok_or_else(|| malformed_identity(committer_info))?;
+    let time = std::str::from_utf8(date)
+        .ok()
+        .and_then(|date| date.parse().ok())
+        .ok_or_else(|| malformed_identity(committer_info))?;
+    let tz = split.tz.ok_or_else(|| malformed_identity(committer_info))?;
+    let zone = std::str::from_utf8(tz)
+        .ok()
+        .and_then(|zone| zone.parse().ok())
+        .ok_or_else(|| malformed_identity(committer_info))?;
+    let mut committer = split.name.to_vec();
+    committer.extend_from_slice(b" <");
+    committer.extend_from_slice(split.mail);
+    committer.push(b'>');
+    let mut text = b"remote: renamed ".to_vec();
+    text.extend_from_slice(old_ref);
+    text.extend_from_slice(b" to ");
+    text.extend_from_slice(new_ref);
+    Ok(crate::reflog::ReflogEntry { old: oid, new: oid, committer, time, zone, message: text })
 }
 
 fn collect_ref_renames(
@@ -1580,7 +1616,8 @@ fn collect_ref_renames(
     let refs = Refs::open(context.repository)?;
     let prefix = [&b"refs/remotes/"[..], old_name, b"/"].concat();
     let hash = context.hash;
-    let mut plan = RenamePlan { updates: Vec::new(), logs: Vec::new() };
+    let reftable = context.repository.format.refs == RefFormat::Reftable;
+    let mut plan = RenamePlan { updates: Vec::new(), reflog_writes: Vec::new(), logs: Vec::new() };
     let mut names: Vec<Vec<u8>> = Vec::new();
     for entry in refs.list_all(&prefix)? {
         names.push(match entry {
@@ -1588,6 +1625,8 @@ fn collect_ref_renames(
             Err(unresolved) => unresolved.name,
         });
     }
+    let mut reflog_index = 0u64;
+    let mut committer: Option<Vec<u8>> = None;
     for name in names {
         let new_refname = renamed_ref(&name, old_name, new_name);
         let raw = refs.read(&name)?;
@@ -1640,10 +1679,33 @@ fn collect_ref_renames(
             }
         }
         if let Some(log) = refs.reflog(&name)? {
-            if context.repository.format.refs == RefFormat::Reftable {
-                return Err(Error::unsupported("renaming a remote reflog with reftable refs"));
+            if reftable {
+                if committer.is_none() {
+                    let settings = IdentSettings::from_config(&context.repository.config)?;
+                    committer = Some(
+                        ident::committer_info(context.environment, &settings, IdentFlags::NONE)
+                            .map_err(ident::report_failure)?,
+                    );
+                }
+                for entry in log.entries {
+                    plan.reflog_writes.push(ReflogWrite {
+                        name: new_refname.clone(),
+                        entry,
+                        index: reflog_index,
+                    });
+                    reflog_index += 1;
+                }
+                let line = committer.as_deref().unwrap_or_default();
+                let entry = rename_log_entry(reflog_oid, line, &name, &new_refname)?;
+                plan.reflog_writes.push(ReflogWrite {
+                    name: new_refname.clone(),
+                    entry,
+                    index: reflog_index,
+                });
+                reflog_index += 1;
+            } else {
+                plan.logs.push((name, new_refname, log.entries, reflog_oid));
             }
-            plan.logs.push((name, new_refname, log.entries, reflog_oid));
         }
     }
     Ok(plan)
@@ -1790,6 +1852,14 @@ pub fn rename(
                 }
                 Err(crate::refs::AddFailure::Rejected(rejected)) => {
                     failed = Some(rejected.details);
+                    break;
+                }
+            }
+        }
+        if failed.is_none() {
+            for write in &plan.reflog_writes {
+                if let Err(error) = tx.add_reflog(write.clone()) {
+                    failed = Some(error_text(&error));
                     break;
                 }
             }

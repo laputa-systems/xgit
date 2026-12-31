@@ -22,7 +22,7 @@ use crate::permissions::Sharing;
 use crate::refs::name;
 use crate::refs::packed::{PackedRefs, Replacement, Rewrite};
 use crate::refs::transaction::{
-    Change, HookState, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, Refusal, Rejected,
+    Change, HookState, LogPolicy, LogRefs, NewValue, OldValue, Pending, PreparedTransaction, ReflogWrite, Refusal, Rejected,
     SymbolicPolicy, TransactionFailure, UpdateContext, aborted_by_hook, check_available, check_old, deletions_input,
     fatal, run_transaction_hook, split_head, split_symbolic,
 };
@@ -181,6 +181,7 @@ struct Transaction<'a> {
     settings: Settings<'a>,
     purpose: Purpose,
     names: BTreeSet<Vec<u8>>,
+    reflogs: Vec<ReflogWrite>,
     steps: Vec<Step>,
     /// Steps whose ref does not exist yet, with the name to check.
     fresh: Vec<(usize, Vec<u8>)>,
@@ -201,7 +202,7 @@ pub(super) fn run(
     names: BTreeSet<Vec<u8>>,
     purpose: Purpose,
 ) -> Result<()> {
-    let mut transaction = make(files, settings.clone(), changes, names, purpose, false)?;
+    let mut transaction = make(files, settings.clone(), changes, Vec::new(), names, purpose, false)?;
     let result = transaction.prepare().map_err(TransactionFailure::into_error).and_then(|()| transaction.finish());
     transaction.release();
     result
@@ -211,6 +212,7 @@ fn make<'a>(
     files: &'a Files,
     settings: Settings<'a>,
     changes: Vec<Change>,
+    reflogs: Vec<ReflogWrite>,
     names: BTreeSet<Vec<u8>>,
     purpose: Purpose,
     allow_failure: bool,
@@ -224,6 +226,7 @@ fn make<'a>(
         settings,
         purpose,
         names,
+        reflogs,
         steps: Vec::new(),
         fresh: Vec::new(),
         head,
@@ -244,11 +247,12 @@ pub(super) fn prepare<'a>(
     files: &'a Files,
     settings: Settings<'a>,
     changes: Vec<Change>,
+    reflogs: Vec<ReflogWrite>,
     names: BTreeSet<Vec<u8>>,
     purpose: Purpose,
     allow_failure: bool,
 ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure> {
-    let mut transaction = make(files, settings, changes, names, purpose, allow_failure)
+    let mut transaction = make(files, settings, changes, reflogs, names, purpose, allow_failure)
         .map_err(TransactionFailure::generic)?;
     if let Err(failure) = transaction.prepare() {
         transaction.release();
@@ -557,6 +561,11 @@ impl Transaction<'_> {
                     &errno_text(&error) as _,
                 ])),
             }
+        }
+        let mut provided: Vec<&ReflogWrite> = self.reflogs.iter().collect();
+        provided.sort_by_key(|write| write.index);
+        for write in provided {
+            self.files.append_provided_log(&self.settings, &write.name, &write.entry).map_err(Error::Fatal)?;
         }
         if let Some(PackedTransaction { feed, replacement }) = self.packed.take() {
             replacement.commit()?;

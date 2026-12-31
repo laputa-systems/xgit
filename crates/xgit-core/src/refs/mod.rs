@@ -32,6 +32,7 @@ pub use transaction::{
     AddFailure, LogPolicy, NewValue, OldValue, RefUpdate, Refusal, Rejected, SymbolicPolicy, Transaction,
     UpdateContext,
 };
+pub(crate) use transaction::ReflogWrite;
 use transaction::{Change, PreparedTransaction, TransactionFailure};
 
 /// How many symbolic refs may follow each other.
@@ -127,6 +128,7 @@ pub(crate) trait Backend {
     fn prepare<'a>(
         &'a self,
         changes: Vec<Change>,
+        reflogs: Vec<ReflogWrite>,
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,

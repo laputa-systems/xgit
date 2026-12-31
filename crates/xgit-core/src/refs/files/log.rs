@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{errno_text, message};
 use crate::lockfile::{Lock, LockOptions};
 use crate::oid::Oid;
-use crate::reflog::Reflog;
+use crate::reflog::{Reflog, ReflogEntry};
 use crate::refs::name::{self, Owner};
 use crate::refs::transaction::{Change, LogPolicy};
 use crate::refs::{Backend as _, ReflogExpiry, Resolution, Target, follow};
@@ -92,6 +92,19 @@ impl Files {
         }
         line.push(b'\n');
         file.write_all(&line).map_err(|error| unappendable(&self.log_path(&change.name), &error))
+    }
+
+    /// Appends one entry with every value given, as `ref_transaction_update_reflog` does.
+    pub(super) fn append_provided_log(
+        &self,
+        settings: &Settings<'_>,
+        name: &[u8],
+        entry: &ReflogEntry,
+    ) -> Result<(), Vec<u8>> {
+        let Some(mut file) = self.open_log(settings, name, true)? else { return Ok(()) };
+        let mut line = Vec::new();
+        entry.write_to(&mut line);
+        file.write_all(&line).map_err(|error| unappendable(&self.log_path(name), &error))
     }
 
     pub(super) fn make_log(&self, settings: &Settings<'_>, name: &[u8]) -> Result<()> {

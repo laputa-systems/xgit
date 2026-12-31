@@ -26,7 +26,7 @@ use crate::{Error, Result};
 use super::name::{self, Owner};
 use super::packed::{PackedRefs, Rewrite};
 use super::transaction::{
-    Change, LogPolicy, NewValue, OldValue, PreparedTransaction, RefUpdate, Rejected, SymbolicPolicy,
+    Change, LogPolicy, NewValue, OldValue, PreparedTransaction, RefUpdate, ReflogWrite, Rejected, SymbolicPolicy,
     TransactionFailure, UpdateContext, check, check_available, permit, refuse_hook,
 };
 use super::{Backend, Duplication, Effort, OptimizeOptions, Original, Peeled, ReflogExpiry, Stored, Target};
@@ -385,12 +385,13 @@ impl Backend for Files {
     fn prepare<'a>(
         &'a self,
         changes: Vec<Change>,
+        reflogs: Vec<ReflogWrite>,
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
     ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure> {
         let settings = Settings::load(context).map_err(TransactionFailure::generic)?;
-        update::prepare(self, settings, changes, names, Purpose::Change, allow_failure)
+        update::prepare(self, settings, changes, reflogs, names, Purpose::Change, allow_failure)
     }
 
     /// Upstream `files_transaction_finish_initial`: ordinary refs go to `packed-refs`, while

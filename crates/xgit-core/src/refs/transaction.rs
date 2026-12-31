@@ -12,6 +12,7 @@ use crate::hooks;
 use crate::object::ObjectKind;
 use crate::odb::{Odb, Tag};
 use crate::oid::{HashKind, Oid};
+use crate::reflog::ReflogEntry;
 use crate::repository::Repository;
 use crate::{Error, Result};
 
@@ -204,6 +205,17 @@ pub struct RefUpdate {
     pub log: LogPolicy,
     /// For the reflog. White space, newlines included, becomes single spaces.
     pub message: Vec<u8>,
+}
+
+/// One reflog entry written with the values given, without changing a ref. Upstream
+/// `ref_transaction_update_reflog` with `REF_LOG_ONLY` and `REF_LOG_USE_PROVIDED_OIDS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReflogWrite {
+    /// The full name of the ref whose reflog gets the entry.
+    pub name: Vec<u8>,
+    pub entry: ReflogEntry,
+    /// Orders the entries of one transaction, as upstream `update->index`.
+    pub index: u64,
 }
 
 /// What changing refs needs to know besides the refs.
@@ -602,6 +614,7 @@ pub struct Transaction<'a> {
     allow_failure: bool,
     state: TransactionState,
     changes: Vec<Change>,
+    reflogs: Vec<ReflogWrite>,
     /// What the reference-transaction hook gets on its standard input, kept after `changes` goes
     /// to the backend so that the hook can still see it.
     feed: Vec<u8>,
@@ -627,6 +640,7 @@ impl<'a> Transaction<'a> {
             allow_failure,
             state: TransactionState::Open,
             changes: Vec::new(),
+            reflogs: Vec::new(),
             feed: Vec::new(),
             rejections: Vec::new(),
             prepared: None,
@@ -655,6 +669,36 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// Queues one reflog entry to write with provided values. Upstream `ref_transaction_update_reflog`.
+    pub(crate) fn add_reflog(&mut self, write: ReflogWrite) -> Result<()> {
+        if self.state != TransactionState::Open {
+            return Err(Error::fatal("BUG: update called for transaction that is not open"));
+        }
+        if name::is_pseudo(&write.name) {
+            return Err(Error::Fatal(message([
+                &"refusing to update reflog for pseudoref '" as _,
+                &write.name as _,
+                &"'" as _,
+            ])));
+        }
+        let allowed = if write.entry.new.is_null() {
+            name::is_safe(&write.name)
+        } else {
+            name::is_valid(&write.name)
+        };
+        if !allowed {
+            return Err(Error::Fatal(message([
+                &"refusing to update reflog with bad name '" as _,
+                &write.name as _,
+                &"'" as _,
+            ])));
+        }
+        let mut write = write;
+        write.entry.message = normalize(&write.entry.message);
+        self.reflogs.push(write);
+        Ok(())
+    }
+
     /// Upstream `ref_transaction_prepare`.
     pub fn prepare(&mut self) -> Result<()> {
         match self.state {
@@ -672,7 +716,8 @@ impl<'a> Transaction<'a> {
             return Err(aborted_by_hook(HookState::Preparing));
         }
         let changes = std::mem::take(&mut self.changes);
-        match self.refs.backend.prepare(changes, names, self.context, self.allow_failure) {
+        let reflogs = std::mem::take(&mut self.reflogs);
+        match self.refs.backend.prepare(changes, reflogs, names, self.context, self.allow_failure) {
             Ok((prepared, rejections, hook_changes)) => {
                 self.feed = updates_input(&hook_changes, self.refs.hash);
                 self.prepared = Some(prepared);
@@ -745,6 +790,7 @@ impl<'a> Transaction<'a> {
     pub fn restart(&mut self) {
         self.state = TransactionState::Open;
         self.changes.clear();
+        self.reflogs.clear();
         self.feed.clear();
         self.rejections.clear();
         self.prepared = None;
