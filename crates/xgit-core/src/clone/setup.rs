@@ -10,6 +10,7 @@ use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::fetch_pack::{self, Filter, Sought};
 use crate::odb::Notices;
+use crate::oid::HashKind;
 use crate::refspec::parse_refspec;
 use crate::remote::FetchRef;
 use crate::repository::Repository;
@@ -114,7 +115,21 @@ pub fn write_configs(
     Ok(())
 }
 
-fn refspec_prefixes_from_specs(hash: crate::oid::HashKind, specs: &[Vec<u8>], branch: Option<&[u8]>) -> Vec<Vec<u8>> {
+/// The hash algorithm that parses raw object ids before the remote's format is known.
+pub fn default_hash(environment: &Environment, config: &Config) -> Result<HashKind> {
+    if let Some(name) = environment.get("GIT_DEFAULT_HASH") {
+        let unknown = || Error::Fatal(message([&"unknown hash algorithm '" as _, &name.as_bytes() as _, &"'" as _]));
+        return HashKind::from_name(name.as_bytes()).ok_or_else(unknown);
+    }
+    if let Some(value) = config.string("init.defaultobjectformat")?
+        && let Some(kind) = HashKind::from_name(&value)
+    {
+        return Ok(kind);
+    }
+    Ok(if crate::BREAKING_CHANGES { HashKind::Sha256 } else { HashKind::Sha1 })
+}
+
+fn refspec_prefixes_from_specs(hash: HashKind, specs: &[Vec<u8>], branch: Option<&[u8]>) -> Vec<Vec<u8>> {
     let mut prefixes = Vec::new();
     for spec in specs {
         let Some(item) = parse_refspec(spec, hash, true) else { continue };

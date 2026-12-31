@@ -325,6 +325,7 @@ pub fn negotiate_only(
             let _ = err.write_all(b"warning: server does not support wait-for-done\n");
             return Ok(1);
         }
+        client::prepare_v2_hash(&mut reader, &caps)?;
         let hash = reader.hash;
         let region = crate::trace2::Region::new("fetch-pack", "negotiate_using_fetch", None);
         crate::trace2::region_enter(&region);

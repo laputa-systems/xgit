@@ -27,7 +27,6 @@ use crate::error::{errno_text, message};
 use crate::fetch::Family;
 use crate::fetch_pack::Filter;
 use crate::odb::Odb;
-use crate::oid::HashKind;
 use crate::refs::Refs;
 use crate::remote::FetchRef;
 use crate::repository::Repository;
@@ -687,11 +686,12 @@ pub fn run(
     remote_url_key.extend_from_slice(b".url");
     early_env.push_config(&remote_url_key, Some(&repo_url));
     let early_config = Config::load(&early_env, None)?;
+    let default_hash = setup::default_hash(&early_env, &early_config)?;
     let early_remote = crate::transport::remote_get(
         &early_env,
         &early_config,
         None,
-        HashKind::Sha1,
+        default_hash,
         Some(&preview_remote),
     )?
     .ok_or_else(|| Error::fatal(message([&"bad repository '" as _, repo_name as _, &"'" as _])))?;
@@ -721,7 +721,7 @@ pub fn run(
     let wants_head = revision.is_none() && !(single_branch_explicit && branch.is_some());
     let include_tags = final_tags || branch.is_some();
     let prefixes = setup::prefix_list(
-        HashKind::Sha1,
+        default_hash,
         &configured_specs_early,
         default_spec_early,
         revision.as_deref(),
