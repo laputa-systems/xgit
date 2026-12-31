@@ -525,6 +525,7 @@ impl PackWrite<'_> {
     /// write path reports them as upstream does.
     pub(super) fn resolve_entries(&mut self) -> Result<()> {
         self.prefetch_missing_entries()?;
+        let big_file_threshold = self.repository.config.big_file_threshold()?;
         let mut missing = Vec::new();
         for at in 0..self.entries.entries.len() {
             let oid = self.entries.entries[at].oid;
@@ -544,6 +545,9 @@ impl PackWrite<'_> {
                 Some(info) => {
                     entry.kind = Some(info.kind);
                     entry.size = info.size;
+                    if info.size > big_file_threshold {
+                        entry.no_try_delta = true;
+                    }
                 }
                 None => {
                     if entry.preferred_base {
