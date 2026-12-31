@@ -345,17 +345,7 @@ impl Unpacker<'_> {
     /// Upstream `xmallocz` under `GIT_ALLOC_LIMIT`, checking the allocation itself rather
     /// than asking the allocator for a declared size.
     fn check_alloc(&self, size: u64) -> Result<()> {
-        let amount = size
-            .checked_add(1)
-            .ok_or_else(|| Error::fatal("Data too large to fit into virtual memory space."))?;
-        if let Some(limit) = self.options.alloc_limit
-            && amount > limit
-        {
-            return Err(Error::fatal(format!(
-                "attempting to allocate {amount} over limit {limit}"
-            )));
-        }
-        Ok(())
+        super::check_alloc(self.options.alloc_limit, size)
     }
 
     fn flush_notices(&mut self) -> Result<()> {

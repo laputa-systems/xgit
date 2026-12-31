@@ -15,6 +15,7 @@ use std::io::{self, BufReader, Read};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::number::{Radix, strtoul};
 use crate::object::ObjectKind;
@@ -30,6 +31,31 @@ pub use delta::{DeltaError, apply_delta, delta_sizes, patch};
 pub use hash_file::{HashFile, Trailer};
 
 const HEADER: usize = 12;
+
+/// `GIT_ALLOC_LIMIT`: the most one allocation may ask for. Zero or unset means no limit.
+pub fn alloc_limit(environment: &Environment) -> Result<Option<u64>> {
+    let Some(text) = environment.get("GIT_ALLOC_LIMIT") else { return Ok(None) };
+    let value = crate::config::parse_integer(text.as_encoded_bytes())
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| Error::fatal("failed to parse GIT_ALLOC_LIMIT"))?;
+    Ok((value != 0).then_some(value as u64))
+}
+
+/// Upstream `xmallocz` under `GIT_ALLOC_LIMIT`, checking the allocation itself rather
+/// than asking the allocator for a declared size.
+pub(crate) fn check_alloc(limit: Option<u64>, size: u64) -> Result<()> {
+    let amount = size
+        .checked_add(1)
+        .ok_or_else(|| Error::fatal("Data too large to fit into virtual memory space."))?;
+    if let Some(limit) = limit
+        && amount > limit
+    {
+        return Err(Error::fatal(format!(
+            "attempting to allocate {amount} over limit {limit}"
+        )));
+    }
+    Ok(())
+}
 
 /// What an entry's header says its data is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

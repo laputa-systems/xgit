@@ -183,7 +183,8 @@ pub fn run(
     stderr: &mut dyn Write,
 ) -> Result<u8> {
     let Prepared { mut console, odb, durability, grafts } = *prepare(repository, environment, directory, stderr)?;
-    let job = Job { options, settings, odb: odb.as_deref(), environment, durability, repository };
+    let alloc_limit = pack::alloc_limit(environment)?;
+    let job = Job { options, settings, odb: odb.as_deref(), environment, durability, repository, alloc_limit };
     let result = job.run(grafts, out, &mut console);
     // There is no other place to report a failure of standard error.
     let _ = console.flush();
@@ -228,6 +229,7 @@ struct Job<'a> {
     environment: &'a Environment,
     durability: Durability,
     repository: Option<&'a Repository>,
+    alloc_limit: Option<u64>,
 }
 
 /// The names of a pack's files.
@@ -254,7 +256,12 @@ impl<'a> Job<'a> {
             Source::Stream { input, .. } => self.input(input, Some(&file)),
         });
         let mut examiner = Box::new(self.examiner(grafts, &console.notices));
-        let mut entries = Box::new(Entries { file: &file, list: Vec::new(), end: 0 });
+        let mut entries = Box::new(Entries {
+            file: &file,
+            list: Vec::new(),
+            end: 0,
+            alloc_limit: self.alloc_limit,
+        });
         let (deltas, mut checksum) = self.first_pass(&mut input, &mut entries, &mut examiner, console)?;
         if options.display.report_end_of_input {
             let _ = console.write_all(b"\0").and_then(|()| console.flush());
@@ -457,6 +464,7 @@ impl<'a> Job<'a> {
                 self.options.hash,
                 self.settings.big_file_threshold,
                 &console.notices,
+                self.alloc_limit,
             )?;
             match (base, content, entry.kind) {
                 (Base::Offset(offset), ..) => deltas.by_offset.push((offset, position)),

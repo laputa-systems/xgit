@@ -124,14 +124,6 @@ fn server_protocol_version(environment: &Environment) -> ProtocolVersion {
     version
 }
 
-fn alloc_limit(environment: &Environment) -> Result<Option<u64>> {
-    let Some(text) = environment.get("GIT_ALLOC_LIMIT") else { return Ok(None) };
-    let value = crate::config::parse_integer(text.as_bytes())
-        .filter(|value| *value >= 0)
-        .ok_or_else(|| Error::fatal("failed to parse GIT_ALLOC_LIMIT"))?;
-    Ok((value != 0).then_some(value as u64))
-}
-
 fn write_child_error(dest: &mut dyn Write, error: &Error) -> Result<()> {
     let line = match error {
         Error::Unsupported(text) => return Err(Error::Unsupported(text.clone())),
@@ -222,7 +214,7 @@ fn unpack_pack(
             max_input_size: settings.max_input_size,
             start: header,
             big_file_threshold: repository.config.big_file_threshold()?,
-            alloc_limit: alloc_limit(environment)?,
+            alloc_limit: crate::pack::alloc_limit(environment)?,
             quiet,
             progress_title: "Unpacking objects",
         };

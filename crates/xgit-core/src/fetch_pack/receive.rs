@@ -174,14 +174,6 @@ fn index_version(config: &Config) -> Result<Version> {
     Ok(version)
 }
 
-fn alloc_limit(environment: &Environment) -> Result<Option<u64>> {
-    let Some(text) = environment.get("GIT_ALLOC_LIMIT") else { return Ok(None) };
-    let value = crate::config::parse_integer(text.as_encoded_bytes())
-        .filter(|value| *value >= 0)
-        .ok_or_else(|| Error::fatal("failed to parse GIT_ALLOC_LIMIT"))?;
-    Ok((value != 0).then_some(value as u64))
-}
-
 fn copy_to_file(source: &mut dyn Read, file: &mut File) -> Result<()> {
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -711,7 +703,7 @@ fn unpack_receive(
         max_input_size: None,
         start: if pass_header { header.to_vec() } else { Vec::new() },
         big_file_threshold: intake.repository.config.big_file_threshold()?,
-        alloc_limit: alloc_limit(pack_environment)?,
+        alloc_limit: crate::pack::alloc_limit(pack_environment)?,
         quiet: args.quiet || args.no_progress,
         progress_title: "Unpacking objects",
     };

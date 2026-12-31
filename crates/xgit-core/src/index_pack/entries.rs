@@ -55,6 +55,8 @@ pub(super) struct Entries<'a> {
     pub list: Vec<Entry>,
     /// Where the last entry ends.
     pub end: u64,
+    /// `GIT_ALLOC_LIMIT`: the most one allocation may ask for.
+    pub alloc_limit: Option<u64>,
 }
 
 impl Entries<'_> {
@@ -62,9 +64,16 @@ impl Entries<'_> {
         self.list.get(position + 1).map_or(self.end, |next| next.offset)
     }
 
+    /// `GIT_ALLOC_LIMIT` as upstream `xmallocz` checks it.
+    pub fn check_alloc(&self, size: u64) -> Result<()> {
+        crate::pack::check_alloc(self.alloc_limit, size)
+    }
+
     /// Reads the inflated data of an entry. The first pass has confirmed its size.
     pub fn read(&self, position: usize) -> Result<Vec<u8>> {
-        let mut data = Vec::with_capacity(clamp(self.list[position].size));
+        let entry = &self.list[position];
+        self.check_alloc(entry.size)?;
+        let mut data = Vec::with_capacity(clamp(entry.size));
         self.stream(position, |piece| {
             data.extend_from_slice(piece);
             Ok(())
@@ -118,6 +127,7 @@ pub(super) fn read_entry(
     hash: HashKind,
     big: u64,
     notices: &Notices,
+    alloc_limit: Option<u64>,
 ) -> Result<(Entry, Base, Option<Vec<u8>>)> {
     let offset = input.position();
     input.start_entry();
@@ -144,6 +154,9 @@ pub(super) fn read_entry(
     let data = input.position();
     let mut hasher = kind.map(|kind| super::object_hasher(hash, kind, size));
     let streamed = kind == Some(ObjectKind::Blob) && size > big;
+    if !streamed {
+        crate::pack::check_alloc(alloc_limit, size)?;
+    }
     let mut content = Vec::new();
     inflate(input, offset, size, streamed, notices, |piece| {
         if let Some(hasher) = &mut hasher {

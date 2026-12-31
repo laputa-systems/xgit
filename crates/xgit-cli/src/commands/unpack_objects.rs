@@ -4,8 +4,6 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal as _};
 use std::os::unix::ffi::OsStrExt as _;
 
-use xgit_core::config;
-use xgit_core::environment::Environment;
 use xgit_core::error::message;
 use xgit_core::fsck_object;
 use xgit_core::loose;
@@ -62,7 +60,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
 
     let big_file_threshold = repository.config.big_file_threshold()?;
-    let alloc_limit = alloc_limit(&context.environment)?;
+    let alloc_limit = xgit_core::pack::alloc_limit(&context.environment)?;
     let environment = context.environment.clone();
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &environment, &directory, &refs)?.without_replacements();
@@ -98,11 +96,3 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     Ok(status)
 }
 
-fn alloc_limit(environment: &Environment) -> Result<Option<u64>> {
-    let Some(text) = environment.get("GIT_ALLOC_LIMIT") else { return Ok(None) };
-    let text = text.as_encoded_bytes();
-    let value = config::parse_integer(text)
-        .filter(|value| *value >= 0)
-        .ok_or_else(|| Error::fatal("failed to parse GIT_ALLOC_LIMIT"))?;
-    Ok((value != 0).then_some(value as u64))
-}

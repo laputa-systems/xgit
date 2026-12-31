@@ -210,6 +210,22 @@ fn a_thin_pack_gets_its_bases_or_is_refused() {
 }
 
 #[test]
+fn alloc_limit_refuses_a_declared_delta_result() {
+    let hash = HashKind::Sha1;
+    let mut fixture = Fixture::new("index-pack-alloc-limit", hash);
+    fixture.environment.set("GIT_ALLOC_LIMIT", "128m");
+    let base = b"x";
+    // A delta header claiming a 3 GiB result from the one-byte base.
+    let delta = vec![0x01, 0x82, 0x80, 0x80, 0x80, 0x0c];
+    let (pack, _) = packed(hash, &[
+        Packed::Plain(ObjectKind::Blob, base),
+        Packed::Ref(blob(hash, base), delta),
+    ]);
+    let refused = receive(&fixture, &pack, |_| {});
+    assert_eq!(refused.fatal(), "attempting to allocate 3221225475 over limit 134217728");
+}
+
+#[test]
 fn hostile_packs_are_refused_and_leave_nothing() {
     let hash = HashKind::Sha1;
     let (good, _) = packed(hash, &[Packed::Plain(ObjectKind::Blob, b"some content")]);

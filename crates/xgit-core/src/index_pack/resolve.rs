@@ -154,6 +154,11 @@ impl<'a> Resolver<'a> {
         debug_assert!(entries.list[delta].stored != Stored::Whole);
         let instructions = entries.read(delta)?;
         let base = self.chain[base].data.as_deref().unwrap_or_default();
+        if let Some((base_size, result_size)) = pack::delta_sizes(&instructions)
+            && base_size == base.len() as u64
+        {
+            entries.check_alloc(result_size)?;
+        }
         pack::patch(base, &instructions).map_err(|error| {
             if let Some(detail) = error.detail() {
                 self.notices.error(detail);
