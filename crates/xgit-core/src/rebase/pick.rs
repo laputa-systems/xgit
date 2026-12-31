@@ -1304,7 +1304,7 @@ pub fn do_rebase_pick(
                         merge::ConflictHint::Omit,
                     )
                 }
-                None if state_exists(session, "apply-backend") => {
+                None if rebase_state::is_apply_backend(session.repository) => {
                     let base_tree = match base {
                         Some(oid) => merge::tree_of_oid(session, &oid)?,
                         None => merge::ensure_empty_tree(session)?,
