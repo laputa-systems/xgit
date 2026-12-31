@@ -28,51 +28,48 @@ pub fn resolve_head(workspace: &Workspace) -> Option<Vec<u8>> {
     None
 }
 
-fn head_ref_of_file(path: &Path) -> Option<Vec<u8>> {
-    let text = fs::read(path).ok()?;
-    let line = text.split(|&byte| byte == b'\n').next()?;
-    let rest = line.strip_prefix(b"ref: ")?;
-    rest.starts_with(b"refs/heads/").then(|| rest.to_vec())
-}
-
-fn gitdir_path(path: &Path, git_dir: &Path) -> Option<PathBuf> {
-    if path.is_absolute() {
-        return Some(path.to_path_buf());
+fn worktree_head_ref(refs: &crate::refs::Refs, name: &[u8]) -> Option<Vec<u8>> {
+    match refs.read(name).ok()?? {
+        Target::Symbolic(target) => Some(target),
+        _ => None,
     }
-    Some(git_dir.join(path))
 }
 
-fn linked_worktree_path(gitdir_file: &Path, base: &Path) -> Option<PathBuf> {
+/// Upstream `get_linked_worktree`: the worktree path from its `gitdir` file, relative to
+/// the `worktrees/<id>` directory when not absolute.
+fn linked_worktree_path(gitdir_file: &Path) -> Option<PathBuf> {
     let text = fs::read(gitdir_file).ok()?;
     let line = text.split(|&byte| byte == b'\n').next()?;
-    let raw = PathBuf::from(std::ffi::OsStr::from_bytes(line));
-    let path = if raw.is_absolute() { raw } else { base.join(raw) };
-    let name = path.file_name()?.as_bytes();
-    if name == b".git" {
-        return path.parent().map(Path::to_path_buf);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let path = line.strip_suffix(b"/.git").unwrap_or(line);
+    let raw = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+    if raw.is_absolute() {
+        return Some(raw);
     }
-    Some(path)
+    let joined = gitdir_file.parent()?.join(raw);
+    Some(fs::canonicalize(&joined).unwrap_or(joined))
 }
 
 pub(super) fn read_worktrees(workspace: &Workspace) -> Vec<(Vec<u8>, PathBuf)> {
     let repository = workspace.repository;
+    let refs = workspace.refs();
     let mut entries = Vec::new();
     let common = &repository.common_dir;
     if let Some(main_root) = main_worktree_path(repository, common)
-        && let Some(head) = head_ref_of_file(&common.join("HEAD"))
+        && let Some(head) = worktree_head_ref(refs, b"main-worktree/HEAD")
     {
         entries.push((head, main_root));
     }
     let linked = common.join("worktrees");
     if let Ok(read) = fs::read_dir(&linked) {
         for entry in read.flatten() {
+            let id = entry.file_name().into_vec();
+            let mut name = b"worktrees/".to_vec();
+            name.extend_from_slice(&id);
+            name.extend_from_slice(b"/HEAD");
+            let Some(head) = worktree_head_ref(refs, &name) else { continue };
             let dir = entry.path();
-            let Some(id) = entry.file_name().into_vec().into() else { continue };
-            let id: Vec<u8> = id;
-            let Some(head) = head_ref_of_file(&dir.join("HEAD")) else { continue };
-            let Some(gitdir) = gitdir_path(&dir.join("gitdir"), &linked) else { continue };
-            let _ = id;
-            if let Some(path) = linked_worktree_path(&gitdir, &linked) {
+            if let Some(path) = linked_worktree_path(&dir.join("gitdir")) {
                 entries.push((head, path));
             }
         }
