@@ -83,6 +83,11 @@ nine cells, 98.25-98.55%, no `DIED` lines and no regressions. Its abnormal lines
 required there), and one environmental `t5584-http-429-retry` SHAPE in macOS `base` (httpd port 5584
 collision with a concurrent run, recovered on conform's retry pass).
 
+The 2026-12-31 candidate `45cc214a` still awaits the final scope-adjusted nine-cell pure sweep;
+the matrix above is the last recorded sweep until it runs. Consumer, CoW (APFS, XFS reflink=1 and
+ext4 fallback), binary hardening and release archive results at the candidate are in
+[roadmap](roadmap.md), [g6-consumers](g6-consumers.md) and [packaging](packaging.md).
+
 Each platform uses its own oracle-measured denominator. The macOS baselines were refreshed with gnupg installed. On 2026-12-30 the owner excluded OpenPGP signing and verification from qualification. The debt ledger retains the 29 affected cases across t4202, t6050, t9305 and t9306 so the measured totals remain comparable. SSH signature checks remain required.
 
 The baseline files were also brought to the same 891 required scripts: rows of scripts that became

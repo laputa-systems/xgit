@@ -36,10 +36,10 @@ sh scripts/consumers.sh "$PWD/target/prefix" \
 | usr ci-campaign (`tools/ci-campaign/tests/test.sh`) | PASS | exit 0, `collect`/`surface` suites ok |
 | usr sync ownership (`tools/sync/run-xsh.sh test_xsh_ownership`) | PASS | 16 cases passed, exit 0 |
 | usr sync fleet (`tools/sync/run-xsh.sh test_xsh_fleet`) | PASS | 22 cases passed, exit 0 |
-| usr swarm untrusted (`tools/swarm/tests/test.sh untrusted`) | FAIL | exit 3 at `hooks(rig)` case `~/../here/.githooks`; finding 2 |
+| usr swarm untrusted (`tools/swarm/tests/test.sh untrusted`) | PASS | exit 0 at candidate `45cc214a`; findings 2 and the 3 GiB allocation limit fixed |
 | usr subagent-bridge node tests (at pinned TS layout) | PARTIAL | 128 checks passed before tool timeout; no failure seen; `integration.test.ts` needs uninstalled optional deps |
 | Niceforge bootstrap (`pnpm install`, `tsc -b apps/forge`) | PASS | exit 0 |
-| Niceforge forge Git/hosting tests (11 files, 169 tests) | FAIL | 146 passed, 23 failed in 6 files; root cause finding 1 |
+| Niceforge forge Git/hosting tests (11 files, 169 tests) | PASS | 169/169 at candidate `45cc214a` on a quiet host; 168/169 on the loaded full replay (one 10 s `ReadTimeout` in the huge-tree test) |
 | Niceforge read suite without `diff-tree --end-of-options` (disposable diagnostic) | PASS | 41/41 `read.test.ts` pass |
 | Laputa host tools (`sh ci/xsh-release fetch`) | PASS | xsh release installed in `.out/host/aarch64` |
 | Laputa PM developer recipes (`tests/pm/developer_recipes.xsh`) | PASS | 9 passed; includes git recipe install/refusal |
@@ -47,6 +47,23 @@ sh scripts/consumers.sh "$PWD/target/prefix" \
 | Laputa git package proof (`packages/git/proof.xsh`) | SKIP/FAIL | strict proof cannot run its readelf ELF check on macOS; on Linux it pins `git version 2.56.0` (finding 5) |
 | Laputa xgit-adapted git proof (`scripts/laputa-git-proof-xgit.xsh`) | PASS | exec-path relocation, init, commit, clone, HEAD equality; prints `git version 2.98.0 (xgit 0.1.0)` |
 | Laputa local sshd fixture (clone, push, clone, host key refusal) | PASS | unknown and changed host keys refused; push stderr carries `error: unknown option 'auto'` (finding 3) |
+
+## Resolution at candidate 45cc214a
+
+- Finding 1 (`diff-tree --end-of-options`): fixed in main (`9ae45e81`, `97607beb`); Niceforge
+  `forge-git` is 169/169.
+- Finding 2 (`core.hooksPath` path expansion): fixed in main (`b12c9777`, `fda36d42`). The other
+  refusal the swarm test needed, `GIT_ALLOC_LIMIT` in the index-pack path, is fixed at `a8326d0d`;
+  `a small object that claims 3 GiB` now dies with `fatal: attempting to allocate 3221225475
+  over limit 134217728` like upstream. `usr/swarm-untrusted` passes.
+- The Niceforge read layer's other separator use, `log ... --end-of-options <commit> -- <path>`,
+  is fixed at `542dde24` in `log` and `show`.
+- Finding 3 (auto-maintenance through the `git-receive-pack` symlink): fixed in main (`bce5939e`,
+  `260153a8`); the Laputa ssh fixture no longer prints `unknown option 'auto'`.
+- Finding 4 (debug `make prefix` omits templates): the release prefix carries
+  `share/git-core/templates` and the harness stages them for the debug prefix; unchanged by design.
+- Finding 5 (Laputa package proof pins git-build 2.56.0): a consumer pin update, not xgit core; the
+  strict proof skips on macOS.
 
 ## Findings
 

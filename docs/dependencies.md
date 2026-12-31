@@ -173,8 +173,9 @@ Mach-O with unapproved imports; a missing inspection tool exits 2).
   `FLAGS_1 NOW PIE`; `.comment` has `rustc version 1.102.0-nightly (5b7b37aef
   2026-11-08)`; eight weak undefined static-libc symbols and no prohibited symbols or
   strings.
-- **Still open before gate closure.** The pinned `aarch64-unknown-linux-musl` target spec
-  lacks `static-position-independent-executables` (unlike x86_64), so a plain `cargo
-  build --target aarch64-unknown-linux-musl` links ET_EXEC; the release build must carry
-  the static-PIE link setting that this lane's wrapper supplied, and re-run the check.
-  `ptytest` integration and Buildlib release packaging are not in this tree.
+- **Gate closure status (2026-12-31, candidate `45cc214a`).** The aarch64 static-PIE link
+  is reproducible through the in-tree `tools/linux/musl-pie-linker.sh`, and the release
+  binaries for macOS arm64, x86_64-unknown-linux-musl and aarch64-unknown-linux-musl pass
+  `scripts/verify-binary.sh`. Buildlib release packaging is in this tree
+  (`scripts/package.sh`, `scripts/verify-archive.sh`) and the three candidate archives pass
+  verification. `ptytest` interactive qualification is still not integrated.

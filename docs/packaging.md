@@ -54,18 +54,18 @@ All release binaries are built `--locked` from the pinned toolchain in `rust-too
 
 ## Results
 
-Measured on 2026-12-30 from the merged tree, with the release builds above, `bin/git` sha256:
-aarch64-apple-darwin `943c310f04b8bc2acb050f62c826f234ee2775163bd7be14e921fc70b9210cb0`
-(23,979,424 bytes), x86_64-unknown-linux-musl
-`c67a4b825bb5cffc239e13dbe67bd2a0c9b0a1351164d76170c24b27e120816a` (29,333,032 bytes),
-aarch64-unknown-linux-musl `66bf6119db06dffb57655750c2cfb77fecb7a26e2caa05643c69fe208aa38647`
-(26,604,848 bytes). The manifests' `source_revision` names the commit that packaged them.
+Measured on 2026-12-31 at candidate `45cc214a`, with the release builds above, `bin/git` sha256:
+aarch64-apple-darwin `35a0ff883bdbb4d41cd3d98943737acca3f4b72da05994a47d3b75e0923b5781`
+(24,101,392 bytes), x86_64-unknown-linux-musl
+`9488f956e12e7cf673b259201b5b74905388e05ae521be6581bae0bfdd413b9b` (29,401,448 bytes),
+aarch64-unknown-linux-musl `39ae667a6c310554a4439ac3d3fd68938c052184b2ca966ad82f525a84d73c56`
+(26,665,424 bytes). The manifests' `source_revision` is `45cc214a0cf09b8882b363e1011b674e9d5836cb`.
 
 | target | archive bytes | archive sha256 | `verify-archive.sh` |
 | --- | ---: | --- | --- |
-| aarch64-apple-darwin | 6,626,012 | `634f493eaf30d0b48e8f50604bbc56cdd4992e400246ce962fb9be643236f265` | pass (natively) |
-| x86_64-unknown-linux-musl | 7,926,792 | `8ca5798a7fa466be3936ebd945be0ebc272c3ce47a4de2b9f2e3423264325b6a` | pass (in `xgit-linux-amd64:latest`) |
-| aarch64-unknown-linux-musl | 7,105,892 | `59b046331cca06838387f59a3bf3c9cadd812b96eb00de57e97a4fb574bb6283` | pass (in `yt-builder:aarch64-unknown-linux-musl`) |
+| aarch64-apple-darwin | 6,667,724 | `6d3b888dbbff654182540e3c90dbb696f6396c2f04b4fdc1f47f2a7ff71d07c4` | pass (natively) |
+| x86_64-unknown-linux-musl | 7,951,428 | `b8b848c0926d54323561e4eea376f474846733c2e77ae42a9eb5582c56e852e8` | pass (in `xgit-linux-amd64:latest`) |
+| aarch64-unknown-linux-musl | 7,140,664 | `d64f223ec64cc2a0bf19993bc6481c847d7dbc8f989e5acb17a700f0ed834e50` | pass (in `yt-builder:aarch64-unknown-linux-musl`) |
 
 The archive bytes are deterministic: repackaging the same prefix tree produced the same sha256
 for every target. `scripts/verify-binary.sh` passes for each `bin/git`: Mach-O arm64 PIE with
