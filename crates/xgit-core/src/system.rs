@@ -87,6 +87,41 @@ pub fn process_ancestry() -> Vec<Vec<u8>> {
     }
 }
 
+/// Marks every open descriptor above standard error close-on-exec until dropped, so a
+/// spawned child does not inherit the parent's pipes and files (upstream's
+/// `close_fd_above_stderr`). Dropping restores the previous flags in this process.
+pub struct CloexecAboveStderr {
+    saved: Vec<(i32, i32)>,
+}
+
+impl CloexecAboveStderr {
+    pub fn new() -> Self {
+        let mut saved = Vec::new();
+        // Upstream caps the scan at 4096 descriptors so the child does not pay for an
+        // unbounded limit on macOS.
+        for fd in 3..4096 {
+            // SAFETY: fcntl only reads the descriptor's flags; an unopened descriptor fails.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                // SAFETY: fcntl updates this process's descriptor flags.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0 {
+                    saved.push((fd, flags));
+                }
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for CloexecAboveStderr {
+    fn drop(&mut self) {
+        for &(fd, flags) in &self.saved {
+            // SAFETY: restores the flags read for this same descriptor.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
+        }
+    }
+}
+
 /// The command name and parent pid of a process, as upstream `get_proc_info` reads them.
 #[cfg(target_os = "macos")]
 fn darwin_process(pid: libc::pid_t) -> Option<(Vec<u8>, libc::pid_t)> {

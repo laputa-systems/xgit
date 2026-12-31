@@ -459,6 +459,9 @@ pub fn start(
     if let Some(directory) = repository.work_tree.as_deref() {
         command.current_dir(directory);
     }
+    // The detached daemon must not inherit the caller's pipes and files; upstream marks
+    // every descriptor above stderr close-on-exec for this spawn.
+    let _cloexec = crate::system::CloexecAboveStderr::new();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
