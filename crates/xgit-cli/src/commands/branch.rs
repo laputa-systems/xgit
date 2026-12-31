@@ -772,8 +772,6 @@ fn execute(
         }
         Err(SYNTAX.misuse(None))
     })();
-    if result.is_ok() {
-        let _ = workspace.write_messages(&mut stderr);
-    }
+    let _ = workspace.write_messages(&mut stderr);
     result
 }

@@ -30,6 +30,8 @@ usage: conform COMMAND [OPTIONS] [SELECTOR...]
   show       SCRIPT CASE: replay up to CASE and print its body and output
   blockers   rank the error messages behind the failures of the last run
   status     print the committed score
+  matrix     print the nine-cell pure matrix from the committed baselines and passing files
+  pure-matrix run the pure sweep for base, alt and next on this platform, then print the matrix
   self-check delegate to other Gits on purpose and prove that a pure run stops it
   lint       check the tables against the pinned suite
   baseline   record what the oracle passes (coordinator only)
@@ -75,7 +77,7 @@ pub struct Tables {
 }
 
 impl Tables {
-    fn load(layout: &Layout, profile: Profile) -> Result<Self, String> {
+    pub(crate) fn load(layout: &Layout, profile: Profile) -> Result<Self, String> {
         let mut tables = Self {
             suites: tables::load_suites(&layout.suites())?,
             commands: tables::load_commands(&layout.commands())?,
@@ -151,6 +153,8 @@ fn main() -> ExitCode {
             "brief" => plan::brief(&layout, &tables, &args),
             "scope" => plan::scope(&layout, &tables, &args),
             "status" => plan::status(&layout, &tables),
+            "matrix" => plan::matrix(&layout, &tables),
+            "pure-matrix" => grade::pure_matrix(&layout, &tables, &args),
             "lint" => plan::lint(&layout, &tables),
             "run" => grade::run(&layout, &tables, &args),
             "unit" => grade::unit(&layout, &tables, &mut args),
@@ -239,11 +243,11 @@ pub fn implemented(layout: &Layout, profile: Profile) -> Result<Vec<String>, Str
     let git = layout.subject_bin(profile).join("git");
     layout::require(&git, if profile == Profile::Next { "make prefix-next" } else { "make prefix" })?;
     let output = Command::new(&git)
-        .arg("--list-cmds=builtins")
+        .arg("--list-cmds=implemented")
         .output()
         .map_err(|e| format!("{}: {e}", git.display()))?;
     if !output.status.success() {
-        return Err(format!("{} --list-cmds=builtins failed", git.display()));
+        return Err(format!("{} --list-cmds=implemented failed", git.display()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_owned).collect())
 }

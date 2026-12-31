@@ -161,26 +161,28 @@ fn hostile_content_is_refused() {
     let hash = HashKind::Sha1;
     let id = id(hash);
     let failure = |builder: Builder| parse(&builder.build(), hash).unwrap_err();
+    let order = |builder: Builder| parse(&builder.build(), hash).unwrap().verify_order().unwrap_err();
     let new = |version| Builder::new(version, hash);
     let file = Mode::FILE;
     assert_eq!(failure(new(5)), Error::fatal("index file corrupt"));
     assert_eq!(
-        failure(new(2).add("b", 0, file, id).add("a", 0, file, id)),
+        order(new(2).add("b", 0, file, id).add("a", 0, file, id)),
         Error::fatal("unordered stage entries in index")
     );
     assert_eq!(
-        failure(new(2).add("a", 0, file, id).add("a", 1, file, id)),
+        order(new(2).add("a", 0, file, id).add("a", 1, file, id)),
         Error::fatal("multiple stage entries for merged file 'a'")
     );
     assert_eq!(
-        failure(new(2).add("a", 2, file, id).add("a", 1, file, id)),
+        order(new(2).add("a", 2, file, id).add("a", 1, file, id)),
         Error::fatal("unordered stage entries for 'a'")
     );
+    parse(&new(2).add("a", 0, file, id).add("a", 1, file, id).build(), hash).unwrap();
     let with = |extensions: &[u8]| Builder { extensions: extensions.to_vec(), ..new(2) };
     assert_eq!(failure(with(b"zzzz\0\0\0\0")), Error::fatal("index file corrupt"));
     assert_eq!(failure(with(b"TREE\xff\xff\xff\xff")), Error::fatal("index file corrupt"));
     let link = [&b"link\0\0\0\x14"[..], &[1; 20]].concat();
-    assert!(matches!(failure(with(&link)), Error::Unsupported(_)));
+    assert!(matches!(failure(with(&link)), Error::Fatal(_)));
 
     let mut unknown = new(3).add("a", 0, file, id);
     unknown.entries[0].3 = 1;
@@ -430,14 +432,39 @@ fn paths_that_could_reach_the_git_directory_are_refused() {
 }
 
 #[test]
-fn settings_for_parts_that_are_missing_are_refused_and_the_others_are_honored() {
-    let refused = ["[core]\nsplitIndex=true"];
-    for text in refused {
-        let mut fixture = Fixture::new("index-refused", HashKind::Sha1);
-        fixture.configure(text);
-        assert!(matches!(policy(&fixture), Err(Error::Unsupported(_))), "{text}");
+fn max_path_length_is_an_unsigned_long_up_to_int_max() {
+    let mut fixture = Fixture::new("index-max-path-length", HashKind::Sha1);
+    let path = fixture.repository.common_dir.join("config");
+    fixture.configure("[index]\nmaxPathLen=10");
+    assert_eq!(Settings::from_config(&fixture.repository.config).unwrap().max_path_length, 10);
+    fixture.configure("[index]\nmaxPathLen=2147483647");
+    assert_eq!(Settings::from_config(&fixture.repository.config).unwrap().max_path_length, 2147483647);
+    fixture.configure("[index]\nmaxPathLen=-1");
+    let expected = format!(
+        "bad numeric config value '-1' for 'index.maxpathlen' in file {}: invalid unit",
+        path.display()
+    );
+    match Settings::from_config(&fixture.repository.config).unwrap_err() {
+        Error::Fatal(message) => assert_eq!(String::from_utf8(message).unwrap(), expected),
+        other => panic!("unexpected {other:?}"),
     }
+    fixture.configure("[index]\nmaxPathLen=2147483648");
+    let expected = format!(
+        "value for 'index.maxpathlen' exceeds maximum of 2147483647\nfatal: bad config variable 'index.maxpathlen' in file '{}' at line 2",
+        path.display()
+    );
+    match Settings::from_config(&fixture.repository.config).unwrap_err() {
+        Error::Failed { message, status } => {
+            assert_eq!((String::from_utf8(message).unwrap(), status), (expected, 128));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn settings_for_parts_that_are_missing_are_refused_and_the_others_are_honored() {
     let accepted = [
+        "[core]\nsplitIndex=true",
         "[core]\nuntrackedCache=true",
         "[core]\nfsmonitor=true",
         "[core]\nfsmonitor=/a/hook",
@@ -490,15 +517,198 @@ fn extensions_are_dropped_kept_or_refused_before_a_change() {
     assert_eq!(added, Ok(true));
     assert_eq!(untracked.remove(b"a"), Ok(()));
     let link = [&b"link\0\0\0\x14"[..], &[0; 20]].concat();
-    assert!(matches!(keeping.prepare(&mut with(&link)), Err(Error::Unsupported(_))));
+    let mut linked = with(&link);
+    assert_eq!(keeping.prepare(&mut linked), Ok(()));
+    assert!(linked.is_split());
     assert_eq!(keeping.prepare(&mut with(b"sdir\0\0\0\0")), Ok(()));
 
     fixture.configure("[core]\nsplitIndex=false\nuntrackedCache=false");
     let dropping = policy(&fixture).unwrap();
-    for (mut index, signature) in [(with(&link), SPLIT_INDEX), (untracked, UNTRACKED_CACHE)] {
-        assert_eq!(dropping.prepare(&mut index), Ok(()));
-        assert_eq!((index.extension(signature), index.is_changed()), (None, true));
+    let mut split_linked = with(&link);
+    assert_eq!(dropping.prepare(&mut split_linked), Ok(()));
+    assert!(!split_linked.is_split());
+    assert_eq!((split_linked.extension(SPLIT_INDEX), split_linked.is_changed()), (None, true));
+    let mut untracked = untracked;
+    assert_eq!(dropping.prepare(&mut untracked), Ok(()));
+    assert_eq!((untracked.extension(UNTRACKED_CACHE), untracked.is_changed()), (None, true));
+}
+
+#[test]
+fn split_index_writes_a_shared_base_and_round_trips() {
+    for hash in HASHES {
+        let mut fixture = Fixture::new("index-split", hash);
+        fixture.configure("[core]\nsplitIndex=true\n[splitIndex]\nmaxPercentChange=100\n");
+        let path = fixture.repository.git_dir.join("index");
+        let base = {
+            let odb = fixture.odb();
+            let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+            let split_policy = policy(&fixture).unwrap();
+            let mut index = Index::empty(hash);
+            for name in ["a", "b"] {
+                fs::write(fixture.root().join(name), name).unwrap();
+                add_file(&mut index, &worktree, name);
+            }
+            split_policy.prepare(&mut index).unwrap();
+            assert!(index.is_split());
+            let write = |index: &mut Index, policy: &WritePolicy<'_>| {
+                let lock = Lock::acquire(&path, policy.lock_options()).unwrap();
+                index.write(lock, policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+            };
+            write(&mut index, &split_policy);
+            let base = index.split_base_oid().unwrap().to_string();
+            assert!(fixture.repository.git_dir.join(format!("sharedindex.{base}")).exists());
+            let read = Index::read(&path, hash, odb.notices()).unwrap();
+            assert!(read.is_split());
+            assert_eq!(read.split_base_oid().map(ToString::to_string), Some(base.clone()));
+            assert_eq!(paths(&read), ["a:0", "b:0"]);
+
+            let mut modified = read;
+            fs::write(fixture.root().join("a"), "changed").unwrap();
+            let meta = worktree.lstat(b"a").unwrap();
+            let oid = worktree.hash_file(&modified, b"a", &meta, Storage::Write).unwrap();
+            let old = modified.find(b"a", Stage::Merged).unwrap().unwrap();
+            let updated = worktree.entry(b"a", worktree.mode(Some(old), &meta), oid, &meta);
+            assert_eq!(modified.add(updated, REPLACE, worktree.settings()), Ok(true));
+            fs::write(fixture.root().join("c"), "c").unwrap();
+            add_file(&mut modified, &worktree, "c");
+            write(&mut modified, &split_policy);
+            let read = Index::read(&path, hash, odb.notices()).unwrap();
+            assert_eq!(paths(&read), ["a:0", "b:0", "c:0"]);
+            assert_eq!(read.find(b"a", Stage::Merged).unwrap().unwrap().oid, oid);
+            base
+        };
+
+        fixture.configure("[core]\nsplitIndex=false\n");
+        {
+            let odb = fixture.odb();
+            let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+            let folded_policy = policy(&fixture).unwrap();
+            let mut folded = Index::read(&path, hash, odb.notices()).unwrap();
+            assert_eq!(folded.split_base_oid().map(ToString::to_string), Some(base));
+            folded_policy.prepare(&mut folded).unwrap();
+            assert!(!folded.is_split());
+            let lock = Lock::acquire(&path, folded_policy.lock_options()).unwrap();
+            folded.write(lock, &folded_policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+            let folded = Index::read(&path, hash, odb.notices()).unwrap();
+            assert!(!folded.is_split());
+            assert_eq!(paths(&folded), ["a:0", "b:0", "c:0"]);
+        }
     }
+}
+
+#[test]
+fn split_index_keeps_replacements_equal_to_the_shared_base() {
+    for hash in HASHES {
+        let mut fixture = Fixture::new("index-split-keep-replacement", hash);
+        fixture.configure("[core]\nsplitIndex=true\n[splitIndex]\nmaxPercentChange=100\n");
+        let path = fixture.repository.git_dir.join("index");
+        let odb = fixture.odb();
+        let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+        let split_policy = policy(&fixture).unwrap();
+        let mut index = Index::empty(hash);
+        for name in ["a", "b"] {
+            fs::write(fixture.root().join(name), name).unwrap();
+            add_file(&mut index, &worktree, name);
+        }
+        split_policy.prepare(&mut index).unwrap();
+        let write = |index: &mut Index| {
+            let lock = Lock::acquire(&path, split_policy.lock_options()).unwrap();
+            index.write(lock, &split_policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+        };
+        write(&mut index);
+        let mut read = Index::read(&path, hash, odb.notices()).unwrap();
+        let same = read.entries()[0].clone();
+        assert_eq!(read.add(same, REPLACE, worktree.settings()), Ok(true));
+        write(&mut read);
+        let with_replacement = fs::read(&path).unwrap();
+        let mut reread = Index::read(&path, hash, odb.notices()).unwrap();
+        let _ = reread.refresh(&worktree, RefreshOptions::default()).unwrap();
+        write(&mut reread);
+        assert_eq!(fs::read(&path).unwrap(), with_replacement);
+    }
+}
+
+#[test]
+fn split_index_finds_its_shared_file_in_the_git_dir_or_beside_the_index() {
+    for hash in HASHES {
+        let mut fixture = Fixture::new("index-split-locate", hash);
+        fixture.configure("[core]\nsplitIndex=true\n[splitIndex]\nmaxPercentChange=100\n");
+        let git_index = fixture.repository.git_dir.join("index");
+        let odb = fixture.odb();
+        let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+        let split_policy = policy(&fixture).unwrap();
+        let mut index = Index::empty(hash);
+        fs::write(fixture.root().join("a"), "a").unwrap();
+        add_file(&mut index, &worktree, "a");
+        split_policy.prepare(&mut index).unwrap();
+        let lock = Lock::acquire(&git_index, split_policy.lock_options()).unwrap();
+        index.write(lock, &split_policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+        let base = index.split_base_oid().unwrap().to_string();
+        let shared = fixture.repository.git_dir.join(format!("sharedindex.{base}"));
+        let elsewhere = fixture.root().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let moved_index = elsewhere.join("index");
+        fs::copy(&git_index, &moved_index).unwrap();
+        let read = Index::read_located(&moved_index, Some(&fixture.repository.git_dir), hash, odb.notices()).unwrap();
+        assert_eq!(paths(&read), ["a:0"]);
+        fs::rename(&shared, elsewhere.join(format!("sharedindex.{base}"))).unwrap();
+        let read = Index::read_located(&moved_index, Some(&fixture.repository.git_dir), hash, odb.notices()).unwrap();
+        assert_eq!(paths(&read), ["a:0"]);
+    }
+}
+
+#[test]
+fn split_index_cleanup_removes_expired_shared_files() {
+    for hash in HASHES {
+        let mut fixture = Fixture::new("index-split-clean", hash);
+        fixture.configure("[core]\nsplitIndex=true\n[splitIndex]\nmaxPercentChange=0\n");
+        let path = fixture.repository.git_dir.join("index");
+        let odb = fixture.odb();
+        let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+        let mut index = Index::empty(hash);
+        fs::write(fixture.root().join("a"), "a").unwrap();
+        add_file(&mut index, &worktree, "a");
+        let write = |index: &mut Index| {
+            let split_policy = policy(&fixture).unwrap();
+            split_policy.prepare(index).unwrap();
+            let lock = Lock::acquire(&path, split_policy.lock_options()).unwrap();
+            index.write(lock, &split_policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+        };
+        write(&mut index);
+        let base = index.split_base_oid().unwrap().to_string();
+        let shared = fixture.repository.git_dir.join(format!("sharedindex.{base}"));
+        assert!(shared.exists());
+        let stale = fixture.repository.git_dir.join(format!("sharedindex.{}", "0".repeat(hash.hex_len())));
+        fs::write(&stale, "stale").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        fs::write(fixture.root().join("b"), "b").unwrap();
+        add_file(&mut index, &worktree, "b");
+        write(&mut index);
+        assert!(!stale.exists());
+        assert!(shared.exists());
+        assert_eq!(paths(&index), ["a:0", "b:0"]);
+    }
+}
+
+#[test]
+fn a_null_object_id_in_the_split_base_drops_the_cache_tree() {
+    let hash = HashKind::Sha1;
+    let mut fixture = Fixture::new("index-split-null-base", hash);
+    fixture.configure("[core]\nsplitIndex=true\n[splitIndex]\nmaxPercentChange=0\n");
+    fixture.environment.set("GIT_ALLOW_NULL_SHA1", "1");
+    let odb = fixture.odb();
+    let worktree = Worktree::open(&fixture.repository, &fixture.environment, &odb).unwrap();
+    let builder = Builder { extensions: b"TREE\0\0\0\x02hi".to_vec(), ..Builder::new(2, hash) };
+    let mut index = parse(&builder.add("a", 0, Mode::FILE, Oid::null(hash)).build(), hash).unwrap();
+    let split_policy = policy(&fixture).unwrap();
+    split_policy.prepare(&mut index).unwrap();
+    let path = fixture.repository.git_dir.join("index");
+    let lock = Lock::acquire(&path, split_policy.lock_options()).unwrap();
+    index.write(lock, &split_policy, &worktree, odb.notices(), || panic!("not written")).unwrap();
+    let read = Index::read(&path, hash, odb.notices()).unwrap();
+    assert!(read.is_split());
+    assert_eq!(read.extension(CACHE_TREE), None);
 }
 
 #[test]
@@ -566,6 +776,17 @@ fn an_fsmonitor_extension_marks_entries_valid_and_is_rewritten_on_change() {
     let (token, dirty) = parse_fsmonitor_extension(stored).unwrap();
     assert_eq!(token, b"tok");
     assert_eq!(dirty, vec![1]);
+    let dirty_positions = |index: &Index| {
+        parse_fsmonitor_extension(index.extension(FSMONITOR).unwrap()).unwrap().1
+    };
+    assert!(index.set_flag(b"dirty", Flag::FsmonitorValid, true));
+    assert!(dirty_positions(&index).is_empty());
+    assert!(index.set_flag(b"dirty", Flag::AssumeValid, true));
+    assert_eq!(dirty_positions(&index), vec![1]);
+    assert!(index.set_flag(b"dirty", Flag::FsmonitorValid, true));
+    assert!(dirty_positions(&index).is_empty());
+    assert!(index.set_flag(b"dirty", Flag::FsmonitorValid, false));
+    assert_eq!(dirty_positions(&index), vec![1]);
 }
 
 #[test]

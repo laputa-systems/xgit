@@ -12,6 +12,7 @@ use h12tiny_client_sync::http::{
 };
 use h12tiny_client_sync::{
     Client as H12Client, Error as H12Error, ErrorKind as H12ErrorKind, Proxy as H12Proxy, Resolver,
+    ResponseHead,
 };
 use h12tiny_tls_system::SystemClientConfigBuilder;
 use rustls::SupportedProtocolVersion;
@@ -30,6 +31,8 @@ use crate::{Error, Result};
 
 const TLS12_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
 const TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+const MAX_AUTH_RETRIES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -82,6 +85,7 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub body: Vec<u8>,
+    pub rate_limit_exhausted: bool,
 }
 
 impl Response {
@@ -129,6 +133,9 @@ pub struct Client {
     pub cookie_save: bool,
     pub cookie_path: Option<std::path::PathBuf>,
     pub redirected: bool,
+    negotiate_allowed: bool,
+    empty_auth_try_negotiate: bool,
+    empty_auth_negotiate_attempted: bool,
     tls: Option<rustls::ClientConfig>,
 }
 
@@ -166,6 +173,9 @@ impl Client {
             cookie_save: false,
             cookie_path: None,
             redirected: false,
+            negotiate_allowed: true,
+            empty_auth_try_negotiate: false,
+            empty_auth_negotiate_attempted: false,
             tls: None,
         };
         client.user_agent = client
@@ -813,6 +823,7 @@ impl Client {
                         status: proxy_response.status.as_u16(),
                         headers,
                         body: Vec::new(),
+                        rate_limit_exhausted: false,
                     });
                 }
                 return Err(map_h12_error(error, url));
@@ -822,27 +833,33 @@ impl Client {
         let status = status_code.as_u16();
         let version = response.version();
         let headers = header_map_to_vec(response.headers());
-        let mut raw_block = Vec::new();
-        raw_block.extend_from_slice(match version {
-            Version::HTTP_10 => b"HTTP/1.0".as_slice(),
-            _ => b"HTTP/1.1".as_slice(),
-        });
-        raw_block.push(b' ');
-        raw_block.extend_from_slice(status.to_string().as_bytes());
-        if let Some(reason) = status_code.canonical_reason() {
-            raw_block.push(b' ');
-            raw_block.extend_from_slice(reason.as_bytes());
-        }
-        raw_block.extend_from_slice(b"\r\n");
-        for (name, value) in &headers {
-            raw_block.extend_from_slice(name);
-            raw_block.extend_from_slice(b": ");
-            raw_block.extend_from_slice(value);
-            raw_block.extend_from_slice(b"\r\n");
-        }
-        raw_block.extend_from_slice(b"\r\n");
-        self.trace.recv_headers(&raw_block);
-        self.cookies.add_from_response(url, &raw_block);
+        let mut synthesized_head = Vec::new();
+        let raw_block = match ResponseHead::from_response(&response) {
+            Some(head) => head.as_bytes(),
+            None => {
+                synthesized_head.extend_from_slice(match version {
+                    Version::HTTP_10 => b"HTTP/1.0".as_slice(),
+                    _ => b"HTTP/1.1".as_slice(),
+                });
+                synthesized_head.push(b' ');
+                synthesized_head.extend_from_slice(status.to_string().as_bytes());
+                if let Some(reason) = status_code.canonical_reason() {
+                    synthesized_head.push(b' ');
+                    synthesized_head.extend_from_slice(reason.as_bytes());
+                }
+                synthesized_head.extend_from_slice(b"\r\n");
+                for (name, value) in &headers {
+                    synthesized_head.extend_from_slice(name);
+                    synthesized_head.extend_from_slice(b": ");
+                    synthesized_head.extend_from_slice(value);
+                    synthesized_head.extend_from_slice(b"\r\n");
+                }
+                synthesized_head.extend_from_slice(b"\r\n");
+                synthesized_head.as_slice()
+            }
+        };
+        self.trace.recv_headers(raw_block);
+        self.cookies.add_from_response(url, raw_block);
         let mut body_reader = response.into_body();
         if let Some(timeout) = timeout {
             body_reader
@@ -860,7 +877,7 @@ impl Client {
                 self.trace.recv_data(&buffer[..count]);
                 sink(&buffer[..count])?;
             }
-            Ok(Response { status, headers, body: Vec::new() })
+            Ok(Response { status, headers, body: Vec::new(), rate_limit_exhausted: false })
         } else {
             let mut collected = Vec::new();
             loop {
@@ -871,8 +888,17 @@ impl Client {
                 self.trace.recv_data(&buffer[..count]);
                 collected.extend_from_slice(&buffer[..count]);
             }
-            Ok(Response { status, headers, body: collected })
+            Ok(Response { status, headers, body: collected, rate_limit_exhausted: false })
         }
+    }
+
+    fn always_auth_proactively(&self) -> bool {
+        matches!(self.settings.proactive_auth, ProactiveAuth::Auto | ProactiveAuth::Basic)
+    }
+
+    fn has_credentials(&self) -> bool {
+        (self.auth.username.is_some() && self.auth.password.is_some())
+            || (self.auth.authtype.is_some() && self.auth.credential.is_some())
     }
 
     fn proactive_fill(&mut self) -> Result<()> {
@@ -919,13 +945,13 @@ impl Client {
         Ok(())
     }
 
-    fn retry_wait(&mut self, status: u16, retry_after: Option<i64>, attempt: i64) -> bool {
+    fn retry_wait(&mut self, status: u16, retry_after: Option<i64>, attempt: i64) -> RetryOutcome {
         if self.settings.max_retries <= 0 {
-            return false;
+            return RetryOutcome::Stop;
         }
         if attempt > self.settings.max_retries {
             trace2::data("http", self.repo_id, "http/429-error", b"retries-exhausted");
-            return false;
+            return RetryOutcome::Exhausted;
         }
         let delay = match retry_after {
             Some(value) => {
@@ -937,7 +963,7 @@ impl Client {
                     let _ = std::io::stderr().write_all(line.as_bytes());
                     trace2::data("http", self.repo_id, "http/429-error", b"exceeds-max-retry-time");
                     trace2::data_integer("http", self.repo_id, "http/429-requested-delay", value);
-                    return false;
+                    return RetryOutcome::Stop;
                 }
                 value
             }
@@ -950,7 +976,7 @@ impl Client {
                     );
                     let _ = std::io::stderr().write_all(line.as_bytes());
                     trace2::data("http", self.repo_id, "http/429-error", b"config-exceeds-max-retry-time");
-                    return false;
+                    return RetryOutcome::Stop;
                 }
                 trace2::data("http", self.repo_id, "http/429-retry-source", b"config-default");
                 let mut delay = configured;
@@ -976,7 +1002,7 @@ impl Client {
             trace2::data_integer("http", self.repo_id, "http/retry-sleep-seconds", delay);
             std::thread::sleep(Duration::from_secs(delay.max(0) as u64));
         }
-        true
+        RetryOutcome::Retry
     }
 
     pub fn execute(
@@ -985,7 +1011,8 @@ impl Client {
         sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<Response> {
         self.proactive_fill()?;
-        if req.method == Method::Post && !req.probe && self.is_large_request(req.body.len()) {
+        let large_request = req.method == Method::Post && !req.probe && self.is_large_request(req.body.len());
+        if large_request {
             let headers: Vec<Vec<u8>> = req
                 .headers
                 .iter()
@@ -1013,6 +1040,19 @@ impl Client {
                 return Ok(response);
             }
         }
+        let gzip_body = if req.method == Method::Post
+            && !req.probe
+            && req
+                .service
+                .as_deref()
+                .is_some_and(|service| service == b"git-upload-pack" || service == b"git-upload-archive")
+            && req.body.len() > 1024
+            && !large_request
+        {
+            Some(gzip_request_body(req.body)?)
+        } else {
+            None
+        };
         let mut url = req.url.clone();
         let mut redirects = 0usize;
         let mut auth_retries = 0usize;
@@ -1021,7 +1061,7 @@ impl Client {
         loop {
             let auth_header = if strip_sensitive { None } else { self.auth_header() };
             let proxy_header = self.proxy_auth_header();
-            let headers: Vec<Vec<u8>> = if strip_sensitive {
+            let mut headers: Vec<Vec<u8>> = if strip_sensitive {
                 req.headers
                     .iter()
                     .filter(|line| {
@@ -1033,12 +1073,16 @@ impl Client {
             } else {
                 req.headers.clone()
             };
-            let chunked = req.method == Method::Post && !req.probe && self.is_large_request(req.body.len());
+            if gzip_body.is_some() {
+                headers.push(b"Content-Encoding: gzip".to_vec());
+            }
+            let body = gzip_body.as_deref().unwrap_or(req.body);
+            let chunked = large_request;
             let response = self.send_raw(
                 req.method,
                 &url,
                 &headers,
-                req.body,
+                body,
                 auth_header.as_deref(),
                 proxy_header.as_deref(),
                 chunked,
@@ -1048,11 +1092,13 @@ impl Client {
             )?;
             let status = response.status;
             if status == 401 {
-                for value in response.header_values(b"www-authenticate") {
-                    self.auth.wwwauth_headers.push(value.to_vec());
-                }
-                if auth_header.is_some() {
-                    if self.auth.multistage && auth_retries < 4 {
+                self.auth.wwwauth_headers = response
+                    .header_values(b"www-authenticate")
+                    .into_iter()
+                    .map(|value| value.to_vec())
+                    .collect();
+                if self.has_credentials() {
+                    if self.auth.multistage && auth_retries < MAX_AUTH_RETRIES {
                         self.auth.clear_secrets();
                         let notices = std::mem::take(&mut self.notices);
                         let result = credential::fill(
@@ -1073,22 +1119,49 @@ impl Client {
                     let _ = notices.write_to(&mut std::io::stderr().lock());
                     self.notices = notices;
                     result?;
+                    if self.always_auth_proactively() {
+                        self.settings.proactive_auth = ProactiveAuth::None;
+                    }
                     return Ok(response);
                 }
-                if strip_sensitive || auth_retries >= 4 {
+                if strip_sensitive || auth_retries >= MAX_AUTH_RETRIES {
                     return Ok(response);
                 }
-                let notices = std::mem::take(&mut self.notices);
-                let result = credential::fill(
-                    &mut self.auth,
-                    &self.environment,
-                    &self.config,
-                    &notices,
-                    req.all_capabilities,
-                );
-                let _ = notices.write_to(&mut std::io::stderr().lock());
-                self.notices = notices;
-                result?;
+                let negotiate_offered = offers_negotiate(&self.auth.wwwauth_headers);
+                if self.settings.empty_auth.is_none()
+                    && !self.empty_auth_try_negotiate
+                    && negotiate_offered
+                {
+                    self.empty_auth_try_negotiate = true;
+                } else if self.empty_auth_try_negotiate
+                    && !self.empty_auth_negotiate_attempted
+                    && self.negotiate_allowed
+                {
+                    // No GSSAPI ticket exists for the Negotiate attempt, so it carries no
+                    // authorization; retry once to reflect that failed attempt.
+                    self.empty_auth_negotiate_attempted = true;
+                    auth_retries += 1;
+                    continue;
+                } else {
+                    self.negotiate_allowed = false;
+                }
+                let waiting_for_negotiate = self.empty_auth_try_negotiate
+                    && self.auth.password.is_none()
+                    && self.auth.credential.is_none()
+                    && self.negotiate_allowed;
+                if !waiting_for_negotiate {
+                    let notices = std::mem::take(&mut self.notices);
+                    let result = credential::fill(
+                        &mut self.auth,
+                        &self.environment,
+                        &self.config,
+                        &notices,
+                        req.all_capabilities,
+                    );
+                    let _ = notices.write_to(&mut std::io::stderr().lock());
+                    self.notices = notices;
+                    result?;
+                }
                 auth_retries += 1;
                 continue;
             }
@@ -1138,9 +1211,17 @@ impl Client {
             if is_retryable_status(&self.settings, status) {
                 let retry_after = parse_retry_after(&response);
                 trace2::data_integer("http", self.repo_id, "http/429-retry-after", retry_after.unwrap_or(-1));
-                rate_attempts += 1;
-                if self.retry_wait(status, retry_after, rate_attempts) {
-                    continue;
+                if request_can_retry(req) {
+                    rate_attempts += 1;
+                    match self.retry_wait(status, retry_after, rate_attempts) {
+                        RetryOutcome::Retry => continue,
+                        RetryOutcome::Exhausted => {
+                            let mut response = response;
+                            response.rate_limit_exhausted = status == 429;
+                            return Ok(response);
+                        }
+                        RetryOutcome::Stop => {}
+                    }
                 }
                 return Ok(response);
             }
@@ -1156,6 +1237,15 @@ impl Client {
             return Ok(response);
         }
     }
+}
+
+fn offers_negotiate(challenges: &[Vec<u8>]) -> bool {
+    challenges.iter().any(|challenge| {
+        challenge
+            .split(|&byte| byte == b' ' || byte == b'\t')
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"negotiate"))
+    })
 }
 
 fn redirect_scheme(base: &HttpUrl, location: &[u8]) -> Vec<u8> {
@@ -1180,6 +1270,34 @@ fn base64(data: &[u8]) -> Vec<u8> {
         out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3f) as usize] } else { b'=' });
     }
     out
+}
+
+enum RetryOutcome {
+    Retry,
+    Exhausted,
+    Stop,
+}
+
+fn request_can_retry(req: &Request<'_>) -> bool {
+    match req.service.as_deref() {
+        Some(service) => service == b"git-upload-pack" || service == b"git-upload-archive",
+        None => true,
+    }
+}
+
+fn gzip_request_body(body: &[u8]) -> Result<Vec<u8>> {
+    let config = zlib_rs::DeflateConfig {
+        level: 9,
+        window_bits: 15 + 16,
+        ..zlib_rs::DeflateConfig::default()
+    };
+    // The wrapper adds 18 bytes instead of zlib's 6.
+    let mut out = vec![0u8; zlib_rs::compress_bound(body.len()) + 12];
+    let (compressed, status) = zlib_rs::compress_slice(&mut out, body, config);
+    if status != zlib_rs::ReturnCode::Ok {
+        return Err(Error::fatal("cannot deflate request; zlib deflate error"));
+    }
+    Ok(compressed.to_vec())
 }
 
 pub(crate) fn is_retryable_status(settings: &Settings, status: u16) -> bool {
@@ -1212,6 +1330,7 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIIC/TCCAeWgAwIBAgIJAK5KyqpLc53pMA0GCSqGSIb3DQEBCwUAMBsxGTAXBgNV
@@ -1303,14 +1422,87 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
 -----END PRIVATE KEY-----
 "#;
 
+    const EXPIRED_CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC5DCCAcygAwIBAgIJAK1s+3TALfEUMA0GCSqGSIb3DQEBCwUAMB8xHTAbBgNV
+BAMMFHhnaXQgZXhwaXJlZCB0ZXN0IENBMB4XDTI2MTIzMDE4NDE0NVoXDTM2MTIy
+NzE4NDE0NVowHzEdMBsGA1UEAwwUeGdpdCBleHBpcmVkIHRlc3QgQ0EwggEiMA0G
+CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCtxQu3MjfvVS4QknkBlFOo0ViElQ2x
+Frg7ssPO7k1+XrPLQINhl7sU3hMqJaFgoZD1qEMNMLodI1Hc9w4o4ZOtCDBL6+Sg
++vgLcc6SrZWOybmDIqA/UXC8U/bpLUr7iGTeSC+ADOcxK/+xj4gHtd2ngIohlpdk
+wpfoVjBShHvGNDIg3dJyZt+Cf7IGy40lHzumujds3c+s810UolQYTidSTtBhOH26
+pzYuhjCso4NYoNAsR/U/YcdxGsfA851AEk4bDzFd94nf/CKn17OMb5afGRQHqdx1
+80qoVKjOgFVFIQ3oZWTdxRY5tXFn6+Nkz7jWpbEHqnZcREzMdkGkKALZAgMBAAGj
+IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEB
+CwUAA4IBAQBpBjMq7kyY71QbrtZIPc99t6qeILDTaJRRklZJiBIWd+0iih0ujEna
+BI/bkXQqelrqyfVqlYdoePzd9G0eH2jySwD//TBDFfbOziIRmqEcXVUFzdeGsC0s
+cKgv2YFLFM3rxQXT9LpMwl9/A4spaPQDeKFqVjCs5a1jOIwoO5SiPqnJAi8IEDcv
+j1+sEqE9DbM7rm39fnUnXPnGb/alOp8XupHaqIbcFPzPXAJ8an9SHfMn5RoKb+MN
+mZ4/E/HXBYB9rpCbjJPbQG3vmlqcnwqXxNS5QhFQSgz3du6iv9Uh6y4hkgwPp0KD
+qr3Pkawdzgq2CLKn4e0mjNplbd6WePOs
+-----END CERTIFICATE-----
+"#;
+    const EXPIRED_LEAF_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDADCCAeigAwIBAgICIAAwDQYJKoZIhvcNAQELBQAwHzEdMBsGA1UEAwwUeGdp
+dCBleHBpcmVkIHRlc3QgQ0EwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAw
+WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQC/IjeCOAc+b7NFo6VLlbQmOSIjcNN/ypT+FY/KbIpvb8UxYvxo15KB
+7uAm65WkuSKjApefI/paiO/Dymwl8eCvV6gETaEGmLdSM73SJfbMd8Urykh0W6vL
+alMws2/0g4Cv97YQjAiV6zhB56/1kVjvWH2gbOl59fdoYkX/+I/n4mYaWZwU9nM1
+dVko4uDgdSh3OCNTqVgJ3IjhS+2vrd46GUbIrodKDFdwej2eoda6Z3UMjIk98YJI
+L/I95q6mOEc4d0Q3Gb6vuaV575kJ+xVdH1tZZiv0VKJPBBRTPORXm+Z3MY6ZjzWX
+ihKFOpYBMe5mdt+OpF19zAbw6B3VdNmHAgMBAAGjUTBPMAwGA1UdEwEB/wQCMAAw
+DgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGC
+CWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAp/76aHDdcSZ46MO9
+CxNcGLM3pNg4yCZpREuJxsFdzkZZlAYiON2DQkE+8Xd9kT8haW8pCKbo0cc/DWBW
+mY5GCRY5SAu3i4YQu9ak60oaEGwgKvAVC605fV2EYxzYMEhmoPbn+sDxwGRdM24n
+0388NEdZphuv2vXKVETKWnRoS/aQXyrthJTokAhZyYDkGpS4PAk513viSp/7V/IR
+sfsw3uMgQv8zSGQt+Hn1t9d8DaAETxfJUCxQ26e0wARadzKmIYHnRJ5w4d86NglA
+HRAsHg+KLwCg40AYDxqst1k/lfXiACl3G+xNtow7qM1YxrAszT0QJIPbiNlvhiCX
+7HCSKQ==
+-----END CERTIFICATE-----
+"#;
+    const EXPIRED_LEAF_KEY_PEM: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC/IjeCOAc+b7NF
+o6VLlbQmOSIjcNN/ypT+FY/KbIpvb8UxYvxo15KB7uAm65WkuSKjApefI/paiO/D
+ymwl8eCvV6gETaEGmLdSM73SJfbMd8Urykh0W6vLalMws2/0g4Cv97YQjAiV6zhB
+56/1kVjvWH2gbOl59fdoYkX/+I/n4mYaWZwU9nM1dVko4uDgdSh3OCNTqVgJ3Ijh
+S+2vrd46GUbIrodKDFdwej2eoda6Z3UMjIk98YJIL/I95q6mOEc4d0Q3Gb6vuaV5
+75kJ+xVdH1tZZiv0VKJPBBRTPORXm+Z3MY6ZjzWXihKFOpYBMe5mdt+OpF19zAbw
+6B3VdNmHAgMBAAECggEBAIYtCBizKmqrUYeGrQhVrKTUoOGOV/szBMsl6c5pyfkW
+1rCn05fqFaB/R/4qjd+YU/dpX3VJdXvO+7pPxQISPe/5siprMKqH1NGxHwWCvzGk
+ttbZ52k/3WcsWgArR2G4W0OsurP9Ch3shY7GjeDvSyai0XYoXvLOOAOgUZGzNZrL
+PtbWoEt2fpAWi/SHT1KEWQTTtXxqlqQHOy0zBIjzfd/FJ7ToV7S2R+tu9r3fYU23
+goGBqHDOcZbufUIa+7RUAak0+e62RkGSVER+S+SBEpQAMLtD5o0LzPpzUOTldbcA
+BATMPz7yZ0EfbBTjtfUWexLm2hiZKVPY4F5gvLlzeBkCgYEA4B/liJSTve4a0OBY
+7R1VZzp0bNxUTehkFfoQqBIj63YLPK46i0QPTPhooQX+QixM5K2tNeAcoRPmYtts
+qaOSCs4gtBX3c95/BkiYmGRhzZsdP1xMCgY9GVwHszFswQl3z0anRfDgxDbg/BT5
+oNRxWmGB+8Iq3tILHRwdUA8xPeUCgYEA2lEpEVYi8LbOsDfqp/4943Oi4wT0xSPn
+IOvFXrX7pWRNkLMVXrwqf4/I6BsM6x0oweYiv9o8HmvekTv7IXb9pv6Arc+/kcIh
+LUepNVkfSso+qvlJds8rNHJ95M/NqfdMoep9I/o9h5C7nxYphBA7f/O9qGykwKzo
+6ho6uZjV4vsCgYEArvRXQpnxBseTCVDIOji2zUFVVxFbggGR95HgZMLcZVcdiH3d
+V4+Gfig/zMsX4uIgGDb3SmIrFxaotqzhEz+LpoGoB8xKAZpDAE21SOi7bDvUxfwv
+o3ehRGWR4TEI21ufuh9GPpO9cY4BbOaWwxRzdAE/7Z5xxsSiRlQHEdL6Nn0CgYBm
+dTKF3Vv2hoTH9OYew1X+OhXW30uUfb4KGDx/r36TZ1hzsWg1FrAHP861B4TvjrbD
+ESN70IroaA2DMZgxY2u1hLmVWOt6F5aEbp492D60VehFS0ssBBwtuBHXYaMOwm3n
+i2oBiX548fbruXXwccHK0fRPZ/WGK2AABiFLWyv+IwKBgD3zsaL0yl++fj7pEEkq
+u6vC7WmDjKAj5KnWQHCCQT+gEFstUPP02x+T7yvhTFi8HA4e32IARXv43eK1IQD5
+qV+mXR32h4W+MtTd0NZoVBv2qZtCfn07NphVTDcdhbzHpoRHKfqWzAqD0YVLbqiI
+YfnXPkXrW9ZSC/taVi4O2qRe
+-----END PRIVATE KEY-----
+"#;
+
     const LEAF_PIN: &str = "sha256//CPzBlElXBvQdwNw/rkIjuwvJGEmJqFtQ3GmULF629tk=";
     const WRONG_PIN: &str = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("xgit-http-{}-{name}", std::process::id()));
+            let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("xgit-http-{}-{name}-{id}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -1594,6 +1786,178 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
     }
 
     #[test]
+    fn expired_and_wrong_host_certificates_fail_validation() {
+        let ok_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tls_server(listener, EXPIRED_LEAF_PEM, EXPIRED_LEAF_KEY_PEM, ok_response);
+        let dir = TempDir::new("expired");
+        let ca = dir.write("expired-ca.pem", EXPIRED_CA_PEM.as_bytes());
+        let url = format!("https://localhost:{port}/repo.git");
+        let mut env = environment();
+        env.push_config(b"http.sslCAInfo", Some(ca.to_str().unwrap().as_bytes()));
+        env.push_config(
+            b"http.curloptResolve",
+            Some(format!("localhost:{port}:127.0.0.1").as_bytes()),
+        );
+        let mut client = client_for(&env, &url).unwrap();
+        let mut sink = |_: &[u8]| Ok(());
+        let error = client.execute(&request(&url), &mut sink).unwrap_err();
+        let message = match error {
+            Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(message.contains("unable to access 'https://localhost:"), "{message}");
+        assert!(message.contains("TLS"), "{message}");
+        drop(server.join());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tls_server(listener, LEAF_PEM, LEAF_KEY_PEM, ok_response);
+        let dir = TempDir::new("wrong-host");
+        let ca = dir.write("ca.pem", CA_PEM.as_bytes());
+        let url = format!("https://wrong.example:{port}/repo.git");
+        let mut env = environment();
+        env.push_config(b"http.sslCAInfo", Some(ca.to_str().unwrap().as_bytes()));
+        env.push_config(
+            b"http.curloptResolve",
+            Some(format!("wrong.example:{port}:127.0.0.1").as_bytes()),
+        );
+        let mut client = client_for(&env, &url).unwrap();
+        let error = client.execute(&request(&url), &mut sink).unwrap_err();
+        let message = match error {
+            Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(message.contains("unable to access 'https://wrong.example:"), "{message}");
+        assert!(message.contains("TLS"), "{message}");
+        drop(server.join());
+    }
+
+    #[test]
+    fn matching_pin_passes_with_certificate_verification_enabled() {
+        let ok_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice();
+        let dir = TempDir::new("pin-verify");
+        let ca = dir.write("ca.pem", CA_PEM.as_bytes());
+
+        for (pin, expected) in [(LEAF_PIN.as_bytes(), true), (WRONG_PIN.as_bytes(), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tls_server(listener, LEAF_PEM, LEAF_KEY_PEM, ok_response);
+            let url = format!("https://localhost:{port}/repo.git");
+            let mut env = environment();
+            env.push_config(b"http.sslCAInfo", Some(ca.to_str().unwrap().as_bytes()));
+            env.push_config(
+                b"http.curloptResolve",
+                Some(format!("localhost:{port}:127.0.0.1").as_bytes()),
+            );
+            env.push_config(b"http.pinnedPubKey", Some(pin));
+            let mut client = client_for(&env, &url).unwrap();
+            let mut sink = |_: &[u8]| Ok(());
+            let result = client.execute(&request(&url), &mut sink);
+            if expected {
+                assert_eq!(result.unwrap().status, 200);
+            } else {
+                let message = match result.unwrap_err() {
+                    Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+                    other => panic!("unexpected error: {other:?}"),
+                };
+                assert!(message.contains("pinned public key"), "{message}");
+            }
+            drop(server.join());
+        }
+    }
+
+    #[test]
+    fn basic_challenge_fills_credentials_and_retries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("credential");
+        let helper = dir.write(
+            "helper.sh",
+            b"#!/bin/sh\nif test \"$1\" = get\nthen\n\techo username=alice\n\techo password=secret\nfi\n",
+        );
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve_http(
+            listener,
+            vec![
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"example.com\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/repo.git");
+        let mut env = environment();
+        env.push_config(b"credential.helper", Some(helper.to_str().unwrap().as_bytes()));
+        let mut client = client_for(&env, &url).unwrap();
+        let mut body = Vec::new();
+        let mut sink = |chunk: &[u8]| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        };
+        let response = client.execute(&request(&url), &mut sink).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(body, b"ok");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = String::from_utf8_lossy(&requests[0]).to_ascii_lowercase();
+        let second = String::from_utf8_lossy(&requests[1]).to_ascii_lowercase();
+        assert!(!first.contains("authorization:"), "{first}");
+        assert!(second.contains("authorization: basic"), "{second}");
+        assert_eq!(client.auth.username.as_deref(), Some(&b"alice"[..]));
+        assert_eq!(client.auth.password.as_deref(), Some(&b"secret"[..]));
+    }
+
+    #[test]
+    fn only_rpc_upload_services_are_retried() {
+        let mut req = request("http://127.0.0.1/repo.git");
+        assert!(request_can_retry(&req));
+        req.service = Some(b"git-upload-pack".to_vec());
+        assert!(request_can_retry(&req));
+        req.service = Some(b"git-upload-archive".to_vec());
+        assert!(request_can_retry(&req));
+        req.service = Some(b"git-receive-pack".to_vec());
+        assert!(!request_can_retry(&req));
+    }
+
+    #[test]
+    fn gzip_request_body_round_trips() {
+        let input: Vec<u8> = b"want 1234567890abcdef refs/heads/main\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(4096)
+            .collect();
+        let compressed = gzip_request_body(&input).unwrap();
+        assert!(compressed.len() < input.len());
+        let mut inflate = zlib_rs::Inflate::new(true, 31);
+        let mut out = vec![0u8; input.len() + 1];
+        let status = inflate
+            .decompress(&compressed, &mut out, zlib_rs::InflateFlush::NoFlush)
+            .unwrap();
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        assert_eq!(inflate.total_in(), compressed.len() as u64);
+        assert_eq!(&out[..inflate.total_out() as usize], input.as_slice());
+    }
+
+    #[test]
+    fn negotiate_challenge_scheme_is_recognized_case_insensitively() {
+        assert!(offers_negotiate(&[
+            b"Basic realm=\"example.com\"".to_vec(),
+            b"NeGoTiAtE".to_vec(),
+        ]));
+        assert!(!offers_negotiate(&[
+            b"Basic realm=\"example.com\"".to_vec(),
+            b"Bearer authorize_uri=\"id.example.com\"".to_vec(),
+        ]));
+    }
+
+    #[test]
     fn redirect_policy_respects_follow_and_strips_authorization_across_hosts() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1720,5 +2084,21 @@ XwT5IM7EAJMZejXdVqDb4dbVbL4MqnKmyL7bcLAoTyJl0t/8KGbBU/zI7ff8uwOA
         assert!(!trace.contains("dXNlcjpwYXNz"), "{trace}");
         assert!(lowered.contains("set-cookie: foo=<redacted>"), "{trace}");
         assert!(!lowered.contains("foo=1"), "{trace}");
+    }
+
+    #[test]
+    fn credentials_do_not_appear_in_errors() {
+        let url = "http://alice:s3cret@127.0.0.1:1/repo.git";
+        let env = environment();
+        let mut client = client_for(&env, url).unwrap();
+        let mut sink = |_: &[u8]| Ok(());
+        let error = client.execute(&request(url), &mut sink).unwrap_err();
+        let message = match error {
+            Error::Fatal(message) => String::from_utf8_lossy(&message).into_owned(),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(message.contains("unable to access 'http://127.0.0.1:1/repo.git'"), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+        assert!(!message.contains("alice"), "{message}");
     }
 }

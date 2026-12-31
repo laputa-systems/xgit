@@ -30,12 +30,22 @@ impl Settings {
             }
             _ => true,
         };
-        let max_path_length = match config.integer("index.maxpathlen")? {
+        let max_path_length = match config.get("index.maxpathlen") {
             None => MAX_PATH_LENGTH,
-            Some(value) => usize::try_from(value)
-                .ok()
-                .filter(|&value| value <= MAX_PATH_LENGTH)
-                .ok_or_else(|| Error::unsupported(format!("index.maxPathLen={value}")))?,
+            Some(entry) => {
+                let maxlen = entry.size()?;
+                if maxlen > i32::MAX as u64 {
+                    return Err(Error::Failed {
+                        message: message([
+                            &format!("value for 'index.maxpathlen' exceeds maximum of {}", i32::MAX) as _,
+                            &"\nfatal: " as _,
+                            &entry.refusal() as _,
+                        ]),
+                        status: 128,
+                    });
+                }
+                maxlen as usize
+            }
         };
         let flag = |key: &str, default: bool| Ok::<_, Error>(config.flag(key)?.unwrap_or(default));
         Ok(Self {

@@ -202,7 +202,7 @@ fn run_hooks(context: &mut Context<'_>, notices: &Notices, words: &[OsString]) -
         None => Place { repository: None, directory, prefix: OsString::new() },
     };
     let jobs = hooks::jobs_from_number(jobs);
-    let options = RunOptions { arguments, stdin, jobs, is_required: !ignore_missing };
+    let options = RunOptions { arguments, stdin, jobs, is_required: !ignore_missing, ..RunOptions::default() };
     let status = Hooks::load(place, config, &context.environment, advises, notices)?.run(event, &options)?;
     Ok(u8::try_from(status).unwrap_or(1))
 }

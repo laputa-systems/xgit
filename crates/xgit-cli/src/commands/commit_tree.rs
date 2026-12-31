@@ -5,12 +5,13 @@ use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 
+use xgit_core::commit;
 use xgit_core::commit_object::{self, Commit};
 use xgit_core::error::errno_text;
 use xgit_core::ident::{self, IdentFlags, IdentSettings};
 use xgit_core::object::ObjectKind;
 use xgit_core::object_name::{Answer, Hint, ObjectNames, Options};
-use xgit_core::odb::Odb;
+use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
 use xgit_core::refs::Refs;
 use xgit_core::{Error, Result, loose};
@@ -133,8 +134,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if encoding_is_utf8 && !commit_object::ensure_utf8(&mut data) {
         write_stderr(UTF8_WARNING);
     }
-    if sign_commit.is_some() {
-        return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
+    if let Some(key) = sign_commit.as_deref() {
+        let notices = Notices::default();
+        let signed = commit::sign_commit(&mut data, key, &repository, &odb, environment, &notices);
+        let _ = notices.write_to(&mut io::stderr().lock());
+        if !signed? {
+            return Err(Error::Status(1));
+        }
     }
 
     if let Some(compat) = odb.compat() {

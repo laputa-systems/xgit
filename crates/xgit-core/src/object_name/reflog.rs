@@ -5,7 +5,7 @@ use crate::reflog::{Reflog, ReflogEntry};
 use crate::refs::{self, Resolution};
 use crate::{Error, Result};
 
-use super::branch::{self, Allowed, tracking_mark};
+use super::branch::{self, BranchKind, tracking_mark};
 use super::ObjectNames;
 
 /// Numbers from here on in `@{...}` are times, not positions.
@@ -39,7 +39,7 @@ pub(super) fn split(name: &[u8]) -> Option<Split<'_>> {
 
 impl ObjectNames<'_> {
     fn substituted(&self, name: &[u8], quiet: bool) -> Result<Vec<u8>> {
-        let found = branch::interpret(self.refs, Some(self.repository), name, Allowed::Any, quiet)?
+        let found = branch::interpret(self.refs, Some(self.repository), name, BranchKind::Any, quiet)?
             .filter(|found| found.used == name.len());
         Ok(found.map_or_else(|| name.to_vec(), |found| found.name))
     }

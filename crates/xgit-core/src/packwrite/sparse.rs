@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::list_objects::TraversalSink;
 use crate::odb::{Odb, ReadError};
 use crate::oid::{HashKind, Oid};
-use crate::revwalk::{Revision, UNINTERESTING};
+use crate::revwalk::{Revision, SHOWN, UNINTERESTING};
 use crate::tree;
 use crate::{Error, Result};
 
@@ -69,6 +70,29 @@ fn mark_sparse_groups(
     Ok(())
 }
 
+/// Marks the parent trees of `commit` uninteresting, and names an uninteresting parent as an
+/// edge for a thin pack. Upstream `add_edge_parents`.
+fn add_edge_parents(
+    revision: &mut Revision<'_>,
+    commit: &Oid,
+    sink: &mut dyn TraversalSink,
+    trees: &mut HashSet<Oid>,
+) -> Result<()> {
+    for parent in revision.parents_of(commit) {
+        let Some(tree) = revision.tree_of(&parent) else { continue };
+        trees.insert(tree);
+        if flags(revision, &parent) & UNINTERESTING == 0 {
+            continue;
+        }
+        revision.set_object_flags(tree, UNINTERESTING);
+        if revision.options().edge_hint && flags(revision, &parent) & SHOWN == 0 {
+            revision.set_commit_flags(parent, SHOWN);
+            sink.show_edge(parent)?;
+        }
+    }
+    Ok(())
+}
+
 /// Upstream `mark_edges_uninteresting` with `sparse=1`.
 ///
 /// `uninteresting_roots` are commits that were given as uninteresting on the revision input.
@@ -76,6 +100,7 @@ fn mark_sparse_groups(
 /// still holds them, so their trees must be marked here too.
 pub fn mark_edges_sparse(
     revision: &mut Revision<'_>,
+    sink: &mut dyn TraversalSink,
     odb: &Odb,
     hash: HashKind,
     uninteresting_roots: &[Oid],
@@ -90,18 +115,21 @@ pub fn mark_edges_sparse(
             }
             trees.insert(tree);
         }
-        for parent in revision.parents_of(commit) {
-            let Some(tree) = revision.tree_of(&parent) else { continue };
-            trees.insert(tree);
-            if flags(revision, &parent) & UNINTERESTING != 0 {
-                revision.set_object_flags(tree, UNINTERESTING);
-            }
+        add_edge_parents(revision, commit, sink, &mut trees)?;
+        if uninteresting && revision.options().edge_hint_aggressive && flags(revision, commit) & SHOWN == 0 {
+            revision.set_commit_flags(*commit, SHOWN);
+            sink.show_edge(*commit)?;
         }
     }
     for oid in uninteresting_roots {
         if let Some(tree) = revision.tree_of(oid) {
             revision.set_object_flags(tree, UNINTERESTING);
             trees.insert(tree);
+        }
+        add_edge_parents(revision, oid, sink, &mut trees)?;
+        if revision.options().edge_hint_aggressive && flags(revision, oid) & SHOWN == 0 {
+            revision.set_commit_flags(*oid, SHOWN);
+            sink.show_edge(*oid)?;
         }
     }
     mark_sparse_groups(revision, odb, hash, &trees)

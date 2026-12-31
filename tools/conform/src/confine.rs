@@ -24,6 +24,20 @@ use crate::runner::Group;
 /// What a script may find on its `PATH`.
 pub const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// Where Homebrew installs gnupg on macOS. Its `/opt/homebrew/bin` also holds another Git, so
+/// that directory stays off the `PATH`; this one holds only the gnupg programs, which the suite's
+/// GPG and SSH-signature families need as they find them in `/usr/bin` in the Linux image.
+const GNUPG: &str = "/opt/homebrew/opt/gnupg/bin";
+
+/// The `PATH` every script of a graded run receives.
+pub fn script_path() -> String {
+    if cfg!(target_os = "macos") {
+        format!("{PATH}:{GNUPG}")
+    } else {
+        PATH.to_owned()
+    }
+}
+
 const SYSTEM: [&str; 6] = ["/bin", "/etc", "/lib", "/lib64", "/sbin", "/usr"];
 
 /// What the suite reads from the oracle tree. None of it is a built Git command;
@@ -90,7 +104,7 @@ impl Confinement {
         let mut commands: BTreeSet<PathBuf> =
             ["git", "scalar", "git-upload-pack", "git-daemon", "bin-wrappers/git"].map(|name| tree.join(name)).into();
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for directory in std::env::split_paths(&path).chain(std::env::split_paths(PATH)) {
+        for directory in std::env::split_paths(&path).chain(std::env::split_paths(&script_path())) {
             let git = directory.join("git");
             if fs::canonicalize(&git).is_ok_and(|git| !git.starts_with(&prefix)) {
                 commands.insert(git);
@@ -130,7 +144,7 @@ impl Confinement {
         let scratch = canonical(scratch)?;
         if cfg!(target_os = "macos") {
             let mut command = Command::new("/usr/bin/sandbox-exec");
-            command.arg("-p").arg(policy(&self.prefix, &scratch)?).arg("/bin/sh");
+            command.arg("-p").arg(policy(&self.prefix, &scratch, &self.tree.join("t/t5801"))?).arg("/bin/sh");
             return Ok(command);
         }
         if !cfg!(target_os = "linux") {
@@ -234,7 +248,7 @@ impl Confinement {
             .args(["--export-all", "--enable=receive-pack"])
             .arg(&repositories)
             .env_clear()
-            .env("PATH", PATH)
+            .env("PATH", script_path())
             .env("HOME", scratch)
             .stdin(Stdio::null())
             .stderr(fs::File::create(&log).map_err(fail)?);
@@ -285,7 +299,7 @@ impl Confinement {
             .args(self.probe_arguments(scratch, commands, files))
             .current_dir(scratch)
             .env_clear()
-            .env("PATH", PATH)
+            .env("PATH", script_path())
             .env("HOME", scratch)
             .stdin(Stdio::null())
             .output()
@@ -316,20 +330,35 @@ fn findings(output: &str) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// The `git-remote-*` programs the oracle's t5801 script runs as remote-helper fixtures.
+/// They are test fixtures rather than Git, and are named one by one so no other program
+/// in the oracle tree becomes runnable.
+const FIXTURES: [&str; 2] = ["git-remote-testgit", "git-remote-nourl"];
+
 /// A policy that makes delegating to any other Git fail with EPERM instead of passing a
-/// case. Programs named `git`, `git-*` or `scalar` run only from the subject's prefix and
-/// from the scratch directory, where scripts write their own fixtures. The last match wins.
-fn policy(prefix: &Path, scratch: &Path) -> Result<String, String> {
+/// case. Programs named `git`, `git-*` or `scalar` run only from the subject's prefix, from
+/// the scratch directory, where scripts write their own fixtures, and from the two named
+/// fixture files in the oracle's t5801 directory. The last match wins.
+fn policy(prefix: &Path, scratch: &Path, fixture_dir: &Path) -> Result<String, String> {
     let allowed = |path: &Path| {
         let text = path.to_str().filter(|text| !text.contains(['"', '\\']));
         text.map(|text| format!("(subpath \"{text}\")")).ok_or(format!("unusable path {}", path.display()))
     };
+    let literal = |path: &Path| {
+        let text = path.to_str().filter(|text| !text.contains(['"', '\\']));
+        text.map(|text| format!("(literal \"{text}\")")).ok_or(format!("unusable path {}", path.display()))
+    };
+    let mut fixtures = String::new();
+    for name in FIXTURES {
+        fixtures.push_str(&literal(&fixture_dir.join(name))?);
+    }
     Ok(format!(
         "(version 1)(allow default)\
          (deny process-exec (regex #\"/(git|git-[^/]*|scalar)$\"))\
-         (allow process-exec {}{})",
+         (allow process-exec {}{}{})",
         allowed(prefix)?,
-        allowed(scratch)?
+        allowed(scratch)?,
+        fixtures
     ))
 }
 

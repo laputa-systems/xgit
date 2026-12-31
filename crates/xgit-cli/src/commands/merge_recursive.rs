@@ -13,7 +13,7 @@ use xgit_core::diff::{DEFAULT_ABBREV, MAX_SCORE};
 use xgit_core::environment::Environment;
 use xgit_core::error::message;
 use xgit_core::index::{
-    AddOptions, Entry, FullIndex, Index, Settings as IndexSettings, Stage, WritePolicy, Worktree,
+    FullIndex, Index, Settings as IndexSettings, Stage, WritePolicy, Worktree,
 };
 use xgit_core::lockfile::{Lock, LockOptions};
 use xgit_core::merge_ort::{self, Favor, Options as MergeOptions};
@@ -299,31 +299,13 @@ fn better_branch_name(environment: &Environment, branch: &[u8], hex_len: usize) 
 }
 
 fn record_conflicts(
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
     index: &mut Index,
     conflicted: &[merge_ort::ConflictFile],
-    settings: &IndexSettings,
 ) -> Result<()> {
-    let mut at = 0;
-    while at < conflicted.len() {
-        let path = conflicted[at].path.clone();
-        let mut end = at;
-        while end < conflicted.len() && conflicted[end].path == path {
-            end += 1;
-        }
-        index.remove(&path)?;
-        for conflict in &conflicted[at..end] {
-            let stage = match conflict.stage {
-                1 => Stage::Base,
-                2 => Stage::Ours,
-                3 => Stage::Theirs,
-                _ => continue,
-            };
-            let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
-            index.add(entry, AddOptions { add: true, replace: true }, settings)?;
-        }
-        at = end;
-    }
-    Ok(())
+    xgit_core::merge_ort::record_conflicted_index_entries(repository, environment, odb, index, conflicted)
 }
 
 fn write_merge_labels(repository: &Repository, labels: &[Vec<u8>; 3]) -> Result<()> {
@@ -437,7 +419,7 @@ impl Inner<'_> {
             None
         } else if self.base_oids.len() == 1 {
             let (peeled, _) = peel_to_object(odb, self.base_oids[0])?;
-            Some(self.names.abbreviate(&peeled, Some(DEFAULT_ABBREV))?)
+            Some(peeled.to_string().into_bytes())
         } else {
             return Err(Error::unsupported("recursive merge with multiple merge bases"));
         };
@@ -492,7 +474,7 @@ impl Inner<'_> {
             &unpack_options,
             &index_settings,
         )?;
-        record_conflicts(&mut index, &output.conflicted_files, &index_settings)?;
+        record_conflicts(repository, environment, odb, &mut index, &output.conflicted_files)?;
 
         let update_context =
             UpdateContext { repository, environment, odb };

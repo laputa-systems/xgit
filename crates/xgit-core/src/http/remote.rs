@@ -89,9 +89,11 @@ impl Default for Options {
     }
 }
 
-struct RemoteCurl {
+struct RemoteCurl<'a> {
     environment: Environment,
     config: Config,
+    repository: Option<&'a Repository>,
+    directory: &'a std::path::Path,
     repository_hash: HashKind,
     has_repository: bool,
     base: Vec<u8>,
@@ -101,10 +103,10 @@ struct RemoteCurl {
     cas_options: Vec<Vec<u8>>,
 }
 
-pub fn run(
-    environment: &Environment,
-    repository: Option<&Repository>,
-    _directory: &std::path::Path,
+pub fn run<'a>(
+    environment: &'a Environment,
+    repository: Option<&'a Repository>,
+    directory: &'a std::path::Path,
     arguments: &[Vec<u8>],
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -146,6 +148,8 @@ pub fn run(
     let mut remote = RemoteCurl {
         environment: environment.clone(),
         config,
+        repository,
+        directory,
         repository_hash: hash,
         has_repository: repository.is_some(),
         base,
@@ -156,6 +160,43 @@ pub fn run(
     };
     let status = remote.main_loop(input, out);
     remote.client.save_cookies();
+    status
+}
+
+/// The client side of a dumb HTTP fetch: runs the walker against the remote directly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dumb_fetch(
+    environment: &Environment,
+    config: &Config,
+    repository: &Repository,
+    directory: &std::path::Path,
+    url: &[u8],
+    verbosity: i32,
+    progress: bool,
+    targets: &[Oid],
+) -> Result<()> {
+    let base = crate::url::str_end_url_with_slash(url);
+    let notices = Notices::default();
+    let mut auth = Credential::new();
+    let parsed_auth = credential::from_url(&mut auth, &base, &notices);
+    let _ = notices.write_to(&mut std::io::stderr().lock());
+    parsed_auth?;
+    let parsed = url::parse(&base)?;
+    let repo_id = Some(trace2::RepositoryId::of(repository));
+    let mut client = Client::new(environment, config, parsed, repo_id)?;
+    let status = super::walker::fetch(
+        environment,
+        config,
+        repository,
+        directory,
+        &mut client,
+        &base,
+        repository.format.hash,
+        verbosity,
+        progress,
+        targets,
+    );
+    client.save_cookies();
     status
 }
 
@@ -182,7 +223,7 @@ fn write_out(out: &mut dyn Write, bytes: &[u8]) -> Result<()> {
         .map_err(|error| Error::fatal(format!("write failure on standard output: {}", crate::error::errno_text(&error))))
 }
 
-impl RemoteCurl {
+impl RemoteCurl<'_> {
     fn main_loop(&mut self, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<u8> {
         loop {
             let Some(line) = read_command_line(input)? else {
@@ -260,13 +301,16 @@ impl RemoteCurl {
     }
 
     fn output_refs(&mut self, discovery: &Discovery, out: &mut dyn Write) -> Result<()> {
+        let mut block = Vec::new();
+        if !discovery.proto_git {
+            block.extend_from_slice(b":dumb\n");
+        }
         if self.options.object_format && discovery.hash_set {
             let mut line = b":object-format ".to_vec();
             line.extend_from_slice(discovery.hash.name().as_bytes());
             line.push(b'\n');
             write_out(out, &line)?;
         }
-        let mut block = Vec::new();
         for reference in &discovery.refs {
             if let Some(target) = &reference.symref {
                 block.push(b'@');
@@ -479,7 +523,7 @@ fn initial_contact_error(unexpected: bool) -> Error {
     Error::fatal("Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.")
 }
 
-impl RemoteCurl {
+impl RemoteCurl<'_> {
     fn http_get(
         &mut self,
         target: &[u8],
@@ -581,7 +625,7 @@ impl RemoteCurl {
                     &"'" as _,
                 ])));
             }
-            status if crate::http::client::is_retryable_status(&self.client.settings, status) => {
+            429 if response.rate_limit_exhausted => {
                 show_http_message(&content_type, charset.as_deref(), &body);
                 let retry_after = crate::http::client::parse_retry_after(&response);
                 if let Some(seconds) = retry_after.filter(|seconds| *seconds > 0) {
@@ -713,7 +757,7 @@ fn check_normal_ref(name: &[u8]) -> bool {
     )
 }
 
-impl RemoteCurl {
+impl RemoteCurl<'_> {
     fn parse_git_refs(&mut self, discovery: &mut Discovery, for_push: bool) -> Result<()> {
         let mut cursor = std::io::Cursor::new(discovery.body.as_slice());
         let mut pending: Option<Vec<u8>> = None;
@@ -1280,7 +1324,26 @@ impl RemoteCurl {
         }
         let discovery = self.discover_refs(b"git-upload-pack", false)?;
         if !discovery.proto_git {
-            return Err(Error::unsupported("dumb HTTP fetch"));
+            if self.options.depth > 0 || self.options.deepen_since.is_some() {
+                return Err(Error::fatal("dumb http transport does not support shallow capabilities"));
+            }
+            let repository = self
+                .repository
+                .ok_or_else(|| Error::fatal("remote-curl: fetch attempted without a local repo"))?;
+            let targets: Vec<Oid> = refs.iter().map(|(oid, _)| *oid).collect();
+            super::walker::fetch(
+                &self.environment,
+                &self.config,
+                repository,
+                self.directory,
+                &mut self.client,
+                &self.base,
+                self.repository_hash,
+                self.options.verbosity,
+                self.options.progress,
+                &targets,
+            )?;
+            return Ok(0);
         }
         let mut preamble = Vec::new();
         for (oid, name) in &refs {

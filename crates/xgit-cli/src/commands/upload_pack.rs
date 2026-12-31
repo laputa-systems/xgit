@@ -128,9 +128,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(Error::fatal("empty string as argument"));
     }
     trace::packet_trace_identity("upload-pack");
+    let mut open_environment = context.environment.clone();
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE"] {
+        open_environment.remove(name);
+    }
+    // Upstream `enter_repo` with `ENTER_REPO_ANY_OWNER_OK`: serving a repository skips the
+    // ownership check.
+    open_environment.push_config(b"safe.directory", Some(b"*"));
     let environment = context.environment.clone();
     let path = parsed.arguments[0].as_bytes().to_vec();
-    let repository = open_repository(&environment, &path, options.strict)?;
+    let repository = open_repository(&open_environment, &path, options.strict)?;
     let directory = context.directory()?.to_path_buf();
     let mut stdin = io::stdin().lock();
     let out = &mut *context.out;

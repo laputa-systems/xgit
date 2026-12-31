@@ -8,6 +8,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::Path;
 
 use xgit_core::config;
+use xgit_core::convert::Precompose;
 use xgit_core::error::message;
 use xgit_core::index::{FullIndex, Index, Stage, Worktree, WritePolicy};
 use xgit_core::lockfile::Lock;
@@ -204,6 +205,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         options.apply(event)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let mut options = options;
+    options.pathspec_from_file = options.pathspec_from_file.map(|path| precompose.bytes(&path));
+    let arguments = precompose.arguments(&parsed.arguments);
     let refs = Refs::open(&repository)?;
     let original_directory = context.directory()?.to_owned();
     let odb = Odb::open(&repository, &context.environment, &original_directory, &refs)?;
@@ -213,7 +218,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &refs,
         &odb,
         &original_directory,
-        &parsed.arguments,
+        &arguments,
         options,
     );
     let _ = odb.notices().write_to(&mut io::stderr().lock());
@@ -230,7 +235,9 @@ fn execute(
     arguments: &[OsString],
     options: Options,
 ) -> Result<u8> {
-    let prefix = context.follow_setup(repository)?.as_bytes().to_vec();
+    let precompose = Precompose::from_config(&repository.config)?;
+    let prefix = precompose.bytes(context.follow_setup(repository)?.as_bytes());
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let working_directory = context.directory()?.to_owned();
     let names = ObjectNames::new(repository, &context.environment, original_directory, refs, odb);
     let (rev, path_arguments) = parse_args(repository, &names, &prefix, arguments)?;
@@ -238,7 +245,7 @@ fn execute(
         flags: ParseFlags { prefer_full: true, ..ParseFlags::default() },
         globals: Global::from_environment(&context.environment)?,
         prefix: (!prefix.is_empty()).then_some(prefix.as_slice()),
-        work_tree: repository.work_tree.as_deref(),
+        work_tree: work_tree.as_deref(),
         git_dir: Some(&repository.git_dir),
     };
     let byte_arguments: Vec<&[u8]> = path_arguments.iter().map(|word| word.as_bytes()).collect();
@@ -263,6 +270,12 @@ fn execute(
         ));
     }
 
+    let mut reference: Option<Vec<u8>> = None;
+    if let Some((name, _)) = names.dwim_ref(&rev)?.into_iter().next()
+        && name.starts_with(b"refs/")
+    {
+        reference = Some(name);
+    }
     let head = match refs.resolve(b"HEAD")? {
         Resolution::Found { oid, .. } => Some(oid),
         _ => None,
@@ -371,7 +384,16 @@ fn execute(
     }
 
     if !has_paths {
-        reset::refuse_pending_autostash(refs)?;
+        let mut err = io::stderr().lock();
+        xgit_core::autostash::save_merge_autostash(
+            repository,
+            &context.environment,
+            refs,
+            odb,
+            &working_directory,
+            context.out,
+            &mut err,
+        )?;
     }
     if reset_type != Mode::Soft {
         let prefix_os = OsString::from_vec(prefix.clone());
@@ -417,6 +439,7 @@ fn execute(
                 odb,
                 refs,
                 &mut index,
+                reference.as_deref(),
                 &oid,
                 reset_type,
                 options.quiet,
@@ -425,7 +448,12 @@ fn execute(
             let failed = match result {
                 Ok(()) => None,
                 Err(error @ Error::Unsupported(_)) => return Err(error),
-                Err(_) => Some(()),
+                Err(error) => {
+                    if let Error::Failed { message: text, .. } | Error::Fatal(text) = &error {
+                        odb.notices().error(text.clone());
+                    }
+                    Some(())
+                }
             };
             if reset_type == Mode::Keep && failed.is_none() {
                 if let Err(error) = reset::reset_index(
@@ -434,6 +462,7 @@ fn execute(
                     odb,
                     refs,
                     &mut index,
+                    reference.as_deref(),
                     &oid,
                     Mode::Mixed,
                     options.quiet,
@@ -441,6 +470,9 @@ fn execute(
                 ) {
                     if matches!(error, Error::Unsupported(_)) {
                         return Err(error);
+                    }
+                    if let Error::Failed { message: text, .. } | Error::Fatal(text) = &error {
+                        odb.notices().error(text.clone());
                     }
                     return Err(Error::fatal(message([
                         &"Could not reset index file to revision '" as _,

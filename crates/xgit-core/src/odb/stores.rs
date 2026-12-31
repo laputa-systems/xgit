@@ -16,7 +16,7 @@ use crate::packidx::{OidPrefix, PackIndex};
 use crate::Error;
 
 use super::{
-    loose, GarbageKind, Info, Notices, Object, PackFile, PackGarbage, ReadError, ReadResult, Storage,
+    loose, GarbageKind, Info, Notices, Object, ObjectStream, PackFile, PackGarbage, ReadError, ReadResult, Storage,
 };
 
 const NOW: Timespec = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
@@ -28,7 +28,11 @@ pub(super) struct Store {
     pub display: PathBuf,
     hash: HashKind,
     notices: Notices,
+    multi_pack_index: bool,
+    midx_flags: crate::midx::ReadFlags,
+    midx: OnceCell<Result<Option<crate::midx::MultiPackIndex>, ReadError>>,
     scanned: Cell<bool>,
+    check_crc: Cell<bool>,
     packs: RefCell<Vec<Rc<Slot>>>,
 }
 
@@ -57,12 +61,64 @@ pub(super) struct Slot {
 }
 
 impl Store {
-    pub fn new(path: PathBuf, display: PathBuf, hash: HashKind, notices: Notices) -> Self {
-        Self { path, display, hash, notices, scanned: Cell::new(false), packs: RefCell::default() }
+    pub fn new(
+        path: PathBuf,
+        display: PathBuf,
+        hash: HashKind,
+        notices: Notices,
+        multi_pack_index: bool,
+        midx_flags: crate::midx::ReadFlags,
+    ) -> Self {
+        Self {
+            path,
+            display,
+            hash,
+            notices,
+            multi_pack_index,
+            midx_flags,
+            midx: OnceCell::new(),
+            scanned: Cell::new(false),
+            check_crc: Cell::new(false),
+            packs: RefCell::default(),
+        }
+    }
+
+    pub fn check_packed_crc(&self) {
+        self.check_crc.set(true);
+        for slot in self.packs.borrow().iter() {
+            if let Some(Ok(pack)) = slot.pack.get() {
+                pack.check_packed_crc();
+            }
+        }
+    }
+
+    fn prepare_multi_pack_index(&self) -> ReadResult<()> {
+        if !self.multi_pack_index {
+            return Ok(());
+        }
+        match self.midx.get_or_init(|| {
+            crate::midx::load_multi_pack_index_at_with(&self.path, &self.display, self.hash, &self.notices, self.midx_flags)
+                .map_err(ReadError::Failed)
+        }) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub(super) fn midx_revindex_state(&self) -> Option<crate::midx::RevindexState> {
+        let _ = self.prepare_multi_pack_index();
+        match self.midx.get()? {
+            Ok(Some(midx)) => Some(midx.revindex_state(&self.path)),
+            _ => None,
+        }
     }
 
     pub fn part(&self, part: Part) -> Place<'_> {
         Place { store: self, part }
+    }
+
+    pub(super) fn stream(&self, oid: &Oid) -> Option<ObjectStream> {
+        loose::stream(&self.path, oid)
     }
 
     pub fn with_prefix(&self, prefix: &OidPrefix, found: &mut Vec<Oid>) -> ReadResult<()> {
@@ -80,6 +136,19 @@ impl Store {
     pub fn objects(&self, found: &mut Vec<Oid>) -> ReadResult<()> {
         loose::objects(&self.path, self.hash, found)?;
         for slot in self.known()? {
+            let Some(pack) = self.usable_pack(&slot)? else { continue };
+            let index = pack.index();
+            found.extend(index.by_offset()?.iter().filter_map(|&(_, at)| index.oid(at)));
+        }
+        Ok(())
+    }
+
+    /// Appends every id of every pack that carries a `.promisor` file, in pack order.
+    pub(super) fn promisor_objects(&self, found: &mut Vec<Oid>) -> ReadResult<()> {
+        for slot in self.known()? {
+            if !slot.path.with_extension("promisor").is_file() {
+                continue;
+            }
             let Some(pack) = self.usable_pack(&slot)? else { continue };
             let index = pack.index();
             found.extend(index.by_offset()?.iter().filter_map(|&(_, at)| index.oid(at)));
@@ -113,6 +182,7 @@ impl Store {
     /// Lists the pack directory and returns the packs that were not known before, newest
     /// first, as upstream searches them.
     fn scan(&self) -> ReadResult<Vec<Rc<Slot>>> {
+        self.prepare_multi_pack_index()?;
         let directory = self.path.join("pack");
         let display_dir = self.display.join("pack");
         let entries = match fs::read_dir(&directory) {
@@ -127,7 +197,6 @@ impl Store {
                 return Ok(Vec::new());
             }
         };
-        let has_multi_index = directory.join("multi-pack-index").exists();
         let mut appeared = Vec::new();
         for entry in entries {
             let Ok(entry) = entry else { continue };
@@ -136,7 +205,13 @@ impl Store {
                 continue;
             }
             let has_index = path.with_extension("idx").exists();
-            if self.packs.borrow().iter().any(|slot| slot.path == path) || !(has_index || has_multi_index) {
+            let covered_by_midx = match self.midx.get() {
+                Some(Ok(Some(midx))) => midx.contains_pack(entry.file_name().as_bytes()),
+                _ => false,
+            };
+            if self.packs.borrow().iter().any(|slot| slot.path == path)
+                || !(has_index || covered_by_midx)
+            {
                 continue;
             }
             let metadata = match fs::metadata(&path) {
@@ -146,12 +221,7 @@ impl Store {
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let mut display = display_dir.clone();
             display.push(entry.file_name());
-            let pack = OnceCell::new();
-            if !has_index {
-                let text = "a pack that only a multi-pack-index covers";
-                let _ = pack.set(Err(Error::unsupported(text).into()));
-            }
-            appeared.push(Rc::new(Slot { path, display, modified, pack }));
+            appeared.push(Rc::new(Slot { path, display, modified, pack: OnceCell::new() }));
         }
         appeared.sort_by_key(|slot| std::cmp::Reverse(slot.modified));
         self.packs.borrow_mut().extend(appeared.iter().cloned());
@@ -163,17 +233,33 @@ impl Store {
             let actual = slot.path.with_extension("idx");
             let display = slot.display.with_extension("idx");
             let unusable = || ReadError::Corrupt(message([&"cannot use pack index " as _, &display.as_path() as _]));
+            let unavailable = || {
+                if slot.path.is_file() {
+                    self.notices.error(message([
+                        &"packfile " as _,
+                        &slot.display.as_path() as _,
+                        &" index unavailable" as _,
+                    ]));
+                }
+                unusable()
+            };
             let data = match fs::read(&actual) {
                 // Another process has repacked: the objects are in a pack that is not known yet.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(unusable()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(unavailable()),
                 data => data.map_err(|e| Error::io("unable to read pack index", &display, &e)),
             };
             let parsed = data.and_then(|data| PackIndex::parse(&display, data, self.hash));
             match parsed {
-                Ok(index) => Ok(Pack::new(slot.path.clone(), index, self.notices.clone())),
+                Ok(index) => {
+                    let pack = Pack::new(slot.path.clone(), index, self.notices.clone());
+                    if self.check_crc.get() {
+                        pack.check_packed_crc();
+                    }
+                    Ok(pack)
+                }
                 Err(problem) => {
                     self.notices.report(problem);
-                    Err(unusable())
+                    Err(unavailable())
                 }
             }
         });

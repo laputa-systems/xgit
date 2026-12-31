@@ -32,10 +32,7 @@ pub(crate) fn load_commit(session: &Session<'_, '_>, oid: &Oid) -> SResult<Repla
         return Err(Failure::Fatal(Error::fatal(format!("object {oid} is not a commit"))));
     }
     let commit = Commit::parse(&object.data, session.hash).map_err(Error::from)?;
-    let output_encoding = match session.repository.config.string("i18n.commitencoding").map_err(Error::from)? {
-        Some(value) if !value.is_empty() => value.to_vec(),
-        _ => b"UTF-8".to_vec(),
-    };
+    let output_encoding = pretty::commit_output_encoding(&session.repository.config).map_err(Error::from)?;
     let (converted, _) = pretty::logmsg_reencode(&object.data, Some(&output_encoding));
     let converted_commit = Commit::parse(&converted, session.hash).map_err(Error::from)?;
     let message = converted_commit.message;
@@ -45,7 +42,7 @@ pub(crate) fn load_commit(session: &Session<'_, '_>, oid: &Oid) -> SResult<Repla
     let message_from_subject = if rest.is_empty() { Vec::new() } else { rest.to_vec() };
     let short = session
         .names
-        .abbreviate(oid, Some(crate::diff::DEFAULT_ABBREV))
+        .abbreviate(oid, None)
         .map_err(Error::from)?;
     let mut label = short.clone();
     label.extend_from_slice(b" (");

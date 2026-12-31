@@ -324,6 +324,7 @@ pub struct State {
     pub remotes: Vec<Vec<u8>>,
     pub branches: Vec<Branch>,
     pub current_branch: Option<Vec<u8>>,
+    pub pushremote_name: Option<Vec<u8>>,
     configured: Vec<Remote>,
     rewrites: Vec<config::Rewrite>,
     push_rewrites: Vec<config::Rewrite>,
@@ -368,6 +369,41 @@ impl State {
         err: &mut dyn std::io::Write,
     ) -> Result<Option<Remote>> {
         config::remote_get(self, environment, repository, name, err)
+    }
+
+    /// Upstream `pushremote_get` with no name: the branch's pushRemote, then remote.pushDefault,
+    /// then the remote for fetching, then the single remote or origin.
+    pub fn pushremote_get(
+        &mut self,
+        environment: &Environment,
+        repository: &Repository,
+        hash: HashKind,
+        name: Option<&[u8]>,
+        err: &mut dyn std::io::Write,
+    ) -> Result<Option<Remote>> {
+        config::pushremote_get(self, environment, repository, hash, name, err)
+    }
+
+    /// Upstream `remote_for_branch` for a branch name, or no branch with `None`.
+    pub fn remote_for_branch_name(&self, branch_name: Option<&[u8]>) -> Vec<u8> {
+        config::remote_for_branch_name(self, branch_name)
+    }
+
+    /// Upstream `pushremote_for_branch` for a branch name, or no branch with `None`.
+    pub fn pushremote_for_branch_name(&self, branch_name: Option<&[u8]>) -> Vec<u8> {
+        config::pushremote_for_branch_name(self, branch_name)
+    }
+
+    /// Upstream `branch_get_push`: the tracking ref that a push from `branch` updates, when one
+    /// can be resolved.
+    pub fn branch_get_push(
+        &mut self,
+        branch: &Branch,
+        environment: &Environment,
+        repository: &Repository,
+        err: &mut dyn std::io::Write,
+    ) -> Result<Option<Vec<u8>>> {
+        config::branch_get_push(self, branch, environment, repository, err)
     }
 
     /// Upstream `branch_get`. `None`, `Some(b"")` or `Some(b"HEAD")` means the current branch.
@@ -761,6 +797,33 @@ pub fn push_url_of_remote(remote: &Remote) -> &[Vec<u8>] {
     if remote.pushurl.is_empty() { &remote.url } else { &remote.pushurl }
 }
 
+/// Upstream `repo_remote_for_push_tracking`: the configured remote an unconfigured URL remote
+/// pushes to, when the URL names exactly one configured remote's push URL.
+pub fn remote_for_push_tracking<'a>(remote: &'a Remote, configured: &'a [Remote]) -> &'a Remote {
+    if remote.origin != RemoteOrigin::Unset {
+        return remote;
+    }
+    let push_urls = push_url_of_remote(remote);
+    if push_urls.len() != 1 {
+        return remote;
+    }
+    let check_url = &push_urls[0];
+    let mut first: Option<&Remote> = None;
+    for candidate in configured {
+        if candidate.name == remote.name
+            || candidate.origin == RemoteOrigin::Unset
+            || !push_url_of_remote(candidate).iter().any(|url| url == check_url)
+        {
+            continue;
+        }
+        if first.is_some() {
+            return remote;
+        }
+        first = Some(candidate);
+    }
+    first.unwrap_or(remote)
+}
+
 /// Upstream `remote_is_configured`.
 pub fn remote_is_configured(remote: Option<&Remote>, in_repo: bool) -> bool {
     match remote {
@@ -790,6 +853,7 @@ pub fn transport_of(remote: &Remote) -> Result<TransportRemote> {
         server_options: remote.server_options.clone(),
         fetch: remote.fetch.to_refspec()?,
         push: remote.push.to_refspec()?,
+        foreign_vcs: remote.foreign_vcs.clone(),
     })
 }
 
@@ -837,4 +901,61 @@ pub fn install_branch_config(
         set_config(environment, repository, &rebase_key, Some(b"true"), Pattern::Any)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configured(name: &[u8], url: &[u8], pushurl: Option<&[u8]>) -> Remote {
+        let mut remote = Remote::unset(name, HashKind::Sha1);
+        remote.origin = RemoteOrigin::Config;
+        remote.url.push(url.to_vec());
+        if let Some(pushurl) = pushurl {
+            remote.pushurl.push(pushurl.to_vec());
+        }
+        remote
+    }
+
+    fn anonymous(name: &[u8], url: &[u8], pushurl: Option<&[u8]>) -> Remote {
+        let mut remote = Remote::unset(name, HashKind::Sha1);
+        remote.url.push(url.to_vec());
+        if let Some(pushurl) = pushurl {
+            remote.pushurl.push(pushurl.to_vec());
+        }
+        remote
+    }
+
+    #[test]
+    fn url_push_tracking_uses_the_one_configured_remote_with_that_push_url() {
+        let origin = configured(b"origin", b"../fork.git", Some(b"file:///fork.git"));
+        let upstream = configured(b"upstream", b"../one", None);
+        let candidate = anonymous(b"file:///fork.git", b"file:///fork.git", None);
+        assert_eq!(
+            remote_for_push_tracking(&candidate, &[upstream.clone(), origin.clone()]).name,
+            b"origin"
+        );
+
+        let replaced = configured(b"other", b"file:///fork.git", None);
+        assert_eq!(remote_for_push_tracking(&replaced, &[upstream.clone(), origin.clone()]).name, b"other");
+
+        let duplicate = configured(b"duplicate", b"file:///fork.git", None);
+        assert_eq!(
+            remote_for_push_tracking(&candidate, &[origin.clone(), duplicate]).name,
+            b"file:///fork.git"
+        );
+
+        let unmatched = anonymous(b"file:///else.git", b"file:///else.git", None);
+        assert_eq!(
+            remote_for_push_tracking(&unmatched, &[upstream, origin]).name,
+            b"file:///else.git"
+        );
+    }
+
+    #[test]
+    fn push_instead_of_alias_is_the_push_url_that_matches() {
+        let origin = configured(b"origin", b"file:///fork.git", None);
+        let alias = anonymous(b"fork:", b"fork:", Some(b"file:///fork.git"));
+        assert_eq!(remote_for_push_tracking(&alias, std::slice::from_ref(&origin)).name, b"origin");
+    }
 }

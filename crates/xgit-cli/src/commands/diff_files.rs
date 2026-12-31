@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use xgit_core::attributes::{Attributes, Sources};
+use xgit_core::convert::Precompose;
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::diff_lib::{self, DiffFilesOptions};
 use xgit_core::environment::Environment;
@@ -17,6 +18,7 @@ use xgit_core::refs::Refs;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
+use crate::options;
 
 const USAGE: &str = "\
 git diff-files [-q] [-0 | -1 | -2 | -3 | -c | --cc] [<common-diff-options>] [<path>...]
@@ -160,9 +162,14 @@ fn parse_args(cli: &mut Cli, arguments: &[OsString]) -> Result<(Words, Words)> {
         }
     };
     let mut i = 0usize;
+    let mut seen_end_of_options = false;
     while i < option_end {
         let word = words[i];
-        if word.len() <= 1 || word[0] != b'-' {
+        if options::end_of_options(word, &mut seen_end_of_options) {
+            i += 1;
+            continue;
+        }
+        if seen_end_of_options || word.len() <= 1 || word[0] != b'-' {
             break;
         }
         if word == b"-q" {
@@ -357,20 +364,27 @@ fn collect_paths(
     names: &ObjectNames<'_>,
     positional: Vec<Vec<u8>>,
     after_dash: Vec<Vec<u8>>,
+    seen_dashdash: bool,
 ) -> Result<()> {
     cli.paths = after_dash;
+    let hint = object_name::Options { hint: Hint::Any, ..Default::default() };
     for (index, word) in positional.into_iter().enumerate() {
-        if word.starts_with(b"-") {
-            let mut message = b"option '".to_vec();
-            message.extend_from_slice(&word);
-            message.extend_from_slice(b"' must come before non-option arguments");
-            return Err(Error::Fatal(message));
+        if seen_dashdash {
+            return Err(if matches!(names.resolve(&word, &hint)?, Answer::Found(_)) {
+                usage()
+            } else {
+                Error::Fatal([b"bad revision '".as_slice(), word.as_slice(), b"'"].concat())
+            });
         }
-        if index == 0 {
-            let hint = object_name::Options { hint: Hint::Any, ..Default::default() };
-            if matches!(names.resolve(&word, &hint)?, Answer::Found(_)) {
-                return Err(usage());
-            }
+        if word.starts_with(b"-") {
+            return Err(if matches!(names.resolve(&word, &hint)?, Answer::Found(_)) {
+                usage()
+            } else {
+                options::option_must_precede(&word)
+            });
+        }
+        if index == 0 && matches!(names.resolve(&word, &hint)?, Answer::Found(_)) {
+            return Err(usage());
         }
         if looks_like_pathspec(&word) || path_exists(context, &word)? {
             cli.paths.push(word);
@@ -388,8 +402,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Err(usage_requested());
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let directory = context.directory()?.to_owned();
-    let prefix = repository.prefix(&directory);
+    let prefix = repository.prefix(&directory).map(|prefix| precompose.os_str(&prefix));
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
     let result = (|| -> Result<u8> {
@@ -399,8 +416,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if let Some(prefix) = &prefix {
             cli.diff.prefix = Some(prefix.as_bytes().to_vec());
         }
-        let (positional, after_dash) = parse_args(&mut cli, arguments)?;
-        collect_paths(&mut cli, context, &names, positional, after_dash)?;
+        let (positional, after_dash) = parse_args(&mut cli, &arguments)?;
+        let seen_dashdash = arguments.iter().any(|word| word.as_bytes() == b"--");
+        collect_paths(&mut cli, context, &names, positional, after_dash, seen_dashdash)?;
         if cli.combined_all_paths && !cli.combine_merges {
             return Err(Error::fatal("--combined-all-paths makes no sense without -c or --cc"));
         }
@@ -429,7 +447,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 flags: ParseFlags::default(),
                 globals,
                 prefix: prefix_bytes.as_deref(),
-                work_tree: repository.work_tree.as_deref(),
+                work_tree: work_tree.as_deref(),
                 git_dir: Some(repository.git_dir.as_path()),
             };
             cli.diff.pathspec =

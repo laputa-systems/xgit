@@ -210,7 +210,7 @@ pub(super) fn repack_local_links(
     if promote.is_empty() {
         return Ok(());
     }
-    let program = std::env::current_exe()
+    let program = crate::run_command::git_executable()
         .map_err(|error| Error::fatal(format!("cannot locate git: {}", errno_text(&error))))?;
     let (objects, _) = odb.directory();
     let base = [objects.join("pack").as_os_str().as_bytes(), b"/pack"].concat();

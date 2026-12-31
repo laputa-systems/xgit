@@ -8,6 +8,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 
+use crate::convert::CheckoutMetadata;
 use crate::entry::Checkout;
 use crate::error::message;
 use crate::index::{AddOptions, Entry, Index, Settings, Stage, Trust, Worktree, is_missing};
@@ -17,13 +18,13 @@ use crate::object::ObjectKind;
 use crate::oid::Oid;
 use crate::repository::Repository;
 use crate::tree::{self, Mode, Visit};
-use crate::xmerge::{ConflictStyle, MergeParams};
+use crate::xmerge::ConflictStyle;
 use crate::{Error, Result};
 
 use super::switch::BranchInfo;
 use super::{Options, Session, post_checkout_hook};
 
-type PathLists = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+type PathLists = (Vec<Vec<u8>>, Vec<Vec<u8>>, bool);
 
 struct Marks {
     /// Index positions, in index order, with the flags each entry has.
@@ -58,7 +59,12 @@ fn read_tree_some(
             if index.is_sparse() {
                 let mut dirpath = path.to_vec();
                 dirpath.push(b'/');
-                if let Some(old) = index.find(&dirpath, Stage::Merged)?.cloned()
+                let old = match index.find(&dirpath, Stage::Merged) {
+                    Ok(old) => old.cloned(),
+                    Err(Error::Unsupported(_)) => None,
+                    Err(error) => return Err(error),
+                };
+                if let Some(old) = old
                     && old.mode.is_directory()
                 {
                     if old.oid == entry.oid {
@@ -76,9 +82,13 @@ fn read_tree_some(
             }
             return Ok(Visit::Recurse);
         }
-        let same = index
-            .find(path, Stage::Merged)?
-            .is_some_and(|old| old.mode == entry.mode && !old.intent_to_add && old.oid == entry.oid);
+        let same = {
+            let icase = session.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+            index.expand_to_path(session.repository, session.environment, session.odb, path, icase)?;
+            index
+                .find(path, Stage::Merged)?
+                .is_some_and(|old| old.mode == entry.mode && !old.intent_to_add && old.oid == entry.oid)
+        };
         if !same {
             let new_entry = Entry::new(path.to_vec(), Stage::Merged, entry.mode, entry.oid);
             index.add(new_entry, AddOptions { add: true, replace: true }, settings)?;
@@ -291,8 +301,10 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
         drop(lock);
         return Ok(1);
     }
+    let mut delayed_errs = false;
     if options.checkout_worktree != 0 {
-        let (checkouts, conflicts) = checkout_worktree(session, options, &mut index, &marks, info)?;
+        let (checkouts, conflicts, errs) = checkout_worktree(session, options, &mut index, &marks, info)?;
+        delayed_errs = errs;
         if !checkouts.is_empty() || !conflicts.is_empty() {
             if options.count_checkout_paths {
                 if !conflicts.is_empty() {
@@ -356,7 +368,7 @@ pub fn checkout_paths(session: &mut Session<'_, '_>, options: &mut Options, info
         _ => None,
     };
     let hook = post_checkout_hook(session, head, head, false)?;
-    Ok(if hook != 0 { 1 } else { 0 })
+    Ok(if hook != 0 || delayed_errs { 1 } else { 0 })
 }
 
 fn remove_marks(index: &mut Index, marks: &Marks) -> Result<()> {
@@ -376,12 +388,30 @@ fn checkout_worktree(
     info: &BranchInfo,
 ) -> Result<PathLists> {
     let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
-    let shadow = super::without_submodule_recurse(session.repository, session.environment, directory)?;
+    let shadow = crate::submodule::worktree::without_submodule_recurse(session.repository, session.environment, directory)?;
     let checkout_repository = shadow.as_ref().unwrap_or(session.repository);
     let mut state = Checkout::new(checkout_repository, session.environment, session.odb)?;
     state.force = true;
     state.refresh_cache = true;
+    state.metadata = CheckoutMetadata {
+        ref_name: info.refname.clone(),
+        treeish: info.commit.or(info.oid),
+        blob: None,
+    };
+    state.enable_delayed_checkout();
+    let parallel_configs =
+        crate::parallel_checkout::configs(session.environment, &session.repository.config)?;
+    let mut parallel = if parallel_configs.workers > 1 {
+        Some(crate::parallel_checkout::ParallelCheckout::new(
+            checkout_repository,
+            session.environment,
+            session.odb,
+        )?)
+    } else {
+        None
+    };
     let worktree = Worktree::open(session.repository, session.environment, session.odb)?;
+    let recurse = super::switch::recurse_submodules(session, options)?;
     let mut checkouts = Vec::new();
     let mut conflicts = Vec::new();
     let mut removed = Vec::new();
@@ -402,8 +432,14 @@ fn checkout_worktree(
                 continue;
             }
             if entry.stage == Stage::Merged {
+                if recurse && entry.mode == Mode::GITLINK {
+                    update_checkout_submodule(session, index, &entry)?;
+                    at = end;
+                    continue;
+                }
                 let changed = file_would_change(&worktree, index, &entry)?;
-                if state.checkout_entry(index, &entry, None)? && changed {
+                let result = checkout_one(&mut state, parallel.as_mut(), index, &entry)?;
+                if result.wrote && changed && !state.is_delayed_path(&entry.path) && !result.enqueued {
                     checkouts.push(entry.path.clone());
                 }
             } else if options.writeout_stage != 0 {
@@ -413,7 +449,8 @@ fn checkout_worktree(
                     .cloned();
                 if let Some(stage_entry) = found {
                     let changed = file_would_change(&worktree, index, &stage_entry)?;
-                    if state.checkout_entry(index, &stage_entry, None)? && changed {
+                    let result = checkout_one(&mut state, parallel.as_mut(), index, &stage_entry)?;
+                    if result.wrote && changed && !state.is_delayed_path(&stage_entry.path) && !result.enqueued {
                         checkouts.push(stage_entry.path.clone());
                     }
                 } else if !options.overlay() {
@@ -434,9 +471,51 @@ fn checkout_worktree(
         for path in &removed {
             index.remove(path)?;
         }
-        remove_scheduled_dirs(session.repository, &removed);
+        remove_scheduled_dirs(session.repository, session.environment, &removed);
     }
-    Ok((checkouts, conflicts))
+    let mut errs = false;
+    if let Some(parallel) = parallel {
+        let run = parallel.run(&mut state, index, &parallel_configs)?;
+        checkouts.extend(run.written);
+        errs = run.failed;
+    }
+    let finished = state.finish_delayed_checkout(index, options.show_progress != 0)?;
+    checkouts.extend(finished.written);
+    Ok((checkouts, conflicts, errs || finished.errs))
+}
+
+struct CheckoutOne {
+    wrote: bool,
+    enqueued: bool,
+}
+
+fn checkout_one<'a>(
+    state: &mut Checkout<'a>,
+    parallel: Option<&mut crate::parallel_checkout::ParallelCheckout<'a>>,
+    index: &mut Index,
+    entry: &Entry,
+) -> Result<CheckoutOne> {
+    match parallel {
+        Some(parallel) => match parallel.checkout_entry(state, index, entry)? {
+            crate::parallel_checkout::Outcome::Sequential(wrote) => Ok(CheckoutOne { wrote, enqueued: false }),
+            crate::parallel_checkout::Outcome::Enqueued => Ok(CheckoutOne { wrote: true, enqueued: true }),
+        },
+        None => Ok(CheckoutOne { wrote: state.checkout_entry(index, entry, None)?, enqueued: false }),
+    }
+}
+
+fn update_checkout_submodule(session: &mut Session<'_, '_>, index: &Index, entry: &Entry) -> Result<()> {
+    let directory = session.repository.work_tree.as_deref().unwrap_or(session.workspace.directory);
+    let gitmodules =
+        crate::submodule::Gitmodules::load(session.repository, session.odb, session.refs, index)?;
+    let ctx = crate::submodule::worktree::Ctx {
+        repository: session.repository,
+        environment: session.environment,
+        refs: session.refs,
+        odb: session.odb,
+        work_tree: directory,
+    };
+    crate::submodule::worktree::update_after_switch(&ctx, &gitmodules, &[], std::slice::from_ref(entry), true)
 }
 
 fn file_would_change(worktree: &Worktree<'_>, index: &Index, entry: &Entry) -> Result<bool> {
@@ -484,15 +563,8 @@ pub(super) fn read_blob_mm(session: &Session<'_, '_>, oid: &Oid) -> Result<Vec<u
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Driver {
-    Text,
-    Binary,
-    Union,
-}
-
-/// Upstream `ll_merge` driver selection: the `merge` attribute, and `conflict-marker-size`.
-fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Driver, usize)> {
+/// Upstream `ll_merge` attributes: the `merge` value, and `conflict-marker-size`.
+fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Option<crate::attributes::Value>, usize)> {
     use crate::attributes::{Attributes, Sources, Value as AttrValue};
     let attributes = Attributes::load(
         session.environment,
@@ -509,23 +581,7 @@ fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Driver, usize
     for warning in warnings {
         session.odb.notices().warning(warning);
     }
-    let driver = match values.get(b"merge".as_slice()) {
-        None | Some(AttrValue::True) | Some(AttrValue::Unset) => Driver::Text,
-        Some(AttrValue::False) => Driver::Binary,
-        Some(AttrValue::Value(name)) => match name.as_slice() {
-            b"text" => Driver::Text,
-            b"binary" => Driver::Binary,
-            b"union" => Driver::Union,
-            other => {
-                let name = String::from_utf8_lossy(other);
-                let key = format!("merge.{name}.driver");
-                if session.repository.config.get(&key).is_some() {
-                    return Err(Error::unsupported(format!("merge driver '{name}'")));
-                }
-                Driver::Text
-            }
-        },
-    };
+    let merge_attr = values.get(b"merge".as_slice()).cloned();
     let mut marker_size = crate::xmerge::DEFAULT_CONFLICT_MARKER_SIZE;
     if let Some(AttrValue::Value(value)) = values.get(b"conflict-marker-size".as_slice()) {
         let parsed = std::str::from_utf8(value).ok().and_then(|text| text.parse::<i64>().ok());
@@ -540,7 +596,7 @@ fn merge_driver(session: &Session<'_, '_>, path: &[u8]) -> Result<(Driver, usize
             }
         }
     }
-    Ok((driver, marker_size))
+    Ok((merge_attr, marker_size))
 }
 
 pub(super) fn conflict_style(options: &Options, config: &crate::config::Config) -> ConflictStyle {
@@ -591,27 +647,42 @@ fn checkout_merged(
     let theirs = read_blob_mm(session, &theirs_entry.oid)?;
     let style = conflict_style(options, &session.repository.config);
     let labels = super::merge_labels(session.repository);
-    let (driver, marker_size) = merge_driver(session, &path)?;
-    let (data, binary_conflict) = match driver {
-        Driver::Binary => {
-            if ours == theirs {
-                (ours.clone(), false)
-            } else {
-                (ours.clone(), true)
-            }
-        }
-        Driver::Union | Driver::Text => {
-            let favor = if driver == Driver::Union { crate::xmerge::Favor::Union } else { crate::xmerge::Favor::None };
-            let params = MergeParams {
-                style,
-                favor,
-                marker_size,
-                ..MergeParams::new(&labels[0], &labels[1], &labels[2])
-            };
-            let result = crate::xmerge::merge(&ancestor, &ours, &theirs, &params);
-            (result.data, false)
-        }
+    let (merge_attr, marker_size) = merge_driver(session, &path)?;
+    let request = crate::xmerge::driver::Request {
+        path: &path,
+        ancestor: &ancestor,
+        ours: &ours,
+        theirs: &theirs,
+        ancestor_label: Some(&labels[0]),
+        our_label: &labels[1],
+        their_label: &labels[2],
+        virtual_ancestor: false,
+        favor: crate::xmerge::Favor::None,
+        xdl_flags: 0,
+        style,
+        marker_size,
+        extra_marker_size: 0,
     };
+    let mut error_sink = Vec::new();
+    let (ret, data) = crate::xmerge::driver::merge(
+        session.environment,
+        &session.repository.config,
+        session.odb.notices(),
+        merge_attr.as_ref(),
+        &request,
+        &mut error_sink,
+    )?;
+    if !error_sink.is_empty() {
+        let text = error_sink.strip_suffix(b"\n").unwrap_or(&error_sink);
+        session.odb.notices().push(crate::odb::Notice::Plain(text.to_vec()));
+    }
+    if ret == crate::xmerge::driver::LL_MERGE_ERROR {
+        return Err(Error::Failed {
+            message: message([&"path '" as _, &path as _, &"': cannot merge" as _]),
+            status: 1,
+        });
+    }
+    let binary_conflict = ret == crate::xmerge::driver::LL_MERGE_BINARY_CONFLICT;
     if binary_conflict {
         let mut text = b"Cannot merge binary files: ".to_vec();
         text.extend_from_slice(&path);
@@ -648,7 +719,11 @@ fn unlink_entry(repository: &Repository, path: &[u8], mode: Mode) -> Result<()> 
     Ok(())
 }
 
-fn remove_scheduled_dirs(repository: &Repository, removed: &[Vec<u8>]) {
+fn remove_scheduled_dirs(
+    repository: &Repository,
+    environment: &crate::environment::Environment,
+    removed: &[Vec<u8>],
+) {
     let Some(root) = repository.work_tree.as_deref() else { return };
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     for path in removed {
@@ -665,7 +740,17 @@ fn remove_scheduled_dirs(repository: &Repository, removed: &[Vec<u8>]) {
         }
     }
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
+    let original_cwd = repository.original_cwd(environment);
     for dir in dirs {
+        let at_or_above_cwd = original_cwd.as_deref().is_some_and(|cwd| {
+            cwd == dir.as_slice()
+                || (cwd.len() > dir.len()
+                    && cwd.starts_with(&dir)
+                    && cwd[dir.len()] == b'/')
+        });
+        if at_or_above_cwd {
+            continue;
+        }
         let _ = fs::remove_dir(root.join(OsStr::from_bytes(&dir)));
     }
 }

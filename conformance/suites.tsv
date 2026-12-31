@@ -12,7 +12,7 @@ t0009-git-dir-validation	B	S01	required
 t0010-racy-git	C	S07	required	
 t0012-help	I	S01	required	
 t0013-sha1dc	A	S03	required	
-t0014-alias	B	S02	required	
+t0014-alias	B	S02	required		run-command
 t0017-env-helper	I	S01	required	
 t0018-advice	I	S01	required	
 t0019-json-writer	H	S01	excluded	owner approval 2026-12-24: the cases check only upstream test-tool code, never xgit
@@ -141,7 +141,7 @@ t1417-reflog-updateref	B	S05	required
 t1418-reflog-exists	B	S05	required	
 t1419-exclude-refs	B	S05	required	
 t1420-lost-found	A	S03	required	
-t1421-reflog-write	B	S05	required	
+t1421-reflog-write	B	S05	required		refs,reftable
 t1422-show-ref-exists	B	S05	required	
 t1423-ref-backend	B	S05	required	
 t1430-bad-ref-name	B	S05	required	
@@ -509,7 +509,7 @@ t4212-log-corrupt	D	S06	required
 t4213-log-tabexpand	D	S06	required	
 t4214-log-graph-octopus	D	S06	required	
 t4215-log-skewed-merges	D	S06	required	
-t4216-log-bloom	G	S17	required	
+t4216-log-bloom	G	S17	required		crates/xgit-core/src/archive/run_local.rs
 t4217-log-limit	D	S06	required	
 t4218-log-graph-indentation	D	S06	required	
 t4219-log-follow-merge	D	S06	required	
@@ -522,7 +522,7 @@ t4257-am-interactive	E	S09	required
 t4258-am-quoted-cr	E	S09	required	
 t4300-merge-tree	E	S11	required	
 t4301-merge-tree-write-tree	E	S11	required	
-t5000-tar-tree	F	S15	required	
+t5000-tar-tree	F	S15	required		crates/xgit-core/src/odb/,crates/xgit-core/src/zlib.rs
 t5001-archive-attr	F	S15	required	
 t5002-archive-attr-pattern	F	S15	required	
 t5003-archive-zip	F	S15	required	
@@ -621,7 +621,7 @@ t5537-fetch-shallow	F	S13	required
 t5538-push-shallow	F	S14	required	
 t5539-fetch-http-shallow	F	S13	required	
 t5540-http-push-webdav	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
-t5541-http-push-smart	F	S14	required	
+t5541-http-push-smart	F	S14	required		receive-pack
 t5542-push-http-shallow	F	S14	required	
 t5543-atomic-push	F	S14	required	
 t5544-pack-objects-hook	F	S14	required	
@@ -631,7 +631,7 @@ t5547-push-quarantine	F	S14	required
 t5548-push-porcelain	F	S14	required	
 t5549-fetch-push-http	F	S14	required	
 t5550-http-fetch-dumb	F	S14	excluded	dumb HTTP, WebDAV push and HTTP/2: surface.md exclusion
-t5551-http-fetch-smart	F	S13	required	
+t5551-http-fetch-smart	F	S13	required		parallel-checkout,convert,cow,attributes
 t5552-skipping-fetch-negotiator	F	S13	required	
 t5553-set-upstream	F	S12	required	
 t5554-noop-fetch-negotiator	F	S13	required	
@@ -653,7 +653,7 @@ t5572-pull-submodule	I	S16	required
 t5573-pull-verify-signatures	E	S08	required	
 t5574-fetch-output	F	S13	required	
 t5580-unc-paths	I	S01	excluded	Windows only: surface.md exclusion
-t5581-http-curl-verbose	F	S13	required	
+t5581-http-curl-verbose	F	S13	required		scripts/verify-deps.sh
 t5582-fetch-negative-refspec	F	S13	required	
 t5583-push-branches	F	S14	required	
 t5584-http-429-retry	F	S13	required	
@@ -690,7 +690,7 @@ t5730-protocol-v2-bundle-uri-file	F	S13	excluded	owner approval 2026-12-24: no c
 t5731-protocol-v2-bundle-uri-git	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
 t5732-protocol-v2-bundle-uri-http	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
 t5750-bundle-uri-parse	F	S13	excluded	owner approval 2026-12-24: no caller found by source scan or trace: bundle-uri; an empty fetch.bundleURI, which is in use, must still work
-t5801-remote-helpers	F	S14	required	
+t5801-remote-helpers	F	S14	required		transport
 t5802-connect-helper	F	S13	required	
 t5810-proto-disable-local	F	S13	required	
 t5811-proto-disable-git	F	S14	required	

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::config::{Config, Entry};
 use crate::environment::Environment;
 use crate::fsck_object::{self, MsgId};
-use crate::oid::HashKind;
+use crate::oid::{HashKind, Oid};
 use crate::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +22,64 @@ pub enum DenyAction {
 enum FsckOverride {
     SkipList(PathBuf),
     Message { id: MsgId, value: Vec<u8> },
+}
+
+/// One `receive.procReceiveRefs` pattern with its modifiers. Ported from `proc_receive_ref_append`
+/// of upstream `builtin/receive-pack.c`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcReceiveRef {
+    want_add: bool,
+    want_delete: bool,
+    want_modify: bool,
+    negative: bool,
+    prefix: Vec<u8>,
+}
+
+impl ProcReceiveRef {
+    fn parse(value: &[u8]) -> Self {
+        let (wants, prefix) = match value.iter().position(|&byte| byte == b':') {
+            Some(colon) => {
+                let (mut add, mut delete, mut modify, mut negative) = (false, false, false, false);
+                for &byte in &value[..colon] {
+                    match byte {
+                        b'a' => add = true,
+                        b'd' => delete = true,
+                        b'm' => modify = true,
+                        b'!' => negative = true,
+                        _ => {}
+                    }
+                }
+                ((add, delete, modify, negative), &value[colon + 1..])
+            }
+            None => ((true, true, true, false), value),
+        };
+        let mut end = prefix.len();
+        while end > 0 && prefix[end - 1] == b'/' {
+            end -= 1;
+        }
+        Self {
+            want_add: wants.0,
+            want_delete: wants.1,
+            want_modify: wants.2,
+            negative: wants.3,
+            prefix: prefix[..end].to_vec(),
+        }
+    }
+
+    /// Whether a command with these ids falls under this pattern.
+    pub fn matches(&self, old_oid: &Oid, new_oid: &Oid, ref_name: &[u8]) -> bool {
+        if !self.want_add && old_oid.is_null() {
+            return false;
+        } else if !self.want_delete && new_oid.is_null() {
+            return false;
+        } else if !self.want_modify && !old_oid.is_null() && !new_oid.is_null() {
+            return false;
+        }
+        let inside = ref_name
+            .strip_prefix(self.prefix.as_slice())
+            .is_some_and(|remains| remains.is_empty() || remains[0] == b'/');
+        if inside { !self.negative } else { self.negative }
+    }
 }
 
 /// Everything of `receive.*`, `transfer.*` and `repack.*` that this command obeys.
@@ -43,6 +101,10 @@ pub struct Settings {
     pub max_input_size: Option<u64>,
     pub hidden_refs: Vec<Vec<u8>>,
     pub unpack_limit: u64,
+    pub proc_receive_refs: Vec<ProcReceiveRef>,
+    pub cert_nonce_seed: Option<Vec<u8>>,
+    pub cert_nonce_slop_limit: u64,
+    pub shallow_update: bool,
 }
 
 impl Settings {
@@ -64,6 +126,10 @@ impl Settings {
             max_input_size: None,
             hidden_refs: Vec::new(),
             unpack_limit: 100,
+            proc_receive_refs: Vec::new(),
+            cert_nonce_seed: None,
+            cert_nonce_slop_limit: 0,
+            shallow_update: false,
         };
         for key in ["transfer.unpacklimit", "receive.unpacklimit"] {
             if let Some(entry) = config.get(key)
@@ -72,11 +138,7 @@ impl Settings {
                 settings.unpack_limit = value;
             }
         }
-        let mut cert_nonce_seed = None;
-        let mut cert_nonce_slop = None;
-        let mut proc_receive_refs = Vec::new();
         let mut auto_update_server_info = false;
-        let mut shallow_update = false;
         for entry in config.entries() {
             let key = entry.key.as_slice();
             match key {
@@ -101,9 +163,11 @@ impl Settings {
                 b"repack.usedeltabaseoffset" => settings.prefer_ofs_delta = entry.flag()?,
                 b"receive.updateserverinfo" => auto_update_server_info = entry.flag()?,
                 b"receive.autogc" => settings.auto_gc = entry.flag()?,
-                b"receive.shallowupdate" => shallow_update = entry.flag()?,
-                b"receive.certnonceseed" => cert_nonce_seed = Some(require_value(entry)?.to_vec()),
-                b"receive.certnonceslop" => cert_nonce_slop = Some(entry.size()?),
+                b"receive.shallowupdate" => settings.shallow_update = entry.flag()?,
+                b"receive.certnonceseed" => {
+                    settings.cert_nonce_seed = Some(require_value(entry)?.to_vec());
+                }
+                b"receive.certnonceslop" => settings.cert_nonce_slop_limit = entry.size()?,
                 b"receive.advertiseatomic" => settings.advertise_atomic_push = entry.flag()?,
                 b"receive.advertisepushoptions" => settings.advertise_push_options = entry.flag()?,
                 b"receive.keepalive" => {
@@ -113,7 +177,9 @@ impl Settings {
                     let value = entry.integer()?;
                     settings.max_input_size = (value > 0).then_some(value as u64);
                 }
-                b"receive.procreceiverefs" => proc_receive_refs.push(require_value(entry)?.to_vec()),
+                b"receive.procreceiverefs" => {
+                    settings.proc_receive_refs.push(ProcReceiveRef::parse(require_value(entry)?));
+                }
                 b"transfer.advertisesid" => settings.advertise_sid = entry.flag()?,
                 _ => {
                     if let Some(rest) = key.strip_prefix(b"receive.fsck.") {
@@ -122,17 +188,8 @@ impl Settings {
                 }
             }
         }
-        if cert_nonce_seed.is_some() || cert_nonce_slop.is_some() {
-            return Err(Error::unsupported("push certificates in receive-pack"));
-        }
-        if !proc_receive_refs.is_empty() {
-            return Err(Error::unsupported("receive.procReceiveRefs in receive-pack"));
-        }
         if auto_update_server_info {
             return Err(Error::unsupported("receive.updateServerInfo in receive-pack"));
-        }
-        if shallow_update {
-            return Err(Error::unsupported("receive.shallowUpdate in receive-pack"));
         }
         Ok(settings)
     }

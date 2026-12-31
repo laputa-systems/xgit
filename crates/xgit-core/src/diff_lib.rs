@@ -1,12 +1,14 @@
 //! Comparing the index and worktree with trees, ported from upstream `diff-lib.c` and the
 //! stat-matching parts of `read-cache.c`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use crate::cache_tree::{self, CacheTree};
 use crate::diff::combine::{self, CombinedParent, CombinedPath};
 use crate::config::TextEntry;
 use crate::diff::options::handle_ignore_submodules_arg;
@@ -18,7 +20,7 @@ use crate::index::{Entry, Index, Stage, Storage, Trust, Worktree, is_missing};
 use crate::object::ObjectKind;
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
-use crate::pathspec::{Interesting, Pathspec};
+use crate::pathspec::{AttrLookup, Interesting};
 use crate::refs::Refs;
 use crate::repository::{Discovery, Repository};
 use crate::tree::{self, Mode};
@@ -52,14 +54,30 @@ struct TreeLeaf {
 }
 
 
+fn entry_selected(
+    options: &DiffOptions,
+    path: &[u8],
+    attrs: Option<AttrLookup<'_>>,
+) -> Result<bool> {
+    Ok(prefix_matches(options, path)
+        && options
+            .pathspec
+            .match_pathspec_with_attrs(path, 0, None, false, attrs)?
+            .is_matched())
+}
+
 fn collect_at(
     odb: &Odb,
     oid: &Oid,
     data: &[u8],
     base: &mut Vec<u8>,
     depth: i64,
-    pathspec: &Pathspec,
+    options: &DiffOptions,
     max_depth: i64,
+    attrs: Option<AttrLookup<'_>>,
+    cache_tree: Option<&CacheTree>,
+    entries: &[Entry],
+    diff_index_cached: bool,
     out: &mut Vec<TreeLeaf>,
 ) -> Result<()> {
     if depth > max_depth {
@@ -69,7 +87,9 @@ fn collect_at(
     for entry in tree::entries(data, oid.kind()) {
         let entry = entry?;
         if state != Interesting::AllEntriesInteresting {
-            state = pathspec.tree_entry_interesting(entry.name, entry.mode, base);
+            state = options
+                .pathspec
+                .tree_entry_interesting_with_attrs(entry.name, entry.mode, base, attrs)?;
             if state == Interesting::AllEntriesNotInteresting {
                 break;
             }
@@ -80,6 +100,26 @@ fn collect_at(
         let base_len = base.len();
         base.extend_from_slice(entry.name);
         if entry.mode == Mode::DIRECTORY {
+            if let Some(cache) = cache_tree
+                && let Some((pos, count)) = cache.matched_entries(base, &entry.oid, entries)
+            {
+                if !diff_index_cached && pos.saturating_add(count) > entries.len() {
+                    odb.notices().error("corrupted cache-tree has entries not present in index");
+                    return Err(Error::Status(128));
+                }
+                let end = pos.saturating_add(count).min(entries.len());
+                for ce in &entries[pos..end] {
+                    if entry_selected(options, &ce.path, attrs)? {
+                        out.push(TreeLeaf {
+                            path: ce.path.clone(),
+                            mode: ce.mode,
+                            oid: ce.oid,
+                        });
+                    }
+                }
+                base.truncate(base_len);
+                continue;
+            }
             base.push(b'/');
             let Some((child_oid, child)) = odb.read_peeled(&entry.oid, ObjectKind::Tree)? else {
                 return Err(Error::fatal(format!("unable to read tree ({})", entry.oid)));
@@ -90,8 +130,12 @@ fn collect_at(
                 &child.data,
                 base,
                 depth + 1,
-                pathspec,
+                options,
                 max_depth,
+                attrs,
+                cache_tree,
+                entries,
+                diff_index_cached,
                 out,
             )?;
             base.truncate(base_len);
@@ -526,7 +570,7 @@ fn get_stat_data(
     let mut oid = entry.oid;
     let mut mode = entry.mode;
     let mut dirty_submodule = 0u8;
-    if !cached && !entry.uptodate {
+    if !cached && !entry.uptodate && !entry.fsmonitor_valid {
         let Some(worktree) = worktree else { return Ok(None) };
         let meta = match check_removed(worktree, entry)? {
             Removed::Present(meta) => meta,
@@ -702,6 +746,19 @@ pub fn run_diff_index(
         .config
         .integer("core.maxtreedepth")?
         .unwrap_or(diff::DEFAULT_MAX_TREE_DEPTH);
+    let attrs = diff_env.attributes.map(|attributes| AttrLookup {
+        attributes,
+        sources: diff_env.sources,
+    });
+    let expanded = expand_index(odb, index)?;
+    let entries = expanded.as_slice();
+    // Sparse cache trees count a sparse directory as one entry while the diff walks expanded
+    // entries, so only an expanded index uses the cache-tree fast path.
+    let cache_tree = match index.extension(cache_tree::EXTENSION).filter(|_| !index.is_sparse()) {
+        Some(data) => CacheTree::read(data, odb.hash())?,
+        None => None,
+    };
+    let diff_index_cached = flags.cached && !options.find_copies_harder;
     let mut leaves = Vec::new();
     let mut base = Vec::new();
     collect_at(
@@ -710,8 +767,12 @@ pub fn run_diff_index(
         &root_object.data,
         &mut base,
         0,
-        &options.pathspec,
+        options,
         max_depth,
+        attrs,
+        cache_tree.as_ref(),
+        entries,
+        diff_index_cached,
         &mut leaves,
     )?;
     leaves.retain(|leaf| prefix_matches(options, &leaf.path));
@@ -721,9 +782,6 @@ pub fn run_diff_index(
     } else {
         Some(Worktree::open(repository, environment, odb)?)
     };
-
-    let expanded = expand_index(odb, index)?;
-    let entries = expanded.as_slice();
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut at = 0usize;
     while at < entries.len() {
@@ -733,7 +791,10 @@ pub fn run_diff_index(
             end += 1;
         }
         let selected = prefix_matches(options, path)
-            && options.pathspec.match_pathspec(path, 0, None, false).is_matched();
+            && options
+                .pathspec
+                .match_pathspec_with_attrs(path, 0, None, false, attrs)?
+                .is_matched();
         if selected {
             if entries[at..end].iter().any(|entry| entry.stage != Stage::Merged) {
                 groups.push((at, end));
@@ -894,11 +955,19 @@ pub fn run_diff_files(
     let hash = odb.hash();
     let entries = index.entries();
     let mut queue = Queue::new(options, hash, repository, index);
+    let attrs = diff_env.attributes.map(|attributes| AttrLookup {
+        attributes,
+        sources: diff_env.sources,
+    });
     let mut i = 0usize;
     while i < entries.len() {
         let first = &entries[i];
         let selected = prefix_matches(queue.options, &first.path)
-            && queue.options.pathspec.match_pathspec(&first.path, 0, None, false).is_matched();
+            && queue
+                .options
+                .pathspec
+                .match_pathspec_with_attrs(&first.path, 0, None, false, attrs)?
+                .is_matched();
         if !selected {
             i += 1;
             continue;
@@ -968,7 +1037,7 @@ pub fn run_diff_files(
             }
             continue;
         }
-        let (changed, newmode, dirty_submodule) = if entry.assume_valid {
+        let (changed, newmode, dirty_submodule) = if entry.assume_valid || entry.fsmonitor_valid {
             (false, entry.mode, 0u8)
         } else {
             match check_removed(&worktree, entry)? {
@@ -1262,7 +1331,7 @@ impl Materializer<'_, '_> {
 
     fn hash_path(&mut self, path: &[u8], meta: &Metadata) -> Result<Oid> {
         self.start()?;
-        self.worktree.hash_file(self.index, path, meta, Storage::Write)
+        self.worktree.hash_file(self.index, path, meta, Storage::Temporary)
     }
 
     fn materialize(&mut self, spec: &mut FileSpec) -> Result<()> {
@@ -1537,4 +1606,65 @@ fn expand_sparse_tree(
         base.truncate(base_len);
     }
     Ok(())
+}
+
+fn tree_blob_map(odb: &Odb, tree_oid: &Oid) -> Result<BTreeMap<Vec<u8>, (Mode, Oid)>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![(Vec::new(), *tree_oid)];
+    while let Some((prefix, oid)) = stack.pop() {
+        let Some((root, object)) = odb.read_peeled(&oid, ObjectKind::Tree)? else {
+            return Err(Error::fatal(format!("unable to read tree ({oid})")));
+        };
+        let mut children = Vec::new();
+        for entry in tree::entries(&object.data, root.kind()) {
+            let entry = entry?;
+            let mut path = prefix.clone();
+            path.extend_from_slice(entry.name);
+            if entry.mode == Mode::DIRECTORY {
+                path.push(b'/');
+                children.push((path, entry.oid));
+            } else {
+                out.insert(path, (entry.mode, entry.oid));
+            }
+        }
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    Ok(out)
+}
+
+/// Upstream `repo_index_has_changes`: the paths on which the index differs from the tree.
+/// Sparse directory entries are compared by their contents, and unmerged paths are listed.
+///
+/// # Errors
+///
+/// Fails when the tree or an expanded sparse directory tree cannot be read.
+pub fn index_changes_from_tree(
+    odb: &Odb,
+    index: &Index,
+    tree_oid: &Oid,
+    ignore_intent_to_add: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let tree = tree_blob_map(odb, tree_oid)?;
+    let expanded = expand_index(odb, index)?;
+    let mut index_entries: BTreeMap<Vec<u8>, (Mode, Oid)> = BTreeMap::new();
+    let mut changed: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for entry in expanded {
+        if entry.stage != Stage::Merged {
+            changed.insert(entry.path.clone());
+            index_entries.remove(&entry.path);
+            continue;
+        }
+        if ignore_intent_to_add && entry.intent_to_add {
+            continue;
+        }
+        index_entries.insert(entry.path, (entry.mode, entry.oid));
+    }
+    for path in tree.keys().chain(index_entries.keys()) {
+        if tree.get(path) != index_entries.get(path) {
+            changed.insert(path.clone());
+        }
+    }
+    Ok(changed.into_iter().collect())
 }

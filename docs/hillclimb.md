@@ -62,6 +62,10 @@ failure in your script points at your command. If xgit itself starts `git`, the 
 - **Answer as you read.** A command that takes a list on standard input answers each line before it
   waits for the next one. Upstream does, and a program that talks to it would hang otherwise.
 - **Correct first.** No caching, threads or tuning beyond what the behavior needs.
+- **Fit the 128 KiB stack.** `t5551-http-fetch-smart` case 30 runs `git clone --ref-format=reftable` under
+  `ulimit -s 128` in a debug build. Keep large buffers and run state off the stack in the clone, checkout
+  and inflate paths: box state structs, allocate chunks with `vec!`, and split rare branches into helpers.
+  A `ulimit -s 128 && git clone <path> dst` or `git checkout -f` is the quick check.
 - **Record every source.** Each new file needs a row in `docs/provenance.tsv`. Port from Grit,
   Gitoxide (MIT) or historical grit-git and upstream (GPL-2.0-only). Check the donor file's own
   header first and keep its notices.

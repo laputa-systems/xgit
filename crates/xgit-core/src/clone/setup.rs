@@ -41,13 +41,26 @@ fn write_config_value(
     result
 }
 
-pub fn set_config(
+/// Upstream `repo_config_set_multivar_gently`: changes the file without reporting a setting.
+pub fn set_config_gently(
     environment: &Environment,
     repository: &Repository,
     key: &[u8],
     value: &[u8],
 ) -> Result<()> {
     write_config_value(environment, repository, key, Some(value), Pattern::Any)
+}
+
+/// Upstream `repo_config_set`: writes the setting and reports it to trace2 as a parameter.
+pub fn set_config(
+    environment: &Environment,
+    repository: &Repository,
+    key: &[u8],
+    value: &[u8],
+) -> Result<()> {
+    set_config_gently(environment, repository, key, value)?;
+    crate::trace2::setting_written(key, Some(value));
+    Ok(())
 }
 
 
@@ -278,14 +291,14 @@ pub fn partial_clone_register(
             existing_spec = entry.value.clone();
         }
     }
-    if promisor && existing_spec.is_some() {
+    if existing_spec.is_some() {
         return Ok(());
     }
-    let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(0);
-    if version < 1 {
-        set_config(environment, repository, b"core.repositoryformatversion", b"1")?;
-    }
     if !promisor {
+        let version = repository.config.integer("core.repositoryformatversion")?.unwrap_or(0);
+        if version < 1 {
+            set_config(environment, repository, b"core.repositoryformatversion", b"1")?;
+        }
         let mut key = b"remote.".to_vec();
         key.extend_from_slice(remote_name);
         key.extend_from_slice(b".promisor");
@@ -302,6 +315,7 @@ pub fn partial_clone_register(
 
 pub struct FetchSettings<'a> {
     pub upload_pack: &'a [u8],
+    pub family: crate::connect::Family,
     pub verbosity: i32,
     pub progress: bool,
     pub include_tag: bool,
@@ -338,6 +352,7 @@ pub fn fetch_mapped_refs(
                 name: reference.name.clone(),
                 oid: reference.old_oid,
                 status: fetch_pack::MatchStatus::NotMatched,
+                exact_oid: reference.exact_oid,
             });
         }
         if sought.is_empty() {
@@ -346,6 +361,7 @@ pub fn fetch_mapped_refs(
                     name: reference.name.clone(),
                     oid: reference.old_oid,
                     status: fetch_pack::MatchStatus::NotMatched,
+                    exact_oid: reference.exact_oid,
                 });
             }
         }
@@ -354,10 +370,12 @@ pub fn fetch_mapped_refs(
         }
         let mut args = fetch_pack::Args {
             uploadpack: settings.upload_pack.to_vec(),
+            family: settings.family,
             ..fetch_pack::Args::default()
         };
         args.quiet = settings.verbosity < 0;
         args.lock_pack = true;
+        args.pack_lockfiles = true;
         args.keep_pack = true;
         args.use_thin_pack = true;
         args.include_tag = settings.include_tag;
@@ -415,7 +433,7 @@ pub fn unlock_pack(lockfiles: &[Vec<u8>]) {
 }
 
 pub fn parse_filter(raw: &[u8]) -> Result<Filter> {
-    fetch_pack::Filter::parse(raw)
+    fetch_pack::Filter::parse_allow_auto(raw)
 }
 
 pub fn progress_enabled(environment: &Environment, option: Option<bool>, verbosity: i32) -> bool {

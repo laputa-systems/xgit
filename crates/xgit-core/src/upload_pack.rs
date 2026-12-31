@@ -90,7 +90,11 @@ impl Policy {
                 b"uploadpack.allowfilter" => policy.allow_filter = entry.flag()?,
                 b"uploadpack.allowrefinwant" => policy.allow_ref_in_want = entry.flag()?,
                 b"uploadpack.allowsidebandall" => policy.allow_sideband_all = entry.flag()?,
-                b"uploadpack.blobpackfileuri" => policy.allow_packfile_uris = entry.value.is_some(),
+                b"uploadpack.blobpackfileuri" => {
+                    if entry.value.is_some() {
+                        policy.allow_packfile_uris = true;
+                    }
+                }
                 b"uploadpack.keepalive" => {
                     let value = entry.small_integer()?;
                     policy.keepalive = if value == 0 { -1 } else { value };
@@ -153,12 +157,8 @@ impl Policy {
             if entry.key.as_slice() == b"uploadpack.packobjectshook" {
                 policy.pack_objects_hook = Some(entry.string()?.to_vec());
             }
-            if entry.key.as_slice() == b"uploadpack.lazyfetchtrusted"
-                && entry.value.as_deref().is_some_and(|path| path_matches_git_dir(path, git_dir))
-            {
-                policy.lazy_fetch_trusted = true;
-            }
         }
+        policy.lazy_fetch_trusted = lazy_fetch_trusted(protected, environment, git_dir);
         policy.allow_sideband_all |= environment.flag("GIT_TEST_SIDEBAND_ALL", false)?;
         if policy.advertise_sid {
             let mut copy = environment.clone();
@@ -203,9 +203,60 @@ fn default_user_agent(environment: &Environment) -> Vec<u8> {
     redact_user_agent(&agent)
 }
 
-fn path_matches_git_dir(path: &[u8], git_dir: &Path) -> bool {
-    let target = git_dir.as_os_str().as_bytes();
-    path == target || path.strip_suffix(b"/").is_some_and(|trimmed| trimmed == target)
+/// Whether the protected `uploadpack.lazyFetchTrusted` list names this repository's git
+/// directory, after the same path interpolation and real-path normalization upstream uses.
+fn lazy_fetch_trusted(protected: &Config, environment: &Environment, git_dir: &Path) -> bool {
+    let Ok(target) = crate::config::real_path(git_dir) else { return false };
+    let target = target.as_os_str().as_bytes();
+    let mut trusted = false;
+    for entry in protected.entries() {
+        if entry.key.as_slice() != b"uploadpack.lazyfetchtrusted" {
+            continue;
+        }
+        let Some(value) = entry.value.as_deref() else {
+            trusted = false;
+            continue;
+        };
+        if value.is_empty() {
+            trusted = false;
+            continue;
+        }
+        if value == b"*" {
+            trusted = true;
+            continue;
+        }
+        let Ok(Some(allowed)) = crate::config::pathname(environment, value) else {
+            continue;
+        };
+        let allowed = allowed.as_os_str().as_bytes();
+        if allowed.first() != Some(&b'/') {
+            warn_not_absolute(allowed);
+            continue;
+        }
+        let Ok(normalized) = crate::config::real_path(Path::new(std::ffi::OsStr::from_bytes(allowed))) else {
+            continue;
+        };
+        let normalized = normalized.as_os_str().as_bytes();
+        if normalized.last() == Some(&b'*')
+            && normalized.get(normalized.len().wrapping_sub(2)) == Some(&b'/')
+        {
+            if target.starts_with(&normalized[..normalized.len() - 1]) {
+                trusted = true;
+            }
+        } else if target == normalized {
+            trusted = true;
+        }
+    }
+    trusted
+}
+
+fn warn_not_absolute(path: &[u8]) {
+    if let Some(mut stderr) = crate::system::stderr_file() {
+        let mut line = b"warning: uploadpack.lazyfetchtrusted '".to_vec();
+        line.extend_from_slice(path);
+        line.extend_from_slice(b"' not absolute\n");
+        let _ = stderr.write_all(&line);
+    }
 }
 
 pub(crate) struct HiddenRules {
@@ -308,6 +359,25 @@ impl Namespace {
     }
 }
 
+/// Writes one packet without recording it in the client's packet trace, as upstream
+/// `send_sideband` does for sideband data.
+pub(crate) fn raw_packet(out: &mut dyn Write, data: &[u8]) -> Result<()> {
+    let length = data.len() + 4;
+    if length > pktline::MAX_PACKET {
+        return Err(Error::fatal(format!("protocol error: bad line length {length}")));
+    }
+    let header = format!("{length:04x}");
+    out.write_all(header.as_bytes())
+        .and_then(|()| out.write_all(data))
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                Error::ClosedOutput
+            } else {
+                Error::fatal(format!("write failure: {}", errno_text(&error)))
+            }
+        })
+}
+
 pub(crate) fn packet(out: &mut dyn Write, data: &[u8]) -> Result<()> {
     let mut handle = out;
     pktline::write(&mut handle, data).map_err(|error| match error {
@@ -360,7 +430,7 @@ pub(crate) fn sideband(out: &mut dyn Write, band: u8, data: &[u8], packet_max: u
         let mut line = Vec::with_capacity(part.len() + 1);
         line.push(band);
         line.extend_from_slice(part);
-        packet(out, &line)?;
+        raw_packet(out, &line)?;
     }
     Ok(())
 }
@@ -376,7 +446,7 @@ impl PacketWriter<'_> {
             let mut data = Vec::with_capacity(line.len() + 1);
             data.push(1);
             data.extend_from_slice(line);
-            packet(self.out, &data)
+            raw_packet(self.out, &data)
         } else {
             packet(self.out, line)
         }
@@ -391,7 +461,11 @@ impl PacketWriter<'_> {
     pub fn error(&mut self, text: &[u8]) -> Result<()> {
         let mut data = if self.sideband { vec![3] } else { b"ERR ".to_vec() };
         data.extend_from_slice(text);
-        packet(self.out, &data)
+        if self.sideband {
+            raw_packet(self.out, &data)
+        } else {
+            packet(self.out, &data)
+        }
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -423,26 +497,18 @@ pub(crate) struct Service {
     pub namespace: Namespace,
     pub repo_shallow_active: bool,
     pub repo_shallows: BTreeSet<Oid>,
+    /// The `promisor-remote` capability value, when the server advertises one.
+    pub promisor_info: Option<Vec<u8>>,
 }
 
 impl Service {
     pub fn open(repository: Repository, environment: Environment, directory: &Path) -> Result<Self> {
         let protected = Config::load_protected(&environment)?;
         let policy = Policy::read(&repository.config, &protected, &environment, &repository.git_dir)?;
-        if policy.allow_packfile_uris {
-            return Err(Error::unsupported("uploadpack.blobPackfileUri"));
-        }
-        if policy.promisor_advertise {
-            return Err(Error::unsupported("promisor.advertise"));
-        }
-        if policy.advertise_bundle_uris {
-            return Err(Error::unsupported("uploadpack.advertiseBundleURIs"));
-        }
         let hidden = HiddenRules::read(&repository.config)?;
         let namespace = Namespace::read(&environment)?;
         let hash = repository.format.hash;
         let refs = Refs::open(&repository)?;
-        let mut odb = Odb::open(&repository, &environment, directory, &refs)?.without_replacements();
         let lazy_ok = match environment.get("GIT_NO_LAZY_FETCH") {
             Some(value) => {
                 let text = value.as_bytes();
@@ -450,14 +516,21 @@ impl Service {
             }
             None => policy.lazy_fetch_trusted,
         };
+        let mut service_environment = environment;
         if !lazy_ok {
-            odb = odb.without_lazy_fetch();
+            service_environment.set("GIT_NO_LAZY_FETCH", "1");
         }
+        let odb = Odb::open(&repository, &service_environment, directory, &refs)?.without_replacements();
+        let promisor_info = if policy.promisor_advertise {
+            crate::promisor::promisor_remote_info(&repository)?
+        } else {
+            None
+        };
         let (repo_shallow_active, repo_shallows) =
-            crate::shallow::repository_shallows(&repository, &environment, directory, hash)?;
+            crate::shallow::repository_shallows(&repository, &service_environment, directory, hash)?;
         Ok(Self {
             repository,
-            environment,
+            environment: service_environment,
             directory: directory.to_owned(),
             hash,
             odb,
@@ -467,6 +540,7 @@ impl Service {
             namespace,
             repo_shallow_active,
             repo_shallows,
+            promisor_info,
         })
     }
 
@@ -495,8 +569,9 @@ impl Service {
 
     pub fn refs_list(&self) -> Result<Vec<RefEntry>> {
         let prefix = self.namespace.list_prefix();
+        let ref_paranoia = self.environment.flag("GIT_REF_PARANOIA", true)?;
         let mut refs = Vec::new();
-        for reference in self.refs.list(&prefix)? {
+        for reference in self.refs.list_advertised(&prefix, ref_paranoia)? {
             let name = self.namespace.strip(&reference.name).to_vec();
             refs.push(RefEntry {
                 name,
@@ -603,6 +678,7 @@ pub(crate) struct UploadData {
     pub sent_shallows: HashSet<Oid>,
     pub extra_edge: Vec<Oid>,
     pub shallow_nr: usize,
+    pub uri_protocols: Vec<Vec<u8>>,
 }
 
 impl UploadData {
@@ -643,6 +719,7 @@ impl UploadData {
             sent_shallows: HashSet::new(),
             extra_edge: Vec::new(),
             shallow_nr: 0,
+            uri_protocols: Vec::new(),
         }
     }
 
@@ -727,14 +804,7 @@ fn parse_deepen_since(text: &[u8]) -> Option<u64> {
 }
 
 pub(crate) fn filter_config_name(filter: &FilterOptions) -> &'static str {
-    match filter {
-        FilterOptions::BlobNone => "blob:none",
-        FilterOptions::BlobLimit(_) => "blob:limit",
-        FilterOptions::TreeDepth(_) => "tree",
-        FilterOptions::SparseOid(_) => "sparse:oid",
-        FilterOptions::ObjectType(_) => "object:type",
-        FilterOptions::Combine(_) => "combine",
-    }
+    crate::list_filter::config_name(filter)
 }
 
 fn filter_allowed(policy: &Policy, name: &[u8]) -> bool {
@@ -772,7 +842,7 @@ pub(crate) fn parse_filter_option(existing: &mut Option<FilterOptions>, raw: &[u
     if existing.is_some() {
         return Err(Error::fatal("multiple filter-specs cannot be combined"));
     }
-    crate::list_objects::parse_filter(existing, raw)
+    crate::list_filter::parse_filter(existing, raw)
 }
 
 fn commit_headers(service: &Service, oid: &Oid) -> Result<crate::commit_object::Headers> {
@@ -1026,8 +1096,12 @@ impl UploadData {
     }
 }
 
-fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
-    let policy = &service.policy;
+fn v0_capability_text(
+    policy: &Policy,
+    hash: HashKind,
+    head_target: Option<&[u8]>,
+    no_done: bool,
+) -> Vec<u8> {
     let mut caps = V0_CAPABILITIES.as_bytes().to_vec();
     if policy.allow_uor & ALLOW_TIP_SHA1 != 0 {
         caps.extend_from_slice(b" allow-tip-sha1-in-want");
@@ -1035,18 +1109,16 @@ fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
     if policy.allow_uor & ALLOW_REACHABLE_SHA1 != 0 {
         caps.extend_from_slice(b" allow-reachable-sha1-in-want");
     }
-    if data.no_done {
+    if no_done {
         caps.extend_from_slice(b" no-done");
     }
-    if matches!(service.head_oid(), Ok(Some(_)))
-        && let Ok(Some(target)) = service.head_target()
-    {
+    if let Some(target) = head_target {
         let check = RefNameOptions { allow_onelevel: true, refspec_pattern: false };
         if crate::refname::check_refname_format(b"HEAD", check)
-            && crate::refname::check_refname_format(&target, check)
+            && crate::refname::check_refname_format(target, check)
         {
             caps.extend_from_slice(b" symref=HEAD:");
-            caps.extend_from_slice(&target);
+            caps.extend_from_slice(target);
         }
     }
     if policy.allow_filter {
@@ -1057,10 +1129,58 @@ fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
         caps.extend_from_slice(session);
     }
     caps.extend_from_slice(b" object-format=");
-    caps.extend_from_slice(service.hash.name().as_bytes());
+    caps.extend_from_slice(hash.name().as_bytes());
     caps.extend_from_slice(b" agent=");
     caps.extend_from_slice(&policy.user_agent);
     caps
+}
+
+fn v0_capabilities(service: &Service, data: &UploadData) -> Vec<u8> {
+    let head_target = match service.head_oid() {
+        Ok(Some(_)) => service.head_target().ok().flatten(),
+        _ => None,
+    };
+    v0_capability_text(&service.policy, service.hash, head_target.as_deref(), data.no_done)
+}
+
+/// The v0 ref advertisement lines a protocol v1 server sends after its version line.
+pub(crate) fn v1_advertisement_lines(
+    repository: &Repository,
+    environment: &Environment,
+    refs: &[(Vec<u8>, Oid)],
+    head_symref: Option<&[u8]>,
+) -> Result<Vec<Vec<u8>>> {
+    let protected = Config::load_protected(environment)?;
+    let policy = Policy::read(&repository.config, &protected, environment, &repository.git_dir)?;
+    let hash = repository.format.hash;
+    let caps = v0_capability_text(&policy, hash, head_symref, false);
+    let mut lines = Vec::new();
+    let mut sent_caps = false;
+    for (name, oid) in refs {
+        let mut line = oid.to_string().into_bytes();
+        line.push(b' ');
+        line.extend_from_slice(name);
+        if !sent_caps {
+            line.push(0);
+            line.extend_from_slice(&caps);
+            sent_caps = true;
+        }
+        lines.push(line);
+    }
+    if !sent_caps {
+        let mut line = Oid::null(hash).to_string().into_bytes();
+        line.extend_from_slice(b" capabilities^{}\0");
+        line.extend_from_slice(&caps);
+        lines.push(line);
+    }
+    let (active, shallows) =
+        crate::shallow::repository_shallows(repository, environment, &repository.git_dir, hash)?;
+    if active {
+        for oid in shallows {
+            lines.push(format!("shallow {oid}").into_bytes());
+        }
+    }
+    Ok(lines)
 }
 
 fn write_v0_ref(
@@ -1085,7 +1205,9 @@ fn write_v0_ref(
     }
     line.push(b'\n');
     packet(out, &line)?;
-    if let Some(peeled) = service.peeled(&oid)? {
+    if !oid.is_null()
+        && let Some(peeled) = service.peeled(&oid)?
+    {
         let mut peeled_line = peeled.to_string().into_bytes();
         peeled_line.push(b' ');
         peeled_line.extend_from_slice(name);
@@ -1184,8 +1306,9 @@ fn check_non_tip(service: &Service, data: &mut UploadData, out: &mut dyn Write) 
         .find(|oid| !data.is_our_ref(service, oid))
         .unwrap_or_else(|| Oid::null(service.hash));
     let text = format!("upload-pack: not our ref {bad}");
-    let mut stderr = io::stderr().lock();
-    let _ = writeln!(stderr, "error: git upload-pack: not our ref {bad}");
+    if let Some(mut stderr) = crate::system::stderr_file() {
+        let _ = writeln!(stderr, "error: git upload-pack: not our ref {bad}");
+    }
     let mut writer = PacketWriter { out, sideband: false };
     writer.error(text.as_bytes())?;
     Err(Error::Status(128))
@@ -1434,6 +1557,7 @@ fn get_common_commits<R: Read>(
             if data.have_obj.is_empty() || data.multi_ack != MultiAck::None {
                 packet_line(out, b"NAK")?;
             }
+            flush_output(out)?;
             if data.no_done && data.sent_ready {
                 if let Some(last) = data.have_obj.last() {
                     packet_line(out, format!("ACK {last}").as_bytes())?;
@@ -1743,6 +1867,66 @@ mod tests {
         let mut writer = PacketWriter { out: &mut out, sideband: false };
         data.send_unshallow(&mut writer, &service).unwrap();
         assert_eq!(out, format!("0036unshallow {oid}").as_bytes());
+    }
+
+    #[test]
+    fn v0_negotiation_flushes_each_round_before_waiting_for_more() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Sink(Rc<RefCell<Vec<u8>>>);
+
+        impl io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Input {
+            bytes: Vec<u8>,
+            position: usize,
+            boundary: usize,
+            written: Rc<RefCell<Vec<u8>>>,
+        }
+
+        impl Read for Input {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.position >= self.boundary && buffer.len() > 0 {
+                    assert!(
+                        !self.written.borrow().is_empty(),
+                        "round response was still buffered when the next round was read"
+                    );
+                }
+                let count = (self.bytes.len() - self.position).min(buffer.len());
+                buffer[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+                self.position += count;
+                Ok(count)
+            }
+        }
+
+        let fixture = Fixture::new("negotiation-flush");
+        let service = fixture.service();
+        let mut wire = Vec::new();
+        pktline::write(&mut wire, b"have 1111111111111111111111111111111111111111\n").unwrap();
+        pktline::write_flush(&mut wire).unwrap();
+        let boundary = wire.len();
+        pktline::write(&mut wire, b"done\n").unwrap();
+
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let input = Input { bytes: wire, position: 0, boundary, written: written.clone() };
+        let mut reader = pktline::Reader::new(input, service.hash);
+        let mut out = io::BufWriter::new(Sink(written.clone()));
+        let mut data = UploadData::new(&service);
+        data.multi_ack = MultiAck::Detailed;
+        let end = get_common_commits(&service, &mut data, &mut reader, &mut out).unwrap();
+        assert!(matches!(end, NegotiationEnd::SendPack));
+        out.flush().unwrap();
+        assert_eq!(written.borrow().as_slice(), b"0008NAK\n0008NAK\n");
     }
 
     #[test]

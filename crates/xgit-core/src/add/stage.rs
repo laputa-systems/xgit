@@ -107,6 +107,13 @@ pub(crate) fn stage_file(
     let entry_path = if meta.is_dir() { strip_trailing_slashes(path) } else { path };
     let icase = repository.config.flag("core.ignorecase")?.unwrap_or(false);
     index.expand_to_path(repository, environment, odb, entry_path, icase)?;
+    let adjusted;
+    let entry_path = if icase && entry_path.contains(&b'/') {
+        adjusted = adjust_dirname_case(index, entry_path);
+        adjusted.as_slice()
+    } else {
+        entry_path
+    };
     let old = existing_entry(index, entry_path)?;
     let mode = worktree.mode(old.as_ref(), &meta);
 
@@ -195,4 +202,24 @@ pub(crate) fn stage_file(
 
 fn add_failed(path: &[u8]) -> Vec<u8> {
     [b"unable to add '".as_slice(), path, b"' to index"].concat()
+}
+
+/// Upstream `adjust_dirname_case`: folds the case of each directory component that the index
+/// already has, so a path added with a different directory case joins the existing directory.
+fn adjust_dirname_case(index: &Index, path: &[u8]) -> Vec<u8> {
+    let mut adjusted = path.to_vec();
+    let mut start = 0usize;
+    while let Some(offset) = adjusted[start..].iter().position(|&byte| byte == b'/') {
+        let slash = start + offset;
+        let prefix = &adjusted[..slash];
+        let found = index.entries().iter().find_map(|entry| {
+            (entry.path.get(slash) == Some(&b'/') && entry.path[..slash].eq_ignore_ascii_case(prefix))
+                .then(|| entry.path[..slash].to_vec())
+        });
+        if let Some(canonical) = found {
+            adjusted[..slash].copy_from_slice(&canonical);
+        }
+        start = slash + 1;
+    }
+    adjusted
 }

@@ -129,6 +129,43 @@ fn a_hook_that_cannot_start_stops_the_others() {
 }
 
 #[test]
+fn force_serial_ignores_configured_jobs() {
+    // "one" waits for "two" to start before it finishes, so a parallel run never
+    // depends on when the scheduler starts "two": "two" records whether "done" exists
+    // when it starts (serial) or not (parallel), then announces itself.
+    let settings = "[hook]\n jobs = 2\n\
+[hook \"one\"]\n event = e\n parallel\n command = \"touch started; i=0; while ! test -f two-started && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; touch done\"\n\
+[hook \"two\"]\n event = e\n parallel\n command = \"if test -f done; then echo serial > order; else echo parallel > order; fi; touch two-started\"\n";
+    let case = Case::new("hooks-force-serial", settings);
+    assert_eq!(case.run("e", &RunOptions::default()), Ok(0));
+    assert_eq!(fs::read_to_string(case.scratch.path().join("order")).unwrap(), "parallel\n");
+    for name in ["started", "two-started", "done", "order"] {
+        let _ = fs::remove_file(case.scratch.path().join(name));
+    }
+    let options = RunOptions { jobs: FORCE_SERIAL, ..RunOptions::default() };
+    assert_eq!(case.run("e", &options), Ok(0));
+    assert_eq!(fs::read_to_string(case.scratch.path().join("order")).unwrap(), "serial\n");
+}
+
+#[test]
+fn hook_input_can_be_bytes_and_is_removed_afterwards() {
+    let settings = "[hook \"one\"]\n event = e\n command = \"cat > out #\"\n";
+    let case = Case::new("hooks-stdin-content", settings);
+    let hooks = case.hooks().unwrap();
+    assert_eq!(
+        hooks.run_with_input(OsStr::new("e"), &RunOptions::default(), Some(b"one\ntwo\n")),
+        Ok(0)
+    );
+    assert_eq!(fs::read_to_string(case.scratch.path().join("out")).unwrap(), "one\ntwo\n");
+    let leftovers: Vec<_> = fs::read_dir(case.scratch.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b".hook-stdin-"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
 fn what_would_run_is_refused() {
     let scratch = Scratch::new("hooks-refuse");
     let git_dir = scratch.path().join(".git");

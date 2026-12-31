@@ -9,6 +9,7 @@ mod encoding;
 mod filter;
 mod ident;
 mod line_endings;
+mod precompose;
 mod process;
 #[cfg(test)]
 mod tests;
@@ -23,7 +24,7 @@ use crate::environment::Environment;
 use crate::error::message;
 use crate::index::{Index, Stage, Storage};
 use crate::object::ObjectKind;
-use crate::odb::{Notices, Odb};
+use crate::odb::{Notice, Notices, Odb};
 use crate::oid::HashKind;
 use crate::repository::Repository;
 use crate::{Error, Result};
@@ -37,6 +38,7 @@ use filter::{Direction, Filters, Outcome};
 #[doc(inline)]
 pub use filter::CheckoutMetadata;
 use line_endings::Staged;
+pub use precompose::Precompose;
 
 /// Converts the files of one worktree. Long-running filters keep running until this is dropped.
 ///
@@ -95,14 +97,27 @@ impl Converter {
     }
 
     /// The content of a file as a blob. Line endings that depend on the content are compared with
-    /// the blob in the index of `sources`; without it the path counts as new. Only with [`Storage::Write`] are
-    /// losses in a round trip reported and failed encodings fatal. Upstream `convert_to_git`.
+    /// the blob in the index of `sources`; without it the path counts as new. With [`Storage::Write`]
+    /// a lossy encoding round trip is checked and failed encodings are fatal; other storages report
+    /// them and keep the content. Upstream `convert_to_git`.
     pub fn convert_to_git(
+        &self,
+        sources: Sources<'_>,
+        path: &[u8],
+        data: Vec<u8>,
+        storage: Storage,
+    ) -> Result<Vec<u8>> {
+        let staged = sources.index.zip(sources.odb).map(|(index, odb)| Staged { index, odb });
+        self.convert_to_git_with(sources, path, data, storage, staged)
+    }
+
+    fn convert_to_git_with(
         &self,
         sources: Sources<'_>,
         path: &[u8],
         mut data: Vec<u8>,
         storage: Storage,
+        staged: Option<Staged<'_>>,
     ) -> Result<Vec<u8>> {
         let actions = self.actions(sources, path)?;
         if let Some(driver) = actions.driver {
@@ -123,9 +138,45 @@ impl Converter {
             let checked = &self.checked_encodings;
             data = encoding::to_git(path, data, encoding, storage, checked, &self.notices)?;
         }
-        let staged = sources.index.zip(sources.odb).map(|(index, odb)| Staged { index, odb });
         data = self.line_endings.to_git(path, data, actions.line_endings, storage, staged, &self.notices)?;
         Ok(if actions.ident { ident::to_git(data) } else { data })
+    }
+
+    /// The content as it would be stored in a blob, whatever its line endings in the worktree.
+    /// Upstream `renormalize_buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a configured required filter fails.
+    pub fn renormalize_buffer(
+        &self,
+        sources: Sources<'_>,
+        path: &[u8],
+        mut data: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let actions = self.actions(sources, path)?;
+        data = ident::to_worktree(data, self.hash)?;
+        if actions.driver.is_some_and(|driver| driver.smudges()) {
+            data = line_endings::to_worktree(data, actions.line_endings);
+        }
+        if let Some(encoding) = &actions.encoding {
+            data = encoding::to_worktree(path, data, encoding, &self.notices);
+        }
+        if let Some(driver) = actions.driver {
+            match self.filters.apply(driver, Direction::Smudge(&CheckoutMetadata::default()), path, &data, None)? {
+                Outcome::Filtered(output) => data = output,
+                Outcome::Unfiltered | Outcome::Delayed if driver.required => {
+                    return Err(Error::Fatal(message([
+                        &path as _,
+                        &": smudge filter " as _,
+                        &driver.name as _,
+                        &" failed" as _,
+                    ])));
+                }
+                Outcome::Unfiltered | Outcome::Delayed => {}
+            }
+        }
+        self.convert_to_git_with(sources, path, data, Storage::HashOnly, None)
     }
 
     /// Whether [`Self::convert_to_git`] may change some content of this path: it has a filter, an
@@ -214,6 +265,11 @@ impl Converter {
         self.attributes.set_direction(direction);
     }
 
+    /// The attributes this converter reads, for pathspec `:(attr:...)` matching.
+    pub fn attributes(&self) -> &Attributes {
+        &self.attributes
+    }
+
     /// The conversion attributes a checkout of `path` uses. Upstream `convert_attrs`.
     pub fn checkout_conversion(&self, sources: Sources<'_>, path: &[u8]) -> Result<CheckoutConversion> {
         let actions = self.actions(sources, path)?;
@@ -232,10 +288,16 @@ impl Converter {
 
     /// Upstream `convert_attrs`.
     fn actions(&self, sources: Sources<'_>, path: &[u8]) -> Result<Actions<'_>> {
-        let (values, warnings) = self.attributes.get_with_warnings(sources, path)?;
-        for warning in warnings {
-            if self.warned.borrow_mut().insert(warning.clone()) {
-                self.notices.warning(warning);
+        let (values, notices) = self.attributes.get_with_notices(sources, path)?;
+        for notice in notices {
+            let text = match &notice {
+                Notice::Error(text)
+                | Notice::Warning(text)
+                | Notice::Plain(text)
+                | Notice::Hint(text) => text.clone(),
+            };
+            if self.warned.borrow_mut().insert(text) {
+                self.notices.push(notice);
             }
         }
         Actions::resolve(&values, &self.line_endings, &self.filters)

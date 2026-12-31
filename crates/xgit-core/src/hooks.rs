@@ -4,9 +4,11 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -116,6 +118,10 @@ pub struct RunOptions<'a> {
     pub is_required: bool,
 }
 
+/// [`RunOptions::jobs`] for callers whose hooks must run one at a time, whatever settings say.
+/// Upstream `RUN_HOOKS_OPT_INIT_FORCE_SERIAL`.
+pub const FORCE_SERIAL: Option<NonZeroU32> = Some(NonZeroU32::MIN);
+
 /// The hooks of a repository.
 #[derive(Debug)]
 pub struct Hooks<'a> {
@@ -199,9 +205,38 @@ impl<'a> Hooks<'a> {
     }
 
     /// Runs the hooks of the event and returns all their exit statuses joined by a bitwise or.
-    /// What they print goes to standard error. Notices are written there too, as soon as they
-    /// arise. The caller must have flushed its standard output. Upstream `run_hooks_opt`.
+    /// What they print goes to standard error unless the options keep the streams apart. Notices
+    /// are written there too, as soon as they arise. The caller must have flushed its standard
+    /// output. Upstream `run_hooks_opt`.
     pub fn run(&self, event: &OsStr, options: &RunOptions<'_>) -> Result<i32> {
+        self.run_inner(event, options, None, true)
+    }
+
+    /// Runs the hooks as [`Hooks::run`] does, keeping what they print to standard output apart
+    /// from standard error unless parallel execution merges the two. Upstream `run_pre_push_hook`
+    /// clears `stdout_to_stderr`.
+    pub(crate) fn run_keeping_streams_apart(&self, event: &OsStr, options: &RunOptions<'_>) -> Result<i32> {
+        self.run_inner(event, options, None, false)
+    }
+
+    /// Runs the hooks as [`Hooks::run`] does, with `stdin_content` fed to each hook instead of a
+    /// file from [`RunOptions::stdin`]. Upstream `feed_pipe`.
+    pub(crate) fn run_with_input(
+        &self,
+        event: &OsStr,
+        options: &RunOptions<'_>,
+        stdin_content: Option<&[u8]>,
+    ) -> Result<i32> {
+        self.run_inner(event, options, stdin_content, true)
+    }
+
+    fn run_inner(
+        &self,
+        event: &OsStr,
+        options: &RunOptions<'_>,
+        stdin_content: Option<&[u8]>,
+        stdout_to_stderr: bool,
+    ) -> Result<i32> {
         let hooks = self.list(event)?;
         let jobs = self.jobs(event, options, &hooks)?;
         if hooks.is_empty() {
@@ -210,6 +245,25 @@ impl<'a> Hooks<'a> {
             }
             return Ok(0);
         }
+        let temporary;
+        let stdin: Option<&Path> = match (options.stdin, stdin_content) {
+            (Some(path), None) => {
+                temporary = None;
+                Some(path)
+            }
+            (None, Some(content)) if !content.is_empty() => {
+                temporary = Some(self.write_stdin(content)?);
+                temporary.as_deref()
+            }
+            (None, Some(_)) | (None, None) => {
+                temporary = None;
+                None
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::fatal("BUG: stdin path and stdin content are mutually exclusive"));
+            }
+        };
+        let options = RunOptions { stdin, ..*options };
         let name = event.to_string_lossy();
         let group = parallel::Options {
             category: "hook",
@@ -223,11 +277,37 @@ impl<'a> Hooks<'a> {
             hooks: hooks.iter(),
             directory: self.place.directory,
             environment: &environment,
-            options,
+            options: &options,
+            stdout_to_stderr: stdout_to_stderr || jobs > NonZeroU32::MIN,
             status: 0,
         };
-        parallel::run(&group, &mut tasks, self.notices)?;
+        let result = parallel::run(&group, &mut tasks, self.notices);
+        if let Some(path) = &temporary {
+            let _ = crate::interrupt::finish_temporary(path, || std::fs::remove_file(path));
+        }
+        result?;
         Ok(tasks.status)
+    }
+
+    /// Writes hook input to a private file that every hook opens as its standard input.
+    fn write_stdin(&self, content: &[u8]) -> Result<PathBuf> {
+        let base = self
+            .place
+            .repository
+            .map_or(self.place.directory, |repository| repository.git_dir.as_path());
+        let base = std::path::absolute(base).unwrap_or_else(|_| base.to_path_buf());
+        let path = base.join(format!(".hook-stdin-{}", crate::tempfile::random_suffix()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = crate::interrupt::create_temporary(&path, || options.open(&path))
+            .map_err(|error| Error::io("could not create temporary file", &path, &error))?;
+        let written = file.write_all(content).and_then(|()| file.flush());
+        if let Err(error) = written {
+            drop(file);
+            let _ = crate::interrupt::finish_temporary(&path, || std::fs::remove_file(&path));
+            return Err(Error::io("could not write temporary file", &path, &error));
+        }
+        Ok(path)
     }
 
     /// Upstream exports these when it sets up the repository. An ordinary `.git` that was found
@@ -337,6 +417,7 @@ struct Event<'a> {
     directory: &'a Path,
     environment: &'a Environment,
     options: &'a RunOptions<'a>,
+    stdout_to_stderr: bool,
     status: i32,
 }
 
@@ -368,7 +449,7 @@ impl Tasks for Event<'_> {
             base: Some(self.directory),
             stdin: Stream::Null,
             stdin_file,
-            stdout_to_stderr: true,
+            stdout_to_stderr: self.stdout_to_stderr,
             hook: Some(self.name),
             ..ChildProcess::new(self.environment, arguments)
         }))

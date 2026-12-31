@@ -151,7 +151,7 @@ fn open_submodule(
     let clean = submodule_env(&runtime.environment);
     let dot_git = directory.join(".git");
     if fs::symlink_metadata(&dot_git).is_ok() {
-        match Repository::discover(&clean, &directory)? {
+        match crate::submodule::discover_submodule(&clean, &directory)? {
             Discovery::Found(repository) => {
                 return open_directory(repository, clean, directory).map(Some);
             }

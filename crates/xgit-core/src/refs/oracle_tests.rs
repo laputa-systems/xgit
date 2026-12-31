@@ -556,6 +556,43 @@ fn renames_and_reflog_changes_do_what_upstream_does() {
     });
 }
 
+#[test]
+fn reflog_writes_do_what_upstream_does() {
+    in_every_format(|format, hash| {
+        let pair = Pair::new("write-log", format, hash);
+        let [one, two, three] = [1, 2, 3].map(|number| pair.commit(number));
+        for world in [&pair.upstream, &pair.xgit] {
+            world.git(&["config", "reftable.blockSize", "512"]);
+        }
+        let null = Oid::null(hash);
+        let writes = [
+            ("refs/heads/something", null, one, "first".to_owned()),
+            ("refs/heads/something", one, two, "second\nwith\ttabs and  spaces".to_owned()),
+            ("refs/heads/something", two, three, String::new()),
+            ("HEAD", one, one, "a long message ".repeat(60)),
+            ("ROOT_REF_HEAD", null, two, "root".to_owned()),
+            ("refs/heads/something", three, null, "a null new id".to_owned()),
+        ];
+        for (name, old, new, message) in writes {
+            pair.upstream.git(&["reflog", "write", name, &old.to_string(), &new.to_string(), &message]);
+            let xgit = pair.xgit.open();
+            xgit.refs
+                .append_reflog(name.as_bytes(), old, new, message.as_bytes(), &xgit.context())
+                .unwrap();
+            pair.check(&format!("{name} {old} {new}"));
+        }
+        let xgit = pair.xgit.open();
+        let context = xgit.context();
+        let pseudo = xgit.refs.append_reflog(b"FETCH_HEAD", null, one, b"x", &context);
+        assert_eq!(pseudo, Err(Error::fatal("refusing to update reflog for pseudoref 'FETCH_HEAD'")));
+        let bad = xgit.refs.append_reflog(b"refs/heads/a b", null, one, b"x", &context);
+        assert_eq!(bad, Err(Error::fatal("refusing to update reflog with bad name 'refs/heads/a b'")));
+        let bad = xgit.refs.append_reflog(b"refs/../outside", null, null, b"x", &context);
+        assert_eq!(bad, Err(Error::fatal("refusing to update reflog with bad name 'refs/../outside'")));
+        pair.xgit.compare();
+    });
+}
+
 /// Both write to one repository in turn.
 /// The refs of a repository can be in a directory of their own, which each worktree has a part of.
 #[test]
@@ -753,7 +790,7 @@ fn check_competing_updates(format: RefFormat) {
 }
 
 #[test]
-fn an_update_that_a_hook_could_forbid_is_refused() {
+fn a_reference_transaction_hook_decides_whether_an_update_goes_through() {
     FORMATS.into_iter().for_each(check_hooks);
 }
 
@@ -764,12 +801,64 @@ fn check_hooks(format: RefFormat) {
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     let update = [set("refs/heads/a", oid)];
-    let is_refused = |world: &World| matches!(world.open().update(&update), Err(Error::Unsupported(_)));
-    assert!(!is_refused(&world));
+    let fails = |world: &World| match world.open().update(&update) {
+        Ok(()) => None,
+        Err(Error::Fatal(text)) => Some(String::from_utf8(text).unwrap()),
+        Err(other) => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(fails(&world), None);
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(is_refused(&world));
+    assert!(
+        fails(&world)
+            .unwrap()
+            .contains("in 'preparing' phase, update aborted by the reference-transaction hook")
+    );
     world.git(&["config", "core.hooksPath", "elsewhere"]);
-    assert!(!is_refused(&world));
+    assert_eq!(fails(&world), None);
     world.git(&["config", "hook.mine.event", "reference-transaction"]);
-    assert!(is_refused(&world));
+    assert!(fails(&world).unwrap().contains("'hook.mine.command' must be configured"));
+    world.git(&["config", "hook.mine.command", ": true"]);
+    assert_eq!(fails(&world), None);
+}
+
+#[test]
+fn deleting_refs_runs_the_packed_transaction_hook() {
+    let pair = Pair::new("packed-hook", RefFormat::Files, HashKind::Sha1);
+    let zero = Oid::null(HashKind::Sha1).to_string();
+    let [one, two] = [1, 2].map(|number| pair.commit(number));
+    pair.update(&[set("refs/heads/packed", one)]);
+    for world in [&pair.upstream, &pair.xgit] {
+        world.git(&["pack-refs", "--all"]);
+    }
+    pair.update(&[set("refs/heads/fresh", two)]);
+    for world in [&pair.upstream, &pair.xgit] {
+        let hook = world.root().join(".git/hooks/reference-transaction");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho \"$*\" >>actual\nwhile read -r line; do printf \"%s\\n\" \"$line\"; done >>actual\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let recorded = |world: &World| fs::read_to_string(world.root().join("actual")).unwrap();
+    let line = |name: &str| format!("{zero} {zero} {name}\n");
+    let packed_line = line("refs/heads/packed");
+    pair.update(&[delete("refs/heads/packed")]);
+    let packed = format!(
+        "preparing\n{packed_line}preparing\n{packed_line}prepared\n{packed_line}prepared\n\
+         {packed_line}committed\n{packed_line}committed\n{packed_line}"
+    );
+    assert_eq!(recorded(&pair.upstream), packed, "upstream runtime");
+    assert_eq!(recorded(&pair.xgit), packed);
+    for world in [&pair.upstream, &pair.xgit] {
+        fs::remove_file(world.root().join("actual")).unwrap();
+    }
+    let fresh_line = line("refs/heads/fresh");
+    pair.update(&[delete("refs/heads/fresh")]);
+    let fresh = format!(
+        "preparing\n{fresh_line}aborted\n{fresh_line}prepared\n{fresh_line}committed\n{fresh_line}"
+    );
+    assert_eq!(recorded(&pair.upstream), fresh, "upstream runtime");
+    assert_eq!(recorded(&pair.xgit), fresh);
 }

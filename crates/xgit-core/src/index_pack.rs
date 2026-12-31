@@ -182,11 +182,32 @@ pub fn run(
     out: Output<'_>,
     stderr: &mut dyn Write,
 ) -> Result<u8> {
+    let Prepared { mut console, odb, durability, grafts } = *prepare(repository, environment, directory, stderr)?;
+    let job = Job { options, settings, odb: odb.as_deref(), environment, durability, repository };
+    let result = job.run(grafts, out, &mut console);
+    // There is no other place to report a failure of standard error.
+    let _ = console.flush();
+    result
+}
+
+struct Prepared<'a> {
+    console: Console<'a>,
+    odb: Option<Box<Odb>>,
+    durability: Durability,
+    grafts: Grafts,
+}
+
+fn prepare<'a>(
+    repository: Option<&Repository>,
+    environment: &Environment,
+    directory: &Path,
+    stderr: &'a mut dyn Write,
+) -> Result<Box<Prepared<'a>>> {
     let mut console = Console { stderr, notices: Notices::default() };
     let odb = match repository {
         Some(repository) => {
             let refs = Refs::open(repository)?;
-            let odb = Odb::open(repository, environment, directory, &refs)?.without_replacements();
+            let odb = Box::new(Odb::open(repository, environment, directory, &refs)?.without_replacements());
             console.notices = odb.notices().clone();
             Some(odb)
         }
@@ -197,18 +218,7 @@ pub fn run(
         None => Durability::from_config(&Config::default(), environment, &console.notices)?,
     };
     let grafts = repository.map(|repository| Grafts::new(repository, environment, directory)).unwrap_or_default();
-    let job = Job {
-        options,
-        settings,
-        odb: odb.as_ref(),
-        environment,
-        durability,
-        repository,
-    };
-    let result = job.run(grafts, out, &mut console);
-    // There is no other place to report a failure of standard error.
-    let _ = console.flush();
-    result
+    Ok(Box::new(Prepared { console, odb, durability, grafts }))
 }
 
 struct Job<'a> {
@@ -227,8 +237,45 @@ struct Places<'a> {
     reverse: Option<Destination<'a>>,
 }
 
+struct OpenedPack<'a> {
+    places: Places<'a>,
+    format: IndexOptions,
+    file: File,
+    temporary: Option<Temporary<'a>>,
+    name: PathBuf,
+}
+
 impl<'a> Job<'a> {
     fn run(&self, grafts: Grafts, out: Output<'_>, console: &mut Console<'_>) -> Result<u8> {
+        let options = self.options;
+        let OpenedPack { places, format, file, temporary, name } = *self.open_pack(console)?;
+        let mut input = Box::new(match &options.source {
+            Source::File(_) => self.input(&file, None),
+            Source::Stream { input, .. } => self.input(input, Some(&file)),
+        });
+        let mut examiner = Box::new(self.examiner(grafts, &console.notices));
+        let mut entries = Box::new(Entries { file: &file, list: Vec::new(), end: 0 });
+        let (deltas, mut checksum) = self.first_pass(&mut input, &mut entries, &mut examiner, console)?;
+        if options.display.report_end_of_input {
+            let _ = console.write_all(b"\0").and_then(|()| console.flush());
+        }
+        self.second_pass(&mut input, &mut entries, deltas, &mut examiner, &mut checksum, &name, console)?;
+        self.finish_run(
+            &places,
+            format,
+            &file,
+            temporary,
+            &name,
+            &mut input,
+            &entries,
+            &mut examiner,
+            checksum,
+            out,
+            console,
+        )
+    }
+
+    fn open_pack(&self, console: &mut Console<'_>) -> Result<Box<OpenedPack<'a>>> {
         let options = self.options;
         let places = self.places()?;
         let format = match (&places.index, options.purpose) {
@@ -240,7 +287,6 @@ impl<'a> Job<'a> {
                 return Err(Error::fatal("--verify with no packfile name given"));
             }
         };
-
         let (file, temporary) = match &options.source {
             Source::File(path) => (pack::open_for_reading(path)?, None),
             Source::Stream { .. } => {
@@ -249,24 +295,31 @@ impl<'a> Job<'a> {
             }
         };
         let name = match (&temporary, &options.source) {
-            (Some(temporary), _) => temporary.shown.as_path(),
-            (None, Source::File(path)) => path,
-            (None, Source::Stream { .. }) => Path::new(""),
+            (Some(temporary), _) => temporary.shown.clone(),
+            (None, Source::File(path)) => path.clone(),
+            (None, Source::Stream { .. }) => PathBuf::new(),
         };
-        let mut input = match &options.source {
-            Source::File(_) => self.input(&file, None),
-            Source::Stream { input, .. } => self.input(input, Some(&file)),
-        };
-        let mut examiner = self.examiner(grafts, &console.notices);
-        let mut entries = Entries { file: &file, list: Vec::new(), end: 0 };
-        let (deltas, mut checksum) = self.first_pass(&mut input, &mut entries, &mut examiner, console)?;
-        if options.display.report_end_of_input {
-            let _ = console.write_all(b"\0").and_then(|()| console.flush());
-        }
-        self.second_pass(&mut input, &mut entries, deltas, &mut examiner, &mut checksum, name, console)?;
-        let foreign = self.count_foreign(&examiner, console)?;
+        Ok(Box::new(OpenedPack { places, format, file, temporary, name }))
+    }
+
+    fn finish_run(
+        &self,
+        places: &Places<'a>,
+        format: IndexOptions,
+        file: &File,
+        temporary: Option<Temporary<'a>>,
+        name: &Path,
+        input: &mut Input<'_>,
+        entries: &Entries<'_>,
+        examiner: &mut Examiner<'a>,
+        checksum: Oid,
+        out: Output<'_>,
+        console: &mut Console<'_>,
+    ) -> Result<u8> {
+        let options = self.options;
+        let foreign = self.count_foreign(examiner, console)?;
         if let Purpose::Verify(listing @ (Listing::Summary | Listing::Objects)) = options.purpose {
-            statistics::show(&entries, listing, out)?;
+            statistics::show(entries, listing, out)?;
         }
 
         let packed = entries.list.iter().map(|entry| Packed {
@@ -277,17 +330,17 @@ impl<'a> Job<'a> {
         let contents = Contents::new(packed.collect(), checksum)?;
         if temporary.is_some() {
             self.durability
-                .sync(Component::Pack, &file)
+                .sync(Component::Pack, file)
                 .map_err(|error| Error::io("fsync error on", name, &error))?;
         }
         let pack_path = temporary.as_ref().map_or(name, |temporary| temporary.path.as_path());
         if let Purpose::Verify(_) = options.purpose {
-            let index = self.verify_indexes(&places, &contents, &format)?;
-            self.finish_checks(&mut examiner, pack_path, index)?;
+            let index = self.verify_indexes(places, &contents, &format)?;
+            self.finish_checks(examiner, pack_path, index)?;
         } else {
-            let (index, reverse) = self.write_indexes(&places, &contents, &format)?;
+            let (index, reverse) = self.write_indexes(places, &contents, &format)?;
             let index_path = index.path.clone();
-            self.finish_checks(&mut examiner, pack_path, index.path.clone())?;
+            self.finish_checks(examiner, pack_path, index.path.clone())?;
             let received = match &examiner.outgoing {
                 Some(_) => Some(PackIndex::open(&index_path, self.options.hash)?),
                 None => None,

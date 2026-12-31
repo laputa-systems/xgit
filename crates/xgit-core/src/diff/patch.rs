@@ -18,14 +18,40 @@ use super::whitespace;
 use super::WordDiff;
 use crate::regex::{Flags as RegexFlags, LineStart, Regex, Syntax};
 use super::{
-    DiffEnv, FilePair, FileSpec, Options, DEFAULT_ABBREV, SLOT_CONTEXT, SLOT_FRAGINFO,
+    DiffEnv, FilePair, FileSpec, Options, DEFAULT_ABBREV, DIFF_FORMAT_PATCH, SLOT_CONTEXT, SLOT_FRAGINFO,
     SLOT_FUNCINFO, SLOT_METAINFO, SLOT_NEW, SLOT_OLD, SLOT_WHITESPACE, WSEH_CONTEXT, WSEH_NEW,
     WSEH_OLD,
 };
 
+/// Start collecting moved-line records for a `--color-moved` patch flush.
+pub(crate) fn begin_color_moved(options: &mut Options) {
+    options.moved_state = Some(super::MovedCollector(std::rc::Rc::new(
+        std::cell::RefCell::new(super::moved::MovedState::default()),
+    )));
+}
+
+/// Recolor the moved lines collected since [`begin_color_moved`].
+pub(crate) fn finish_color_moved(options: &mut Options, out: &mut Vec<u8>) {
+    if let Some(state) = options.moved_state.take() {
+        let borrowed = state.0.borrow();
+        super::moved::apply(options, &borrowed, out);
+    }
+}
+
+pub(crate) fn color_moved_other(options: &Options) {
+    record_other(options);
+}
+
 pub const S_IFMT: u16 = 0o170_000;
 pub const GITLINK: u16 = 0o160_000;
 pub const DIRECTORY: u16 = 0o040_000;
+
+fn big_file_threshold(options: &Options) -> Result<u64> {
+    match options.runtime().and_then(|runtime| runtime.repository.as_ref()) {
+        Some(repository) => repository.config.big_file_threshold(),
+        None => Ok(crate::config::DEFAULT_BIG_FILE_THRESHOLD),
+    }
+}
 
 pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u8>> {
     if spec.mode == 0 {
@@ -36,6 +62,22 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
         text.extend_from_slice(spec.oid.to_string().as_bytes());
         text.push(b'\n');
         return Ok(text);
+    }
+    // Upstream `diff_filespec_is_binary` marks blobs above `core.bigFileThreshold` binary
+    // without reading them, while diffstat still reports their size.
+    if options.output_format & DIFF_FORMAT_PATCH == 0
+        && !spec.oid.is_null()
+        && let Some(info) = odb.info(&spec.oid)?
+        && info.kind == ObjectKind::Blob
+        && info.size > big_file_threshold(options)?
+    {
+        let size = usize::try_from(info.size).map_err(|_| Error::fatal(format!("blob {} is too large", spec.oid)))?;
+        let mut data = vec![0u8; size];
+        let raw = spec.oid.as_raw();
+        let at = data.len().min(1);
+        let end = (at + raw.len()).min(data.len());
+        data[at..end].copy_from_slice(&raw[..end - at]);
+        return Ok(data);
     }
     if !spec.oid.is_null()
         && let Some(object) = odb.read(&spec.oid)?
@@ -48,7 +90,8 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
     if let Some(content) = options.content_of(&spec.path) {
         return Ok(content.to_vec());
     }
-    if spec.oid.is_null()
+    // A tree entry may carry a null oid; only a side without a valid oid has worktree content.
+    if !spec.oid_valid
         && let Some(runtime) = options.runtime()
         && let Some(repository) = &runtime.repository
         && let Some(root) = &repository.work_tree
@@ -143,6 +186,7 @@ fn metainfo(
     options: &Options,
     pair: &FilePair,
     env: &DiffEnv<'_>,
+    userdiff: &UserDiff,
 ) -> Result<(Vec<u8>, bool)> {
     let odb = env.odb;
     let quote_path = env.quote_path;
@@ -191,6 +235,27 @@ fn metainfo(
             must_show_header = false;
         }
     }
+    if let Some(headers) = options
+        .additional_path_headers
+        .as_ref()
+        .and_then(|headers| headers.get(name_a))
+    {
+        for header in headers {
+            let mut rest = header.as_slice();
+            while !rest.is_empty() {
+                let (line, newline) = match rest.iter().position(|&byte| byte == b'\n') {
+                    Some(at) => (&rest[..at], true),
+                    None => (rest, false),
+                };
+                meta_line(&mut msg, line);
+                if !newline {
+                    break;
+                }
+                rest = &rest[line.len() + 1..];
+            }
+        }
+        must_show_header = true;
+    }
     if pair.one.oid != pair.two.oid {
         let hex_len = pair.one.oid.kind().hex_len();
         let mut abbrev = if options.abbrev != 0 { options.abbrev } else { DEFAULT_ABBREV };
@@ -198,13 +263,18 @@ fn metainfo(
             abbrev = hex_len;
         }
         if options.binary {
-            let one_binary = side_bytes(options, odb, &pair.one)
-                .map(|data| xdiff::is_binary(&data))
-                .unwrap_or(false);
-            let two_binary = side_bytes(options, odb, &pair.two)
-                .map(|data| xdiff::is_binary(&data))
-                .unwrap_or(false);
-            if one_binary || two_binary {
+            // Upstream fills the mmfile without `check_binary`, so only the driver or a NUL
+            // in the first 8000 bytes makes a side binary; the size threshold is not applied.
+            let side_is_binary = |spec: &FileSpec| -> Result<bool> {
+                let Ok(data) = side_bytes(options, odb, spec) else {
+                    return Ok(false);
+                };
+                match driver_for(userdiff, env, spec)?.binary {
+                    Some(binary) => Ok(binary),
+                    None => Ok(spec.is_valid() && xdiff::is_binary(&data)),
+                }
+            };
+            if side_is_binary(&pair.one)? || side_is_binary(&pair.two)? {
                 abbrev = hex_len;
             }
         }
@@ -515,32 +585,89 @@ fn emit_filepair_lines(
     }
 }
 
-fn hunk_header_text(options: &Options, hunk: &xdiff::Hunk, out: &mut Vec<u8>) {
+/// Upstream `sane_truncate_line`: the length of the longest prefix of `line` made of complete
+/// UTF-8 characters. Upstream `pick_one_utf8_char` also refuses the two noncharacters.
+fn sane_truncate_line(line: &[u8]) -> usize {
+    let valid = match std::str::from_utf8(line) {
+        Ok(_) => line.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    let prefix = &line[..valid];
+    for (at, &byte) in prefix.iter().enumerate() {
+        if byte == 0xef
+            && prefix.get(at + 1) == Some(&0xbf)
+            && prefix.get(at + 2).is_some_and(|&next| next & 0xfe == 0xbe)
+        {
+            return at;
+        }
+    }
+    valid
+}
+
+/// Upstream `xdl_format_hunk_hdr` followed by `fn_out_consume`'s `sane_truncate_line` and
+/// `emit_hunk_header`.
+fn hunk_header_text(
+    options: &Options,
+    hunk: &xdiff::Hunk,
+    out: &mut Vec<u8>,
+    always_counts: bool,
+) {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"@@ -");
+    raw.extend_from_slice(hunk.old_start.to_string().as_bytes());
+    if always_counts || hunk.old_count != 1 {
+        raw.extend_from_slice(format!(",{}", hunk.old_count).as_bytes());
+    }
+    raw.extend_from_slice(b" +");
+    raw.extend_from_slice(hunk.new_start.to_string().as_bytes());
+    if always_counts || hunk.new_count != 1 {
+        raw.extend_from_slice(format!(",{}", hunk.new_count).as_bytes());
+    }
+    raw.extend_from_slice(b" @@");
+    let header_end = raw.len();
+    if !hunk.func.is_empty() {
+        raw.push(b' ');
+        // Upstream `xdl_format_hunk_hdr` formats into `char buf[128]`, keeping one byte for
+        // the newline; the line-range path uses a strbuf instead.
+        let room = if always_counts { hunk.func.len() } else { 127usize.saturating_sub(raw.len()) };
+        raw.extend_from_slice(&hunk.func[..hunk.func.len().min(room)]);
+    }
+    raw.push(b'\n');
+    let org_len = sane_truncate_line(&raw);
+    let mut len = org_len;
+    for i in 1..3 {
+        if let Some(at) = len.checked_sub(i)
+            && matches!(raw[at], b'\r' | b'\n')
+        {
+            len -= 1;
+        }
+    }
     let frag = options.slot(SLOT_FRAGINFO);
+    let context = options.slot(SLOT_CONTEXT);
+    let func_info = options.slot(SLOT_FUNCINFO);
     let reset = options.reset();
     out.extend_from_slice(&options.line_prefix);
     out.extend_from_slice(frag);
-    out.extend_from_slice(b"@@ -");
-    out.extend_from_slice(hunk.old_start.to_string().as_bytes());
-    if hunk.old_count != 1 {
-        out.extend_from_slice(format!(",{}", hunk.old_count).as_bytes());
-    }
-    out.extend_from_slice(b" +");
-    out.extend_from_slice(hunk.new_start.to_string().as_bytes());
-    if hunk.new_count != 1 {
-        out.extend_from_slice(format!(",{}", hunk.new_count).as_bytes());
-    }
-    out.extend_from_slice(b" @@");
+    out.extend_from_slice(&raw[..header_end]);
     out.extend_from_slice(reset);
-    if !hunk.func.is_empty() {
-        out.extend_from_slice(options.slot(SLOT_CONTEXT));
-        out.push(b' ');
-        out.extend_from_slice(reset);
-        out.extend_from_slice(options.slot(SLOT_FUNCINFO));
-        out.extend_from_slice(&hunk.func);
+    let mut blank_end = header_end;
+    while blank_end < len && matches!(raw[blank_end], b' ' | b'\t') {
+        blank_end += 1;
+    }
+    if blank_end > header_end {
+        out.extend_from_slice(context);
+        out.extend_from_slice(&raw[header_end..blank_end]);
         out.extend_from_slice(reset);
     }
-    out.push(b'\n');
+    if blank_end < len {
+        out.extend_from_slice(func_info);
+        out.extend_from_slice(&raw[blank_end..len]);
+        out.extend_from_slice(reset);
+    }
+    out.extend_from_slice(&raw[len..org_len]);
+    if out.last() != Some(&b'\n') {
+        out.push(b'\n');
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -920,6 +1047,155 @@ fn blank_at_eof_thresholds(data1: &[u8], data2: &[u8]) -> Option<(i64, i64)> {
     Some((pre, post))
 }
 
+/// Upstream `line_range_line_fn` and `line_range_hunk_fn`: clip xdiff hunks to the
+/// tracked line ranges of the post-image. `hunks` were produced with an inflated context
+/// length so all changes inside a range are grouped together.
+fn clip_hunks(hunks: Vec<xdiff::Hunk>, ranges: &[(i64, i64)]) -> Vec<xdiff::Hunk> {
+    struct Clipper<'a> {
+        ranges: &'a [(i64, i64)],
+        cur_range: usize,
+        lno_pre: i64,
+        lno_post: i64,
+        func: Vec<u8>,
+        rhunk_active: bool,
+        rhunk_has_changes: bool,
+        rhunk_old_begin: i64,
+        rhunk_old_count: i64,
+        rhunk_new_begin: i64,
+        rhunk_new_count: i64,
+        rhunk_lines: Vec<xdiff::HunkLine>,
+        pending_rm: Vec<xdiff::HunkLine>,
+        pending_rm_count: i64,
+        pending_rm_pre_begin: i64,
+        out: Vec<xdiff::Hunk>,
+    }
+
+    impl Clipper<'_> {
+        fn discard_pending(&mut self) {
+            self.pending_rm.clear();
+            self.pending_rm_count = 0;
+        }
+
+        fn flush_rhunk(&mut self) {
+            if !self.rhunk_active {
+                return;
+            }
+            if self.pending_rm_count > 0 {
+                self.rhunk_lines.append(&mut self.pending_rm);
+                self.rhunk_old_count += self.pending_rm_count;
+                self.rhunk_has_changes = true;
+                self.pending_rm_count = 0;
+            }
+            if !self.rhunk_has_changes {
+                self.rhunk_active = false;
+                self.rhunk_lines.clear();
+                return;
+            }
+            self.out.push(xdiff::Hunk {
+                old_start: self.rhunk_old_begin as usize,
+                old_count: self.rhunk_old_count as usize,
+                new_start: self.rhunk_new_begin as usize,
+                new_count: self.rhunk_new_count as usize,
+                func: self.func.clone(),
+                lines: std::mem::take(&mut self.rhunk_lines),
+            });
+            self.rhunk_active = false;
+            self.rhunk_lines.clear();
+        }
+    }
+
+    let mut clipper = Clipper {
+        ranges,
+        cur_range: 0,
+        lno_pre: 0,
+        lno_post: 0,
+        func: Vec::new(),
+        rhunk_active: false,
+        rhunk_has_changes: false,
+        rhunk_old_begin: 0,
+        rhunk_old_count: 0,
+        rhunk_new_begin: 0,
+        rhunk_new_count: 0,
+        rhunk_lines: Vec::new(),
+        pending_rm: Vec::new(),
+        pending_rm_count: 0,
+        pending_rm_pre_begin: 0,
+        out: Vec::new(),
+    };
+    for hunk in hunks {
+        clipper.lno_post = hunk.new_start as i64;
+        clipper.lno_pre = hunk.old_start as i64;
+        clipper.func = hunk.func.clone();
+        for line in hunk.lines {
+            match line.kind {
+                xdiff::LineKind::Delete => {
+                    if clipper.pending_rm_count == 0 {
+                        clipper.pending_rm_pre_begin = clipper.lno_pre;
+                    }
+                    clipper.lno_pre += 1;
+                    clipper.pending_rm.push(line);
+                    clipper.pending_rm_count += 1;
+                }
+                xdiff::LineKind::Context | xdiff::LineKind::Insert => {
+                    let lno_0 = clipper.lno_post - 1;
+                    let cur_pre = clipper.lno_pre;
+                    clipper.lno_post += 1;
+                    if line.kind == xdiff::LineKind::Context {
+                        clipper.lno_pre += 1;
+                    }
+                    while clipper.cur_range < clipper.ranges.len()
+                        && lno_0 >= clipper.ranges[clipper.cur_range].1
+                    {
+                        if clipper.rhunk_active {
+                            clipper.flush_rhunk();
+                        }
+                        clipper.discard_pending();
+                        clipper.cur_range += 1;
+                    }
+                    if clipper.cur_range >= clipper.ranges.len() {
+                        clipper.discard_pending();
+                        continue;
+                    }
+                    let (start, _end) = clipper.ranges[clipper.cur_range];
+                    if lno_0 < start {
+                        clipper.discard_pending();
+                        continue;
+                    }
+                    if !clipper.rhunk_active {
+                        clipper.rhunk_active = true;
+                        clipper.rhunk_has_changes = false;
+                        clipper.rhunk_new_begin = lno_0 + 1;
+                        clipper.rhunk_old_begin = if clipper.pending_rm_count > 0 {
+                            clipper.pending_rm_pre_begin
+                        } else {
+                            cur_pre
+                        };
+                        clipper.rhunk_old_count = 0;
+                        clipper.rhunk_new_count = 0;
+                        clipper.rhunk_lines.clear();
+                    }
+                    if clipper.pending_rm_count > 0 {
+                        clipper.rhunk_lines.append(&mut clipper.pending_rm);
+                        clipper.rhunk_old_count += clipper.pending_rm_count;
+                        clipper.rhunk_has_changes = true;
+                        clipper.pending_rm_count = 0;
+                    }
+                    let is_insert = line.kind == xdiff::LineKind::Insert;
+                    clipper.rhunk_lines.push(line);
+                    clipper.rhunk_new_count += 1;
+                    if is_insert {
+                        clipper.rhunk_has_changes = true;
+                    } else {
+                        clipper.rhunk_old_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    clipper.flush_rhunk();
+    clipper.out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_text_diff(
     options: &Options,
@@ -933,16 +1209,28 @@ fn emit_text_diff(
     lbl1: &[u8],
     base: usize,
     out: &mut Vec<u8>,
+    line_ranges: Option<&[(i64, i64)]>,
 ) -> Result<bool> {
     let find = |line: &[u8]| funcname.and_then(|funcname| funcname.find(line));
+    let mut ctxlen = env_context(options).unwrap_or(options.context);
+    if let Some(ranges) = line_ranges {
+        let max_span = ranges
+            .iter()
+            .map(|&(start, end)| (end - start).max(0) as usize)
+            .max()
+            .unwrap_or(0);
+        if max_span > ctxlen {
+            ctxlen = max_span;
+        }
+    }
     let emit_options = xdiff::EmitOptions {
-        ctxlen: env_context(options).unwrap_or(options.context),
+        ctxlen,
         interhunkctxlen: options.interhunkcontext,
         funcnames: true,
         funccontext: options.funccontext,
         find_func: funcname.map(|_| &find as &dyn Fn(&[u8]) -> Option<Vec<u8>>),
     };
-    let hunks = xdiff::diff_ignoring(
+    let mut hunks = xdiff::diff_ignoring(
         data1,
         data2,
         xdl_flags,
@@ -950,6 +1238,9 @@ fn emit_text_diff(
         &options.ignore_regex,
         &options.anchors,
     );
+    if let Some(ranges) = line_ranges {
+        hunks = clip_hunks(hunks, ranges);
+    }
     if hunks.is_empty() {
         return Ok(false);
     }
@@ -967,7 +1258,7 @@ fn emit_text_diff(
             state.show(out);
         }
         record_other(options);
-        hunk_header_text(options, hunk, out);
+        hunk_header_text(options, hunk, out, line_ranges.is_some());
         let mut lno_pre = hunk.old_start as i64;
         let mut lno_post = hunk.new_start as i64;
         for line in &hunk.lines {
@@ -1137,7 +1428,7 @@ fn filespec_is_binary(
     let driver = driver_for(userdiff, env, spec)?;
     match driver.binary {
         Some(binary) => Ok(binary),
-        None => Ok(xdiff::is_binary(data)),
+        None => super::is_binary_data(env, data),
     }
 }
 
@@ -1376,6 +1667,28 @@ pub fn process_pair(
     env: &DiffEnv<'_>,
     out: &mut Vec<u8>,
 ) -> Result<bool> {
+    process_pair_impl(options, pair, env, out, None)
+}
+
+/// Like [`process_pair`], emitting only hunks that touch the given 0-based half-open
+/// line ranges of the post-image, as upstream `line_ranges` does for `-L`.
+pub(crate) fn process_pair_ranged(
+    options: &mut Options,
+    pair: &FilePair,
+    env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+    line_ranges: &[(i64, i64)],
+) -> Result<bool> {
+    process_pair_impl(options, pair, env, out, Some(line_ranges))
+}
+
+fn process_pair_impl(
+    options: &mut Options,
+    pair: &FilePair,
+    env: &DiffEnv<'_>,
+    out: &mut Vec<u8>,
+    line_ranges: Option<&[(i64, i64)]>,
+) -> Result<bool> {
     let original = pair;
     let mut filled;
     let pair = if pair.one.is_valid() && !pair.one.oid_valid
@@ -1420,7 +1733,7 @@ pub fn process_pair(
         let xfrm = if other.is_some() {
             let mut plain = options.clone();
             plain.color = false;
-            let (msg, _) = metainfo(&plain, pair, env)?;
+            let (msg, _) = metainfo(&plain, pair, env, userdiff)?;
             (!msg.is_empty()).then_some(msg)
         } else {
             None
@@ -1452,8 +1765,8 @@ pub fn process_pair(
         add.status = super::STATUS_ADDED;
         add.score = 0;
         add.renamed_pair = false;
-        let first = process_pair(options, &delete, env, out)?;
-        let second = process_pair(options, &add, env, out)?;
+        let first = process_pair_impl(options, &delete, env, out, line_ranges)?;
+        let second = process_pair_impl(options, &add, env, out, line_ranges)?;
         return Ok(first || second);
     }
     if (options.submodule_log || options.submodule_diff)
@@ -1466,14 +1779,15 @@ pub fn process_pair(
         }
         return Ok(true);
     }
-    let (msg, mut must_show_header) = metainfo(options, pair, env)?;
+    let (msg, mut must_show_header) = metainfo(options, pair, env, userdiff)?;
     let (a_prefix, b_prefix) = prefixes(options);
     let name_a = if one.is_valid() { &one.path } else { &two.path };
     let name_b = if two.is_valid() { &two.path } else { &one.path };
     let a_one = quote_two(&a_prefix, strip_leading_slash(name_a), quote_path);
     let b_two = quote_two(&b_prefix, strip_leading_slash(name_b), quote_path);
-    let lbl0 = if one.is_valid() { a_one.clone() } else { b"/dev/null".to_vec() };
-    let lbl1 = if two.is_valid() { b_two.clone() } else { b"/dev/null".to_vec() };
+    let phoney = !one.is_valid() && !two.is_valid() && !pair.is_unmerged;
+    let lbl0 = if one.is_valid() || phoney { a_one.clone() } else { b"/dev/null".to_vec() };
+    let lbl1 = if two.is_valid() || phoney { b_two.clone() } else { b"/dev/null".to_vec() };
 
     let meta = options.slot(SLOT_METAINFO);
     let reset = options.reset();
@@ -1603,6 +1917,7 @@ pub fn process_pair(
             &lbl1,
             out.len() + header.len(),
             &mut body,
+            line_ranges,
         )?;
         if result {
             pending.extend_from_slice(&body);
@@ -1629,6 +1944,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn binary_attribute_makes_metainfo_index_full_length() {
+        use crate::attributes::{Attributes, Sources};
+        use crate::object::ObjectKind;
+        use crate::oid::HashKind;
+        use crate::tree::Mode;
+        let fixture = crate::odb::tests::Fixture::new("diff-metainfo-binary", HashKind::Sha1);
+        let old = fixture.put(ObjectKind::Blob, b"ab cd\n");
+        let new = fixture.put(ObjectKind::Blob, b"ab cd\nb\n");
+        std::fs::write(fixture.root().join(".gitattributes"), b"foo binary\n").unwrap();
+        let attributes = Attributes::load(
+            &fixture.environment,
+            &fixture.repository.config,
+            Some(fixture.root()),
+            Some(&fixture.repository.common_dir),
+        )
+        .unwrap();
+        let odb = fixture.odb();
+        let config = &fixture.repository.config;
+        let env = DiffEnv {
+            odb: &odb,
+            config,
+            attributes: Some(&attributes),
+            sources: Sources {
+                repository: Some(&fixture.repository),
+                odb: Some(&odb),
+                index: None,
+            },
+            quote_path: true,
+            ellipsis: false,
+        };
+        let userdiff = UserDiff::load(config).unwrap();
+        let mut options = Options::new();
+        options.binary = true;
+        let pair = FilePair::new(
+            FileSpec::present(b"foo".to_vec(), Mode::from_bits(0o100644), old),
+            FileSpec::present(b"foo".to_vec(), Mode::from_bits(0o100644), new),
+        );
+        let (msg, _) = metainfo(&options, &pair, &env, &userdiff).unwrap();
+        let expected = format!("index {old}..{new} 100644\n");
+        assert!(String::from_utf8_lossy(&msg).contains(&expected), "{msg:?}");
+    }
+
+    #[test]
     fn binary_body_lines_carry_the_line_prefix() {
         let mut options = Options::new();
         options.line_prefix = b"XL ".to_vec();
@@ -1640,6 +1998,43 @@ mod tests {
             assert!(line.starts_with(b"XL "), "missing prefix on {line:?}");
         }
         assert!(out.ends_with(b"XL \n"));
+    }
+
+    #[test]
+    fn hunk_header_funcname_ends_on_a_utf8_boundary() {
+        let n = "日本語".as_bytes();
+        let mut func = b"L  ".to_vec();
+        for _ in 0..13 {
+            func.extend_from_slice(n);
+        }
+        func.truncate(80);
+        let hunk = xdiff::Hunk {
+            old_start: 13,
+            old_count: 7,
+            new_start: 13,
+            new_count: 7,
+            func,
+            lines: Vec::new(),
+        };
+        let mut out = Vec::new();
+        hunk_header_text(&Options::new(), &hunk, &mut out, false);
+        let mut expected = b"@@ -13,7 +13,7 @@ L  ".to_vec();
+        for _ in 0..8 {
+            expected.extend_from_slice(n);
+        }
+        expected.extend_from_slice("日".as_bytes());
+        expected.push(b'\n');
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn sane_truncate_line_stops_before_invalid_utf8() {
+        assert_eq!(sane_truncate_line(b"ab\xe6\x97\xa5\xe6\x9c"), 5);
+        assert_eq!(sane_truncate_line(b"ab\xffcd"), 2);
+        assert_eq!(sane_truncate_line(b"ab\xc0\xaf"), 2);
+        assert_eq!(sane_truncate_line(b"\xed\xa0\x80"), 0);
+        assert_eq!(sane_truncate_line(b"ab\xef\xbf\xbe"), 2);
+        assert_eq!(sane_truncate_line("日本語".as_bytes()), 9);
     }
 
     #[test]
@@ -1659,6 +2054,7 @@ mod tests {
             b"b/f",
             0,
             &mut out,
+            None,
         )
         .unwrap();
         assert!(emitted);

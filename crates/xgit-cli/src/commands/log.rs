@@ -10,6 +10,7 @@ use std::path::Path;
 use xgit_core::attributes::{Attributes, Direction};
 use xgit_core::color::ColorBool;
 use xgit_core::config::Config;
+use xgit_core::convert::Precompose;
 use xgit_core::date::{self, DateMode, DateModeType};
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::environment::Environment;
@@ -21,20 +22,26 @@ use xgit_core::log_tree::{self, DecorationFilter, LogTree, LogTreeOptions};
 use xgit_core::mailmap::Mailmap;
 use xgit_core::notes::{self, DisplayOptions, Notes};
 use xgit_core::object_name::{Answer, ObjectNames};
-use xgit_core::odb::Odb;
+use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::Oid;
-use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
-use xgit_core::repository::Repository;
+use xgit_core::pathspec::{self, AttrLookup, Magic, ParseOptions, Pathspec};
 use xgit_core::pretty::{self, CommitFormat, FormatSpec, PrettyCommit, ReflogView};
-use xgit_core::refs::{Refs, Resolution, Target};
-use xgit_core::reflog::walk::{self, Selector};
-use xgit_core::revwalk::{Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
+use xgit_core::refs::Refs;
+use xgit_core::revwalk::{stdin_lines, Revision, SortOrder, BOUNDARY, BOTTOM, UNINTERESTING};
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
 
 fn fatal(text: impl Into<Vec<u8>>) -> Error {
     Error::Fatal(text.into())
+}
+
+struct FlushNotices(Notices);
+
+impl Drop for FlushNotices {
+    fn drop(&mut self) {
+        let _ = self.0.write_to(&mut std::io::stderr().lock());
+    }
 }
 
 fn output_indicator_field(arg: &[u8]) -> Option<usize> {
@@ -227,9 +234,7 @@ fn read_log_config(config: &Config, interactive: bool) -> Result<LogConfig> {
 }
 
 struct Cli<'a> {
-    repository: &'a Repository,
     environment: &'a Environment,
-    refs: &'a Refs,
     odb: &'a Odb,
     names: &'a ObjectNames<'a>,
     config: &'a Config,
@@ -297,8 +302,11 @@ struct Cli<'a> {
     default_follow: FollowMode,
     graph_indent_config: bool,
     simplify_by_decoration: bool,
-    source_map: HashMap<Oid, Vec<u8>>,
     ambiguous_args: Vec<Vec<u8>>,
+    /// Upstream `is_inside_work_tree`: the starting directory is inside the worktree.
+    inside_work_tree: bool,
+    /// Upstream `is_inside_git_dir`: the starting directory is inside the git dir.
+    inside_git_dir: bool,
     path_arguments: Vec<Vec<u8>>,
     seen_dashdash: bool,
     end_of_options: bool,
@@ -306,57 +314,26 @@ struct Cli<'a> {
     reflog_args: Vec<Vec<u8>>,
     show_merge: bool,
     read_stdin_done: bool,
+    i_still_use_this: bool,
+    line_log_args: Vec<Vec<u8>>,
+    /// The revision resolved when none is given; `--default`, else `HEAD`.
+    default_revision: Option<Vec<u8>>,
 }
 
 impl<'a> Cli<'a> {
-    fn peeled_oid(&self, oid: Oid) -> Oid {
-        match self.odb.peel_tags(&oid) {
-            Ok(Some((peeled, _))) => peeled,
-            _ => oid,
-        }
-    }
-
-    fn add_source(&mut self, arg: &[u8], flags: u32) {
-        let _ = flags;
-        if arg.contains(&b'.') {
-            let bytes = arg;
-            if let Some(at) = bytes.windows(2).position(|pair| pair == b"..") {
-                let mut right = &bytes[at + 2..];
-                let symmetric = right.first() == Some(&b'.');
-                if symmetric {
-                    right = &right[1..];
-                }
-                let left = if at == 0 { b"HEAD".as_slice() } else { &bytes[..at] };
-                if let Ok(Some(oid)) = self.revision.resolve_committish(left) {
-                    let oid = self.peeled_oid(oid);
-                    self.source_map.insert(oid, left.to_vec());
-                }
-                let _ = symmetric;
-                let right_name = if right.is_empty() { b"HEAD".as_slice() } else { right };
-                if let Ok(Some(oid)) = self.revision.resolve_committish(right_name) {
-                    let oid = self.peeled_oid(oid);
-                    self.source_map.insert(oid, right_name.to_vec());
-                }
-                return;
-            }
-        }
-        let name = if let Some(rest) = arg.strip_prefix(b"^") { rest } else { arg };
-        if let Ok(Some(oid)) = self.revision.resolve_committish(name) {
-            let oid = self.peeled_oid(oid);
-            self.source_map.insert(oid, name.to_vec());
-        }
-    }
-
     fn add_revision_arg(&mut self, arg: &[u8]) -> Result<bool> {
         let accepted = self.revision.add_revision_arg(arg, self.flags)?;
         if accepted {
-            if !self.seen_dashdash && !self.end_of_options {
+            if !self.seen_dashdash
+                && !self.end_of_options
+                && self.inside_work_tree
+                && !self.inside_git_dir
+            {
                 let check_name = if let Some(rest) = arg.strip_prefix(b"^") { rest } else { arg };
-                if self.check_filename(check_name) {
+                if check_name.first() != Some(&b'-') && self.check_filename(check_name) {
                     self.ambiguous_args.push(arg.to_vec());
                 }
             }
-            self.add_source(arg, self.flags);
         }
         Ok(accepted)
     }
@@ -461,62 +438,43 @@ impl<'a> Cli<'a> {
         Ok(true)
     }
 
-    fn revision_pseudo(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
+    fn revision_pseudo(
+        &mut self,
+        argv: &[Vec<u8>],
+        i: &mut usize,
+        arg: &[u8],
+        flags: &mut u32,
+    ) -> Result<bool> {
         if arg == b"--all" {
-            self.revision.add_all_refs(self.flags)?;
-            for reference in self.refs.list(b"refs/")? {
-                let oid = self.peeled_oid(reference.oid);
-                self.source_map.insert(oid, reference.name.clone());
-            }
-            if let Resolution::Found { oid, .. } = self.refs.resolve(b"HEAD")? {
-                self.source_map.insert(oid, b"HEAD".to_vec());
-            }
+            self.revision.add_all_refs(*flags)?;
             return Ok(true);
         }
         if arg == b"--branches" {
-            self.revision.add_branch_refs(None, self.flags)?;
-            for reference in self.refs.list(b"refs/heads/")? {
-                if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
-                    let oid = self.peeled_oid(reference.oid);
-                    self.source_map.insert(oid, short.to_vec());
-                }
-            }
+            self.revision.add_branch_refs(None, *flags)?;
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--branches=") {
-            self.revision.add_branch_refs(Some(pattern), self.flags)?;
-            for reference in self.refs.list(b"refs/heads/")? {
-                if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
-                    let oid = self.peeled_oid(reference.oid);
-                    self.source_map.insert(oid, short.to_vec());
-                }
-            }
+            self.revision.add_branch_refs(Some(pattern), *flags)?;
             return Ok(true);
         }
         if arg == b"--tags" {
-            self.revision.add_tag_refs(None, self.flags)?;
-            for reference in self.refs.list(b"refs/tags/")? {
-                if let Some(short) = reference.name.strip_prefix(b"refs/tags/") {
-                    let oid = self.peeled_oid(reference.oid);
-                    self.source_map.insert(oid, short.to_vec());
-                }
-            }
+            self.revision.add_tag_refs(None, *flags)?;
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--tags=") {
-            self.revision.add_tag_refs(Some(pattern), self.flags)?;
+            self.revision.add_tag_refs(Some(pattern), *flags)?;
             return Ok(true);
         }
         if arg == b"--remotes" {
-            self.revision.add_remote_refs(None, self.flags)?;
+            self.revision.add_remote_refs(None, *flags)?;
             return Ok(true);
         }
         if let Some(pattern) = arg.strip_prefix(b"--remotes=") {
-            self.revision.add_remote_refs(Some(pattern), self.flags)?;
+            self.revision.add_remote_refs(Some(pattern), *flags)?;
             return Ok(true);
         }
         if let Some(value) = long_value(argv, i, "glob", arg)? {
-            self.revision.add_glob_refs(&value, self.flags)?;
+            self.revision.add_glob_refs(&value, *flags)?;
             return Ok(true);
         }
         if let Some(value) = long_value(argv, i, "exclude", arg)? {
@@ -528,36 +486,26 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--bisect" {
-            self.revision.add_bisect_refs(self.flags)?;
-            let terms_path = self.repository.git_dir.join("BISECT_TERMS");
-            let (bad, good) = match std::fs::read(&terms_path) {
-                Ok(data) => {
-                    let mut lines = data.split(|&byte| byte == b'\n');
-                    let bad = lines.next().unwrap_or_default().to_vec();
-                    let good = lines.next().unwrap_or_default().to_vec();
-                    (bad, good)
-                }
-                Err(_) => (b"bad".to_vec(), b"good".to_vec()),
-            };
-            for term in [bad, good] {
-                let mut prefix = b"refs/bisect/".to_vec();
-                prefix.extend_from_slice(&term);
-                for reference in self.refs.list(&prefix)? {
-                    let oid = match self.refs.resolve(&reference.name)? {
-                        Resolution::Found { oid, .. } => oid,
-                        _ => continue,
-                    };
-                    self.source_map.entry(oid).or_insert(reference.name.clone());
-                }
-            }
+            self.revision.add_bisect_refs(*flags)?;
             return Ok(true);
         }
         if arg == b"--reflog" {
-            self.revision.add_reflogs_to_pending(self.flags)?;
+            self.revision.add_reflogs_to_pending(*flags)?;
+            return Ok(true);
+        }
+        if arg == b"--indexed-objects" {
+            self.revision.add_indexed_objects(*flags)?;
+            return Ok(true);
+        }
+        if arg == b"--alternate-refs" {
+            self.revision.add_alternate_refs(*flags)?;
+            return Ok(true);
+        }
+        if arg == b"--single-worktree" {
             return Ok(true);
         }
         if arg == b"--not" {
-            self.flags ^= UNINTERESTING | BOTTOM;
+            *flags ^= UNINTERESTING | BOTTOM;
             return Ok(true);
         }
         if arg == b"--no-walk" {
@@ -585,7 +533,81 @@ impl<'a> Cli<'a> {
         Ok(false)
     }
 
+    fn read_stdin_revisions(&mut self) -> Result<()> {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|error| Error::io("cannot read", Path::new("<stdin>"), &error))?;
+        let lines = stdin_lines(&bytes);
+        let mut flags = 0u32;
+        let mut end_of_options = false;
+        let mut seen_dashdash = false;
+        let mut index = 0usize;
+        while index < lines.len() {
+            let line = &lines[index];
+            index += 1;
+            if line.is_empty() {
+                break;
+            }
+            if line == b"--" {
+                seen_dashdash = true;
+                break;
+            }
+            if !end_of_options && line.starts_with(b"-") {
+                if line == b"--end-of-options" {
+                    end_of_options = true;
+                    continue;
+                }
+                let one = vec![line.clone()];
+                let mut at = 0usize;
+                let handled = match self.revision_pseudo(&one, &mut at, line, &mut flags) {
+                    Ok(handled) => handled,
+                    Err(Error::Failed { message, .. })
+                        if message == b"invalid argument to --no-walk" =>
+                    {
+                        return Err(Error::Failed {
+                            message: [
+                                b"invalid argument to --no-walk\nfatal: invalid option '".as_slice(),
+                                line,
+                                b"' in --stdin mode",
+                            ]
+                            .concat(),
+                            status: 128,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                };
+                if handled {
+                    continue;
+                }
+                return Err(fatal(
+                    [b"invalid option '".as_slice(), line, b"' in --stdin mode"].concat(),
+                ));
+            }
+            if !self.revision.add_revision_arg(line, flags)? {
+                return Err(fatal([b"bad revision '".as_slice(), line, b"'"].concat()));
+            }
+        }
+        if seen_dashdash {
+            for line in lines.iter().skip(index) {
+                self.path_arguments.push(line.clone());
+            }
+        }
+        Ok(())
+    }
+
     fn revision_option(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
+        if arg == b"--default" {
+            let Some(value) = argv.get(*i + 1) else {
+                return Err(Error::Failed {
+                    message: b"error: bad --default argument".to_vec(),
+                    status: 128,
+                });
+            };
+            *i += 1;
+            self.default_revision = Some(value.clone());
+            return Ok(true);
+        }
         if let Some(value) = long_value(argv, i, "max-count", arg)? {
             if self.max_count_type == 1 {
                 return Err(fatal(
@@ -787,6 +809,10 @@ impl<'a> Cli<'a> {
             self.revision.options_mut().boundary = 1;
             return Ok(true);
         }
+        if arg == b"--maximal-only" {
+            self.revision.options_mut().maximal_only = true;
+            return Ok(true);
+        }
         if arg == b"--left-right" {
             self.revision.options_mut().left_right = true;
             return Ok(true);
@@ -867,37 +893,7 @@ impl<'a> Cli<'a> {
                 return Err(fatal("--stdin given twice?"));
             }
             self.read_stdin_done = true;
-            let mut bytes = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut bytes)
-                .map_err(|error| Error::io("cannot read", Path::new("<stdin>"), &error))?;
-            let mut end = false;
-            for line in bytes.split(|&byte| byte == b'\n') {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if line.is_empty() {
-                    break;
-                }
-                if line == b"--" {
-                    end = true;
-                    continue;
-                }
-                if end {
-                    self.path_arguments.push(line.to_vec());
-                    continue;
-                }
-                if line == b"--end-of-options" {
-                    self.end_of_options = true;
-                    continue;
-                }
-                if line.starts_with(b"-") {
-                    return Err(fatal(
-                        [b"invalid option '".as_slice(), line, b"' in --stdin mode"].concat(),
-                    ));
-                }
-                if !self.add_revision_arg(line)? {
-                    return Err(fatal([b"bad revision '".as_slice(), line, b"'"].concat()));
-                }
-            }
+            self.read_stdin_revisions()?;
             return Ok(true);
         }
         if arg == b"--no-walk" {
@@ -915,6 +911,14 @@ impl<'a> Cli<'a> {
         self.combined_all_paths = false;
         self.merges_imply_patch = false;
         self.merges_need_diff = false;
+        self.diff.remerge_diff = false;
+    }
+
+    fn select_remerge(&mut self) {
+        self.clear_merge_modes();
+        self.merges_need_diff = true;
+        self.diff.remerge_diff = true;
+        self.revision.options_mut().simplify_history = false;
     }
 
     fn select_separate(&mut self) {
@@ -950,9 +954,7 @@ impl<'a> Cli<'a> {
             DiffMergesDefault::FirstParent => self.select_first_parent(),
             DiffMergesDefault::Combined => self.select_combined(),
             DiffMergesDefault::DenseCombined => self.select_dense_combined(),
-            DiffMergesDefault::Remerge => {
-                return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
-            }
+            DiffMergesDefault::Remerge => self.select_remerge(),
         }
         Ok(())
     }
@@ -983,7 +985,10 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--remerge-diff" {
-            return Err(Error::Unsupported(b"--remerge-diff".to_vec()));
+            self.select_remerge();
+            self.merges_imply_patch = true;
+            self.explicit_diff_merges = true;
+            return Ok(true);
         }
         if arg == b"--no-diff-merges" {
             self.clear_merge_modes();
@@ -1003,9 +1008,7 @@ impl<'a> Cli<'a> {
                 b"c" | b"combined" => self.select_combined(),
                 b"cc" | b"dense-combined" => self.select_dense_combined(),
                 b"m" | b"on" => self.apply_diff_merges_default()?,
-                b"r" | b"remerge" => {
-                    return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
-                }
+                b"r" | b"remerge" => self.select_remerge(),
                 other => {
                     let mut text = b"invalid value for '--diff-merges': '".to_vec();
                     text.extend_from_slice(other);
@@ -1020,7 +1023,17 @@ impl<'a> Cli<'a> {
     }
 
     fn parse_option(&mut self, argv: &[Vec<u8>], i: &mut usize, arg: &[u8]) -> Result<bool> {
-        if self.revision_pseudo(argv, i, arg)? {
+        if !xgit_core::BREAKING_CHANGES && arg == b"--i-still-use-this" {
+            self.i_still_use_this = true;
+            return Ok(true);
+        }
+        if !xgit_core::BREAKING_CHANGES && arg == b"--no-i-still-use-this" {
+            self.i_still_use_this = false;
+            return Ok(true);
+        }
+        let mut flags = self.flags;
+        if self.revision_pseudo(argv, i, arg, &mut flags)? {
+            self.flags = flags;
             return Ok(true);
         }
         if arg == b"--source" {
@@ -1268,6 +1281,7 @@ impl<'a> Cli<'a> {
         }
         if arg == b"--full-diff" {
             self.full_diff = true;
+            self.revision.options_mut().full_diff = true;
             return Ok(true);
         }
         if arg == b"--quiet" || arg == b"-q" {
@@ -1276,6 +1290,7 @@ impl<'a> Cli<'a> {
         }
         if arg == b"-g" || arg == b"--walk-reflogs" {
             self.walk_reflogs = true;
+            self.revision.start_reflog_walk();
             return Ok(true);
         }
         if arg == b"--follow" {
@@ -1435,9 +1450,6 @@ impl<'a> Cli<'a> {
         if self.revision_option(argv, i, arg)? {
             return Ok(true);
         }
-        if self.read_stdin_done && arg == b"--stdin" {
-            return Ok(true);
-        }
         if arg.starts_with(b"--") {
             let (name, value) = match arg.iter().position(|&byte| byte == b'=') {
                 Some(at) => (&arg[..at], Some(&arg[at + 1..])),
@@ -1457,6 +1469,7 @@ impl<'a> Cli<'a> {
             match ch {
                 'g' => {
                     self.walk_reflogs = true;
+                    self.revision.start_reflog_walk();
                     at += 1;
                 }
                 'i' => {
@@ -1478,6 +1491,12 @@ impl<'a> Cli<'a> {
                 }
                 'q' => {
                     self.quiet = true;
+                    at += 1;
+                }
+                't' => {
+                    self.diff_enabled = true;
+                    self.diff.recursive = true;
+                    self.diff.tree_in_recursive = true;
                     at += 1;
                 }
                 'S' | 'G' => {
@@ -1526,7 +1545,17 @@ impl<'a> Cli<'a> {
                     break;
                 }
                 'L' => {
-                    return Err(Error::Unsupported(b"log -L needs the line-log module".to_vec()));
+                    let value = if rest.is_empty() {
+                        *i += 1;
+                        argv.get(*i).cloned().ok_or_else(|| Error::Failed {
+                            message: b"error: switch `L' requires a value".to_vec(),
+                            status: 129,
+                        })?
+                    } else {
+                        rest.to_vec()
+                    };
+                    self.line_log_args.push(value);
+                    break;
                 }
                 'v' => {
                     self.verbose_header = true;
@@ -1554,10 +1583,26 @@ impl<'a> Cli<'a> {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    run_inner(context, arguments, false)
+}
+
+#[cfg(not(feature = "breaking-changes"))]
+pub(crate) fn run_whatchanged(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    run_inner(context, arguments, true)
+}
+
+fn run_inner(
+    context: &mut Context<'_>,
+    arguments: &[OsString],
+    whatchanged: bool,
+) -> Result<u8> {
     usage_if_asked(arguments)?;
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let directory = context.directory()?.to_owned();
-    let prefix = repository.prefix(&directory);
+    let prefix = repository.prefix(&directory).map(|prefix| precompose.os_str(&prefix));
     let interactive = std::io::stdout().is_terminal()
         || context.environment.flag("GIT_PAGER_IN_USE", false)?;
     let config = repository.config.clone();
@@ -1566,6 +1611,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let environment: &Environment = environment;
         let out: &mut dyn Write = &mut **out;
         let refs = Refs::open(&repository)?;
+        let _flush_notices = FlushNotices(refs.notices().clone());
         let odb = Odb::open(&repository, environment, &directory, &refs)?;
         let names = ObjectNames::new(&repository, environment, &directory, &refs, &odb);
         let raw_args: Vec<Vec<u8>> = arguments.iter().map(|arg| arg.as_bytes().to_vec()).collect();
@@ -1577,18 +1623,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if config.string("diff.renames")?.is_none() {
             diff.detect_rename = 1;
         }
-        if diff.stat_name_width.is_none()
-            && let Some(value) = config.integer("diff.statnamewidth")?
-            && value > 0
-        {
-            diff.stat_name_width = Some(value as usize);
-        }
-        if diff.stat_graph_width.is_none()
-            && let Some(value) = config.integer("diff.statgraphwidth")?
-            && value > 0
-        {
-            diff.stat_graph_width = Some(value as usize);
-        }
+        diff.apply_stat_config(&config)?;
         diff.recursive = true;
         diff.allow_textconv = true;
         diff.set_runtime(environment, &repository, odb.notices())?;
@@ -1603,11 +1638,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if let Some(value) = &cfg.default_date_mode {
             date_mode = date::parse_date_format(value, false)?;
         }
-        let revision = Revision::new(&odb, &repository, environment, &directory, &refs, &config);
+        let mut revision = Revision::new(&odb, &repository, environment, &directory, &refs, &config);
+        revision.options_mut().revarg_committish = true;
+        // Declared before `cli` so the revision's borrowed attribute lookup is dropped first.
+        let mut attributes;
+        let index;
         let mut cli = Cli {
-            repository: &repository,
             environment,
-            refs: &refs,
             odb: &odb,
             names: &names,
             config: &config,
@@ -1665,7 +1702,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             log_size: false,
             show_root_diff: cfg.default_show_root,
             no_commit_id: false,
-            always_show_header: true,
+            always_show_header: !whatchanged,
             full_diff: false,
             quiet: false,
             verbose_header: true,
@@ -1675,8 +1712,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             default_follow: cfg.default_follow,
             graph_indent_config: cfg.graph_indent,
             simplify_by_decoration: false,
-            source_map: HashMap::new(),
             ambiguous_args: Vec::new(),
+            inside_work_tree: repository
+                .work_tree
+                .as_deref()
+                .is_some_and(|root| directory.starts_with(root)),
+            inside_git_dir: directory.starts_with(&repository.git_dir),
             path_arguments: Vec::new(),
             seen_dashdash: false,
             end_of_options: false,
@@ -1684,7 +1725,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             reflog_args: Vec::new(),
             show_merge: false,
             read_stdin_done: false,
+            i_still_use_this: false,
+            line_log_args: Vec::new(),
+            default_revision: None,
         };
+        if whatchanged {
+            cli.revision.options_mut().simplify_history = false;
+        }
         let mut i = 0usize;
         while i < raw_args.len() {
             let arg = raw_args[i].clone();
@@ -1728,6 +1775,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
             break;
         }
+        let line_log_active = !cli.line_log_args.is_empty();
         if cli.use_reflog_filter && !cli.walk_reflogs {
             return Err(fatal("the option '--grep-reflog' requires '--walk-reflogs'"));
         }
@@ -1751,17 +1799,20 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             flags: pathspec::ParseFlags::default(),
             globals: pathspec::Global::from_environment(environment)?,
             prefix: prefix.as_ref().map(|prefix| prefix.as_bytes()),
-            work_tree: repository.work_tree.as_deref(),
+            work_tree: work_tree.as_deref(),
             git_dir: Some(repository.git_dir.as_path()),
         };
         let path_refs: Vec<&[u8]> = cli.path_arguments.iter().map(Vec::as_slice).collect();
         let mut pathspec = if path_refs.is_empty() {
             Pathspec::default()
         } else {
-            Pathspec::parse(&parse_options, Magic::NONE, &path_refs)?
+            Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &path_refs)?
         };
         pathspec.recursive = true;
         let has_paths = !pathspec.items.is_empty();
+        if line_log_active && has_paths {
+            return Err(fatal("-L<range>:<file> cannot be used with pathspec"));
+        }
         // Follow defaults and validation.
         cli.follow = if cli.follow_disabled {
             FollowMode::None
@@ -1787,9 +1838,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         } else if cli.simplify_by_decoration {
             cli.revision.options_mut().prune = false;
         }
-        if cli.walk_reflogs && cli.reflog_args.is_empty() {
-            // no-op: default HEAD handled later
-        }
         let log_max_count = cli.revision.options().max_count;
         let log_skip_count = cli.revision.options().skip_count;
         let log_reverse = cli.revision.options().reverse;
@@ -1809,6 +1857,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         if cli.quiet {
             cli.diff.output_format |= diff::DIFF_FORMAT_NO_OUTPUT;
+        }
+        if line_log_active {
+            if cli.diff.output_format == 0 {
+                cli.diff.output_format = diff::DIFF_FORMAT_PATCH;
+            }
+            cli.revision.options_mut().topo_order = true;
         }
         if cli.revision.options().first_parent_only && !cli.explicit_diff_merges {
             cli.separate_merges = true;
@@ -1837,6 +1891,23 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         if (cli.merges_imply_patch || cli.merges_need_diff) && cli.diff.output_format == 0 {
             cli.diff.output_format = diff::DIFF_FORMAT_PATCH;
+        }
+        if whatchanged {
+            if cli.diff.output_format == 0 {
+                cli.diff.output_format = diff::DIFF_FORMAT_RAW;
+            }
+            cli.diff_enabled = true;
+        }
+        if line_log_active {
+            let allowed = diff::DIFF_FORMAT_PATCH
+                | diff::DIFF_FORMAT_NO_OUTPUT
+                | diff::DIFF_FORMAT_RAW
+                | diff::DIFF_FORMAT_NAME
+                | diff::DIFF_FORMAT_NAME_STATUS
+                | diff::DIFF_FORMAT_SUMMARY;
+            if cli.full_diff || cli.diff.output_format & !allowed != 0 {
+                return Err(fatal("-L does not yet support the requested diff format"));
+            }
         }
         if cli.saw_g && cli.saw_s {
             return Err(fatal("options '-G', '-S', and '--find-object' cannot be used together"));
@@ -1880,6 +1951,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if cli.graph {
             cli.revision.options_mut().graph = false;
         }
+        if whatchanged && !cli.i_still_use_this {
+            refuse_whatchanged()?;
+        }
         let configured = pretty::configured_abbrev(&config, cli.abbrev)?;
         let hex_len = odb.hash().hex_len();
         cli.diff.abbrev = if configured < 0 {
@@ -1922,6 +1996,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 diff.unwrap_or(ui).wants_color(environment, std::io::stdout().is_terminal())?
             }
         };
+        cli.diff.color = use_color;
         let mailmap = if cli.use_mailmap {
             Some(Mailmap::load(&repository, environment, &directory, &odb, &names)?)
         } else {
@@ -1980,40 +2055,17 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             None
         };
         if !cli.walk_reflogs && !cli.revision.rev_input_given() && !cli.revision.has_pending() {
-            let default_ok = cli.revision.add_revision_arg(b"HEAD", 0)?;
-            if !default_ok {
-                if let Some(Target::Symbolic(target)) = refs.read(b"HEAD")? {
-                    let branch = target.strip_prefix(b"refs/heads/").unwrap_or(&target);
-                    return Err(Error::fatal(
-                        [
-                            b"your current branch '".as_slice(),
-                            branch,
-                            b"' does not have any commits yet",
-                        ]
-                        .concat(),
-                    ));
-                }
-                return Err(Error::fatal(
-                    b"ambiguous argument 'HEAD': unknown revision or path not in the working tree.".to_vec(),
-                ));
-            }
-            if let Ok(Some(oid)) = cli.revision.resolve_committish(b"HEAD") {
-                let oid = cli.peeled_oid(oid);
-                cli.source_map.insert(oid, b"HEAD".to_vec());
+            let default = cli.default_revision.clone().unwrap_or_else(|| b"HEAD".to_vec());
+            if !cli.revision.add_revision_arg(&default, 0)? {
+                return Err(refs.missing_default_error(&default));
             }
         }
-        let source_map = if cli.walk_reflogs { HashMap::new() } else { std::mem::take(&mut cli.source_map) };
         let show_source = cli.source || want.source;
-        let sources = if show_source && !cli.walk_reflogs {
-            Some(source_map)
-        } else {
-            None
-        };
         if show_source {
             cli.source = true;
         }
         // Attributes and index for diff output.
-        let mut attributes = Attributes::load(
+        attributes = Attributes::load(
             environment,
             &config,
             repository.work_tree.as_deref(),
@@ -2022,11 +2074,62 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if repository.work_tree.is_none() && !config.flag("core.bare")?.unwrap_or(false) {
             attributes.set_direction(Direction::Index);
         }
-        let index = Index::read(
+        index = Index::read(
             &Index::path(&repository, environment, &directory),
             odb.hash(),
             odb.notices(),
         )?;
+        if pathspec.magic.contains(Magic::ATTR) {
+            cli.revision.set_prune_attrs(AttrLookup {
+                attributes: &attributes,
+                sources: xgit_core::attributes::Sources {
+                    repository: Some(&repository),
+                    odb: Some(&odb),
+                    index: Some(&index),
+                },
+            });
+        }
+        let deferred_age = (
+            cli.revision.options().min_age,
+            cli.revision.options().max_age_as_filter,
+        );
+        let mut line_log_initial = None;
+        if line_log_active {
+            let tip = cli.revision.single_positive_commit()?;
+            let userdiff = xgit_core::userdiff::UserDiff::load(&config)?;
+            let utf8 = xgit_core::regex::uses_utf8(environment);
+            let prefix_bytes: Vec<u8> = prefix
+                .as_ref()
+                .map(|prefix| prefix.as_bytes().to_vec())
+                .unwrap_or_default();
+            let mut funcname_for = |path: &[u8]| -> Result<Option<xgit_core::userdiff::Funcname>> {
+                let sources = xgit_core::attributes::Sources {
+                    repository: Some(&repository),
+                    odb: Some(&odb),
+                    index: Some(&index),
+                };
+                match userdiff.find_by_path(&attributes, sources, path)? {
+                    Some(driver) => match driver.funcname {
+                        Some(spec) => Ok(Some(xgit_core::userdiff::Funcname::compile(&spec)?)),
+                        None => Ok(None),
+                    },
+                    None => Ok(None),
+                }
+            };
+            let initial = xgit_core::log_tree::line_log::parse_lines(
+                &odb,
+                &repository,
+                tip,
+                &prefix_bytes,
+                &cli.line_log_args,
+                &mut funcname_for,
+                utf8,
+            )?;
+            line_log_initial = Some((tip, initial));
+            cli.revision.options_mut().min_age = -1;
+            cli.revision.options_mut().max_age_as_filter = -1;
+            cli.revision.options_mut().topo_order = true;
+        }
         let notes = if cli.show_notes {
             Some(Notes::new(&repository, environment, &refs, &odb, &directory)?)
         } else {
@@ -2096,7 +2199,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             &config,
             mailmap.as_ref(),
             decorations.as_ref(),
-            sources,
+            None,
             Some(&cli.grep),
             notes.as_ref(),
             display_notes,
@@ -2109,49 +2212,30 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let mut skipped = 0i64;
         // Reflog walk mode.
         if cli.walk_reflogs {
+            cli.revision.set_reflog_force_date(cli.date_mode_explicit);
             let mut args = std::mem::take(&mut cli.reflog_args);
-            if args.is_empty() {
+            if args.is_empty() && !cli.revision.rev_input_given() && !cli.revision.has_pending() {
                 args.push(b"HEAD".to_vec());
             }
-            let now = date::now(environment);
-            let mut entries: Vec<(ReflogView, Oid)> = Vec::new();
             for arg in args {
-                let split = walk::split_name(&arg, now);
-                let log = walk::read_for_walk(&refs, &split.branch)?;
-                let Some(start) = log.start(&split.selector) else { continue };
-                let short = refs.shorten(&log.display, false)?;
-                let selector_is_date = matches!(split.selector, Selector::Date { .. })
-                    || (matches!(split.selector, Selector::None) && cli.date_mode_explicit);
-                for index in (0..=start).rev() {
-                    let entry = &log.entries[index];
-                    let view = ReflogView {
-                        display_ref: log.display.clone(),
-                        short_ref: short.clone(),
-                        selector_index: log.entries.len() - 1 - index,
-                        selector_is_date,
-                        entry: entry.clone(),
-                    };
-                    entries.push((view, entry.new));
-                }
+                cli.revision.add_reflog_argument(&arg, cli.date_mode_explicit)?;
             }
-            // Stable newest-first by reflog timestamp across logs.
-            entries.sort_by_key(|entry| std::cmp::Reverse(entry.0.entry.time));
-            for (view, oid) in entries {
-                if oid.is_null() {
-                    continue;
-                }
-                let Some((_, object)) = odb.read_peeled(&oid, xgit_core::object::ObjectKind::Commit)? else {
-                    continue;
-                };
-                if object.kind != xgit_core::object::ObjectKind::Commit {
-                    continue;
-                }
+            cli.revision.prepare()?;
+            while let Some(commit) = cli.revision.next_commit()? {
+                let oid = commit.oid;
+                let Some(view) = cli.revision.reflog_view().cloned() else { continue };
                 let reflog_message = cli.use_reflog_filter.then_some(view.entry.message.as_slice());
                 if !tree.commit_matches(&oid, reflog_message, &output_encoding)? {
                     continue;
                 }
                 let mut commit = PrettyCommit::load(&odb, oid, 0)?;
-                commit.reflog = Some(view);
+                commit.reflog = Some(ReflogView {
+                    display_ref: view.display,
+                    short_ref: view.short,
+                    selector_index: view.selector_index,
+                    selector_is_date: view.selector_is_date,
+                    entry: view.entry,
+                });
                 if log_max_count >= 0 && displayed as i64 >= log_max_count {
                     break;
                 }
@@ -2164,9 +2248,36 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             }
         } else {
             cli.revision.prepare()?;
+            if show_source {
+                tree.sources = Some(cli.revision.take_sources());
+            }
             let mut commits = Vec::new();
             while let Some(commit) = cli.revision.next_commit()? {
                 commits.push(commit);
+            }
+            if let Some((tip, initial)) = line_log_initial {
+                let want_ancestry = cli.revision.options().rewrite_parents
+                    || cli.revision.options().children;
+                let first_parent_only = cli.revision.options().first_parent_only;
+                let max_depth = tree.max_depth;
+                let processed = xgit_core::log_tree::line_log::process(
+                    &odb,
+                    commits,
+                    tip,
+                    initial,
+                    &cli.diff,
+                    max_depth,
+                    first_parent_only,
+                    want_ancestry,
+                )?;
+                commits = processed.commits;
+                tree.line_log_pairs = Some(processed.displays);
+                if deferred_age.0 != -1 {
+                    commits.retain(|commit| commit.date <= deferred_age.0);
+                }
+                if deferred_age.1 != -1 {
+                    commits.retain(|commit| commit.date >= deferred_age.1);
+                }
             }
             if !cli.grep.patterns.is_empty() || !cli.grep.header_patterns.is_empty() {
                 let mut kept = Vec::new();
@@ -2275,6 +2386,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 }
                 let mut pretty = PrettyCommit::load(&odb, rev.oid, rev.flags)?;
                 pretty.parents = rev.parents.clone();
+                pretty.diff_parents = rev.saved_parents.clone();
                 pretty.tree = rev.tree;
                 pretty.children = rev.children.clone();
                 let shown = tree.show_commit(&pretty, &mut out_bytes)?;
@@ -2286,7 +2398,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 }
             }
         }
-        out.write_all(&out_bytes).map_err(|error| crate::context::write_error(&error))?;
+        if let Some(path) = &cli.diff.output_file {
+            let path = Path::new(std::ffi::OsStr::from_bytes(path));
+            let mut file = std::fs::File::create(path)
+                .map_err(|error| Error::io("cannot open", path, &error))?;
+            file.write_all(&out_bytes)
+                .map_err(|error| Error::io("cannot write", path, &error))?;
+        } else {
+            out.write_all(&out_bytes).map_err(|error| crate::context::write_error(&error))?;
+        }
         let _ = refs.notices().write_to(&mut std::io::stderr().lock());
         if tree.options.diff.output_format & diff::DIFF_FORMAT_CHECKDIFF != 0
             && tree.options.diff.check_failed
@@ -2298,6 +2418,12 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+fn refuse_whatchanged() -> Result<()> {
+    const MESSAGE: &[u8] = b"'git whatchanged' will be removed soon.\n\nhint: You can replace 'git whatchanged <opts>' with:\nhint:\tgit log <opts> --raw --no-merges\nhint: Or make an alias:\nhint:\tgit config set --global alias.whatchanged 'log --raw --no-merges'\n\nIf you need a replacement:\n\n- Read https://git-scm.com/docs/BreakingChanges.html.\n\n- Check what others on the mailing list suggest as a replacement:\n  https://lore.kernel.org/git/?q=git%20whatchanged\n\n- Send an email to <git@vger.kernel.org> asking for help, only if\n  suggestions by others do not work for you.\n\n";
+    let _ = std::io::stderr().lock().write_all(MESSAGE);
+    Err(fatal("refusing to run without --i-still-use-this"))
 }
 
 fn follow_pathspec_ok(pathspec: &Pathspec) -> bool {

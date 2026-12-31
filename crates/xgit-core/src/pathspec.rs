@@ -8,9 +8,12 @@ use std::cmp::Ordering;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use crate::attributes::{Attributes, Sources, Value as AttrValue};
 use crate::environment::Environment;
+use crate::index::Index;
 use crate::number::leading_decimal;
 use crate::path::prefix_path_gently;
+use crate::sparse::PatternList;
 use crate::tree::Mode;
 use crate::wildmatch::{self, Flags as WildFlags};
 use crate::{Error, Result};
@@ -100,6 +103,9 @@ pub struct ParseFlags {
     pub prefer_full: bool,
     /// Treat every element literally and parse no magic (internal callers).
     pub literal_path: bool,
+    /// Refuse pathspecs whose leading directory components traverse a symlink.
+    /// Upstream `PATHSPEC_SYMLINK_LEADING_PATH`.
+    pub symlink_leading_path: bool,
 }
 
 /// Everything parsing needs beyond the arguments themselves.
@@ -115,6 +121,30 @@ pub struct ParseOptions<'a> {
     pub git_dir: Option<&'a Path>,
 }
 
+/// How one `:(attr:...)` condition tests an attribute. Upstream `enum attr_match_mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrMatchMode {
+    Set,
+    Unset,
+    Unspecified,
+    Value,
+}
+
+/// One condition of a `:(attr:...)` pathspec item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttrMatch {
+    pub name: Vec<u8>,
+    pub mode: AttrMatchMode,
+    pub value: Option<Vec<u8>>,
+}
+
+/// The attributes consulted while matching a pathspec with `:(attr:...)` magic.
+#[derive(Clone, Copy)]
+pub struct AttrLookup<'a> {
+    pub attributes: &'a Attributes,
+    pub sources: Sources<'a>,
+}
+
 /// One pathspec element. Upstream `struct pathspec_item`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -128,6 +158,8 @@ pub struct Item {
     pub prefix_len: usize,
     /// The wildcard part is one trailing `*`; upstream `PATHSPEC_ONESTAR`.
     pub onestar: bool,
+    /// Conditions of `:(attr:...)`; empty without the magic.
+    pub attr_match: Vec<AttrMatch>,
 }
 
 /// A parsed set of pathspecs. Upstream `struct pathspec`.
@@ -148,6 +180,44 @@ pub enum Interesting {
     EntryNotInteresting = 0,
     EntryInteresting = 1,
     AllEntriesInteresting = 2,
+}
+
+/// How matching treats `:(attr:...)` conditions.
+#[derive(Clone, Copy)]
+enum AttrScope<'a> {
+    /// The non-Result API, which only pathspecs from [`Pathspec::parse`] reach; those refuse
+    /// attr magic while parsing, so an attr condition here is an error.
+    Ignored,
+    /// The `*_with_attrs` API; `None` refuses pathspec magic that needs attributes.
+    Checked(Option<AttrLookup<'a>>),
+}
+
+fn item_matches_attrs(item: &Item, path: &[u8], attrs: AttrScope<'_>) -> Result<bool> {
+    if item.attr_match.is_empty() {
+        return Ok(true);
+    }
+    let lookup = match attrs {
+        AttrScope::Ignored => return Err(Error::unsupported("pathspec magic 'attr'")),
+        AttrScope::Checked(Some(lookup)) => lookup,
+        AttrScope::Checked(None) => return Err(Error::unsupported("pathspec magic 'attr'")),
+    };
+    let names: Vec<Vec<u8>> = item.attr_match.iter().map(|spec| spec.name.clone()).collect();
+    let (values, _notices) = lookup.attributes.query(lookup.sources, path, &names)?;
+    for (spec, (_, value)) in item.attr_match.iter().zip(values.iter()) {
+        let matched = match value {
+            Some(AttrValue::True) => spec.mode == AttrMatchMode::Set,
+            Some(AttrValue::False) => spec.mode == AttrMatchMode::Unset,
+            Some(AttrValue::Unset) | None => spec.mode == AttrMatchMode::Unspecified,
+            Some(AttrValue::Value(found)) => {
+                spec.mode == AttrMatchMode::Value
+                    && spec.value.as_deref() == Some(found.as_slice())
+            }
+        };
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// One magic name as `pathspec_magic_names` prints it.
@@ -173,6 +243,25 @@ impl Pathspec {
         magic_mask: Magic,
         arguments: &[&[u8]],
     ) -> Result<Self> {
+        Self::parse_inner(options, magic_mask, arguments, false)
+    }
+
+    /// Like [`Self::parse`], accepting `:(attr:...)` magic. Callers must match the result
+    /// with the `*_with_attrs` methods and supply the attributes to consult.
+    pub fn parse_with_attrs(
+        options: &ParseOptions<'_>,
+        magic_mask: Magic,
+        arguments: &[&[u8]],
+    ) -> Result<Self> {
+        Self::parse_inner(options, magic_mask, arguments, true)
+    }
+
+    fn parse_inner(
+        options: &ParseOptions<'_>,
+        magic_mask: Magic,
+        arguments: &[&[u8]],
+        support_attrs: bool,
+    ) -> Result<Self> {
         if options.flags.prefer_cwd && options.flags.prefer_full {
             return Err(Error::fatal(
                 "PATHSPEC_PREFER_CWD and PATHSPEC_PREFER_FULL are incompatible",
@@ -195,6 +284,7 @@ impl Pathspec {
                 nowildcard_len: prefix.len(),
                 prefix_len: prefix.len(),
                 onestar: false,
+                attr_match: Vec::new(),
             };
             return Ok(Self { items: vec![item], ..Self::default() });
         }
@@ -212,13 +302,25 @@ impl Pathspec {
         let mut pathspec = Self::default();
         let mut excluded = 0usize;
         for argument in arguments {
-            let (item, element_magic) = init_item(options, prefix, initial_prefix, argument)?;
+            let (item, element_magic) =
+                init_item(options, prefix, initial_prefix, argument, support_attrs)?;
+            if !support_attrs && item.magic.contains(Magic::ATTR) {
+                return Err(Error::unsupported("pathspec magic 'attr'"));
+            }
             if item.magic.contains(Magic::EXCLUDE) {
                 excluded += 1;
             }
             let unsupported = item.magic.intersection(magic_mask);
             if !unsupported.is_empty() {
                 return Err(unsupported_magic(argument, unsupported));
+            }
+            if options.flags.symlink_leading_path
+                && crate::index::is_beyond_symlink(options.work_tree, &item.pattern)
+            {
+                let mut text = b"pathspec '".to_vec();
+                text.extend_from_slice(argument);
+                text.extend_from_slice(b"' is beyond a symbolic link");
+                return Err(Error::fatal(text));
             }
             if item.nowildcard_len < item.pattern.len() {
                 pathspec.has_wildcard = true;
@@ -234,6 +336,7 @@ impl Pathspec {
                 prefix,
                 prefix_len,
                 b".",
+                support_attrs,
             )?;
             items.push(item);
         }
@@ -253,7 +356,23 @@ impl Pathspec {
     /// pattern ending in `/` to match the directory without it.
     pub fn matches(&self, path: &[u8], is_dir: bool) -> bool {
         let flags = if is_dir { DO_MATCH_DIRECTORY } else { 0 };
-        self.match_with_flags(path, 0, None, flags).is_matched()
+        match self.match_with_flags(path, 0, None, flags, AttrScope::Ignored) {
+            Ok(matched) => matched.is_matched(),
+            Err(_) => false,
+        }
+    }
+
+    /// Like [`Self::matches`], testing `:(attr:...)` conditions against `attrs`.
+    pub fn matches_with_attrs(
+        &self,
+        path: &[u8],
+        is_dir: bool,
+        attrs: Option<AttrLookup<'_>>,
+    ) -> Result<bool> {
+        let flags = if is_dir { DO_MATCH_DIRECTORY } else { 0 };
+        Ok(self
+            .match_with_flags(path, 0, None, flags, AttrScope::Checked(attrs))?
+            .is_matched())
     }
 
     /// Upstream `match_pathspec`: how strongly `name` matches. The first `prefix` bytes of
@@ -267,7 +386,23 @@ impl Pathspec {
         is_dir: bool,
     ) -> Match {
         let flags = if is_dir { DO_MATCH_DIRECTORY } else { 0 };
-        self.match_with_flags(name, prefix, seen, flags)
+        match self.match_with_flags(name, prefix, seen, flags, AttrScope::Ignored) {
+            Ok(matched) => matched,
+            Err(_) => Match::NONE,
+        }
+    }
+
+    /// Like [`Self::match_pathspec`], testing `:(attr:...)` conditions against `attrs`.
+    pub fn match_pathspec_with_attrs(
+        &self,
+        name: &[u8],
+        prefix: usize,
+        seen: Option<&mut [Match]>,
+        is_dir: bool,
+        attrs: Option<AttrLookup<'_>>,
+    ) -> Result<Match> {
+        let flags = if is_dir { DO_MATCH_DIRECTORY } else { 0 };
+        self.match_with_flags(name, prefix, seen, flags, AttrScope::Checked(attrs))
     }
 
     /// Upstream `match_leading_pathspec`: like [`Self::match_pathspec`], and a name that is a
@@ -280,7 +415,78 @@ impl Pathspec {
         is_dir: bool,
     ) -> Match {
         let flags = DO_MATCH_LEADING_PATHSPEC | if is_dir { DO_MATCH_DIRECTORY } else { 0 };
-        self.match_with_flags(name, prefix, seen, flags)
+        match self.match_with_flags(name, prefix, seen, flags, AttrScope::Ignored) {
+            Ok(matched) => matched,
+            Err(_) => Match::NONE,
+        }
+    }
+
+    /// Like [`Self::match_leading_pathspec`], testing `:(attr:...)` conditions against `attrs`.
+    pub fn match_leading_pathspec_with_attrs(
+        &self,
+        name: &[u8],
+        prefix: usize,
+        seen: Option<&mut [Match]>,
+        is_dir: bool,
+        attrs: Option<AttrLookup<'_>>,
+    ) -> Result<Match> {
+        let flags = DO_MATCH_LEADING_PATHSPEC | if is_dir { DO_MATCH_DIRECTORY } else { 0 };
+        self.match_with_flags(name, prefix, seen, flags, AttrScope::Checked(attrs))
+    }
+
+    /// Upstream `pathspec_needs_expanded_index`: whether a pathspec needs expanded entries.
+    pub fn needs_expanded_index(
+        &self,
+        index: &Index,
+        patterns: Option<&PatternList>,
+    ) -> bool {
+        if !index.is_sparse() {
+            return false;
+        }
+        let Some(patterns) = patterns else { return false };
+        if self.magic != Magic::NONE {
+            return true;
+        }
+        let mut skip_seen: Option<Vec<Match>> = None;
+        for (i, item) in self.items.iter().enumerate() {
+            let nowildcard = item.nowildcard_len.min(item.pattern.len());
+            if nowildcard < item.pattern.len() {
+                let only_wildcards = item.pattern[nowildcard..].iter().all(|&byte| byte == b'*');
+                if only_wildcards && patterns.path_in_cone_mode_sparse_checkout(&item.pattern) {
+                    continue;
+                }
+                for entry in index.entries() {
+                    if !entry.mode.is_directory() {
+                        continue;
+                    }
+                    let name = entry.path.as_slice();
+                    if nowildcard > name.len() && item.pattern.starts_with(name) {
+                        return true;
+                    }
+                    if nowildcard <= name.len()
+                        && item.pattern[..nowildcard] == name[..nowildcard]
+                        && !wildmatch::matches(&item.pattern, name, WildFlags::default())
+                    {
+                        return true;
+                    }
+                }
+            } else if !patterns.path_in_cone_mode_sparse_checkout(&item.pattern) {
+                let seen = skip_seen.get_or_insert_with(|| {
+                    let mut seen = vec![Match::NONE; self.items.len()];
+                    for entry in index.entries() {
+                        if entry.skip_worktree || !patterns.path_in_sparse_checkout(&entry.path) {
+                            let is_dir = entry.mode == Mode::DIRECTORY || entry.mode == Mode::GITLINK;
+                            self.match_pathspec(&entry.path, 0, Some(&mut seen), is_dir);
+                        }
+                    }
+                    seen
+                });
+                if i < seen.len() && !seen[i].is_matched() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Upstream `common_prefix`: the longest leading path shared by all non-excluded items.
@@ -354,13 +560,16 @@ impl Pathspec {
         prefix: usize,
         mut seen: Option<&mut [Match]>,
         flags: u8,
-    ) -> Match {
-        let positive = self.do_match_pathspec(name, prefix, false, flags, seen.as_deref_mut());
+        attrs: AttrScope<'_>,
+    ) -> Result<Match> {
+        let positive =
+            self.do_match_pathspec(name, prefix, false, flags, seen.as_deref_mut(), attrs)?;
         if !self.magic.contains(Magic::EXCLUDE) || !positive.is_matched() {
-            return positive;
+            return Ok(positive);
         }
-        let negative = self.do_match_pathspec(name, 0, true, flags | DO_MATCH_EXCLUDE, seen);
-        if negative.is_matched() { Match::NONE } else { positive }
+        let negative =
+            self.do_match_pathspec(name, 0, true, flags | DO_MATCH_EXCLUDE, seen, attrs)?;
+        Ok(if negative.is_matched() { Match::NONE } else { positive })
     }
 
     /// Upstream `do_match_pathspec`.
@@ -371,12 +580,13 @@ impl Pathspec {
         exclude: bool,
         flags: u8,
         mut seen: Option<&mut [Match]>,
-    ) -> Match {
+        attrs: AttrScope<'_>,
+    ) -> Result<Match> {
         if self.items.is_empty() {
-            return Match::RECURSIVELY;
+            return Ok(Match::RECURSIVELY);
         }
         if prefix > name.len() {
-            return Match::NONE;
+            return Ok(Match::NONE);
         }
         let mut best = Match::NONE;
         for (index, item) in self.items.iter().enumerate().rev() {
@@ -396,7 +606,7 @@ impl Pathspec {
             {
                 *slot = Match::FNMATCH;
             }
-            let how = self.match_item(item, prefix, name, flags);
+            let how = self.match_item(item, prefix, name, flags, attrs)?;
             if how.is_matched() {
                 if best < how {
                     best = how;
@@ -409,13 +619,20 @@ impl Pathspec {
                 }
             }
         }
-        best
+        Ok(best)
     }
 
     /// Upstream `match_pathspec_item`.
-    fn match_item(&self, item: &Item, prefix: usize, full_name: &[u8], flags: u8) -> Match {
+    fn match_item(
+        &self,
+        item: &Item,
+        prefix: usize,
+        full_name: &[u8],
+        flags: u8,
+        attrs: AttrScope<'_>,
+    ) -> Result<Match> {
         if prefix > item.pattern.len() || prefix > full_name.len() {
-            return Match::NONE;
+            return Ok(Match::NONE);
         }
         let name = &full_name[prefix..];
         let pattern = &item.pattern[prefix..];
@@ -425,31 +642,34 @@ impl Pathspec {
             && item.magic.contains(Magic::ICASE)
             && !exact_prefix(&item.pattern, full_name, item.prefix_len)
         {
-            return Match::NONE;
+            return Ok(Match::NONE);
+        }
+        if !item_matches_attrs(item, full_name, attrs)? {
+            return Ok(Match::NONE);
         }
         if matchlen == 0 {
-            return Match::RECURSIVELY;
+            return Ok(Match::RECURSIVELY);
         }
         if matchlen <= name.len()
             && compare_fixed(item, pattern, name, matchlen) == Ordering::Equal
         {
             if matchlen == name.len() {
-                return Match::EXACTLY;
+                return Ok(Match::EXACTLY);
             }
             if pattern.get(matchlen - 1) == Some(&b'/') || name.get(matchlen) == Some(&b'/') {
-                return Match::RECURSIVELY;
+                return Ok(Match::RECURSIVELY);
             }
         } else if flags & DO_MATCH_DIRECTORY != 0
             && pattern.get(matchlen - 1) == Some(&b'/')
             && name.len() == matchlen - 1
             && compare_fixed(item, pattern, name, name.len()) == Ordering::Equal
         {
-            return Match::EXACTLY;
+            return Ok(Match::EXACTLY);
         }
         if item.nowildcard_len < item.pattern.len()
             && git_fnmatch(item, pattern, name, item.nowildcard_len.saturating_sub(prefix))
         {
-            return Match::FNMATCH;
+            return Ok(Match::FNMATCH);
         }
         if flags & DO_MATCH_LEADING_PATHSPEC != 0 && flags & DO_MATCH_EXCLUDE == 0 {
             let offset = usize::from(name.last() == Some(&b'/'));
@@ -458,20 +678,20 @@ impl Pathspec {
                 && pattern.get(name.len() - offset) == Some(&b'/')
                 && compare_fixed(item, pattern, name, name.len()) == Ordering::Equal
             {
-                return Match::RECURSIVELY_LEADING_PATHSPEC;
+                return Ok(Match::RECURSIVELY_LEADING_PATHSPEC);
             }
             let literal = item.nowildcard_len.saturating_sub(prefix);
             if item.nowildcard_len < item.pattern.len()
                 && compare_fixed(item, pattern, name, literal) != Ordering::Equal
             {
-                return Match::NONE;
+                return Ok(Match::NONE);
             }
             if item.nowildcard_len == item.pattern.len() {
-                return Match::NONE;
+                return Ok(Match::NONE);
             }
-            return Match::RECURSIVELY_LEADING_PATHSPEC;
+            return Ok(Match::RECURSIVELY_LEADING_PATHSPEC);
         }
-        Match::NONE
+        Ok(Match::NONE)
     }
 
     /// Upstream `tree_entry_interesting`: is this entry interesting while walking `base`?
@@ -482,33 +702,81 @@ impl Pathspec {
         mode: Mode,
         base: &[u8],
     ) -> Interesting {
-        let positive = self.do_match_tree(name, mode, base, false);
-        if !self.magic.contains(Magic::EXCLUDE) || positive <= Interesting::EntryNotInteresting {
-            return positive;
+        match self.tree_entry_interesting_scope(name, mode, base, AttrScope::Ignored) {
+            Ok(interesting) => interesting,
+            Err(_) => Interesting::AllEntriesNotInteresting,
         }
-        let negative = self.do_match_tree(name, mode, base, true);
+    }
+
+    /// Like [`Self::tree_entry_interesting`], testing `:(attr:...)` conditions against `attrs`.
+    pub fn tree_entry_interesting_with_attrs(
+        &self,
+        name: &[u8],
+        mode: Mode,
+        base: &[u8],
+        attrs: Option<AttrLookup<'_>>,
+    ) -> Result<Interesting> {
+        self.tree_entry_interesting_scope(name, mode, base, AttrScope::Checked(attrs))
+    }
+
+    fn tree_entry_interesting_scope(
+        &self,
+        name: &[u8],
+        mode: Mode,
+        base: &[u8],
+        attrs: AttrScope<'_>,
+    ) -> Result<Interesting> {
+        let positive = self.do_match_tree(name, mode, base, false, attrs)?;
+        if !self.magic.contains(Magic::EXCLUDE) || positive <= Interesting::EntryNotInteresting {
+            return Ok(positive);
+        }
+        let negative = self.do_match_tree(name, mode, base, true, attrs)?;
         if positive == Interesting::AllEntriesInteresting
             && negative == Interesting::EntryNotInteresting
         {
-            return Interesting::EntryInteresting;
+            return Ok(Interesting::EntryInteresting);
         }
         if negative <= Interesting::EntryNotInteresting {
-            return positive;
+            return Ok(positive);
         }
         if mode.is_directory()
             && positive >= Interesting::EntryInteresting
             && negative == Interesting::EntryInteresting
         {
-            return Interesting::EntryInteresting;
+            return Ok(Interesting::EntryInteresting);
         }
         if (positive == Interesting::EntryInteresting
             && negative >= Interesting::EntryInteresting)
             || (positive == Interesting::AllEntriesInteresting
                 && negative == Interesting::EntryInteresting)
         {
-            return Interesting::EntryNotInteresting;
+            return Ok(Interesting::EntryNotInteresting);
         }
-        Interesting::AllEntriesNotInteresting
+        Ok(Interesting::AllEntriesNotInteresting)
+    }
+
+    /// Upstream `interesting` in `tree-walk.c`: a directory stays interesting so its
+    /// children can be tested, and files must satisfy the item's attributes.
+    fn entry_interesting_with_attrs(
+        &self,
+        item: &Item,
+        name: &[u8],
+        mode: Mode,
+        base: &[u8],
+        never: &mut Interesting,
+        attrs: AttrScope<'_>,
+    ) -> Result<bool> {
+        if item.attr_match.is_empty() {
+            return Ok(true);
+        }
+        *never = Interesting::EntryNotInteresting;
+        if mode.is_directory() {
+            return Ok(true);
+        }
+        let mut full = Vec::with_capacity(base.len() + name.len());
+        full.extend_from_slice(base);
+        full.extend_from_slice(name);
+        item_matches_attrs(item, &full, attrs)
     }
 
     /// Upstream `do_match` from `tree-walk.c`.
@@ -518,14 +786,15 @@ impl Pathspec {
         mode: Mode,
         base: &[u8],
         exclude: bool,
-    ) -> Interesting {
+        attrs: AttrScope<'_>,
+    ) -> Result<Interesting> {
         let mut never = if self.has_wildcard {
             Interesting::EntryNotInteresting
         } else {
             Interesting::AllEntriesNotInteresting
         };
         if self.items.is_empty() {
-            return Interesting::AllEntriesInteresting;
+            return Ok(Interesting::AllEntriesInteresting);
         }
         let pathlen = name.len();
         for item in self.items.iter().rev() {
@@ -544,12 +813,19 @@ impl Pathspec {
                         base,
                         &mut never,
                         pathlen,
-                    ) {
-                        return found;
+                        attrs,
+                    )? {
+                        return Ok(found);
                     }
                     continue;
                 }
-                return Interesting::AllEntriesInteresting;
+                if item.attr_match.is_empty() {
+                    return Ok(Interesting::AllEntriesInteresting);
+                }
+                if self.entry_interesting_with_attrs(item, name, mode, base, &mut never, attrs)? {
+                    return Ok(Interesting::EntryInteresting);
+                }
+                continue;
             }
             if base.is_empty()
                 || compare_fixed(item, base, pattern, base.len()) == Ordering::Equal
@@ -562,16 +838,30 @@ impl Pathspec {
                     &pattern[base.len()..],
                     &mut never,
                 ) {
-                    return Interesting::EntryInteresting;
+                    if self.entry_interesting_with_attrs(item, name, mode, base, &mut never, attrs)?
+                    {
+                        return Ok(Interesting::EntryInteresting);
+                    }
+                    continue;
                 }
                 if item.nowildcard_len < pattern.len() {
                     let rest = &pattern[base.len()..];
                     let prefix = item.nowildcard_len.saturating_sub(base.len());
                     if git_fnmatch(item, rest, name, prefix) {
-                        return Interesting::EntryInteresting;
+                        if self.entry_interesting_with_attrs(
+                            item,
+                            name,
+                            mode,
+                            base,
+                            &mut never,
+                            attrs,
+                        )? {
+                            return Ok(Interesting::EntryInteresting);
+                        }
+                        continue;
                     }
                     if self.recursive && mode.is_directory() {
-                        return Interesting::EntryInteresting;
+                        return Ok(Interesting::EntryInteresting);
                     }
                 }
                 continue;
@@ -583,13 +873,15 @@ impl Pathspec {
                 base,
                 &mut never,
                 pathlen,
-            ) {
-                return found;
+                attrs,
+            )? {
+                return Ok(found);
             }
         }
-        never
+        Ok(never)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn match_wildcard_entry(
         &self,
         item: &Item,
@@ -598,28 +890,31 @@ impl Pathspec {
         base: &[u8],
         never: &mut Interesting,
         _pathlen: usize,
-    ) -> Option<Interesting> {
+        attrs: AttrScope<'_>,
+    ) -> Result<Option<Interesting>> {
         let pattern = &item.pattern;
         if item.nowildcard_len == pattern.len() {
-            return None;
+            return Ok(None);
         }
         if item.nowildcard_len != 0 {
             let mut matched = 0usize;
             if !match_wildcard_base(item, base, &mut matched) {
-                return None;
+                return Ok(None);
             }
         }
         let mut full = Vec::with_capacity(base.len() + name.len());
         full.extend_from_slice(base);
         full.extend_from_slice(name);
         if git_fnmatch(item, pattern, &full, item.nowildcard_len) {
-            return Some(Interesting::EntryInteresting);
+            if self.entry_interesting_with_attrs(item, name, mode, base, never, attrs)? {
+                return Ok(Some(Interesting::EntryInteresting));
+            }
+            return Ok(None);
         }
         if self.recursive && mode.is_directory() {
-            return Some(Interesting::EntryInteresting);
+            return Ok(Some(Interesting::EntryInteresting));
         }
-        let _ = never;
-        None
+        Ok(None)
     }
 }
 
@@ -654,24 +949,24 @@ fn init_item(
     prefix: &[u8],
     initial_prefix: usize,
     element: &[u8],
+    support_attrs: bool,
 ) -> Result<(Item, Magic)> {
     let flags = options.flags;
     let mut magic = Magic::NONE;
     let mut element_magic = Magic::NONE;
     let mut copyfrom = element;
     let mut pathspec_prefix: Option<i64> = None;
+    let mut attr_match = Vec::new();
     if flags.literal_path {
         magic = Magic::LITERAL;
     } else {
-        let parsed = parse_element_magic(element, &options.globals)?;
+        let parsed = parse_element_magic(element, &options.globals, support_attrs)?;
         copyfrom = parsed.rest;
         element_magic = parsed.magic;
         pathspec_prefix = parsed.prefix_len;
+        attr_match = parsed.attr_match;
         magic |= element_magic;
         magic |= global_magic(&options.globals, element_magic)?;
-    }
-    if magic.contains(Magic::ATTR) {
-        return Err(Error::unsupported("pathspec magic 'attr'"));
     }
     if let Some(prefix_at) = pathspec_prefix
         && prefix_at >= 0
@@ -718,6 +1013,7 @@ fn init_item(
         nowildcard_len,
         prefix_len,
         onestar,
+        attr_match,
     };
     Ok((item, element_magic))
 }
@@ -727,25 +1023,33 @@ fn init_item_with_flags(
     prefix: &[u8],
     initial_prefix: usize,
     element: &[u8],
+    support_attrs: bool,
 ) -> Result<(Item, Magic)> {
-    init_item(options, prefix, initial_prefix, element)
+    init_item(options, prefix, initial_prefix, element, support_attrs)
 }
 
 struct ParsedMagic<'a> {
     rest: &'a [u8],
     magic: Magic,
     prefix_len: Option<i64>,
+    attr_match: Vec<AttrMatch>,
 }
 
 fn parse_element_magic<'a>(
     element: &'a [u8],
     globals: &Global,
+    support_attrs: bool,
 ) -> Result<ParsedMagic<'a>> {
     if element.first() != Some(&b':') || globals.literal {
-        return Ok(ParsedMagic { rest: element, magic: Magic::NONE, prefix_len: None });
+        return Ok(ParsedMagic {
+            rest: element,
+            magic: Magic::NONE,
+            prefix_len: None,
+            attr_match: Vec::new(),
+        });
     }
     if element.get(1) == Some(&b'(') {
-        parse_long_magic(element)
+        parse_long_magic(element, support_attrs)
     } else {
         parse_short_magic(element)
     }
@@ -775,12 +1079,14 @@ fn parse_short_magic(element: &[u8]) -> Result<ParsedMagic<'_>> {
     if element.get(pos) == Some(&b':') {
         pos += 1;
     }
-    Ok(ParsedMagic { rest: &element[pos..], magic, prefix_len: None })
+    Ok(ParsedMagic { rest: &element[pos..], magic, prefix_len: None, attr_match: Vec::new() })
 }
 
-fn parse_long_magic(element: &[u8]) -> Result<ParsedMagic<'_>> {
+fn parse_long_magic(element: &[u8], support_attrs: bool) -> Result<ParsedMagic<'_>> {
     let mut magic = Magic::NONE;
     let mut prefix_len = None;
+    let mut attr_match = Vec::new();
+    let mut saw_attr = false;
     let mut pos = 2usize;
     while pos < element.len() && element[pos] != b')' {
         let len = strcspn_escaped(&element[pos..], b",)");
@@ -799,8 +1105,16 @@ fn parse_long_magic(element: &[u8]) -> Result<ParsedMagic<'_>> {
                     ));
                 }
                 prefix_len = Some(value);
-            } else if token.starts_with(b"attr:") {
-                return Err(Error::unsupported("pathspec magic 'attr'"));
+            } else if let Some(rest) = token.strip_prefix(b"attr:") {
+                if !support_attrs {
+                    return Err(Error::unsupported("pathspec magic 'attr'"));
+                }
+                if saw_attr {
+                    return Err(Error::fatal("Only one 'attr:' specification is allowed."));
+                }
+                attr_match = parse_attr_match(rest)?;
+                saw_attr = true;
+                magic |= Magic::ATTR;
             } else {
                 let Some(known) = MAGIC_NAMES.iter().find(|name| name.name.as_bytes() == token)
                 else {
@@ -814,7 +1128,59 @@ fn parse_long_magic(element: &[u8]) -> Result<ParsedMagic<'_>> {
     if element.get(pos) != Some(&b')') {
         return Err(missing_paren(element));
     }
-    Ok(ParsedMagic { rest: &element[pos + 1..], magic, prefix_len })
+    Ok(ParsedMagic { rest: &element[pos + 1..], magic, prefix_len, attr_match })
+}
+
+fn parse_attr_match(spec: &[u8]) -> Result<Vec<AttrMatch>> {
+    if spec.is_empty() {
+        return Err(Error::fatal("attr spec must not be empty"));
+    }
+    let mut matches = Vec::new();
+    for token in spec.split(|&byte| byte == b' ').filter(|token| !token.is_empty()) {
+        let (mode, attr, value) = match token.first() {
+            Some(b'!') => (AttrMatchMode::Unspecified, &token[1..], None),
+            Some(b'-') => (AttrMatchMode::Unset, &token[1..], None),
+            _ => match token.iter().position(|&byte| byte == b'=') {
+                None => (AttrMatchMode::Set, token, None),
+                Some(at) => {
+                    let value = unescape_attr_value(&token[at + 1..])?;
+                    (AttrMatchMode::Value, &token[..at], Some(value))
+                }
+            },
+        };
+        if !crate::attributes::valid_name(attr) {
+            let mut text = b"invalid attribute name ".to_vec();
+            text.extend_from_slice(attr);
+            return Err(Error::Fatal(text));
+        }
+        matches.push(AttrMatch { name: attr.to_vec(), mode, value });
+    }
+    Ok(matches)
+}
+
+fn unescape_attr_value(value: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut at = 0usize;
+    while at < value.len() {
+        if value[at] == b'\\' {
+            if at + 1 >= value.len() {
+                return Err(Error::fatal(
+                    "Escape character '\\' not allowed as last character in attr value",
+                ));
+            }
+            at += 1;
+        }
+        let ch = value[at];
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, b',' | b'-' | b'_')) {
+            let mut text = b"cannot use '".to_vec();
+            text.push(ch);
+            text.extend_from_slice(b"' for value matching");
+            return Err(Error::Fatal(text));
+        }
+        out.push(ch);
+        at += 1;
+    }
+    Ok(out)
 }
 
 fn global_magic(globals: &Global, element_magic: Magic) -> Result<Magic> {
@@ -1321,5 +1687,75 @@ mod tests {
         assert_eq!(pathspec.match_leading_pathspec(b"dir", 0, None, true), Match::RECURSIVELY_LEADING_PATHSPEC);
         let exact = parse_cwd(None, &[b"dir"]);
         assert_eq!(exact.match_leading_pathspec(b"dir/", 0, None, false), Match::RECURSIVELY);
+    }
+
+    #[test]
+    fn attr_magic_parses_conditions_and_refuses_bad_ones() {
+        let options = ParseOptions::default();
+        let parsed = Pathspec::parse_with_attrs(
+            &options,
+            Magic::NONE,
+            &[b":(attr:label !other -unset value=foo\\,bar)".as_slice()],
+        )
+        .unwrap();
+        let item = &parsed.items[0];
+        assert!(item.magic.contains(Magic::ATTR));
+        assert_eq!(item.attr_match.len(), 4);
+        assert_eq!(item.attr_match[0].mode, AttrMatchMode::Set);
+        assert_eq!(item.attr_match[1].mode, AttrMatchMode::Unspecified);
+        assert_eq!(item.attr_match[2].mode, AttrMatchMode::Unset);
+        assert_eq!(item.attr_match[3].mode, AttrMatchMode::Value);
+        assert_eq!(item.attr_match[3].value.as_deref(), Some(&b"foo,bar"[..]));
+
+        assert!(Pathspec::parse(&options, Magic::NONE, &[b":(attr:label)"]).is_err());
+        for bad in [
+            b":(attr:)".as_slice(),
+            b":(attr:label,attr:other)",
+            b":(attr:-label=foo)",
+            b":(attr:!label=foo)",
+            br":(attr:label=f\\oo)",
+        ] {
+            let error = Pathspec::parse_with_attrs(&options, Magic::NONE, &[bad]).unwrap_err();
+            assert!(matches!(error, Error::Fatal(_)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn attr_conditions_match_attribute_values() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("xgit-pathspec-attr-{}", std::process::id()));
+        fs::create_dir_all(root.join("git")).unwrap();
+        fs::write(
+            root.join(".gitattributes"),
+            "fileSet label\nfileUnset -label\nfileValue label=foo\n",
+        )
+        .unwrap();
+        let attributes = Attributes::load(
+            &Environment::default(),
+            &crate::config::Config::default(),
+            Some(&root),
+            Some(&root.join("git")),
+        )
+        .unwrap();
+        let lookup = Some(AttrLookup {
+            attributes: &attributes,
+            sources: Sources { repository: None, odb: None, index: None },
+        });
+        let parse = |spec: &[u8]| {
+            Pathspec::parse_with_attrs(&ParseOptions::default(), Magic::NONE, &[spec]).unwrap()
+        };
+        let matches = |spec: &[u8], path: &[u8]| {
+            parse(spec).matches_with_attrs(path, false, lookup).unwrap()
+        };
+        assert!(matches(b":(attr:label)", b"fileSet"));
+        assert!(!matches(b":(attr:label)", b"fileUnset"));
+        assert!(matches(b":(attr:-label)", b"fileUnset"));
+        assert!(matches(b":(attr:label=foo)", b"fileValue"));
+        assert!(!matches(b":(attr:label=bar)", b"fileValue"));
+        assert!(matches(b":(attr:!label)", b"other"));
+        assert!(!matches(b":(attr:!label)", b"fileSet"));
+        assert!(matches(b":(attr:label !other)", b"fileSet"));
+        assert!(!matches(b":(attr:label !label)", b"fileSet"));
+        fs::remove_dir_all(root).unwrap();
     }
 }

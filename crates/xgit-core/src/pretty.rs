@@ -27,9 +27,13 @@ use crate::reflog::ReflogEntry;
 use crate::tree;
 use crate::{Error, Result};
 
-pub use encode::{is_utf8_encoding, logmsg_reencode, output_encoding};
+#[doc(inline)]
+pub use encode::{commit_output_encoding, is_utf8_encoding, logmsg_reencode, output_encoding};
 pub use format::format_commit_message;
-pub use message::pretty_print_commit;
+pub use message::{
+    format_sanitized_subject, format_subject, pretty_print_commit, render_cover_letter,
+    render_mail_commit, skip_blank_lines, MailRenderOptions, OwnedIdent,
+};
 pub use utf8::{
     display_mode_esc_sequence_len_counted, has_non_ascii, strbuf_utf8_replace, utf8_strnwidth,
     utf8_width, wrapped_bytes, wrapped_text,
@@ -363,6 +367,8 @@ pub struct PrettyCommit {
     pub notes_message: Option<Vec<u8>>,
     pub children: Vec<Oid>,
     pub parent_label: Option<Oid>,
+    /// Parents to diff against when parent rewriting would hide elided commits.
+    pub diff_parents: Option<Vec<Oid>>,
 }
 
 /// The reflog entry a commit is being shown through by `--walk-reflogs`.
@@ -395,6 +401,7 @@ impl PrettyCommit {
             notes_message: None,
             children: Vec::new(),
             parent_label: None,
+            diff_parents: None,
         })
     }
 

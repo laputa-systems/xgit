@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::message;
 use crate::object::{self, ObjectKind};
@@ -24,38 +24,87 @@ pub(super) struct PackPaths {
     pub index_actual: PathBuf,
     pub reverse_actual: PathBuf,
     pub reverse_display: PathBuf,
+    pub bitmap_actual: PathBuf,
+    pub bitmap_display: PathBuf,
     pub local: bool,
+}
+
+fn pack_files_in(actual_dir: &Path, display_dir: &Path, local: bool) -> Vec<PackPaths> {
+    let mut found = Vec::new();
+    let pack_dir = actual_dir.join("pack");
+    let display_pack_dir = display_dir.join("pack");
+    let Ok(entries) = fs::read_dir(&pack_dir) else { return found };
+    let mut names: Vec<OsString> = entries.flatten().map(|entry| entry.file_name()).collect();
+    names.sort();
+    for name in names {
+        let bytes = name.as_bytes();
+        let Some(stem) = bytes.strip_suffix(b".pack") else { continue };
+        let index_name = [stem, b".idx"].concat();
+        let index_actual = pack_dir.join(OsString::from_vec(index_name));
+        if !index_actual.is_file() {
+            continue;
+        }
+        let reverse_actual = pack_dir.join(OsString::from_vec([stem, b".rev"].concat()));
+        let reverse_display = display_pack_dir.join(OsString::from_vec([stem, b".rev"].concat()));
+        let bitmap_actual = pack_dir.join(OsString::from_vec([stem, b".bitmap"].concat()));
+        let bitmap_display = display_pack_dir.join(OsString::from_vec([stem, b".bitmap"].concat()));
+        found.push(PackPaths {
+            actual: pack_dir.join(&name),
+            display: display_pack_dir.join(&name),
+            index_actual,
+            reverse_actual,
+            reverse_display,
+            bitmap_actual,
+            bitmap_display,
+            local,
+        });
+    }
+    found
 }
 
 pub(super) fn pack_files(run: &Run) -> Vec<PackPaths> {
     let mut found = Vec::new();
     for (directory_index, (actual_dir, display_dir)) in object_directories(run).into_iter().enumerate() {
-        let pack_dir = actual_dir.join("pack");
-        let display_pack_dir = display_dir.join("pack");
-        let Ok(entries) = fs::read_dir(&pack_dir) else { continue };
-        let mut names: Vec<OsString> = entries.flatten().map(|entry| entry.file_name()).collect();
-        names.sort();
-        for name in names {
-            let bytes = name.as_bytes();
-            let Some(stem) = bytes.strip_suffix(b".pack") else { continue };
-            let index_name = [stem, b".idx"].concat();
-            let index_actual = pack_dir.join(OsString::from_vec(index_name));
-            if !index_actual.is_file() {
-                continue;
-            }
-            let reverse_actual = pack_dir.join(OsString::from_vec([stem, b".rev"].concat()));
-            let reverse_display = display_pack_dir.join(OsString::from_vec([stem, b".rev"].concat()));
-            found.push(PackPaths {
-                actual: pack_dir.join(&name),
-                display: display_pack_dir.join(&name),
-                index_actual,
-                reverse_actual,
-                reverse_display,
-                local: directory_index == 0,
-            });
-        }
+        found.extend(pack_files_in(&actual_dir, &display_dir, directory_index == 0));
     }
     found
+}
+
+fn verify_bitmap_file(run: &mut Run, actual: &Path, display: &Path) -> bool {
+    let Ok(bytes) = fs::read(actual) else { return false };
+    if crate::midx::checksum_valid(run.odb.hash(), &bytes) {
+        return false;
+    }
+    let line = message([&"bitmap file '" as _, &display as _, &"' has invalid checksum" as _]);
+    run.error(line);
+    true
+}
+
+fn verify_bitmap_files(run: &mut Run, full: bool) -> crate::Result<bool> {
+    let hash = run.odb.hash();
+    let use_midx = run.repository.config.flag("core.multipackindex")?.unwrap_or(true);
+    let dirs = object_directories(run);
+    let mut errors = false;
+    for (index, (actual, display)) in dirs.into_iter().enumerate() {
+        if index > 0 && !full {
+            break;
+        }
+        if use_midx {
+            let notices = crate::odb::Notices::default();
+            if let Ok(Some(midx)) =
+                crate::midx::load_multi_pack_index_at(&actual, &display, hash, &notices)
+                && let Some(tip) = midx.tip()
+            {
+                let actual = crate::midx::midx_sidecar_path(&actual, &tip.checksum, midx.has_chain, "bitmap");
+                let display = crate::midx::midx_sidecar_path(&display, &tip.checksum, midx.has_chain, "bitmap");
+                errors |= verify_bitmap_file(run, &actual, &display);
+            }
+        }
+        for paths in pack_files_in(&actual, &display, index == 0) {
+            errors |= verify_bitmap_file(run, &paths.bitmap_actual, &paths.bitmap_display);
+        }
+    }
+    Ok(errors)
 }
 
 pub(super) fn enumerate_pack_objects(run: &Run, visit: &mut dyn FnMut(Oid)) {
@@ -439,5 +488,39 @@ fn pack_inflate_error(error: &std::io::Error) -> crate::Error {
 impl Run<'_> {
     pub(super) fn scan_packs(&mut self, full: bool) -> crate::Result<bool> {
         scan_packs(self, full)
+    }
+
+    pub(super) fn verify_bitmap_files(&mut self, full: bool) -> crate::Result<bool> {
+        verify_bitmap_files(self, full)
+    }
+
+    pub(super) fn verify_midx(&mut self, full: bool) -> crate::Result<bool> {
+        if !self.repository.config.flag("core.multipackindex")?.unwrap_or(true) {
+            return Ok(false);
+        }
+        let progress = self
+            .flags
+            .show_progress
+            .unwrap_or_else(|| std::io::IsTerminal::is_terminal(&std::io::stderr()));
+        let directories = object_directories(self);
+        let hash = self.odb.hash();
+        let mut errors = false;
+        for (index, (actual, display)) in directories.into_iter().enumerate() {
+            if index > 0 && !full {
+                break;
+            }
+            let context = crate::midx::Context {
+                repository: self.repository,
+                environment: self.environment,
+                directory: self.directory,
+                hash,
+                objects_dir: actual,
+                notices: &self.notices,
+            };
+            if crate::midx::verify_at(&context, &display, progress, &mut self.stderr)? != 0 {
+                errors = true;
+            }
+        }
+        Ok(errors)
     }
 }

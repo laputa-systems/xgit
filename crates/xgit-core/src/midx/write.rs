@@ -23,7 +23,7 @@ use super::{
     MIDX_CHUNK_OFFSET_WIDTH, MIDX_HEADER_SIZE,
     MIDX_LARGE_OFFSET_NEEDED, MIDX_SIGNATURE, MIDX_VERSION_V1, MIDX_VERSION_V2,
     cmp_idx_or_pack_name, midx_chain_dirname, midx_chain_filename, midx_filename,
-    midx_filename_ext, oid_version, split_midx_filename_ext,
+    midx_filename_ext, midx_sidecar_path, oid_version, split_midx_filename_ext,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -582,6 +582,12 @@ fn build_layer(
         let raw_checksum = crate::oid::Oid::from_hex(hash, checksum_hex.as_bytes())
             .ok_or_else(|| Error::fatal("multi-pack-index checksum is not hex"))?;
         revindex_bytes.extend_from_slice(raw_checksum.as_raw());
+        let mut hasher = hash.hasher();
+        hasher.update(&revindex_bytes);
+        let rev_checksum = hasher
+            .finish()
+            .map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))?;
+        revindex_bytes.extend_from_slice(rev_checksum.as_raw());
     }
     Ok(BuiltLayer { bytes, checksum_hex, pack_order, revindex_bytes })
 }
@@ -777,10 +783,15 @@ fn write_sidecars(
     let hash_cache = ctx.repository.config.flag("pack.writebitmaphashcache")?.unwrap_or(true);
     let lookup_table = ctx.repository.config.flag("pack.writebitmaplookuptable")?.unwrap_or(false);
     let _ = (checksum_hex, infos);
-    crate::bitmap::write_midx_bitmap(crate::bitmap::MidxBitmapInput {
-        ctx,
+    let target = midx_sidecar_path(&ctx.objects_dir, &checksum, incremental, "bitmap");
+    crate::bitmap::write_midx_bitmap(crate::bitmap::BitmapInput {
+        repository: ctx.repository,
+        environment: ctx.environment,
+        directory: ctx.directory,
+        hash: ctx.hash,
+        notices: ctx.notices,
+        target,
         checksum,
-        incremental,
         entries: entries
             .iter()
             .map(|entry| (entry.oid, perm[entry.pack_int_id as usize], entry.offset))
@@ -789,6 +800,7 @@ fn write_sidecars(
         base_objects,
         base: base.as_ref(),
         refs_snapshot: options.refs_snapshot.as_deref(),
+        commits: None,
         hash_cache,
         lookup_table,
     })
@@ -815,6 +827,11 @@ fn write_impl(
         list.sort();
     }
     let version = read_version(ctx, false)?;
+    if options.incremental {
+        let dir = midx_chain_dirname(&ctx.objects_dir);
+        fs::create_dir_all(&dir)
+            .map_err(|error| Error::io("unable to create leading directories of", &dir, &error))?;
+    }
     let loaded = load_multi_pack_index(&ctx.objects_dir, ctx.hash, ctx.notices)?;
     let disk_midx = loaded.clone();
     let mut existing = loaded;
@@ -856,6 +873,9 @@ fn write_impl(
     )?;
     if let Some(bar) = progress {
         bar.stop(stderr);
+    }
+    if options.incremental && infos.is_empty() {
+        return Ok(0);
     }
     if packs_to_drop.is_empty()
         && let Some(disk) = &disk_midx
@@ -958,12 +978,8 @@ fn write_impl(
         return Ok(0);
     }
     if options.incremental {
-        if let Some(midx) = &existing {
-            link_root_to_chain(ctx, midx)?;
-        }
         let checksum = checksum_oid(&built.checksum_hex, ctx.hash);
         let layer_path = split_midx_filename_ext(&ctx.objects_dir, &checksum, "midx");
-        write_layer_file(ctx, &layer_path, &built.bytes)?;
         write_sidecars(
             ctx,
             &options,
@@ -976,6 +992,10 @@ fn write_impl(
             &built.pack_order,
             &built.revindex_bytes,
         )?;
+        if let Some(midx) = &existing {
+            link_root_to_chain(ctx, midx)?;
+        }
+        write_layer_file(ctx, &layer_path, &built.bytes)?;
         if options.no_chain {
             out.write_all(built.checksum_hex.as_bytes())
                 .and_then(|()| out.write_all(b"\n"))
@@ -1000,7 +1020,6 @@ fn write_impl(
     }
     let checksum = checksum_oid(&built.checksum_hex, ctx.hash);
     let root = midx_filename(&ctx.objects_dir);
-    write_locked(ctx, &root, &built.bytes)?;
     write_sidecars(
         ctx,
         &options,
@@ -1013,6 +1032,7 @@ fn write_impl(
         &built.pack_order,
         &built.revindex_bytes,
     )?;
+    write_locked(ctx, &root, &built.bytes)?;
     clear_midx_files(ctx, &[built.checksum_hex.clone()], false)?;
     Ok(0)
 }
@@ -1121,7 +1141,8 @@ fn run_pack_objects_for_repack(
 ) -> Result<()> {
     let delta_base_offset = config_flag_default(ctx, "repack.usedeltabaseoffset", true);
     let delta_islands = config_flag_default(ctx, "repack.usedeltaislands", false);
-    let exe = std::env::current_exe().map_err(|error| Error::fatal(format!("could not locate git: {error}")))?;
+    let exe = crate::run_command::git_executable()
+        .map_err(|error| Error::fatal(format!("could not locate git: {error}")))?;
     let mut command = std::process::Command::new(exe);
     command.arg("pack-objects").arg(base);
     if delta_base_offset {

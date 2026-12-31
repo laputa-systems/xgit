@@ -1,14 +1,20 @@
 //! Core of the ort merge: collect, rename detection and entry processing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::attributes::{Attributes, Sources, Value as AttrValue};
+use crate::attributes::{Attributes, Direction as AttributeDirection, Sources, Value as AttrValue};
+use crate::convert::Converter;
+use crate::date::{self, DateMode};
 use crate::diff::{self, FilePair, Options as DiffOptions, DEFAULT_MAX_TREE_DEPTH, DEFAULT_RENAME_SCORE};
 use crate::diffcore;
 use crate::environment::Environment;
 use crate::error::message;
+use crate::index::{
+    AddOptions, Entry, FullIndex, Index, Settings as IndexSettings, Stage,
+};
 use crate::loose;
+use crate::merge_cmd::match_trees;
 use crate::merge_dir_rename::{
     self, CollisionMap, DirRenameMap, DirRenames, NOT_RELEVANT,
     RELEVANT_FOR_ANCESTOR, RELEVANT_FOR_SELF,
@@ -17,14 +23,18 @@ use crate::object::ObjectKind;
 use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
 use crate::odb::Odb;
 use crate::oid::{HashKind, Oid};
+use crate::pretty::{self, CommitFormat, PrettyCommit, PrettyContext};
+use crate::refs::Refs;
 use crate::repository::Repository;
+use crate::revwalk::{Revision, Walk};
+use crate::submodule::{self, Gitmodules};
 use crate::tree::{self, Mode};
-use crate::xdiff;
-use crate::xmerge::{self, Favor as XFavor, Level, MergeParams};
+use crate::xmerge::{self, Favor as XFavor};
 use crate::{Error, Result};
 
 use super::{
-    DirectoryRenames, Favor, Message, MergeOutput, Settings, ConflictFile, empty_tree,
+    DirectoryRenames, Favor, Message, MessageKind, MergeOutput, Settings, ConflictFile,
+    SubmoduleConflictFlag, SubmoduleConflictInfo, empty_tree,
 };
 
 const S_IFMT: u16 = 0o170_000;
@@ -85,7 +95,7 @@ struct PathInfo {
     match_mask: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FlatEntry {
     mode: u16,
     oid: Oid,
@@ -102,14 +112,23 @@ fn basename_offset_for(dir: &[u8]) -> usize {
     if dir.is_empty() { 0 } else { dir.len() + 1 }
 }
 
+struct Renormalizer {
+    converter: Converter,
+    index: Index,
+    initialized: bool,
+}
+
 struct MergeState<'a> {
     odb: &'a Odb,
+    environment: &'a Environment,
     writer: &'a loose::Writer<'a>,
     attributes: &'a Attributes,
+    renormalizer: Option<Renormalizer>,
     repository: &'a Repository,
     settings: &'a Settings,
     hash: HashKind,
     call_depth: usize,
+    failed: bool,
     branch1: Vec<u8>,
     branch2: Vec<u8>,
     ancestor: Vec<u8>,
@@ -119,41 +138,270 @@ struct MergeState<'a> {
     base_tree: BTreeMap<Vec<u8>, FlatEntry>,
     side_trees: [BTreeMap<Vec<u8>, FlatEntry>; 2],
     dirs_removed: [BTreeMap<Vec<u8>, u8>; 2],
+    relevant_sources: [BTreeMap<Vec<u8>, u8>; 2],
     dir_rename_count: [DirRenameMap; 2],
     dir_renames: [DirRenames; 2],
     pairs: [Vec<FilePair>; 2],
     base_tree_oid: Oid,
     side_tree_oids: [Oid; 2],
+    conflicted_submodules: Vec<SubmoduleConflictInfo>,
+}
+
+struct SubmoduleRepo {
+    repository: Repository,
+    environment: Environment,
+    refs: Refs,
+    odb: Odb,
+    directory: PathBuf,
+}
+
+fn submodule_abbreviate(sub: &SubmoduleRepo, oid: &Oid) -> Vec<u8> {
+    let names = ObjectNames::new(
+        &sub.repository,
+        &sub.environment,
+        &sub.directory,
+        &sub.refs,
+        &sub.odb,
+    );
+    names.abbreviate(oid, Some(diff::DEFAULT_ABBREV)).unwrap_or_else(|_| {
+        let text = oid.to_string();
+        text.as_bytes()[..diff::DEFAULT_ABBREV.min(text.len())].to_vec()
+    })
+}
+
+fn format_submodule_commit(sub: &SubmoduleRepo, oid: Oid) -> Result<Vec<u8>> {
+    let commit = PrettyCommit::load(&sub.odb, oid, 0)?;
+    let names = ObjectNames::new(
+        &sub.repository,
+        &sub.environment,
+        &sub.directory,
+        &sub.refs,
+        &sub.odb,
+    );
+    let context = PrettyContext {
+        format: CommitFormat::Medium,
+        user_format: b"",
+        date_mode: DateMode::default(),
+        date_mode_explicit: false,
+        abbrev: diff::DEFAULT_ABBREV as i32,
+        use_color: false,
+        expand_tabs_in_log: 0,
+        output_encoding: b"UTF-8".to_vec(),
+        graph_width: 0,
+        mailmap: None,
+        decorations: None,
+        decoration_full: false,
+        sources: None,
+        grep: None,
+        config: &sub.repository.config,
+        repository: &sub.repository,
+        environment: &sub.environment,
+        directory: &sub.directory,
+        odb: &sub.odb,
+        refs: &sub.refs,
+        names: &names,
+        now: date::now(&sub.environment),
+        rev_nr: None,
+        subject_prefix: b"PATCH".to_vec(),
+    };
+    let mut out = vec![b' '; 4];
+    pretty::format_commit_message(&context, &commit, b"%h %s", &mut out)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Upstream `find_first_merges`: returns `None` when the submodule history is corrupt.
+fn find_first_merges(sub: &SubmoduleRepo, a: Oid, b: Oid) -> Result<Option<Vec<Oid>>> {
+    let mut revision = Revision::new(
+        &sub.odb,
+        &sub.repository,
+        &sub.environment,
+        &sub.directory,
+        &sub.refs,
+        &sub.repository.config,
+    );
+    {
+        let options = revision.options_mut();
+        options.min_parents = 2;
+        options.ancestry_path = true;
+        options.simplify_history = false;
+        options.limited = true;
+        options.ancestry_path_implicit_bottoms = true;
+    }
+    revision.add_all_refs(0)?;
+    let mut exclude = b"^".to_vec();
+    exclude.extend_from_slice(a.to_string().as_bytes());
+    revision.add_revision_arg(&exclude, 0)?;
+    revision.prepare()?;
+    let mut walk = Walk::new(&sub.odb, &sub.repository, &sub.environment, &sub.directory);
+    let mut merges = Vec::new();
+    while let Some(commit) = revision.next_commit()? {
+        match walk.is_ancestor(b, commit.oid) {
+            Ok(true) => merges.push(commit.oid),
+            Ok(false) => {}
+            Err(_) => return Ok(None),
+        }
+    }
+    let mut result = Vec::new();
+    for (i, m1) in merges.iter().enumerate() {
+        let mut contains_another = false;
+        for (j, m2) in merges.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            match walk.is_ancestor(*m2, *m1) {
+                Ok(true) => {
+                    contains_another = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => return Ok(None),
+            }
+        }
+        if !contains_another {
+            result.push(*m1);
+        }
+    }
+    Ok(Some(result))
 }
 
 pub(crate) struct CoreOutcome {
     pub clean: bool,
+    pub failed: bool,
     pub tree: Option<Oid>,
     pub conflicted_files: Vec<ConflictFile>,
     pub messages: Vec<Message>,
+    pub conflicted_submodules: Vec<SubmoduleConflictInfo>,
 }
 
 pub(crate) struct Runner<'a> {
     odb: &'a Odb,
+    environment: &'a Environment,
     writer: &'a loose::Writer<'a>,
     attributes: &'a Attributes,
     settings: Settings,
     repository: &'a Repository,
+    subtree_shift: Option<Vec<u8>>,
 }
 
 impl<'a> Runner<'a> {
     pub fn new(
         odb: &'a Odb,
+        environment: &'a Environment,
         writer: &'a loose::Writer<'a>,
         attributes: &'a Attributes,
         settings: Settings,
         repository: &'a Repository,
+        subtree_shift: Option<Vec<u8>>,
     ) -> Self {
-        Self { odb, writer, attributes, settings, repository }
+        Self { odb, environment, writer, attributes, settings, repository, subtree_shift }
     }
 }
 
-fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>) -> Result<()> {
+fn read_tree_level(odb: &Odb, tree_oid: Option<Oid>) -> Result<BTreeMap<Vec<u8>, FlatEntry>> {
+    let mut out = BTreeMap::new();
+    let Some(tree_oid) = tree_oid else { return Ok(out) };
+    let Some(object) = odb.read(&tree_oid)? else {
+        return Err(Error::fatal(format!("unable to read tree ({tree_oid})")));
+    };
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::fatal(format!("unable to read tree ({tree_oid})")));
+    }
+    for entry in tree::entries(&object.data, tree_oid.kind()) {
+        let entry = entry?;
+        out.insert(entry.name.to_vec(), FlatEntry { mode: entry.mode.bits(), oid: entry.oid });
+    }
+    Ok(out)
+}
+
+fn count_tree_level(
+    odb: &Odb,
+    base_oid: Option<Oid>,
+    side0_oid: Option<Oid>,
+    side1_oid: Option<Oid>,
+    dir_rename_mask: u8,
+) -> Result<usize> {
+    let maps = [
+        read_tree_level(odb, base_oid)?,
+        read_tree_level(odb, side0_oid)?,
+        read_tree_level(odb, side1_oid)?,
+    ];
+    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for map in &maps {
+        names.extend(map.keys().cloned());
+    }
+    let mut effective_mask = dir_rename_mask;
+    if effective_mask == 2 || effective_mask == 4 {
+        for name in &names {
+            let mut filemask = 0u8;
+            for (index, map) in maps.iter().enumerate() {
+                if map.get(name).is_some_and(|entry| !is_dir(entry.mode)) {
+                    filemask |= 1 << index;
+                }
+            }
+            if filemask != 0 && filemask == dir_rename_mask {
+                effective_mask = 7;
+                break;
+            }
+        }
+    }
+    let mut count = 0usize;
+    for name in names {
+        let mut mask = 0u8;
+        let mut dirmask = 0u8;
+        for (index, map) in maps.iter().enumerate() {
+            if let Some(entry) = map.get(&name) {
+                mask |= 1 << index;
+                if is_dir(entry.mode) {
+                    dirmask |= 1 << index;
+                }
+            }
+        }
+        let filemask = mask & !dirmask;
+        count += 1;
+        if dirmask == 0 {
+            continue;
+        }
+        let base = maps[0].get(&name);
+        let side0 = maps[1].get(&name);
+        let side1 = maps[2].get(&name);
+        let side0_matches_base = base.is_some() && side0.is_some() && base == side0;
+        let side1_matches_base = base.is_some() && side1.is_some() && base == side1;
+        let mut child_mask = effective_mask;
+        if child_mask != 7 && (dirmask == 3 || dirmask == 5) {
+            child_mask = dirmask & !1;
+        }
+        let side = if filemask == 0 && (dirmask == 2 || dirmask == 4) {
+            dirmask / 2
+        } else if side0_matches_base {
+            2
+        } else if side1_matches_base {
+            1
+        } else {
+            0
+        };
+        if child_mask != 7 && side != 0 {
+            continue;
+        }
+        let child = |entry: Option<&FlatEntry>| {
+            entry.filter(|entry| is_dir(entry.mode)).map(|entry| entry.oid)
+        };
+        count += count_tree_level(
+            odb,
+            child(base),
+            child(side0),
+            child(side1),
+            child_mask,
+        )?;
+    }
+    Ok(count)
+}
+
+fn flatten_tree(
+    odb: &Odb,
+    tree_oid: Oid,
+    out: &mut BTreeMap<Vec<u8>, FlatEntry>,
+) -> Result<Option<Vec<u8>>> {
     let mut stack = vec![(Vec::new(), tree_oid)];
     while let Some((prefix, oid)) = stack.pop() {
         let Some(object) = odb.read(&oid)? else {
@@ -169,7 +417,9 @@ fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>
             let entry = entry?;
             let mut path = prefix.clone();
             path.extend_from_slice(entry.name);
-            out.insert(path.clone(), FlatEntry { mode: entry.mode.bits(), oid: entry.oid });
+            if out.insert(path.clone(), FlatEntry { mode: entry.mode.bits(), oid: entry.oid }).is_some() {
+                return Ok(Some(path));
+            }
             if entry.mode.is_directory() {
                 let mut child_prefix = path;
                 child_prefix.push(b'/');
@@ -180,7 +430,7 @@ fn flatten_tree(odb: &Odb, tree_oid: Oid, out: &mut BTreeMap<Vec<u8>, FlatEntry>
             stack.push(child);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 impl<'a> MergeState<'a> {
@@ -192,17 +442,34 @@ impl<'a> MergeState<'a> {
         branch2: Vec<u8>,
         ancestor: Vec<u8>,
         call_depth: usize,
-    ) -> Self {
-        let abs = Version::absent(runner.odb.hash());
-        let _ = abs;
-        Self {
+    ) -> Result<Self> {
+        let renormalizer = if runner.settings.renormalize {
+            let mut converter = Converter::load(
+                runner.environment,
+                &runner.repository.config,
+                Some(runner.repository),
+                runner.odb.notices(),
+            )?;
+            converter.set_direction(AttributeDirection::Checkout);
+            Some(Renormalizer {
+                converter,
+                index: Index::empty(runner.odb.hash()),
+                initialized: false,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
             odb: runner.odb,
+            environment: runner.environment,
             writer: runner.writer,
             attributes: runner.attributes,
+            renormalizer,
             repository: runner.repository,
             settings: &runner.settings,
             hash: runner.odb.hash(),
             call_depth,
+            failed: false,
             branch1,
             branch2,
             ancestor,
@@ -212,17 +479,286 @@ impl<'a> MergeState<'a> {
             base_tree: BTreeMap::new(),
             side_trees: [BTreeMap::new(), BTreeMap::new()],
             dirs_removed: [BTreeMap::new(), BTreeMap::new()],
+            relevant_sources: [BTreeMap::new(), BTreeMap::new()],
             dir_rename_count: [BTreeMap::new(), BTreeMap::new()],
             dir_renames: [BTreeMap::new(), BTreeMap::new()],
             pairs: [Vec::new(), Vec::new()],
             base_tree_oid,
             side_tree_oids,
+            conflicted_submodules: Vec::new(),
+        })
+    }
+
+    fn path_msg(&mut self, kind: MessageKind, paths: &[&[u8]], text: Vec<u8>) {
+        self.push_path_msg(kind, paths, text);
+    }
+
+    fn record_conflicted_submodule(
+        &mut self,
+        path: &[u8],
+        flag: SubmoduleConflictFlag,
+        abbrev: Option<Vec<u8>>,
+    ) {
+        if self.call_depth == 0 {
+            self.conflicted_submodules.push(SubmoduleConflictInfo {
+                path: path.to_vec(),
+                flag,
+                abbrev,
+            });
         }
     }
 
-    fn path_msg(&mut self, kind: &'static str, paths: &[&[u8]], text: Vec<u8>) {
+    fn submodule_gitdir_from_modules(&self, path: &[u8]) -> Result<Option<PathBuf>> {
+        let directory = self
+            .repository
+            .work_tree
+            .as_deref()
+            .unwrap_or(self.repository.git_dir.as_path());
+        let index_path = Index::path(self.repository, self.environment, directory);
+        let Ok(index) = Index::read_with_sparsity(
+            self.repository,
+            self.environment,
+            self.odb,
+            &index_path,
+            FullIndex::NotRequired,
+        ) else {
+            return Ok(None);
+        };
+        let Ok(refs) = Refs::open(self.repository) else { return Ok(None) };
+        let Ok(modules) = Gitmodules::load(self.repository, self.odb, &refs, &index) else {
+            return Ok(None);
+        };
+        let Some(module) = modules.by_path(path) else { return Ok(None) };
+        submodule::submodule_name_to_gitdir(self.repository, &module.name).map(Some)
+    }
+
+    fn open_submodule_repo(&self, path: &[u8]) -> Result<Option<SubmoduleRepo>> {
+        let work_tree = self.repository.work_tree.as_deref();
+        let mut repository =
+            submodule::open_submodule_repository(self.environment, work_tree, path, None)?;
+        if repository.is_none()
+            && let Some(gitdir) = self.submodule_gitdir_from_modules(path)?
+            && submodule::is_git_directory_path(&gitdir)
+        {
+            repository = submodule::open_submodule_repository(
+                self.environment,
+                work_tree,
+                path,
+                Some(&gitdir),
+            )?;
+        }
+        let Some(repository) = repository else { return Ok(None) };
+        let environment = submodule::submodule_env(self.environment);
+        let directory = repository
+            .work_tree
+            .clone()
+            .unwrap_or_else(|| repository.git_dir.clone());
+        let refs = Refs::open(&repository)?;
+        let odb = Odb::open(&repository, &environment, &directory, &refs)?;
+        Ok(Some(SubmoduleRepo { repository, environment, refs, odb, directory }))
+    }
+
+    fn submodule_corrupt(&mut self, path: &[u8]) {
+        let text = message([
+            &"error: failed to merge submodule " as _,
+            &path as _,
+            &" (repository corrupt)" as _,
+        ]);
+        self.path_msg(MessageKind::ErrorSubmoduleCorrupt, &[path], text);
+        self.failed = true;
+    }
+
+    fn merge_submodule(
+        &mut self,
+        path: &[u8],
+        o: Oid,
+        a: Oid,
+        b: Oid,
+        result: &mut Oid,
+    ) -> Result<i32> {
+        *result = if self.call_depth > 0 { o } else { a };
+        let Some(sub) = self.open_submodule_repo(path)? else {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (not checked out)" as _,
+            ]);
+            self.path_msg(MessageKind::ConflictSubmoduleNotInitialized, &[path], text);
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::NotInitialized,
+                None,
+            );
+            return Ok(0);
+        };
+        let abbrev = submodule_abbreviate(&sub, &b);
+        if o.is_null() {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (no merge base)" as _,
+            ]);
+            self.path_msg(MessageKind::ConflictSubmoduleNullMergeBase, &[path], text);
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::NullMergeBase,
+                Some(abbrev),
+            );
+            return Ok(0);
+        }
+        let mut present = true;
+        for oid in [o, a, b] {
+            if sub.odb.read_peeled(&oid, ObjectKind::Commit)?.is_none() {
+                present = false;
+                break;
+            }
+        }
+        if !present {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (commits not present)" as _,
+            ]);
+            self.path_msg(
+                MessageKind::ConflictSubmoduleHistoryNotAvailable,
+                &[path],
+                text,
+            );
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::HistoryNotAvailable,
+                Some(abbrev),
+            );
+            return Ok(0);
+        }
+        let mut walk =
+            Walk::new(&sub.odb, &sub.repository, &sub.environment, &sub.directory);
+        let Ok(mut forward) = walk.is_ancestor(o, a) else {
+            self.submodule_corrupt(path);
+            return Ok(-1);
+        };
+        if forward {
+            match walk.is_ancestor(o, b) {
+                Ok(value) => forward = value,
+                Err(_) => {
+                    self.submodule_corrupt(path);
+                    return Ok(-1);
+                }
+            }
+        }
+        if !forward {
+            let text = message([
+                &"Failed to merge submodule " as _,
+                &path as _,
+                &" (commits don't follow merge-base)" as _,
+            ]);
+            self.path_msg(MessageKind::ConflictSubmoduleMayHaveRewinds, &[path], text);
+            self.record_conflicted_submodule(
+                path,
+                SubmoduleConflictFlag::MayHaveRewinds,
+                Some(abbrev),
+            );
+            return Ok(0);
+        }
+        let a_in_b = match walk.is_ancestor(a, b) {
+            Ok(value) => value,
+            Err(_) => {
+                self.submodule_corrupt(path);
+                return Ok(-1);
+            }
+        };
+        if a_in_b {
+            *result = b;
+            let text = message([
+                &"Note: Fast-forwarding submodule " as _,
+                &path as _,
+                &" to " as _,
+                &b.to_string() as _,
+            ]);
+            self.path_msg(MessageKind::InfoSubmoduleFastForwarding, &[path], text);
+            return Ok(1);
+        }
+        let b_in_a = match walk.is_ancestor(b, a) {
+            Ok(value) => value,
+            Err(_) => {
+                self.submodule_corrupt(path);
+                return Ok(-1);
+            }
+        };
+        if b_in_a {
+            *result = a;
+            let text = message([
+                &"Note: Fast-forwarding submodule " as _,
+                &path as _,
+                &" to " as _,
+                &a.to_string() as _,
+            ]);
+            self.path_msg(MessageKind::InfoSubmoduleFastForwarding, &[path], text);
+            return Ok(1);
+        }
+        if self.call_depth > 0 {
+            return Ok(0);
+        }
+        let Some(merges) = find_first_merges(&sub, a, b)? else {
+            self.submodule_corrupt(path);
+            return Ok(-1);
+        };
+        let flag = match merges.len() {
+            0 => {
+                let text = message([
+                    &"Failed to merge submodule " as _,
+                    &path as _,
+                ]);
+                self.path_msg(MessageKind::ConflictSubmoduleFailedToMerge, &[path], text);
+                SubmoduleConflictFlag::FailedToMerge
+            }
+            1 => {
+                let formatted = format_submodule_commit(&sub, merges[0])?;
+                let text = message([
+                    &"Failed to merge submodule " as _,
+                    &path as _,
+                    &", but a possible merge resolution exists: " as _,
+                    &formatted as _,
+                ]);
+                self.path_msg(
+                    MessageKind::ConflictSubmoduleFailedToMergeButPossibleResolution,
+                    &[path],
+                    text,
+                );
+                SubmoduleConflictFlag::FailedToMergeButPossibleResolution
+            }
+            _ => {
+                let mut formatted = Vec::new();
+                for merge in &merges {
+                    formatted.extend_from_slice(&format_submodule_commit(&sub, *merge)?);
+                }
+                let text = message([
+                    &"Failed to merge submodule " as _,
+                    &path as _,
+                    &", but multiple possible merges exist:\n" as _,
+                    &formatted as _,
+                ]);
+                self.path_msg(
+                    MessageKind::ConflictSubmoduleFailedToMergeButPossibleResolution,
+                    &[path],
+                    text,
+                );
+                SubmoduleConflictFlag::FailedToMergeButPossibleResolution
+            }
+        };
+        self.record_conflicted_submodule(path, flag, Some(abbrev));
+        Ok(0)
+    }
+
+    fn push_path_msg(&mut self, kind: MessageKind, paths: &[&[u8]], mut text: Vec<u8>) {
         if self.call_depth > 0 && self.settings.verbosity < 5 {
             return;
+        }
+        if self.call_depth > 0 {
+            let mut prefixed = b"  From inner merge:".to_vec();
+            prefixed.extend(std::iter::repeat_n(b' ', self.call_depth * 2));
+            prefixed.extend_from_slice(&text);
+            text = prefixed;
         }
         let Some(primary) = paths.first() else { return };
         let mut all_paths: Vec<Vec<u8>> = Vec::with_capacity(paths.len());
@@ -234,9 +770,46 @@ impl<'a> MergeState<'a> {
     }
 
     fn collect_merge_info(&mut self, base_tree: Oid, side1_tree: Oid, side2_tree: Oid) -> Result<()> {
-        flatten_tree(self.odb, base_tree, &mut self.base_tree)?;
-        flatten_tree(self.odb, side1_tree, &mut self.side_trees[0])?;
-        flatten_tree(self.odb, side2_tree, &mut self.side_trees[1])?;
+        let mut duplicate = flatten_tree(self.odb, base_tree, &mut self.base_tree)?;
+        if duplicate.is_none() {
+            duplicate = flatten_tree(self.odb, side1_tree, &mut self.side_trees[0])?;
+        }
+        if duplicate.is_none() {
+            duplicate = flatten_tree(self.odb, side2_tree, &mut self.side_trees[1])?;
+        }
+        if let Some(path) = duplicate {
+            let first = message([
+                &"error: tree has duplicate entries for '" as _,
+                &path as _,
+                &"'" as _,
+            ]);
+            let base = base_tree.to_string();
+            let side1 = side1_tree.to_string();
+            let side2 = side2_tree.to_string();
+            let second = message([
+                &"error: collecting merge info failed for trees " as _,
+                &base as _,
+                &", " as _,
+                &side1 as _,
+                &", " as _,
+                &side2 as _,
+            ]);
+            let messages = vec![
+                Message {
+                    paths: vec![path.clone()],
+                    kind: MessageKind::ErrorCollectMergeInfo,
+                    text: first,
+                },
+                Message {
+                    paths: vec![path.clone()],
+                    kind: MessageKind::ErrorCollectMergeInfo,
+                    text: second,
+                },
+            ];
+            self.conflicts.insert(path, messages);
+            self.failed = true;
+            return Ok(());
+        }
         let mut all: BTreeSet<Vec<u8>> = BTreeSet::new();
         all.extend(self.base_tree.keys().cloned());
         all.extend(self.side_trees[0].keys().cloned());
@@ -244,7 +817,7 @@ impl<'a> MergeState<'a> {
         for path in all {
             self.collect_path(&path)?;
         }
-        self.compute_dirs_removed();
+        self.collect_rename_info();
         Ok(())
     }
 
@@ -332,67 +905,168 @@ impl<'a> MergeState<'a> {
                 match_mask,
             }
         };
-        if self.paths.insert(path.to_vec(), info).is_some() {
-            return Err(Error::fatal(format!(
-                "tree has duplicate entries for '{}'",
-                String::from_utf8_lossy(path)
-            )));
-        }
+        self.paths.insert(path.to_vec(), info);
         Ok(())
     }
 
-    fn compute_dirs_removed(&mut self) {
-        for side in 0..2 {
-            let mut removed: BTreeMap<Vec<u8>, u8> = BTreeMap::new();
-            for (path, entry) in &self.base_tree {
+    /// Upstream `collect_rename_info`: which deleted paths each side's rename detection
+    /// wants and why, and which directories were removed on each side and how relevant
+    /// directory rename detection is for them.
+    fn collect_rename_info(&mut self) {
+        let mut all: BTreeSet<Vec<u8>> = BTreeSet::new();
+        all.extend(self.base_tree.keys().cloned());
+        all.extend(self.side_trees[0].keys().cloned());
+        all.extend(self.side_trees[1].keys().cloned());
+        let mut entries = Vec::with_capacity(all.len());
+        for path in all {
+            let base = self.base_tree.get(&path).copied();
+            let side0 = self.side_trees[0].get(&path).copied();
+            let side1 = self.side_trees[1].get(&path).copied();
+            let mut mask = 0u8;
+            let mut dirmask = 0u8;
+            if let Some(entry) = base {
+                mask |= 1;
                 if is_dir(entry.mode) {
-                    let present = self.side_trees[side]
-                        .get(path)
-                        .is_some_and(|other| is_dir(other.mode));
-                    if !present {
-                        removed.insert(path.clone(), NOT_RELEVANT);
+                    dirmask |= 1;
+                }
+            }
+            if let Some(entry) = side0 {
+                mask |= 2;
+                if is_dir(entry.mode) {
+                    dirmask |= 2;
+                }
+            }
+            if let Some(entry) = side1 {
+                mask |= 4;
+                if is_dir(entry.mode) {
+                    dirmask |= 4;
+                }
+            }
+            let mbase_null = mask & 1 == 0;
+            let side0_null = mask & 2 == 0;
+            let side1_null = mask & 4 == 0;
+            let side0_matches_mbase = !side0_null && !mbase_null && side0 == base;
+            let side1_matches_mbase = !side1_null && !mbase_null && side1 == base;
+            let sides_match = !side0_null && !side1_null && side0 == side1;
+            let match_mask = if side0_matches_mbase {
+                if side1_matches_mbase { 7 } else { 3 }
+            } else if side1_matches_mbase {
+                5
+            } else if sides_match {
+                6
+            } else {
+                0
+            };
+            let filemask = mask & !dirmask;
+            entries.push(CollectEntry { path, dirmask, filemask, match_mask });
+        }
+        let mut children: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            children.entry(parent_dir(&entry.path)).or_default().push(index);
+        }
+        let mut dirs_removed = [BTreeMap::new(), BTreeMap::new()];
+        let mut relevant_sources = [BTreeMap::new(), BTreeMap::new()];
+        walk_rename_level(
+            &entries,
+            &children,
+            b"",
+            0,
+            &mut dirs_removed,
+            &mut relevant_sources,
+        );
+        self.dirs_removed = dirs_removed;
+        self.relevant_sources = relevant_sources;
+    }
+}
+
+struct CollectEntry {
+    path: Vec<u8>,
+    dirmask: u8,
+    filemask: u8,
+    match_mask: u8,
+}
+
+/// Mirrors upstream `collect_rename_info` while walking the merged trees: tracks the
+/// directory rename mask of the subtree being visited, records removed directories and
+/// collects the deleted paths rename detection must consider, with the reason.
+fn walk_rename_level(
+    entries: &[CollectEntry],
+    children: &BTreeMap<Vec<u8>, Vec<usize>>,
+    dir_path: &[u8],
+    incoming_mask: u8,
+    dirs_removed: &mut [BTreeMap<Vec<u8>, u8>; 2],
+    relevant_sources: &mut [BTreeMap<Vec<u8>, u8>; 2],
+) {
+    let Some(list) = children.get(dir_path) else { return };
+    for &entry_index in list {
+        let entry = &entries[entry_index];
+        let dirmask = entry.dirmask;
+        let filemask = entry.filemask;
+        let match_mask = entry.match_mask;
+        let full_path = entry.path.clone();
+        let mut current_mask = incoming_mask;
+        if current_mask != 7 && (dirmask == 3 || dirmask == 5) {
+            current_mask = dirmask & !1;
+        }
+        if dirmask == 1 || dirmask == 3 || dirmask == 5 {
+            let sides = (7 - dirmask) / 2;
+            let relevance = if current_mask == 7 {
+                RELEVANT_FOR_ANCESTOR
+            } else {
+                NOT_RELEVANT
+            };
+            if sides & 1 != 0 {
+                dirs_removed[0].insert(full_path.clone(), relevance);
+            }
+            if sides & 2 != 0 {
+                dirs_removed[1].insert(full_path.clone(), relevance);
+            }
+        }
+        if current_mask == 7 && (filemask == 2 || filemask == 4) {
+            let side = if filemask == 2 { 1 } else { 0 };
+            dirs_removed[side].insert(dir_path.to_vec(), RELEVANT_FOR_SELF);
+        }
+        if filemask != 0 && filemask != 7 {
+            for side in 0..2 {
+                let side_mask = 1u8 << (side + 1);
+                if filemask & 1 != 0 && filemask & side_mask == 0 {
+                    let content_relevant = match_mask & filemask == 0;
+                    let location_relevant = current_mask == 7;
+                    if content_relevant || location_relevant {
+                        let value = if content_relevant {
+                            diffcore::RELEVANT_CONTENT
+                        } else {
+                            diffcore::RELEVANT_LOCATION
+                        };
+                        relevant_sources[side].insert(full_path.clone(), value);
                     }
                 }
             }
-            for (path, entry) in &self.side_trees[1 - side] {
-                if is_dir(entry.mode) {
-                    continue;
-                }
-                let base_has_file =
-                    self.base_tree.get(path).is_some_and(|base| !is_dir(base.mode));
-                if base_has_file {
-                    continue;
-                }
-                let dir = parent_dir(path);
-                if let Some(slot) = removed.get_mut(&dir) {
-                    *slot = RELEVANT_FOR_SELF;
-                }
-            }
-            let self_dirs: Vec<Vec<u8>> = removed
-                .iter()
-                .filter(|(_, value)| **value == RELEVANT_FOR_SELF)
-                .map(|(key, _)| key.clone())
-                .collect();
-            if !self_dirs.is_empty() {
-                for (dir, value) in removed.iter_mut() {
-                    if *value != NOT_RELEVANT {
-                        continue;
-                    }
-                    let mut current = dir.clone();
-                    let mut found = false;
-                    while let Some(at) = current.iter().rposition(|&byte| byte == b'/') {
-                        current.truncate(at);
-                        if self_dirs.iter().any(|candidate| candidate == &current) {
-                            found = true;
+        }
+        if dirmask != 0 {
+            let child_mask = if current_mask == 0 || current_mask == 7 {
+                current_mask
+            } else {
+                let mut trigger = false;
+                if let Some(grandchildren) = children.get(full_path.as_slice()) {
+                    for &child_index in grandchildren {
+                        let child = &entries[child_index];
+                        if child.filemask != 0 && child.filemask == current_mask {
+                            trigger = true;
                             break;
                         }
                     }
-                    if found {
-                        *value = RELEVANT_FOR_ANCESTOR;
-                    }
                 }
-            }
-            self.dirs_removed[side] = removed;
+                if trigger { 7 } else { current_mask }
+            };
+            walk_rename_level(
+                entries,
+                children,
+                &full_path,
+                child_mask,
+                dirs_removed,
+                relevant_sources,
+            );
         }
     }
 }
@@ -416,6 +1090,25 @@ impl<'a> MergeState<'a> {
             output_format: diff::DIFF_FORMAT_NO_OUTPUT,
             ..DiffOptions::default()
         };
+        if self.relevant_sources[side].is_empty() {
+            options.detect_rename = 0;
+            let mut pairs = Vec::new();
+            diff::diff_trees(
+                self.odb,
+                &mut pairs,
+                Some(self.base_tree_oid),
+                Some(self.side_tree_oids[side]),
+                b"",
+                &mut options,
+                DEFAULT_MAX_TREE_DEPTH,
+            )?;
+            self.pairs[side] = pairs
+                .into_iter()
+                .filter(|pair| pair.status == diff::STATUS_ADDED)
+                .collect();
+            self.dir_rename_count[side] = BTreeMap::new();
+            return Ok(());
+        }
         let mut pairs = Vec::new();
         diff::diff_trees(
             self.odb,
@@ -426,27 +1119,30 @@ impl<'a> MergeState<'a> {
             &mut options,
             DEFAULT_MAX_TREE_DEPTH,
         )?;
-        diffcore::standard(&mut options, &mut pairs, self.odb)?;
+        let mut relevant = std::mem::take(&mut self.relevant_sources[side]);
+        let mut dirs_removed = std::mem::take(&mut self.dirs_removed[side]);
+        let mut counts = std::mem::take(&mut self.dir_rename_count[side]);
+        counts.clear();
+        let result = diffcore::standard_with(
+            &mut options,
+            &mut pairs,
+            self.odb,
+            Some(&mut diffcore::RenameContext {
+                relevant_sources: &mut relevant,
+                dirs_removed: &mut dirs_removed,
+                dir_rename_count: &mut counts,
+            }),
+        );
+        self.relevant_sources[side] = relevant;
+        self.dirs_removed[side] = dirs_removed;
+        self.dir_rename_count[side] = counts;
+        result?;
         self.pairs[side] = pairs
             .into_iter()
             .filter(|pair| {
                 pair.status == diff::STATUS_ADDED || pair.status == diff::STATUS_RENAMED
             })
             .collect();
-        let dirs_removed = &self.dirs_removed[side];
-        let mut counts: DirRenameMap = BTreeMap::new();
-        for pair in &self.pairs[side] {
-            if pair.status == diff::STATUS_RENAMED && pair.one.path != pair.two.path {
-                merge_dir_rename::update_dir_rename_counts(
-                    dirs_removed,
-                    &pair.one.path,
-                    &pair.two.path,
-                    &mut counts,
-                );
-            }
-        }
-        counts.retain(|dir, _| dirs_removed.get(dir).copied().unwrap_or(NOT_RELEVANT) != NOT_RELEVANT);
-        self.dir_rename_count[side] = counts;
         Ok(())
     }
 
@@ -459,7 +1155,7 @@ impl<'a> MergeState<'a> {
                 &source_dir as _,
                 &" to; it was renamed to multiple other directories, with no destination getting a majority of the files." as _,
             ]);
-            self.path_msg("CONFLICT (directory rename split)", &[&source_dir], text);
+            self.path_msg(MessageKind::DirectoryRenameSplit, &[&source_dir], text);
             clean = false;
         }
         self.dir_renames[side] = renames;
@@ -534,7 +1230,7 @@ impl<'a> MergeState<'a> {
             for file in &sources {
                 paths.push(file.as_slice());
             }
-            self.path_msg("CONFLICT (file in way of directory rename)", &paths, text);
+            self.path_msg(MessageKind::DirectoryRenameFileInWay, &paths, text);
             clean = false;
         } else if multiple {
             let collision_paths = join_files(&sources);
@@ -548,7 +1244,7 @@ impl<'a> MergeState<'a> {
             for file in &sources {
                 paths.push(file.as_slice());
             }
-            self.path_msg("CONFLICT(directory rename collision)", &paths, text);
+            self.path_msg(MessageKind::DirectoryRenameCollision, &paths, text);
             clean = false;
         }
         if clean { Some(new_path) } else { None }
@@ -586,7 +1282,7 @@ impl<'a> MergeState<'a> {
                 &" itself was renamed." as _,
             ]);
             self.path_msg(
-                "Directory rename skipped since directory was renamed on both sides",
+                MessageKind::DirectoryRenameSkipped,
                 &[&rename_info.0, path, &new_dir],
                 text,
             );
@@ -616,7 +1312,7 @@ impl<'a> MergeState<'a> {
         let Some(mut ci) = self.paths.remove(&old_path) else { return };
         let mut parent_name;
         let mut dirs_to_insert: Vec<Vec<u8>> = Vec::new();
-        let mut cur_path = new_path;
+        let mut cur_path = new_path.clone();
         loop {
             let Some(at) = cur_path.iter().rposition(|&byte| byte == b'/') else {
                 parent_name = Vec::new();
@@ -672,7 +1368,7 @@ impl<'a> MergeState<'a> {
         let branch_with_dir_rename = if ci.filemask == 2 { branch2.clone() } else { branch1.clone() };
         ci.merged.directory_name = parent_name;
         ci.merged.basename_offset = basename_offset_for(&ci.merged.directory_name);
-        if let Some(existing) = self.paths.remove(&cur_path) {
+        if let Some(existing) = self.paths.remove(&new_path) {
             let mut combined = existing;
             combined.filemask |= ci.filemask;
             if combined.dirmask != 0 {
@@ -696,7 +1392,7 @@ impl<'a> MergeState<'a> {
                     &" inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &"; moving it to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             } else {
@@ -710,13 +1406,13 @@ impl<'a> MergeState<'a> {
                     &", inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &"; moving it to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             };
             self.path_msg(
-                "Path updated due to directory rename",
-                &[&cur_path, &old_path],
+                MessageKind::PathUpdatedDueToDirectoryRename,
+                &[&new_path, &old_path],
                 text,
             );
         } else {
@@ -730,7 +1426,7 @@ impl<'a> MergeState<'a> {
                     &" inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &", suggesting it should perhaps be moved to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             } else {
@@ -744,18 +1440,18 @@ impl<'a> MergeState<'a> {
                     &", inside a directory that was renamed in " as _,
                     &branch_with_dir_rename as _,
                     &", suggesting it should perhaps be moved to " as _,
-                    &cur_path as _,
+                    &new_path as _,
                     &"." as _,
                 ])
             };
             self.path_msg(
-                "CONFLICT (directory rename suggested)",
-                &[&cur_path, &old_path],
+                MessageKind::DirectoryRenameSuggested,
+                &[&new_path, &old_path],
                 text,
             );
         }
-        self.paths.insert(cur_path.clone(), ci);
-        pair.two.path = cur_path;
+        self.paths.insert(new_path.clone(), ci);
+        pair.two.path = new_path;
     }
 
     fn collect_renames(
@@ -836,17 +1532,18 @@ impl<'a> MergeState<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MergeDriver {
-    Text,
-    Binary,
-    Union,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MergeStatus {
     Ok,
     Conflict,
     BinaryConflict,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentResult {
+    Clean,
+    Conflict,
+    Failed,
 }
 
 fn parse_marker_size(bytes: &[u8]) -> Option<i64> {
@@ -873,35 +1570,109 @@ fn parse_marker_size(bytes: &[u8]) -> Option<i64> {
 }
 
 impl<'a> MergeState<'a> {
-    fn merge_driver_and_marker(&self, path: &[u8]) -> Result<(MergeDriver, usize)> {
+    fn initialize_attr_index(&mut self) -> Result<()> {
+        if self.renormalizer.as_ref().is_none_or(|renormalizer| renormalizer.initialized) {
+            return Ok(());
+        }
+        let mut index = Index::empty(self.hash);
+        let settings = IndexSettings::from_config(&self.repository.config)?;
+        if let Some(info) = self.paths.get(b".gitattributes".as_slice()) {
+            if info.merged.clean {
+                if info.merged.result.mode != 0 {
+                    let entry = Entry::new(
+                        b".gitattributes".to_vec(),
+                        Stage::Merged,
+                        Mode::from_bits(info.merged.result.mode),
+                        info.merged.result.oid,
+                    );
+                    index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
+                }
+            } else {
+                for stage in 0..3usize {
+                    if info.filemask & (1 << stage) == 0 {
+                        continue;
+                    }
+                    // Upstream builds this fake index with create_ce_flags(stage), so the
+                    // merge-side indexes become cache stages 0, 1 and 2.
+                    let index_stage = match stage {
+                        0 => Stage::Merged,
+                        1 => Stage::Base,
+                        _ => Stage::Ours,
+                    };
+                    let version = info.stages[stage];
+                    let entry = Entry::new(
+                        b".gitattributes".to_vec(),
+                        index_stage,
+                        Mode::from_bits(version.mode),
+                        version.oid,
+                    );
+                    index.add(entry, AddOptions { add: true, replace: true }, &settings)?;
+                }
+            }
+        }
+        if let Some(renormalizer) = self.renormalizer.as_mut() {
+            renormalizer.index = index;
+            renormalizer.initialized = true;
+        }
+        Ok(())
+    }
+
+    fn renormalize(&mut self, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>> {
+        self.initialize_attr_index()?;
+        let Some(renormalizer) = self.renormalizer.as_ref() else {
+            return Err(Error::fatal("missing renormalization state"));
+        };
         let sources = Sources {
             repository: Some(self.repository),
             odb: Some(self.odb),
-            index: None,
+            index: Some(&renormalizer.index),
         };
-        let (values, warnings) = self.attributes.get_with_warnings(sources, path)?;
+        renormalizer.converter.renormalize_buffer(sources, path, data)
+    }
+
+    fn blob_unchanged(
+        &mut self,
+        path: &[u8],
+        base: &Version,
+        side: &Version,
+    ) -> Result<bool> {
+        if base.mode != side.mode {
+            return Ok(false);
+        }
+        if base.oid == side.oid {
+            return Ok(true);
+        }
+        let base_data = self.read_blob_for_merge(base.oid)?;
+        let side_data = self.read_blob_for_merge(side.oid)?;
+        let base_data = self.renormalize(path, base_data)?;
+        let side_data = self.renormalize(path, side_data)?;
+        Ok(base_data == side_data)
+    }
+
+    fn merge_driver_and_marker(&mut self, path: &[u8]) -> Result<(Option<AttrValue>, usize)> {
+        let (values, warnings) = if self.settings.renormalize {
+            self.initialize_attr_index()?;
+            let Some(renormalizer) = self.renormalizer.as_ref() else {
+                return Err(Error::fatal("missing renormalization state"));
+            };
+            let sources = Sources {
+                repository: Some(self.repository),
+                odb: Some(self.odb),
+                index: Some(&renormalizer.index),
+            };
+            renormalizer.converter.attributes().get_with_warnings(sources, path)?
+        } else {
+            let sources = Sources {
+                repository: Some(self.repository),
+                odb: Some(self.odb),
+                index: None,
+            };
+            self.attributes.get_with_warnings(sources, path)?
+        };
         for warning in warnings {
             self.odb.notices().warning(warning);
         }
-        let driver = match values.get(b"merge".as_slice()) {
-            None | Some(AttrValue::True) | Some(AttrValue::Unset) => MergeDriver::Text,
-            Some(AttrValue::False) => MergeDriver::Binary,
-            Some(AttrValue::Value(name)) => match name.as_slice() {
-                b"text" => MergeDriver::Text,
-                b"binary" => MergeDriver::Binary,
-                b"union" => MergeDriver::Union,
-                _ => {
-                    let key = format!("merge.{}.driver", String::from_utf8_lossy(name));
-                    if self.repository.config.get(&key).is_some() {
-                        return Err(Error::unsupported(format!(
-                            "merge driver '{}'",
-                            String::from_utf8_lossy(name)
-                        )));
-                    }
-                    MergeDriver::Text
-                }
-            },
-        };
+        let merge_attr = values.get(b"merge".as_slice()).cloned();
         let mut marker_size = xmerge::DEFAULT_CONFLICT_MARKER_SIZE;
         if let Some(AttrValue::Value(value)) = values.get(b"conflict-marker-size".as_slice()) {
             match parse_marker_size(value) {
@@ -917,7 +1688,7 @@ impl<'a> MergeState<'a> {
                 }
             }
         }
-        Ok((driver, marker_size))
+        Ok((merge_attr, marker_size))
     }
 
     fn read_blob_for_merge(&self, oid: Oid) -> Result<Vec<u8>> {
@@ -942,13 +1713,19 @@ impl<'a> MergeState<'a> {
         pathnames: &[Vec<u8>; 3],
         extra_marker_size: usize,
     ) -> Result<(MergeStatus, Vec<u8>)> {
-        let (driver, marker_size) = self.merge_driver_and_marker(path)?;
+        let (merge_attr, marker_size) = self.merge_driver_and_marker(path)?;
         let base = match base_oid {
             Some(oid) => self.read_blob_for_merge(oid)?,
             None => Vec::new(),
         };
-        let ours = self.read_blob_for_merge(our_oid)?;
-        let theirs = self.read_blob_for_merge(their_oid)?;
+        let mut ours = self.read_blob_for_merge(our_oid)?;
+        let mut theirs = self.read_blob_for_merge(their_oid)?;
+        let mut base = base;
+        if self.settings.renormalize {
+            base = self.renormalize(path, base)?;
+            ours = self.renormalize(path, ours)?;
+            theirs = self.renormalize(path, theirs)?;
+        }
         let same_names = pathnames[0] == pathnames[1] && pathnames[1] == pathnames[2];
         let (base_label, name1, name2) = if same_names {
             (self.ancestor.clone(), self.branch1.clone(), self.branch2.clone())
@@ -959,15 +1736,7 @@ impl<'a> MergeState<'a> {
                 join_label(&self.branch2, &pathnames[2]),
             )
         };
-        let binary = base.len() > xmerge::MAX_XDIFF_SIZE
-            || ours.len() > xmerge::MAX_XDIFF_SIZE
-            || theirs.len() > xmerge::MAX_XDIFF_SIZE
-            || xdiff::is_binary(&base)
-            || xdiff::is_binary(&ours)
-            || xdiff::is_binary(&theirs);
-        let variant = if driver == MergeDriver::Union {
-            XFavor::Union
-        } else if self.call_depth > 0 {
+        let variant = if self.call_depth > 0 {
             XFavor::None
         } else {
             match self.settings.favor {
@@ -976,48 +1745,53 @@ impl<'a> MergeState<'a> {
                 Favor::None => XFavor::None,
             }
         };
-        if driver == MergeDriver::Binary || binary {
-            let virtual_ancestor = self.call_depth > 0;
-            let (status, data) = if virtual_ancestor {
-                (MergeStatus::Ok, base)
-            } else {
-                match variant {
-                    XFavor::Ours => (MergeStatus::Ok, ours),
-                    XFavor::Theirs => (MergeStatus::Ok, theirs),
-                    _ => (MergeStatus::BinaryConflict, ours),
-                }
-            };
-            if status == MergeStatus::BinaryConflict {
-                let text = message([
-                    &"warning: Cannot merge binary files: " as _,
-                    &path as _,
-                    &" (" as _,
-                    &name1 as _,
-                    &" vs. " as _,
-                    &name2 as _,
-                    &")" as _,
-                ]);
-                self.path_msg("CONFLICT (binary)", &[path], text);
-            }
-            return Ok((status, data));
-        }
-        let params = MergeParams {
-            flags: self.settings.xdl_flags,
-            level: Level::Zealous,
-            style: self.settings.conflict_style,
+        let request = crate::xmerge::driver::Request {
+            path,
+            ancestor: &base,
+            ours: &ours,
+            theirs: &theirs,
+            ancestor_label: Some(&base_label),
+            our_label: &name1,
+            their_label: &name2,
+            virtual_ancestor: self.call_depth > 0,
             favor: variant,
-            marker_size: marker_size + extra_marker_size,
-            ancestor: &base_label,
-            file1: &name1,
-            file2: &name2,
+            xdl_flags: self.settings.xdl_flags,
+            style: self.settings.conflict_style,
+            marker_size,
+            extra_marker_size,
         };
-        let merged = xmerge::merge(&base, &ours, &theirs, &params);
-        let status = if merged.conflicts > 0 {
-            MergeStatus::Conflict
-        } else {
-            MergeStatus::Ok
+        let mut error_sink = Vec::new();
+        let (ret, data) = crate::xmerge::driver::merge(
+            self.environment,
+            &self.repository.config,
+            self.odb.notices(),
+            merge_attr.as_ref(),
+            &request,
+            &mut error_sink,
+        )?;
+        if !error_sink.is_empty() {
+            let text = error_sink.strip_suffix(b"\n").unwrap_or(&error_sink);
+            self.odb.notices().push(crate::odb::Notice::Plain(text.to_vec()));
+        }
+        let status = match ret {
+            crate::xmerge::driver::LL_MERGE_ERROR => MergeStatus::Failed,
+            crate::xmerge::driver::LL_MERGE_BINARY_CONFLICT => MergeStatus::BinaryConflict,
+            crate::xmerge::driver::LL_MERGE_CONFLICT => MergeStatus::Conflict,
+            _ => MergeStatus::Ok,
         };
-        Ok((status, merged.data))
+        if status == MergeStatus::BinaryConflict {
+            let text = message([
+                &"warning: Cannot merge binary files: " as _,
+                &path as _,
+                &" (" as _,
+                &name1 as _,
+                &" vs. " as _,
+                &name2 as _,
+                &")" as _,
+            ]);
+            self.path_msg(MessageKind::BinaryConflict, &[path], text);
+        }
+        Ok((status, data))
     }
 
     fn handle_content_merge(
@@ -1030,7 +1804,7 @@ impl<'a> MergeState<'a> {
         extra_marker_size: usize,
         record_object: bool,
         result: &mut Version,
-    ) -> Result<bool> {
+    ) -> Result<ContentResult> {
         let mut clean = true;
         if a.mode == b.mode || a.mode == o.mode {
             result.mode = b.mode;
@@ -1047,6 +1821,19 @@ impl<'a> MergeState<'a> {
             let base_oid = if two_way { None } else { Some(o.oid) };
             let (status, data) =
                 self.merge_3way(path, base_oid, a.oid, b.oid, pathnames, extra_marker_size)?;
+            if status == MergeStatus::Failed {
+                let text = message([
+                    &"error: failed to execute internal merge for " as _,
+                    &path as _,
+                ]);
+                self.path_msg(
+                    MessageKind::ErrorThreeWayContentMergeFailed,
+                    &[&pathnames[0], &pathnames[1], &pathnames[2]],
+                    text,
+                );
+                self.failed = true;
+                return Ok(ContentResult::Failed);
+            }
             if record_object {
                 let failure = || Error::fatal("failure to merge");
                 let oid = self.writer.write(ObjectKind::Blob, &data, failure)?;
@@ -1056,9 +1843,21 @@ impl<'a> MergeState<'a> {
                 clean = false;
             }
             let text = message([&"Auto-merging " as _, &path as _]);
-            self.path_msg("Auto-merging", &[path], text);
+            self.path_msg(MessageKind::AutoMerging, &[path], text);
         } else if is_gitlink(a.mode) {
-            return Err(Error::unsupported("merging submodule commits"));
+            let two_way = (o.mode & S_IFMT) != (a.mode & S_IFMT);
+            let base = if two_way { Oid::null(self.hash) } else { o.oid };
+            let mut merged = result.oid;
+            let ret = self.merge_submodule(path, base, a.oid, b.oid, &mut merged)?;
+            if ret < 0 {
+                return Ok(ContentResult::Failed);
+            }
+            result.oid = merged;
+            clean = ret != 0;
+            if self.call_depth > 0 && two_way && !clean {
+                result.mode = o.mode;
+                result.oid = o.oid;
+            }
         } else if is_lnk(a.mode) {
             if self.call_depth > 0 {
                 clean = false;
@@ -1077,7 +1876,7 @@ impl<'a> MergeState<'a> {
         } else {
             return Err(Error::unsupported("merging unknown object type"));
         }
-        Ok(clean)
+        Ok(if clean { ContentResult::Clean } else { ContentResult::Conflict })
     }
 }
 
@@ -1136,7 +1935,7 @@ impl<'a> MergeState<'a> {
                 }
                 let record_object = true;
                 let mut merged = Version::absent(self.hash);
-                let clean = self.handle_content_merge(
+                let clean = match self.handle_content_merge(
                     &oldpath,
                     &base.stages[0],
                     &side1.stages[1],
@@ -1145,7 +1944,11 @@ impl<'a> MergeState<'a> {
                     1 + 2 * self.call_depth,
                     record_object,
                     &mut merged,
-                )?;
+                )? {
+                    ContentResult::Clean => true,
+                    ContentResult::Conflict => false,
+                    ContentResult::Failed => return Ok(false),
+                };
                 clean_merge = clean;
                 let mut was_binary_blob = false;
                 if !clean
@@ -1177,7 +1980,7 @@ impl<'a> MergeState<'a> {
                     &"." as _,
                 ]);
                 self.path_msg(
-                    "CONFLICT (rename/rename)",
+                    MessageKind::RenameRename,
                     &[&pathnames[0], &pathnames[1], &pathnames[2]],
                     text,
                 );
@@ -1225,7 +2028,7 @@ impl<'a> MergeState<'a> {
                 let side1 = conflict_clone(&self.paths, &pathnames[1])?;
                 let side2 = conflict_clone(&self.paths, &pathnames[2])?;
                 let mut merged = Version::absent(self.hash);
-                let clean = self.handle_content_merge(
+                let clean = match self.handle_content_merge(
                     &pair.one.path,
                     &base.stages[0],
                     &side1.stages[1],
@@ -1234,7 +2037,11 @@ impl<'a> MergeState<'a> {
                     1 + 2 * self.call_depth,
                     true,
                     &mut merged,
-                )?;
+                )? {
+                    ContentResult::Clean => true,
+                    ContentResult::Conflict => false,
+                    ContentResult::Failed => return Ok(false),
+                };
                 newinfo.stages[target_index] = merged;
                 if !clean {
                     let text = message([
@@ -1245,7 +2052,7 @@ impl<'a> MergeState<'a> {
                         &" has content conflicts AND collides with another path; this may result in nested conflict markers." as _,
                     ]);
                     self.path_msg(
-                        "CONFLICT (rename involved in collision)",
+                        MessageKind::RenameCollides,
                         &[&newpath, &oldpath],
                         text,
                     );
@@ -1264,7 +2071,7 @@ impl<'a> MergeState<'a> {
                     &"." as _,
                 ]);
                 self.path_msg(
-                    "CONFLICT (rename/delete)",
+                    MessageKind::RenameDelete,
                     &[&newpath, &oldpath],
                     text,
                 );
@@ -1289,7 +2096,7 @@ impl<'a> MergeState<'a> {
                         &"." as _,
                     ]);
                     self.path_msg(
-                        "CONFLICT (rename/delete)",
+                        MessageKind::RenameDelete,
                         &[&newpath, &oldpath],
                         text,
                     );
@@ -1432,14 +2239,14 @@ impl<'a> MergeState<'a> {
         mut path: Vec<u8>,
         mut ci: PathInfo,
         meta: &mut DirMetadata,
-    ) -> Result<(Vec<u8>, bool)> {
+    ) -> Result<Option<(Vec<u8>, bool)>> {
         let mut df_file_index = 0usize;
         let hash = self.hash;
         if ci.dirmask != 0 {
             self.record_entry_for_tree(meta, &path, &ci.merged);
             if ci.filemask == 0 {
                 self.paths.insert(path.clone(), ci);
-                return Ok((path, true));
+                return Ok(Some((path, true)));
             }
         }
         if ci.df_conflict && ci.merged.result.mode == 0 {
@@ -1457,7 +2264,7 @@ impl<'a> MergeState<'a> {
             if ci.filemask == 1 {
                 ci.filemask = 0;
                 self.paths.insert(path.clone(), ci);
-                return Ok((path, true));
+                return Ok(Some((path, true)));
             }
             let old_path = path.clone();
             let mut new_ci = ci.clone();
@@ -1481,7 +2288,7 @@ impl<'a> MergeState<'a> {
                 &" instead." as _,
             ]);
             self.path_msg(
-                "CONFLICT (file/directory)",
+                MessageKind::FileDirectory,
                 &[&new_path, &old_path],
                 text,
             );
@@ -1562,7 +2369,7 @@ impl<'a> MergeState<'a> {
                 if let Some(b) = &b_path {
                     msg_paths.push(b.as_slice());
                 }
-                self.path_msg("CONFLICT (distinct modes)", &msg_paths, text);
+                self.path_msg(MessageKind::DistinctModes, &msg_paths, text);
                 ci.merged.clean = false;
                 let mut new_ci = ci.clone();
                 new_ci.merged.result.mode = ci.stages[2].mode;
@@ -1599,7 +2406,7 @@ impl<'a> MergeState<'a> {
         } else if ci.filemask >= 6 {
             let record_object = !self.settings.mergeability_only || self.call_depth > 0;
             let mut merged_file = Version::absent(hash);
-            let clean_merge = self.handle_content_merge(
+            let clean_merge = match self.handle_content_merge(
                 &path,
                 &ci.stages[0],
                 &ci.stages[1],
@@ -1608,7 +2415,11 @@ impl<'a> MergeState<'a> {
                 self.call_depth * 2,
                 record_object,
                 &mut merged_file,
-            )?;
+            )? {
+                ContentResult::Clean => true,
+                ContentResult::Conflict => false,
+                ContentResult::Failed => return Ok(None),
+            };
             ci.merged.clean = clean_merge && !ci.df_conflict && !ci.path_conflict;
             ci.merged.result = merged_file;
             ci.merged.is_null = merged_file.mode == 0;
@@ -1630,16 +2441,24 @@ impl<'a> MergeState<'a> {
                     &"): Merge conflict in " as _,
                     &path as _,
                 ]);
-                self.path_msg("CONFLICT (contents)", &[&path], text);
+                self.path_msg(MessageKind::ContentConflict, &[&path], text);
             }
         } else if ci.filemask == 3 || ci.filemask == 5 {
             let side = if ci.filemask == 5 { 2 } else { 1 };
             let index = if self.call_depth > 0 { 0 } else { side };
             ci.merged.result = ci.stages[index];
             ci.merged.clean = false;
-            let modify_branch = if side == 1 { self.branch1.clone() } else { self.branch2.clone() };
-            let delete_branch = if side == 1 { self.branch2.clone() } else { self.branch1.clone() };
-            if !(ci.path_conflict && ci.stages[0].oid == ci.stages[side].oid) {
+            let unchanged = self.settings.renormalize
+                && self.blob_unchanged(&path, &ci.stages[0], &ci.stages[side])?;
+            if unchanged {
+                if !ci.path_conflict {
+                    ci.merged.is_null = true;
+                    ci.merged.clean = true;
+                    ci.df_conflict = false;
+                }
+            } else if !(ci.path_conflict && ci.stages[0].oid == ci.stages[side].oid) {
+                let modify_branch = if side == 1 { self.branch1.clone() } else { self.branch2.clone() };
+                let delete_branch = if side == 1 { self.branch2.clone() } else { self.branch1.clone() };
                 let text = message([
                     &"CONFLICT (modify/delete): " as _,
                     &path as _,
@@ -1653,7 +2472,7 @@ impl<'a> MergeState<'a> {
                     &path as _,
                     &" left in tree." as _,
                 ]);
-                self.path_msg("CONFLICT (modify/delete)", &[&path], text);
+                self.path_msg(MessageKind::ModifyDelete, &[&path], text);
             }
         } else if ci.filemask == 2 || ci.filemask == 4 {
             let side = if ci.filemask == 4 { 2 } else { 1 };
@@ -1670,11 +2489,52 @@ impl<'a> MergeState<'a> {
         self.record_entry_for_tree(meta, &path, &ci.merged);
         let clean = ci.merged.clean;
         self.paths.insert(path.clone(), ci);
-        Ok((path, clean))
+        Ok(Some((path, clean)))
     }
 }
 
 impl<'a> MergeState<'a> {
+    /// Fetches every missing blob a content merge will read, in one request. Upstream
+    /// `prefetch_for_content_merges`.
+    fn prefetch_for_content_merges(&self, keys: &[Vec<u8>]) -> Result<()> {
+        if !self.odb.has_promisor_remote() {
+            return Ok(());
+        }
+        let mut to_fetch = Vec::new();
+        for path in keys.iter().rev() {
+            let Some(ci) = self.paths.get(path) else { continue };
+            if ci.merged.clean
+                || ci.match_mask != 0
+                || ci.filemask < 6
+                || !is_reg(ci.stages[1].mode)
+                || !is_reg(ci.stages[2].mode)
+                || ci.stages[1].oid == ci.stages[2].oid
+            {
+                continue;
+            }
+            if ci.filemask == 7
+                && is_reg(ci.stages[0].mode)
+                && (ci.stages[0].oid == ci.stages[1].oid || ci.stages[0].oid == ci.stages[2].oid)
+            {
+                continue;
+            }
+            for index in 0..3 {
+                let side_mask = 1u8 << index;
+                let version = &ci.stages[index];
+                if ci.filemask & side_mask == 0 || !is_reg(version.mode) {
+                    continue;
+                }
+                if !matches!(self.odb.info_without_lazy_fetch(&version.oid), Ok(Some(_))) {
+                    to_fetch.push(version.oid);
+                }
+            }
+        }
+        if !to_fetch.is_empty() {
+            self.odb.fetch_promised(&to_fetch)?;
+        }
+        Ok(())
+    }
+
     fn process_entries(&mut self) -> Result<Option<Oid>> {
         if self.paths.is_empty() {
             return Ok(Some(empty_tree(self.odb)?));
@@ -1682,6 +2542,10 @@ impl<'a> MergeState<'a> {
         let mut keys: Vec<Vec<u8>> = self.paths.keys().cloned().collect();
         keys.sort_by(|a, b| cmp_dirs_next_to_children(a, b));
         let record_tree = !self.settings.mergeability_only || self.call_depth > 0;
+        if self.settings.renormalize {
+            self.initialize_attr_index()?;
+        }
+        self.prefetch_for_content_merges(&keys)?;
         let mut meta = DirMetadata::default();
         for path in keys.into_iter().rev() {
             let Some(info) = self.paths.get(&path) else { continue };
@@ -1692,7 +2556,9 @@ impl<'a> MergeState<'a> {
                 self.record_entry_for_tree(&mut meta, &path, &entry.merged);
                 self.paths.insert(path, entry);
             } else {
-                let (_final_path, clean) = self.process_entry(path, entry, &mut meta)?;
+                let Some((_final_path, clean)) = self.process_entry(path, entry, &mut meta)? else {
+                    return Ok(None);
+                };
                 if !clean && self.settings.mergeability_only && self.call_depth == 0 {
                     return Ok(None);
                 }
@@ -1732,25 +2598,73 @@ impl<'a> Runner<'a> {
         ancestor: Vec<u8>,
         call_depth: usize,
     ) -> Result<CoreOutcome> {
+        let (base_tree, side2_tree) = match self.subtree_shift.as_deref() {
+            Some(prefix) if prefix.is_empty() => (
+                match_trees::shift_tree(self.odb, self.writer, &side1_tree, &base_tree, 0)?,
+                match_trees::shift_tree(self.odb, self.writer, &side1_tree, &side2_tree, 0)?,
+            ),
+            Some(prefix) => (
+                match_trees::shift_tree_by(self.odb, self.writer, &side1_tree, &base_tree, prefix)?,
+                match_trees::shift_tree_by(self.odb, self.writer, &side1_tree, &side2_tree, prefix)?,
+            ),
+            None => (base_tree, side2_tree),
+        };
+        let repo_id = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
         let mut state = MergeState::new(
             self,
             base_tree,
             [side1_tree, side2_tree],
-            branch1,
-            branch2,
-            ancestor,
+            branch1.clone(),
+            branch2.clone(),
+            ancestor.clone(),
             call_depth,
-        );
+        )?;
+        let collect = crate::trace2::Region::new("merge", "collect_merge_info", repo_id);
+        crate::trace2::region_enter(&collect);
         state.collect_merge_info(base_tree, side1_tree, side2_tree)?;
-        let mut clean = state.detect_and_process_renames()?;
-        let tree = state.process_entries()?;
-        if !state.conflicted.is_empty() {
+        crate::trace2::region_leave(&collect);
+        if state.settings.detect_renames {
+            let before = count_tree_level(self.odb, Some(base_tree), Some(side1_tree), Some(side2_tree), 0)?;
+            let after = state.paths.len();
+            if before > 0
+                && after / before >= 3
+                && (!state.relevant_sources[0].is_empty() || !state.relevant_sources[1].is_empty())
+            {
+                let reset = crate::trace2::Region::new("merge", "reset_maps", repo_id);
+                crate::trace2::region_enter(&reset);
+                state = MergeState::new(
+                    self,
+                    base_tree,
+                    [side1_tree, side2_tree],
+                    branch1,
+                    branch2,
+                    ancestor,
+                    call_depth,
+                )?;
+                crate::trace2::region_leave(&reset);
+                let collect = crate::trace2::Region::new("merge", "collect_merge_info", repo_id);
+                crate::trace2::region_enter(&collect);
+                state.collect_merge_info(base_tree, side1_tree, side2_tree)?;
+                crate::trace2::region_leave(&collect);
+            }
+        }
+        let renames = crate::trace2::Region::new("merge", "renames", repo_id);
+        crate::trace2::region_enter(&renames);
+        let mut clean = if state.failed { false } else { state.detect_and_process_renames()? };
+        crate::trace2::region_leave(&renames);
+        let process = crate::trace2::Region::new("merge", "process_entries", repo_id);
+        crate::trace2::region_enter(&process);
+        let tree = if state.failed { None } else { state.process_entries()? };
+        crate::trace2::region_leave(&process);
+        let failed = state.failed;
+        if failed || !state.conflicted.is_empty() {
             clean = false;
         }
         let mut messages = Vec::new();
         for (_, list) in std::mem::take(&mut state.conflicts) {
             messages.extend(list);
         }
+        let conflicted_submodules = std::mem::take(&mut state.conflicted_submodules);
         let mut conflicted_files = Vec::new();
         for (path, info) in &state.conflicted {
             for stage_index in 0..3 {
@@ -1766,7 +2680,66 @@ impl<'a> Runner<'a> {
                 });
             }
         }
-        Ok(CoreOutcome { clean, tree, conflicted_files, messages })
+        Ok(CoreOutcome {
+            clean,
+            failed,
+            tree,
+            conflicted_files,
+            messages,
+            conflicted_submodules,
+        })
+    }
+
+    fn virtual_merge_base(&self, directory: &Path, bases: &[Oid], call_depth: usize) -> Result<Oid> {
+        let mut merged_tree = super::tree_of_commit(self.odb, &bases[0])?;
+        let mut processed: Vec<Oid> = vec![bases[0]];
+        for &next in &bases[1..] {
+            // The virtual merge commit's parents are every processed base; its merge bases
+            // with `next` are those of `next` against that union.
+            let inner = if processed.len() == 1 {
+                super::merge_bases(
+                    self.repository,
+                    self.environment,
+                    directory,
+                    self.odb,
+                    processed[0],
+                    next,
+                )?
+            } else {
+                let mut walk = Walk::new(self.odb, self.repository, self.environment, directory);
+                walk.merge_bases_many(next, &processed)?
+            };
+            let inner: Vec<Oid> = inner.into_iter().rev().collect();
+            let (inner_tree, inner_ancestor) = match inner.len() {
+                0 => (super::empty_tree(self.odb)?, b"empty tree".to_vec()),
+                1 => {
+                    let hex = inner[0].to_string();
+                    let digits = self.odb.unique_digits(&inner[0], crate::diff::DEFAULT_ABBREV)?;
+                    (super::tree_of_commit(self.odb, &inner[0])?, hex.into_bytes()[..digits].to_vec())
+                }
+                _ => (
+                    self.virtual_merge_base(directory, &inner, call_depth + 1)?,
+                    b"merged common ancestors".to_vec(),
+                ),
+            };
+            let left_tree = merged_tree;
+            let right_tree = super::tree_of_commit(self.odb, &next)?;
+            let outcome = self.nonrecursive(
+                inner_tree,
+                left_tree,
+                right_tree,
+                b"Temporary merge branch 1".to_vec(),
+                b"Temporary merge branch 2".to_vec(),
+                inner_ancestor,
+                call_depth,
+            )?;
+            if outcome.failed {
+                return Err(Error::fatal("failure to merge"));
+            }
+            merged_tree = outcome.tree.ok_or_else(|| Error::fatal("failure to merge"))?;
+            processed.push(next);
+        }
+        Ok(merged_tree)
     }
 
     pub fn run(
@@ -1795,9 +2768,11 @@ impl<'a> Runner<'a> {
             )?;
             return Ok(MergeOutput {
                 clean: outcome.clean,
+                failed: outcome.failed,
                 tree: outcome.tree,
                 conflicted_files: outcome.conflicted_files,
                 messages: outcome.messages,
+                conflicted_submodules: outcome.conflicted_submodules,
             });
         }
         let parent1 = self.get_merge_parent(names, branch1)?;
@@ -1815,10 +2790,11 @@ impl<'a> Runner<'a> {
         } else if bases.len() == 1 {
             let oid = bases[0];
             let hex = oid.to_string();
-            let short = hex.as_bytes().iter().take(7).copied().collect::<Vec<u8>>();
+            let digits = self.odb.unique_digits(&oid, crate::diff::DEFAULT_ABBREV)?;
+            let short = hex.as_bytes()[..digits].to_vec();
             (super::tree_of_commit(self.odb, &oid)?, short)
         } else {
-            return Err(Error::unsupported("recursive merge with multiple merge bases"));
+            (self.virtual_merge_base(directory, &bases, 1)?, b"merged common ancestors".to_vec())
         };
         let outcome = self.nonrecursive(
             base_tree,
@@ -1831,9 +2807,11 @@ impl<'a> Runner<'a> {
         )?;
         Ok(MergeOutput {
             clean: outcome.clean,
+            failed: outcome.failed,
             tree: outcome.tree,
             conflicted_files: outcome.conflicted_files,
             messages: outcome.messages,
+            conflicted_submodules: outcome.conflicted_submodules,
         })
     }
 }

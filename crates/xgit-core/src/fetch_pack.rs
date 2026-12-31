@@ -6,16 +6,15 @@
 pub mod diag;
 mod client;
 mod link;
-mod packgen;
+mod object_info;
 mod receive;
-mod server;
 mod shallow;
 
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use crate::config::Config;
-use crate::error::message;
 use crate::connect::{self, ProtocolVersion};
 use crate::environment::Environment;
 use crate::odb::Odb;
@@ -24,6 +23,84 @@ use crate::pktline;
 use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::{Error, Result};
+
+pub use object_info::{fetch_object_info, ObjectInfoResults};
+pub(crate) use receive::{fetch_fsck_msg_types, fsck_objects as fetch_fsck_objects};
+
+/// Rewrites an upload-pack command that names Git to run this binary when it speaks to a
+/// local repository, as upstream runs a custom command through the shell.
+pub(crate) fn local_upload_program(program: &[u8], url: &[u8]) -> Result<Vec<u8>> {
+    if program == b"git-upload-pack" {
+        return Ok(program.to_vec());
+    }
+    let local = connect::parse_connect_url(url)
+        .is_ok_and(|parsed| matches!(parsed.scheme, crate::url::UrlScheme::Local | crate::url::UrlScheme::File));
+    if !local {
+        return Ok(program.to_vec());
+    }
+    let trimmed = program.iter().position(|byte| !byte.is_ascii_whitespace()).unwrap_or(program.len());
+    let rest = &program[trimmed..];
+    let end = rest.iter().position(|byte| byte.is_ascii_whitespace()).unwrap_or(rest.len());
+    let word = &rest[..end];
+    let base = word.rsplit(|&byte| byte == b'/').next().unwrap_or(word);
+    let subcommand: Option<&[u8]> = match base {
+        b"git" => None,
+        b"git-upload-pack" => Some(b" upload-pack"),
+        _ => return Ok(program.to_vec()),
+    };
+    let exe = crate::run_command::git_executable()
+        .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
+    let mut command = b"exec ".to_vec();
+    crate::quote::shell_if_needed(exe.as_os_str().as_encoded_bytes(), &mut command);
+    if let Some(subcommand) = subcommand {
+        command.extend_from_slice(subcommand);
+    }
+    command.extend_from_slice(&rest[end..]);
+    Ok(command)
+}
+
+/// Records a git plumbing command that runs in this process as the child upstream starts:
+/// the `trace: run_command:` line when `GIT_TRACE` names a destination, and the trace2 child
+/// events of `git <arguments>`. Returns the child to report how it ended.
+pub(crate) fn trace_git_child(arguments: &[Vec<u8>]) -> crate::trace2::Child {
+    static TRACE: crate::trace::TraceKey = crate::trace::TraceKey::new("GIT_TRACE");
+    if TRACE.want() {
+        let mut line = b"trace: run_command: git".to_vec();
+        for argument in arguments {
+            line.push(b' ');
+            quote_pretty(argument, &mut line);
+        }
+        TRACE.printf(&line);
+    }
+    let words: Vec<std::ffi::OsString> = arguments
+        .iter()
+        .map(|argument| std::ffi::OsStr::from_bytes(argument).to_os_string())
+        .collect();
+    crate::trace2::child_start(&crate::trace2::ChildCommand {
+        class: None,
+        hook: None,
+        directory: None,
+        git: true,
+        shell: false,
+        arguments: &words,
+    })
+}
+
+/// Upstream `sq_quote_buf_pretty`: quotes a word only when it has bytes outside letters,
+/// digits and `+,-./:=@_^`; the empty word becomes `''`.
+fn quote_pretty(word: &[u8], out: &mut Vec<u8>) {
+    const OK: &[u8] = b"+,-./:=@_^";
+    if word.is_empty() {
+        out.extend_from_slice(b"''");
+        return;
+    }
+    let plain = word.iter().all(|&byte| byte.is_ascii_alphanumeric() || OK.contains(&byte));
+    if plain {
+        out.extend_from_slice(word);
+    } else {
+        crate::quote::shell(word, out);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchStatus {
@@ -38,12 +115,16 @@ pub struct Sought {
     pub name: Vec<u8>,
     pub oid: Oid,
     pub status: MatchStatus,
+    /// A refspec named this object by id rather than by advertised ref name.
+    pub exact_oid: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ref {
     pub name: Vec<u8>,
     pub oid: Oid,
+    /// A refspec named this object by id rather than by advertised ref name.
+    pub exact_oid: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,28 +133,75 @@ pub enum Filter {
     None,
     BlobNone,
     BlobLimit(u64),
+    /// `--filter=auto`, resolved from accepted promisor remotes before fetching.
+    Auto,
+    /// Any other parsed filter, such as a tree depth, a sparse pattern or a combination.
+    Spec(crate::list_objects::FilterOptions),
 }
 
 impl Filter {
+    pub(crate) fn from_options(options: Option<crate::list_objects::FilterOptions>) -> Self {
+        match options {
+            None => Self::None,
+            Some(crate::list_objects::FilterOptions::BlobNone) => Self::BlobNone,
+            Some(crate::list_objects::FilterOptions::BlobLimit(limit)) => Self::BlobLimit(limit),
+            Some(other) => Self::Spec(other),
+        }
+    }
+
+    /// Parses one `--filter` specification.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the message upstream prints for an invalid filter specification.
     pub fn parse(spec: &[u8]) -> Result<Self> {
-        if spec == b"blob:none" {
-            return Ok(Self::BlobNone);
+        let mut parsed = None;
+        crate::list_filter::parse_filter(&mut parsed, spec)?;
+        Ok(Self::from_options(parsed))
+    }
+
+    /// As [`Filter::parse`], accepting `auto` where the command allows it.
+    pub fn parse_allow_auto(spec: &[u8]) -> Result<Self> {
+        if spec == b"auto" {
+            return Ok(Self::Auto);
         }
-        if let Some(value) = spec.strip_prefix(b"blob:limit=") {
-            if let Some(limit) = parse_ulong(value) {
-                return Ok(Self::BlobLimit(limit));
+        Self::parse(spec)
+    }
+
+    /// Parses every `--filter` specification in order, combining repeated ones as upstream
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the message upstream prints for an invalid filter specification.
+    pub fn parse_all(specs: &[Vec<u8>]) -> Result<Self> {
+        let mut parsed = None;
+        for spec in specs {
+            crate::list_filter::parse_filter(&mut parsed, spec)?;
+        }
+        Ok(Self::from_options(parsed))
+    }
+
+    /// As [`Filter::parse_all`], accepting `auto` where the command allows it.
+    pub fn parse_all_allow_auto(specs: &[Vec<u8>]) -> Result<Self> {
+        if specs.iter().any(|spec| spec.as_slice() == b"auto") {
+            if specs.len() > 1 {
+                return Err(Error::fatal("an 'auto' filter is incompatible with any other filter"));
             }
-            return Err(Error::fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _])));
+            return Ok(Self::Auto);
         }
-        if spec == b"auto"
-            || spec.starts_with(b"tree:")
-            || spec.starts_with(b"sparse:oid=")
-            || spec.starts_with(b"object:type=")
-            || spec.starts_with(b"combine:")
-        {
-            return Err(Error::unsupported(message([&"filter '" as _, &spec as _, &"'" as _])));
+        Self::parse_all(specs)
+    }
+
+    /// Resolves `--filter=auto` from the filters of accepted promisor remotes. Upstream
+    /// `do_fetch_pack_v2`.
+    pub fn resolve_auto(&mut self, repository: &Repository) -> Result<()> {
+        if !matches!(self, Self::Auto) {
+            return Ok(());
         }
-        Err(Error::fatal(message([&"invalid filter-spec '" as _, &spec as _, &"'" as _])))
+        let constructed = crate::promisor::promisor_remote_construct_filter(repository)?;
+        *self = Self::from_options(constructed);
+        Ok(())
     }
 
     pub fn spec(&self) -> Option<Vec<u8>> {
@@ -81,6 +209,8 @@ impl Filter {
             Self::None => None,
             Self::BlobNone => Some(b"blob:none".to_vec()),
             Self::BlobLimit(limit) => Some(format!("blob:limit={limit}").into_bytes()),
+            Self::Auto => Some(b"auto".to_vec()),
+            Self::Spec(options) => Some(crate::list_filter::expand_filter(options)),
         }
     }
 
@@ -89,46 +219,16 @@ impl Filter {
             Self::None => None,
             Self::BlobNone => Some("blob:none"),
             Self::BlobLimit(_) => Some("blob:limit"),
+            Self::Auto => Some("auto"),
+            Self::Spec(options) => Some(crate::list_filter::config_name(options)),
         }
     }
-
-    pub fn omits_blob(&self, size: u64) -> bool {
-        match self {
-            Self::None => false,
-            Self::BlobNone => true,
-            Self::BlobLimit(limit) => size >= *limit,
-        }
-    }
-}
-
-fn parse_ulong(text: &[u8]) -> Option<u64> {
-    let mut value: u64 = 0;
-    let mut at = 0;
-    while at < text.len() && text[at].is_ascii_digit() {
-        value = value.checked_mul(10)?.checked_add(u64::from(text[at] - b'0'))?;
-        at += 1;
-    }
-    if at == 0 {
-        return None;
-    }
-    let rest = &text[at..];
-    if rest.is_empty() {
-        return Some(value);
-    }
-    if rest.len() == 1 {
-        match rest[0].to_ascii_lowercase() {
-            b'k' => return value.checked_mul(1024),
-            b'm' => return value.checked_mul(1024 * 1024),
-            b'g' => return value.checked_mul(1024 * 1024 * 1024),
-            _ => return None,
-        }
-    }
-    None
 }
 
 #[derive(Clone, Debug)]
 pub struct Args {
     pub uploadpack: Vec<u8>,
+    pub family: connect::Family,
     pub quiet: bool,
     pub lock_pack: bool,
     pub keep_pack: bool,
@@ -162,6 +262,7 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             uploadpack: b"git-upload-pack".to_vec(),
+            family: connect::Family::Auto,
             quiet: false,
             lock_pack: false,
             keep_pack: false,
@@ -210,7 +311,7 @@ pub fn negotiate_only(
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
     let version_requested = connect::client_protocol_version(environment, config)?;
-    let mut link = link::Link::connect(environment, config, repository, url, program, version_requested)?;
+    let mut link = link::Link::connect(environment, config, repository, url, program, version_requested, 0)?;
     let mut acked: Vec<Oid> = Vec::new();
     let outcome = (|| -> Result<u8> {
         let mut reader = pktline::Reader::new(&mut link, HashKind::Sha1);
@@ -278,7 +379,7 @@ pub fn add_sought_entry(sought: &mut Vec<Sought>, hash: HashKind, name: &[u8]) {
             oid = parsed;
         }
     }
-    sought.push(Sought { name: entry_name, oid, status: MatchStatus::NotMatched });
+    sought.push(Sought { name: entry_name, oid, status: MatchStatus::NotMatched, exact_oid: false });
 }
 
 pub fn parse_sought_lines(sought: &mut Vec<Sought>, hash: HashKind, input: &[u8]) {
@@ -344,6 +445,42 @@ pub fn run_sought(
     err: &mut dyn Write,
 ) -> Result<u8> {
     let config: &Config = &repository.config;
+    let mut held_session = crate::transport::take_http_session(dest);
+    if let Some(session) = &held_session {
+        if session.dumb {
+            if args.depth > 0 || args.deepen_since.is_some() {
+                return Err(Error::fatal("dumb http transport does not support shallow capabilities"));
+            }
+            let targets: Vec<Oid> = sought
+                .iter()
+                .filter(|entry| !entry.oid.is_null())
+                .map(|entry| entry.oid)
+                .collect();
+            let verbosity = if args.verbose {
+                3
+            } else if args.quiet {
+                0
+            } else {
+                1
+            };
+            crate::http::dumb_fetch(
+                environment,
+                config,
+                repository,
+                directory,
+                dest,
+                verbosity,
+                !args.no_progress,
+                &targets,
+            )?;
+            for entry in sought.iter_mut() {
+                if entry.status == MatchStatus::NotMatched {
+                    entry.status = MatchStatus::Matched;
+                }
+            }
+            return Ok(0);
+        }
+    }
     let (refs, odb) = (|| -> Result<_> {
         let refs = Box::new(Refs::open(repository)?);
         let odb = Box::new(Odb::open(repository, environment, directory, &refs)?);
@@ -355,39 +492,46 @@ pub fn run_sought(
         let mut resume = None;
         let link = if args.stateless_rpc {
             link::Link::stdio()
-        } else if let Some(session) = crate::transport::take_http_session(dest) {
+        } else if let Some(session) = held_session.take() {
             effective_args.stateless_rpc = true;
             let (link, handoff) = link::Link::resume_http(session)?;
             resume = handoff;
             link
         } else if crate::transport::is_http_url(dest) {
             effective_args.stateless_rpc = true;
-            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested, args.family.flags())?
         } else {
-            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested)?
+            link::Link::connect(environment, config, repository, dest, &args.uploadpack, version_requested, args.family.flags())?
         };
         Ok(Box::new(FetchSession { effective_args, resume, link: Some(link) }))
     })()?;
+    // The stateless-rpc helper exchange runs in upstream's spawned `git fetch-pack` child.
+    let _packet_identity = matches!(session.link.as_ref(), Some(link::Link::Http(_)))
+        .then(|| crate::trace::packet_trace_identity_guard("fetch-pack"));
     let outcome = {
         let FetchSession { effective_args, resume, link } = &mut *session;
-        let args: &Args = effective_args;
         let link = link.as_mut().ok_or_else(|| Error::fatal("fetch link missing"))?;
         let mut reader = pktline::Reader::new(link, HashKind::Sha1);
         reader.die_on_err = true;
-        (|| -> Result<client::FetchResult> {
+        let mut args = effective_args.clone();
+        let outcome = (|| -> Result<client::FetchResult> {
             let (version, caps, remote_refs, server_shallow) = (|| -> Result<_> {
                 if let Some(handoff) = resume.take() {
                     reader.hash = handoff.advertisement.hash;
-                    let caps = client::Caps::from_v2_lines(handoff.caps_lines);
+                    let mut caps = client::Caps::from_v2_lines(handoff.caps_lines);
+                    caps.accept_promisor_remote(environment, repository)?;
                     let refs = handoff
                         .advertisement
                         .refs
                         .iter()
-                        .map(|reference| Ref { name: reference.name.clone(), oid: reference.oid })
+                        .map(|reference| Ref { name: reference.name.clone(), oid: reference.oid, exact_oid: false })
                         .collect();
                     Ok((ProtocolVersion::V2, caps, refs, Vec::new()))
                 } else {
                     let (version, mut caps) = client::discover_version(&mut reader)?;
+                    if version == ProtocolVersion::V2 {
+                        caps.accept_promisor_remote(environment, repository)?;
+                    }
                     let (remote_refs, server_shallow) = match version {
                         ProtocolVersion::V2 => {
                             let refs = match &args.ref_prefixes {
@@ -422,13 +566,16 @@ pub fn run_sought(
                     Ok((version, caps, remote_refs, server_shallow))
                 }
             })()?;
+            args.filter.resolve_auto(repository)?;
+            let args_ref: &Args = &args;
             let hash = reader.hash;
             let mut client = client::Client::new(
-                args,
+                args_ref,
                 environment,
                 config,
                 repository,
                 directory,
+                dest,
                 &refs,
                 &odb,
                 err,
@@ -436,10 +583,15 @@ pub fn run_sought(
                 hash,
             )?;
             client.fetch(&mut reader, version, remote_refs, sought, server_shallow)
-        })()
+        })();
+        if outcome.is_ok() {
+            effective_args.filter = args.filter;
+        }
+        outcome
     };
     let link = session.link.take().ok_or_else(|| Error::fatal("fetch link missing"))?;
-    finish_sought(link, &session.effective_args, outcome, sought, out, err)
+    let result = finish_sought(link, &session.effective_args, outcome, sought, out, err);
+    result
 }
 
 struct FetchSession {
@@ -497,12 +649,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blob_limits_follow_upstream() {
-        assert!(!Filter::None.omits_blob(0));
-        assert!(Filter::BlobNone.omits_blob(0));
-        assert!(Filter::BlobLimit(0).omits_blob(0));
-        assert!(!Filter::BlobLimit(5).omits_blob(4));
-        assert!(Filter::BlobLimit(5).omits_blob(5));
+    fn filter_specs_parse_and_expand() {
+        assert_eq!(Filter::parse(b"blob:none").unwrap(), Filter::BlobNone);
+        assert_eq!(Filter::parse(b"blob:limit=5").unwrap(), Filter::BlobLimit(5));
+        assert_eq!(Filter::parse(b"tree:1").unwrap().spec().unwrap(), b"tree:1");
+        assert_eq!(Filter::parse(b"tree:1").unwrap().config_name(), Some("tree"));
+        let combined = Filter::parse_all(&[b"blob:none".to_vec(), b"tree:1".to_vec()]).unwrap();
+        assert_eq!(combined.spec().unwrap(), b"combine:blob:none+tree:1");
+        assert_eq!(combined.config_name(), Some("combine"));
     }
 
     #[test]

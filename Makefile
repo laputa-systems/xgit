@@ -1,7 +1,7 @@
 CONFORM = target/debug/conform
 
-.PHONY: all sources oracle oracle-reset build prefix prefix-next test lint audit conform next status brief \
-	claim unit land sweep pure verify linux
+.PHONY: all sources oracle oracle-reset build prefix prefix-next package test lint audit conform next status brief \
+	claim unit land sweep pure pure-matrix matrix verify linux
 
 all: prefix
 
@@ -24,6 +24,10 @@ prefix:
 
 prefix-next:
 	sh scripts/prefix.sh next
+
+# Package one staged prefix: make package PREFIX=<dir> TRIPLE=<triple> OUT=<dir> [TOOLCHAIN=<text>]
+package:
+	sh scripts/package.sh $(PREFIX) $(TRIPLE) $(OUT) $(TOOLCHAIN)
 
 test:
 	cargo test -q --workspace
@@ -63,6 +67,13 @@ sweep: prefix prefix-next
 
 pure: prefix
 	$(CONFORM) run --pure --accept
+
+# The nine-cell pure matrix: every platform and profile's score, and this platform's sweep.
+matrix: build
+	@$(CONFORM) matrix
+
+pure-matrix: prefix prefix-next
+	$(CONFORM) pure-matrix
 
 # Any conform command on Linux, in a container: make linux LINUX_RUN="self-check".
 LINUX_RUN = run --pure

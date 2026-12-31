@@ -2,7 +2,7 @@
 //! upstream `builtin/rev-list.c` and `revision.c`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -11,8 +11,10 @@ use xgit_core::commit_object::Commit;
 use xgit_core::config::Config;
 use xgit_core::date::{self, DateMode, DateModeType};
 use xgit_core::environment::Environment;
+use xgit_core::fetch::connectivity::{self, ConnectivityCheckMode};
 use xgit_core::gpg::{self, SignatureCheck, TrustLevel};
 use xgit_core::list_objects::{self, TraversalSink};
+use xgit_core::midx::RevindexState;
 use xgit_core::object::ObjectKind;
 use xgit_core::odb::{Notices, Odb, ReadError};
 use xgit_core::oid::Oid;
@@ -21,7 +23,8 @@ use xgit_core::refs::Refs;
 use xgit_core::repository::Repository;
 use xgit_core::system::Iconv;
 use xgit_core::revwalk::{
-    RevCommit, Revision, SortOrder, BOTTOM, BOUNDARY, PATCHSAME, SYMMETRIC_LEFT, UNINTERESTING,
+    RevCommit, Revision, SortOrder, BOTTOM, BOUNDARY, KEPT_PACK_IN_CORE, KEPT_PACK_ON_DISK,
+    PATCHSAME, SYMMETRIC_LEFT, UNINTERESTING,
 };
 use xgit_core::{Error, Result};
 
@@ -171,6 +174,7 @@ struct OutputOptions {
     missing_only: bool,
     bisect_mode: Option<BisectMode>,
     use_bitmap_index: bool,
+    test_bitmap: bool,
     bitmap_traversal: bool,
     show_progress: Option<Vec<u8>>,
     exclude_promisor_objects: bool,
@@ -215,6 +219,7 @@ impl Default for OutputOptions {
             missing_only: false,
             bisect_mode: None,
             use_bitmap_index: false,
+            test_bitmap: false,
             bitmap_traversal: false,
             show_progress: None,
             exclude_promisor_objects: false,
@@ -290,6 +295,8 @@ struct Output<'a> {
     output_encoding: Vec<u8>,
     decorations: Option<HashMap<Oid, Vec<Decoration>>>,
     bitmap_lines: Vec<(ObjectKind, Oid)>,
+    /// The objects a promisor remote promised, built on first use by `--missing=allow-promisor`.
+    promised: Option<HashSet<Oid>>,
 }
 
 impl Output<'_> {
@@ -304,8 +311,15 @@ impl Output<'_> {
 
     fn abbrev_oid(&self, oid: &Oid, length: i64) -> Result<Vec<u8>> {
         let full = oid.to_string();
-        let least = if length <= 0 {
-            self.odb.default_digits().map_err(Error::from)?
+        let least = if length < 0 {
+            let configured = xgit_core::pretty::configured_abbrev(&self.repository.config, None)?;
+            if configured < 0 {
+                self.odb.default_digits().map_err(Error::from)?
+            } else {
+                usize::try_from(configured).unwrap_or(usize::MAX)
+            }
+        } else if length == 0 {
+            oid.kind().hex_len()
         } else {
             usize::try_from(length).unwrap_or(0)
         };
@@ -401,13 +415,22 @@ impl Output<'_> {
                 Ok(false)
             }
             MissingAction::AllowPromisor => {
-                if self.repository.format.partial_clone.is_some() {
+                if self.is_promised(&oid)? {
                     Ok(false)
                 } else {
                     Err(fatal(format!("unexpected missing {} object '{oid}'", kind.name())))
                 }
             }
         }
+    }
+
+    /// Upstream `is_promisor_object`: whether a promisor remote promised `oid`, so that it
+    /// may be absent on purpose.
+    fn is_promised(&mut self, oid: &Oid) -> Result<bool> {
+        if self.promised.is_none() {
+            self.promised = Some(xgit_core::promisor::promisor_objects(self.odb)?);
+        }
+        Ok(self.promised.as_ref().is_some_and(|promised| promised.contains(oid)))
     }
 
     fn show_commit(&mut self, commit: &RevCommit) -> Result<()> {
@@ -1582,10 +1605,14 @@ impl TraversalSink for Sink<'_, '_> {
         if !commit.present {
             match self.output.options.missing_action {
                 MissingAction::AllowAny => return Ok(()),
-                MissingAction::AllowPromisor
-                    if self.output.repository.format.partial_clone.is_some() =>
-                {
-                    return Ok(())
+                MissingAction::AllowPromisor => {
+                    if !self.output.is_promised(&commit.oid)? {
+                        return Err(fatal(format!(
+                            "unexpected missing commit object '{}'",
+                            commit.oid
+                        )));
+                    }
+                    return Ok(());
                 }
                 MissingAction::Print | MissingAction::PrintInfo => {
                     self.output.missing.add(commit.oid, None, Some(xgit_core::object::ObjectKind::Commit));
@@ -1636,7 +1663,21 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         arg == b"--exclude-promisor-objects"
             || arg.strip_prefix(b"--missing=").is_some_and(|value| value != b"error")
     });
+    let mut connectivity_mode = ConnectivityCheckMode::Full;
+    let mut connectivity_check = false;
+    for arg in &raw_args {
+        if let Some(value) = arg.strip_prefix(b"--connectivity-check=") {
+            connectivity_check = true;
+            connectivity_mode = ConnectivityCheckMode::parse(value).ok_or_else(|| {
+                fatal(format!(
+                    "unknown --connectivity-check mode '{}'",
+                    String::from_utf8_lossy(value)
+                ))
+            })?;
+        }
+    }
     let odb = if no_lazy_fetch { odb.without_lazy_fetch() } else { odb };
+    let odb = if connectivity_check { odb.without_replacements() } else { odb };
     let config: &Config = &repository.config;
     let mut revision = Revision::new(&odb, &repository, environment, &directory, &refs, config);
     let mut options = OutputOptions::default();
@@ -1703,7 +1744,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 read_from_stdin = true;
                 let mut bytes = Vec::new();
                 io::stdin().read_to_end(&mut bytes).map_err(|error| Error::io("cannot read", std::path::Path::new("<stdin>"), &error))?;
-                let lines = split_stdin_lines(&bytes);
+                let lines = xgit_core::revwalk::stdin_lines(&bytes);
                 let mut local_flags: u32 = 0;
                 let mut local_end_of_options = false;
                 let mut seen_stdin_dashdash = false;
@@ -1742,7 +1783,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                             }
                         }
                     }
-                    if !revision.add_revision_arg(line, local_flags)? {
+                    if revision.walk_reflogs() {
+                        revision.add_reflog_argument(line, false)?;
+                    } else if !revision.add_revision_arg(line, local_flags)? {
                         return Err(fatal([b"bad revision '".as_slice(), line, b"'"].concat()));
                     }
                 }
@@ -1767,9 +1810,17 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             i += 1;
             continue;
         }
+        if revision.walk_reflogs() {
+            revision.add_reflog_argument(&arg, false)?;
+            i += 1;
+            continue;
+        }
         if !revision.add_revision_arg(&arg, flags)? {
             if seen_dashdash || arg.starts_with(b"^") {
                 return Err(fatal([b"bad revision '".as_slice(), &arg, b"'"].concat()));
+            }
+            if arg.starts_with(b"-") {
+                return Err(crate::options::option_must_precede(&arg));
             }
             for rest in &argv[i..] {
                 path_arguments.push(rest.clone());
@@ -1810,7 +1861,8 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             continue;
         }
         if arg == b"--test-bitmap" {
-            return Err(Error::unsupported("--test-bitmap"));
+            options.test_bitmap = true;
+            continue;
         }
         if let Some(value) = arg.strip_prefix(b"--progress=") {
             options.show_progress = Some(value.to_vec());
@@ -1927,7 +1979,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     }
 
-    let legacy = !revision.rev_input_given() && !revision.has_pending() && !read_from_stdin;
+    let legacy = {
+        let opts = revision.options();
+        let objects = opts.tag_objects || opts.tree_objects || opts.blob_objects;
+        !revision.rev_input_given() && !revision.has_pending() && !read_from_stdin && !objects
+    };
     if legacy {
         return Err(usage());
     }
@@ -1957,6 +2013,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         options.cherry_mark_flag = rev_opts.cherry_mark;
         options.count = rev_opts.count;
     }
+    if options.test_bitmap {
+        return run_test_bitmap(&odb, &repository, &revision, &refs);
+    }
     options.bitmap_traversal = options.use_bitmap_index
         && options.commit_format == CommitFormat::Unspecified
         && !options.verbose_header
@@ -1972,9 +2031,75 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         && revision.options().max_count < 0
         && !has_paths
         && bitmap_filter_compatible(revision.options().filter.as_ref())
-        && has_bitmap_index(&odb);
+        && bitmap_index_usable(&odb, &repository.config)?;
+    let mut bitmap_region: Option<&'static str> = None;
+    let mut bitmap_for_walk = None;
+    if options.bitmap_traversal {
+        let pending = revision.pending_oids();
+        let has_haves = pending
+            .iter()
+            .any(|oid| revision.flags_of(oid) & UNINTERESTING != 0);
+        // Upstream tries the bitmap once each for `--count`, `--disk-usage`, and the
+        // traversal, so a broken bitmap reports its diagnostics once per attempted walk.
+        let attempts = 1 + usize::from(options.count) + usize::from(options.show_disk_usage);
+        let mut bitmap = None;
+        for _ in 0..attempts {
+            bitmap = xgit_core::bitmap::open_bitmap(&odb, &repository)?;
+            if bitmap.is_some() {
+                break;
+            }
+        }
+        if bitmap.is_none() {
+            let _ = odb.notices().write_to(&mut io::stderr().lock());
+            options.bitmap_traversal = false;
+        } else if has_haves {
+            bitmap_region = Some(if xgit_core::bitmap::boundary_traversal(environment, &repository.config)? {
+                "haves/boundary"
+            } else {
+                "haves/classic"
+            });
+        }
+        bitmap_for_walk = bitmap;
+    }
+    if let Some(bitmap) = &bitmap_for_walk {
+        let pending: Vec<(Oid, bool)> = revision
+            .pending_oids()
+            .into_iter()
+            .map(|oid| {
+                let uninteresting = revision.flags_of(&oid) & UNINTERESTING != 0;
+                (oid, uninteresting)
+            })
+            .collect();
+        let boundary = xgit_core::bitmap::boundary_traversal(environment, &repository.config)?;
+        if let Some(counters) =
+            xgit_core::bitmap::bitmap_walk_counters(&odb, bitmap, &pending, boundary)?
+        {
+            counters.trace(&repository);
+        }
+    }
 
     revision.prepare()?;
+    if connectivity_check {
+        match connectivity::verify_incremental_revision(
+            &repository,
+            &odb,
+            &mut revision,
+            connectivity_mode,
+        ) {
+            Ok(Some(true)) => {
+                while revision.next_commit()?.is_some() {}
+            }
+            Ok(Some(false)) => {
+                let _ = odb.notices().write_to(&mut io::stderr().lock());
+                return Err(fatal("connectivity check failed"));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = odb.notices().write_to(&mut io::stderr().lock());
+                return Err(error);
+            }
+        }
+    }
     if options.filter_provided_objects {
         revision.mark_provided_not_user_given();
     }
@@ -2010,6 +2135,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         output_encoding,
         decorations: None,
         bitmap_lines: Vec::new(),
+        promised: None,
     };
     if output.options.missing_action.collects() {
         for oid in missing_from_prepare {
@@ -2061,14 +2187,30 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     }
     let print_omitted = output.options.print_omitted;
-    let omitted = {
+    let repository_id = xgit_core::trace2::RepositoryId::of(&repository);
+    if let Some(label) = bitmap_region {
+        xgit_core::trace2::region_enter(&xgit_core::trace2::Region::new(
+            "pack-bitmap",
+            label,
+            Some(repository_id),
+        ));
+    }
+    let traversal = {
         let mut sink = Sink { output: &mut output };
         list_objects::traverse_commit_list_filtered(
             &mut revision,
             &mut sink,
             print_omitted,
-        )?
+        )
     };
+    if let Some(label) = bitmap_region {
+        xgit_core::trace2::region_leave(&xgit_core::trace2::Region::new(
+            "pack-bitmap",
+            label,
+            Some(repository_id),
+        ));
+    }
+    let omitted = traversal?;
     if output.options.bitmap_traversal {
         let line_term = output.options.line_term;
         let mut lines = std::mem::take(&mut output.bitmap_lines);
@@ -2217,6 +2359,65 @@ fn quote_path(path: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+fn run_test_bitmap(
+    odb: &Odb,
+    repository: &xgit_core::repository::Repository,
+    revision: &Revision<'_>,
+    refs: &Refs,
+) -> Result<u8> {
+    let pending = revision.pending_oids();
+    if pending.len() != 1 {
+        return Err(fatal("you must specify exactly one commit to test"));
+    }
+    let mut commit = pending[0];
+    loop {
+        match odb.info(&commit) {
+            Ok(Some(info)) if info.kind == ObjectKind::Commit => break,
+            Ok(Some(info)) if info.kind == ObjectKind::Tag => {
+                match odb.peel_tags(&commit) {
+                    Ok(Some((peeled, object))) if object.kind == ObjectKind::Commit => {
+                        commit = peeled;
+                    }
+                    Ok(_) => return Err(fatal(format!("commit '{commit}' doesn't have an indexed bitmap"))),
+                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                    Err(ReadError::Failed(error)) => return Err(error),
+                }
+            }
+            Ok(_) => return Err(fatal(format!("commit '{commit}' doesn't have an indexed bitmap"))),
+            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+            Err(ReadError::Failed(error)) => return Err(error),
+        }
+    }
+    let Some(bitmap) = xgit_core::bitmap::open_bitmap(odb, repository)? else {
+        let mut err = io::stderr().lock();
+        let _ = refs.notices().write_to(&mut err);
+        return Err(fatal("failed to load bitmap indexes"));
+    };
+    let summary = xgit_core::bitmap::test_bitmap_walk(&bitmap, odb, commit)?;
+    let mut err = io::stderr().lock();
+    let loaded = if summary.table_lookup { "" } else { " loaded" };
+    writeln!(
+        err,
+        "Bitmap v{} test ({} entries{}, {} total)",
+        summary.version, summary.entry_count, loaded, summary.total_entries
+    )
+    .map_err(|error| write_error(&error))?;
+    writeln!(
+        err,
+        "Found bitmap for '{}'. {} bits / {:08x} checksum",
+        summary.commit, summary.bit_size, summary.checksum
+    )
+    .map_err(|error| write_error(&error))?;
+    if let Some(checksum) = summary.located_midx {
+        writeln!(err, "Located via MIDX '{checksum}'.").map_err(|error| write_error(&error))?;
+    } else if let Some(path) = &summary.located_pack {
+        writeln!(err, "Located via pack '{}'.", path.display()).map_err(|error| write_error(&error))?;
+    }
+    writeln!(err, "OK!").map_err(|error| write_error(&error))?;
+    let _ = refs.notices().write_to(&mut err);
+    Ok(0)
+}
+
 fn bitmap_filter_compatible(filter: Option<&xgit_core::list_objects::FilterOptions>) -> bool {
     let Some(filter) = filter else { return true };
     fn compatible(filter: &xgit_core::list_objects::FilterOptions) -> bool {
@@ -2231,37 +2432,49 @@ fn bitmap_filter_compatible(filter: Option<&xgit_core::list_objects::FilterOptio
     compatible(filter)
 }
 
-fn has_bitmap_index(odb: &Odb) -> bool {
+fn bitmap_index_usable(odb: &Odb, config: &Config) -> Result<bool> {
+    let mut pack_bitmap = false;
+    let mut midx_bitmap = false;
     let mut dirs = vec![odb.directory().0.to_path_buf()];
     dirs.extend(odb.alternates());
     for objects in dirs {
         let pack = objects.join("pack");
         let Ok(entries) = std::fs::read_dir(&pack) else { continue };
         for entry in entries.flatten() {
-            if entry.file_name().as_encoded_bytes().ends_with(b".bitmap") {
-                return true;
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if !bytes.ends_with(b".bitmap") {
+                continue;
+            }
+            if bytes.starts_with(b"multi-pack-index-") {
+                midx_bitmap = true;
+            } else {
+                pack_bitmap = true;
             }
         }
     }
-    false
-}
-
-fn split_stdin_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let end = bytes[start..].iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |at| start + at);
-        let mut line = &bytes[start..end];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
-        lines.push(line.to_vec());
-        if end == bytes.len() {
-            break;
-        }
-        start = end + 1;
+    if pack_bitmap {
+        return Ok(true);
     }
-    lines
+    if !midx_bitmap {
+        return Ok(false);
+    }
+    if !config.flag("core.multipackindex")?.unwrap_or(true) {
+        return Ok(false);
+    }
+    match odb.midx_revindex_state() {
+        Some(RevindexState::Usable) => Ok(true),
+        Some(RevindexState::WrongSize) => {
+            odb.notices().error("multi-pack-index reverse-index chunk is the wrong size");
+            odb.notices().warning("multi-pack bitmap is missing required reverse index");
+            Ok(false)
+        }
+        Some(RevindexState::Missing) => {
+            odb.notices().warning("multi-pack bitmap is missing required reverse index");
+            Ok(false)
+        }
+        None => Ok(false),
+    }
 }
 
 fn long_value(argv: &[Vec<u8>], i: &mut usize, name: &str, arg: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -2395,7 +2608,7 @@ fn handle_pseudo(
         }
         let options_mut = revision.options_mut();
         let mut existing = options_mut.filter.take();
-        list_objects::parse_filter(&mut existing, value)?;
+        xgit_core::list_filter::parse_filter(&mut existing, value)?;
         options_mut.filter = existing;
         options_mut.filter_given = true;
         return Ok(Some(true));
@@ -2442,6 +2655,10 @@ fn handle_revision_option(
     options: &mut OutputOptions,
     arg: &[u8],
 ) -> Result<bool> {
+    if arg == b"-g" || arg == b"--walk-reflogs" {
+        revision.start_reflog_walk();
+        return Ok(true);
+    }
     if let Some(value) = long_value(argv, i, "max-count", arg)? {
         let number = parse_count(&value)?;
         revision.options_mut().max_count = number;
@@ -2704,6 +2921,23 @@ fn handle_revision_option(
     }
     if arg.starts_with(b"--unpacked=") {
         return Err(fatal("--unpacked=<packfile> no longer supported"));
+    }
+    if arg == b"--no-kept-objects" {
+        let options_mut = revision.options_mut();
+        options_mut.no_kept_objects = true;
+        options_mut.keep_pack_cache_flags |= KEPT_PACK_IN_CORE | KEPT_PACK_ON_DISK;
+        return Ok(true);
+    }
+    if let Some(mode) = arg.strip_prefix(b"--no-kept-objects=") {
+        let options_mut = revision.options_mut();
+        options_mut.no_kept_objects = true;
+        if mode == b"in-core" {
+            options_mut.keep_pack_cache_flags |= KEPT_PACK_IN_CORE;
+        }
+        if mode == b"on-disk" {
+            options_mut.keep_pack_cache_flags |= KEPT_PACK_ON_DISK;
+        }
+        return Ok(true);
     }
     if arg == b"--reverse" {
         let value = revision.options().reverse;

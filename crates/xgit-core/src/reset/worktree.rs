@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use crate::convert::CheckoutMetadata;
 use crate::environment::Environment;
 use crate::hooks::{self, Hooks, Place, RunOptions};
 use crate::index::{FullIndex, Index, Worktree, WritePolicy};
@@ -14,7 +15,7 @@ use crate::oid::Oid;
 use crate::refs::{LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext};
 use crate::repository::Repository;
 use crate::reset::{report_update_failure, tree_of};
-use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees};
+use crate::unpack_trees::{Merge, Reset, UnpackOptions, unpack_trees_porcelain_with_metadata};
 use crate::{Error, Result};
 
 /// The bits of upstream `RESET_WORKING_TREE_*`.
@@ -294,10 +295,10 @@ pub fn reset_working_tree(
         };
         trees.push(tree);
     }
-    let Some(tree) = tree_of(odb, &target)? else {
+    let Some(target_tree) = tree_of(odb, &target)? else {
         return Err(Error::failed(format!("failed to find tree of {}", target)));
     };
-    trees.push(tree);
+    trees.push(target_tree);
     let recurse = repository.config.flag("submodule.recurse")?.unwrap_or(false);
     let unpack_options = UnpackOptions {
         merge: true,
@@ -315,7 +316,7 @@ pub fn reset_working_tree(
         quiet: false,
         exiting_early: false,
         dry_run: flags.dry_run,
-        skip_cache_tree_update: false,
+        skip_cache_tree_update: flags.hard,
         reset: if flags.hard { Reset::ProtectUntracked } else { Reset::None },
         prefix: None,
         head_idx: 1,
@@ -324,10 +325,29 @@ pub fn reset_working_tree(
         recurse_submodules: recurse,
         worktree_cow_commit: None,
     };
+    let metadata = CheckoutMetadata {
+        ref_name: options.branch.map(<[u8]>::to_vec),
+        treeish: Some(target),
+        blob: None,
+    };
     let settings = crate::index::Settings::from_config(&repository.config)?;
-    unpack_trees(repository, environment, odb, &mut index, &trees, &unpack_options, &settings)?;
+    let action: &[u8] = if flags.hard { b"reset" } else { b"checkout" };
+    unpack_trees_porcelain_with_metadata(
+        repository,
+        environment,
+        odb,
+        &mut index,
+        &trees,
+        &unpack_options,
+        &settings,
+        action,
+        metadata,
+    )?;
     if flags.dry_run {
         return Ok(());
+    }
+    if flags.hard {
+        crate::cache_tree::prime_cache_tree(&mut index, odb, &target_tree)?;
     }
     let worktree = Worktree::open(repository, environment, odb)?;
     let Some(policy) = policy else {

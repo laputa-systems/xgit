@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::durability::{Component, Durability};
 use crate::error::{errno_text, message};
 use crate::interrupt::{create_temporary, finish_temporary};
 use crate::permissions::Sharing;
@@ -25,7 +26,7 @@ pub struct LockOptions {
     pub timeout: Option<Duration>,
     /// Lock the file a symlink points at, not the symlink.
     pub follow_symlinks: bool,
-    /// `core.lockfilePid`: leave `<path>-pid.lock` so others can tell a stale lock.
+    /// `core.lockfilePid`: leave `<path>~pid.lock` so others can tell a stale lock.
     pub record_pid: bool,
 }
 
@@ -77,7 +78,7 @@ impl Lock {
         let mut held = Self { target, lock, pid: None, file: Some(file) };
         options.sharing.apply(&held.lock)?;
         if options.record_pid {
-            let pid = suffixed(&held.target, "-pid.lock");
+            let pid = suffixed(&held.target, "~pid.lock");
             if let Ok(mut file) = create_temporary(&pid, || create(&pid, options.mode)) {
                 held.pid = Some(pid);
                 writeln!(file, "pid {}", std::process::id())?;
@@ -106,6 +107,11 @@ impl Lock {
 
     pub fn sync(&self) -> io::Result<()> {
         self.file.as_ref().map_or(Ok(()), File::sync_all)
+    }
+
+    /// Syncs what was written when `core.fsync` covers this kind of file.
+    pub fn sync_component(&self, durability: Durability, component: Component) -> io::Result<()> {
+        self.file.as_ref().map_or(Ok(()), |file| durability.sync(component, file))
     }
 }
 
@@ -161,7 +167,7 @@ fn refusal(path: &Path, error: &io::Error) -> Vec<u8> {
     if error.kind() != io::ErrorKind::AlreadyExists {
         return text;
     }
-    let holder = fs::read_to_string(suffixed(&absolute, "-pid.lock")).ok();
+    let holder = fs::read_to_string(suffixed(&absolute, "~pid.lock")).ok();
     let holder = holder.and_then(|text| text.trim_end().strip_prefix("pid ")?.parse::<i32>().ok());
     let holder = holder.and_then(rustix::process::Pid::from_raw);
     let advice = match holder.map(|pid| (pid.as_raw_nonzero(), rustix::process::test_kill_process(pid))) {

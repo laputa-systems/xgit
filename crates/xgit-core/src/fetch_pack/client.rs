@@ -4,10 +4,15 @@
 //! Ported from upstream `fetch-pack.c`, the client side of `connect.c`, and the
 //! `get_remote_refs` / `process_ack` paths of protocol v2.
 
+use std::cell::OnceCell;
 use std::collections::{BinaryHeap, HashSet};
+use std::ffi::OsString;
+use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
 
+use crate::commit_graph;
 use crate::config::Config;
 use crate::connect::ProtocolVersion;
 use crate::environment::Environment;
@@ -25,7 +30,8 @@ use crate::{Error, Result};
 
 use super::link::Transport;
 use super::receive;
-use super::shallow::{ClientShallow, ShallowInfo, TemporaryShallow, assign_shallow_commits_to_refs};
+use super::shallow::ClientShallow;
+use crate::shallow::{ShallowInfo, TemporaryShallow, assign_shallow_commits_to_refs};
 use super::{Args, Filter, MatchStatus, Ref, Sought};
 
 const ALLOW_TIP_SHA1: u8 = 0x01;
@@ -39,6 +45,8 @@ const LARGE_FLUSH: i64 = 16384;
 pub struct Caps {
     v1: Vec<u8>,
     v2: Vec<Vec<u8>>,
+    /// The names to send back for the server's `promisor-remote` capability.
+    pub promisor_reply: Option<Vec<u8>>,
 }
 
 fn feature_tokens(list: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -60,7 +68,20 @@ fn feature_value<'a>(list: &'a [u8], feature: &[u8]) -> Option<&'a [u8]> {
 
 impl Caps {
     pub fn from_v2_lines(lines: Vec<Vec<u8>>) -> Self {
-        Self { v1: Vec::new(), v2: lines }
+        Self { v1: Vec::new(), v2: lines, promisor_reply: None }
+    }
+
+    /// Accepts the server's advertised promisor remotes, if it advertised any.
+    pub fn accept_promisor_remote(
+        &mut self,
+        environment: &Environment,
+        repository: &Repository,
+    ) -> Result<()> {
+        if let Some(info) = self.v2_value(b"promisor-remote").map(<[u8]>::to_vec) {
+            self.promisor_reply =
+                crate::promisor::promisor_remote_reply(environment, repository, &info)?;
+        }
+        Ok(())
     }
 
     pub fn supports(&self, feature: &[u8]) -> bool {
@@ -105,6 +126,24 @@ impl Caps {
     }
 }
 
+/// Adds the client's trace2 session id to a v2 command's capabilities when configured and
+/// advertised by the server.
+pub(super) fn push_session_id(
+    request: &mut Vec<u8>,
+    environment: &Environment,
+    config: &Config,
+    caps: &Caps,
+) -> Result<()> {
+    if config.flag("transfer.advertisesid")?.unwrap_or(false) && caps.v2_supports(b"session-id") {
+        let mut copy = environment.clone();
+        let session = crate::trace2::session_id(&mut copy);
+        let mut line = b"session-id=".to_vec();
+        line.extend_from_slice(&session);
+        push_line(request, &line);
+    }
+    Ok(())
+}
+
 fn parse_hex_oid(hash: HashKind, text: &[u8]) -> Option<(Oid, &[u8])> {
     let hex_len = hash.hex_len();
     let (head, rest) = text.split_at_checked(hex_len)?;
@@ -142,6 +181,7 @@ pub fn discover_version<R: Read>(reader: &mut pktline::Reader<R>) -> Result<(Pro
         }
         ProtocolVersion::V0 => {}
     }
+    crate::trace2::data_integer("transfer", None, "negotiated-version", i64::from(version.number()));
     Ok((version, caps))
 }
 
@@ -213,7 +253,7 @@ pub fn get_remote_heads<R: Read>(
                         }
                         continue;
                     }
-                    refs.push(Ref { name: name.to_vec(), oid });
+                    refs.push(Ref { name: name.to_vec(), oid, exact_oid: false });
                     continue;
                 }
                 let shown = match line.iter().position(|&byte| byte == 0) {
@@ -238,21 +278,21 @@ fn write_flush_to<W: Write>(out: &mut W) -> Result<()> {
     pktline::write_flush(out).map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))
 }
 
-fn push_line(buffer: &mut Vec<u8>, line: &[u8]) {
+pub(super) fn push_line(buffer: &mut Vec<u8>, line: &[u8]) {
     let mut with_newline = line.to_vec();
     with_newline.push(b'\n');
     let _ = pktline::write(buffer, &with_newline);
 }
 
-fn push_flush(buffer: &mut Vec<u8>) {
+pub(super) fn push_flush(buffer: &mut Vec<u8>) {
     let _ = pktline::write_flush(buffer);
 }
 
-fn push_delim(buffer: &mut Vec<u8>) {
+pub(super) fn push_delim(buffer: &mut Vec<u8>) {
     let _ = pktline::write_delim(buffer);
 }
 
-fn send_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
+pub(super) fn send_request<W: Write>(out: &mut W, buffer: &[u8]) -> Result<()> {
     out.write_all(buffer).map_err(|error| Error::fatal(format!("unable to write to remote: {}", crate::error::errno_text(&error))))
 }
 
@@ -304,6 +344,11 @@ pub fn get_remote_refs_v2<R: Read + Write>(
     prepare_v2_hash(reader, caps)?;
     if let Some(kind) = caps.v2_value(b"object-format").and_then(HashKind::from_name) {
         push_line(&mut request, format!("object-format={}", kind.name()).as_bytes());
+    }
+    if let Some(reply) = &caps.promisor_reply {
+        let mut line = b"promisor-remote=".to_vec();
+        line.extend_from_slice(reply);
+        push_line(&mut request, &line);
     }
     push_delim(&mut request);
     push_line(&mut request, b"peel");
@@ -357,7 +402,7 @@ pub fn get_remote_refs_v2<R: Read + Write>(
                     );
                     continue;
                 }
-                refs.push(Ref { name: name.to_vec(), oid });
+                refs.push(Ref { name: name.to_vec(), oid, exact_oid: false });
                 for argument in &sections[2..] {
                     if let Some(target) = argument.strip_prefix(b"symref-target:")
                         && !refname::check_refname_format(target, RefNameOptions::default())
@@ -383,7 +428,7 @@ pub fn get_remote_refs_v2<R: Read + Write>(
                         }
                         let mut peeled_name = name.to_vec();
                         peeled_name.extend_from_slice(b"^{}");
-                        refs.push(Ref { name: peeled_name, oid: peeled_oid });
+                        refs.push(Ref { name: peeled_name, oid: peeled_oid, exact_oid: false });
                     }
                 }
             }
@@ -400,12 +445,20 @@ pub fn get_remote_refs_v2<R: Read + Write>(
     Ok(refs)
 }
 
+/// Upstream `die_in_commit_graph_only`.
+fn die_in_commit_graph_only(oid: &Oid) -> Error {
+    Error::fatal(format!(
+        "You are attempting to fetch {oid}, which is in the commit graph file but not in the object database.\nThis is probably due to repo corruption.\nIf you are attempting to repair this repo corruption by refetching the missing object, use 'git fetch --refetch' with the missing object."
+    ))
+}
+
 pub struct Client<'a> {
     pub args: &'a Args,
     pub environment: &'a Environment,
     pub config: &'a Config,
     pub repository: &'a Repository,
     pub directory: &'a Path,
+    pub url: &'a [u8],
     pub refs: &'a Refs,
     pub odb: &'a Odb,
     pub err: &'a mut dyn Write,
@@ -430,6 +483,9 @@ pub struct Client<'a> {
     no_progress: bool,
     include_tag: bool,
     recent_sequence: u64,
+    sideband_all: bool,
+    gitmodules_found: HashSet<Oid>,
+    commit_graph: OnceCell<Option<commit_graph::CommitGraph>>,
 }
 
 pub struct FetchResult {
@@ -479,6 +535,7 @@ impl<'a> Client<'a> {
         config: &'a Config,
         repository: &'a Repository,
         directory: &'a Path,
+        url: &'a [u8],
         refs: &'a Refs,
         odb: &'a Odb,
         err: &'a mut dyn Write,
@@ -493,6 +550,7 @@ impl<'a> Client<'a> {
             config,
             repository,
             directory,
+            url,
             refs,
             odb,
             err,
@@ -517,6 +575,9 @@ impl<'a> Client<'a> {
             no_progress: args.no_progress,
             include_tag: args.include_tag,
             recent_sequence: 0,
+            sideband_all: false,
+            gitmodules_found: HashSet::new(),
+            commit_graph: OnceCell::new(),
         })
     }
 
@@ -538,10 +599,55 @@ impl<'a> Client<'a> {
     }
 
     fn read_object(&self, oid: &Oid) -> Result<Option<crate::odb::Object>> {
-        self.odb.read(oid).map_err(Error::from)
+        self.odb.read_without_lazy_fetch(oid).map_err(Error::from)
+    }
+
+    fn commit_graph(&self) -> Option<&commit_graph::CommitGraph> {
+        self.commit_graph
+            .get_or_init(|| {
+                let (primary, _) = self.odb.directory();
+                let mut object_dirs = vec![primary.to_owned()];
+                object_dirs.extend(self.odb.alternates());
+                commit_graph::prepare_commit_graph(
+                    self.repository,
+                    self.environment,
+                    self.refs,
+                    self.odb.notices(),
+                    &object_dirs,
+                )
+                .ok()
+                .flatten()
+            })
+            .as_ref()
+    }
+
+    /// Upstream `lookup_commit_in_graph`: `oid` when the commit graph names it and paranoia
+    /// does not find its object missing.
+    fn lookup_commit_in_graph(&self, oid: &Oid) -> Result<Option<Oid>> {
+        let Some(graph) = self.commit_graph() else { return Ok(None) };
+        let Some(pos) = graph.find_position(oid) else { return Ok(None) };
+        if self.environment.flag(commit_graph::GIT_COMMIT_GRAPH_PARANOIA, false)?
+            && !self.odb.exists(oid).map_err(Error::from)?
+        {
+            return Ok(None);
+        }
+        match graph.fill_commit(*oid, pos) {
+            Ok(_) => Ok(Some(*oid)),
+            Err(commit_graph::FillFailure::ExtraEdgesOutOfBounds) => {
+                self.odb.notices().error("commit-graph extra-edges pointer out of bounds");
+                Ok(None)
+            }
+            Err(failure) => Err(failure.into_error()),
+        }
     }
 
     fn deref_commit(&mut self, oid: &Oid, mark_tags: bool) -> Result<Option<Oid>> {
+        if let Some(commit) = self.lookup_commit_in_graph(oid)? {
+            if mark_tags && !self.odb.exists(oid).map_err(Error::from)? {
+                return Err(die_in_commit_graph_only(oid));
+            }
+            return Ok(Some(commit));
+        }
         let mut current = *oid;
         let mut expected: Option<ObjectKind> = None;
         for _ in 0..100 {
@@ -561,7 +667,7 @@ impl<'a> Client<'a> {
                     current = tag.target;
                 }
                 ObjectKind::Commit => {
-                    if self.odb.commit(&current).map_err(Error::from)?.is_none() {
+                    if self.odb.commit_without_lazy_fetch(&current).map_err(Error::from)?.is_none() {
                         return Ok(None);
                     }
                     return Ok(Some(current));
@@ -575,7 +681,7 @@ impl<'a> Client<'a> {
     fn mark_complete(&mut self, oid: &Oid, mark_tags: bool, queue: &mut BinaryHeap<Recent>) -> Result<()> {
         let Some(commit) = self.deref_commit(oid, mark_tags)? else { return Ok(()) };
         if self.complete.insert(commit) {
-            let date = self.odb.commit(&commit).map_err(Error::from)?.map_or(0, |headers| headers.date);
+            let date = self.odb.commit_without_lazy_fetch(&commit).map_err(Error::from)?.map_or(0, |headers| headers.date);
             self.recent_sequence += 1;
             queue.push(Recent { date, sequence: self.recent_sequence, oid: commit });
         }
@@ -588,12 +694,12 @@ impl<'a> Client<'a> {
                 break;
             }
             let item = queue.pop().ok_or_else(|| Error::fatal("empty queue"))?;
-            let Some(headers) = self.odb.commit(&item.oid).map_err(Error::from)? else { continue };
+            let Some(headers) = self.odb.commit_without_lazy_fetch(&item.oid).map_err(Error::from)? else { continue };
             for parent in headers.parents {
                 if self.complete.contains(&parent) {
                     continue;
                 }
-                let Some(parent_headers) = self.odb.commit(&parent).map_err(Error::from)? else { continue };
+                let Some(parent_headers) = self.odb.commit_without_lazy_fetch(&parent).map_err(Error::from)? else { continue };
                 self.complete.insert(parent);
                 self.recent_sequence += 1;
                 queue.push(Recent { date: parent_headers.date, sequence: self.recent_sequence, oid: parent });
@@ -700,7 +806,7 @@ impl<'a> Client<'a> {
             }
             if !strict || tips.contains(&entry.oid) {
                 entry.status = MatchStatus::Matched;
-                newlist.push(Ref { name: entry.name.clone(), oid: entry.oid });
+                newlist.push(Ref { name: entry.name.clone(), oid: entry.oid, exact_oid: entry.exact_oid });
             } else {
                 entry.status = MatchStatus::UnadvertisedNotAllowed;
             }
@@ -752,6 +858,37 @@ impl PartialOrd for Recent {
 fn remove_duplicates_in_refs(sought: &mut Vec<Sought>) {
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     sought.retain(|entry| seen.insert(entry.name.clone()));
+}
+
+/// Upstream `write_promisor_file`: one `<oid> <name>` line per sought ref, written beside the
+/// pack whose lock file is `lockfile`.
+fn write_promisor_file(lockfile: &[u8], sought: &[Sought]) -> Result<()> {
+    let Some(base) = lockfile.strip_suffix(b".keep") else {
+        return Err(Error::fatal(format!(
+            "name of pack lockfile should end with .keep (was '{}')",
+            String::from_utf8_lossy(lockfile)
+        )));
+    };
+    let mut name = base.to_vec();
+    name.extend_from_slice(b".promisor");
+    let path = PathBuf::from(OsString::from_vec(name));
+    let mut contents = Vec::new();
+    for entry in sought {
+        contents.extend_from_slice(entry.oid.to_string().as_bytes());
+        contents.push(b' ');
+        contents.extend_from_slice(&entry.name);
+        contents.push(b'\n');
+    }
+    let mut lock = crate::lockfile::Lock::acquire(&path, crate::lockfile::LockOptions::default())?;
+    lock.write_all(&contents)
+        .and_then(|()| lock.commit())
+        .map_err(|error| {
+            Error::fatal(format!(
+                "could not write '{}' promisor file: {}",
+                path.display(),
+                crate::error::errno_text(&error)
+            ))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1015,7 +1152,8 @@ impl Client<'_> {
                 write_flush_to(reader.input_mut())?;
             }
             self.setup_shallow_before_pack()?;
-            self_contained = self.get_pack(reader, lockfiles)?;
+            self_contained = self.get_pack(reader, lockfiles, false)?.0;
+            self.write_promisor_note(sought, lockfiles)?;
         }
         Ok((remote_refs, self_contained))
     }
@@ -1112,53 +1250,56 @@ impl Client<'_> {
                 continue;
             }
             if fetching == 0 {
-                let mut caps = String::new();
+                let mut caps: Vec<u8> = Vec::new();
                 if self.multi_ack == 2 {
-                    caps.push_str(" multi_ack_detailed");
+                    caps.extend_from_slice(b" multi_ack_detailed");
                 }
                 if self.multi_ack == 1 {
-                    caps.push_str(" multi_ack");
+                    caps.extend_from_slice(b" multi_ack");
                 }
                 if self.no_done {
-                    caps.push_str(" no-done");
+                    caps.extend_from_slice(b" no-done");
                 }
                 if self.use_sideband == 2 {
-                    caps.push_str(" side-band-64k");
+                    caps.extend_from_slice(b" side-band-64k");
                 } else if self.use_sideband == 1 {
-                    caps.push_str(" side-band");
+                    caps.extend_from_slice(b" side-band");
                 }
                 if self.args.deepen_relative {
-                    caps.push_str(" deepen-relative");
+                    caps.extend_from_slice(b" deepen-relative");
                 }
                 if self.use_thin_pack {
-                    caps.push_str(" thin-pack");
+                    caps.extend_from_slice(b" thin-pack");
                 }
                 if self.no_progress {
-                    caps.push_str(" no-progress");
+                    caps.extend_from_slice(b" no-progress");
                 }
                 if self.include_tag {
-                    caps.push_str(" include-tag");
+                    caps.extend_from_slice(b" include-tag");
                 }
                 if self.prefer_ofs_delta {
-                    caps.push_str(" ofs-delta");
+                    caps.extend_from_slice(b" ofs-delta");
                 }
                 if self.deepen_since_ok {
-                    caps.push_str(" deepen-since");
+                    caps.extend_from_slice(b" deepen-since");
                 }
                 if self.deepen_not_ok {
-                    caps.push_str(" deepen-not");
+                    caps.extend_from_slice(b" deepen-not");
                 }
                 if self.agent_supported {
-                    caps.push_str(&format!(" agent=git/{}", crate::COMPATIBLE_WITH));
+                    caps.extend_from_slice(format!(" agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
                 }
                 if advertise_sid && self.caps.supports(b"session-id") {
-                    caps.push_str(" session-id=00000000000000000000000000000000");
+                    let mut copy = self.environment.clone();
+                    let session = crate::trace2::session_id(&mut copy);
+                    caps.extend_from_slice(b" session-id=");
+                    caps.extend_from_slice(&session);
                 }
                 if self.args.filter != Filter::None {
-                    caps.push_str(" filter");
+                    caps.extend_from_slice(b" filter");
                 }
                 let mut line = format!("want {}", reference.oid).into_bytes();
-                line.extend_from_slice(caps.as_bytes());
+                line.extend_from_slice(&caps);
                 push_line(&mut request, &line);
             } else {
                 push_line(&mut request, format!("want {}", reference.oid).as_bytes());
@@ -1314,7 +1455,7 @@ impl Client<'_> {
                             break 'negotiation;
                         }
                         Ack::Continue | Ack::Common | Ack::Ready => {
-                            if self.odb.commit(&ack_oid).map_err(Error::from)?.is_none() {
+                            if self.odb.commit_without_lazy_fetch(&ack_oid).map_err(Error::from)?.is_none() {
                                 return Err(Error::fatal(format!("invalid commit {ack_oid}")));
                             }
                             let was_common = negotiator.ack(ack_oid)?;
@@ -1399,7 +1540,7 @@ impl Client<'_> {
             return Err(Error::fatal("source repository is shallow, reject to clone."));
         }
         let extra = info.shallow.clone();
-        self.temporary_shallow = TemporaryShallow::write(self.repository, &self.shallow, &extra)?;
+        self.temporary_shallow = TemporaryShallow::write(self.repository, self.shallow.roots(), &extra)?;
         Ok(())
     }
 
@@ -1481,11 +1622,22 @@ impl Client<'_> {
         Ok(())
     }
 
+    /// Upstream `create_promisor_file`: once the pack of a promisor remote is in place,
+    /// the note beside it names the refs that were sought instead of staying empty.
+    fn write_promisor_note(&self, sought: &[Sought], lockfiles: &[Vec<u8>]) -> Result<()> {
+        if !self.args.from_promisor {
+            return Ok(());
+        }
+        let Some(lockfile) = lockfiles.first() else { return Ok(()) };
+        write_promisor_file(lockfile, sought)
+    }
+
     fn get_pack<R: Read + Write>(
         &mut self,
         reader: &mut pktline::Reader<R>,
         lockfiles: &mut Vec<Vec<u8>>,
-    ) -> Result<bool> {
+        uri_mode: bool,
+    ) -> Result<(bool, Vec<Oid>)> {
         let shallow_path = self
             .temporary_shallow
             .as_ref()
@@ -1505,9 +1657,10 @@ impl Client<'_> {
             directory,
             args,
             odb,
+            url: self.url,
             err: &mut *self.err,
         };
-        receive::receive_pack(&mut intake, reader, use_sideband, shallow_path.as_deref(), lockfiles)
+        receive::receive_pack(&mut intake, reader, use_sideband, shallow_path.as_deref(), lockfiles, uri_mode)
     }
 
     fn do_fetch_pack_v2<R: Transport>(
@@ -1517,11 +1670,17 @@ impl Client<'_> {
         sought: &mut [Sought],
         lockfiles: &mut Vec<Vec<u8>>,
     ) -> Result<(Vec<Ref>, bool)> {
-        if self.caps.supports_feature(b"fetch", b"sideband-all")
-            && self.environment.flag("GIT_TEST_SIDEBAND_ALL", true)?
-        {
-            return Err(Error::unsupported("sideband-all"));
+        self.sideband_all = self.caps.supports_feature(b"fetch", b"sideband-all")
+            && self.environment.flag("GIT_TEST_SIDEBAND_ALL", true)?;
+        if self.sideband_all {
+            let display = crate::pktline::sideband::SidebandDisplay::new(
+                self.config,
+                self.environment,
+                Some(self.url),
+            )?;
+            reader.enter_sideband(display);
         }
+        let mut packfile_uris: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         self.allow_unadvertised |= ALLOW_REACHABLE_SHA1;
         self.use_sideband = 2;
         if self.args.depth > 0 || self.args.deepen_since.is_some() || !self.args.deepen_not.is_empty() {
@@ -1648,11 +1807,18 @@ impl Client<'_> {
                             receive_wanted_refs(reader, sought, self.hash)?;
                         }
                         if process_section_header(reader, b"packfile-uris", true)? {
-                            return Err(Error::unsupported("packfile-uris"));
+                            reader.redact_uri_path = self.environment.flag("GIT_TRACE_REDACT", true)?;
+                            receive_packfile_uris(reader, self.hash, &mut packfile_uris)?;
+                            reader.redact_uri_path = false;
                         }
                         process_section_header(reader, b"packfile", false)?;
                         reader.input_mut().half_close();
-                        let self_contained = self.get_pack(reader, lockfiles)?;
+                        let (self_contained, missing) =
+                            self.get_pack(reader, lockfiles, !packfile_uris.is_empty())?;
+                        for oid in missing {
+                            self.gitmodules_found.insert(oid);
+                        }
+                        self.write_promisor_note(sought, lockfiles)?;
                         self.check_stateless_delimiter(reader)?;
                         Ok(self_contained)
                     })()?;
@@ -1660,6 +1826,34 @@ impl Client<'_> {
                 }
                 _ => break,
             }
+        }
+        if !packfile_uris.is_empty() {
+            let trace_repo = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
+            let region = crate::trace2::Region::new("fetch-pack", "packfile-uris", trace_repo);
+            crate::trace2::region_enter(&region);
+            if let Some(id) = trace_repo {
+                crate::trace2::data_integer(
+                    "fetch-pack",
+                    Some(id),
+                    "packfile-uris/count",
+                    packfile_uris.len() as i64,
+                );
+            }
+            for (expected, uri) in &packfile_uris {
+                self.download_pack_uri(expected, uri)?;
+            }
+            crate::trace2::region_leave(&region);
+        }
+        if !self.gitmodules_found.is_empty() {
+            let oids: Vec<Oid> = self.gitmodules_found.iter().copied().collect();
+            receive::finish_missing_modules(
+                self.environment,
+                self.config,
+                self.odb,
+                self.hash,
+                &oids,
+                self.err,
+            )?;
         }
         Ok((remote_refs, self_contained))
     }
@@ -1671,6 +1865,7 @@ impl Client<'_> {
         if self.caps.v2_supports(b"agent") {
             push_line(request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
         }
+        push_session_id(request, self.environment, self.config, &self.caps)?;
         if let Some(name) = self.caps.v2_value(b"object-format").map(<[u8]>::to_vec) {
             if HashKind::from_name(&name) != Some(self.client_hash) {
                 return Err(Error::fatal(message([
@@ -1687,6 +1882,11 @@ impl Client<'_> {
                 &self.client_hash.name() as _,
                 &"'" as _,
             ])));
+        }
+        if let Some(reply) = &self.caps.promisor_reply {
+            let mut line = b"promisor-remote=".to_vec();
+            line.extend_from_slice(reply);
+            push_line(request, &line);
         }
         push_delim(request);
         Ok(())
@@ -1722,7 +1922,7 @@ impl Client<'_> {
             if !self.args.refetch && self.complete.contains(&reference.oid) {
                 continue;
             }
-            if use_ref_in_want {
+            if use_ref_in_want && !reference.exact_oid {
                 let mut line = b"want-ref ".to_vec();
                 line.extend_from_slice(&reference.name);
                 push_line(request, &line);
@@ -1784,6 +1984,9 @@ impl Client<'_> {
         if self.prefer_ofs_delta {
             push_line(&mut request, b"ofs-delta");
         }
+        if self.sideband_all {
+            push_line(&mut request, b"sideband-all");
+        }
         let shallows = if self.caps.supports_feature(b"fetch", b"shallow") {
             let count = self.shallow.oids().count();
             self.add_shallow_requests(&mut request)?;
@@ -1795,6 +1998,26 @@ impl Client<'_> {
         };
         let supports = self.caps.supports_feature(b"fetch", b"filter");
         self.send_filter(&mut request, supports)?;
+        if self.caps.supports_feature(b"fetch", b"packfile-uris")
+            && let Some(value) = self.config.string("fetch.uriprotocols")?
+        {
+            let mut selected: Vec<&[u8]> = Vec::new();
+            for protocol in value.split(|&byte| byte == b',') {
+                if protocol == b"http" || protocol == b"https" {
+                    selected.push(protocol);
+                }
+            }
+            if !selected.is_empty() {
+                let mut line = b"packfile-uris ".to_vec();
+                for (index, protocol) in selected.iter().enumerate() {
+                    if index > 0 {
+                        line.push(b',');
+                    }
+                    line.extend_from_slice(protocol);
+                }
+                push_line(&mut request, &line);
+            }
+        }
         let (wants, want_refs) = self.add_wants(refs, &mut request);
         let mut sent_haves: HashSet<Oid> = common.iter().copied().collect();
         for oid in common {
@@ -1903,48 +2126,147 @@ impl Client<'_> {
         Ok(())
     }
 
+    fn download_pack_uri(&mut self, expected_hex: &[u8], uri: &[u8]) -> Result<()> {
+        let Some(scheme) = crate::transport::http_scheme(uri) else {
+            return Err(Error::fatal(message([
+                &"unable to get pack file '" as _,
+                &uri as _,
+                &"'" as _,
+            ])));
+        };
+        crate::connect::check_transport_allowed(self.environment, self.config, scheme)?;
+        let parsed = crate::http::parse_url(uri)?;
+        let repo_id = crate::trace2::enabled().then(|| crate::trace2::RepositoryId::of(self.repository));
+        let mut http = crate::http::Client::new(self.environment, self.config, parsed, repo_id)?;
+        let mut headers = http.settings.extra_headers.clone();
+        if let Some(language) = http.accept_language.clone() {
+            headers.push(language);
+        }
+        headers.push(b"Pragma: no-cache".to_vec());
+        let parsed = crate::http::parse_url(uri)?;
+        let request = crate::http::Request {
+            method: crate::http::Method::Get,
+            url: parsed,
+            headers,
+            body: b"",
+            initial: true,
+            update_base: false,
+            all_capabilities: false,
+            probe: false,
+            service: None,
+            verbosity: 0,
+        };
+        let prefix = [self.repository.common_dir.join(".fetch-pack-tmp-").as_os_str().as_bytes(), b""].concat();
+        let (temp_name, mut file) = crate::tempfile::create(&prefix)
+            .map_err(|error| Error::fatal(format!("unable to create temporary file: {}", crate::error::errno_text(&error))))?;
+        let temp_path = PathBuf::from(std::ffi::OsStr::from_bytes(&temp_name));
+        let downloaded = (|| -> Result<()> {
+            let mut written = 0usize;
+            {
+                let mut sink = |chunk: &[u8]| -> Result<()> {
+                    written += chunk.len();
+                    file.write_all(chunk)
+                        .map_err(|error| Error::fatal(format!("write error: {}", crate::error::errno_text(&error))))
+                };
+                let response = http.execute(&request, &mut sink)?;
+                if !(200..300).contains(&response.status) {
+                    return Err(Error::fatal(format!(
+                        "unable to get pack file '{}': HTTP {}",
+                        String::from_utf8_lossy(uri),
+                        response.status
+                    )));
+                }
+                if written == 0 && !response.body.is_empty() {
+                    file.write_all(&response.body).map_err(|error| {
+                        Error::fatal(format!("write error: {}", crate::error::errno_text(&error)))
+                    })?;
+                }
+            }
+            drop(file);
+            let input_file = File::open(&temp_path)
+                .map_err(|error| Error::io("cannot open", &temp_path, &error))?;
+            let (hash_hex, missing) = receive::index_downloaded_pack(
+                self.environment,
+                self.config,
+                self.repository,
+                self.directory,
+                self.odb,
+                self.err,
+                self.hash,
+                input_file,
+                self.args.lock_pack,
+            )?;
+            if hash_hex.as_slice() != expected_hex {
+                return Err(Error::fatal(message([
+                    &"fetch-pack: pack downloaded from " as _,
+                    &uri as _,
+                    &" does not match expected hash " as _,
+                    &expected_hex as _,
+                ])));
+            }
+            for oid in missing {
+                self.gitmodules_found.insert(oid);
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&temp_path);
+        downloaded
+    }
+
     fn check_connected(&self, fetched: &[Ref]) -> Result<bool> {
-        crate::fetch::connectivity::trace_rev_list(
+        let roots: Vec<Oid> = fetched.iter().map(|reference| reference.oid).collect();
+        let has_promisor = self.odb.has_promisor_remote();
+        if has_promisor
+            && crate::fetch::connectivity::all_in_promisor_packs(self.odb, &roots)?
+        {
+            return Ok(true);
+        }
+        let child = crate::fetch::connectivity::trace_check(
             self.repository,
             &crate::fetch::connectivity::Options {
                 is_deepening_fetch: true,
                 shallow_file: self.shallow.alternate_path().map(<std::path::Path>::to_path_buf),
                 ..crate::fetch::connectivity::Options::default()
             },
+            has_promisor,
         );
-        let mut stack: Vec<Oid> = fetched.iter().map(|reference| reference.oid).collect();
-        let mut seen = HashSet::new();
-        while let Some(oid) = stack.pop() {
-            if !seen.insert(oid) {
-                continue;
-            }
-            let Some(object) = self.odb.read(&oid).map_err(Error::from)? else { return Ok(false) };
-            match object.kind {
-                ObjectKind::Commit => {
-                    let Ok(headers) = crate::commit_object::Headers::parse(&oid, &object.data) else {
-                        return Ok(false);
-                    };
-                    stack.push(headers.tree);
-                    if !self.shallow.contains(&oid) {
-                        stack.extend(headers.parents);
-                    }
+        let outcome = (|| -> Result<bool> {
+            let mut stack: Vec<Oid> = roots;
+            let mut seen = HashSet::new();
+            while let Some(oid) = stack.pop() {
+                if !seen.insert(oid) {
+                    continue;
                 }
-                ObjectKind::Tree => {
-                    for entry in tree::entries(&object.data, self.client_hash) {
-                        let Ok(entry) = entry else { return Ok(false) };
-                        if entry.mode != tree::Mode::GITLINK {
-                            stack.push(entry.oid);
+                let Some(object) = self.odb.read(&oid).map_err(Error::from)? else { return Ok(false) };
+                match object.kind {
+                    ObjectKind::Commit => {
+                        let Ok(headers) = crate::commit_object::Headers::parse(&oid, &object.data) else {
+                            return Ok(false);
+                        };
+                        stack.push(headers.tree);
+                        if !self.shallow.contains(&oid) {
+                            stack.extend(headers.parents);
                         }
                     }
+                    ObjectKind::Tree => {
+                        for entry in tree::entries(&object.data, self.client_hash) {
+                            let Ok(entry) = entry else { return Ok(false) };
+                            if entry.mode != tree::Mode::GITLINK {
+                                stack.push(entry.oid);
+                            }
+                        }
+                    }
+                    ObjectKind::Tag => {
+                        let Ok(Some(tag)) = Tag::parse(&oid, &object.data) else { return Ok(false) };
+                        stack.push(tag.target);
+                    }
+                    ObjectKind::Blob => {}
                 }
-                ObjectKind::Tag => {
-                    let Ok(Some(tag)) = Tag::parse(&oid, &object.data) else { return Ok(false) };
-                    stack.push(tag.target);
-                }
-                ObjectKind::Blob => {}
             }
-        }
-        Ok(true)
+            Ok(true)
+        })();
+        child.exit(None, if matches!(outcome, Ok(true)) { 0 } else { 128 });
+        outcome
     }
 }
 
@@ -1992,7 +2314,6 @@ pub(super) fn negotiate_only<R: Transport>(
             restrict_commits.push(commit);
         }
     }
-    let _ = environment;
     let _ = repository;
     let _ = directory;
     let _ = refs;
@@ -2004,6 +2325,7 @@ pub(super) fn negotiate_only<R: Transport>(
         if caps.v2_supports(b"agent") {
             push_line(&mut request, format!("agent=git/{}", crate::COMPATIBLE_WITH).as_bytes());
         }
+        push_session_id(&mut request, environment, config, caps)?;
         if let Some(name) = caps.v2_value(b"object-format") {
             push_line(&mut request, format!("object-format={}", String::from_utf8_lossy(name)).as_bytes());
         }
@@ -2170,6 +2492,33 @@ fn process_ack<R: Read>(
             _ => return Err(Error::fatal("error processing acks")),
         }
     }
+}
+
+fn receive_packfile_uris<R: Read>(
+    reader: &mut pktline::Reader<R>,
+    hash: HashKind,
+    uris: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<()> {
+    process_section_header(reader, b"packfile-uris", false)?;
+    let status = loop {
+        match reader.read()? {
+            ReadStatus::Normal(line) => {
+                let hex_len = hash.hex_len();
+                if line.len() < hex_len || line.get(hex_len) != Some(&b' ') {
+                    return Err(Error::fatal(message([
+                        &"expected '<hash> <uri>', got: " as _,
+                        &line as _,
+                    ])));
+                }
+                uris.push((line[..hex_len].to_vec(), line[hex_len + 1..].to_vec()));
+            }
+            other => break other,
+        }
+    };
+    if !matches!(status, ReadStatus::Delim) {
+        return Err(Error::fatal("expected DELIM"));
+    }
+    Ok(())
 }
 
 fn receive_wanted_refs<R: Read>(

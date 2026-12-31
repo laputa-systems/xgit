@@ -3,6 +3,7 @@
 //! of upstream `builtin/receive-pack.c`.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
 use crate::config::Config;
@@ -41,7 +42,28 @@ fn generate(
                 put(&mut buffer, &wire::concat(&[b"ok ", &command.ref_name, b"\n"]))?;
             }
         }
-        let _ = version;
+        if version != ReportVersion::V2 || command.error_string.is_some() {
+            continue;
+        }
+        for (index, report) in command.report.iter().enumerate() {
+            if index > 0 {
+                put(&mut buffer, &wire::concat(&[b"ok ", &command.ref_name, b"\n"]))?;
+            }
+            if let Some(name) = &report.ref_name {
+                put(&mut buffer, &wire::concat(&[b"option refname ", name, b"\n"]))?;
+            }
+            if let Some(oid) = &report.old_oid {
+                let line = format!("option old-oid {oid}\n");
+                put(&mut buffer, line.as_bytes())?;
+            }
+            if let Some(oid) = &report.new_oid {
+                let line = format!("option new-oid {oid}\n");
+                put(&mut buffer, line.as_bytes())?;
+            }
+            if report.forced_update {
+                put(&mut buffer, b"option forced-update\n")?;
+            }
+        }
     }
     pktline::write_flush(&mut buffer).map_err(wire::write_failure)?;
     Ok(buffer)
@@ -53,7 +75,7 @@ fn receive_report_hook(
     directory: &Path,
     environment: &Environment,
     report: &mut Vec<u8>,
-    err: &mut dyn std::io::Write,
+    diag: &mut Diagnostics<'_>,
 ) -> Result<bool> {
     let notices = Notices::default();
     let place = Place { repository: Some(repository), directory, prefix: OsString::new() };
@@ -67,28 +89,118 @@ fn receive_report_hook(
             Source::Configured(_) => None,
         });
     let Some(program) = program else {
-        let _ = notices.write_to(err);
+        let _ = notices.write_to(&mut *diag.err);
         return Ok(false);
     };
     let arguments = vec![program.into_os_string()];
+    let use_sideband = diag.use_sideband;
     let mut process = ChildProcess::new(environment, arguments);
     process.base = Some(directory);
     process.stdin = Stream::Pipe;
     process.stdout = Stream::Pipe;
+    process.stderr = if use_sideband { Stream::Pipe } else { Stream::Inherit };
     process.class = Some("hook");
     process.hook = Some("receive-report");
     let mut running = match process.start(&notices) {
         Ok(running) => running,
         Err(_) => {
-            let _ = notices.write_to(err);
+            let _ = notices.write_to(&mut *diag.err);
             return Ok(true);
         }
     };
-    let exchange = running.exchange(report);
+    let mut stdin = running.stdin.take().ok_or_else(|| crate::Error::fatal("receive-report hook has no input pipe"))?;
+    let mut stdout = running.stdout.take().ok_or_else(|| crate::Error::fatal("receive-report hook has no output pipe"))?;
+    let mut stderr = if use_sideband { running.stderr.take() } else { None };
+    let input = report.clone();
+    let feeder = match std::thread::Builder::new()
+        .name("receive-report-input".into())
+        .spawn(move || {
+            let written = stdin.write_all(&input).and_then(|()| stdin.flush());
+            match written {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                other => other,
+            }
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            running.terminate();
+            let _ = running.finish();
+            let reason = crate::error::errno_text(&error);
+            return Err(crate::Error::fatal(format!(
+                "cannot start a thread to write hook input: {reason}"
+            )));
+        }
+    };
+    let consumer = match std::thread::Builder::new()
+        .name("receive-report-output".into())
+        .spawn(move || -> io::Result<Vec<u8>> {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output)?;
+            Ok(output)
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            running.terminate();
+            let _ = running.finish();
+            let _ = feeder.join();
+            let reason = crate::error::errno_text(&error);
+            return Err(crate::Error::fatal(format!(
+                "cannot start a thread to read hook output: {reason}"
+            )));
+        }
+    };
+    let mut sideband_error = None;
+    if let Some(stream) = stderr.as_mut() {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let written = wire::sideband(&mut *diag.out, 2, &buffer[..count])
+                        .and_then(|()| diag.out.flush().map_err(wire::write_failure));
+                    if let Err(error) = written {
+                        sideband_error = Some(error);
+                        running.terminate();
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    sideband_error = Some(crate::Error::fatal(format!(
+                        "cannot read hook output: {}",
+                        crate::error::errno_text(&error)
+                    )));
+                    running.terminate();
+                    break;
+                }
+            }
+        }
+    }
     let status = running.finish();
-    let _ = notices.write_to(err);
+    let output = match consumer.join() {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(crate::Error::fatal(format!(
+            "cannot read hook output: {}",
+            crate::error::errno_text(&error)
+        ))),
+        Err(_) => Err(crate::Error::fatal("the receive-report hook output reader failed")),
+    };
+    let fed = match feeder.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(crate::Error::fatal(format!(
+            "cannot write hook input: {}",
+            crate::error::errno_text(&error)
+        ))),
+        Err(_) => Err(crate::Error::fatal("the receive-report hook input writer failed")),
+    };
+    let _ = notices.write_to(&mut *diag.err);
+    if let Some(error) = sideband_error {
+        return Err(error);
+    }
+    let output = output?;
+    fed?;
     if status == 0 {
-        *report = exchange.output;
+        *report = output;
         Ok(false)
     } else {
         Ok(true)
@@ -106,7 +218,7 @@ pub(super) fn report(
     diag: &mut Diagnostics<'_>,
 ) -> Result<()> {
     let mut buffer = generate(commands, unpack_status, version)?;
-    if receive_report_hook(repository, config, directory, environment, &mut buffer, &mut *diag.err)? {
+    if receive_report_hook(repository, config, directory, environment, &mut buffer, diag)? {
         for command in commands.iter_mut() {
             command.error_string = Some(b"receive-report hook failed".to_vec());
         }

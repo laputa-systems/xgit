@@ -5,8 +5,11 @@ mod advertise;
 mod config;
 mod execute;
 mod namespace;
+mod proc_receive;
+mod push_cert;
 mod report;
 mod run_hooks;
+mod shallow;
 mod update_worktree;
 mod updates;
 mod wire;
@@ -17,6 +20,7 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::connect::ProtocolVersion;
+use crate::date;
 use crate::environment::Environment;
 use crate::fsck_object;
 use crate::index_pack;
@@ -51,13 +55,32 @@ enum ReportVersion {
     V2,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProcReceiveState {
+    #[default]
+    Unmatched,
+    Scheduled,
+    Returned,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PushReport {
+    ref_name: Option<Vec<u8>>,
+    old_oid: Option<Oid>,
+    new_oid: Option<Oid>,
+    forced_update: bool,
+}
+
 struct Command {
+    index: usize,
     old_oid: Oid,
     new_oid: Oid,
     ref_name: Vec<u8>,
     error_string: Option<Vec<u8>>,
     skip_update: bool,
     did_not_exist: bool,
+    proc_receive: ProcReceiveState,
+    report: Vec<PushReport>,
 }
 
 struct Client {
@@ -151,6 +174,7 @@ fn unpack_pack(
     quiet: bool,
     use_sideband: bool,
     reject_thin: bool,
+    shallow_file: Option<&Path>,
     diag: &mut Diagnostics<'_>,
 ) -> Result<Option<Vec<u8>>> {
     let hash = repository.format.hash;
@@ -183,9 +207,13 @@ fn unpack_pack(
         None
     };
     let mut sink = wire::Sink { out: &mut *diag.out, err: &mut *diag.err, use_sideband };
+    let mut shallow_environment = environment.clone();
+    if let Some(path) = shallow_file {
+        shallow_environment.set("GIT_SHALLOW_FILE", path.as_os_str());
+    }
     if use_unpack {
         let options = pack::unpack::UnpackOptions {
-            grafts: Grafts::new(repository, environment, directory),
+            grafts: Grafts::new(repository, &shallow_environment, directory),
             hash,
             dry_run: false,
             recover: false,
@@ -247,11 +275,15 @@ fn unpack_pack(
             },
         };
         let index_settings = index_pack::Settings::from_config(&repository.config)?;
+        let mut index_environment = quarantine.environment().clone();
+        if let Some(path) = shallow_file {
+            index_environment.set("GIT_SHALLOW_FILE", path.as_os_str());
+        }
         match index_pack::run(
             &options,
             &index_settings,
             Some(repository),
-            quarantine.environment(),
+            &index_environment,
             directory,
             &mut output,
             &mut sink,
@@ -262,6 +294,7 @@ fn unpack_pack(
                     && first[5..].iter().all(u8::is_ascii_hexdigit)
                     && !first[5..].is_empty();
                 if valid {
+                    quarantine.note_pack(&first[5..]);
                     Ok(None)
                 } else {
                     Ok(Some(b"index-pack failed to report pack name".to_vec()))
@@ -299,6 +332,12 @@ pub fn run(
     }
     let refs = Refs::open(repository)?;
     let odb = Odb::open(repository, environment, directory, &refs)?;
+    let hash = repository.format.hash;
+    let service_dir = directory.as_os_str().as_bytes().to_vec();
+    let issued_nonce = match &settings.cert_nonce_seed {
+        Some(seed) => Some(push_cert::prepare_nonce(hash, &service_dir, date::current_time(), seed)?),
+        None => None,
+    };
     let session_id = if settings.advertise_sid {
         let mut copy = environment.clone();
         Some(trace2::session_id(&mut copy))
@@ -313,9 +352,10 @@ pub fn run(
             &repository.config,
             environment,
             directory,
-            repository.format.hash,
+            hash,
             &settings,
             &namespace,
+            issued_nonce.as_deref(),
             session_id.as_deref(),
             out,
             err,
@@ -329,21 +369,39 @@ pub fn run(
     if options.quiet {
         client.quiet = true;
     }
-    let hash = repository.format.hash;
-    let (mut commands, shallow) = wire::read_head_info(&mut input, hash, &settings, &mut client)?;
+    let (mut commands, shallow, pushed_cert) =
+        wire::read_head_info(&mut input, hash, &settings, &mut client)?;
     if commands.is_empty() {
         return Ok(());
-    }
-    if !shallow.is_empty() {
-        return Err(Error::unsupported("shallow push in receive-pack"));
     }
     let push_options = if client.use_push_options {
         wire::read_push_options(&mut input)?
     } else {
         Vec::new()
     };
+    let mut certificate = if pushed_cert.is_empty() {
+        None
+    } else {
+        Some(push_cert::Certificate::new(
+            pushed_cert,
+            settings.cert_nonce_seed.clone(),
+            issued_nonce,
+            hash,
+            service_dir,
+            options.stateless_rpc,
+            settings.cert_nonce_slop_limit,
+        ))
+    };
+    if let Some(certificate) = certificate.as_mut() {
+        push_cert::check_push_options(certificate, &push_options, &mut commands);
+    }
     let mut diag = Diagnostics { out, err, use_sideband: client.use_sideband };
     let delete_only = commands.iter().all(|command| command.new_oid.is_null());
+    let mut shallow_state =
+        shallow::ShallowState::prepare(repository, environment, directory, hash, &odb, &shallow, &settings)?;
+    if !delete_only && shallow_state.has_client_shallows() {
+        shallow_state.setup_temporary(repository)?;
+    }
     let mut unpack_status: Option<Vec<u8>> = None;
     let mut quarantine: Option<Quarantine<'_>> = None;
     if !delete_only {
@@ -360,6 +418,7 @@ pub fn run(
                     client.quiet,
                     client.use_sideband,
                     options.reject_thin,
+                    shallow_state.temporary_path(),
                     &mut diag,
                 )?;
                 unpack_status = status;
@@ -371,11 +430,13 @@ pub fn run(
             }
             Err(error) => return Err(error),
         }
+        shallow_state.update_after_unpack(repository, environment, &refs, &odb, &mut commands)?;
     }
     let unpacker_error = unpack_status.is_some();
+    let effective_environment = shallow_state.effective_environment(environment);
     execute::execute_commands(
         repository,
-        environment,
+        &effective_environment,
         directory,
         &repository.config,
         &settings,
@@ -387,9 +448,14 @@ pub fn run(
         &push_options,
         options.skip_connectivity_check,
         unpacker_error,
+        &mut shallow_state,
         quarantine.as_mut(),
+        certificate.as_mut(),
         &mut diag,
     )?;
+    if let Some(quarantine) = quarantine.as_ref() {
+        quarantine.finalize();
+    }
     if client.version != ReportVersion::Unknown {
         report::report(
             repository,
@@ -404,12 +470,18 @@ pub fn run(
     }
     execute::post_hooks(
         repository,
-        environment,
+        &effective_environment,
         directory,
         &repository.config,
+        &odb,
         &commands,
         &push_options,
+        certificate.as_mut(),
+        &mut diag,
     )?;
+    if settings.auto_gc {
+        let _ = crate::maintenance::run_auto_maintenance(repository, environment, directory, true, true)?;
+    }
     if client.use_sideband {
         wire::flush(&mut *diag.out)?;
         diag.out.flush().map_err(wire::write_failure)?;

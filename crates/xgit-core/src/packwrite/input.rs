@@ -40,19 +40,17 @@ pub(super) fn read_line(input: &mut dyn BufRead) -> Result<Option<Vec<u8>>> {
 
 impl PackWrite<'_> {
     pub(super) fn read_object_list(&mut self) -> Result<()> {
-        let stdin = std::io::stdin();
-        let mut input = stdin.lock();
-        while let Some(line) = read_line(&mut input)? {
+        while let Some(line) = read_line(&mut *self.input)? {
             if line.starts_with(b"-") {
                 let Some(oid) = parse_oid(&line[1..], self.hash) else {
-                    let text = format!("expected edge object ID, got garbage:\n {}", String::from_utf8_lossy(&line));
+                    let text = format!("expected edge object ID, got garbage:\n {}\n", String::from_utf8_lossy(&line));
                     return Err(Error::fatal(text));
                 };
                 self.add_preferred_base(&oid);
                 continue;
             }
             let Some(oid) = parse_oid(&line, self.hash) else {
-                let text = format!("expected object ID, got garbage:\n {}", String::from_utf8_lossy(&line));
+                let text = format!("expected object ID, got garbage:\n {}\n", String::from_utf8_lossy(&line));
                 return Err(Error::fatal(text));
             };
             let path = if line.len() > self.hash.hex_len() && line[self.hash.hex_len()] == b' ' {
@@ -73,10 +71,8 @@ impl PackWrite<'_> {
         let missing = self.options.missing;
         let exclude_promisor = self.options.exclude_promisor_objects;
         let best_effort = self.options.exclude_promisor_best_effort;
-        let stdin = std::io::stdin();
-        let mut input = stdin.lock();
         let mut lines: Vec<Vec<u8>> = Vec::new();
-        while let Some(line) = read_line(&mut input)? {
+        while let Some(line) = read_line(&mut *self.input)? {
             if line.is_empty() {
                 break;
             }
@@ -122,6 +118,7 @@ impl PackWrite<'_> {
             options.tag_objects = true;
             options.edge_hint = thin;
             options.edge_hint_aggressive = thin && shallow;
+            options.topo_order = self.options.delta_islands;
             options.filter = self.options.filter.clone();
             options.filter_given = self.options.filter.is_some();
             options.unpacked = self.options.rev_list_unpacked;
@@ -138,20 +135,6 @@ impl PackWrite<'_> {
         }
         if self.options.rev_list_index {
             revision.add_indexed_objects(0)?;
-        }
-        if exclude_promisor {
-            let promises: Vec<Vec<crate::oid::Oid>> = self
-                .packs
-                .list
-                .iter()
-                .filter(|pack| pack.promisor)
-                .map(|pack| (0..pack.index.len()).filter_map(|at| pack.index.oid(at)).collect())
-                .collect();
-            for oids in promises {
-                for oid in oids {
-                    revision.set_flags(oid, UNINTERESTING);
-                }
-            }
         }
         let mut flags = 0u32;
         let mut uninteresting_roots: Vec<Oid> = Vec::new();
@@ -191,6 +174,36 @@ impl PackWrite<'_> {
                 }
             }
         }
+        if self.options.use_bitmap_index != Some(false)
+            && !self.options.shallow
+            && (self.options.thin || crate::trace2::enabled())
+        {
+            let mut wants: Vec<Oid> = Vec::new();
+            let mut haves: Vec<Oid> = Vec::new();
+            for oid in revision.pending_oids() {
+                if revision.flags_of(&oid) & UNINTERESTING != 0 {
+                    haves.push(oid);
+                } else {
+                    wants.push(oid);
+                }
+            }
+            let boundary =
+                crate::bitmap::boundary_traversal(self.environment, &self.repository.config)?;
+            let roots = crate::bitmap::walk_bitmap_roots(
+                self.odb,
+                self.repository,
+                &wants,
+                &haves,
+                boundary,
+            )?;
+            if let Some(walk) = &roots {
+                walk.trace(self.repository);
+            }
+            self.bitmap_roots = roots;
+        }
+        if self.options.delta_islands {
+            self.load_delta_islands()?;
+        }
         revision
             .prepare()
             .map_err(|_| Error::fatal("revision walk setup failed"))?;
@@ -205,9 +218,6 @@ impl PackWrite<'_> {
                 self.add_preferred_base(oid);
             }
         }
-        if sparse_mode {
-            sparse::mark_edges_sparse(&mut revision, self.odb, self.hash, &uninteresting_roots)?;
-        }
         if thin && shallow {
             for commit in revision.prepared_commits().to_vec() {
                 if revision.flags_of(&commit) & UNINTERESTING != 0 {
@@ -215,8 +225,14 @@ impl PackWrite<'_> {
                 }
             }
         }
+        if self.options.path_walk && self.path_walk_revisions(&mut revision, &uninteresting_roots)? {
+            return Ok(());
+        }
+        let (odb, hash) = (self.odb, self.hash);
         let mut sink = RevisionSink { packer: self, missing, exclude_promisor, best_effort };
-        if !sparse_mode {
+        if sparse_mode {
+            sparse::mark_edges_sparse(&mut revision, &mut sink, odb, hash, &uninteresting_roots)?;
+        } else {
             list_objects::mark_edges_uninteresting(&mut revision, &mut sink)?;
         }
         list_objects::traverse_commit_list_filtered(&mut revision, &mut sink, false)?;
@@ -256,7 +272,7 @@ impl RevisionSink<'_, '_> {
         }
         match self.missing {
             Missing::AllowAny => Ok(true),
-            Missing::AllowPromisor => Ok(self.is_promisor(oid)),
+            Missing::AllowPromisor => crate::promisor::is_promisor_object(self.packer.odb, oid),
             Missing::Error => {
                 if self.best_effort {
                     Ok(true)
@@ -265,14 +281,6 @@ impl RevisionSink<'_, '_> {
                 }
             }
         }
-    }
-
-    fn is_promisor(&self, oid: &Oid) -> bool {
-        self.packer
-            .packs
-            .list
-            .iter()
-            .any(|pack| pack.promisor && pack.holds(oid).is_some())
     }
 
     fn in_promisor_pack(&self, oid: &Oid) -> bool {
@@ -293,6 +301,13 @@ impl TraversalSink for RevisionSink<'_, '_> {
             return Ok(());
         }
         self.packer.add_object_entry(commit.oid, Some(ObjectKind::Commit), b"", false)?;
+        if self.packer.write_bitmap_index != BitmapWrite::No {
+            self.packer.bitmap_commits.push(commit.oid);
+        }
+        if self.packer.islands.is_some() {
+            let (oid, tree, parents) = (commit.oid, commit.tree, commit.parents.clone());
+            self.packer.propagate_island_marks(&oid, &tree, &parents);
+        }
         Ok(())
     }
 
@@ -305,6 +320,9 @@ impl TraversalSink for RevisionSink<'_, '_> {
         }
         self.packer.add_preferred_base_object(path)?;
         self.packer.add_object_entry(oid, Some(kind), path, false)?;
+        if self.packer.islands.is_some() {
+            self.packer.record_tree_depth(&oid, path);
+        }
         Ok(())
     }
 

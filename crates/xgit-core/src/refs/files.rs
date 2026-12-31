@@ -27,7 +27,7 @@ use super::name::{self, Owner};
 use super::packed::{PackedRefs, Rewrite};
 use super::transaction::{
     Change, LogPolicy, NewValue, OldValue, PreparedTransaction, RefUpdate, Rejected, SymbolicPolicy,
-    TransactionFailure, UpdateContext, check, check_available, permit,
+    TransactionFailure, UpdateContext, check, check_available, permit, refuse_hook,
 };
 use super::{Backend, Duplication, Effort, OptimizeOptions, Original, Peeled, ReflogExpiry, Stored, Target};
 use update::{Purpose, Settings, reason};
@@ -249,12 +249,12 @@ impl Files {
         settings.write(&mut lock, format!("{oid}\n").as_bytes()).map_err(|_| {
             unwritten(&message([&"couldn't write '" as _, &lock_path.as_path() as _, &"'" as _]))
         })?;
-        self.append_log(settings, change, (oid, oid)).map_err(|reason| {
+        self.write_log(settings, change, (oid, oid)).map_err(|reason| {
             unwritten(&[b"cannot update the ref '", &to[..], b"': ", &reason].concat())
         })?;
         if to != b"HEAD" && self.head_leads_to(to).map_err(reason)? {
             let head = Change { name: b"HEAD".to_vec(), ..change.clone() };
-            if let Err(reason) = self.append_log(settings, &head, (oid, oid)) {
+            if let Err(reason) = self.write_log(settings, &head, (oid, oid)) {
                 settings.context.odb.notices().error(reason);
             }
         }
@@ -361,15 +361,85 @@ impl Backend for Files {
         self.list_logs()
     }
 
+    fn append_log(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()> {
+        let settings = Settings::load(context)?;
+        let change = Change {
+            name: name.to_vec(),
+            new: None,
+            old: None,
+            peeled: None,
+            symbolic: SymbolicPolicy::Replace,
+            log: LogPolicy::Always,
+            message: message.to_vec(),
+        };
+        self.write_log(&settings, &change, (old, new)).map_err(Error::Fatal)
+    }
+
     fn prepare<'a>(
         &'a self,
         changes: Vec<Change>,
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
-    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure> {
         let settings = Settings::load(context).map_err(TransactionFailure::generic)?;
         update::prepare(self, settings, changes, names, Purpose::Change, allow_failure)
+    }
+
+    /// Upstream `files_transaction_finish_initial`: ordinary refs go to `packed-refs`, while
+    /// root and symbolic refs are left to the loose transaction.
+    fn create_initial(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<Vec<RefUpdate>> {
+        let mut packed_updates = Vec::new();
+        let mut loose_updates = Vec::new();
+        for update in updates {
+            let symbolic = matches!(update.new, Some(NewValue::Symbolic(_)));
+            let root = update.name == b"HEAD"
+                || !update.name.starts_with(b"refs/")
+                || crate::reflog::write::is_root_ref(&update.name);
+            if symbolic || root {
+                loose_updates.push(update);
+            } else {
+                packed_updates.push(update);
+            }
+        }
+        if packed_updates.is_empty() {
+            return Ok(loose_updates);
+        }
+        permit(context)?;
+        refuse_hook(context)?;
+        let settings = Settings::load(context)?;
+        let names: BTreeSet<Vec<u8>> = packed_updates.iter().map(|update| update.name.clone()).collect();
+        let mut changes = BTreeMap::new();
+        for update in packed_updates {
+            let name = update.name.clone();
+            if self.read(&name)?.is_some() {
+                return Err(Error::fatal(message([
+                    &"cannot lock ref '" as _,
+                    &name as _,
+                    &"': reference already exists" as _,
+                ])));
+            }
+            check_available(self, &name, &names, None).map_err(TransactionFailure::into_error)?;
+            let change = check(update, context).map_err(TransactionFailure::into_error)?;
+            let Some(NewValue::Oid(oid)) = change.new else {
+                return Err(Error::fatal("initial ref transaction without an object id"));
+            };
+            changes.insert(name, Rewrite::Set { oid, peeled: change.peeled });
+        }
+        let (lock, packed) = self.lock_packed(&settings)?;
+        let replacement = settings.replace_packed(&lock, &packed.rewritten(&changes));
+        replacement.and_then(super::packed::Replacement::commit).map_err(|error| {
+            super::transaction::fatal(&[b"unable to write new packed-refs: ", &reason(error)])
+        })?;
+        drop(lock);
+        Ok(loose_updates)
     }
 
     /// Upstream `files_copy_or_rename_ref`.
@@ -381,6 +451,7 @@ impl Backend for Files {
         let verb = if copies { "copy" } else { "rename" };
         if !copies {
             permit(context)?;
+            refuse_hook(context)?;
         }
         let oid = match self.read(from)? {
             Some(Target::Oid(oid)) => oid,
@@ -458,6 +529,7 @@ impl Backend for Files {
             return Ok(());
         }
         permit(context)?;
+        refuse_hook(context)?;
         let settings = Settings::load(context)?;
         let (lock, packed) = self.lock_packed(&settings)?;
         let refs = self.packable(options, context)?;

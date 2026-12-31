@@ -8,7 +8,7 @@ The upstream `t/` suite runs today through `tools/conform`; [coordinating](coord
 - Differential commands: run identical argv/env/stdin/cwd on paired fixtures with fixed locale, time, identity, config and pager disabled. Compare byte stdout, exit status, semantic stderr and state; normalize only documented nondeterministic paths/times/progress/pack ordering. Compare exact object IDs where deterministic, index entries/stages/flags, refs/reflogs, worktree bytes/modes/symlinks, graph reachability and recoverability. Never judge only by clean status. Include unusual Unix paths, NUL output, ranges, pathspecs and exit distinctions.
 - Cross-tool lifecycle: alternate xgit/upstream after every state transition, run upstream fsck, verify no silent format loss; both object hash types, files/reftable (cross-product), bare/linked, shallow/submodules, pack/delta, dirty/conflicted worktrees. Test C -> Rust and Rust -> C for ongoing merge/rebase/stash where formats agree.
 - Upstream t/ suite: map selected tests by subsystem against pinned source; adapt harness invocation without weakening expected behavior, list every skipped case and reason. Separate unsupported from unexpected failures. Run full selected suite on Linux and applicable macOS tests; do not claim full upstream parity. Keep native tests as fast local loop. Cumulative workflows run natively in `crates/xgit-cli/tests/workflow.rs`: each test executes one lifecycle end to end through xgit only, with no other Git started or consulted, and covers only commands that have landed; the layer grows as commands land and never replaces or weakens the pure conformance suite.
-- Product: reuse git-build test/runtime.sh, tests/cow-worktree.*, tests/https-remote.sh, tests/http-backend.py, relocatable-layout, package-archive, owned-version and qualification scripts at pinned revision. Replace C-specific linkage/version checks with truthful identity, no native Git dependency, provider audit, static PIE and equivalent hardening. Both HTTP directions, rejected cert/pin, credential helper, GitHub public clone, local private fixture. Never use production credentials or modify production repo.
+- Product: reuse git-build test/runtime.sh, tests/cow-worktree.*, tests/https-remote.sh, tests/http-backend.py, relocatable-layout, package-archive, owned-version and qualification scripts at pinned revision. Replace C-specific linkage/version checks with truthful identity, no native Git dependency, provider audit, static PIE and equivalent hardening. Both HTTP directions, rejected cert/pin, credential helper, GitHub public clone, local private fixture. Never use production credentials or modify production repo. Native CoW qualification is `scripts/cow.sh <mounted-root>`: `crates/xgit-cli/tests/cow.rs` proves shared extents (APFS `F_LOG2PHYS_EXT`, Linux `FIEMAP_EXTENT_SHARED`), single-file block divergence, donor and object-store integrity, metadata, clone verification, commit/checkout usability, donor-deletion isolation, and the non-CoW ordinary-copy fallback on ext4.
 - Consumer: run usr subagent bridge/retire/CI-campaign/sync/swarm/git hooks and Niceforge Git/hosting/recovery fixture tests with xgit explicitly selected. Laputa Git package proof, SSH integration and representative buildlib/git-fetch consumers; use isolated copies of actual repos. More consumers from census; no skipped dynamic sites labeled complete. Dependency callers that embed libgit2 are separate migration, not magically fixed by replacing CLI.
 - Safety: interrupted ref/index/pack/checkout/GC operations and concurrent processes; no lost updates, no foreign lock removal, no untracked overwrite, no destructive cleanup outside requested paths, no escaping repository/checkout roots. Verify refs transaction CAS and reflog ordering, bounded object processing and fsck/quarantine policy. Test symlink/casefold hazards, trust/config scope and disabled hooks, no implicit network reads when requested, transport certificate checks. Unsupported feature preflight must not mutate anything. Keep unsafe limited to OS ABI with safety contracts. Test Git 3.0 preview profiles for SHA-256/reftable/main defaults, explicit bare discovery, config/CLI overrides and documented removals; mixed 2.x/3.x repository interoperability. Formal proof pilot (Lean) on delta bounds, ref transaction model, ancestry and CoW isolation only if it strengthens executable invariants; distinguish proof from tests.
 
@@ -33,6 +33,63 @@ below with a probe in the subject's place and repeat every attempt from the `upl
 Limits: `test-tool` contains upstream code and stays reachable on both. macOS does not stop reading,
 nor a Git under another name. Linux finds Gits in system directories by name (`git`, `git-*`,
 `scalar`, `libgit2*`, `git-core/`), so a renamed one there would be missed; the pinned image has none.
+The macOS policy lets the two remote-helper test fixtures in the oracle's `t/t5801` directory
+(`git-remote-testgit`, `git-remote-nourl`) start by exact path, because the script runs them from
+there and they are fixtures rather than Git; no other program in the oracle tree is allowed.
+
+## Nine-cell pure matrix
+
+The authoritative correctness ratchet is the pure score of every platform and profile: three
+platforms (`macos-aarch64`, `linux-x86_64`, `linux-aarch64`) times three profiles (`base`, `alt`,
+`next`). Each cell is two committed files in `conformance/`:
+
+| file | meaning |
+|---|---|
+| `baseline/<profile>.<platform>.tsv` | what the pinned oracle passes: the required cases, measured by `conform baseline` on that platform |
+| `passing/<profile>.<platform>.tsv` | what xgit passes with no oracle in reach: the pure ratchet, written by `conform run --pure --accept` |
+
+The denominator of a cell is the required cases of the required scripts of its baseline after
+`conformance/excluded-cases.tsv`; excluded scripts never enter one. `conform matrix` (or
+`make matrix`) prints the nine cells and exits 1 when a cell is missing.
+
+One reproducible entrypoint runs the three pure sweeps of the current platform in order (base, then
+alt, then next) and prints the matrix:
+
+```sh
+make pure-matrix                    # macOS
+LINUX_RUN=pure-matrix make linux    # Linux, in the pinned image; LINUX_ARCH=amd64 or arm64
+```
+
+Every abnormal line of a pure run is classified before it enters a score:
+
+- `DIED`: the script did not finish a plan. An environment cause (a missing program in the prefix or
+  the image) is fixed in `scripts/prefix.sh` or `tools/linux/Dockerfile`; it is not a product defect.
+  `scripts/prefix.sh` stages the shell libraries the suite sources through `$(git --exec-path)`
+  (`git-sh-i18n`, `git-sh-setup`, `git-mergetool--lib`).
+- `SHAPE(plan N, oracle M)`: the subject ran a different number of cases than the oracle because a
+  command or option is refused (at `163a9e3` the shorter `--list-cmds`/help surface behind t1517,
+  t0012 and t9003, fixed at `3cc18d3`, `f42f4de` and `76cf4a8`) or because the two baselines record
+  different plan counts (`t1512-rev-parse-disambiguation`, plan 38 in `base` against 3 in `alt` and
+  `next`). This is a product gap and counts as failing cases.
+- `TIMEOUT`: the script exceeded its limit, usually host load; rerun it alone before counting it. An
+  orphaned `fsmonitor--daemon` spawned by `scalar` in `t9210-scalar` holds the inherited stdout pipe
+  under `--verbose-log`, so the script's shell waits after its TAP output is complete until the
+  timeout; killing the daemons whose working directory is under the script's trash directory ends it.
+
+The matrix at pin `773a033` (2026-12-30) is the current measurement (scores in [roadmap](roadmap.md)):
+nine cells, 98.25-98.55%, no `DIED` lines and no regressions. Its abnormal lines are one `next` SHAPE
+(`t1512-rev-parse-disambiguation`, baseline plan-count mismatch), one macOS `alt` `TIMEOUT`
+(`t9210-scalar` 22/23, the orphan daemon above; `scalar diagnose` case 23 is excused in `base` and
+required there), and one environmental `t5584-http-429-retry` SHAPE in macOS `base` (httpd port 5584
+collision with a concurrent run, recovered on conform's retry pass).
+
+Each platform uses its own oracle-measured denominator. The macOS baselines were refreshed with gnupg installed. On 2026-12-30 the owner excluded OpenPGP signing and verification from qualification. The debt ledger retains the 29 affected cases across t4202, t6050, t9305 and t9306 so the measured totals remain comparable. SSH signature checks remain required.
+
+The baseline files were also brought to the same 891 required scripts: rows of scripts that became
+excluded were dropped from `base.macos-aarch64.tsv`, `alt.macos-aarch64.tsv`,
+`base.linux-aarch64.tsv` and the `t5534-push-signed` debt row. `base.linux-aarch64.tsv` is missing
+the native `x5584-http-retry-after-zero` row that the other baselines have; re-recording that
+baseline on linux-aarch64 adds it.
 
 ## Excluded commands
 
@@ -87,6 +144,17 @@ make linux LINUX_RUN='run --pure t1006'
 remove it after changing how the oracle is built. Scores named `*.linux-*` are written back to
 `conformance/`. `LINUX_CPUS` (default 6) bounds the container, whose script slots are its own and not
 the pool that macOS runs share.
+
+`XGIT_LIBC=crabc` links the Linux build with the pinned Crabc static libc product instead of musl
+(`tools/linux/crabc.lock`, `tools/linux/crabc-linker.sh`, `tools/linux/crabc-cc.sh`, copied from
+xsh). `scripts/linux.sh` installs the pinned archive under `~/.cache/laputa-tools/crabc/SHA256`
+(shared with xsh), verifies its size and digest, and mounts it read-only at `/opt/crabc`;
+`tools/linux/conform.sh` then points Cargo at the Crabc linker, C compiler and rustflags. arm64
+only; the default stays musl. A musl-built oracle is still used for the suite.
+
+```sh
+XGIT_LIBC=crabc LINUX_ARCH=arm64 make linux LINUX_RUN='run -j 2 t0000-basic'
+```
 
 ## Correctness gate (G6)
 

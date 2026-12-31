@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::object::ObjectKind;
 use crate::odb::ReadError;
 use crate::oid::Oid;
-use crate::pathspec::Interesting;
+use crate::pathspec::{Interesting, Pathspec};
 use crate::tree::{self, Mode};
 use crate::{Error, Result};
 
@@ -33,140 +33,6 @@ pub enum FilterOptions {
     Combine(Vec<FilterOptions>),
 }
 
-const RESERVED_NON_WS: &[u8] = b"~`!@#$^&*()[]{}\\;'\",<>?";
-
-fn parse_ulong(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value: u64 = 0;
-    let mut position = 0usize;
-    while position < bytes.len() && bytes[position].is_ascii_digit() {
-        value = value.checked_mul(10)?.checked_add(u64::from(bytes[position] - b'0'))?;
-        position += 1;
-    }
-    if position == 0 {
-        return None;
-    }
-    if position < bytes.len() {
-        let suffix = bytes[position].to_ascii_lowercase();
-        let multiplier = match suffix {
-            b'k' => 1024u64,
-            b'm' => 1024 * 1024,
-            b'g' => 1024 * 1024 * 1024,
-            _ => return None,
-        };
-        position += 1;
-        if position != bytes.len() {
-            return None;
-        }
-        value = value.checked_mul(multiplier)?;
-    }
-    Some(value)
-}
-
-fn percent_decode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut at = 0usize;
-    while at < input.len() {
-        if input[at] == b'%' && at + 2 < input.len() {
-            let high = (input[at + 1] as char).to_digit(16);
-            let low = (input[at + 2] as char).to_digit(16);
-            if let (Some(high), Some(low)) = (high, low) {
-                out.push((high * 16 + low) as u8);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(input[at]);
-        at += 1;
-    }
-    out
-}
-
-fn has_reserved_character(spec: &[u8]) -> Option<u8> {
-    spec.iter()
-        .copied()
-        .find(|byte| *byte <= b' ' || RESERVED_NON_WS.contains(byte))
-}
-
-fn parse_gently(raw: &[u8]) -> std::result::Result<FilterOptions, Vec<u8>> {
-    let invalid = || [b"invalid filter-spec '".as_slice(), raw, b"'"].concat();
-    if raw == b"auto" {
-        return Err(b"'auto' filter not supported by this command".to_vec());
-    }
-    if raw == b"blob:none" {
-        return Ok(FilterOptions::BlobNone);
-    }
-    if let Some(value) = raw.strip_prefix(b"blob:limit=") {
-        if let Some(limit) = parse_ulong(value) {
-            return Ok(FilterOptions::BlobLimit(limit));
-        }
-    } else if let Some(value) = raw.strip_prefix(b"tree:") {
-        return match parse_ulong(value) {
-            Some(depth) => Ok(FilterOptions::TreeDepth(depth)),
-            None => Err(b"expected 'tree:<depth>'".to_vec()),
-        };
-    } else if let Some(value) = raw.strip_prefix(b"sparse:oid=") {
-        return Ok(FilterOptions::SparseOid(value.to_vec()));
-    } else if raw.starts_with(b"sparse:path=") {
-        return Err(b"sparse:path filters support has been dropped".to_vec());
-    } else if let Some(value) = raw.strip_prefix(b"object:type=") {
-        return match ObjectKind::from_name(value) {
-            Some(kind) => Ok(FilterOptions::ObjectType(kind)),
-            None => Err([
-                b"'".as_slice(),
-                value,
-                b"' for 'object:type=<type>' is not a valid object type",
-            ]
-            .concat()),
-        };
-    } else if let Some(rest) = raw.strip_prefix(b"combine:") {
-        if rest.is_empty() {
-            return Err(b"expected something after combine:".to_vec());
-        }
-        let mut subs = Vec::new();
-        for part in rest.split(|&byte| byte == b'+') {
-            if part.is_empty() {
-                continue;
-            }
-            if let Some(bad) = has_reserved_character(part) {
-                return Err(format!("must escape char in sub-filter-spec: '{}'", bad as char).into_bytes());
-            }
-            let decoded = percent_decode(part);
-            subs.push(parse_gently(&decoded)?);
-        }
-        return Ok(FilterOptions::Combine(subs));
-    }
-    Err(invalid())
-}
-
-pub fn parse_filter(existing: &mut Option<FilterOptions>, raw: &[u8]) -> Result<()> {
-    let parsed = parse_gently(raw).map_err(Error::Fatal)?;
-    *existing = Some(match existing.take() {
-        None => parsed,
-        Some(FilterOptions::Combine(mut parts)) => match parsed {
-            FilterOptions::Combine(more) => {
-                parts.extend(more);
-                FilterOptions::Combine(parts)
-            }
-            other => {
-                parts.push(other);
-                FilterOptions::Combine(parts)
-            }
-        },
-        Some(old) => match parsed {
-            FilterOptions::Combine(mut more) => {
-                let mut parts = vec![old];
-                parts.append(&mut more);
-                FilterOptions::Combine(parts)
-            }
-            other => FilterOptions::Combine(vec![old, other]),
-        },
-    });
-    Ok(())
-}
-
 #[derive(Default)]
 struct OmitSet {
     order: Vec<Oid>,
@@ -186,89 +52,16 @@ impl OmitSet {
     }
 }
 
-struct SparsePattern {
-    pattern: Vec<u8>,
-    negative: bool,
-    directory_only: bool,
-    anchored: bool,
-}
-
 struct SparseState {
-    patterns: Vec<SparsePattern>,
+    patterns: crate::sparse::PatternList,
     frames: Vec<SparseFrame>,
     shown_trees: HashSet<Oid>,
 }
 
 #[derive(Clone, Copy)]
 struct SparseFrame {
-    default_match: bool,
+    default_match: crate::sparse::Match,
     child_prov_omit: bool,
-}
-
-fn parse_sparse_patterns(data: &[u8]) -> Vec<SparsePattern> {
-    let mut patterns = Vec::new();
-    for line in data.split(|&byte| byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        let mut text = line;
-        let negative = text.first() == Some(&b'!');
-        if negative {
-            text = &text[1..];
-        }
-        let anchored = text.first() == Some(&b'/');
-        if anchored {
-            text = &text[1..];
-        }
-        let directory_only = text.last() == Some(&b'/');
-        if directory_only {
-            text = &text[..text.len() - 1];
-        }
-        if text.is_empty() {
-            continue;
-        }
-        patterns.push(SparsePattern {
-            pattern: text.to_vec(),
-            negative,
-            directory_only,
-            anchored,
-        });
-    }
-    patterns
-}
-
-fn sparse_wildmatch(pattern: &[u8], text: &[u8]) -> bool {
-    crate::wildmatch::matches(pattern, text, crate::wildmatch::Flags::default())
-}
-
-fn sparse_matches(patterns: &[SparsePattern], path: &[u8], is_dir: bool) -> Option<bool> {
-    let mut decided: Option<bool> = None;
-    let basename = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
-    for rule in patterns {
-        if rule.directory_only && !is_dir && !path.starts_with(rule.pattern.as_slice()) {
-            continue;
-        }
-        let matched = if rule.pattern.contains(&b'/') || rule.anchored {
-            if rule.directory_only {
-                path == rule.pattern.as_slice()
-                    || path.starts_with(rule.pattern.as_slice())
-                        && path.get(rule.pattern.len()) == Some(&b'/')
-                    || sparse_wildmatch(&rule.pattern, path)
-            } else {
-                sparse_wildmatch(&rule.pattern, path)
-            }
-        } else if rule.directory_only {
-            basename == rule.pattern.as_slice() || path == rule.pattern.as_slice()
-        } else {
-            basename == rule.pattern.as_slice() || sparse_wildmatch(&rule.pattern, basename)
-        };
-        if !matched {
-            continue;
-        }
-        decided = Some(!rule.negative);
-    }
-    decided
 }
 
 enum NodeState {
@@ -330,14 +123,27 @@ impl FilterInstance {
                     Err(ReadError::Failed(error)) => return Err(error),
                 };
                 if object.kind != ObjectKind::Blob {
-                    return Err(Error::Fatal(
-                        b"unable to parse sparse filter data".to_vec(),
-                    ));
+                    let mut text = b"unable to parse sparse filter data in ".to_vec();
+                    text.extend_from_slice(oid.to_string().as_bytes());
+                    return Err(Error::Fatal(text));
                 }
-                let patterns = parse_sparse_patterns(&object.data);
+                let mut patterns = crate::sparse::PatternList::new(false);
+                let notices = rev.odb().notices();
+                let data = object.data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&object.data);
+                for line in data.split(|&byte| byte == b'\n') {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if line.is_empty() || line[0] == b'#' {
+                        continue;
+                    }
+                    let line = crate::ctype::trim_end(line);
+                    patterns.add_plain_line(line, notices);
+                }
                 NodeState::Sparse(SparseState {
                     patterns,
-                    frames: vec![SparseFrame { default_match: false, child_prov_omit: false }],
+                    frames: vec![SparseFrame {
+                        default_match: crate::sparse::Match::NotMatched,
+                        child_prov_omit: false,
+                    }],
                     shown_trees: HashSet::new(),
                 })
             }
@@ -503,8 +309,13 @@ impl FilterInstance {
                 match situation {
                     LOFS_TAG | LOFS_COMMIT => Ok(LOFR_MARK_SEEN | LOFR_DO_SHOW),
                     LOFS_BEGIN_TREE => {
-                        let matched = sparse_matches(&state.patterns, pathname, true)
-                            .unwrap_or_else(|| state.frames.last().is_some_and(|frame| frame.default_match));
+                        let mut matched = state.patterns.matches(pathname, true, filename);
+                        if matched == crate::sparse::Match::Undecided {
+                            matched = state
+                                .frames
+                                .last()
+                                .map_or(crate::sparse::Match::NotMatched, |frame| frame.default_match);
+                        }
                         state.frames.push(SparseFrame { default_match: matched, child_prov_omit: false });
                         if state.shown_trees.contains(&oid) {
                             return Ok(LOFR_ZERO);
@@ -513,23 +324,21 @@ impl FilterInstance {
                         Ok(LOFR_DO_SHOW)
                     }
                     LOFS_END_TREE => {
-                        let frame = state.frames.pop().unwrap_or(SparseFrame {
-                            default_match: false,
-                            child_prov_omit: false,
-                        });
+                        let Some(frame) = state.frames.pop() else { return Ok(LOFR_ZERO) };
                         if let Some(parent) = state.frames.last_mut() {
                             parent.child_prov_omit |= frame.child_prov_omit;
                         }
                         if !frame.child_prov_omit { Ok(LOFR_MARK_SEEN) } else { Ok(LOFR_ZERO) }
                     }
                     LOFS_BLOB => {
-                        let frame = state.frames.last().copied().unwrap_or(SparseFrame {
-                            default_match: false,
-                            child_prov_omit: false,
-                        });
-                        let matched = sparse_matches(&state.patterns, pathname, false)
-                            .unwrap_or(frame.default_match);
-                        if matched {
+                        let mut matched = state.patterns.matches(pathname, false, filename);
+                        if matched == crate::sparse::Match::Undecided {
+                            matched = state
+                                .frames
+                                .last()
+                                .map_or(crate::sparse::Match::NotMatched, |frame| frame.default_match);
+                        }
+                        if matched == crate::sparse::Match::Matched {
                             if collect {
                                 self.omits.remove(&oid);
                             }
@@ -683,6 +492,22 @@ pub fn traverse_commit_list_filtered(
     Ok(omitted)
 }
 
+struct OwnedEntry {
+    mode: Mode,
+    name: Vec<u8>,
+    oid: Oid,
+}
+
+struct TreeFrame {
+    oid: Oid,
+    depth: i64,
+    base_len: usize,
+    items: Vec<Option<Result<OwnedEntry>>>,
+    next: usize,
+    pathspec: Option<Pathspec>,
+    match_all: bool,
+}
+
 impl Traversal<'_, '_> {
     fn show_object(&mut self, oid: Oid, kind: ObjectKind, path: &[u8]) -> Result<()> {
         if self.revision.options().unpacked {
@@ -767,6 +592,17 @@ impl Traversal<'_, '_> {
         if flags & (UNINTERESTING | SEEN) != 0 {
             return Ok(());
         }
+        if self.revision.options().exclude_promisor_objects {
+            let odb = self.revision.odb();
+            let exists = match odb.exists(&oid) {
+                Ok(exists) => exists,
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            if !exists && crate::promisor::is_promisor_object(odb, &oid)? {
+                return Ok(());
+            }
+        }
         let path_len = base.len();
         base.extend_from_slice(name);
         let path = base.clone();
@@ -781,15 +617,21 @@ impl Traversal<'_, '_> {
         Ok(())
     }
 
-    fn process_tree(&mut self, oid: Oid, base: &mut Vec<u8>, name: &[u8]) -> Result<()> {
+    fn open_tree(
+        &mut self,
+        oid: Oid,
+        base: &mut Vec<u8>,
+        name: &[u8],
+        depth: i64,
+    ) -> Result<Option<TreeFrame>> {
         if !self.revision.options().tree_objects {
-            return Ok(());
+            return Ok(None);
         }
         let flags = self.revision.flags_of(&oid);
         if flags & (UNINTERESTING | SEEN) != 0 {
-            return Ok(());
+            return Ok(None);
         }
-        if self.depth > self.revision.max_tree_depth()? {
+        if depth > self.revision.max_tree_depth()? {
             return Err(Error::Fatal(b"exceeded maximum allowed tree depth".to_vec()));
         }
         let object = match self.revision.odb().read(&oid) {
@@ -800,7 +642,12 @@ impl Traversal<'_, '_> {
         let parsed = object.as_ref().is_some_and(|object| object.kind == ObjectKind::Tree);
         if !parsed {
             if self.revision.options().ignore_missing_links {
-                return Ok(());
+                return Ok(None);
+            }
+            if self.revision.options().exclude_promisor_objects
+                && crate::promisor::is_promisor_object(self.revision.odb(), &oid)?
+            {
+                return Ok(None);
             }
             if !self.revision.options().do_not_die_on_missing_objects {
                 return Err(Error::Fatal(format!("bad tree object {oid}").into_bytes()));
@@ -808,108 +655,154 @@ impl Traversal<'_, '_> {
         }
         let base_len = base.len();
         base.extend_from_slice(name);
-        let pathname = base.clone();
-        let mut result = self.filter_situation(LOFS_BEGIN_TREE, oid, ObjectKind::Tree, &pathname, name)?;
-        if result & LOFR_MARK_SEEN != 0 {
+        let begin = self.filter_situation(LOFS_BEGIN_TREE, oid, ObjectKind::Tree, base, name)?;
+        if begin & LOFR_MARK_SEEN != 0 {
             self.revision.set_object_flags(oid, SEEN);
         }
-        if result & LOFR_DO_SHOW != 0 {
-            self.show_object(oid, ObjectKind::Tree, &pathname)?;
+        if begin & LOFR_DO_SHOW != 0 {
+            self.show_object(oid, ObjectKind::Tree, base)?;
         }
         if !base.is_empty() {
             base.push(b'/');
         }
-        if result & LOFR_SKIP_TREE != 0 {
-            let shown = base.clone();
-            self.sink.trace_skip_tree(&shown)?;
-        } else if parsed
-            && let Some(object) = object.as_ref()
-        {
-            let data = object.data.clone();
-            self.process_tree_contents(oid, &data, base)?;
+        let mut items = Vec::new();
+        let mut pathspec = None;
+        let mut match_all = false;
+        if begin & LOFR_SKIP_TREE != 0 {
+            self.sink.trace_skip_tree(base)?;
+        } else if parsed && let Some(object) = object.as_ref() {
+            pathspec = Some(self.revision.prune_data().clone());
+            match_all = self.revision.prune_data().items.is_empty();
+            for entry in tree::entries(&object.data, oid.kind()) {
+                items.push(Some(entry.map(|entry| OwnedEntry {
+                    mode: entry.mode,
+                    name: entry.name.to_vec(),
+                    oid: entry.oid,
+                })));
+            }
         }
-        let filename = &base[base_len..];
-        result = self.filter_situation(LOFS_END_TREE, oid, ObjectKind::Tree, &pathname, filename)?;
-        if result & LOFR_MARK_SEEN != 0 {
-            self.revision.set_object_flags(oid, SEEN);
-        }
-        if result & LOFR_DO_SHOW != 0 {
-            self.show_object(oid, ObjectKind::Tree, &pathname)?;
-        }
-        base.truncate(base_len);
-        Ok(())
+        Ok(Some(TreeFrame {
+            oid,
+            depth,
+            base_len,
+            items,
+            next: 0,
+            pathspec,
+            match_all,
+        }))
     }
 
-    fn process_tree_contents(&mut self, tree_oid: Oid, data: &[u8], base: &mut Vec<u8>) -> Result<()> {
-        let pathspec = self.revision.prune_data().clone();
-        let mut match_all = pathspec.items.is_empty();
-        let hash = tree_oid.kind();
-        for entry in tree::entries(data, hash) {
-            let entry = entry?;
-            if !match_all {
-                match pathspec.tree_entry_interesting(entry.name, entry.mode, base) {
-                    Interesting::AllEntriesNotInteresting => break,
-                    Interesting::EntryNotInteresting => continue,
-                    Interesting::AllEntriesInteresting => match_all = true,
-                    Interesting::EntryInteresting => {}
-                }
-            }
-            let seen = self.revision.flags_of(&entry.oid) & (SEEN | UNINTERESTING) != 0;
-            if seen {
-                let kind = match self.seen_kinds.get(&entry.oid) {
-                    Some(kind) => *kind,
-                    None => {
-                        let kind = match self.revision.odb().info(&entry.oid) {
-                            Ok(info) => info.map(|info| info.kind),
-                            Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
-                            Err(ReadError::Failed(error)) => return Err(error),
-                        };
-                        self.seen_kinds.insert(entry.oid, kind);
-                        kind
-                    }
-                };
-                if let Some(kind) = kind {
-                    let expected = if entry.mode == Mode::DIRECTORY {
-                        ObjectKind::Tree
-                    } else {
-                        entry.mode.object_kind()
-                    };
-                    if kind != expected && entry.mode != Mode::GITLINK {
-                        let name = if base.is_empty() {
-                            entry.name.to_vec()
-                        } else {
-                            [base.as_slice(), b"/", entry.name].concat()
-                        };
-                        let what = if expected == ObjectKind::Tree {
-                            b"tree mode, but is not a tree".as_slice()
-                        } else {
-                            b"blob mode, but is not a blob".as_slice()
-                        };
-                        let mut text = b"entry '".to_vec();
-                        text.extend_from_slice(&name);
-                        text.extend_from_slice(b"' in tree ");
-                        text.extend_from_slice(tree_oid.to_string().as_bytes());
-                        text.extend_from_slice(b" has ");
-                        text.extend_from_slice(what);
-                        return Err(Error::Fatal(text));
-                    }
-                }
-            }
-            match entry.mode {
-                Mode::DIRECTORY => {
-                    self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
-                    self.depth += 1;
-                    self.process_tree(entry.oid, base, entry.name)?;
-                    self.depth -= 1;
-                }
-                Mode::GITLINK => {}
-                _ => {
-                    self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
-                    let mut blob_base = base.clone();
-                    self.process_blob(entry.oid, &mut blob_base, entry.name)?;
-                }
-            }
+    fn process_tree(&mut self, oid: Oid, base: &mut Vec<u8>, name: &[u8]) -> Result<()> {
+        let start_depth = self.depth;
+        let mut stack: Vec<TreeFrame> = Vec::new();
+        if let Some(frame) = self.open_tree(oid, base, name, start_depth)? {
+            stack.push(frame);
         }
+        while let Some(mut frame) = stack.pop() {
+            self.depth = frame.depth;
+            let mut child = None;
+            loop {
+                let next = frame.next;
+                let Some(slot) = frame.items.get_mut(next) else { break };
+                frame.next = next + 1;
+                let item = match slot.take() {
+                    Some(item) => item,
+                    None => continue,
+                };
+                let entry = match item {
+                    Ok(entry) => entry,
+                    Err(error) => return Err(error),
+                };
+                if let Some(pathspec) = frame.pathspec.as_ref() {
+                    if !frame.match_all {
+                        match pathspec.tree_entry_interesting(&entry.name, entry.mode, base) {
+                            Interesting::AllEntriesNotInteresting => break,
+                            Interesting::EntryNotInteresting => continue,
+                            Interesting::AllEntriesInteresting => frame.match_all = true,
+                            Interesting::EntryInteresting => {}
+                        }
+                    }
+                }
+                let seen = self.revision.flags_of(&entry.oid) & (SEEN | UNINTERESTING) != 0;
+                if seen {
+                    let kind = match self.seen_kinds.get(&entry.oid) {
+                        Some(kind) => *kind,
+                        None => {
+                            let kind = match self.revision.odb().info_without_lazy_fetch(&entry.oid) {
+                                Ok(info) => info.map(|info| info.kind),
+                                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                                Err(ReadError::Failed(error)) => return Err(error),
+                            };
+                            self.seen_kinds.insert(entry.oid, kind);
+                            kind
+                        }
+                    };
+                    if let Some(kind) = kind {
+                        let expected = if entry.mode == Mode::DIRECTORY {
+                            ObjectKind::Tree
+                        } else {
+                            entry.mode.object_kind()
+                        };
+                        if kind != expected && entry.mode != Mode::GITLINK {
+                            let name = if base.is_empty() {
+                                entry.name.clone()
+                            } else {
+                                [base.as_slice(), b"/", &entry.name].concat()
+                            };
+                            let what = if expected == ObjectKind::Tree {
+                                b"tree mode, but is not a tree".as_slice()
+                            } else {
+                                b"blob mode, but is not a blob".as_slice()
+                            };
+                            let mut text = b"entry '".to_vec();
+                            text.extend_from_slice(&name);
+                            text.extend_from_slice(b"' in tree ");
+                            text.extend_from_slice(frame.oid.to_string().as_bytes());
+                            text.extend_from_slice(b" has ");
+                            text.extend_from_slice(what);
+                            return Err(Error::Fatal(text));
+                        }
+                    }
+                }
+                match entry.mode {
+                    Mode::DIRECTORY => {
+                        self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
+                        let child_depth = frame.depth + 1;
+                        if let Some(opened) = self.open_tree(entry.oid, base, &entry.name, child_depth)? {
+                            child = Some(opened);
+                            break;
+                        }
+                    }
+                    Mode::GITLINK => {}
+                    _ => {
+                        self.revision.set_object_flags(entry.oid, NOT_USER_GIVEN);
+                        let mut blob_base = base.clone();
+                        self.process_blob(entry.oid, &mut blob_base, &entry.name)?;
+                    }
+                }
+            }
+            if let Some(child) = child {
+                stack.push(frame);
+                stack.push(child);
+                continue;
+            }
+            let pathname_end = if base.is_empty() { 0 } else { base.len() - 1 };
+            let result = self.filter_situation(
+                LOFS_END_TREE,
+                frame.oid,
+                ObjectKind::Tree,
+                &base[..pathname_end],
+                &base[frame.base_len..],
+            )?;
+            if result & LOFR_MARK_SEEN != 0 {
+                self.revision.set_object_flags(frame.oid, SEEN);
+            }
+            if result & LOFR_DO_SHOW != 0 {
+                self.show_object(frame.oid, ObjectKind::Tree, &base[..pathname_end])?;
+            }
+            base.truncate(frame.base_len);
+        }
+        self.depth = start_depth;
         Ok(())
     }
 }

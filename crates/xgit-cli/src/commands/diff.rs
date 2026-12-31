@@ -8,6 +8,7 @@ use std::path::Path;
 
 use xgit_core::attributes::{Attributes, Sources};
 use xgit_core::config::Config;
+use xgit_core::convert::Precompose;
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::diff_lib::{self, DiffFilesOptions, DiffIndexOptions};
 use xgit_core::diffcore;
@@ -821,13 +822,15 @@ fn resolve_argv_pathspec(
     prefix: &[u8],
     paths: &[Vec<u8>],
 ) -> Result<Pathspec> {
+    let precompose = Precompose::from_config(&repository.config)?;
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let arguments: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
     let globals = Global::from_environment(environment)?;
     let parse_options = ParseOptions {
         flags: ParseFlags::default(),
         globals,
         prefix: if prefix.is_empty() { None } else { Some(prefix) },
-        work_tree: repository.work_tree.as_deref(),
+        work_tree: work_tree.as_deref(),
         git_dir: Some(repository.git_dir.as_path()),
     };
     pathspec::Pathspec::parse(&parse_options, Magic::NONE, &arguments)
@@ -995,6 +998,7 @@ fn detached_repository(environment: &Environment, directory: &Path) -> Result<Re
             precious_objects: false,
             partial_clone: None,
             relative_worktrees: false,
+            submodule_path_config: false,
         },
         config: Config::load(environment, None)?,
         setup: SetupPaths {
@@ -1517,7 +1521,23 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     if arguments.len() == 1 && matches!(arguments[0].as_bytes(), b"-h" | b"--help-all") {
         return Err(usage_requested());
     }
-    let words: Vec<Vec<u8>> = arguments.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+    let original_directory = context.directory()?.to_owned();
+    let found = context.repository_if_any()?;
+    let precompose = match &found {
+        Some(repository) => Precompose::from_config(&repository.config)?,
+        None => {
+            let config = Config::load(&context.environment, None)?;
+            Precompose::from_config(&config)?
+        }
+    };
+    let startup_prefix = found.as_ref().and_then(|repository| repository.prefix(&original_directory));
+    let mut environment = context.environment.clone();
+    let git_prefix = startup_prefix
+        .as_ref()
+        .map(|prefix| precompose.bytes(prefix.as_bytes()))
+        .unwrap_or_default();
+    environment.set("GIT_PREFIX", OsStr::from_bytes(&git_prefix));
+    let words: Vec<Vec<u8>> = arguments.iter().map(|arg| precompose.bytes(arg.as_bytes())).collect();
     let mut no_index = NoIndex::None;
     let mut scan = 0usize;
     while scan < words.len() {
@@ -1533,15 +1553,13 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
         scan += 1;
     }
-    let original_directory = context.directory()?.to_owned();
-    let found = context.repository_if_any()?;
     let nongit = found.is_none();
     if no_index == NoIndex::None {
         let outside = match &found {
             None => true,
             Some(repository) => {
-                let prefix = repository.prefix(&original_directory);
-                let prefix_bytes = prefix.as_ref().map(|value| value.as_bytes().to_vec()).unwrap_or_default();
+                let prefix_bytes =
+                    startup_prefix.as_ref().map(|value| value.as_bytes().to_vec()).unwrap_or_default();
                 words.len() == scan + 2
                     && (!path_inside_repo(repository, &prefix_bytes, &words[scan])
                         || !path_inside_repo(repository, &prefix_bytes, &words[scan + 1]))
@@ -1551,7 +1569,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             no_index = NoIndex::Implicit;
         }
     }
-    let environment = context.environment.clone();
     let repository = match found {
         Some(repository) => repository,
         None => detached_repository(&environment, &original_directory)?,
@@ -1566,6 +1583,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         cli.diff.report_pending(odb.notices());
         read?;
         cli.diff.set_runtime(&environment, &repository, odb.notices())?;
+        cli.diff.init_stat_widths(&repository.config, &environment)?;
         cli.diff.allow_external = true;
         cli.diff.allow_textconv = true;
         let default_abbrev = core_abbrev(&repository.config, hash)?;
@@ -1632,6 +1650,7 @@ fn run_in_repository(
     original_directory: &Path,
     environment: &Environment,
 ) -> Result<u8> {
+    let precompose = Precompose::from_config(&repository.config)?;
     let prefix_os = repository.prefix(original_directory);
     let mut prefix: Vec<u8> = Vec::new();
     let mut in_work_tree = false;
@@ -1639,7 +1658,7 @@ fn run_in_repository(
         if repository.work_tree.is_some() {
             context.enter_work_tree(&repository)?;
         }
-        prefix = value.as_bytes().to_vec();
+        prefix = precompose.bytes(value.as_bytes());
         in_work_tree = true;
     }
     let directory = context.directory()?.to_owned();
@@ -1648,6 +1667,7 @@ fn run_in_repository(
     cli.diff.report_pending(odb.notices());
     read?;
     cli.diff.set_runtime(environment, &repository, odb.notices())?;
+    cli.diff.init_stat_widths(&repository.config, environment)?;
     cli.diff.allow_external = true;
     cli.diff.allow_textconv = true;
     let hash = repository.format.hash;

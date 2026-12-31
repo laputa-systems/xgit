@@ -5,11 +5,14 @@
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use xgit_core::branch::Track;
 use xgit_core::checkout::Options;
+use xgit_core::convert::Precompose;
 use xgit_core::index::Index;
 use xgit_core::reffilter::Workspace;
+use xgit_core::repository::Repository;
 use xgit_core::xmerge::ConflictStyle;
 use xgit_core::{Error, Result};
 
@@ -223,6 +226,21 @@ fn apply(options: &mut Options, event: Event<Id>) -> Result<()> {
 }
 
 pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
+    let invocation = prepare_invocation(context, arguments)?;
+    execute_invocation(context, invocation)
+}
+
+struct Invocation {
+    options: Options,
+    arguments: Vec<OsString>,
+    repository: Repository,
+    index_path: PathBuf,
+    original_directory: PathBuf,
+    prefix: Vec<u8>,
+    directory: PathBuf,
+}
+
+fn prepare_invocation(context: &mut Context<'_>, arguments: &[OsString]) -> Result<Box<Invocation>> {
     let mut options = Options::checkout();
     if arguments.len() == 2 && arguments[0] == "-b" {
         options.switch_branch_doing_nothing_is_ok = false;
@@ -233,11 +251,28 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         apply(&mut options, event)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
     let original_directory = context.directory()?.to_owned();
     let index_path = Index::path(&repository, &context.environment, &original_directory);
-    let prefix = context.enter_work_tree(&repository)?.as_bytes().to_vec();
+    let prefix = precompose.os_str(&context.enter_work_tree(&repository)?).as_bytes().to_vec();
+    let arguments = precompose.arguments(&parsed.arguments);
+    options.pathspec_from_file = options.pathspec_from_file.map(|path| precompose.bytes(&path));
     let directory = context.directory()?.to_owned();
-    let workspace = Workspace::open(&repository, &context.environment, &directory)?;
+    Ok(Box::new(Invocation {
+        options,
+        arguments,
+        repository,
+        index_path,
+        original_directory,
+        prefix,
+        directory,
+    }))
+}
+
+fn execute_invocation(context: &mut Context<'_>, invocation: Box<Invocation>) -> Result<u8> {
+    let Invocation { options, arguments, repository, index_path, original_directory, prefix, directory } =
+        *invocation;
+    let workspace = open_workspace(&repository, &context.environment, &directory)?;
     let mut err = io::stderr().lock();
     let result = xgit_core::checkout::run(
         &workspace,
@@ -245,11 +280,19 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &original_directory,
         &prefix,
         options,
-        &parsed.arguments,
+        &arguments,
         context.out,
         &mut err,
     );
     let _ = workspace.write_messages(&mut err);
     let _ = err.flush();
     result
+}
+
+fn open_workspace<'a>(
+    repository: &'a Repository,
+    environment: &'a xgit_core::environment::Environment,
+    directory: &'a Path,
+) -> Result<Box<Workspace<'a>>> {
+    Ok(Box::new(Workspace::open(repository, environment, directory)?))
 }

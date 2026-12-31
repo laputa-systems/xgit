@@ -7,13 +7,15 @@
 
 use std::cmp::Ordering;
 
+use crate::environment::Environment;
 use crate::error::message;
 use crate::index::{Entry, Index, Stage};
 use crate::loose;
 use crate::object::{self, ObjectKind};
 use crate::odb::{Notice, Notices, Odb};
 use crate::oid::{HashKind, Oid};
-use crate::tree::Mode;
+use crate::repository::Repository;
+use crate::tree::{self, Mode};
 use crate::{Error, Result};
 
 /// The signature of the index extension that holds a cache tree.
@@ -196,11 +198,31 @@ impl CacheTree {
         }
     }
 
+    /// Upstream `cache_tree_matches_traversal` and `index_pos_by_traverse_info`: when the
+    /// subtree at `path` has a positive count and names `oid`, the first index entry under
+    /// `path/` and how many entries that subtree covers. `None` when they do not match or the
+    /// index has no entries there.
+    pub fn matched_entries(&self, path: &[u8], oid: &Oid, entries: &[Entry]) -> Option<(usize, usize)> {
+        let node = self.find(path)?;
+        let count = node.entry_count();
+        if count <= 0 || node.oid() != *oid {
+            return None;
+        }
+        let mut lookup = path.to_vec();
+        lookup.push(b'/');
+        let pos = entries
+            .binary_search_by(|ce| (ce.path.as_slice(), ce.stage).cmp(&(lookup.as_slice(), Stage::Merged)))
+            .unwrap_or_else(|at| at);
+        let valid = pos < entries.len()
+            && entries[pos].path.starts_with(&lookup)
+            && !(pos > 0 && entries[pos - 1].path.starts_with(&lookup));
+        valid.then_some((pos, count as usize))
+    }
+
     /// Whether this tree and every subtree of it have their object in the database. Upstream
-    /// `cache_tree_fully_valid`. A tree object that a promisor remote promised counts as missing,
-    /// because xgit cannot fetch it.
+    /// `cache_tree_fully_valid`.
     pub fn fully_valid(&self, odb: &Odb) -> Result<bool> {
-        if self.entry_count < 0 || !contains(odb, &self.oid)? {
+        if self.entry_count < 0 || !contains_or_fetch(odb, &self.oid)? {
             return Ok(false);
         }
         for child in &self.children {
@@ -226,6 +248,9 @@ impl CacheTree {
         }
         if !verify_cache(index, flags.silent, odb.notices()) {
             return Ok(false);
+        }
+        if !flags.missing_ok && odb.has_promisor_remote() {
+            prefetch_entries(odb, index)?;
         }
         let hash = odb.hash();
         let empty_tree = object::hash_object(hash, ObjectKind::Tree, b"")?;
@@ -329,9 +354,35 @@ impl Input<'_> {
     }
 }
 
-/// Whether `oid` is in the object database, as the upstream checks that do not fetch asked.
+/// Fetches, in one request, the objects of the entries whose existence `CacheTree::update` will
+/// check. Upstream `prefetch_cache_entries(istate, must_check_existence, repo)`.
+fn prefetch_entries(odb: &Odb, index: &Index) -> Result<()> {
+    let mut to_fetch: Vec<Oid> = Vec::new();
+    for entry in index.entries() {
+        if entry.mode == Mode::GITLINK || entry.skip_worktree {
+            continue;
+        }
+        if matches!(odb.info_without_lazy_fetch(&entry.oid), Ok(Some(_))) {
+            continue;
+        }
+        to_fetch.push(entry.oid);
+    }
+    if !to_fetch.is_empty() {
+        odb.fetch_promised(&to_fetch)?;
+    }
+    Ok(())
+}
+
+/// Whether `oid` is in the object database without asking a promisor remote for it. Upstream
+/// `odb_has_object` with `ODB_HAS_OBJECT_RECHECK_PACKED`.
 fn contains(odb: &Odb, oid: &Oid) -> Result<bool> {
     odb.exists(oid).map_err(Error::from)
+}
+
+/// Whether `oid` is in the object database, fetching it from a promisor remote if it is not.
+/// Upstream `odb_has_object` with `ODB_HAS_OBJECT_RECHECK_PACKED | ODB_HAS_OBJECT_FETCH_PROMISOR`.
+fn contains_or_fetch(odb: &Odb, oid: &Oid) -> Result<bool> {
+    Ok(odb.info(oid).map_err(Error::from)?.is_some())
 }
 
 /// Upstream `verify_cache`, whose result is whether the index may become a tree. A `false` comes
@@ -439,7 +490,7 @@ fn update_one(
         tree.oid = first.oid;
         return Ok(Consumed::Entries(1));
     }
-    if tree.entry_count >= 0 && contains(context.odb, &tree.oid)? {
+    if tree.entry_count >= 0 && contains_or_fetch(context.odb, &tree.oid)? {
         return Ok(Consumed::Entries(tree.entry_count as usize));
     }
     for child in &mut tree.children {
@@ -527,13 +578,8 @@ fn update_one(
             || context.odb.has_promisor_remote() && entry.skip_worktree;
         let present = if oid.is_null() {
             false
-        } else if missing_ok || contains(context.odb, &oid)? {
-            true
-        } else if context.odb.has_promisor_remote() {
-            let text = format!("fetching the missing object {oid} from a promisor remote");
-            return Err(Error::unsupported(text));
         } else {
-            false
+            missing_ok || contains_or_fetch(context.odb, &oid)?
         };
         if !present {
             if expected_missing {
@@ -637,6 +683,244 @@ pub fn write_tree(
         index.set_cache_tree(data);
     }
     Ok(Answer::Tree(oid))
+}
+
+/// Upstream `prime_cache_tree`: replaces the cache tree of `index` with one read from the tree
+/// object `tree`. The index entries must be the contents of that tree.
+///
+/// # Errors
+///
+/// Fails when the tree or one of its subtrees cannot be read or is not a tree, or when the
+/// cache tree cannot be written.
+pub fn prime_cache_tree(index: &mut Index, odb: &Odb, tree: &Oid) -> Result<()> {
+    let hash = odb.hash();
+    let mut root = CacheTree::empty(hash);
+    let mut tree_path = Vec::new();
+    prime_one(&mut root, odb, tree, &mut tree_path, index)?;
+    let mut data = Vec::new();
+    root.write(&mut data)?;
+    index.set_cache_tree(data);
+    Ok(())
+}
+
+/// Upstream `prime_cache_tree_rec`. A directory entry that the sparse index keeps as one entry
+/// counts as one entry and keeps the tree id of the subtree.
+fn prime_one(
+    tree: &mut CacheTree,
+    odb: &Odb,
+    oid: &Oid,
+    tree_path: &mut Vec<u8>,
+    index: &Index,
+) -> Result<()> {
+    tree.oid = *oid;
+    let Some(object) = odb.read(oid)? else {
+        return Err(Error::Status(128));
+    };
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::Status(128));
+    }
+    let hash = odb.hash();
+    let sparse = index.is_sparse();
+    let base_len = tree_path.len();
+    let mut count = 0_i64;
+    for entry in tree::entries(&object.data, hash) {
+        let entry = entry?;
+        if !entry.mode.is_directory() {
+            count += 1;
+            continue;
+        }
+        tree_path.truncate(base_len);
+        if sparse {
+            tree_path.extend_from_slice(entry.name);
+            tree_path.push(b'/');
+        }
+        let mut child = CacheTree::empty(hash);
+        if sparse && index_entry_exists(index, tree_path) {
+            child.oid = entry.oid;
+            child.entry_count = 1;
+        } else {
+            prime_one(&mut child, odb, &entry.oid, tree_path, index)?;
+        }
+        count += i64::from(child.entry_count);
+        tree.find_or_create(entry.name).tree = child;
+    }
+    tree_path.truncate(base_len);
+    tree.entry_count = i32::try_from(count).unwrap_or(i32::MAX);
+    Ok(())
+}
+
+/// Upstream `index_entry_exists`: whether the index has an entry exactly at `path`.
+fn index_entry_exists(index: &Index, path: &[u8]) -> bool {
+    index
+        .entries()
+        .binary_search_by(|entry| (entry.path.as_slice(), entry.stage).cmp(&(path, Stage::Merged)))
+        .is_ok()
+}
+
+/// Upstream `cache_tree_verify`: checks the cache tree in the `TREE` extension against the index
+/// entries. `false` means verification failed and the reason is already in the notices.
+///
+/// # Errors
+///
+/// Fails when the extension cannot be read, an object replacement cannot be resolved, or the
+/// index cannot be expanded from sparse directories.
+pub fn verify(
+    index: &mut Index,
+    repository: &Repository,
+    environment: &Environment,
+    odb: &Odb,
+) -> Result<bool> {
+    let hash = odb.hash();
+    let mut restarted = false;
+    loop {
+        let tree = match index.extension(EXTENSION) {
+            Some(data) => CacheTree::read(data, hash)?,
+            None => None,
+        };
+        let Some(tree) = tree else { return Ok(true) };
+        let mut path = Vec::new();
+        match verify_one(&tree, index, odb, &mut path)? {
+            Verified::Ok => return Ok(true),
+            Verified::Failed => return Ok(false),
+            Verified::Restart => {
+                if restarted {
+                    return Err(Error::fatal("ensure_full_index() called twice while verifying cache tree"));
+                }
+                restarted = true;
+                crate::index::ensure_full_index(index, repository, environment, odb)?;
+            }
+        }
+    }
+}
+
+enum Verified {
+    Ok,
+    Failed,
+    Restart,
+}
+
+enum Position {
+    Found(usize),
+    Absent(usize),
+    Restart,
+}
+
+/// Upstream `index_name_pos` with `EXPAND_SPARSE`: the position of `path` at stage 0, or where
+/// it belongs, reporting when a sparse directory above it must be expanded first.
+fn index_position(index: &Index, path: &[u8]) -> Position {
+    let entries = index.entries();
+    match entries.binary_search_by(|entry| (entry.path.as_slice(), entry.stage).cmp(&(path, Stage::Merged))) {
+        Ok(pos) => Position::Found(pos),
+        Err(pos) => {
+            if index.is_sparse()
+                && let Some(before) = pos.checked_sub(1).map(|at| &entries[at])
+                && before.mode.is_directory()
+                && before.path.len() < path.len()
+                && path.starts_with(&before.path)
+            {
+                return Position::Restart;
+            }
+            Position::Absent(pos)
+        }
+    }
+}
+
+/// Upstream `verify_one`. Recursively checks the children first, then this directory.
+fn verify_one(tree: &CacheTree, index: &Index, odb: &Odb, path: &mut Vec<u8>) -> Result<Verified> {
+    let base_len = path.len();
+    for (name, child) in tree.children() {
+        path.extend_from_slice(name);
+        path.push(b'/');
+        match verify_one(child, index, odb, path)? {
+            Verified::Ok => path.truncate(base_len),
+            other => {
+                path.truncate(base_len);
+                return Ok(other);
+            }
+        }
+    }
+    if tree.entry_count < 0 || odb.replacement(&tree.oid)? != tree.oid {
+        return Ok(Verified::Ok);
+    }
+    let pos = if path.is_empty() {
+        0
+    } else {
+        match index_position(index, path) {
+            Position::Found(pos) => {
+                let entry = &index.entries()[pos];
+                if !entry.mode.is_directory() {
+                    odb.notices().error(message([
+                        &"directory '" as _,
+                        &&path[..] as _,
+                        &"' is present in index, but not sparse" as _,
+                    ]));
+                    return Ok(Verified::Failed);
+                }
+                return Ok(Verified::Ok);
+            }
+            Position::Absent(pos) => pos,
+            Position::Restart => return Ok(Verified::Restart),
+        }
+    };
+    let entries = index.entries();
+    if i64::from(tree.entry_count) + pos as i64 > entries.len() as i64 {
+        odb.notices().error("corrupted cache-tree has entries not present in index");
+        return Ok(Verified::Failed);
+    }
+    let mut buffer = Vec::new();
+    let mut i = 0_usize;
+    let count = tree.entry_count as usize;
+    while i < count {
+        let entry = &entries[pos + i];
+        if entry.stage != Stage::Merged || entry.intent_to_add {
+            let flags = ((entry.stage as u32) << 12) | if entry.intent_to_add { 1 << 29 } else { 0 };
+            odb.notices().error(message([
+                &entry.path as _,
+                &format!(" with flags 0x{flags:x} should not be in cache-tree") as _,
+            ]));
+            return Ok(Verified::Failed);
+        }
+        let Some(name) = entry.path.strip_prefix(path.as_slice()) else {
+            odb.notices().error("corrupted cache-tree has entries not present in index");
+            return Ok(Verified::Failed);
+        };
+        let (oid, mode, len) = match name.iter().position(|&byte| byte == b'/') {
+            Some(slash) => {
+                let Some(sub) = tree.subtree(&name[..slash]) else {
+                    odb.notices().error(message([&"bad subtree '" as _, &&name[..slash] as _, &"'" as _]));
+                    return Ok(Verified::Failed);
+                };
+                if sub.tree.entry_count < 0 {
+                    odb.notices().error(message([&"bad subtree '" as _, &&name[..slash] as _, &"'" as _]));
+                    return Ok(Verified::Failed);
+                }
+                i = i.saturating_add(sub.tree.entry_count as usize);
+                (sub.tree.oid, Mode::DIRECTORY, slash)
+            }
+            None => {
+                i += 1;
+                (entry.oid, entry.mode, name.len())
+            }
+        };
+        buffer.extend_from_slice(format!("{:o}", mode.bits()).as_bytes());
+        buffer.push(b' ');
+        buffer.extend_from_slice(&name[..len]);
+        buffer.push(0);
+        buffer.extend_from_slice(oid.as_raw());
+    }
+    let expected = object::hash_object(odb.hash(), ObjectKind::Tree, &buffer)?;
+    if expected != tree.oid {
+        odb.notices().error(message([
+            &"cache-tree for path " as _,
+            &&path[..] as _,
+            &" does not match. Expected " as _,
+            &expected.to_string() as _,
+            &" got " as _,
+            &tree.oid.to_string() as _,
+        ]));
+        return Ok(Verified::Failed);
+    }
+    Ok(Verified::Ok)
 }
 
 #[cfg(test)]
@@ -788,6 +1072,37 @@ mod tests {
     }
 
     #[test]
+    fn a_promisor_remote_covers_skipped_entries_and_does_not_hide_missing_objects() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut fixture = Fixture::new("cache-tree-promisor", hash);
+            fixture.configure("[remote \"o\"]\n\tpromisor = true\n");
+            let blob = fixture.put(ObjectKind::Blob, b"x");
+            let missing = object::hash_object(hash, ObjectKind::Blob, b"absent").unwrap();
+            let odb = fixture.odb();
+            assert!(odb.has_promisor_remote());
+            let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+
+            let mut index = index_with(&fixture, &[(b"a", Mode::FILE, blob), (b"gone", Mode::FILE, missing)]);
+            let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
+            assert_eq!(answer, Answer::UnmergedIndex);
+            assert_eq!(
+                texts(&odb),
+                format!("error: invalid object 100644 {missing} for 'gone'\n").into_bytes()
+            );
+
+            let settings = Settings::from_config(&fixture.repository.config).unwrap();
+            let mut index = index_with(&fixture, &[(b"a", Mode::FILE, blob)]);
+            let mut skipped = Entry::new(b"gone".to_vec(), Stage::Merged, Mode::FILE, missing);
+            skipped.skip_worktree = true;
+            index.add(skipped, AddOptions { add: true, replace: true }, &settings).unwrap();
+            let answer = write_tree(&mut index, &odb, &writer, WriteFlags::default(), None).unwrap();
+            let expected = tree_oid(hash, &[("100644", "a", blob), ("100644", "gone", missing)]);
+            assert_eq!(answer, Answer::Tree(expected));
+            assert!(texts(&odb).is_empty());
+        }
+    }
+
+    #[test]
     fn a_cache_tree_reads_back_from_its_extension() {
         let fixture = Fixture::new("cache-tree-roundtrip", HashKind::Sha256);
         let blob = fixture.put(ObjectKind::Blob, b"x");
@@ -846,5 +1161,77 @@ mod tests {
         tree.invalidate_path(b"dir");
         assert!(tree.find(b"dir").is_none());
         assert_eq!(tree.entry_count(), -1);
+    }
+
+    #[test]
+    fn primed_cache_tree_counts_duplicate_tree_entries_like_upstream() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let fixture = Fixture::new("cache-tree-prime", hash);
+            let one = fixture.put(ObjectKind::Blob, b"one");
+            let two = fixture.put(ObjectKind::Blob, b"two");
+            let inner = fixture.tree(&[
+                ("100644", "inner", one),
+                ("100644", "inner", two),
+                ("100644", "inner", two),
+            ]);
+            let outer = fixture.tree(&[("040000", "outer", inner)]);
+            let odb = fixture.odb();
+            let mut index = index_with(&fixture, &[(b"outer/inner", Mode::FILE, two)]);
+            prime_cache_tree(&mut index, &odb, &outer).unwrap();
+            let stored = CacheTree::read(index.extension(EXTENSION).unwrap(), hash).unwrap().unwrap();
+            assert_eq!(stored.entry_count(), 3);
+            assert_eq!(stored.oid(), outer);
+            let child = stored.find(b"outer").unwrap();
+            assert_eq!((child.entry_count(), child.oid()), (3, inner));
+            assert_eq!(stored.matched_entries(b"outer", &inner, index.entries()), Some((0, 3)));
+            assert_eq!(stored.matched_entries(b"outer", &outer, index.entries()), None);
+            assert_eq!(verify(&mut index, &fixture.repository, &fixture.environment, &odb), Ok(false));
+            assert_eq!(
+                texts(&odb),
+                b"error: corrupted cache-tree has entries not present in index\n".to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn a_primed_cache_tree_verifies_against_its_index() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let fixture = Fixture::new("cache-tree-prime-valid", hash);
+            let blob = fixture.put(ObjectKind::Blob, b"x");
+            let tree = fixture.tree(&[("100644", "renamed", blob)]);
+            let odb = fixture.odb();
+            let mut index = index_with(&fixture, &[(b"renamed", Mode::FILE, blob)]);
+            prime_cache_tree(&mut index, &odb, &tree).unwrap();
+            assert_eq!(verify(&mut index, &fixture.repository, &fixture.environment, &odb), Ok(true));
+            assert!(texts(&odb).is_empty());
+            let stored = CacheTree::read(index.extension(EXTENSION).unwrap(), hash).unwrap().unwrap();
+            assert_eq!((stored.entry_count(), stored.oid()), (1, tree));
+        }
+    }
+
+    #[test]
+    fn primed_null_gitlinks_are_never_written_as_objects() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let fixture = Fixture::new("cache-tree-null", hash);
+            let null = Oid::null(hash);
+            let tree = fixture.tree(&[("160000", "broken", null)]);
+            let odb = fixture.odb();
+            let writer = loose::Writer::open(&odb, &fixture.repository.config, &fixture.environment).unwrap();
+
+            let mut primed = index_with(&fixture, &[(b"broken", Mode::GITLINK, null)]);
+            prime_cache_tree(&mut primed, &odb, &tree).unwrap();
+            assert!(texts(&odb).is_empty());
+            let stored = CacheTree::read(primed.extension(EXTENSION).unwrap(), hash).unwrap().unwrap();
+            assert_eq!((stored.entry_count(), stored.oid()), (1, tree));
+
+            let mut index = index_with(&fixture, &[(b"broken", Mode::GITLINK, null)]);
+            let flags = WriteFlags { missing_ok: true, ..WriteFlags::default() };
+            let answer = write_tree(&mut index, &odb, &writer, flags, None).unwrap();
+            assert_eq!(answer, Answer::UnmergedIndex);
+            assert_eq!(
+                texts(&odb),
+                format!("error: invalid object 160000 {null} for 'broken'\n").into_bytes()
+            );
+        }
     }
 }

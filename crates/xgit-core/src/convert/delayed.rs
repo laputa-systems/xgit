@@ -35,6 +35,11 @@ impl DelayedCheckout {
         self.paths.remove(path)
     }
 
+    /// Whether the first round is over, so a file is converted again with empty content.
+    pub(crate) fn is_retrying(&self) -> bool {
+        self.is_retrying
+    }
+
     pub(super) fn is_allowed(&self) -> bool {
         !self.is_retrying
     }

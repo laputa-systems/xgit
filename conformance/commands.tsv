@@ -18,7 +18,7 @@ symbolic-ref	B	required	init	refs	10
 update-ref	B	required	symbolic-ref,var	refs,reftable,reflog	10	
 show-ref	B	required	update-ref	-	1	
 pack-refs	B	required	update-ref	refs,reftable	1	
-refs	B	required	update-ref,pack-refs,for-each-ref	refs-migrate	6	
+refs	B	required	update-ref,pack-refs,for-each-ref	refs-migrate,fsck	6	
 reflog	B	required	update-ref,rev-parse	reflog	1	
 commit-tree	A	required	hash-object,var	commit-object	4	
 rev-parse	D	required	update-ref,cat-file	object-name,parseopts-cmd,date	94	
@@ -37,15 +37,15 @@ check-ignore	C	required	update-index	ignore	21
 check-mailmap	D	required	cat-file	mailmap	0	
 update-index	C	required	cat-file	index	9	
 write-tree	C	required	update-index,mktree	cache-tree	6	
-read-tree	C	required	write-tree,ls-tree	unpack-trees	4	
+read-tree	C	required	write-tree,ls-tree	unpack-trees,cache-tree	4	
 checkout-index	C	required	update-index	entry,convert	0	
 checkout--worker	C	required	checkout-index	parallel-checkout	0	
 add	C	required	ls-files,diff-files	add,interactive,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-core/src/untracked_cache.rs,crates/xgit-core/src/index/entries.rs,crates/xgit-core/src/index/read.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/worktree.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/index.rs,crates/xgit-core/src/index/tests.rs,conformance/commands.tsv	41	
 stage	C	required	add	-	2	alias of add
 rm	C	required	add	rm	9	
 mv	C	required	add	mv,crates/xgit-core/src/unpack_trees.rs,conformance/commands.tsv	5	
-diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore	2	
-diff-index	E	required	diff-tree,read-tree	diff-lib	1	
+diff-tree	E	required	ls-tree,rev-parse	xdiff,diff,diffcore,crates/xgit-cli/src/commands/diff_files.rs,crates/xgit-cli/src/options.rs,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/range_diff.rs,crates/xgit-cli/tests/workflow.rs,conformance/commands.tsv,crates/xgit-cli/src/commands/diff_index.rs	2	
+diff-index	E	required	diff-tree,read-tree	diff-lib,crates/xgit-cli/src/commands/diff_files.rs,crates/xgit-cli/src/options.rs,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/range_diff.rs,crates/xgit-cli/tests/workflow.rs,conformance/commands.tsv,crates/xgit-cli/src/commands/diff_tree.rs	1	
 diff-files	E	required	diff-index	diff-lib	0	
 diff	E	required	diff-files	diff-noindex,combined-diff,userdiff,crates/xgit-core/src/diff.rs,crates/xgit-core/src/diff/,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/,crates/xgit-core/src/xdiff.rs,crates/xgit-core/src/xdiff/,crates/xgit-core/src/regex.rs,crates/xgit-core/src/diff_lib.rs,crates/xgit-core/src/wt_status/print_long.rs,crates/xgit-core/src/regex/,crates/xgit-core/src/checkout/patch.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/receive_pack/update_worktree.rs	49	
 diff-pairs	E	required	diff-tree	diff	0	
@@ -56,16 +56,16 @@ annotate	E	required	blame	-	0	alias of blame
 status	C	required	diff-index,ls-files	wt-status,untracked-cache,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/index/tests.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/ls_files.rs	67	
 commit	C	required	status,commit-tree,write-tree,hook	commit,trailer,editor	42	
 hook	B	required	config	hooks,run-command	3	
-reset	C	required	read-tree,diff-index	reset,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/unpack_trees.rs,crates/xgit-core/src/interactive.rs,crates/xgit-core/src/interactive/,crates/xgit-core/src/checkout.rs,crates/xgit-core/src/checkout/switch.rs	18	
+reset	C	required	read-tree,diff-index	reset,cache-tree,crates/xgit-core/src/index/policy.rs,crates/xgit-core/src/unpack_trees.rs,crates/xgit-core/src/interactive.rs,crates/xgit-core/src/interactive/,crates/xgit-core/src/checkout.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/unpack_trees/	18	
 restore	C	required	checkout	-	6	
 switch	C	required	checkout	-	14	
-checkout	C	required	read-tree,diff-index,branch,merge-file	checkout	56	
+checkout	C	required	read-tree,diff-index,branch,merge-file	checkout,crates/xgit-core/src/entry.rs,conformance/commands.tsv	56	
 clean	C	required	ls-files	clean	14	
 worktree	C	required	checkout,update-ref	worktree,cow,crates/xgit-core/src/branch/worktree.rs,crates/xgit-core/src/branch.rs,crates/xgit-core/src/checkout/switch.rs,crates/xgit-core/src/unpack_trees.rs,crates/xgit-core/src/convert.rs,crates/xgit-core/src/system.rs,crates/xgit-core/src/receive_pack/update_worktree.rs,crates/xgit-cli/src/commands/read_tree.rs,crates/xgit-cli/src/commands/merge_recursive.rs,crates/xgit-cli/tests/cow.rs,conformance/commands.tsv,conformance/modules.tsv,LICENSES/git-build.txt,sources.lock.json,crates/xgit-core/src/reset.rs,crates/xgit-core/src/reset/worktree.rs	35	
-log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs,crates/xgit-core/src/diff/patch.rs	36	
+log	D	required	rev-list,diff-tree	pretty,log-tree,graph,line-log,pager,crates/xgit-cli/src/commands/rev_list.rs,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-core/src/gpg.rs,crates/xgit-core/src/diff/patch.rs,crates/xgit-core/src/revwalk/simplify.rs,conformance/commands.tsv	36	
 show	D	required	log	-	43	
-whatchanged	D	required	log	-	0	removed in Git 3.0; keep the profile difference
-shortlog	D	required	log	shortlog	1	
+whatchanged	D	required	log	crates/xgit-cli/src/commands/log.rs,conformance/commands.tsv	0	removed in Git 3.0; keep the profile difference
+shortlog	D	required	log	shortlog,crates/xgit-core/src/format_patch.rs,conformance/commands.tsv	1	
 show-branch	D	required	merge-base	show-branch	0	
 last-modified	D	required	log	last-modified	0	
 grep	D	required	ls-files,rev-parse	grep	25	
@@ -81,7 +81,7 @@ merge-recursive-ours	E	required	merge-recursive	-	0
 merge-recursive-theirs	E	required	merge-recursive	-	0	
 merge-subtree	E	required	merge-recursive	-	0	
 fmt-merge-msg	E	required	log	fmt-merge-msg	0	
-merge	E	required	merge-tree,commit,fmt-merge-msg	merge-cmd,autostash	28	
+merge	E	required	merge-tree,commit,fmt-merge-msg	merge-cmd,autostash,conformance/commands.tsv,crates/xgit-cli/src/commands/commit.rs,crates/xgit-cli/src/commands/reset.rs,crates/xgit-core/src/merge_ort.rs,crates/xgit-core/src/merge_ort/merge.rs,crates/xgit-core/src/xmerge.rs,crates/xgit-core/src/xmerge/driver.rs,crates/xgit-core/src/rerere/low_level.rs,crates/xgit-core/src/diffcore.rs,crates/xgit-core/src/diffcore/	28	
 rerere	E	required	merge-file	rerere	0	
 stash	E	required	merge-tree,commit,reset	stash	10	
 cherry-pick	E	required	merge-tree,commit,rerere	sequencer,crates/xgit-core/src/merge_ort.rs,crates/xgit-core/src/merge_ort/merge.rs,conformance/commands.tsv	0	
@@ -89,54 +89,54 @@ revert	E	required	cherry-pick	sequencer	4
 rebase	E	required	cherry-pick,stash,merge	sequencer,rebase	8	
 credential	F	required	config	credential	3	
 remote-http	F	required	credential,fetch-pack,send-pack	http,Cargo.toml,crates/xgit-core/Cargo.toml,Cargo.lock,docs/dependencies.md,conformance/commands.tsv	0	the TLS and HTTP/1.1 client
-remote-https	F	required	remote-http	-	0	
+remote-https	F	required	remote-http	crates/xgit-core/src/transport.rs,crates/xgit-core/src/fetch_pack/link.rs,conformance/commands.tsv	0	the HTTPS remote helper
 ls-remote	F	required	update-ref	pktline,connect,transport,refspec	28	
-upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow	4	
+upload-pack	F	required	pack-objects,rev-list	upload-pack,serve,shallow,promisor,crates/xgit-core/src/odb/mod.rs	4	
 fetch-pack	F	required	index-pack,ls-remote	fetch-pack,negotiator,crates/xgit-core/src/http/remote.rs,crates/xgit-core/src/http/client.rs,conformance/commands.tsv	0	
-fetch	F	required	fetch-pack,for-each-ref	fetch,remote,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,crates/xgit-core/src/index_pack.rs,crates/xgit-core/src/index_pack/	40	
-clone	F	required	fetch,checkout,init	clone,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,conformance/commands.tsv,crates/xgit-core/src/credential/prompt.rs,crates/xgit-cli/tests/workflow.rs	53	
-pull	F	required	fetch,merge,rebase	pull	14	
+fetch	F	required	fetch-pack,for-each-ref	fetch,remote,promisor,crates/xgit-core/src/odb/mod.rs,connect,crates/xgit-core/src/transport.rs,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,crates/xgit-core/src/index_pack.rs,crates/xgit-core/src/index_pack/,crates/xgit-core/src/negotiator.rs,crates/xgit-core/src/negotiator/,crates/xgit-core/src/trace.rs,conformance/commands.tsv	40	
+clone	F	required	fetch,checkout,init	clone,promisor,crates/xgit-core/src/transport.rs,crates/xgit-core/src/fetch_pack.rs,crates/xgit-core/src/fetch_pack/,conformance/commands.tsv,crates/xgit-core/src/credential/prompt.rs,crates/xgit-cli/tests/workflow.rs	53	
+pull	F	required	fetch,merge,rebase	pull,crates/xgit-core/src/merge_cmd/strategy.rs,crates/xgit-core/src/fetch.rs,crates/xgit-core/src/fetch/,crates/xgit-core/src/submodule/update.rs,conformance/commands.tsv	14	
 remote	F	required	config,for-each-ref	remote	26	
 receive-pack	F	required	unpack-objects,index-pack,rev-list	receive-pack,quarantine	1	
 send-pack	F	required	pack-objects,ls-remote	send-pack	0	
-push	F	required	send-pack,remote	push	31	
+push	F	required	send-pack,remote	push,crates/xgit-core/src/send_pack.rs,crates/xgit-core/src/send_pack/status.rs,crates/xgit-core/src/send_pack/wire.rs,crates/xgit-core/src/remote.rs,crates/xgit-core/src/remote/config.rs,crates/xgit-core/src/advice.rs,conformance/commands.tsv,crates/xgit-cli/src/commands/upstream.txt,crates/xgit-cli/tests/workflow.rs	31	
 http-backend	F	required	upload-pack,receive-pack	http-backend	2	
 update-server-info	F	required	for-each-ref	server-info	1	
 upload-archive	F	required	archive	upload-archive	0	
 upload-archive--writer	F	required	upload-archive	-	0	
-archive	F	required	ls-tree,rev-parse	archive,Cargo.lock,Cargo.toml,LICENSES/rawzip.txt,conformance/commands.tsv,crates/xgit-cli/tests/workflow.rs,crates/xgit-core/Cargo.toml,sources.lock.json	42	zip via rawzip
+archive	F	required	ls-tree,rev-parse	archive,Cargo.lock,Cargo.toml,LICENSES/rawzip.txt,conformance/commands.tsv,crates/xgit-cli/tests/workflow.rs,crates/xgit-core/Cargo.toml,sources.lock.json,crates/xgit-core/src/archive/run_local.rs	42	zip via rawzip
 bundle	F	required	index-pack,pack-objects	bundle	6	
 shell	F	required	upload-pack,receive-pack	shell	0	
 index-pack	A	required	cat-file	pack,index-pack	0	
 unpack-objects	A	required	cat-file	pack	1	
 verify-pack	A	required	index-pack	-	0	
-pack-objects	G	required	rev-list,index-pack	packwrite,delta,list-filter,crates/xgit-core/src/loose.rs,crates/xgit-core/src/fsck/graph.rs,conformance/commands.tsv	2	
+pack-objects	G	required	rev-list,index-pack	packwrite,delta,list-filter,crates/xgit-core/src/loose.rs,crates/xgit-core/src/fsck/graph.rs,crates/xgit-core/src/revwalk/revision.rs,conformance/commands.tsv	2	
 repack	G	required	pack-objects,multi-pack-index	repack	2	
 prune-packed	G	required	cat-file	-	1	
 prune	G	required	rev-list,prune-packed	reachable	1	
-gc	G	required	repack,prune,reflog,commit-graph,pack-refs	gc	6	
-maintenance	G	required	gc	maintenance	0	
+gc	G	required	repack,prune,reflog,commit-graph,pack-refs	gc,crates/xgit-cli/tests/safety.rs,scripts/interop.sh	6	
+maintenance	G	required	gc	maintenance,conformance/commands.tsv,crates/xgit-core/src/fetch.rs,crates/xgit-core/src/clone/setup.rs,crates/xgit-core/src/receive_pack.rs,crates/xgit-cli/src/commands/commit.rs,crates/xgit-core/src/lockfile.rs,crates/xgit-core/src/packwrite.rs	0	
 commit-graph	G	required	rev-list	commit-graph,bloom,crates/xgit-core/src/revwalk/revision.rs,crates/xgit-cli/src/commands/rev_parse.rs	0	
 multi-pack-index	G	required	pack-objects	midx,bitmap	0	
-backfill	G	required	fetch	promisor	0	partial clone, used by the fleet
+backfill	G	required	fetch	promisor,crates/xgit-core/src/odb.rs,crates/xgit-core/src/odb/,crates/xgit-core/src/fetch_pack/packgen.rs,crates/xgit-core/src/fetch_pack/client.rs,crates/xgit-core/src/fetch/connectivity.rs,crates/xgit-core/src/index_pack/examine.rs,conformance/commands.tsv	0	partial clone, used by the fleet
 fsck	A	required	rev-list,index-pack	fsck,crates/xgit-cli/src/commands/rev_list.rs	4	
 fsck-objects	A	required	fsck	-	0	alias of fsck
-scalar	G	required	clone,maintenance	scalar	0	
-submodule--helper	I	required	clone,status	submodule	0	
+scalar	G	required	clone,maintenance	scalar,crates/xgit-cli/src/main.rs,scripts/prefix.sh,crates/xgit-core/src/unpack_trees.rs,conformance/commands.tsv	0	
+submodule--helper	I	required	clone,status	submodule,crates/xgit-cli/src/commands/submodule.rs,crates/xgit-cli/src/commands/diff.rs,crates/xgit-cli/src/commands/grep.rs,crates/xgit-core/src/repository.rs,crates/xgit-core/src/repo.rs,crates/xgit-core/src/repo/tests.rs,crates/xgit-core/src/clone.rs,crates/xgit-core/src/clone/urls.rs,crates/xgit-core/src/odb/tests.rs,crates/xgit-cli/tests/config.rs,crates/xgit-core/src/fetch.rs,crates/xgit-core/src/checkout/switch.rs,conformance/commands.tsv	0	
 submodule	I	required	submodule--helper	submodule	15	shell helper upstream
 sh-i18n--envsubst	I	required	-	-	0	
-help	I	required	config	help	1	
+help	I	required	config	help,crates/xgit-cli/src/main.rs	1	
 column	I	required	config	column	0	
 for-each-repo	G	required	config	-	0	
 repo	B	required	rev-parse,for-each-ref	repo-info	14	
 get-tar-commit-id	F	required	-	-	0	
 fast-export	G	required	log	fast-export	0	caller: a history-rewriting tool that an agent skill runs
 fast-import	G	required	index-pack	fast-import	3	callers: forge scripts and tests, fleet tests, a history-rewriting tool
-format-patch	E	required	log	format-patch	3	caller: a documented agent workflow, piped to am
+format-patch	E	required	log	format-patch,conformance/commands.tsv,crates/xgit-core/src/pretty.rs,crates/xgit-core/src/pretty/message.rs,crates/xgit-core/src/log_tree.rs,crates/xgit-core/src/log_tree/show.rs	3	caller: a documented agent workflow, piped to am
 am	E	required	apply,commit,mailinfo	am	2	caller: a documented agent workflow, fed by format-patch
 mailinfo	E	required	-	mailinfo	0	run by am
 mailsplit	E	required	-	-	0	run by am
-range-diff	E	required	log	range-diff	2	callers: agent skills for upgrades and rebases
+range-diff	E	required	log	range-diff,conformance/commands.tsv,conformance/modules.tsv,crates/xgit-core/src/format_patch.rs,crates/xgit-core/src/linear_assignment.rs	2	callers: agent skills for upgrades and rebases
 replace	D	required	update-ref	replace	2	callers: git-build and XSH tests
 sparse-checkout	C	required	read-tree	sparse,index,unpack-trees,conformance/commands.tsv,crates/xgit-cli/src/commands/cat_file.rs,crates/xgit-cli/src/commands/check_attr.rs,crates/xgit-cli/src/commands/checkout_index.rs,crates/xgit-cli/src/commands/clean.rs,crates/xgit-cli/src/commands/ls_files.rs,crates/xgit-cli/src/commands/read_tree.rs,crates/xgit-cli/src/commands/rev_parse.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/write_tree.rs,tools/conform/src/plan.rs	2	callers: the CI checkout action on every run, git-build and agent harness tests
 bisect	D	required	rev-list,checkout	bisect-cmd	4	callers: agent skills and a benchmark harness
@@ -148,7 +148,7 @@ credential-cache	F	excluded	credential	-	0	owner decision 2026-12-24: no caller 
 credential-cache--daemon	F	excluded	credential-cache	-	0	owner decision 2026-12-24: started only by credential-cache
 credential-store	F	required	credential	-	0	caller: the credential tests of gh
 daemon	F	excluded	upload-pack	daemon	0	owner decision 2026-12-24: no caller found by source scan or trace
-fsmonitor--daemon	C	required	status	fsmonitor	0	caller: the git tuning command of usr, on macOS
+fsmonitor--daemon	C	required	status	fsmonitor,crates/xgit-core/src/index.rs,crates/xgit-core/src/index/refresh.rs,crates/xgit-core/src/index/write.rs,crates/xgit-core/src/wt_status/fsmonitor.rs,crates/xgit-core/src/wt_status/collect.rs,crates/xgit-cli/src/commands/update_index.rs,crates/xgit-cli/src/commands/version.rs,crates/xgit-cli/tests/fsmonitor_daemon.rs,conformance/commands.tsv,docs/provenance.tsv	0	caller: the git tuning command of usr, on macOS
 filter-branch	E	excluded	-	-	1	owner decision 2026-12-24: no caller found by source scan or trace: the hit is test data of a shell linter
 history	E	excluded	cherry-pick	history	20	owner decision 2026-12-24: no caller found by source scan or trace: census hits are the ordinary word
 replay	E	excluded	cherry-pick	replay	0	owner decision 2026-12-24: no caller found by source scan or trace

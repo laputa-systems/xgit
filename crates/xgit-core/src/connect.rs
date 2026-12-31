@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
@@ -47,6 +47,30 @@ fn parse_protocol_version(value: &[u8]) -> Option<ProtocolVersion> {
         b"1" => Some(ProtocolVersion::V1),
         b"2" => Some(ProtocolVersion::V2),
         _ => None,
+    }
+}
+
+/// Upstream `CONNECT_IPV4` / `CONNECT_IPV6` bits for `git_connect`.
+pub const CONNECT_IPV4: u8 = 1 << 0;
+pub const CONNECT_IPV6: u8 = 1 << 1;
+
+/// An address family option for a transport connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Family {
+    #[default]
+    Auto,
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    /// The `git_connect` flags that ask for this family.
+    pub fn flags(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Ipv4 => CONNECT_IPV4,
+            Self::Ipv6 => CONNECT_IPV6,
+        }
     }
 }
 
@@ -366,6 +390,9 @@ fn repository_at(environment: &Environment, candidate: &Path) -> Result<Option<R
     if let Some(parent) = canonical.parent() {
         scoped.set("GIT_CEILING_DIRECTORIES", parent.as_os_str());
     }
+    // `enter_repo` names the repository it opens; upstream applies safe.bareRepository
+    // only when it discovers a repository that no argument names.
+    scoped.push_config(b"safe.bareRepository", Some(b"all"));
     match Repository::discover(&scoped, &canonical)? {
         Discovery::Found(repository) if repository.git_dir == canonical => Ok(Some(repository)),
         _ => Ok(None),
@@ -437,14 +464,48 @@ fn spawn_upload_pack(environment: &Environment, program: &[u8], path: &[u8], ver
     start_child(&clean, vec![OsString::from_vec(command)], true, "transport/file")
 }
 
+/// Starts the command of an `ext::` URL, as upstream `builtin/remote-ext.c` runs the program
+/// a remote names for itself, with pipes on its standard input and output.
+pub(crate) fn spawn_ext(environment: &Environment, arguments: Vec<Vec<u8>>) -> Result<Tunnel> {
+    let arguments: Vec<OsString> = arguments.into_iter().map(OsString::from_vec).collect();
+    start_child(environment, arguments, false, "remote-ext")
+}
+
+/// A port suffix that C `strtol` accepts as a whole number below 65536.
+fn port_number(text: &[u8]) -> Option<u16> {
+    let mut index = 0;
+    while text.get(index).is_some_and(|&byte| crate::ctype::is_space(byte)) {
+        index += 1;
+    }
+    let negative = match text.get(index) {
+        Some(b'-') => {
+            index += 1;
+            true
+        }
+        Some(b'+') => {
+            index += 1;
+            false
+        }
+        _ => false,
+    };
+    let digits = &text[index..];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut value = 0i64;
+    for &digit in digits {
+        value = value.checked_mul(10)?.checked_add(i64::from(digit - b'0'))?;
+    }
+    if negative {
+        value = -value;
+    }
+    u16::try_from(value).ok()
+}
+
 fn split_port(host: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     if let Some(colon) = host.iter().position(|&byte| byte == b':') {
         let after = &host[colon + 1..];
-        if !after.is_empty()
-            && after.len() <= 5
-            && after.iter().all(u8::is_ascii_digit)
-            && after.iter().fold(0u32, |port, &digit| port * 10 + u32::from(digit - b'0')) < 65536
-        {
+        if !after.is_empty() && port_number(after).is_some() {
             return (host[..colon].to_vec(), Some(after.to_vec()));
         }
         if after.is_empty() {
@@ -465,7 +526,7 @@ fn strip_brackets(host: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
         let rest = &host[close + 1..];
         if rest.first() == Some(&b':') {
             let port = &rest[1..];
-            if !port.is_empty() && port.iter().all(u8::is_ascii_digit) {
+            if !port.is_empty() && port_number(port).is_some() {
                 return (inner, Some(port.to_vec()));
             }
         }
@@ -507,13 +568,10 @@ fn override_ssh_variant(environment: &Environment, config: &Config) -> Result<Ss
 }
 
 fn first_command_word(command: &[u8]) -> Vec<u8> {
-    let command = command.iter().copied().skip_while(|byte| byte.is_ascii_whitespace()).collect::<Vec<_>>();
-    if command.first() == Some(&b'\'')
-        && let Some((word, _)) = quote::shell_unquote(&command)
-    {
-        return word;
+    match quote::split_cmdline(command) {
+        Ok(words) => words.into_iter().next().unwrap_or_default(),
+        Err(_) => Vec::new(),
     }
-    command.into_iter().take_while(|byte| !byte.is_ascii_whitespace()).collect()
 }
 
 fn determine_ssh_variant(environment: &Environment, config: &Config, ssh: &[u8], is_cmdline: bool) -> Result<SshVariant> {
@@ -537,11 +595,27 @@ fn push_ssh_options(
     variant: SshVariant,
     port: Option<&[u8]>,
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<()> {
     if variant == SshVariant::Ssh && version.number() > 0 {
         arguments.push("-o".into());
         arguments.push("SendEnv=GIT_PROTOCOL".into());
         environment.set("GIT_PROTOCOL", format!("version={}", version.number()));
+    }
+    if flags & (CONNECT_IPV4 | CONNECT_IPV6) != 0 {
+        let option = if flags & CONNECT_IPV4 != 0 { "-4" } else { "-6" };
+        match variant {
+            SshVariant::Auto => return Err(Error::fatal("ssh variant 'auto' cannot set the address family")),
+            SshVariant::Simple => {
+                return Err(Error::fatal(message([
+                    &"ssh variant 'simple' does not support " as _,
+                    &option as _,
+                ])));
+            }
+            SshVariant::Ssh | SshVariant::Plink | SshVariant::Putty | SshVariant::TortoisePlink => {
+                arguments.push(option.into());
+            }
+        }
     }
     if variant == SshVariant::TortoisePlink {
         arguments.push("-batch".into());
@@ -569,10 +643,11 @@ fn detect_ssh_variant(
     version: ProtocolVersion,
     host: &[u8],
     use_shell: bool,
+    flags: u8,
 ) -> SshVariant {
     let mut arguments = vec![OsString::from_vec(ssh.to_vec()), "-G".into()];
     let mut probe_environment = environment.clone();
-    let _ = push_ssh_options(&mut arguments, &mut probe_environment, SshVariant::Ssh, port, version);
+    let _ = push_ssh_options(&mut arguments, &mut probe_environment, SshVariant::Ssh, port, version, flags);
     arguments.push(OsString::from_vec(host.to_vec()));
     let mut child = ChildProcess::new(&probe_environment, arguments);
     child.shell = use_shell;
@@ -590,10 +665,13 @@ fn spawn_ssh(
     path: &[u8],
     program: &[u8],
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<Tunnel> {
-    let (host, mut port) = strip_brackets(host);
+    let (mut host, mut port) = strip_brackets(host);
     if port.is_none() {
-        port = split_port(&host).1;
+        let (stripped, split) = split_port(&host);
+        host = stripped;
+        port = split;
     }
     let mut clean = environment.clone();
     for name in LOCAL_REPO_ENV {
@@ -613,7 +691,7 @@ fn spawn_ssh(
     };
     let mut variant = determine_ssh_variant(environment, config, &ssh, ssh_is_command)?;
     if variant == SshVariant::Auto {
-        variant = detect_ssh_variant(&clean, &ssh, port.as_deref(), version, &host, use_shell);
+        variant = detect_ssh_variant(&clean, &ssh, port.as_deref(), version, &host, use_shell, flags);
     }
     if looks_like_option(&host) {
         return Err(Error::fatal(message([
@@ -623,13 +701,86 @@ fn spawn_ssh(
         ])));
     }
     let mut arguments = vec![OsString::from_vec(ssh)];
-    push_ssh_options(&mut arguments, &mut clean, variant, port.as_deref(), version)?;
+    push_ssh_options(&mut arguments, &mut clean, variant, port.as_deref(), version, flags)?;
     arguments.push(OsString::from_vec(host));
     let mut command = program.to_vec();
     command.push(b' ');
     quote::shell(path, &mut command);
     arguments.push(OsString::from_vec(command));
     start_child(&clean, arguments, use_shell, "transport/ssh")
+}
+
+/// The `core.gitproxy` command for `host`, if one is configured. Upstream `git_use_proxy`
+/// and `git_proxy_command_options`.
+fn git_use_proxy(environment: &Environment, config: &Config, host: &[u8]) -> Result<Option<Vec<u8>>> {
+    if let Some(value) = environment.get("GIT_PROXY_COMMAND") {
+        let value = value.as_bytes();
+        return Ok((!value.is_empty()).then(|| value.to_vec()));
+    }
+    for entry in config.get_all("core.gitproxy") {
+        let value = entry.string()?;
+        let matchlen = match value.windows(5).position(|window| window == b" for ") {
+            None => Some(value.len()),
+            Some(for_pos) => {
+                let suffix = &value[for_pos + 5..];
+                if host.len() >= suffix.len()
+                    && host.ends_with(suffix)
+                    && (host.len() == suffix.len() || host[host.len() - suffix.len() - 1] == b'.')
+                {
+                    Some(for_pos)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(matchlen) = matchlen {
+            let selected = if matchlen == 4 && &value[..matchlen] == b"none" {
+                b"" as &[u8]
+            } else {
+                &value[..matchlen]
+            };
+            return Ok((!selected.is_empty()).then(|| selected.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+fn spawn_git_proxy(environment: &Environment, command: &[u8], host: &[u8]) -> Result<Tunnel> {
+    let (host, port) = strip_brackets(host);
+    let port = port.unwrap_or_else(|| b"9418".to_vec());
+    if looks_like_option(&host) {
+        return Err(Error::fatal(message([
+            &"strange hostname '" as _,
+            &host as _,
+            &"' blocked" as _,
+        ])));
+    }
+    if looks_like_option(&port) {
+        return Err(Error::fatal(message([
+            &"strange port '" as _,
+            &port as _,
+            &"' blocked" as _,
+        ])));
+    }
+    let arguments = vec![
+        OsString::from_vec(command.to_vec()),
+        OsString::from_vec(host),
+        OsString::from_vec(port),
+    ];
+    let mut child = ChildProcess::new(environment, arguments);
+    child.shell = false;
+    child.stdin = Stream::Pipe;
+    child.stdout = Stream::Pipe;
+    child.stderr = Stream::Inherit;
+    child.class = Some("transport/git");
+    let notices = Notices::default();
+    match child.start(&notices) {
+        Ok(running) => Ok(Tunnel::from_child(running)),
+        Err(_) => {
+            let _ = notices.write_to(&mut io::stderr().lock());
+            Err(Error::fatal(message([&"cannot start proxy " as _, &command as _])))
+        }
+    }
 }
 
 fn spawn_git_daemon(
@@ -639,29 +790,47 @@ fn spawn_git_daemon(
     path: &[u8],
     program: &[u8],
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<Tunnel> {
-    if environment.get("GIT_PROXY_COMMAND").is_some()
-        || config.string("core.gitproxy")?.is_some_and(|value| !value.is_empty())
-    {
-        return Err(Error::unsupported("a proxy for the git:// protocol"));
-    }
     let target_host = environment
         .get("GIT_OVERRIDE_VIRTUAL_HOST")
         .map_or_else(|| host.to_vec(), |host| host.as_bytes().to_vec());
     if target_host.contains(&b'\n') || path.contains(&b'\n') {
         return Err(Error::fatal("newline is forbidden in git:// hosts and repo paths"));
     }
-    let (name, port) = strip_brackets(host);
-    let port = port.unwrap_or_else(|| b"9418".to_vec());
-    let port: u16 = port.iter().fold(0u16, |value, &digit| value * 10 + u16::from(digit - b'0'));
-    let name = String::from_utf8(name).map_err(|_| {
-        Error::fatal(message([&"unable to look up " as _, &host as _]))
-    })?;
-    let address = format!("{name}:{port}");
-    let socket = TcpStream::connect(&address).map_err(|_| {
-        Error::fatal(message([&"unable to connect to " as _, &host as _]))
-    })?;
-    let writer = socket.try_clone().map_err(|_| Error::fatal("unable to connect"))?;
+    let mut tunnel = if let Some(command) = git_use_proxy(environment, config, host)? {
+        spawn_git_proxy(environment, &command, host)?
+    } else {
+        let (name, port) = strip_brackets(host);
+        let port = port.unwrap_or_else(|| b"9418".to_vec());
+        let port = port_number(&port).ok_or_else(|| {
+            Error::fatal(message([&"unknown port " as _, &port as _]))
+        })?;
+        let name = String::from_utf8(name).map_err(|_| {
+            Error::fatal(message([&"unable to look up " as _, &host as _]))
+        })?;
+        let address = format!("{name}:{port}");
+        let unable = || Error::fatal(message([&"unable to connect to " as _, &host as _]));
+        let addresses = address.to_socket_addrs().map_err(|_| unable())?;
+        let socket = addresses
+            .filter(|address| {
+                if flags & CONNECT_IPV4 != 0 {
+                    address.is_ipv4()
+                } else if flags & CONNECT_IPV6 != 0 {
+                    address.is_ipv6()
+                } else {
+                    true
+                }
+            })
+            .find_map(|address| TcpStream::connect(address).ok())
+            .ok_or_else(unable)?;
+        let writer = socket.try_clone().map_err(|_| Error::fatal("unable to connect"))?;
+        Tunnel {
+            read: Some(ReadEnd::Socket(socket)),
+            write: Some(WriteEnd::Socket(writer)),
+            child: None,
+        }
+    };
     let mut request = Vec::new();
     request.extend_from_slice(program);
     request.push(b' ');
@@ -675,11 +844,6 @@ fn spawn_git_daemon(
         request.extend_from_slice(format!("version={}", version.number()).as_bytes());
         request.push(0);
     }
-    let mut tunnel = Tunnel {
-        read: Some(ReadEnd::Socket(socket)),
-        write: Some(WriteEnd::Socket(writer)),
-        child: None,
-    };
     if crate::pktline::write(&mut tunnel, &request).is_err() {
         return Err(Error::fatal("the remote end hung up unexpectedly"));
     }
@@ -693,8 +857,18 @@ pub fn connect(
     url: &[u8],
     program: &[u8],
     version: ProtocolVersion,
+    flags: u8,
 ) -> Result<Connection> {
     let parsed = parse_connect_url(url)?;
+    // Upstream `git_connect` guards every scheme except `git://` before it asks
+    // whether the transport is allowed or starts anything.
+    if parsed.scheme != UrlScheme::Git && looks_like_option(&parsed.path) {
+        return Err(Error::fatal(message([
+            &"strange pathname '" as _,
+            &parsed.path as _,
+            &"' blocked" as _,
+        ])));
+    }
     match parsed.scheme {
         UrlScheme::Local | UrlScheme::File => {
             check_transport_allowed(environment, config, "file")?;
@@ -708,18 +882,15 @@ pub fn connect(
         }
         UrlScheme::Ssh => {
             check_transport_allowed(environment, config, "ssh")?;
-            if looks_like_option(&parsed.path) {
-                return Err(Error::fatal(message([
-                    &"strange pathname '" as _,
-                    &parsed.path as _,
-                    &"' blocked" as _,
-                ])));
-            }
-            Ok(Connection::Tunnel(spawn_ssh(environment, config, &parsed.host, &parsed.path, program, version)?))
+            Ok(Connection::Tunnel(spawn_ssh(
+                environment, config, &parsed.host, &parsed.path, program, version, flags,
+            )?))
         }
         UrlScheme::Git => {
             check_transport_allowed(environment, config, "git")?;
-            Ok(Connection::Tunnel(spawn_git_daemon(environment, config, &parsed.host, &parsed.path, program, version)?))
+            Ok(Connection::Tunnel(spawn_git_daemon(
+                environment, config, &parsed.host, &parsed.path, program, version, flags,
+            )?))
         }
         UrlScheme::Unknown => Err(Error::fatal(message([
             &"protocol '" as _,
@@ -764,8 +935,129 @@ mod tests {
     #[test]
     fn hosts_lose_only_a_numeric_port() {
         assert_eq!(split_port(b"host:22"), (b"host".to_vec(), Some(b"22".to_vec())));
+        assert_eq!(split_port(b"host:000022"), (b"host".to_vec(), Some(b"000022".to_vec())));
+        assert_eq!(split_port(b"host:"), (b"host".to_vec(), None));
         assert_eq!(split_port(b"host:abc"), (b"host:abc".to_vec(), None));
+        assert_eq!(split_port(b"host:65536"), (b"host:65536".to_vec(), None));
         assert_eq!(strip_brackets(b"[::1]:22"), (b"::1".to_vec(), Some(b"22".to_vec())));
+        assert_eq!(strip_brackets(b"[::1]:65536"), (b"::1".to_vec(), None));
         assert_eq!(strip_brackets(b"user@host"), (b"user@host".to_vec(), None));
+    }
+
+    fn config_with(name: &str, text: &[u8]) -> (PathBuf, Environment, Config) {
+        let (root, environment) = bare_fixture(name);
+        let path = root.join("settings");
+        fs::write(&path, text).unwrap();
+        let config = Config::from_file(&environment, &path, crate::config::Scope::Local).unwrap();
+        (root, environment, config)
+    }
+
+    #[test]
+    fn gitproxy_commands_match_hosts_by_domain_suffix() {
+        let (root, environment, config) = config_with(
+            "proxy-suffix",
+            b"[core]\n\tgitproxy = first for kernel.org\n\tgitproxy = second for example.com\n\tgitproxy = fallback\n",
+        );
+        let select = |host: &[u8]| git_use_proxy(&environment, &config, host).unwrap();
+        assert_eq!(select(b"www.kernel.org"), Some(b"first".to_vec()));
+        assert_eq!(select(b"kernel.org"), Some(b"first".to_vec()));
+        assert_eq!(select(b"sub.example.com"), Some(b"second".to_vec()));
+        assert_eq!(select(b"notkernel.org"), Some(b"fallback".to_vec()));
+        assert_eq!(select(b"example.com:9418"), Some(b"fallback".to_vec()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitproxy_none_and_environment_win_over_later_entries() {
+        let (root, environment, config) = config_with(
+            "proxy-none",
+            b"[core]\n\tgitproxy = none for example.com\n\tgitproxy = fallback\n",
+        );
+        assert_eq!(git_use_proxy(&environment, &config, b"example.com").unwrap(), None);
+        assert_eq!(git_use_proxy(&environment, &config, b"example.net").unwrap(), Some(b"fallback".to_vec()));
+        let mut with_env = environment.clone();
+        with_env.set("GIT_PROXY_COMMAND", "from-env");
+        assert_eq!(git_use_proxy(&with_env, &config, b"example.net").unwrap(), Some(b"from-env".to_vec()));
+        with_env.set("GIT_PROXY_COMMAND", "");
+        assert_eq!(git_use_proxy(&with_env, &config, b"example.net").unwrap(), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_proxy_does_not_start_for_a_dashed_host() {
+        let (root, environment, config) = config_with("proxy-dash-host", b"[core]\n\tgitproxy = ./proxy\n");
+        let error = connect(
+            &environment,
+            &config,
+            b"git://-remote/repo.git",
+            b"git-upload-pack",
+            ProtocolVersion::V2,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            Error::Fatal(message([&"strange hostname '-remote' blocked" as _]))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn bare_fixture(name: &str) -> (PathBuf, Environment) {
+        let root = std::env::temp_dir().join(format!("xgit-connect-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo.git");
+        fs::create_dir_all(repo.join("objects")).unwrap();
+        fs::create_dir_all(repo.join("refs/heads")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::write(repo.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(repo.join("config"), b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n").unwrap();
+        let mut vars = vec![
+            (OsString::from("HOME"), root.join("home").into_os_string()),
+            (OsString::from("XDG_CONFIG_HOME"), root.join("xdg").into_os_string()),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            (OsString::from("GIT_CONFIG_GLOBAL"), root.join("home/gitconfig").into_os_string()),
+        ];
+        vars.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+        (root, Environment::new(vars))
+    }
+
+    #[test]
+    fn a_path_that_looks_like_an_option_is_blocked_before_connecting() {
+        let (root, environment) = bare_fixture("dash-path");
+        let config = Config::default();
+        let blocked = |url: &[u8], program: &[u8], path: &[u8]| {
+            let error = connect(&environment, &config, url, program, ProtocolVersion::V2, 0).unwrap_err();
+            assert_eq!(
+                error,
+                Error::Fatal(message([&"strange pathname '" as _, &path as _, &"' blocked" as _])),
+                "{url:?}"
+            );
+        };
+        blocked(b"-repo.git", b"git-upload-pack", b"-repo.git");
+        blocked(b"-repo.git", b"git-receive-pack", b"-repo.git");
+        blocked(b"host:-repo.git", b"git-upload-pack", b"-repo.git");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_named_bare_repository_is_opened_despite_explicit_bare_policy() {
+        let (root, environment) = bare_fixture("bare");
+        fs::write(root.join("home/gitconfig"), b"[safe]\n\tbareRepository = explicit\n").unwrap();
+        let repo = root.join("repo.git");
+        let opened = open_local_repository(&environment, repo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(opened.git_dir, fs::canonicalize(&repo).unwrap());
+        assert!(opened.is_bare());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_named_repository_still_checks_dubious_ownership() {
+        let (root, mut environment) = bare_fixture("owner");
+        environment.set("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        let repo = root.join("repo.git");
+        assert!(open_local_repository(&environment, repo.as_os_str().as_bytes()).is_err());
+        environment.push_config(b"safe.directory", Some(b"*"));
+        assert!(open_local_repository(&environment, repo.as_os_str().as_bytes()).is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 }

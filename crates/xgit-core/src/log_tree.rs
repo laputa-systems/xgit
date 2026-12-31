@@ -3,9 +3,17 @@
 //! Decorations are loaded once per invocation and attached to objects the way
 //! `add_name_decoration` prepends them.
 
+pub mod remerge;
 mod show;
 
-pub use show::{LogTree, LogTreeOptions};
+// line_log is a crate-root module; lib.rs is outside this unit's owned paths, so declare it here.
+#[path = "line_log.rs"]
+pub mod line_log;
+
+pub use show::{
+    fmt_output_commit, fmt_output_subject, LogTree, LogTreeOptions, PatchMailOptions, PatchNaming,
+};
+pub(crate) use show::commit_matches;
 
 use std::collections::HashMap;
 

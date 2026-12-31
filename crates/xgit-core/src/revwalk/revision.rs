@@ -4,7 +4,6 @@
 //! computes the same limited list, history simplification, topological ordering and boundary
 //! output.
 
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -18,8 +17,9 @@ use crate::object::ObjectKind;
 use crate::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
 use crate::odb::{Odb, ReadError, Tag};
 use crate::oid::Oid;
-use crate::pathspec::{Magic, Pathspec};
+use crate::pathspec::{AttrLookup, Magic, Pathspec};
 use crate::refs::{Refs, Resolution};
+use crate::reflog::walk::ReflogWalk;
 use crate::repository::{Discovery, Repository};
 use crate::run_command::{ChildProcess, Stream};
 use crate::wildmatch;
@@ -45,6 +45,9 @@ pub(super) const NOT_USER_GIVEN_FLAG: u32 = 1 << 25;
 pub const NOT_USER_GIVEN: u32 = NOT_USER_GIVEN_FLAG;
 pub const ANCESTRY_PATH: u32 = 1 << 27;
 pub(super) const CHILD_VISITED: u32 = 1 << 28;
+
+pub const KEPT_PACK_ON_DISK: u32 = 1 << 0;
+pub const KEPT_PACK_IN_CORE: u32 = 1 << 1;
 
 const TIME_MAX: i64 = i64::MAX;
 
@@ -78,6 +81,7 @@ pub struct RevOptions {
     pub remove_empty_trees: bool,
     pub prune: bool,
     pub show_pulls: bool,
+    pub full_diff: bool,
     pub boundary: u8,
     pub left_right: bool,
     pub left_only: bool,
@@ -94,6 +98,8 @@ pub struct RevOptions {
     pub edge_hint: bool,
     pub edge_hint_aggressive: bool,
     pub unpacked: bool,
+    pub no_kept_objects: bool,
+    pub keep_pack_cache_flags: u32,
     pub tree_blobs_in_commit_order: bool,
     pub verify_objects: bool,
     pub exclude_promisor_objects: bool,
@@ -112,6 +118,10 @@ pub struct RevOptions {
     pub filter_given: bool,
     pub show_notes: bool,
     pub verbose_header: bool,
+    /// Disambiguate revision words as commits or tags leading to commits.
+    ///
+    /// Upstream `revarg_opt & REVARG_COMMITTISH`.
+    pub revarg_committish: bool,
 }
 
 impl Default for RevOptions {
@@ -138,6 +148,7 @@ impl Default for RevOptions {
             remove_empty_trees: false,
             prune: false,
             show_pulls: false,
+            full_diff: false,
             boundary: 0,
             left_right: false,
             left_only: false,
@@ -154,6 +165,8 @@ impl Default for RevOptions {
             edge_hint: false,
             edge_hint_aggressive: false,
             unpacked: false,
+            no_kept_objects: false,
+            keep_pack_cache_flags: 0,
             tree_blobs_in_commit_order: false,
             verify_objects: false,
             exclude_promisor_objects: false,
@@ -172,6 +185,7 @@ impl Default for RevOptions {
             filter_given: false,
             show_notes: false,
             verbose_header: false,
+            revarg_committish: false,
         }
     }
 }
@@ -208,6 +222,7 @@ pub struct RevCommit {
     pub parents: Vec<Oid>,
     pub orig_parents: Vec<Oid>,
     pub children: Vec<Oid>,
+    pub saved_parents: Option<Vec<Oid>>,
     pub present: bool,
     pub bisect_distance: Option<i32>,
 }
@@ -228,12 +243,12 @@ pub struct Revision<'a> {
     pub(super) refs: &'a Refs,
     pub(super) names: ObjectNames<'a>,
     pub(super) walk: Walk<'a>,
-    commit_graph: OnceCell<Option<commit_graph::CommitGraph>>,
     pub(super) config: &'a Config,
     pub options: RevOptions,
     pub(super) nodes: Vec<Node>,
     pub(super) index: HashMap<Oid, usize>,
     pub(super) object_flags: HashMap<Oid, u32>,
+    pub(super) sources: HashMap<Oid, Vec<u8>>,
     pub(super) pending: Vec<Pending>,
     pub(super) objects_pending: Vec<Pending>,
     pub(super) ref_excluded: Vec<Vec<u8>>,
@@ -242,10 +257,15 @@ pub struct Revision<'a> {
     pub(super) missing_commits: Vec<Oid>,
     pub(super) missing_commit_set: HashSet<Oid>,
     pub(super) initial_commits: Vec<Oid>,
+    pub(super) limited_input: bool,
     pub(super) prepared_commits: Vec<Oid>,
     pub(super) work: VecDeque<Oid>,
     pub(super) children_of: HashMap<Oid, Vec<Oid>>,
+    pub(super) saved_parents: HashMap<Oid, Vec<Oid>>,
     pub(super) prune_data: Pathspec,
+    pub(super) prune_attrs: Option<AttrLookup<'a>>,
+    pub(super) reflog: Option<ReflogWalk>,
+    pub(super) reflog_time: Option<i64>,
     pub(super) rev_input_given: bool,
     pub(super) boundary_commits: Vec<Oid>,
     pub(super) boundary_queue: VecDeque<Oid>,
@@ -260,6 +280,7 @@ pub struct Revision<'a> {
     pub(super) reversed_commits: Option<Vec<RevCommit>>,
     pub(super) reversed_pos: usize,
     pub(super) bisect_distances: HashMap<Oid, i32>,
+    kept_packs: Option<Vec<crate::packidx::PackIndex>>,
     bloom_settings: Option<crate::bloom::BloomFilterSettings>,
     bloom_keyvecs: Vec<crate::bloom::BloomKeyVec>,
     bloom_active: bool,
@@ -286,12 +307,12 @@ impl<'a> Revision<'a> {
             refs,
             names: ObjectNames::new(repository, environment, directory, refs, odb),
             walk: Walk::new(odb, repository, environment, directory),
-            commit_graph: OnceCell::new(),
             config,
             options: RevOptions::default(),
             nodes: Vec::new(),
             index: HashMap::new(),
             object_flags: HashMap::new(),
+            sources: HashMap::new(),
             pending: Vec::new(),
             objects_pending: Vec::new(),
             ref_excluded: Vec::new(),
@@ -300,10 +321,15 @@ impl<'a> Revision<'a> {
             missing_commits: Vec::new(),
             missing_commit_set: HashSet::new(),
             initial_commits: Vec::new(),
+            limited_input: false,
             prepared_commits: Vec::new(),
             work: VecDeque::new(),
             children_of: HashMap::new(),
+            saved_parents: HashMap::new(),
             prune_data: Pathspec::default(),
+            prune_attrs: None,
+            reflog: None,
+            reflog_time: None,
             rev_input_given: false,
             boundary_commits: Vec::new(),
             boundary_queue: VecDeque::new(),
@@ -318,6 +344,7 @@ impl<'a> Revision<'a> {
             reversed_commits: None,
             reversed_pos: 0,
             bisect_distances: HashMap::new(),
+            kept_packs: None,
             bloom_settings: None,
             bloom_keyvecs: Vec::new(),
             bloom_active: false,
@@ -340,12 +367,59 @@ impl<'a> Revision<'a> {
         self.environment
     }
 
+    /// Enables `--walk-reflogs` for this walk, as upstream `init_reflog_walk`.
+    pub fn start_reflog_walk(&mut self) {
+        self.reflog.get_or_insert_with(ReflogWalk::default);
+    }
+
+    /// Whether this walk visits reflogs.
+    pub fn walk_reflogs(&self) -> bool {
+        self.reflog.is_some()
+    }
+
+    /// Upstream `date_mode_explicit`: a bare reflog selector prints as a date.
+    pub fn set_reflog_force_date(&mut self, force_date: bool) {
+        if let Some(walk) = self.reflog.as_mut() {
+            walk.set_force_date(force_date);
+        }
+    }
+
+    /// Upstream `add_reflog_for_walk` reached through `handle_revision_arg`: the argument
+    /// names the log and selector a `--walk-reflogs` walk starts from.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the argument or its reflog cannot be read.
+    pub fn add_reflog_argument(&mut self, arg: &[u8], force_date: bool) -> Result<()> {
+        let name = crate::object_name::copy_branchname(
+            self.refs,
+            self.repository,
+            arg,
+            crate::object_name::BranchKind::Any,
+        )?;
+        let now = crate::date::now(self.environment);
+        let walk = self.reflog.get_or_insert_with(ReflogWalk::default);
+        walk.set_force_date(force_date);
+        walk.add(self.refs, &name, now)?;
+        self.rev_input_given = true;
+        Ok(())
+    }
+
+    /// The reflog entry behind the commit [`Self::next_commit`] returned last.
+    pub fn reflog_view(&self) -> Option<&crate::reflog::walk::WalkEntry> {
+        self.reflog.as_ref().and_then(ReflogWalk::last)
+    }
+
     pub fn rev_input_given(&self) -> bool {
         self.rev_input_given
     }
 
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    pub fn pending_oids(&self) -> Vec<Oid> {
+        self.pending.iter().map(|entry| entry.oid).collect()
     }
 
     pub fn missing_commits(&self) -> &[Oid] {
@@ -362,6 +436,11 @@ impl<'a> Revision<'a> {
 
     pub fn object_flags(&self, oid: &Oid) -> u32 {
         self.object_flags.get(oid).copied().unwrap_or(0)
+    }
+
+    /// Upstream `revs->sources`: the name each commit was reached by first.
+    pub fn take_sources(&mut self) -> HashMap<Oid, Vec<u8>> {
+        std::mem::take(&mut self.sources)
     }
 
     pub fn set_object_flags(&mut self, oid: Oid, bits: u32) {
@@ -392,6 +471,12 @@ impl<'a> Revision<'a> {
 
     pub fn prepared_commits(&self) -> &[Oid] {
         &self.prepared_commits
+    }
+
+    /// Whether the walk was limited by an option or a negative revision, as upstream
+    /// `revs.limited` before its own limit walk runs.
+    pub fn limited_input(&self) -> bool {
+        self.limited_input
     }
 
     pub fn children_of(&self, oid: &Oid) -> &[Oid] {
@@ -444,22 +529,7 @@ impl<'a> Revision<'a> {
     }
 
     fn graph(&self) -> Option<&commit_graph::CommitGraph> {
-        self.commit_graph
-            .get_or_init(|| {
-                let (primary, _) = self.odb.directory();
-                let mut object_dirs = vec![primary.to_owned()];
-                object_dirs.extend(self.odb.alternates());
-                commit_graph::prepare_commit_graph(
-                    self.repository,
-                    self.environment,
-                    self.refs,
-                    self.odb.notices(),
-                    &object_dirs,
-                )
-                .ok()
-                .flatten()
-            })
-            .as_ref()
+        self.walk.graph()
     }
 
     fn object_kind(&self, oid: &Oid) -> Result<Option<ObjectKind>> {
@@ -567,6 +637,16 @@ impl<'a> Revision<'a> {
         mode: Option<u16>,
     ) -> Result<()> {
         let Some(kind) = self.get_reference(name, oid, flags)? else { return Ok(()) };
+        if kind == ObjectKind::Commit && self.reflog.is_some() {
+            if self.options.no_walk && self.flags(oid) & UNINTERESTING != 0 {
+                self.options.no_walk = false;
+            }
+            let now = crate::date::now(self.environment);
+            if let Some(walk) = self.reflog.as_mut() {
+                walk.add(self.refs, name, now)?;
+            }
+            return Ok(());
+        }
         self.add_pending_kind(oid, kind, name.to_vec(), path, mode);
         Ok(())
     }
@@ -579,6 +659,45 @@ impl<'a> Revision<'a> {
         match self.names.resolve(name, &NameOptions { hint: Hint::Committish, ..NameOptions::default() })? {
             Answer::Found(named) => Ok(Some(named.oid)),
             _ => Ok(None),
+        }
+    }
+
+    /// Upstream `check_single_commit`: the one positive commit a line-level log starts from.
+    pub fn single_positive_commit(&self) -> Result<Oid> {
+        let mut found: Option<(Oid, Vec<u8>)> = None;
+        for entry in &self.pending {
+            if self.flags(entry.oid) & UNINTERESTING != 0 {
+                continue;
+            }
+            let peeled = match self.odb.peel_tags(&entry.oid) {
+                Ok(Some((peeled, _))) => peeled,
+                Ok(None) => entry.oid,
+                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                Err(ReadError::Failed(error)) => return Err(error),
+            };
+            let kind = self.object_kind(&peeled)?;
+            if kind != Some(ObjectKind::Commit) {
+                return Err(Error::Fatal(
+                    [b"Non commit ".as_slice(), &entry.name, b"?"].concat(),
+                ));
+            }
+            if let Some((_, first)) = &found {
+                return Err(Error::Fatal(
+                    [
+                        b"More than one commit to dig from: ".as_slice(),
+                        first,
+                        b" and ",
+                        &entry.name,
+                        b"?",
+                    ]
+                    .concat(),
+                ));
+            }
+            found = Some((peeled, entry.name.clone()));
+        }
+        match found {
+            Some((oid, _)) => Ok(oid),
+            None => Err(Error::Fatal(b"No commit specified?".to_vec())),
         }
     }
 
@@ -644,10 +763,11 @@ impl<'a> Revision<'a> {
             rest = base;
         }
         let object_flags = flags ^ local_flags;
+        let hint = if self.options.revarg_committish { Hint::Committish } else { Hint::Any };
         let answer = self.names.resolve(
             rest,
             &NameOptions {
-                hint: Hint::Any,
+                hint,
                 ..NameOptions::default()
             },
         )?;
@@ -739,6 +859,15 @@ impl<'a> Revision<'a> {
         };
         actual_flags &= !0;
         let Some(oid) = self.resolve_committish(name)? else { return Ok(false) };
+        if self.options.exclude_promisor_objects
+            && self.object_kind(&oid)?.is_none()
+            && crate::promisor::is_promisor_object(self.odb, &oid)?
+        {
+            if self.options.ignore_missing || self.options.do_not_die_on_missing_objects {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
         let Some(commit) = self.peel_to_commit(oid)? else { return Ok(false) };
         let Some(data) = self.commit_info_with_graph(commit)? else { return Ok(false) };
         if exclude_parent != 0 && exclude_parent > data.parents.len() as i64 {
@@ -884,10 +1013,11 @@ impl<'a> Revision<'a> {
                 status: 129,
             });
         }
+        let ref_paranoia = self.environment.flag("GIT_REF_PARANOIA", true)?;
         match (kind, pattern) {
             (PseudoRef::All, Some(pattern)) => {
                 let real = normalize_glob_pattern(pattern, b"");
-                let all = self.refs.list(b"refs/")?;
+                let all = self.refs.list_advertised(b"refs/", ref_paranoia)?;
                 for reference in all {
                     if !wildmatch::matches(&real, &reference.name, wildmatch::Flags::default()) {
                         continue;
@@ -900,7 +1030,7 @@ impl<'a> Revision<'a> {
                 }
             }
             (PseudoRef::All, None) => {
-                let all = self.refs.list(b"refs/")?;
+                let all = self.refs.list_advertised(b"refs/", ref_paranoia)?;
                 for reference in all {
                     if self.ref_excluded(&reference.name) {
                         continue;
@@ -922,7 +1052,7 @@ impl<'a> Revision<'a> {
                     PseudoRef::All => b"",
                 };
                 let real = pattern.map(|pattern| normalize_glob_pattern(pattern, prefix));
-                let all = self.refs.list(prefix)?;
+                let all = self.refs.list_advertised(prefix, ref_paranoia)?;
                 for reference in all {
                     if let Some(real) = &real
                         && !wildmatch::matches(real, &reference.name, wildmatch::Flags::default())
@@ -1426,6 +1556,11 @@ impl<'a> Revision<'a> {
         self.prune_data = pathspec;
     }
 
+    /// Attributes consulted while matching a pruned pathspec's `:(attr:...)` conditions.
+    pub fn set_prune_attrs(&mut self, attrs: AttrLookup<'a>) {
+        self.prune_attrs = Some(attrs);
+    }
+
     pub fn max_tree_depth(&self) -> Result<i64> {
         Ok(self.config.integer("core.maxtreedepth")?.unwrap_or(2048))
     }
@@ -1447,6 +1582,7 @@ impl<'a> Revision<'a> {
             return Ok(());
         }
         self.prepared = true;
+        self.limited_input = self.options.limited;
         self.runtime_max_count = self.options.max_count;
         self.runtime_skip_count = self.options.skip_count;
         if self.options.simplify_by_decoration {
@@ -1455,9 +1591,23 @@ impl<'a> Revision<'a> {
         if self.options.show_notes {
             return Err(Error::Fatal(b"rev-list does not support display of notes".to_vec()));
         }
+        if self.reflog.is_some() {
+            if self.options.limited {
+                return Err(Error::Fatal(
+                    b"cannot combine --walk-reflogs with history-limiting options".to_vec(),
+                ));
+            }
+            return Ok(());
+        }
         let pending = std::mem::take(&mut self.pending);
         for entry in pending {
             self.handle_pending(entry)?;
+        }
+        if self.options.exclude_promisor_objects {
+            let promised = self.odb.promisor_pack_objects().map_err(Error::from)?;
+            for oid in promised {
+                self.set_flag(oid, UNINTERESTING | SEEN);
+            }
         }
         self.prepare_bloom_filters()?;
         if !self.options.unsorted_input {
@@ -1573,9 +1723,13 @@ impl<'a> Revision<'a> {
                 }
                 self.set_flag(oid, SEEN);
                 self.set_flag(oid, flags);
+                if !name.is_empty() {
+                    self.sources.entry(oid).or_insert(name);
+                }
                 if flags & UNINTERESTING != 0 {
                     self.mark_parents_uninteresting(oid)?;
                     self.options.limited = true;
+                    self.limited_input = true;
                 }
                 if !self.initial_commits.contains(&oid) {
                     self.initial_commits.push(oid);
@@ -1710,6 +1864,7 @@ impl<'a> Revision<'a> {
                 || o.print_parents
                 || o.edge_hint
                 || o.unpacked
+                || o.no_kept_objects
                 || o.graph
                 || o.children
         };
@@ -1776,6 +1931,11 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
     }
 
     fn run(&mut self) -> Result<()> {
+        if self.rev.options.ancestry_path {
+            for oid in self.rev.options.ancestry_path_bottoms.clone() {
+                self.rev.set_flag(oid, ANCESTRY_PATH);
+            }
+        }
         let initial = self.rev.initial_commits.clone();
         for oid in initial {
             self.queue_oid(oid);
@@ -1871,20 +2031,28 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
     }
 
     fn limit_to_ancestry(&mut self) -> Result<()> {
-        let mut bottoms = self.rev.options.ancestry_path_bottoms.clone();
+        let mut bottoms = Vec::new();
+        for bottom in self.rev.options.ancestry_path_bottoms.clone() {
+            let Some(commit) = self.rev.peel_to_commit(bottom)? else {
+                return Err(Error::Failed {
+                    message: format!("could not get commit for --ancestry-path argument {bottom}")
+                        .into_bytes(),
+                    status: 128,
+                });
+            };
+            bottoms.push(commit);
+        }
         if self.rev.options.ancestry_path_implicit_bottoms {
-            let mut found = Vec::new();
             for &commit in &self.rev.initial_commits {
                 if self.rev.flags(commit) & BOTTOM != 0 {
-                    found.push(commit);
+                    bottoms.push(commit);
                 }
             }
-            if found.is_empty() {
+            if bottoms.is_empty() {
                 return Err(Error::Fatal(
                     b"--ancestry-path given but there are no bottom commits".to_vec(),
                 ));
             }
-            bottoms = found;
         }
         for &bottom in &bottoms {
             let flags = self.rev.flags(bottom);
@@ -1979,11 +2147,19 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
                 || self.rev.options.do_not_die_on_missing_objects;
             let present = self.rev.load_node(parent, gently)?;
             if !present {
+                if self.rev.options.exclude_promisor_objects
+                    && crate::promisor::is_promisor_object(self.rev.odb, &parent)?
+                {
+                    if self.rev.options.first_parent_only {
+                        break;
+                    }
+                    continue;
+                }
                 if self.rev.options.do_not_die_on_missing_objects {
                     if self.rev.missing_commit_set.insert(parent) {
                         self.rev.missing_commits.push(parent);
                     }
-                } else if !gently {
+                } else {
                     if let Some(kind) = self.rev.object_kind(&parent)?
                         && kind != ObjectKind::Commit
                     {
@@ -2006,6 +2182,25 @@ impl<'a, 'b> LimitWalk<'a, 'b> {
         }
         Ok(())
     }
+}
+
+/// Splits revision input from standard input into lines without the trailing newline or CR.
+pub fn stdin_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let end = bytes[start..].iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |at| start + at);
+        let mut line = &bytes[start..end];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        lines.push(line.to_vec());
+        if end == bytes.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    lines
 }
 
 fn setting_string(config: &Config, key: &str, spelling: &str) -> Result<Option<Vec<u8>>> {
@@ -2304,6 +2499,7 @@ impl<'a> Revision<'a> {
             parents: node.parents.clone(),
             orig_parents: node.orig_parents.clone(),
             children: self.children_of.get(&oid).cloned().unwrap_or_default(),
+            saved_parents: self.saved_parents.get(&oid).cloned(),
             present: node.present,
             bisect_distance: self.bisect_distances.get(&oid).copied(),
         }
@@ -2388,11 +2584,32 @@ impl<'a> Revision<'a> {
 
     fn get_revision_1(&mut self) -> Result<Option<Oid>> {
         loop {
-            let Some(oid) = self.work.pop_front() else { return Ok(None) };
-            if self.no_walk_mode {
-                self.bloom_before_simplify(oid)?;
+            let oid = if self.reflog.is_some() {
+                let odb = self.odb;
+                let entry = match self.reflog.as_mut() {
+                    Some(walk) => walk.next(odb)?,
+                    None => None,
+                };
+                let Some(entry) = entry else { return Ok(None) };
+                let oid = entry.oid;
+                if !self.load_node(oid, false)? {
+                    continue;
+                }
+                self.clear_flag(oid, SHOWN | SEEN);
+                if self.options.max_age != -1 && entry.entry.time < self.options.max_age {
+                    continue;
+                }
+                self.reflog_time = Some(entry.entry.time);
                 self.try_to_simplify_commit(oid)?;
-            }
+                oid
+            } else {
+                let Some(oid) = self.work.pop_front() else { return Ok(None) };
+                if self.no_walk_mode {
+                    self.bloom_before_simplify(oid)?;
+                    self.try_to_simplify_commit(oid)?;
+                }
+                oid
+            };
             if self.simplify_commit(oid)? {
                 return Ok(Some(oid));
             }
@@ -2402,6 +2619,10 @@ impl<'a> Revision<'a> {
     pub(super) fn simplify_commit(&mut self, oid: Oid) -> Result<bool> {
         let action = self.get_commit_action(oid)?;
         if action && self.options.prune && self.options.dense && self.want_ancestry() {
+            if self.options.full_diff {
+                let parents = self.nodes[self.index[&oid]].parents.clone();
+                self.saved_parents.entry(oid).or_insert(parents);
+            }
             self.rewrite_parents(oid)?;
         }
         Ok(action)
@@ -2422,14 +2643,18 @@ impl<'a> Revision<'a> {
         if self.options.unpacked && self.is_packed(&oid)? {
             return Ok(false);
         }
+        if self.options.no_kept_objects && self.object_in_kept_pack(&oid)? {
+            return Ok(false);
+        }
         if flags & UNINTERESTING != 0 {
             return Ok(false);
         }
         let node = &self.nodes[self.index[&oid]];
-        if self.options.min_age != -1 && node.date > self.options.min_age {
+        let date = self.reflog_time.unwrap_or(node.date);
+        if self.options.min_age != -1 && date > self.options.min_age {
             return Ok(false);
         }
-        if self.options.max_age_as_filter != -1 && node.date < self.options.max_age_as_filter {
+        if self.options.max_age_as_filter != -1 && date < self.options.max_age_as_filter {
             return Ok(false);
         }
         if self.options.min_parents != 0 || self.options.max_parents >= 0 {
@@ -2466,6 +2691,20 @@ impl<'a> Revision<'a> {
             Err(ReadError::Corrupt(text)) => Err(Error::Fatal(text)),
             Err(ReadError::Failed(error)) => Err(error),
         }
+    }
+
+    fn object_in_kept_pack(&mut self, oid: &Oid) -> Result<bool> {
+        if self.options.keep_pack_cache_flags == 0 {
+            return Ok(false);
+        }
+        if self.kept_packs.is_none() {
+            let flags = self.options.keep_pack_cache_flags;
+            self.kept_packs = Some(crate::packwrite::kept_pack_indices(self.odb, flags)?);
+        }
+        Ok(self
+            .kept_packs
+            .as_ref()
+            .is_some_and(|packs| packs.iter().any(|index| index.find(oid).is_some())))
     }
 }
 

@@ -13,7 +13,7 @@ use super::{
     MIDX_CHUNKID_REVINDEX, MIDX_CHUNK_ALIGNMENT, MIDX_CHUNK_FANOUT_SIZE,
     MIDX_CHUNK_LARGE_OFFSET_WIDTH, MIDX_CHUNK_OFFSET_WIDTH, MIDX_HEADER_SIZE,
     MIDX_LARGE_OFFSET_NEEDED, MIDX_SIGNATURE, MIDX_VERSION_V1, MIDX_VERSION_V2, cmp_idx_or_pack_name,
-    midx_chain_filename, midx_filename, oid_version, split_midx_filename_ext,
+    midx_chain_filename, midx_filename, oid_version, split_midx_filename_ext, ReadFlags,
 };
 
 #[derive(Clone, Debug)]
@@ -212,6 +212,23 @@ impl MultiPackIndex {
         self.layers.iter().position(|layer| layer.checksum.to_string() == checksum)
     }
 
+    /// Whether the tip layer carries a bitmapped-packs chunk.
+    pub(crate) fn btmp_chunk_present(&self) -> bool {
+        self.tip().is_some_and(|layer| layer.btmp_chunk().is_some())
+    }
+
+    /// The `(bitmap_pos, bitmap_nr)` of a pack in the multi-pack bitmap order.
+    pub(crate) fn pack_btmp(&self, global_pack_id: u32) -> Option<(u32, u32)> {
+        for layer in &self.layers {
+            if global_pack_id >= layer.num_packs_in_base
+                && global_pack_id < layer.num_packs_in_base + layer.num_packs
+            {
+                return layer.btmp_values(global_pack_id - layer.num_packs_in_base);
+            }
+        }
+        None
+    }
+
     pub fn contains_pack(&self, idx_or_pack_name: &[u8]) -> bool {
         self.layers.iter().any(|layer| {
             layer
@@ -219,6 +236,29 @@ impl MultiPackIndex {
                 .iter()
                 .any(|name| cmp_idx_or_pack_name(idx_or_pack_name, name).is_eq())
         })
+    }
+
+    /// Whether this index can supply the reverse index a multi-pack bitmap requires.
+    pub fn revindex_state(&self, objects_dir: &Path) -> super::RevindexState {
+        let tip = self.tip();
+        let num_objects = self.num_objects() as usize;
+        if let Some((_, size)) = tip.and_then(Layer::revindex_chunk) {
+            if size != num_objects * 4 {
+                return super::RevindexState::WrongSize;
+            }
+            return super::RevindexState::Usable;
+        }
+        let Some(tip) = tip else { return super::RevindexState::Missing };
+        let sidecar = if self.has_chain {
+            split_midx_filename_ext(objects_dir, &tip.checksum, "rev")
+        } else {
+            super::midx_filename_ext(objects_dir, &tip.checksum, "rev")
+        };
+        if sidecar.is_file() {
+            super::RevindexState::Usable
+        } else {
+            super::RevindexState::Missing
+        }
     }
 }
 
@@ -301,9 +341,21 @@ pub fn parse_layer(
     notices: &Notices,
     from_chain: bool,
 ) -> Result<Option<Layer>> {
+    parse_layer_at(data, path.clone(), path, hash, notices, from_chain, ReadFlags::ALL)
+}
+
+fn parse_layer_at(
+    data: Vec<u8>,
+    path: PathBuf,
+    display: PathBuf,
+    hash: HashKind,
+    notices: &Notices,
+    from_chain: bool,
+    flags: ReadFlags,
+) -> Result<Option<Layer>> {
     let raw = hash.raw_len();
     if data.len() < MIDX_HEADER_SIZE + raw {
-        notices.error(format!("multi-pack-index file {} is too small", path.display()));
+        notices.error(format!("multi-pack-index file {} is too small", display.display()));
         return Ok(None);
     }
     let signature = super::be32(&data, 0).unwrap_or(0);
@@ -400,6 +452,19 @@ pub fn parse_layer(
 
     let checksum = Oid::from_raw(hash, &data[data.len() - raw..])
         .ok_or_else(|| Error::fatal("multi-pack-index checksum has the wrong length"))?;
+    let large_offsets = chunk_range(&chunks, MIDX_CHUNKID_LARGEOFFSETS);
+    if let Some((_, size)) = large_offsets {
+        let entries = size / MIDX_CHUNK_LARGE_OFFSET_WIDTH;
+        for pos in 0..num_objects {
+            let at = object_offsets + MIDX_CHUNK_OFFSET_WIDTH * pos as usize + 4;
+            let Some(offset32) = super::be32(&data, at) else { break };
+            if offset32 & MIDX_LARGE_OFFSET_NEEDED != 0
+                && (offset32 ^ MIDX_LARGE_OFFSET_NEEDED) as usize >= entries
+            {
+                return Err(Error::fatal("multi-pack-index large offset out of bounds"));
+            }
+        }
+    }
     Ok(Some(Layer {
         data,
         checksum,
@@ -411,9 +476,9 @@ pub fn parse_layer(
         oid_fanout: fanout_start,
         oid_lookup,
         object_offsets,
-        large_offsets: chunk_range(&chunks, MIDX_CHUNKID_LARGEOFFSETS),
-        revindex: chunk_range(&chunks, MIDX_CHUNKID_REVINDEX),
-        btmp: chunk_range(&chunks, MIDX_CHUNKID_BITMAPPEDPACKS),
+        large_offsets,
+        revindex: flags.revindex.then(|| chunk_range(&chunks, MIDX_CHUNKID_REVINDEX)).flatten(),
+        btmp: flags.bitmapped_packs.then(|| chunk_range(&chunks, MIDX_CHUNKID_BITMAPPEDPACKS)).flatten(),
         num_objects_in_base: 0,
         num_packs_in_base: 0,
         path,
@@ -427,19 +492,30 @@ pub fn open_layer(
     notices: &Notices,
     from_chain: bool,
 ) -> Result<Option<Layer>> {
+    open_layer_at(path, path, hash, notices, from_chain, ReadFlags::ALL)
+}
+
+fn open_layer_at(
+    path: &Path,
+    display: &Path,
+    hash: HashKind,
+    notices: &Notices,
+    from_chain: bool,
+    flags: ReadFlags,
+) -> Result<Option<Layer>> {
     let data = match fs::read(path) {
         Ok(data) => data,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             notices.error(format!(
                 "failed to read {}: {}",
-                path.display(),
+                display.display(),
                 errno_text(&error)
             ));
             return Ok(None);
         }
     };
-    parse_layer(data, path.to_path_buf(), hash, notices, from_chain)
+    parse_layer_at(data, path.to_path_buf(), display.to_path_buf(), hash, notices, from_chain, flags)
 }
 
 pub fn read_chain_hashes(objects_dir: &Path, hash: HashKind) -> Result<Vec<Oid>> {
@@ -471,12 +547,23 @@ pub fn load_from_chain_file(
     hash: HashKind,
     notices: &Notices,
 ) -> Result<Option<MultiPackIndex>> {
+    load_from_chain_file_at(objects_dir, objects_dir, hash, notices, ReadFlags::ALL)
+}
+
+fn load_from_chain_file_at(
+    objects_dir: &Path,
+    display_dir: &Path,
+    hash: HashKind,
+    notices: &Notices,
+    flags: ReadFlags,
+) -> Result<Option<MultiPackIndex>> {
     let chain_path = midx_chain_filename(objects_dir);
+    let display_chain = midx_chain_filename(display_dir);
     let bytes = match fs::read(&chain_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            notices.error(format!("failed to read {}: {}", chain_path.display(), errno_text(&error)));
+            notices.error(format!("failed to read {}: {}", display_chain.display(), errno_text(&error)));
             return Ok(None);
         }
     };
@@ -505,7 +592,8 @@ pub fn load_from_chain_file(
             break;
         };
         let path = split_midx_filename_ext(objects_dir, &oid, "midx");
-        let mut layer = match open_layer(&path, hash, notices, true)? {
+        let display = split_midx_filename_ext(display_dir, &oid, "midx");
+        let mut layer = match open_layer_at(&path, &display, hash, notices, true, flags)? {
             Some(layer) => layer,
             None => {
                 valid = false;
@@ -542,11 +630,33 @@ pub fn load_multi_pack_index(
     hash: HashKind,
     notices: &Notices,
 ) -> Result<Option<MultiPackIndex>> {
+    load_multi_pack_index_at(objects_dir, objects_dir, hash, notices)
+}
+
+/// Loads the multi-pack-index in `objects_dir`, naming files relative to `display_dir` in
+/// diagnostics.
+pub fn load_multi_pack_index_at(
+    objects_dir: &Path,
+    display_dir: &Path,
+    hash: HashKind,
+    notices: &Notices,
+) -> Result<Option<MultiPackIndex>> {
+    load_multi_pack_index_at_with(objects_dir, display_dir, hash, notices, ReadFlags::ALL)
+}
+
+pub fn load_multi_pack_index_at_with(
+    objects_dir: &Path,
+    display_dir: &Path,
+    hash: HashKind,
+    notices: &Notices,
+    flags: ReadFlags,
+) -> Result<Option<MultiPackIndex>> {
     let root = midx_filename(objects_dir);
-    if let Some(layer) = open_layer(&root, hash, notices, false)? {
+    let display_root = midx_filename(display_dir);
+    if let Some(layer) = open_layer_at(&root, &display_root, hash, notices, false, flags)? {
         return Ok(Some(MultiPackIndex { layers: vec![layer], hash, has_chain: false }));
     }
-    load_from_chain_file(objects_dir, hash, notices)
+    load_from_chain_file_at(objects_dir, display_dir, hash, notices, flags)
 }
 
 pub fn load_root_or_chain(

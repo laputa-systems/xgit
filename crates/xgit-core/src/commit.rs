@@ -5,7 +5,9 @@
 mod author;
 mod message;
 mod notes;
+mod sign;
 mod summary;
+mod template;
 
 pub use author::{
     AuthorInfo, committer_ident_sufficiently_given, committer_name, determine_author_info,
@@ -17,4 +19,8 @@ pub use message::{
     message_is_empty, skip_blank_lines, template_untouched, CUT_LINE, SIGN_OFF_HEADER,
 };
 pub use notes::copy_notes_rewrite;
+pub use sign::sign_commit;
 pub use summary::{SummaryFlags, print_commit_summary};
+pub use template::{
+    TemplateContext, append_commit_template, config_commit_verbose, set_status_reference,
+};

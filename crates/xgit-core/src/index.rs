@@ -11,6 +11,7 @@ mod refresh;
 mod resolve_undo;
 mod settings;
 pub(crate) mod sparse;
+mod split;
 mod stat;
 mod verify;
 mod worktree;
@@ -19,12 +20,14 @@ mod write;
 use std::path::{Path, PathBuf};
 
 use crate::environment::Environment;
-use crate::Result;
+use crate::{Error, Result};
 use crate::oid::{HashKind, Oid};
 use crate::repository::Repository;
 use crate::tree::Mode;
 
-pub(crate) use read::{encode_fsmonitor_extension, parse_fsmonitor_extension};
+pub(crate) use read::encode_fsmonitor_extension;
+#[cfg(test)]
+pub(crate) use read::parse_fsmonitor_extension;
 
 /// Whether `core.fsmonitor` asks for a file system monitor.
 pub(crate) fn fsmonitor_enabled(repository: &Repository, environment: &Environment) -> bool {
@@ -56,6 +59,7 @@ pub use stat::Stat;
 pub use verify::{entry_mode, verify_index_path, verify_path};
 #[doc(inline)]
 pub use worktree::{checked_out_commit, is_missing, Storage, Trust, Worktree};
+pub(crate) use worktree::is_beyond_symlink;
 #[doc(inline)]
 pub use sparse::{
     FullIndex, MissingIndexPath, SparseIndexPath, SparseWrite, expand_index, ensure_full_index,
@@ -117,6 +121,12 @@ pub struct Entry {
     /// The file system monitor knows the worktree file matches this entry. Kept in the `FSMN`
     /// extension. Upstream `CE_FSMONITOR_VALID`.
     pub fsmonitor_valid: bool,
+    /// One plus the position in the shared index, or 0 for an entry added since. Upstream
+    /// `cache_entry.index`.
+    pub(crate) base_index: u32,
+    /// Kept in the split index as a replacement of its shared base entry. Upstream
+    /// `CE_UPDATE_IN_BASE`.
+    pub(crate) update_in_base: bool,
 }
 
 impl Entry {
@@ -133,6 +143,8 @@ impl Entry {
             intent_to_add: false,
             uptodate: false,
             fsmonitor_valid: false,
+            base_index: 0,
+            update_in_base: false,
         }
     }
 }
@@ -164,10 +176,20 @@ pub struct Index {
     /// The token of the `FSMN` extension, when the index has one. Upstream
     /// `fsmonitor_last_update`.
     fsmonitor_token: Option<Vec<u8>>,
+    /// Whether a file system monitor was active for the refresh of this read.
+    fsmonitor_active: bool,
+    /// Paths the monitor reported changed since the saved token.
+    fsmonitor_reported: Vec<Vec<u8>>,
+    /// Whether the monitor answered with a complete list of changed paths.
+    fsmonitor_apply: bool,
     /// Paths added and removed since the index was read, whose untracked cache entries are
     /// invalidated when the index is written.
     untracked_added: std::collections::BTreeSet<Vec<u8>>,
     untracked_removed: std::collections::BTreeMap<Vec<u8>, Option<Entry>>,
+    /// The shared base of a split index, when one is active.
+    split: Option<split::Split>,
+    /// The next write drops the `TREE` extension, as a null object id in a base entry asks.
+    pub(super) drop_cache_tree: bool,
 }
 
 impl Index {
@@ -191,8 +213,13 @@ impl Index {
             updated_skip_worktree: false,
             sparsity: sparse::Sparsity::Expanded,
             fsmonitor_token: None,
+            fsmonitor_active: false,
+            fsmonitor_reported: Vec::new(),
+            fsmonitor_apply: false,
             untracked_added: std::collections::BTreeSet::new(),
             untracked_removed: std::collections::BTreeMap::new(),
+            split: None,
+            drop_cache_tree: false,
         }
     }
 
@@ -280,28 +307,54 @@ impl Index {
             std::fs::metadata(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         );
-        let mut index = Self::read(path, odb.hash(), odb.notices())?;
+        let mut index = Self::read_located(path, Some(&repository.git_dir), odb.hash(), odb.notices())?;
+        match policy::configured_split(&repository.config) {
+            policy::SplitSetting::Keep => {}
+            policy::SplitSetting::Enable => {
+                if index.is_sparse() {
+                    return Err(Error::fatal("cannot use split index with a sparse index"));
+                }
+                index.add_split_index();
+            }
+            policy::SplitSetting::Disable => index.remove_split_index(),
+        }
         sparse::after_read(&mut index, repository, environment, odb, full, fresh)?;
-        index.tweak_fsmonitor(repository, environment);
+        crate::fsmonitor::refresh_index(&mut index, repository, environment, odb)?;
         Ok(index)
     }
 
-    /// Upstream `tweak_fsmonitor` without the hook query: when a file system monitor is
-    /// configured and the index has none of its state yet, Entries start invalid and the
-    /// next write creates the extension.
-    fn tweak_fsmonitor(&mut self, repository: &Repository, environment: &Environment) {
-        if !fsmonitor_enabled(repository, environment) || self.fsmonitor_token.is_some() {
-            return;
-        }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0);
-        self.fsmonitor_token = Some(nanos.to_string().into_bytes());
-        for entry in &mut self.entries {
-            entry.fsmonitor_valid = false;
-        }
-        self.changed = true;
+    pub(crate) fn fsmonitor_entries_mut(&mut self) -> &mut [Entry] {
+        &mut self.entries
+    }
+
+    pub(crate) fn fsmonitor_token(&self) -> Option<&[u8]> {
+        self.fsmonitor_token.as_deref()
+    }
+
+    pub(crate) fn set_fsmonitor_token(&mut self, token: Option<Vec<u8>>) {
+        self.fsmonitor_token = token;
+    }
+
+    pub(crate) fn set_fsmonitor_refresh(&mut self, active: bool, reported: Vec<Vec<u8>>, apply: bool) {
+        self.fsmonitor_active = active;
+        self.fsmonitor_reported = reported;
+        self.fsmonitor_apply = apply;
+    }
+
+    pub(crate) fn fsmonitor_active(&self) -> bool {
+        self.fsmonitor_active
+    }
+
+    pub(crate) fn fsmonitor_reported(&self) -> &[Vec<u8>] {
+        &self.fsmonitor_reported
+    }
+
+    pub(crate) fn fsmonitor_apply(&self) -> bool {
+        self.fsmonitor_apply
+    }
+
+    pub(crate) fn remove_fsmonitor_extension(&mut self) {
+        self.remove_extension(FSMONITOR);
     }
 
     pub fn extension(&self, signature: [u8; 4]) -> Option<&[u8]> {
@@ -322,7 +375,10 @@ impl Index {
     /// Re-encodes the `FSMN` extension from the entries, as upstream `fill_fsmonitor_bitmap` does
     /// before the index is written.
     pub(crate) fn refresh_fsmonitor_extension(&mut self) {
-        let Some(token) = self.fsmonitor_token.clone() else { return };
+        let Some(token) = self.fsmonitor_token.clone() else {
+            self.remove_extension(FSMONITOR);
+            return;
+        };
         let dirty: Vec<usize> = self
             .entries
             .iter()

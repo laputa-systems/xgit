@@ -2,7 +2,7 @@
 //! `builtin/log.c` with the revision options of `revision.c`.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Read as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -23,7 +23,7 @@ use xgit_core::log_tree::{self, DecorationFilter, LogTree, LogTreeOptions};
 use xgit_core::mailmap::Mailmap;
 use xgit_core::notes::{self, DisplayOptions, Notes};
 use xgit_core::object::ObjectKind;
-use xgit_core::object_name::{Answer, Hint, ObjectNames, Options as NameOptions};
+use xgit_core::object_name::{Answer, BranchKind, Hint, ObjectNames, Options as NameOptions, copy_branchname};
 use xgit_core::odb::{Odb, Tag};
 use xgit_core::oid::Oid;
 use xgit_core::pathspec::{self, Magic, ParseOptions, Pathspec};
@@ -249,6 +249,7 @@ struct Cli<'a> {
     date_mode: DateMode,
     date_mode_explicit: bool,
     expand_tabs: i64,
+    expand_tabs_default: i64,
     encoding_explicit: Option<Vec<u8>>,
     color_choice: Option<ColorBool>,
     decoration_style: DecorationStyle,
@@ -304,6 +305,10 @@ struct Cli<'a> {
     simplify_by_decoration: bool,
     source_map: HashMap<Oid, Vec<u8>>,
     ambiguous_args: Vec<Vec<u8>>,
+    /// Upstream `is_inside_work_tree`: the starting directory is inside the worktree.
+    inside_work_tree: bool,
+    /// Upstream `is_inside_git_dir`: the starting directory is inside the git dir.
+    inside_git_dir: bool,
     path_arguments: Vec<Vec<u8>>,
     seen_dashdash: bool,
     end_of_options: bool,
@@ -358,9 +363,13 @@ impl<'a> Cli<'a> {
         let accepted = self.revision.add_revision_arg(arg, self.flags)?;
         if accepted {
             self.pending_names.push(arg.to_vec());
-            if !self.seen_dashdash && !self.end_of_options {
+            if !self.seen_dashdash
+                && !self.end_of_options
+                && self.inside_work_tree
+                && !self.inside_git_dir
+            {
                 let check_name = if let Some(rest) = arg.strip_prefix(b"^") { rest } else { arg };
-                if self.check_filename(check_name) {
+                if check_name.first() != Some(&b'-') && self.check_filename(check_name) {
                     self.ambiguous_args.push(arg.to_vec());
                 }
             }
@@ -430,8 +439,8 @@ impl<'a> Cli<'a> {
 
     fn set_format(&mut self, arg: Option<&[u8]>) -> Result<()> {
         let spec = pretty::parse_format(arg, self.config)?;
-        if self.expand_tabs < 0 {
-            self.expand_tabs = spec.expand_tabs_default as i64;
+        if arg.is_some_and(format_is_named) {
+            self.expand_tabs_default = spec.expand_tabs_default as i64;
         }
         if let Some(kind) = spec.default_date_mode
             && !self.date_mode_explicit
@@ -925,6 +934,14 @@ impl<'a> Cli<'a> {
         self.combined_all_paths = false;
         self.merges_imply_patch = false;
         self.merges_need_diff = false;
+        self.diff.remerge_diff = false;
+    }
+
+    fn select_remerge(&mut self) {
+        self.clear_merge_modes();
+        self.merges_need_diff = true;
+        self.diff.remerge_diff = true;
+        self.revision.options_mut().simplify_history = false;
     }
 
     fn select_separate(&mut self) {
@@ -960,9 +977,7 @@ impl<'a> Cli<'a> {
             DiffMergesDefault::FirstParent => self.select_first_parent(),
             DiffMergesDefault::Combined => self.select_combined(),
             DiffMergesDefault::DenseCombined => self.select_dense_combined(),
-            DiffMergesDefault::Remerge => {
-                return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
-            }
+            DiffMergesDefault::Remerge => self.select_remerge(),
         }
         Ok(())
     }
@@ -993,7 +1008,10 @@ impl<'a> Cli<'a> {
             return Ok(true);
         }
         if arg == b"--remerge-diff" {
-            return Err(Error::Unsupported(b"--remerge-diff".to_vec()));
+            self.select_remerge();
+            self.merges_imply_patch = true;
+            self.explicit_diff_merges = true;
+            return Ok(true);
         }
         if arg == b"--no-diff-merges" {
             self.clear_merge_modes();
@@ -1013,9 +1031,7 @@ impl<'a> Cli<'a> {
                 b"c" | b"combined" => self.select_combined(),
                 b"cc" | b"dense-combined" => self.select_dense_combined(),
                 b"m" | b"on" => self.apply_diff_merges_default()?,
-                b"r" | b"remerge" => {
-                    return Err(Error::Unsupported(b"--diff-merges=remerge".to_vec()))
-                }
+                b"r" | b"remerge" => self.select_remerge(),
                 other => {
                     let mut text = b"invalid value for '--diff-merges': '".to_vec();
                     text.extend_from_slice(other);
@@ -1578,12 +1594,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let repository = context.repository()?;
     let directory = context.directory()?.to_owned();
     let prefix = repository.prefix(&directory);
+    let git_prefix = prefix.as_ref().map(|value| value.as_bytes().to_vec()).unwrap_or_default();
+    let mut prefixed_environment = context.environment.clone();
+    prefixed_environment.set("GIT_PREFIX", OsStr::from_bytes(&git_prefix));
     let interactive = std::io::stdout().is_terminal()
         || context.environment.flag("GIT_PAGER_IN_USE", false)?;
     let config = repository.config.clone();
     {
-        let Context { environment, out, .. } = context;
-        let environment: &Environment = environment;
+        let Context { out, .. } = context;
+        let environment: &Environment = &prefixed_environment;
         let out: &mut dyn Write = &mut **out;
         let refs = Refs::open(&repository)?;
         let odb = Odb::open(&repository, environment, &directory, &refs)?;
@@ -1597,25 +1616,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if config.string("diff.renames")?.is_none() {
             diff.detect_rename = 1;
         }
-        if diff.stat_name_width.is_none()
-            && let Some(value) = config.integer("diff.statnamewidth")?
-            && value > 0
-        {
-            diff.stat_name_width = Some(value as usize);
-        }
-        if diff.stat_graph_width.is_none()
-            && let Some(value) = config.integer("diff.statgraphwidth")?
-            && value > 0
-        {
-            diff.stat_graph_width = Some(value as usize);
-        }
+        diff.apply_stat_config(&config)?;
         diff.recursive = true;
         diff.allow_textconv = true;
         diff.set_runtime(environment, &repository, odb.notices())?;
         let mut date_mode = DateMode::default();
         let mut format = FormatSpec::default();
+        let mut expand_tabs_default = 8i64;
         if let Some(fmt) = &cfg.fmt_pretty {
             format = pretty::parse_format(Some(fmt), &config)?;
+            if format_is_named(fmt) {
+                expand_tabs_default = format.expand_tabs_default as i64;
+            }
             if let Some(kind) = format.default_date_mode {
                 date_mode = DateMode::from_type(kind);
             }
@@ -1643,6 +1655,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             date_mode,
             date_mode_explicit: false,
             expand_tabs: -1,
+            expand_tabs_default,
             encoding_explicit: None,
             color_choice: None,
             decoration_style: cfg.decoration_style,
@@ -1698,6 +1711,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             simplify_by_decoration: false,
             source_map: HashMap::new(),
             ambiguous_args: Vec::new(),
+            inside_work_tree: repository
+                .work_tree
+                .as_deref()
+                .is_some_and(|root| directory.starts_with(root)),
+            inside_git_dir: directory.starts_with(&repository.git_dir),
             path_arguments: Vec::new(),
             seen_dashdash: false,
             end_of_options: false,
@@ -1935,7 +1953,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         cli.diff.finalize(odb.hash(), &config)?;
         cli.diff.pickaxe_regex = restore_pickaxe_regex;
         if cli.expand_tabs < 0 {
-            cli.expand_tabs = cli.format.expand_tabs_default as i64;
+            cli.expand_tabs = cli.expand_tabs_default;
         }
         grep::compile_patterns(&mut cli.grep)?;
         let output_encoding = pretty::output_encoding(&config, cli.encoding_explicit.as_deref())?;
@@ -2161,6 +2179,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 None
             };
             let pending = std::mem::take(&mut cli.pending_names);
+            let mut graft_file_prepared = false;
             'objects: for name in pending {
                 let named = match cli.names.resolve(&name, &resolve_options)? {
                     Answer::Found(named) => named,
@@ -2256,6 +2275,15 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                             continue;
                         }
                         ObjectKind::Commit => {
+                            if !graft_file_prepared {
+                                xgit_core::revwalk::prepare_commit_graft(
+                                    &repository,
+                                    environment,
+                                    &odb,
+                                    &directory,
+                                )?;
+                                graft_file_prepared = true;
+                            }
                             if !tree.commit_matches(&oid, None, &output_encoding)? {
                                 break;
                             }
@@ -2274,6 +2302,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             let now = date::now(environment);
             let mut entries: Vec<(ReflogView, Oid)> = Vec::new();
             for arg in args {
+                let arg = copy_branchname(&refs, &repository, &arg, BranchKind::Any)?;
                 let split = walk::split_name(&arg, now);
                 let log = walk::read_for_walk(&refs, &split.branch)?;
                 let Some(start) = log.start(&split.selector) else { continue };
@@ -2865,6 +2894,15 @@ fn simplify_by_decorations(
     }
     *commits = kept;
     Ok(())
+}
+
+// Upstream `get_commit_format` leaves `rev->expand_tabs_in_log_default`
+// unchanged for `--pretty` without a name and for user formats.
+fn format_is_named(arg: &[u8]) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with(b"format:")
+        && !arg.starts_with(b"tformat:")
+        && !arg.contains(&b'%')
 }
 
 fn regex_escape(pattern: &[u8]) -> Vec<u8> {

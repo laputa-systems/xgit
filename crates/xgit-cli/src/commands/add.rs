@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use xgit_core::add::{self, Options};
+use xgit_core::convert::Precompose;
 use xgit_core::environment::Environment;
 use xgit_core::index::{FullIndex, Index, Worktree, WritePolicy};
 use xgit_core::lockfile::Lock;
@@ -19,6 +20,14 @@ use xgit_core::{Error, Result};
 
 use crate::context::Context;
 use crate::options::{self, Event, Opt, Rules, Syntax};
+
+struct FlushNotices(Notices);
+
+impl Drop for FlushNotices {
+    fn drop(&mut self) {
+        let _ = self.0.write_to(&mut io::stderr().lock());
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Id {
@@ -288,7 +297,11 @@ fn pathspec_options<'a>(
     prefix: &'a [u8],
 ) -> Result<ParseOptions<'a>> {
     Ok(ParseOptions {
-        flags: ParseFlags { prefer_full: true, ..ParseFlags::default() },
+        flags: ParseFlags {
+            prefer_full: true,
+            symlink_leading_path: true,
+            ..ParseFlags::default()
+        },
         globals: Global::from_environment(context)?,
         prefix: (!prefix.is_empty()).then_some(prefix),
         work_tree: repository.work_tree.as_deref(),
@@ -351,7 +364,7 @@ fn parse_pathspec_from_file(
     let lines = pathspec_file_lines(file, nul)?;
     let borrowed: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
     let parse_options = pathspec_options(repository, environment, prefix)?;
-    Pathspec::parse(&parse_options, Magic::NONE, &borrowed)
+    Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &borrowed)
 }
 
 fn answer_help(environment: &Environment, arguments: &[OsString]) -> Option<Result<u8>> {
@@ -364,8 +377,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return answer;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
     let default_ignore = default_ignore_errors(&repository.config)?;
-    let parsed_options = SYNTAX.parse(&context.environment, arguments)?;
+    let parsed_options = SYNTAX.parse(&context.environment, &arguments)?;
     let mut parsed = ParsedAdd::new(default_ignore);
     for event in parsed_options.events {
         parsed.apply(event)?;
@@ -436,7 +451,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         }
     };
     let prefix = context.enter_work_tree(&repository)?;
-    let prefix_bytes = prefix.as_bytes().to_vec();
+    let prefix_bytes = precompose.bytes(prefix.as_bytes());
     let directory = context.directory()?.to_owned();
     let parse_options = pathspec_options(&repository, &context.environment, &prefix_bytes)?;
     let path_arguments: Vec<&[u8]> = parsed_options
@@ -505,7 +520,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         let _ = context.out.flush();
         return result;
     }
-    let mut pathspec = Pathspec::parse(&parse_options, Magic::NONE, &path_arguments)?;
+    let mut pathspec = Pathspec::parse_with_attrs(&parse_options, Magic::NONE, &path_arguments)?;
     if let Some(file) = &parsed.pathspec_from_file {
         if !pathspec.items.is_empty() {
             return Err(Error::fatal(
@@ -552,6 +567,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     };
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
+    let _flush_notices = FlushNotices(odb.notices().clone());
     let index_path = Index::path(&repository, &context.environment, &directory);
     let prefix_os = OsStr::from_bytes(&prefix_bytes);
     let policy = WritePolicy::load(&repository, &context.environment, prefix_os, &Notices::default())?;
@@ -595,7 +611,6 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             Err(error)
         }
     };
-    let _ = odb.notices().write_to(&mut io::stderr().lock());
     result
 }
 

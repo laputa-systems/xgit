@@ -16,10 +16,13 @@ pub struct Entry {
     pub no_try_delta: bool,
     pub preferred_base: bool,
     pub delta_base: Option<usize>,
+    /// A reusable delta whose base is not in this pack, named by oid as upstream `SET_DELTA_EXT`.
+    pub delta_ext: Option<Oid>,
     pub delta_size: Option<usize>,
     pub delta_data: Option<Vec<u8>>,
     /// Depth of the delta chain rooted at this entry, filled after the search.
     pub depth: u32,
+    pub tree_depth: u32,
     pub cruft_mtime: u32,
 }
 
@@ -33,9 +36,11 @@ impl Entry {
             no_try_delta: false,
             preferred_base: false,
             delta_base: None,
+            delta_ext: None,
             delta_size: None,
             delta_data: None,
             depth: 0,
+            tree_depth: 0,
             cruft_mtime: 0,
         }
     }
@@ -78,21 +83,32 @@ impl EntrySet {
         at
     }
 
-    /// Sorts entries for delta compression: kind, name hash, preferred bases first, size
-    /// descending, then newest first. Upstream `type_size_sort`.
-    pub fn sorted_for_delta(&self) -> Vec<usize> {
+    pub fn sorted_for_delta(&self, islands: Option<&super::delta_islands::Islands>) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.entries.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (ae, be) = (&self.entries[a], &self.entries[b]);
-            let (ak, bk) = (ae.kind.map_or(0, object_kind_rank), be.kind.map_or(0, object_kind_rank));
-            bk.cmp(&ak)
-                .then_with(|| be.name_hash.cmp(&ae.name_hash))
-                .then_with(|| be.preferred_base.cmp(&ae.preferred_base))
-                .then_with(|| be.size.cmp(&ae.size))
-                .then_with(|| b.cmp(&a))
-        });
+        order.sort_by(|&a, &b| compare_for_delta(&self.entries[a], &self.entries[b], islands, a, b));
         order
     }
+}
+
+/// Orders two entries for delta compression: kind, name hash, preferred bases first, island
+/// supersets first, size descending, then newest first. Upstream `type_size_sort`.
+pub fn compare_for_delta(
+    a: &Entry,
+    b: &Entry,
+    islands: Option<&super::delta_islands::Islands>,
+    a_index: usize,
+    b_index: usize,
+) -> std::cmp::Ordering {
+    let (ak, bk) = (a.kind.map_or(0, object_kind_rank), b.kind.map_or(0, object_kind_rank));
+    bk.cmp(&ak)
+        .then_with(|| b.name_hash.cmp(&a.name_hash))
+        .then_with(|| b.preferred_base.cmp(&a.preferred_base))
+        .then_with(|| {
+            let cmp = islands.map_or(0, |islands| islands.delta_cmp(&a.oid, &b.oid));
+            cmp.cmp(&0)
+        })
+        .then_with(|| b.size.cmp(&a.size))
+        .then_with(|| a_index.cmp(&b_index))
 }
 
 pub fn pack_name_hash(name: &[u8]) -> u32 {
@@ -147,6 +163,14 @@ mod tests {
             hash
         });
         assert_eq!(pack_name_hash_v2(b"dir/file"), pack_name_hash_v2(b"dir/file"));
+    }
+
+    #[test]
+    fn equal_entries_keep_input_order_for_delta_compression() {
+        let oid = Oid::from_raw(HashKind::Sha1, &[1; 20]).unwrap();
+        let entry = || Entry::new(oid, Some(ObjectKind::Blob));
+        assert_eq!(compare_for_delta(&entry(), &entry(), None, 3, 7), std::cmp::Ordering::Less);
+        assert_eq!(compare_for_delta(&entry(), &entry(), None, 7, 3), std::cmp::Ordering::Greater);
     }
 
     #[test]

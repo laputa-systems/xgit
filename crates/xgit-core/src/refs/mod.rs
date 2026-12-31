@@ -104,19 +104,42 @@ pub(crate) trait Backend {
     fn list_root(&self) -> Result<Vec<Stored>>;
     fn read_log(&self, name: &[u8]) -> Result<Option<Reflog>>;
 
+    /// Appends one entry between `old` and `new` to `name`'s reflog, creating the reflog when
+    /// it is missing. Upstream `ref_transaction_update_reflog` with `REF_LOG_ONLY` and
+    /// `REF_LOG_USE_PROVIDED_OIDS`.
+    fn append_log(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()>;
+
     /// Every name with a reflog, in the order of upstream.
     fn log_names(&self) -> Result<Vec<Vec<u8>>>;
 
     /// Checks and locks all `changes`, or on an error before the first is stored none. Each has
     /// its own name, and `names` holds them all. Rejectable failures are recorded in the
-    /// returned list when `allow_failure` is set; the rest of the transaction goes on.
+    /// returned list when `allow_failure` is set; the rest of the transaction goes on. The
+    /// returned changes are those that the reference-transaction hook sees once prepared: what
+    /// was split off symbolic refs, without updates that only write a reflog.
     fn prepare<'a>(
         &'a self,
         changes: Vec<Change>,
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
-    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure>;
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure>;
+    /// Creates the refs of a new repository, packing ordinary refs into `packed-refs` as
+    /// upstream's initial ref transaction does. Returns the updates that must be loose.
+    fn create_initial(
+        &self,
+        updates: Vec<RefUpdate>,
+        _context: &UpdateContext<'_>,
+    ) -> Result<Vec<RefUpdate>> {
+        Ok(updates)
+    }
     fn duplicate(&self, change: Duplication<'_>, context: &UpdateContext<'_>) -> Result<()>;
     fn create_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
     fn delete_log(&self, name: &[u8], context: &UpdateContext<'_>) -> Result<()>;
@@ -276,10 +299,68 @@ impl Refs {
         read(&*self.backend, name)
     }
 
+    /// Reads one ref without following it, also when its name is badly formed but safe.
+    /// Upstream `refs_resolve_ref_unsafe` with `RESOLVE_REF_READING | RESOLVE_REF_NO_RECURSE |
+    /// RESOLVE_REF_ALLOW_BAD_NAME`: a badly named ref that is symbolic keeps its target, any
+    /// other content is [`Target::Broken`].
+    pub(crate) fn read_allow_bad_name(&self, name: &[u8]) -> Result<Option<Target>> {
+        if name::is_valid(name) {
+            return self.backend.read(name);
+        }
+        if !name::is_safe(name) {
+            return Ok(None);
+        }
+        Ok(match self.backend.read(name)? {
+            Some(target @ Target::Symbolic(_)) => Some(target),
+            Some(_) => Some(Target::Broken),
+            None => None,
+        })
+    }
+
     /// Follows a ref to its object id.
     pub fn resolve(&self, name: &[u8]) -> Result<Resolution> {
         let first = self.read(name)?;
         follow(&*self.backend, name, first)
+    }
+
+    /// The error for a default revision that does not resolve, upstream `diagnose_missing_default`:
+    /// a symbolic ref leading to a missing ref names the branch that has no commits yet, while a
+    /// broken ref, a badly named target or a non-symbolic miss appears to be broken.
+    pub fn missing_default_error(&self, name: &[u8]) -> Error {
+        let broken = || Error::fatal("your current branch appears to be broken");
+        if !name::is_valid(name) {
+            return broken();
+        }
+        let mut current = name.to_vec();
+        let mut symbolic = false;
+        for _ in 0..MAX_SYMBOLIC_DEPTH {
+            let target = match self.read(&current) {
+                Ok(target) => target,
+                Err(_) => return broken(),
+            };
+            match target {
+                Some(Target::Symbolic(next)) => {
+                    if !name::is_valid(&next) {
+                        return broken();
+                    }
+                    symbolic = true;
+                    current = next;
+                }
+                Some(Target::Oid(_)) | None => {
+                    if !symbolic {
+                        return broken();
+                    }
+                    let branch = current.strip_prefix(b"refs/heads/").unwrap_or(&current);
+                    return Error::fatal(message([
+                        &"your current branch '" as _,
+                        &branch as _,
+                        &"' does not have any commits yet" as _,
+                    ]));
+                }
+                Some(Target::Broken) => return broken(),
+            }
+        }
+        broken()
     }
 
     /// The refs below `refs/` whose name starts with `prefix`, sorted by name. Refs that do not
@@ -297,6 +378,38 @@ impl Refs {
                 Resolution::Found { oid, .. } if oid.is_null() => Err(Unresolved { name, reason: Resolution::Broken }),
                 Resolution::Found { oid, .. } => Ok(Reference { name, oid, is_symbolic, peeled }),
                 reason => Err(Unresolved { name, reason }),
+            };
+            found.push(reference);
+        }
+        Ok(found)
+    }
+
+    /// Lists refs below `prefix` as the server's advertisement and revision walks iterate
+    /// them, sorted by name.
+    ///
+    /// Broken direct refs appear with the null id when `ref_paranoia` is on
+    /// (`GIT_REF_PARANOIA`, the default); dangling symbolic refs are left out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the ref store cannot be read.
+    pub(crate) fn list_advertised(&self, prefix: &[u8], ref_paranoia: bool) -> Result<Vec<Reference>> {
+        let mut found = Vec::new();
+        for Stored { name, target, peeled } in self.backend.list(prefix)? {
+            let is_symbolic = matches!(target, Target::Symbolic(_));
+            let reference = match follow(&*self.backend, &name, Some(target))? {
+                Resolution::Found { oid, .. } if !oid.is_null() => Reference { name, oid, is_symbolic, peeled },
+                _ => {
+                    if !ref_paranoia || is_symbolic {
+                        continue;
+                    }
+                    Reference {
+                        name,
+                        oid: Oid::null(self.hash),
+                        is_symbolic: false,
+                        peeled: Peeled::Unknown,
+                    }
+                }
             };
             found.push(reference);
         }
@@ -357,6 +470,28 @@ impl Refs {
         self.backend.log_names()
     }
 
+    /// Appends one entry from `old` to `new` to `name`'s reflog, as `git reflog write` does.
+    /// The message is normalized into one line. Upstream `ref_transaction_update_reflog`.
+    pub fn append_reflog(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()> {
+        if name::is_pseudo(name) {
+            let start = "refusing to update reflog for pseudoref '";
+            return Err(Error::Fatal(crate::error::message([&start as _, &name as _, &"'" as _])));
+        }
+        let allowed = if new.is_null() { name::is_safe(name) } else { name::is_valid(name) };
+        if !allowed {
+            let start = "refusing to update reflog with bad name '";
+            return Err(Error::Fatal(crate::error::message([&start as _, &name as _, &"'" as _])));
+        }
+        self.backend.append_log(name, old, new, &transaction::normalize(message), context)
+    }
+
     /// Begins a transaction whose updates the caller adds one at a time.
     pub fn transaction<'a>(&'a self, context: &'a UpdateContext<'a>) -> Transaction<'a> {
         Transaction::new(self, context, false)
@@ -365,6 +500,13 @@ impl Refs {
     /// Begins a transaction that reports the updates it can reject and goes on with the rest.
     pub fn batch_transaction<'a>(&'a self, context: &'a UpdateContext<'a>) -> Transaction<'a> {
         Transaction::new(self, context, true)
+    }
+
+    /// Creates refs in a new repository. Upstream's initial ref transaction packs ordinary
+    /// refs into `packed-refs` and writes only root and symbolic refs loosely.
+    pub fn update_initial(&self, updates: Vec<RefUpdate>, context: &UpdateContext<'_>) -> Result<()> {
+        let loose = self.backend.create_initial(updates, context)?;
+        if loose.is_empty() { Ok(()) } else { self.update(loose, context) }
     }
 
     /// Checks all updates before it makes any. Those that belong to different worktrees are not

@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::durability::Durability;
 use crate::environment::Environment;
 use crate::ident::{self, IdentFlags, IdentSettings, Role};
 use crate::oid::{HashKind, Oid};
@@ -77,6 +78,7 @@ impl Settings {
                 Error::fatal("reftable lock timeout does not support negative values other than -1")
             })?)),
         };
+        let durability = Durability::from_config(config, context.environment, context.odb.notices())?;
         let options = WriteOptions {
             block_size: block_size.filter(|size| *size > 0).unwrap_or(default.block_size),
             restart_interval: restart_interval.and_then(NonZeroU16::new).unwrap_or(default.restart_interval),
@@ -87,6 +89,7 @@ impl Settings {
             // `log_message` brings them into shape.
             exact_log_message: true,
             sharing: Sharing::from_config(config)?,
+            durability: Some(durability),
             ..default
         };
         Ok(Self { options, log_refs: LogRefs::load(context.repository)? })
@@ -339,7 +342,7 @@ impl Transaction<'_> {
 
     /// Checks one change against what the ref is now, and splits it when it goes through a
     /// symbolic ref. Upstream `prepare_single_update`.
-    fn prepare_pending(&mut self, mut pending: Pending) -> std::result::Result<(), TransactionFailure> {
+    fn prepare_pending(&mut self, mut pending: Pending) -> std::result::Result<Option<Change>, TransactionFailure> {
         let Pending { change, origin, .. } = &pending;
         let (name, origin) = (change.name.clone(), origin.clone());
         let refuse = |refusal: Refusal, reason: &[u8]| {
@@ -364,10 +367,11 @@ impl Transaction<'_> {
             Some(Target::Broken) => return Err(refuse(Refusal::Generic, b"error reading reference")),
             None if matches!(change.old, None | Some(OldValue::Missing)) => {
                 self.fresh.push(change.clone());
+                let effective = (!pending.log_only).then(|| pending.change.clone());
                 if !matches!(change.new, None | Some(NewValue::Deleted)) {
                     self.queue(pending, current, false).map_err(TransactionFailure::generic)?;
                 }
-                return Ok(());
+                return Ok(effective);
             }
             None => {
                 return Err(refuse(
@@ -406,10 +410,11 @@ impl Transaction<'_> {
             Some(NewValue::Oid(oid)) => *oid != current,
             Some(NewValue::Symbolic(_)) => true,
         };
+        let effective = (!pending.log_only).then(|| pending.change.clone());
         if changes || pending.log_only || referent.is_some() {
             self.queue(pending, current, referent.is_some()).map_err(TransactionFailure::generic)?;
         }
-        Ok(())
+        Ok(effective)
     }
 
     /// Records that a batch skips this change and drops what it queued.
@@ -608,6 +613,37 @@ impl Backend for Reftable {
         Ok(Some(reflog))
     }
 
+    fn append_log(
+        &self,
+        name: &[u8],
+        old: Oid,
+        new: Oid,
+        message: &[u8],
+        context: &UpdateContext<'_>,
+    ) -> Result<()> {
+        let settings = Settings::load(context)?;
+        let committer = Committer::load(context)?;
+        let (stack, name) = self.stack_of(name)?;
+        let addition = begin(&stack, settings.options)?;
+        let update_index = stack.borrow().next_update_index().map_err(unwritable)?;
+        let logs = if new.is_null() {
+            // Upstream `write_transaction_table` deletes the logs of a log-only update with a
+            // null new id, where the files backend appends an entry with it.
+            stack
+                .borrow()
+                .merged()
+                .read_logs(name)
+                .map_err(unwritable)?
+                .iter()
+                .map(|log| tombstone(name, log.update_index))
+                .collect()
+        } else {
+            let message = log_message(message, &settings.options);
+            vec![committer.log(name, update_index, (old, new), &message)]
+        };
+        finish(&stack, addition, update_index, Batch { refs: Vec::new(), logs })
+    }
+
     fn log_names(&self) -> Result<Vec<Vec<u8>>> {
         let list = |stack: &Stack| {
             let mut found: Vec<Vec<u8>> = Vec::new();
@@ -628,7 +664,7 @@ impl Backend for Reftable {
         names: BTreeSet<Vec<u8>>,
         context: &'a UpdateContext<'a>,
         allow_failure: bool,
-    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>), TransactionFailure> {
+    ) -> std::result::Result<(Box<dyn PreparedTransaction + 'a>, Vec<Rejected>, Vec<Change>), TransactionFailure> {
         let settings = Settings::load(context).map_err(TransactionFailure::generic)?;
         let pending = changes.into_iter().map(Pending::from).collect();
         let mut transaction = Transaction {
@@ -650,12 +686,16 @@ impl Backend for Reftable {
         if let Some(Target::Symbolic(target)) = self.read(b"HEAD").map_err(TransactionFailure::generic)? {
             transaction.head = Some(target);
         }
+        let mut hook_changes = Vec::new();
         while let Some(pending) = transaction.pending.pop_front() {
-            let candidate = pending.change.clone();
+            let candidate = pending.clone();
             match transaction.prepare_pending(pending) {
-                Ok(()) => {}
+                Ok(effective) => hook_changes.extend(effective),
                 Err(failure) if transaction.allow_failure && failure.rejectable() => {
-                    transaction.reject(&candidate, failure);
+                    if !candidate.log_only {
+                        hook_changes.push(candidate.change.clone());
+                    }
+                    transaction.reject(&candidate.change, failure);
                 }
                 Err(failure) => return Err(failure),
             }
@@ -674,7 +714,7 @@ impl Backend for Reftable {
             }
         }
         let rejections = std::mem::take(&mut transaction.rejections);
-        Ok((Box::new(PreparedReftable { transaction: Some(transaction) }), rejections))
+        Ok((Box::new(PreparedReftable { transaction: Some(transaction) }), rejections, hook_changes))
     }
 
     /// Upstream `write_copy_table`.
@@ -705,8 +745,11 @@ impl Backend for Reftable {
             return Ok(());
         }
         let deletes = original == Original::Delete;
-        check_available(self, to, &BTreeSet::new(), deletes.then_some(from))
-            .map_err(|failure| Error::Fatal(failure.details()))?;
+        check_available(self, to, &BTreeSet::new(), deletes.then_some(from)).map_err(|failure| {
+            let details = failure.details();
+            context.odb.notices().error(details.clone());
+            failed(&[&details])
+        })?;
 
         // The new log records that the old ref went away and that the new one came, which
         // takes two entries of different update indexes.

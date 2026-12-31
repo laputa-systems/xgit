@@ -127,7 +127,12 @@ impl Revision<'_> {
                 (None, None) => unreachable!(),
             };
             if !self.prune_data.items.is_empty() {
-                let interesting = self.prune_data.tree_entry_interesting(&name, mode, base);
+                let interesting = self.prune_data.tree_entry_interesting_with_attrs(
+                    &name,
+                    mode,
+                    base,
+                    self.prune_attrs,
+                )?;
                 if interesting == Interesting::AllEntriesNotInteresting
                     || interesting == Interesting::EntryNotInteresting
                 {
@@ -275,8 +280,8 @@ impl Revision<'_> {
                         }
                         continue;
                     }
-                    let kept = parents[..=nth].to_vec();
-                    self.nodes[at].parents = kept;
+                    // Upstream leaves only the TREESAME parent on the commit.
+                    self.nodes[at].parents = vec![parent];
                     if !(self.options.show_pulls && nth != 0) {
                         self.nodes[at].flags |= TREESAME;
                     }

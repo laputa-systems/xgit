@@ -7,10 +7,13 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use xgit_core::attributes::{Attributes, Sources};
 use xgit_core::commit_object::{Commit, Headers};
+use xgit_core::convert::Precompose;
 use xgit_core::index::Index;
 use xgit_core::date;
 use xgit_core::diff::{self, Options as DiffOptions};
 use xgit_core::diffcore;
+use xgit_core::log_tree::remerge;
+use xgit_core::loose;
 use xgit_core::object::ObjectKind;
 use xgit_core::notes::{self, DisplayNotes, DisplayOptions, Notes};
 use xgit_core::object_name::{Answer, Hint, ObjectNames};
@@ -22,6 +25,7 @@ use xgit_core::repository::Repository;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
+use crate::options;
 
 const USAGE: &str = "\
 git diff-tree [--stdin] [-m] [-s] [-v] [--no-commit-id] [--pretty]
@@ -87,6 +91,7 @@ enum MergeDiff {
     FirstParent,
     Combined,
     DenseCombined,
+    Remerge,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +227,8 @@ fn parse_args(
     names: &ObjectNames<'_>,
 ) -> Result<()> {
     let words: Vec<&[u8]> = arguments.iter().map(|arg| arg.as_bytes()).collect();
+    let seen_dashdash = words.iter().any(|word| *word == b"--");
+    let mut seen_end_of_options = false;
     let mut i = 0usize;
     while i < words.len() {
         let word = words[i];
@@ -231,7 +238,11 @@ fn parse_args(
             }
             break;
         }
-        if word.len() > 1 && word[0] == b'-' {
+        if !seen_end_of_options && word.len() > 1 && word[0] == b'-' {
+            if options::end_of_options(word, &mut seen_end_of_options) {
+                i += 1;
+                continue;
+            }
             if word.starts_with(b"--") {
                 let (name, value) = match word.iter().position(|&b| b == b'=') {
                     Some(at) => (&word[..at], Some(&word[at + 1..])),
@@ -328,17 +339,22 @@ fn parse_args(
                     "--cc" => {
                         cli.merge_diff = MergeDiff::DenseCombined;
                         cli.combined_all_paths = false;
+                        cli.diff.remerge_diff = false;
                     }
                     "--dd" => {
                         cli.merge_diff = MergeDiff::FirstParent;
                         cli.combined_all_paths = false;
+                        cli.diff.remerge_diff = false;
                     }
                     "--no-diff-merges" => {
                         cli.merge_diff = MergeDiff::None;
                         cli.combined_all_paths = false;
+                        cli.diff.remerge_diff = false;
                     }
                     "--remerge-diff" => {
-                        return Err(Error::unsupported("--remerge-diff"));
+                        cli.merge_diff = MergeDiff::Remerge;
+                        cli.combined_all_paths = false;
+                        cli.diff.remerge_diff = true;
                     }
                     "--diff-merges" => {
                         let Some(value) = value else {
@@ -351,9 +367,7 @@ fn parse_args(
                             b"c" | b"combined" => MergeDiff::Combined,
                             b"cc" | b"dense-combined" => MergeDiff::DenseCombined,
                             b"m" | b"on" => MergeDiff::Separate,
-                            b"r" | b"remerge" => {
-                                return Err(Error::unsupported("--diff-merges=remerge"));
-                            }
+                            b"r" | b"remerge" => MergeDiff::Remerge,
                             other => {
                                 let mut text = b"fatal: invalid value for '--diff-merges': '"
                                     .to_vec();
@@ -363,9 +377,11 @@ fn parse_args(
                             }
                         };
                         cli.combined_all_paths = false;
+                        cli.diff.remerge_diff = cli.merge_diff == MergeDiff::Remerge;
                     }
-                    "--graph" | "--no-graph" | "--all" | "--branches" | "--tags"
-                    | "--remotes" | "--decorate" => {
+                    // diff-tree never advances graph state, so --graph draws no rows.
+                    "--graph" | "--no-graph" => {}
+                    "--all" | "--branches" | "--tags" | "--remotes" | "--decorate" => {
                         return Err(Error::unsupported(format!("diff-tree {name_str}")));
                     }
                     _ => {
@@ -406,11 +422,13 @@ fn parse_args(
                     'm' => {
                         cli.merge_diff = MergeDiff::Separate;
                         cli.combined_all_paths = false;
+                        cli.diff.remerge_diff = false;
                         at += 1;
                     }
                     'c' => {
                         cli.merge_diff = MergeDiff::Combined;
                         cli.combined_all_paths = false;
+                        cli.diff.remerge_diff = false;
                         at += 1;
                     }
                     'v' => {
@@ -450,6 +468,12 @@ fn parse_args(
             i += 1;
             continue;
         }
+        if seen_dashdash {
+            return Err(Error::Fatal([b"bad revision '".as_slice(), word, b"'"].concat()));
+        }
+        if word.first() == Some(&b'-') {
+            return Err(options::option_must_precede(word));
+        }
         for path in &words[i..] {
             cli.paths.push(path.to_vec());
         }
@@ -476,6 +500,10 @@ struct Runner<'a> {
     max_depth: i64,
     quote_path: bool,
     ellipsis: bool,
+    environment: &'a xgit_core::environment::Environment,
+    directory: &'a std::path::Path,
+    refs: &'a Refs,
+    now: i64,
 }
 
 impl<'a> Runner<'a> {
@@ -693,6 +721,54 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
+    fn diff_remerge(
+        &mut self,
+        commit: &CommitData,
+        parents: &[Oid],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if parents.len() > 2 {
+            self.show_commit_header_with(commit, None, out, false)?;
+            out.extend_from_slice(b"diff: warning: Skipping remerge-diff for octopus merges.\n");
+            return Ok(());
+        }
+        let odb = self.odb;
+        let repository = self.repository;
+        let environment = self.environment;
+        let directory = self.directory;
+        let refs = self.refs;
+        let now = self.now;
+        let config = &repository.config;
+        let writer = loose::Writer::open(odb, config, environment)?;
+        writer.begin_transaction()?;
+        let saved = self.cli.diff.additional_path_headers.take();
+        let outcome = (|| -> Result<()> {
+            let names = ObjectNames::new(repository, environment, directory, refs, odb);
+            let request = remerge::Request {
+                repository,
+                environment,
+                directory,
+                odb,
+                names: &names,
+                config,
+                refs,
+                now,
+            };
+            let result = remerge::remerge(&request, parents, &self.cli.diff.pathspec)?;
+            self.cli.diff.additional_path_headers = result.headers;
+            let pairs = self.build_pairs(Some(result.tree), Some(commit.commit.tree))?;
+            let show = !pairs.is_empty() || self.cli.diff.include_conflict_headers();
+            if show {
+                self.show_commit_header_with(commit, None, out, false)?;
+                self.flush_pairs(&pairs, out)?;
+            }
+            Ok(())
+        })();
+        self.cli.diff.additional_path_headers = saved;
+        writer.abort_transaction();
+        outcome
+    }
+
     fn diff_single_commit(&mut self, oid: Oid, out: &mut Vec<u8>) -> Result<()> {
         let Some(commit) = self.read_commit(&oid)? else { return Ok(()) };
         let tree = commit.commit.tree;
@@ -719,6 +795,10 @@ impl<'a> Runner<'a> {
                 self.flush_pairs(&pairs, out)?;
             }
             _ => {
+                if self.cli.merge_diff == MergeDiff::Remerge {
+                    self.diff_remerge(&commit, &parents, out)?;
+                    return Ok(());
+                }
                 if self.cli.combine_merges() {
                     self.diff_combined(&commit, &parents, tree, out)?;
                     return Ok(());
@@ -773,6 +853,14 @@ impl<'a> Runner<'a> {
         let output_format = self.cli.diff.output_format;
         let recursive = self.cli.diff.recursive;
         self.cli.diff.recursive = true;
+        // Upstream `diff_tree_combined` intersects the multitree paths and filters them with
+        // `combined_objfind`, unless another diffcore transformation forces a per-parent scan.
+        let generic_pathscan = diff::combine::needs_generic_pathscan(&self.cli.diff);
+        let find_object = self.cli.diff.find_object;
+        let combined_objfind = find_object.filter(|_| !generic_pathscan);
+        if combined_objfind.is_some() {
+            self.cli.diff.find_object = None;
+        }
         let mut paths: Vec<diff::combine::CombinedPath> = Vec::new();
         for (index, parent) in parents.iter().enumerate() {
             let Some(parent_tree) = self.commit_tree(parent)? else { continue };
@@ -795,6 +883,10 @@ impl<'a> Runner<'a> {
         }
         self.cli.diff.output_format = output_format;
         self.cli.diff.recursive = recursive;
+        self.cli.diff.find_object = find_object;
+        if let Some(object) = combined_objfind {
+            paths = diff::combine::objfind_paths(paths, &object);
+        }
         if paths.is_empty() {
             return Ok(());
         }
@@ -1016,14 +1108,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         return Ok(0);
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
+    let work_tree = repository.work_tree.as_deref().map(|path| precompose.path(path));
     let directory = context.directory()?.to_owned();
-    let prefix = repository.prefix(&directory);
+    let prefix = repository.prefix(&directory).map(|prefix| precompose.os_str(&prefix));
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
     let names = ObjectNames::new(&repository, &context.environment, &directory, &refs, &odb);
     let mut cli = Cli::new();
     cli.diff.read_basic_config(&repository.config)?;
-    parse_args(&mut cli, arguments, &names)?;
+    cli.diff.set_runtime(&context.environment, &repository, odb.notices())?;
+    parse_args(&mut cli, &arguments, &names)?;
     if cli.diff.output_format == 0 {
         cli.diff.output_format = if cli.dense_combined() {
             diff::DIFF_FORMAT_PATCH
@@ -1108,7 +1204,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
             flags: ParseFlags::default(),
             globals,
             prefix: prefix_bytes.as_deref(),
-            work_tree: repository.work_tree.as_deref(),
+            work_tree: work_tree.as_deref(),
             git_dir: Some(repository.git_dir.as_path()),
         };
         cli.diff.pathspec = Pathspec::parse(&parse_options, Magic::NONE, &byte_args)?;
@@ -1135,6 +1231,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     }
     let index_path = Index::path(&repository, &context.environment, &directory);
     let index = Index::read(&index_path, repository.format.hash, odb.notices())?;
+    let now = date::now(&environment);
     let mut runner = Runner {
         cli: &mut cli,
         odb: &odb,
@@ -1148,6 +1245,10 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         max_depth,
         quote_path,
         ellipsis,
+        environment: &environment,
+        directory: &directory,
+        refs: &refs,
+        now,
     };
     let mut out = Vec::new();
     let read_stdin = runner.cli.stdin;
@@ -1248,7 +1349,9 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                             }
                         }
                         _ => {
-                            if runner.cli.combine_merges() {
+                            if runner.cli.merge_diff == MergeDiff::Remerge {
+                                runner.diff_remerge(&commit_data, &parents, &mut line_out)?;
+                            } else if runner.cli.combine_merges() {
                                 runner.diff_combined(&commit_data, &parents, tree, &mut line_out)?;
                             } else if matches!(
                                 runner.cli.merge_diff,

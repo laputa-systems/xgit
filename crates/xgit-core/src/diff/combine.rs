@@ -58,6 +58,18 @@ fn parent_of(pair: &FilePair, combined_all_paths: bool) -> CombinedParent {
     }
 }
 
+/// Whether a diffcore pass forces the generic per-parent scan of a combined diff.
+///
+/// Upstream `diff_tree_combined`'s `need_generic_pathscan`: when false, the multitree paths are
+/// intersected first and filtered with [`objfind_paths`].
+pub fn needs_generic_pathscan(options: &Options) -> bool {
+    options.skip_stat_unmatch
+        || options.break_opt != -1
+        || options.detect_rename != 0
+        || options.pickaxe.is_some()
+        || options.filter.is_some()
+}
+
 /// Upstream `intersect_paths`: keeps the paths every parent touched so far.
 pub fn intersect_paths(
     paths: &mut Vec<CombinedPath>,
@@ -868,10 +880,17 @@ fn show_patch_diff(
         false
     } else if let Some(binary) = driver_binary {
         binary
-    } else if xdiff::is_binary(&result) {
+    } else if super::is_binary_data(env, &result)? {
         true
     } else {
-        parent_data.iter().any(|data| xdiff::is_binary(data))
+        let mut binary = false;
+        for data in &parent_data {
+            if super::is_binary_data(env, data)? {
+                binary = true;
+                break;
+            }
+        }
+        binary
     };
     if is_binary {
         show_combined_header(

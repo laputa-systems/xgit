@@ -307,90 +307,50 @@ fn open_source_repository(
     if is_bundle {
         return None;
     }
+    let clean = crate::transport::local_repository_environment(environment);
     if let Some(path) = source_path {
-        return crate::connect::open_local_repository(environment, path.as_os_str().as_bytes()).ok();
+        return crate::connect::open_local_repository(&clean, path.as_os_str().as_bytes()).ok();
     }
     let parsed = crate::connect::parse_connect_url(repo_name).ok()?;
     if matches!(parsed.scheme, crate::url::UrlScheme::Local | crate::url::UrlScheme::File) {
-        return crate::connect::open_local_repository(environment, &parsed.path).ok();
+        return crate::connect::open_local_repository(&clean, &parsed.path).ok();
     }
     None
 }
 
-/// The unborn branch the source's `HEAD` names, when it names one.
+/// The unborn branch the source's `HEAD` names, when it names one and advertises it.
 pub fn source_unborn_head(
     environment: &Environment,
     repo_name: &[u8],
     source_path: Option<&Path>,
     is_bundle: bool,
-) -> Option<Vec<u8>> {
-    let repository = open_source_repository(environment, repo_name, source_path, is_bundle)?;
-    let refs = crate::refs::Refs::open(&repository).ok()?;
-    let crate::refs::Target::Symbolic(target) = refs.read(b"HEAD").ok()?? else { return None };
+) -> Result<Option<Vec<u8>>> {
+    let Some(repository) = open_source_repository(environment, repo_name, source_path, is_bundle) else {
+        return Ok(None);
+    };
+    for entry in repository.config.entries() {
+        if entry.key != b"lsrefs.unborn" {
+            continue;
+        }
+        match entry.string()? {
+            b"advertise" => {}
+            b"allow" | b"ignore" => return Ok(None),
+            other => {
+                return Err(Error::fatal(message([
+                    &"invalid value for 'lsrefs.unborn': '" as _,
+                    &other as _,
+                    &"'" as _,
+                ])));
+            }
+        }
+    }
+    let Ok(refs) = crate::refs::Refs::open(&repository) else { return Ok(None) };
+    let Ok(Some(crate::refs::Target::Symbolic(target))) = refs.read(b"HEAD") else { return Ok(None) };
     if !target.starts_with(b"refs/heads/") {
-        return None;
+        return Ok(None);
     }
     if !crate::refname::check_refname_format(&target, crate::refname::RefNameOptions::default()) {
-        return None;
+        return Ok(None);
     }
-    Some(target)
-}
-
-fn tree_or_ref_has_gitlink(odb: &crate::odb::Odb, oid: &crate::oid::Oid, hash: crate::oid::HashKind, depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    let Some(object) = odb.read(oid).ok().flatten() else { return false };
-    match object.kind {
-        crate::object::ObjectKind::Commit => {
-            let Ok(Some(headers)) = odb.commit(oid) else { return false };
-            tree_or_ref_has_gitlink(odb, &headers.tree, hash, depth + 1)
-        }
-        crate::object::ObjectKind::Tag => {
-            let Some(tag) = crate::odb::Tag::parse(oid, &object.data).ok().flatten() else { return false };
-            tree_or_ref_has_gitlink(odb, &tag.target, hash, depth + 1)
-        }
-        crate::object::ObjectKind::Tree => {
-            for entry in crate::tree::entries(&object.data, hash) {
-                let Ok(entry) = entry else { return false };
-                if entry.mode == crate::tree::Mode::GITLINK {
-                    return true;
-                }
-                if entry.mode == crate::tree::Mode::DIRECTORY
-                    && tree_or_ref_has_gitlink(odb, &entry.oid, hash, depth + 1)
-                {
-                    return true;
-                }
-            }
-            false
-        }
-        crate::object::ObjectKind::Blob => false,
-    }
-}
-
-/// Whether any local branch or HEAD of the source tree holds a gitlink. `None` when the source
-/// is not locally readable.
-pub fn source_has_gitlinks(
-    environment: &Environment,
-    repo_name: &[u8],
-    source_path: Option<&Path>,
-    is_bundle: bool,
-) -> Option<bool> {
-    let repository = open_source_repository(environment, repo_name, source_path, is_bundle)?;
-    let refs = crate::refs::Refs::open(&repository).ok()?;
-    let odb = crate::odb::Odb::open(&repository, environment, &repository.git_dir, &refs).ok()?;
-    let hash = repository.format.hash;
-    let mut roots = Vec::new();
-    if let Ok(crate::refs::Resolution::Found { oid, .. }) = refs.resolve(b"HEAD") {
-        roots.push(oid);
-    }
-    for reference in refs.list(b"refs/heads/").ok().unwrap_or_default() {
-        roots.push(reference.oid);
-    }
-    for root in roots {
-        if tree_or_ref_has_gitlink(&odb, &root, hash, 0) {
-            return Some(true);
-        }
-    }
-    Some(false)
+    Ok(Some(target))
 }

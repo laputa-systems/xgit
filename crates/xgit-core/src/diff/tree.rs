@@ -171,21 +171,19 @@ fn emit_path(
     old: Option<&Item>,
     new: Option<&Item>,
     opts: &mut Options,
-    depth: i64,
-    max_depth: i64,
-) -> Result<()> {
-    let (path, isdir): (Vec<u8>, bool) = if let Some(new) = new {
-        (new.name.clone(), new.mode.is_directory())
+) -> Result<Option<(Option<Oid>, Option<Oid>)>> {
+    let (path, isdir): (&[u8], bool) = if let Some(new) = new {
+        (new.name.as_slice(), new.mode.is_directory())
     } else if let Some(old) = old {
-        (old.name.clone(), old.mode.is_directory())
+        (old.name.as_slice(), old.mode.is_directory())
     } else {
-        return Ok(());
+        return Ok(None);
     };
     let old_baselen = base.len();
     let mut recurse = false;
     let mut emitthis = true;
     if isdir {
-        base.extend_from_slice(&path);
+        base.extend_from_slice(path);
         if should_recurse(base, opts) {
             recurse = true;
             emitthis = opts.tree_in_recursive;
@@ -195,7 +193,7 @@ fn emit_path(
     if emitthis {
         let fullpath = {
             let mut full = base.to_vec();
-            full.extend_from_slice(&path);
+            full.extend_from_slice(path);
             full
         };
         let hash = odb.hash();
@@ -237,12 +235,36 @@ fn emit_path(
     if recurse {
         let old_child = old.filter(|item| item.mode.is_directory()).map(|item| item.oid);
         let new_child = new.filter(|item| item.mode.is_directory()).map(|item| item.oid);
-        base.extend_from_slice(&path);
+        base.extend_from_slice(path);
         base.push(b'/');
-        walk(odb, pairs, old_child, new_child, base, opts, depth + 1, max_depth)?;
-        base.truncate(old_baselen);
+        return Ok(Some((old_child, new_child)));
     }
-    Ok(())
+    Ok(None)
+}
+
+struct WalkFrame {
+    old_items: Vec<Item>,
+    new_items: Vec<Item>,
+    old_index: usize,
+    new_index: usize,
+    depth: i64,
+    base_len: usize,
+}
+
+fn open_frame(
+    odb: &Odb,
+    old_oid: Option<Oid>,
+    new_oid: Option<Oid>,
+    depth: i64,
+    max_depth: i64,
+    base_len: usize,
+) -> Result<WalkFrame> {
+    if depth > max_depth {
+        return Err(Error::fatal("exceeded maximum allowed tree depth"));
+    }
+    let old_items = read_items(odb, old_oid)?;
+    let new_items = read_items(odb, new_oid)?;
+    Ok(WalkFrame { old_items, new_items, old_index: 0, new_index: 0, depth, base_len })
 }
 
 fn walk(
@@ -255,70 +277,81 @@ fn walk(
     depth: i64,
     max_depth: i64,
 ) -> Result<()> {
-    if depth > max_depth {
-        return Err(Error::fatal("exceeded maximum allowed tree depth"));
-    }
-    let old_items = read_items(odb, old_oid)?;
-    let new_items = read_items(odb, new_oid)?;
-    let mut old_index = 0usize;
-    let mut new_index = 0usize;
-    opts.pathspec.recursive = opts.recursive;
-    loop {
-        if opts.quick
-            && opts.has_changes
-            && opts.filter.is_none()
-            && opts.pickaxe.is_none()
-            && opts.find_object.is_none()
-        {
-            break;
-        }
-        if !opts.pathspec.items.is_empty() {
-            skip_uninteresting(&old_items, &mut old_index, base, opts);
-            skip_uninteresting(&new_items, &mut new_index, base, opts);
-        }
-        let old = old_items.get(old_index);
-        let new = new_items.get(new_index);
-        if old.is_none() && new.is_none() {
-            break;
-        }
-        let cmp = match (new, old) {
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (None, None) => Ordering::Equal,
-            (Some(new), Some(old)) => compare_items(new, old),
-        };
-        match cmp {
-            Ordering::Equal => {
-                let (Some(new_item), Some(old_item)) = (new, old) else { break };
-
-                if old_item.oid != new_item.oid
-                    || old_item.mode.bits() != new_item.mode.bits()
-                    || opts.find_copies_harder
-                {
-                    emit_path(
-                        odb,
-                        pairs,
-                        base,
-                        Some(old_item),
-                        Some(new_item),
-                        opts,
-                        depth,
-                        max_depth,
-                    )?;
+    let root_base_len = base.len();
+    let mut stack = vec![open_frame(odb, old_oid, new_oid, depth, max_depth, base.len())?];
+    while let Some(mut frame) = stack.pop() {
+        opts.pathspec.recursive = opts.recursive;
+        let mut descended = false;
+        loop {
+            if opts.quick
+                && opts.has_changes
+                && opts.filter.is_none()
+                && opts.pickaxe.is_none()
+                && opts.find_object.is_none()
+            {
+                break;
+            }
+            if !opts.pathspec.items.is_empty() {
+                skip_uninteresting(&frame.old_items, &mut frame.old_index, base, opts);
+                skip_uninteresting(&frame.new_items, &mut frame.new_index, base, opts);
+            }
+            let old = frame.old_items.get(frame.old_index);
+            let new = frame.new_items.get(frame.new_index);
+            if old.is_none() && new.is_none() {
+                break;
+            }
+            let cmp = match (new, old) {
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (None, None) => Ordering::Equal,
+                (Some(new), Some(old)) => compare_items(new, old),
+            };
+            let child = match cmp {
+                Ordering::Equal => {
+                    let (Some(new_item), Some(old_item)) = (new, old) else { break };
+                    let child = if old_item.oid != new_item.oid
+                        || old_item.mode.bits() != new_item.mode.bits()
+                        || opts.find_copies_harder
+                    {
+                        emit_path(odb, pairs, base, Some(old_item), Some(new_item), opts)?
+                    } else {
+                        None
+                    };
+                    frame.old_index += 1;
+                    frame.new_index += 1;
+                    child
                 }
-                old_index += 1;
-                new_index += 1;
+                Ordering::Less => {
+                    let Some(new_item) = new else { break };
+                    let child = emit_path(odb, pairs, base, None, Some(new_item), opts)?;
+                    frame.new_index += 1;
+                    child
+                }
+                Ordering::Greater => {
+                    let Some(old_item) = old else { break };
+                    let child = emit_path(odb, pairs, base, Some(old_item), None, opts)?;
+                    frame.old_index += 1;
+                    child
+                }
+            };
+            if let Some((old_child, new_child)) = child {
+                let child_depth = frame.depth + 1;
+                stack.push(frame);
+                stack.push(open_frame(
+                    odb,
+                    old_child,
+                    new_child,
+                    child_depth,
+                    max_depth,
+                    base.len(),
+                )?);
+                descended = true;
+                break;
             }
-            Ordering::Less => {
-                let Some(new_item) = new else { break };
-                emit_path(odb, pairs, base, None, Some(new_item), opts, depth, max_depth)?;
-                new_index += 1;
-            }
-            Ordering::Greater => {
-                let Some(old_item) = old else { break };
-                emit_path(odb, pairs, base, Some(old_item), None, opts, depth, max_depth)?;
-                old_index += 1;
-            }
+        }
+        if !descended {
+            let restore = stack.last().map_or(root_base_len, |parent| parent.base_len);
+            base.truncate(restore);
         }
     }
     Ok(())

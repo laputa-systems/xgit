@@ -36,7 +36,7 @@ use crate::options::{Event, Opt, Rules, Syntax};
 const USAGE: &str = "git blame [<options>] [<rev-opts>] [<rev>] [--] <file>";
 const ANNOTATE_USAGE: &str = "git annotate [<options>] [<rev-opts>] [<rev>] [--] <file>";
 
-const OPTION_HELP: &str = "\n<rev-opts> are documented in git-rev-list(1)";
+const OPTION_HELP: &str = "<rev-opts> are documented in git-rev-list(1)";
 
 const OUTPUT_ANNOTATE_COMPAT: u32 = 1 << 0;
 const OUTPUT_LONG_OBJECT_NAME: u32 = 1 << 1;

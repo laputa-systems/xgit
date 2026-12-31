@@ -14,6 +14,7 @@ mod transaction;
 
 use std::cell::RefCell;
 use std::fmt;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -41,6 +42,46 @@ pub use peel::Tag;
 pub struct Object {
     pub kind: ObjectKind,
     pub data: Vec<u8>,
+}
+
+/// An object's content read in pieces, so a large blob need not be held whole.
+/// Upstream `struct odb_stream`.
+pub struct ObjectStream {
+    kind: ObjectKind,
+    size: u64,
+    reader: Box<dyn io::Read>,
+}
+
+impl ObjectStream {
+    pub(crate) fn new(kind: ObjectKind, size: u64, reader: impl io::Read + 'static) -> Self {
+        Self { kind, size, reader: Box::new(reader) }
+    }
+
+    /// The object's type, from the stream's header.
+    pub fn kind(&self) -> ObjectKind {
+        self.kind
+    }
+
+    /// The object's declared size, which can exceed the bytes the stream yields.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl fmt::Debug for ObjectStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ObjectStream")
+            .field("kind", &self.kind)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl io::Read for ObjectStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(out)
+    }
 }
 
 /// What an object's header says.
@@ -152,11 +193,18 @@ pub struct Odb {
     alternates: RefCell<alternates::Reload>,
     replacements: Replacements,
     notices: Notices,
-    /// Missing objects may be fetched from a promisor remote, which xgit cannot do yet.
+    /// A remote promised to supply objects that are absent on purpose.
     promised: bool,
-    /// Whether a missing object triggers that fetch. Upstream `fetch_if_missing`.
+    /// Whether a missing object triggers a fetch from a promisor remote. Upstream
+    /// `fetch_if_missing`.
     lazy_fetch: bool,
+    multi_pack_index: bool,
+    midx_flags: crate::midx::ReadFlags,
+    /// What a lazy fetch needs, when a promisor remote is configured.
+    promisor: Option<crate::promisor::Promisor>,
     transaction: RefCell<Option<transaction::Transaction>>,
+    /// The `.keep` files that protect packs a committed transaction has yet to finalize.
+    pack_lockfiles: RefCell<Vec<PathBuf>>,
 }
 
 impl fmt::Debug for Odb {
@@ -188,12 +236,18 @@ impl Odb {
                 None => (repository.common_dir.join("objects"), base.join("objects")),
             },
         };
+        let multi_pack_index =
+            repository.config.flag("core.multipackindex")?.unwrap_or(true);
+        let midx_flags = crate::midx::ReadFlags {
+            revindex: environment.flag("GIT_TEST_MIDX_READ_RIDX", true)?,
+            bitmapped_packs: environment.flag("GIT_TEST_MIDX_READ_BTMP", true)?,
+        };
         let stores: Vec<Store> = alternates::directories(&objects, repository, environment, start, &notices)?
             .into_iter()
             .enumerate()
             .map(|(index, path)| {
                 let shown = if index == 0 { primary_display.clone() } else { path.clone() };
-                Store::new(path, shown, repository.format.hash, notices.clone())
+                Store::new(path, shown, repository.format.hash, notices.clone(), multi_pack_index, midx_flags)
             })
             .collect();
         let directories = stores.iter().map(|store| (store.path.as_path(), store.display.as_path()));
@@ -206,8 +260,10 @@ impl Odb {
         let ignore_case = repository.config.flag("core.ignorecase")?.unwrap_or(false);
         let alternates = RefCell::new(alternates::Reload::new(primary_path.clone(), ignore_case));
         let replacements = Replacements::load(repository, environment, refs)?;
-        let promised = repository.format.partial_clone.is_some() || has_promisor_remote(repository)?;
+        let promised = crate::promisor::has_remote(repository)?;
+        let promisor = promised.then(|| crate::promisor::Promisor::new(repository, environment));
         let transaction = RefCell::new(None);
+        let pack_lockfiles = RefCell::new(Vec::new());
         Ok(Self {
             hash: repository.format.hash,
             mapping,
@@ -219,7 +275,11 @@ impl Odb {
             notices,
             promised,
             lazy_fetch: promised,
+            multi_pack_index,
+            midx_flags,
+            promisor,
             transaction,
+            pack_lockfiles,
         })
     }
 
@@ -233,6 +293,39 @@ impl Odb {
     pub fn without_lazy_fetch(mut self) -> Self {
         self.lazy_fetch = false;
         self
+    }
+
+    /// Make reads check each packed entry's stored CRC-32. Upstream
+    /// `do_check_packed_object_crc`, which pack-objects sets for local output.
+    pub fn check_packed_crc(&self) {
+        for store in self.stores.borrow().iter() {
+            store.check_packed_crc();
+        }
+    }
+
+    /// Fetches `oids` from the promisor remotes, as `git backfill` does. Fails as upstream
+    /// `promisor_remote_get_direct` when a promised object cannot be fetched.
+    pub fn fetch_promised(&self, oids: &[Oid]) -> crate::Result<()> {
+        match &self.promisor {
+            Some(promisor) => crate::promisor::fetch_direct(promisor, self, oids),
+            None => Ok(()),
+        }
+    }
+
+    /// Every object held by a pack with a `.promisor` file, in pack order, each once.
+    /// Upstream `odb_for_each_object` with `ODB_FOR_EACH_OBJECT_PROMISOR_ONLY`.
+    pub fn promisor_pack_objects(&self) -> ReadResult<Vec<Oid>> {
+        let mut found = Vec::new();
+        let transaction = self.transaction.borrow();
+        if let Some(store) = transaction.as_ref().map(transaction::Transaction::store) {
+            store.promisor_objects(&mut found)?;
+        }
+        for store in self.stores.borrow().iter() {
+            store.promisor_objects(&mut found)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|oid| seen.insert(*oid));
+        Ok(found)
     }
 
     pub fn hash(&self) -> HashKind {
@@ -261,6 +354,16 @@ impl Odb {
         &self.notices
     }
 
+    /// Which optional chunks the multi-pack-index loader reads, from the test environment.
+    pub fn midx_read_flags(&self) -> crate::midx::ReadFlags {
+        self.midx_flags
+    }
+
+    /// The reverse-index state of the first loaded multi-pack-index, if any.
+    pub fn midx_revindex_state(&self) -> Option<crate::midx::RevindexState> {
+        self.stores.borrow().iter().find_map(|store| store.midx_revindex_state())
+    }
+
     /// Whether objects may be absent on purpose, because a remote promised to send them.
     pub fn has_promisor_remote(&self) -> bool {
         self.promised
@@ -284,11 +387,34 @@ impl Odb {
             return Ok(Some(Info { kind: ObjectKind::Tree, size: 0 }));
         }
         let found = self.search(stored, |store| store.info(stored, &|base| self.read_stored(base)))?;
+        let found = self.or_promised(stored, found, || {
+            self.search(stored, |store| store.info(stored, &|base| self.read_stored(base)))
+        })?;
         if oid.kind() != self.hash && found.is_some_and(|info| info.kind != ObjectKind::Blob) {
             let converted = self.read(oid)?;
             return Ok(converted.map(|object| Info { kind: object.kind, size: object.data.len() as u64 }));
         }
-        self.or_promised(stored, found)
+        Ok(found)
+    }
+
+    /// The object's type and size without asking a promisor remote for it. Upstream
+    /// `OBJECT_INFO_SKIP_FETCH_OBJECT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store reports a corrupt or unreadable object.
+    pub fn info_without_lazy_fetch(&self, oid: &Oid) -> ReadResult<Option<Info>> {
+        let Some(stored) = self.stored_id(oid) else { return Ok(None) };
+        let stored = &self.replacements.resolve(&stored)?;
+        if self.is_built_in(stored) {
+            return Ok(Some(Info { kind: ObjectKind::Tree, size: 0 }));
+        }
+        let found = self.search(stored, |store| store.info(stored, &|base| self.read_stored(base)))?;
+        if oid.kind() != self.hash && found.is_some_and(|info| info.kind != ObjectKind::Blob) {
+            let converted = self.read_without_lazy_fetch(oid)?;
+            return Ok(converted.map(|object| Info { kind: object.kind, size: object.data.len() as u64 }));
+        }
+        Ok(found)
     }
 
     /// `None` also when the base of a delta has no known id in the hash of `oid`.
@@ -298,10 +424,38 @@ impl Odb {
         if self.is_built_in(stored) {
             return Ok(Some(Storage { size: 0, delta_base: None }));
         }
-        let found = self.or_promised(stored, self.search(stored, |store| store.storage(stored))?)?;
+        let found = self.search(stored, |store| store.storage(stored))?;
+        let found = self.or_promised(stored, found, || self.search(stored, |store| store.storage(stored)))?;
         let Some(Storage { size, delta_base: Some(base) }) = found else { return Ok(found) };
         let base = self.translate(&base, oid.kind());
         Ok(base.map(|base| Storage { size, delta_base: Some(base) }))
+    }
+
+    /// Opens a stream of the object's content, as upstream `odb_stream_from_object`. Loose
+    /// objects stream from their file; every other source is read whole first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a replacement or the object cannot be read.
+    pub fn stream(&self, oid: &Oid) -> ReadResult<Option<ObjectStream>> {
+        let Some(original) = self.stored_id(oid) else { return Ok(None) };
+        let stored = self.replacements.resolve(&original)?;
+        // A pack that cannot be searched falls through to `read`, which reports damage in
+        // the normal lookup order.
+        if oid.kind() == self.hash
+            && !self.is_built_in(&stored)
+            && !self.packed(&stored).unwrap_or(true)
+        {
+            let stores = self.stores.borrow().clone();
+            for store in &stores {
+                if let Some(stream) = store.stream(&stored) {
+                    return Ok(Some(stream));
+                }
+            }
+        }
+        let Some(object) = self.read(oid)? else { return Ok(None) };
+        let size = object.data.len() as u64;
+        Ok(Some(ObjectStream::new(object.kind, size, Cursor::new(object.data))))
     }
 
     /// Reads a whole object. The content is not hashed again; see [`Self::read_verified`].
@@ -309,10 +463,27 @@ impl Odb {
         let Some(original) = self.stored_id(oid) else { return Ok(None) };
         let stored = self.replacements.resolve(&original)?;
         let found = self.read_stored(&stored)?;
-        if found.is_none() && stored != original {
-            return Err(Error::fatal(format!("replacement {stored} not found for {oid}")).into());
-        }
-        let Some(object) = self.or_promised(&stored, found)? else { return Ok(None) };
+        let Some(object) = self.or_promised(&stored, found, || self.read_stored(&stored))? else {
+            if stored != original {
+                return Err(Error::fatal(format!("replacement {stored} not found for {oid}")).into());
+            }
+            return Ok(None);
+        };
+        self.in_hash(oid.kind(), object).map(Some)
+    }
+
+    /// Reads an object without asking a promisor remote for it. Upstream
+    /// `OBJECT_INFO_SKIP_FETCH_OBJECT`.
+    pub fn read_without_lazy_fetch(&self, oid: &Oid) -> ReadResult<Option<Object>> {
+        let Some(original) = self.stored_id(oid) else { return Ok(None) };
+        let stored = self.replacements.resolve(&original)?;
+        let found = self.read_stored(&stored)?;
+        let Some(object) = found else {
+            if stored != original {
+                return Err(Error::fatal(format!("replacement {stored} not found for {oid}")).into());
+            }
+            return Ok(None);
+        };
         self.in_hash(oid.kind(), object).map(Some)
     }
 
@@ -604,19 +775,32 @@ impl Odb {
         let mut pushed = Vec::with_capacity(added.len());
         for path in added {
             let shown = path.clone();
-            let store = Rc::new(Store::new(path, shown, self.hash, self.notices.clone()));
+            let store = Rc::new(Store::new(
+                path,
+                shown,
+                self.hash,
+                self.notices.clone(),
+                self.multi_pack_index,
+                self.midx_flags,
+            ));
             stores.push(store.clone());
             pushed.push(store);
         }
         pushed
     }
 
-    fn or_promised<T>(&self, oid: &Oid, found: Option<T>) -> ReadResult<Option<T>> {
-        if found.is_none() && self.lazy_fetch && !oid.is_null() {
-            let text = format!("fetching the missing object {oid} from a promisor remote");
-            return Err(Error::unsupported(text).into());
+    fn or_promised<T>(
+        &self,
+        oid: &Oid,
+        found: Option<T>,
+        retry: impl FnOnce() -> ReadResult<Option<T>>,
+    ) -> ReadResult<Option<T>> {
+        if found.is_some() || !self.lazy_fetch || oid.is_null() {
+            return Ok(found);
         }
-        Ok(found)
+        let Some(promisor) = &self.promisor else { return Ok(found) };
+        crate::promisor::fetch_direct(promisor, self, std::slice::from_ref(oid))?;
+        retry()
     }
 }
 
@@ -664,16 +848,6 @@ pub fn linked_checkout_garbage(repository: &Repository) -> Vec<PathBuf> {
         .map(|name| repository.git_dir.join(name))
         .filter(|path| std::fs::metadata(path).is_ok())
         .collect()
-}
-
-fn has_promisor_remote(repository: &Repository) -> crate::Result<bool> {
-    for entry in repository.config.entries() {
-        let key = &entry.key;
-        if key.starts_with(b"remote.") && key.ends_with(b".promisor") && entry.flag()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn corrupt_loose(oid: &Oid, path: &Path) -> ReadError {

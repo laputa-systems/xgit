@@ -78,7 +78,7 @@ impl Entries<'_> {
         let end = self.end_of(position);
         let section = Section { file: self.file, position: entry.data, end };
         let mut reader = zlib::Reader::new(BufReader::new(section));
-        let mut chunk = [0; CHUNK];
+        let mut chunk = vec![0u8; CHUNK];
         let mut total = 0;
         loop {
             let count = reader.read(&mut chunk).map_err(|error| match error.kind() {
@@ -213,7 +213,7 @@ fn inflate(
     const BUFFER_ERROR: i32 = -5;
     let failed = |code: i32| bad_object(offset, &format!("inflate returned {code}"));
     let mut reader = zlib::Reader::new(&mut *input);
-    let mut chunk = [0; CHUNK];
+    let mut chunk = vec![0u8; CHUNK];
     let mut total = 0;
     let failure = loop {
         // Upstream has room for the declared size, and notices more output before later damage.

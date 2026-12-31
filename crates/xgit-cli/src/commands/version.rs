@@ -28,13 +28,16 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
              sizeof-size_t: {}\n\
              shell-path: /bin/sh\n\
              rust: enabled\n\
+             feature: fsmonitor--daemon\n\
              SHA-1: sha1-checked (collision detecting)\n\
              SHA-256: sha2\n\
-             default-ref-storage-format: files\n\
-             default-hash: sha1\n",
+             default-ref-storage-format: {}\n\
+             default-hash: {}\n",
             std::env::consts::ARCH,
             size_of::<std::ffi::c_long>(),
             size_of::<usize>(),
+            if xgit_core::BREAKING_CHANGES { "reftable" } else { "files" },
+            if xgit_core::BREAKING_CHANGES { "sha256" } else { "sha1" },
         ));
     }
     context.write(text.as_bytes())?;

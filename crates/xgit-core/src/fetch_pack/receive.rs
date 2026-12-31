@@ -16,10 +16,11 @@ use crate::environment::Environment;
 use crate::error::errno_text;
 use crate::fsck_object;
 use crate::index_pack::{self, Checks, Display, Options, Purpose, Settings as IndexSettings, Source, Thin};
+use crate::object::ObjectKind;
 use crate::packidx::IndexOptions;
 use crate::loose;
-use crate::odb::Odb;
-use crate::oid::HashKind;
+use crate::odb::{Notices, Odb};
+use crate::oid::{HashKind, Oid};
 use crate::pack::unpack::{self, UnpackOptions};
 use crate::packidx::Version;
 use crate::refs::Refs;
@@ -37,6 +38,7 @@ pub struct Intake<'a> {
     pub directory: &'a Path,
     pub args: &'a Args,
     pub odb: &'a Odb,
+    pub url: &'a [u8],
     pub err: &'a mut dyn Write,
 }
 
@@ -46,17 +48,21 @@ struct Sideband<'a, R: Read> {
     position: usize,
     done: bool,
     failure: Rc<RefCell<Option<Error>>>,
+    display: crate::pktline::sideband::SidebandDisplay,
+    scratch: Vec<u8>,
     progress: Vec<u8>,
 }
 
 impl<'a, R: Read> Sideband<'a, R> {
-    fn new(input: &'a mut R) -> Self {
+    fn new(input: &'a mut R, display: crate::pktline::sideband::SidebandDisplay) -> Self {
         Self {
             input,
             buffer: Vec::new(),
             position: 0,
             done: false,
             failure: Rc::new(RefCell::new(None)),
+            display,
+            scratch: Vec::new(),
             progress: Vec::new(),
         }
     }
@@ -95,7 +101,13 @@ impl<R: Read> Read for Sideband<'_, R> {
                             self.buffer = payload.to_vec();
                             self.position = 0;
                         }
-                        2 => self.progress.extend_from_slice(payload),
+                        2 => {
+                            if let Err(error) =
+                                self.display.show_band2(payload, &mut self.scratch, &mut self.progress)
+                            {
+                                return Err(self.fail(error));
+                            }
+                        }
                         3 => {
                             let mut text = b"remote error: ".to_vec();
                             text.extend_from_slice(payload);
@@ -107,6 +119,9 @@ impl<R: Read> Read for Sideband<'_, R> {
                     }
                 }
                 Ok(crate::pktline::Packet::Flush) => {
+                    if let Err(error) = self.display.finish(&mut self.scratch, &mut self.progress) {
+                        return Err(self.fail(error));
+                    }
                     self.done = true;
                 }
                 Ok(_) => {
@@ -136,7 +151,7 @@ fn unpack_limit(config: &Config) -> Result<i64> {
     }
 }
 
-fn fsck_objects(config: &Config) -> Result<bool> {
+pub(crate) fn fsck_objects(config: &Config) -> Result<bool> {
     if let Some(value) = config.flag("fetch.fsckobjects")? {
         return Ok(value);
     }
@@ -192,10 +207,17 @@ fn read_header(stream: &mut dyn Read) -> Result<Vec<u8>> {
     Ok(header.to_vec())
 }
 
-/// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*`, warning about and ignoring an
-/// unknown message id instead of refusing the configuration.
-fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind) -> Result<fsck_object::Options> {
-    let mut options = fsck_object::Options::new(hash, true);
+/// The `fetch.fsck.*` checks, and the text upstream appends to `--strict` for them.
+struct FsckConfig {
+    options: fsck_object::Options,
+    /// `=<msg>=<value>,...`, empty when no message type is configured.
+    suffix: Vec<u8>,
+}
+
+/// The comma-separated `fetch.fsck.*` message types, without the leading `=` an
+/// `index-pack` option value carries. Warns about and ignores an unknown message id instead
+/// of refusing the configuration.
+pub(crate) fn fetch_fsck_msg_types(config: &Config, environment: &Environment) -> Result<Vec<u8>> {
     let mut list: Vec<u8> = Vec::new();
     let mut separate = false;
     for entry in config.entries() {
@@ -228,10 +250,72 @@ fn fetch_fsck_options(config: &Config, environment: &Environment, hash: HashKind
         list.push(b'=');
         list.extend_from_slice(value);
     }
+    Ok(list)
+}
+
+/// Upstream `fetch_pack_fsck_config`: reads `fetch.fsck.*` into the checks and the text
+/// upstream appends to `--strict` for them.
+fn fetch_fsck_config(config: &Config, environment: &Environment, hash: HashKind) -> Result<FsckConfig> {
+    let mut options = fsck_object::Options::new(hash, true);
+    let list = fetch_fsck_msg_types(config, environment)?;
     if !list.is_empty() {
         options.set_msg_types(&list)?;
     }
-    Ok(options)
+    let mut suffix = Vec::new();
+    if !list.is_empty() {
+        suffix.push(b'=');
+        suffix.extend_from_slice(&list);
+    }
+    Ok(FsckConfig { options, suffix })
+}
+
+/// Upstream `--pack_header=%u,%u`, from the header bytes a stream reported.
+fn pack_header_argument(header: &[u8]) -> Vec<u8> {
+    let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let entries = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    format!("--pack_header={version},{entries}").into_bytes()
+}
+
+/// The arguments upstream `fetch-pack` gives its `git index-pack` child, without the program.
+fn index_pack_arguments(
+    args: &Args,
+    fsck: Option<&FsckConfig>,
+    keep: Option<&[u8]>,
+    check_self: bool,
+    pass_header: bool,
+    header: &[u8],
+) -> Vec<Vec<u8>> {
+    let mut arguments = vec![b"index-pack".to_vec(), b"--stdin".to_vec()];
+    if !args.quiet && !args.no_progress {
+        arguments.push(b"-v".to_vec());
+    }
+    if args.use_thin_pack {
+        arguments.push(b"--fix-thin".to_vec());
+    }
+    if let Some(message) = keep {
+        let mut option = b"--keep=".to_vec();
+        option.extend_from_slice(message);
+        arguments.push(option);
+    }
+    if check_self {
+        arguments.push(b"--check-self-contained-and-connected".to_vec());
+    }
+    if args.from_promisor {
+        arguments.push(b"--promisor".to_vec());
+    }
+    if pass_header {
+        arguments.push(pack_header_argument(header));
+    }
+    if let Some(fsck) = fsck {
+        if args.from_promisor {
+            arguments.push(b"--fsck-objects".to_vec());
+        } else {
+            let mut option = b"--strict".to_vec();
+            option.extend_from_slice(&fsck.suffix);
+            arguments.push(option);
+        }
+    }
+    arguments
 }
 
 fn parse_lockfile(output: &[u8], objects_display: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -259,45 +343,14 @@ fn parse_lockfile(output: &[u8], objects_display: &[u8]) -> Result<Option<Vec<u8
     Ok(Some(path))
 }
 
-/// Upstream `demultiplex_sideband` display of band 2: every line carries the
-/// `remote: ` prefix, and non-tty output pads each nonempty line.
-fn remote_progress(raw: &[u8]) -> Vec<u8> {
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
-    let dumb_term = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
-    let (prefix, suffix): (&[u8], &[u8]) = if tty && !dumb_term {
-        (b"\x1b[Kremote: ", b"")
-    } else {
-        (b"remote: ", b"        ")
-    };
-    let mut out = Vec::with_capacity(raw.len() + 32);
-    let mut pending = Vec::new();
-    for &byte in raw {
-        if byte == b'\n' || byte == b'\r' {
-            out.extend_from_slice(prefix);
-            if !pending.is_empty() {
-                out.extend_from_slice(&pending);
-                out.extend_from_slice(suffix);
-            }
-            out.push(byte);
-            pending.clear();
-        } else {
-            pending.push(byte);
-        }
-    }
-    if !pending.is_empty() {
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(&pending);
-    }
-    out
-}
-
 pub fn receive_pack<R: Read + Write>(
     intake: &mut Intake<'_>,
     reader: &mut crate::pktline::Reader<R>,
     use_sideband: usize,
     shallow_path: Option<&Path>,
     lockfiles: &mut Vec<Vec<u8>>,
-) -> Result<bool> {
+    uri_mode: bool,
+) -> Result<(bool, Vec<Oid>)> {
     let hash = intake.repository.format.hash;
     let mut pack_environment = intake.environment.clone();
     if let Some(path) = shallow_path {
@@ -306,7 +359,12 @@ pub fn receive_pack<R: Read + Write>(
     let limit = unpack_limit(intake.config)?;
     let do_keep = intake.args.keep_pack;
     if use_sideband > 0 {
-        let mut stream = Sideband::new(reader.input_mut());
+        let display = crate::pktline::sideband::SidebandDisplay::new(
+            intake.config,
+            intake.environment,
+            Some(intake.url),
+        )?;
+        let mut stream = Sideband::new(reader.input_mut(), display);
         let failure = stream.failure.clone();
         let result = receive_stream(
             intake,
@@ -317,22 +375,23 @@ pub fn receive_pack<R: Read + Write>(
             shallow_path,
             lockfiles,
             hash,
+            uri_mode,
         );
         if result.is_ok() {
             let mut drain = vec![0u8; 4096];
             while matches!(stream.read(&mut drain), Ok(count) if count > 0) {}
         }
+        let _ = stream.display.finish(&mut stream.scratch, &mut stream.progress);
         let output = std::mem::take(&mut stream.progress);
         if !output.is_empty() {
-            let text = remote_progress(&output);
-            let _ = intake.err.write_all(&text);
+            let _ = intake.err.write_all(&output);
         }
         if let Some(error) = failure.borrow_mut().take() {
             return Err(error);
         }
         return result;
     }
-    receive_stream(intake, reader.input_mut(), &pack_environment, do_keep, limit, shallow_path, lockfiles, hash)
+    receive_stream(intake, reader.input_mut(), &pack_environment, do_keep, limit, shallow_path, lockfiles, hash, uri_mode)
 }
 
 fn receive_stream(
@@ -344,19 +403,20 @@ fn receive_stream(
     shallow_path: Option<&Path>,
     lockfiles: &mut Vec<Vec<u8>>,
     hash: HashKind,
-) -> Result<bool> {
+    uri_mode: bool,
+) -> Result<(bool, Vec<Oid>)> {
     let args = intake.args;
     let mut do_keep = keep_pack;
     let mut header = Vec::new();
     let mut pass_header = false;
-    if !args.keep_pack && limit != 0 {
+    if !args.keep_pack && limit != 0 && !uri_mode {
         header = read_header(stream)?;
         pass_header = true;
         let entries = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
         do_keep = i64::from(entries) >= limit;
     }
     let fsck = fsck_objects(intake.config)?;
-    if do_keep || fsck || args.from_promisor {
+    if do_keep || fsck || args.from_promisor || uri_mode {
         return index_pack_receive(
             intake,
             stream,
@@ -367,9 +427,11 @@ fn receive_stream(
             lockfiles,
             hash,
             fsck,
+            uri_mode,
         );
     }
     unpack_receive(intake, stream, pack_environment, &header, pass_header, shallow_path, hash)
+        .map(|self_contained| (self_contained, Vec::new()))
 }
 
 fn index_pack_receive(
@@ -382,32 +444,32 @@ fn index_pack_receive(
     lockfiles: &mut Vec<Vec<u8>>,
     hash: HashKind,
     fsck: bool,
-) -> Result<bool> {
+    uri_mode: bool,
+) -> Result<(bool, Vec<Oid>)> {
     let args = intake.args;
     let prefix = [intake.repository.common_dir.join(".fetch-pack-tmp-").as_os_str().as_bytes(), b""].concat();
     let (temp_name, mut temp_file) = tempfile::create(&prefix)
         .map_err(|error| Error::fatal(format!("unable to create temporary file: {}", errno_text(&error))))?;
     let temp_path = PathBuf::from(std::ffi::OsStr::from_bytes(&temp_name));
-    let check_self = args.check_self_contained_and_connected;
-    let capture = args.pack_lockfiles || fsck;
-    let outcome = (|| -> Result<bool> {
+    let check_self = args.check_self_contained_and_connected && !uri_mode;
+    let capture = args.pack_lockfiles || fsck || uri_mode;
+    let fsck_config = if fsck {
+        Some(fetch_fsck_config(intake.config, pack_environment, hash)?)
+    } else {
+        None
+    };
+    let outcome = (|| -> Result<(bool, Vec<Oid>)> {
         let (options, settings) = (|| -> Result<_> {
             copy_to_file(stream, &mut temp_file)?;
             drop(temp_file);
             let input_file = File::open(&temp_path)
                 .map_err(|error| Error::io("cannot open", &temp_path, &error))?;
-            let mut connectivity = args.check_self_contained_and_connected;
-            let self_contained = args.check_self_contained_and_connected;
-            let mut content = None;
-            if fsck {
-                if args.from_promisor {
-                    content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
-                } else {
-                    connectivity = true;
-                    content = Some(fetch_fsck_options(intake.config, pack_environment, hash)?);
-                }
+            let mut connectivity = check_self;
+            let self_contained = check_self;
+            if fsck_config.is_some() && !(args.from_promisor || uri_mode) {
+                connectivity = true;
             }
-            let keep = if do_keep && (args.lock_pack || unpack_limit(intake.config)? != 0) {
+            let keep = if (do_keep || uri_mode) && (args.lock_pack || unpack_limit(intake.config)? != 0) {
                 Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
             } else {
                 None
@@ -419,6 +481,7 @@ fn index_pack_receive(
                 intake.config.flag("pack.writereverseindex")?.unwrap_or(true)
             };
             let settings = IndexSettings::from_config(intake.config)?;
+            let content = fsck_config.as_ref().map(|fsck| fsck.options.clone());
             let options = Options {
                 source: Source::Stream {
                     input: input_file,
@@ -449,7 +512,16 @@ fn index_pack_receive(
             }
             Ok(())
         };
-        let status = index_pack::run(
+        let arguments = index_pack_arguments(
+            intake.args,
+            fsck_config.as_ref(),
+            options.keep.as_deref(),
+            options.checks.self_contained,
+            pass_header,
+            header,
+        );
+        let trace = crate::fetch_pack::trace_git_child(&arguments);
+        let status = match index_pack::run(
             &options,
             &settings,
             Some(intake.repository),
@@ -457,26 +529,163 @@ fn index_pack_receive(
             intake.directory,
             &mut out,
             &mut *intake.err,
-        )?;
-        (|| -> Result<bool> {
+        ) {
+            Ok(status) => {
+                trace.exit(None, i32::from(status));
+                status
+            }
+            Err(error) => {
+                trace.exit(None, 128);
+                return Err(error);
+            }
+        };
+        (|| -> Result<(bool, Vec<Oid>)> {
             if status != 0 && !(check_self && status == 1) {
                 return Err(Error::fatal("index-pack failed"));
             }
             let self_contained = check_self && status == 0;
-            if do_keep && capture {
-                let (objects_path, _) = intake.odb.directory();
-                if let Some(path) = parse_lockfile(&captured, objects_path.as_os_str().as_bytes())?
-                    && args.pack_lockfiles
-                {
-                    lockfiles.push(path);
+            let mut missing = Vec::new();
+            if capture {
+                if do_keep && args.pack_lockfiles {
+                    let (objects_path, _) = intake.odb.directory();
+                    if let Some(path) = parse_lockfile(&captured, objects_path.as_os_str().as_bytes())? {
+                        lockfiles.push(path);
+                    }
                 }
+                let rest = captured.iter().position(|&byte| byte == b'\n').map_or(captured.len(), |at| at + 1);
+                missing = parse_missing_modules(&captured[rest..], hash);
             }
             intake.odb.look_for_new_packs().map_err(Error::from)?;
-            Ok(self_contained)
+            Ok((self_contained, missing))
         })()
     })();
     let _ = fs::remove_file(&temp_path);
     outcome
+}
+
+fn parse_missing_modules(output: &[u8], hash: HashKind) -> Vec<Oid> {
+    let mut missing = Vec::new();
+    for line in output.split(|&byte| byte == b'\n') {
+        if line.len() == hash.hex_len()
+            && let Some(oid) = Oid::from_hex(hash, line)
+        {
+            missing.push(oid);
+        }
+    }
+    missing
+}
+
+pub fn index_downloaded_pack(
+    environment: &Environment,
+    config: &Config,
+    repository: &Repository,
+    directory: &Path,
+    odb: &Odb,
+    err: &mut dyn Write,
+    hash: HashKind,
+    input_file: File,
+    lock_pack: bool,
+) -> Result<(Vec<u8>, Vec<Oid>)> {
+    let fsck = fsck_objects(config)?;
+    let content = if fsck { Some(fetch_fsck_config(config, environment, hash)?.options) } else { None };
+    let keep = if lock_pack || unpack_limit(config)? != 0 {
+        Some(format!("fetch-pack {} on {}", std::process::id(), String::from_utf8_lossy(&crate::system::hostname())).into_bytes())
+    } else {
+        None
+    };
+    let format = IndexOptions { version: index_version(config)?, ..IndexOptions::default() };
+    let reverse_index = if environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
+        false
+    } else {
+        config.flag("pack.writereverseindex")?.unwrap_or(true)
+    };
+    let settings = IndexSettings::from_config(config)?;
+    let options = Options {
+        source: Source::Stream { input: input_file, name: None, thin: Thin::Refuse },
+        index: None,
+        purpose: Purpose::Write,
+        hash,
+        format,
+        reverse_index,
+        checks: Checks { connectivity: false, self_contained: false, content },
+        keep,
+        promisor: None,
+        start: Vec::new(),
+        max_input_size: None,
+        display: Display::default(),
+    };
+    let mut captured: Vec<u8> = Vec::new();
+    let mut out = |bytes: &[u8]| -> Result<()> {
+        captured.extend_from_slice(bytes);
+        Ok(())
+    };
+    let status = index_pack::run(&options, &settings, Some(repository), environment, directory, &mut out, err)?;
+    if status != 0 {
+        return Err(Error::fatal("index-pack failed"));
+    }
+    let newline = captured
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .ok_or_else(|| Error::fatal("index-pack did not report a pack hash"))?;
+    let first = &captured[..newline];
+    let hash_hex = first
+        .strip_prefix(b"keep\t")
+        .or_else(|| first.strip_prefix(b"pack\t"))
+        .unwrap_or(first)
+        .to_vec();
+    let missing = parse_missing_modules(&captured[newline + 1..], hash);
+    odb.look_for_new_packs().map_err(Error::from)?;
+    Ok((hash_hex, missing))
+}
+
+pub fn finish_missing_modules(
+    environment: &Environment,
+    config: &Config,
+    odb: &Odb,
+    hash: HashKind,
+    oids: &[Oid],
+    err: &mut dyn Write,
+) -> Result<()> {
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let options = fetch_fsck_config(config, environment, hash)?.options;
+    let notices = Notices::default();
+    let mut checker = fsck_object::Checker::new(options, notices.clone());
+    let mut failed = false;
+    {
+        let mut report = |problem: &fsck_object::Problem<'_>| {
+            if problem.id == fsck_object::MsgId::GitmodulesMissing {
+                return false;
+            }
+            let recorded = fsck_object::record(&notices, problem)
+                && problem.msg_type == fsck_object::MsgType::Error;
+            if recorded {
+                failed = true;
+            }
+            recorded
+        };
+        for oid in oids {
+            let mut tree = b"100644 .gitmodules\0".to_vec();
+            tree.extend_from_slice(oid.as_raw());
+            let _ = checker.check(oid, ObjectKind::Tree, Some(&tree), &mut report)?;
+        }
+        let mut read = |oid: &Oid| -> Result<Option<crate::odb::Object>> {
+            match odb.read(oid) {
+                Ok(found) => Ok(found),
+                Err(crate::odb::ReadError::Corrupt(_)) => Ok(None),
+                Err(crate::odb::ReadError::Failed(error)) => Err(error),
+            }
+        };
+        if checker.finish(&mut read, &mut report)? {
+            failed = true;
+        }
+    }
+    let _ = notices.write_to(err);
+    if failed {
+        return Err(Error::fatal("fsck failed"));
+    }
+    Ok(())
 }
 
 fn unpack_receive(

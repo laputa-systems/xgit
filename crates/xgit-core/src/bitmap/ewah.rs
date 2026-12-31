@@ -205,6 +205,137 @@ impl Words {
         self.words[block] |= 1u64 << (pos % 64);
     }
 
+    pub fn get(&self, pos: usize) -> bool {
+        self.words.get(pos / 64).is_some_and(|word| word & (1u64 << (pos % 64)) != 0)
+    }
+
+    pub fn unset(&mut self, pos: usize) {
+        if let Some(word) = self.words.get_mut(pos / 64) {
+            *word &= !(1u64 << (pos % 64));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|&word| word == 0)
+    }
+
+    pub fn popcount(&self) -> u32 {
+        self.words.iter().map(|word| word.count_ones()).sum()
+    }
+
+    pub fn and_not(&mut self, other: &Words) {
+        for (at, word) in other.words.iter().enumerate() {
+            if let Some(mine) = self.words.get_mut(at) {
+                *mine &= !word;
+            }
+        }
+        while self.words.last() == Some(&0) {
+            self.words.pop();
+        }
+    }
+
+    pub fn equals(&self, other: &Words) -> bool {
+        let len = self.words.len().max(other.words.len());
+        (0..len).all(|at| {
+            self.words.get(at).copied().unwrap_or(0) == other.words.get(at).copied().unwrap_or(0)
+        })
+    }
+
+    /// Whether every set bit of `self` is also set in `other`.
+    pub fn is_subset_of(&self, other: &Words) -> bool {
+        self.words
+            .iter()
+            .enumerate()
+            .all(|(at, &word)| word & !other.words.get(at).copied().unwrap_or(0) == 0)
+    }
+
+    pub fn set_bits(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(block, &word)| {
+            let mut word = word;
+            std::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let offset = word.trailing_zeros() as usize;
+                word &= word - 1;
+                Some(block * 64 + offset)
+            })
+        })
+    }
+
+    pub fn raw_words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// Deserializes one EWAH bitmap at `at`, reporting a truncated or malformed one as upstream
+    /// `ewah_read_mmap` does.
+    pub fn decode_checked(data: &[u8], at: &mut usize) -> Result<Words, &'static str> {
+        let field = |at: &mut usize| -> Option<u32> {
+            let bytes = data.get(*at..*at + 4)?;
+            *at += 4;
+            Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+        let Some(bit_size) = field(at) else {
+            return Err("corrupt ewah bitmap: eof before bit size");
+        };
+        let Some(word_count) = field(at) else {
+            return Err("corrupt ewah bitmap: eof before length");
+        };
+        let bit_size = bit_size as usize;
+        let word_count = word_count as usize;
+        let start = *at;
+        let Some(end) = word_count.checked_mul(8).and_then(|bytes| bytes.checked_add(start)) else {
+            return Err("corrupt ewah bitmap: eof in data");
+        };
+        if end > data.len() {
+            return Err("corrupt ewah bitmap: eof in data");
+        }
+        let compressed: Vec<u64> = (0..word_count)
+            .map(|index| {
+                let offset = start + index * 8;
+                Some(u64::from_be_bytes(data[offset..offset + 8].try_into().ok()?))
+            })
+            .collect::<Option<_>>()
+            .ok_or("corrupt ewah bitmap: eof in data")?;
+        *at = end;
+        let Some(rlw) = field(at) else {
+            return Err("corrupt ewah bitmap: eof before rlw");
+        };
+        let rlw = rlw as usize;
+        if word_count != 0 && rlw >= word_count {
+            return Err("corrupt ewah bitmap: invalid rlw");
+        }
+        let unstored = bit_size.div_ceil(64);
+        let mut words = Vec::with_capacity(unstored);
+        let mut cursor = 0usize;
+        while cursor < word_count {
+            let header = compressed[cursor];
+            cursor += 1;
+            let run_bit = header & 1 != 0;
+            let running = ((header >> 1) & RLW_LARGEST_RUNNING_COUNT) as usize;
+            let literals = ((header >> (1 + RLW_RUNNING_BITS)) & RLW_LARGEST_LITERAL_COUNT) as usize;
+            if cursor + literals > word_count {
+                return Err("corrupt ewah bitmap: truncated data");
+            }
+            let fill = if run_bit { u64::MAX } else { 0 };
+            words.extend(std::iter::repeat_n(fill, running));
+            words.extend_from_slice(&compressed[cursor..cursor + literals]);
+            cursor += literals;
+        }
+        if words.len() < unstored {
+            words.resize(unstored, 0);
+        }
+        if words.len() > unstored {
+            words.truncate(unstored);
+        }
+        if unstored > 0 && bit_size % 64 != 0 {
+            let mask = (1u64 << (bit_size % 64)) - 1;
+            if let Some(last) = words.last_mut() {
+                *last &= mask;
+            }
+        }
+        Ok(Words { words })
+    }
 
     pub fn or(&mut self, other: &Words) {
         if self.words.len() < other.words.len() {
@@ -257,5 +388,41 @@ impl Words {
             ewah.add(0);
         }
         ewah
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_round_trip_through_ewah() {
+        let mut words = Words::new();
+        for &bit in &[0usize, 1, 63, 64, 130, 500] {
+            words.set(bit);
+        }
+        let mut serialized = Vec::new();
+        words.to_ewah().serialize(&mut serialized);
+        let mut at = 0usize;
+        let decoded = Words::decode_checked(&serialized, &mut at).ok().unwrap();
+        assert_eq!(at, serialized.len());
+        assert!(decoded.equals(&words));
+        assert_eq!(decoded.popcount(), 6);
+        let collected: Vec<usize> = decoded.set_bits().collect();
+        assert_eq!(collected, vec![0, 1, 63, 64, 130, 500]);
+    }
+
+    #[test]
+    fn decode_rejects_truncated_bitmap() {
+        let mut words = Words::new();
+        words.set(200);
+        let mut serialized = Vec::new();
+        words.to_ewah().serialize(&mut serialized);
+        for cut in 0..serialized.len() {
+            let mut at = 0usize;
+            let _ = Words::decode_checked(&serialized[..cut], &mut at);
+        }
+        let mut at = 0usize;
+        assert!(Words::decode_checked(&serialized, &mut at).is_ok());
     }
 }

@@ -78,7 +78,7 @@ impl PackWrite<'_> {
     }
 
     /// Upstream `want_object_in_pack_mtime` with the keep, local and incremental flags.
-    pub(super) fn want_object(&self, oid: &Oid, exclude: bool, mtime: u32) -> Result<bool> {
+    pub(super) fn want_object(&mut self, oid: &Oid, exclude: bool, mtime: u32) -> Result<bool> {
         if exclude {
             return Ok(true);
         }
@@ -121,6 +121,10 @@ impl PackWrite<'_> {
                 }
             }
         }
+        if self.exclusions.by_oid.contains_key(oid) {
+            self.exclusions.excluded.push(*oid);
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -155,6 +159,7 @@ impl PackWrite<'_> {
         name: &[u8],
         exclude: bool,
     ) -> Result<Option<usize>> {
+        self.seen += 1;
         if self.entries.have_duplicate(&oid, exclude).is_some() {
             return Ok(None);
         }
@@ -177,6 +182,7 @@ impl PackWrite<'_> {
         name: &[u8],
         mtime: u32,
     ) -> Result<Option<usize>> {
+        self.seen += 1;
         if self.entries.have_duplicate(&oid, false).is_some() {
             return Ok(None);
         }
@@ -393,6 +399,7 @@ impl PackWrite<'_> {
             }
         });
         let writer = crate::loose::Writer::open(self.odb, &self.repository.config, self.environment)?;
+        let mut loosened = 0u64;
         let count = self.packs.list.len();
         for at in 0..count {
             if !self.packs.list[at].local
@@ -423,6 +430,7 @@ impl PackWrite<'_> {
                 writer.write_unpacked(object.kind, &object.data, || {
                     Error::fatal(format!("unable to force loose object {oid}"))
                 })?;
+                loosened += 1;
                 loose.insert(oid);
                 let hex = oid.to_string();
                 let (shard, rest) = hex.split_at(2);
@@ -432,6 +440,12 @@ impl PackWrite<'_> {
                 let _ = rustix::fs::utimensat(rustix::fs::CWD, &path, &timestamps, rustix::fs::AtFlags::empty());
             }
         }
+        crate::trace2::data_integer(
+            "pack-objects",
+            Some(crate::trace2::RepositoryId::of(self.repository)),
+            "loosen_unused_packed_objects/loosened",
+            i64::try_from(loosened).unwrap_or(i64::MAX),
+        );
         Ok(())
     }
 
@@ -487,37 +501,58 @@ impl PackWrite<'_> {
         }
     }
 
-    /// Resolves the type and size of every entry and fails on a missing packed object.
+    /// Fetches every missing entry from the promisor remotes in one batch, as upstream
+    /// `check_object` calls `prefetch_to_pack`.
+    fn prefetch_missing_entries(&mut self) -> Result<()> {
+        if !self.odb.has_promisor_remote() {
+            return Ok(());
+        }
+        let mut to_fetch: Vec<Oid> = Vec::new();
+        for entry in &self.entries.entries {
+            if !self.odb.exists(&entry.oid).map_err(Error::from)? {
+                to_fetch.push(entry.oid);
+            }
+        }
+        if to_fetch.is_empty() {
+            return Ok(());
+        }
+        self.odb.fetch_promised(&to_fetch)?;
+        self.odb.look_for_new_packs().map_err(Error::from)?;
+        Ok(())
+    }
+
+    /// Resolves the type and size of every entry, leaving missing objects untyped so the
+    /// write path reports them as upstream does.
     pub(super) fn resolve_entries(&mut self) -> Result<()> {
+        self.prefetch_missing_entries()?;
         let mut missing = Vec::new();
         for at in 0..self.entries.entries.len() {
             let oid = self.entries.entries[at].oid;
             let exists = self.odb.exists(&oid).map_err(Error::from)?;
-            if !exists {
-                if self.entries.entries[at].preferred_base {
-                    missing.push(oid);
-                    self.entries.entries[at].kind = None;
-                } else {
-                    return Err(Error::fatal(format!("unable to get type of object {oid}")));
+            let info = if exists {
+                match self.odb.info(&oid) {
+                    Ok(Some(info)) => Some(info),
+                    Ok(None) => None,
+                    Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
+                    Err(ReadError::Failed(error)) => return Err(error),
                 }
-                continue;
-            }
-            let info = match self.odb.info(&oid) {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    if self.entries.entries[at].preferred_base {
-                        missing.push(oid);
-                        self.entries.entries[at].kind = None;
-                        continue;
-                    }
-                    return Err(Error::fatal(format!("unable to get type of object {oid}")));
-                }
-                Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
-                Err(ReadError::Failed(error)) => return Err(error),
+            } else {
+                None
             };
             let entry = &mut self.entries.entries[at];
-            entry.kind = Some(info.kind);
-            entry.size = info.size;
+            match info {
+                Some(info) => {
+                    entry.kind = Some(info.kind);
+                    entry.size = info.size;
+                }
+                None => {
+                    if entry.preferred_base {
+                        missing.push(oid);
+                    }
+                    entry.kind = None;
+                    entry.size = 0;
+                }
+            }
         }
         if !missing.is_empty() {
             self.warn(format!("object {} cannot be read", missing[0]));
@@ -538,11 +573,18 @@ impl PackWrite<'_> {
             let oid = self.entries.entries[at].oid;
             let mut found = None;
             for pack_index in 0..self.packs.list.len() {
-                if self.packs.list[pack_index].holds(&oid).is_none() {
+                let Some(position) = self.packs.list[pack_index].holds(&oid) else {
+                    continue;
+                };
+                if !self.options.stdout
+                    && !self.packs.list[pack_index].crc_matches(position)?
+                {
                     continue;
                 }
+                // A damaged stored delta is not fatal: the entry is packed afresh from the
+                // object database, which can still have a sound copy elsewhere.
                 let Some((kind, size, delta)) =
-                    self.packs.list[pack_index].read_delta(&oid, self.hash)?
+                    self.packs.list[pack_index].read_delta(&oid, self.hash).ok().flatten()
                 else {
                     continue;
                 };
@@ -559,14 +601,34 @@ impl PackWrite<'_> {
             }
             let Some((size, delta, base_oid)) = found else { continue };
             let Some(base_oid) = base_oid else { continue };
-            let Some(base_at) = self.entries.find(&base_oid) else { continue };
-            if base_at == at {
+            if base_oid == oid {
                 continue;
             }
-            let entry = &mut self.entries.entries[at];
-            entry.delta_base = Some(base_at);
-            entry.delta_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
-            entry.delta_data = Some(delta);
+            if !self.in_same_island(&oid, &base_oid) {
+                continue;
+            }
+            if let Some(base_at) = self.entries.find(&base_oid) {
+                if base_at == at {
+                    continue;
+                }
+                let entry = &mut self.entries.entries[at];
+                entry.delta_base = Some(base_at);
+                entry.delta_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
+                entry.delta_data = Some(delta);
+                continue;
+            }
+            let external = self.options.thin
+                && self
+                    .bitmap_roots
+                    .as_ref()
+                    .is_some_and(|walk| walk.haves_contain(&base_oid));
+            if external {
+                let entry = &mut self.entries.entries[at];
+                entry.delta_ext = Some(base_oid);
+                entry.delta_size = Some(usize::try_from(size).unwrap_or(usize::MAX));
+                entry.delta_data = Some(delta);
+                entry.depth = 1;
+            }
         }
         Ok(())
     }

@@ -302,6 +302,178 @@ fn extent(probe: &Path, path: &Path, offset: u64) -> (u64, u32) {
     (physical, flags)
 }
 
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+
+fn c_compiler() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(cc) = std::env::var_os("CC")
+        && !cc.is_empty()
+    {
+        candidates.push(PathBuf::from(cc));
+    }
+    candidates.extend([PathBuf::from("cc"), PathBuf::from("clang")]);
+    for candidate in candidates {
+        let usable = Command::new(&candidate)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if usable {
+            return candidate;
+        }
+    }
+    panic!("no C compiler for the extent probe; tried $CC, cc and clang");
+}
+
+fn compile_extent_probe(root: &Path) -> PathBuf {
+    let source = root.join("extent-probe.c");
+    fs::write(&source, EXTENT_PROBE).unwrap();
+    let probe = root.join("extent-probe");
+    let compiler = c_compiler();
+    let compiled = Command::new(&compiler).arg(&source).arg("-o").arg(&probe).status().unwrap();
+    assert!(compiled.success(), "could not compile the extent probe with {}", compiler.display());
+    probe
+}
+
+fn write_at(path: &Path, offset: u64, byte: u8) {
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&[byte]).unwrap();
+    // XFS reports buffered writes only after writeback, so flush before probing extents.
+    file.sync_all().unwrap();
+}
+
+fn assert_shared_extent(probe: &Path, donor: &Path, clone: &Path, name: &str, offset: u64) {
+    let donor_extent = extent(probe, donor, offset);
+    let clone_extent = extent(probe, clone, offset);
+    eprintln!("shared {name}@{offset}: donor={donor_extent:?} clone={clone_extent:?}");
+    assert_eq!(
+        donor_extent.0, clone_extent.0,
+        "{name}@{offset}: clone does not share donor extent: donor={donor_extent:?} clone={clone_extent:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_ne!(
+        clone_extent.1 & FIEMAP_EXTENT_SHARED,
+        0,
+        "{name}@{offset}: FIEMAP_EXTENT_SHARED missing: {clone_extent:?}"
+    );
+}
+
+fn assert_diverged_extent(probe: &Path, donor: &Path, clone: &Path, name: &str, offset: u64) {
+    let donor_extent = extent(probe, donor, offset);
+    let clone_extent = extent(probe, clone, offset);
+    eprintln!("diverged {name}@{offset}: donor={donor_extent:?} clone={clone_extent:?}");
+    assert_ne!(
+        donor_extent.0, clone_extent.0,
+        "{name}@{offset}: clone block did not diverge: donor={donor_extent:?} clone={clone_extent:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        clone_extent.1 & FIEMAP_EXTENT_SHARED,
+        0,
+        "{name}@{offset}: diverged extent still marked shared: {clone_extent:?}"
+    );
+}
+
+fn assert_unshared_extent(probe: &Path, donor: &Path, clone: &Path, name: &str, offset: u64) {
+    let donor_extent = extent(probe, donor, offset);
+    let clone_extent = extent(probe, clone, offset);
+    eprintln!("unshared {name}@{offset}: donor={donor_extent:?} clone={clone_extent:?}");
+    assert_ne!(
+        donor_extent.0, clone_extent.0,
+        "{name}@{offset}: non-CoW fallback shares a physical extent: donor={donor_extent:?} clone={clone_extent:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        clone_extent.1 & FIEMAP_EXTENT_SHARED,
+        0,
+        "{name}@{offset}: non-CoW fallback claims shared extent: {clone_extent:?}"
+    );
+}
+
+fn snapshot_files(root: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    collect_snapshot_files(root, root, &mut found);
+    found
+}
+
+fn collect_snapshot_files(root: &Path, directory: &Path, found: &mut BTreeMap<Vec<u8>, Vec<u8>>) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            collect_snapshot_files(root, &path, found);
+        } else if meta.is_file() {
+            let relative = path.strip_prefix(root).unwrap().as_os_str().as_bytes().to_vec();
+            found.insert(relative, fs::read(&path).unwrap());
+        } else {
+            panic!("unexpected non-regular file in snapshot: {}", path.display());
+        }
+    }
+}
+
+fn object_snapshot(repo: &Repo) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    snapshot_files(&repo.path.join(".git/objects"))
+}
+
+fn assert_object_snapshots_equal(
+    expected: &BTreeMap<Vec<u8>, Vec<u8>>,
+    actual: &BTreeMap<Vec<u8>, Vec<u8>>,
+    context: &str,
+) {
+    assert!(
+        expected == actual,
+        "{context}: object store changed ({} files before, {} after)",
+        expected.len(),
+        actual.len()
+    );
+}
+
+fn assert_objects_preserved(
+    before: &BTreeMap<Vec<u8>, Vec<u8>>,
+    after: &BTreeMap<Vec<u8>, Vec<u8>>,
+    context: &str,
+) {
+    for (path, bytes) in before {
+        let current = after
+            .get(path)
+            .unwrap_or_else(|| panic!("{context}: object disappeared: {}", String::from_utf8_lossy(path)));
+        assert!(current == bytes, "{context}: object bytes changed: {}", String::from_utf8_lossy(path));
+    }
+}
+
+fn assert_inventory_equal(
+    expected: &BTreeMap<Vec<u8>, (u32, Vec<u8>)>,
+    actual: &BTreeMap<Vec<u8>, (u32, Vec<u8>)>,
+    context: &str,
+) {
+    let missing: Vec<String> = expected
+        .keys()
+        .filter(|path| !actual.contains_key(*path))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    let changed: Vec<String> = expected
+        .iter()
+        .filter(|(path, value)| actual.get(*path) != Some(*value))
+        .map(|(path, _)| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    assert!(
+        missing.is_empty() && changed.is_empty() && expected.len() == actual.len(),
+        "{context}: missing={missing:?} changed={changed:?}"
+    );
+}
+
+fn assert_fsck_clean(repo: &Repo, worktree: &Path, context: &str) {
+    let output = repo.ok_in(worktree, &["fsck", "--no-dangling"]);
+    assert!(
+        !output.contains("error:") && !output.contains("fatal:"),
+        "{context}: fsck reported problems:\n{output}"
+    );
+}
+
 fn incompressible(length: usize, seed: u64) -> Vec<u8> {
     let mut state = seed;
     (0..length)
@@ -324,6 +496,25 @@ fn index_version(worktree: &Path) -> u32 {
     let header = fs::read(gitdir(worktree).join("index")).unwrap();
     assert_eq!(&header[..4], b"DIRC");
     u32::from_be_bytes([header[4], header[5], header[6], header[7]])
+}
+
+const EXECUTABLE: &str = "nested/deep/executable";
+const DATA_A: &str = "nested/deep/data-a";
+const DATA_B: &str = "nested/deep/data-b";
+const PLAIN: &str = "plain";
+const SMALL: &str = "small";
+
+fn seed_extent_fixture(repo: &Repo) -> usize {
+    repo.write(EXECUTABLE, b"#!/bin/sh\nexit 0\n");
+    repo.write(DATA_A, &incompressible(4 * 1024 * 1024, 0x1020_3040));
+    repo.write(DATA_B, &incompressible(3 * 1024 * 1024, 0x5060_7080));
+    repo.write(PLAIN, &incompressible(2 * 1024 * 1024, 0x90a0_b0c0));
+    repo.write(SMALL, b"small tracked file\n");
+    fs::set_permissions(repo.file(EXECUTABLE), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("plain", repo.file("link")).unwrap();
+    repo.ok(&["add", "."]);
+    repo.ok(&["commit", "-m", "extent fixture"]);
+    5
 }
 
 fn seed_fixture(repo: &Repo) -> usize {
@@ -434,11 +625,7 @@ fn cow_worktree_lifecycle_is_native_and_verified() {
     }
 
     if supported {
-        let probe_source = workspace.root.join("extent-probe.c");
-        fs::write(&probe_source, EXTENT_PROBE).unwrap();
-        let probe = workspace.root.join("extent-probe");
-        let compiled = Command::new("cc").arg(&probe_source).arg("-o").arg(&probe).status().unwrap();
-        assert!(compiled.success(), "could not compile the extent probe");
+        let probe = compile_extent_probe(&workspace.root);
         for offset in [1 << 20, 3 << 20] {
             let donor_extent = extent(&probe, &repo.file("large"), offset);
             let clone_extent = extent(&probe, &wt1.join("large"), offset);
@@ -780,4 +967,260 @@ fn cow_apfs_matches_metadata_and_inherited_acls() {
     assert!(!mac_acl(&inherited_stock.join("clean/plain")).is_empty());
     assert_eq!(mac_acl(&inherited_stock.join("clean/plain")), mac_acl(&inherited_cow.join("clean/plain")));
     assert!(trace_counts(&trace).get("verified").copied().unwrap_or(0) >= 3);
+}
+
+#[test]
+fn cow_shares_extents_diverges_only_written_blocks_and_isolates_donor_removal() {
+    let workspace = Workspace::new("sharing");
+    if !supported_filesystem(&workspace.root) {
+        return;
+    }
+    let repo = workspace.init("repo");
+    let regular_files = seed_extent_fixture(&repo);
+    let head = repo.ok(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let stock = workspace.root.join("stock");
+    repo.ok(&["worktree", "add", "--detach", stock.to_str().unwrap(), &head]);
+    let expected = inventory(&stock);
+    repo.ok(&["worktree", "remove", "--force", stock.to_str().unwrap()]);
+
+    let original = inventory(&repo.path);
+    let original_objects = object_snapshot(&repo);
+    let original_index = fs::read(repo.file(".git/index")).unwrap();
+    let original_head = repo.ok(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let clone = workspace.root.join("clone");
+    let trace = workspace.root.join("clone.trace");
+    repo.ok_traced(&["worktree", "add", "--cow", "--detach", clone.to_str().unwrap(), &head], &trace);
+    let counts = trace_counts(&trace);
+    assert!(
+        counts.get("verified").copied().unwrap_or(0) >= regular_files as i64,
+        "verified count too low: {counts:?}"
+    );
+    assert!(!counts.contains_key("unsupported_filesystem"), "{counts:?}");
+    // A root symlink is not cloned individually on APFS; the ordinary checkout restores it.
+    assert!(counts.get("clone_rejected").copied().unwrap_or(0) <= 1, "{counts:?}");
+    assert_eq!(counts.get("verification_rejected").copied().unwrap_or(0), 0, "{counts:?}");
+    assert_eq!(counts.get("filter_fallback").copied().unwrap_or(0), 0, "{counts:?}");
+
+    assert_eq!(inventory(&clone), expected, "CoW clone differs from ordinary checkout");
+    assert_inventory_equal(&original, &inventory(&repo.path), "clone creation changed donor worktree");
+    assert_object_snapshots_equal(&original_objects, &object_snapshot(&repo), "clone creation changed donor objects");
+    assert_eq!(fs::read(repo.file(".git/index")).unwrap(), original_index, "clone creation changed donor index");
+    assert_eq!(repo.ok(&["rev-parse", "HEAD"]).trim(), original_head, "clone creation changed donor HEAD");
+
+    let executable = fs::symlink_metadata(clone.join(EXECUTABLE)).unwrap();
+    assert!(executable.is_file(), "executable is not a regular file in clone");
+    assert_ne!(executable.mode() & 0o111, 0, "executable bit lost in clone");
+    let plain = fs::symlink_metadata(clone.join(PLAIN)).unwrap();
+    assert_eq!(plain.mode() & 0o111, 0, "plain file gained executable bits in clone");
+    let link = fs::symlink_metadata(clone.join("link")).unwrap();
+    assert!(link.file_type().is_symlink(), "symlink lost in clone");
+    assert_eq!(fs::read_link(clone.join("link")).unwrap(), Path::new("plain"), "symlink target changed");
+    for name in [EXECUTABLE, DATA_A, DATA_B, PLAIN, SMALL] {
+        let donor_meta = fs::symlink_metadata(repo.file(name)).unwrap();
+        let clone_meta = fs::symlink_metadata(clone.join(name)).unwrap();
+        assert_ne!(donor_meta.ino(), clone_meta.ino(), "{name} shares an inode");
+        assert_eq!(clone_meta.nlink(), 1, "{name} is hardlinked");
+    }
+
+    let probe = compile_extent_probe(&workspace.root);
+    for offset in [1u64 << 20, 3 << 20] {
+        assert_shared_extent(&probe, &repo.file(DATA_A), &clone.join(DATA_A), DATA_A, offset);
+    }
+    for offset in [1u64 << 20, 2 << 20] {
+        assert_shared_extent(&probe, &repo.file(DATA_B), &clone.join(DATA_B), DATA_B, offset);
+    }
+    assert_shared_extent(&probe, &repo.file(PLAIN), &clone.join(PLAIN), PLAIN, 1 << 20);
+
+    let data_a = fs::read(repo.file(DATA_A)).unwrap();
+    let data_b = fs::read(repo.file(DATA_B)).unwrap();
+    let plain_bytes = fs::read(repo.file(PLAIN)).unwrap();
+    let write_offset = 3u64 << 20;
+    let donor_extent_before = extent(&probe, &repo.file(DATA_A), write_offset);
+    let clone_byte = data_a[write_offset as usize] ^ 0x5a;
+    write_at(&clone.join(DATA_A), write_offset, clone_byte);
+    let mut expected_a = data_a.clone();
+    expected_a[write_offset as usize] = clone_byte;
+    assert_eq!(fs::read(repo.file(DATA_A)).unwrap(), data_a, "clone write changed donor bytes");
+    assert_eq!(fs::read(clone.join(DATA_A)).unwrap(), expected_a, "clone write was not local");
+    assert_diverged_extent(&probe, &repo.file(DATA_A), &clone.join(DATA_A), DATA_A, write_offset);
+    assert_eq!(
+        extent(&probe, &repo.file(DATA_A), write_offset).0,
+        donor_extent_before.0,
+        "clone write moved the donor extent"
+    );
+    for offset in [1u64 << 20, 2 << 20] {
+        assert_shared_extent(&probe, &repo.file(DATA_A), &clone.join(DATA_A), DATA_A, offset);
+    }
+    for offset in [1u64 << 20, 2 << 20] {
+        assert_shared_extent(&probe, &repo.file(DATA_B), &clone.join(DATA_B), DATA_B, offset);
+    }
+    assert_shared_extent(&probe, &repo.file(PLAIN), &clone.join(PLAIN), PLAIN, 1 << 20);
+    assert_eq!(fs::read(clone.join(DATA_B)).unwrap(), data_b, "untouched clone file changed");
+    assert_eq!(fs::read(clone.join(PLAIN)).unwrap(), plain_bytes, "untouched clone file changed");
+    assert_inventory_equal(&original, &inventory(&repo.path), "clone write changed donor worktree");
+    assert_object_snapshots_equal(&original_objects, &object_snapshot(&repo), "clone write changed donor objects");
+    assert_eq!(fs::read(repo.file(".git/index")).unwrap(), original_index, "clone write changed donor index");
+
+    let clone_b_before = fs::read(clone.join(DATA_B)).unwrap();
+    let mut donor_b_mutated = data_b.clone();
+    donor_b_mutated[1 << 20] ^= 0xa5;
+    fs::write(repo.file(DATA_B), &donor_b_mutated).unwrap();
+    assert_eq!(fs::read(clone.join(DATA_B)).unwrap(), clone_b_before, "donor write changed clone bytes");
+    fs::write(repo.file(DATA_B), &data_b).unwrap();
+
+    let clone_snapshot = inventory(&clone);
+    fs::remove_file(repo.file(PLAIN)).unwrap();
+    fs::remove_file(repo.file(DATA_B)).unwrap();
+    assert!(!repo.file(PLAIN).exists());
+    assert!(!repo.file(DATA_B).exists());
+    assert_inventory_equal(&clone_snapshot, &inventory(&clone), "donor deletion changed clone worktree");
+    let status = repo.ok_in(&clone, &["status", "--porcelain"]);
+    assert!(status.contains(DATA_A), "clone status lost its private change: {status:?}");
+    assert!(!status.contains(PLAIN) && !status.contains(DATA_B), "donor deletion leaked into clone: {status:?}");
+    assert_fsck_clean(&repo, &clone, "clone after donor deletion");
+    fs::write(repo.file(PLAIN), &plain_bytes).unwrap();
+    fs::write(repo.file(DATA_B), &data_b).unwrap();
+    assert_inventory_equal(&original, &inventory(&repo.path), "restored donor worktree");
+
+    assert_fsck_clean(&repo, &clone, "clone before commit");
+    repo.ok_in(&clone, &["add", DATA_A]);
+    repo.ok_in(&clone, &["commit", "-m", "clone private commit"]);
+    let clone_head = repo.ok_in(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(clone_head, head);
+    assert_eq!(repo.ok(&["rev-parse", "HEAD"]).trim(), original_head, "clone commit moved donor HEAD");
+    assert_eq!(repo.ok_in(&clone, &["status", "--porcelain"]), "", "clone not clean after its commit");
+    assert_objects_preserved(&original_objects, &object_snapshot(&repo), "clone commit");
+    assert_eq!(fs::read(repo.file(".git/index")).unwrap(), original_index, "clone commit changed donor index");
+    let small = fs::read(clone.join(SMALL)).unwrap();
+    fs::write(clone.join(SMALL), b"uncommitted clone change\n").unwrap();
+    repo.ok_in(&clone, &["checkout", "--", SMALL]);
+    assert_eq!(fs::read(clone.join(SMALL)).unwrap(), small, "clone checkout did not restore file");
+    assert_eq!(repo.ok_in(&clone, &["status", "--porcelain"]), "", "clone not clean after checkout restore");
+    assert_fsck_clean(&repo, &clone, "clone after commit and checkout");
+    assert_inventory_equal(&original, &inventory(&repo.path), "clone operations changed donor worktree");
+
+    repo.write(DATA_A, b"replacement data a\n");
+    repo.write(DATA_B, b"replacement data b\n");
+    repo.write(PLAIN, b"replacement plain\n");
+    repo.write(SMALL, b"replacement small\n");
+    repo.write(EXECUTABLE, b"#!/bin/sh\nexit 1\n");
+    repo.ok(&["add", "."]);
+    repo.ok(&["commit", "-m", "replace main worktree donor content"]);
+    let main_head = repo.ok(&["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(main_head, head);
+    let donor = workspace.root.join("donor");
+    repo.ok(&["worktree", "add", "--detach", donor.to_str().unwrap(), &head]);
+    assert_eq!(inventory(&donor), expected, "linked donor checkout differs");
+    let main_index = fs::read(repo.file(".git/index")).unwrap();
+    let main_objects = object_snapshot(&repo);
+
+    let linked = workspace.root.join("linked-clone");
+    let trace = workspace.root.join("linked.trace");
+    repo.ok_traced(&["worktree", "add", "--cow", "--detach", linked.to_str().unwrap(), &head], &trace);
+    let counts = trace_counts(&trace);
+    assert!(
+        counts.get("verified").copied().unwrap_or(0) >= regular_files as i64,
+        "linked donor was not used: {counts:?}"
+    );
+    assert_eq!(inventory(&linked), expected, "linked-donor clone differs from ordinary checkout");
+    assert_shared_extent(&probe, &donor.join(DATA_A), &linked.join(DATA_A), "linked donor", 1 << 20);
+    assert_shared_extent(&probe, &donor.join(DATA_B), &linked.join(DATA_B), "linked donor", 1 << 20);
+    let linked_extent = extent(&probe, &linked.join(DATA_A), 1 << 20);
+    let linked_bytes = fs::read(linked.join(DATA_A)).unwrap();
+    repo.ok(&["worktree", "remove", "--force", donor.to_str().unwrap()]);
+    assert!(!donor.exists(), "donor worktree was not removed");
+    assert_eq!(inventory(&linked), expected, "removing donor worktree changed clone");
+    assert_eq!(fs::read(linked.join(DATA_A)).unwrap(), linked_bytes, "removing donor worktree changed clone bytes");
+    assert_eq!(
+        extent(&probe, &linked.join(DATA_A), 1 << 20).0,
+        linked_extent.0,
+        "removing donor worktree moved clone extent"
+    );
+    assert_eq!(repo.ok(&["rev-parse", "HEAD"]).trim(), main_head, "clone changed main HEAD");
+    assert_eq!(fs::read(repo.file(".git/index")).unwrap(), main_index, "clone changed main index");
+    assert_objects_preserved(&main_objects, &object_snapshot(&repo), "clone after donor removal");
+    assert_fsck_clean(&repo, &linked, "clone after donor worktree removal");
+    assert_eq!(repo.ok_in(&linked, &["status", "--porcelain"]), "", "clone after donor removal not clean");
+    fs::write(linked.join(SMALL), b"clone after donor removal\n").unwrap();
+    repo.ok_in(&linked, &["add", SMALL]);
+    repo.ok_in(&linked, &["commit", "-m", "commit after donor removal"]);
+    assert_eq!(repo.ok_in(&linked, &["status", "--porcelain"]), "", "clone not clean after commit");
+    fs::write(linked.join(SMALL), b"dirty after donor removal\n").unwrap();
+    repo.ok_in(&linked, &["checkout", "--", SMALL]);
+    assert_eq!(fs::read(linked.join(SMALL)).unwrap(), b"clone after donor removal\n", "checkout failed");
+    assert_fsck_clean(&repo, &linked, "clone after commit and checkout without donor");
+}
+
+#[test]
+fn cow_non_cow_filesystem_falls_back_to_ordinary_copies() {
+    let workspace = Workspace::new("fallback");
+    if supported_filesystem(&workspace.root) {
+        return;
+    }
+    let repo = workspace.init("repo");
+    seed_extent_fixture(&repo);
+    let head = repo.ok(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let stock = workspace.root.join("stock");
+    repo.ok(&["worktree", "add", "--detach", stock.to_str().unwrap(), &head]);
+    let expected = inventory(&stock);
+    repo.ok(&["worktree", "remove", "--force", stock.to_str().unwrap()]);
+
+    let original = inventory(&repo.path);
+    let original_objects = object_snapshot(&repo);
+    let original_index = fs::read(repo.file(".git/index")).unwrap();
+
+    let clone = workspace.root.join("clone");
+    let trace = workspace.root.join("clone.trace");
+    repo.ok_traced(&["worktree", "add", "--cow", "--detach", clone.to_str().unwrap(), &head], &trace);
+    let counts = trace_counts(&trace);
+    assert_eq!(counts.get("unsupported_filesystem").copied(), Some(1), "{counts:?}");
+    assert_eq!(counts.get("verified").copied().unwrap_or(0), 0, "fallback claimed verified clones: {counts:?}");
+    assert_eq!(counts.get("clone_rejected").copied().unwrap_or(0), 0, "{counts:?}");
+
+    assert_eq!(inventory(&clone), expected, "fallback clone differs from ordinary checkout");
+    assert_inventory_equal(&original, &inventory(&repo.path), "fallback clone changed donor worktree");
+    assert_object_snapshots_equal(&original_objects, &object_snapshot(&repo), "fallback clone changed donor objects");
+    assert_eq!(fs::read(repo.file(".git/index")).unwrap(), original_index, "fallback clone changed donor index");
+
+    let executable = fs::symlink_metadata(clone.join(EXECUTABLE)).unwrap();
+    assert_ne!(executable.mode() & 0o111, 0, "fallback lost executable bit");
+    let link = fs::symlink_metadata(clone.join("link")).unwrap();
+    assert!(link.file_type().is_symlink(), "fallback lost symlink");
+
+    let probe = compile_extent_probe(&workspace.root);
+    for offset in [1u64 << 20, 3 << 20] {
+        assert_unshared_extent(&probe, &repo.file(DATA_A), &clone.join(DATA_A), DATA_A, offset);
+    }
+    for offset in [1u64 << 20, 2 << 20] {
+        assert_unshared_extent(&probe, &repo.file(DATA_B), &clone.join(DATA_B), DATA_B, offset);
+    }
+    assert_unshared_extent(&probe, &repo.file(PLAIN), &clone.join(PLAIN), PLAIN, 1 << 20);
+    for name in [EXECUTABLE, DATA_A, DATA_B, PLAIN, SMALL] {
+        let donor_meta = fs::symlink_metadata(repo.file(name)).unwrap();
+        let clone_meta = fs::symlink_metadata(clone.join(name)).unwrap();
+        assert_ne!(donor_meta.ino(), clone_meta.ino(), "{name} shares an inode in fallback");
+        assert_eq!(clone_meta.nlink(), 1, "{name} is hardlinked in fallback");
+    }
+
+    assert_fsck_clean(&repo, &clone, "fallback clone before commit");
+    assert_eq!(repo.ok_in(&clone, &["status", "--porcelain"]), "");
+    let data_a = fs::read(clone.join(DATA_A)).unwrap();
+    let offset = 2usize << 20;
+    let clone_byte = data_a[offset] ^ 0x5a;
+    write_at(&clone.join(DATA_A), offset as u64, clone_byte);
+    assert_eq!(fs::read(repo.file(DATA_A)).unwrap(), data_a, "fallback clone write changed donor");
+    repo.ok_in(&clone, &["add", DATA_A]);
+    repo.ok_in(&clone, &["commit", "-m", "fallback clone private commit"]);
+    assert_ne!(repo.ok_in(&clone, &["rev-parse", "HEAD"]).trim(), head.as_str());
+    assert_objects_preserved(&original_objects, &object_snapshot(&repo), "fallback clone commit");
+    assert_eq!(fs::read(repo.file(".git/index")).unwrap(), original_index, "fallback clone changed donor index");
+    fs::write(clone.join(SMALL), b"dirty fallback\n").unwrap();
+    repo.ok_in(&clone, &["checkout", "--", SMALL]);
+    assert_eq!(fs::read(clone.join(SMALL)).unwrap(), b"small tracked file\n", "fallback checkout failed");
+    assert_eq!(repo.ok_in(&clone, &["status", "--porcelain"]), "");
+    assert_fsck_clean(&repo, &clone, "fallback clone after commit");
+    assert_inventory_equal(&original, &inventory(&repo.path), "fallback clone changed donor worktree");
 }

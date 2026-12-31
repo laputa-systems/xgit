@@ -1,7 +1,7 @@
 //! The merge and fast-forward steps of a replay, built on `merge_ort` and `unpack_trees`.
 
 
-use crate::index::{AddOptions, Entry, Settings as IndexSettings, Stage, Worktree, WritePolicy};
+use crate::index::{Settings as IndexSettings, Worktree, WritePolicy};
 use crate::lockfile::Lock;
 use crate::merge_ort;
 use crate::object::{self, ObjectKind};
@@ -58,31 +58,14 @@ fn write_merge_labels(session: &Session<'_, '_>, labels: &[Vec<u8>; 3]) {
 }
 
 fn record_conflicts(session: &mut Session<'_, '_>, conflicted: &[merge_ort::ConflictFile]) -> SResult<()> {
-    let settings = IndexSettings::from_config(&session.repository.config).map_err(Failure::Fatal)?;
-    let mut at = 0usize;
-    while at < conflicted.len() {
-        let path = conflicted[at].path.clone();
-        let mut end = at;
-        while end < conflicted.len() && conflicted[end].path == path {
-            end += 1;
-        }
-        session.index.remove(&path).map_err(Failure::Fatal)?;
-        for conflict in &conflicted[at..end] {
-            let stage = match conflict.stage {
-                1 => Stage::Base,
-                2 => Stage::Ours,
-                3 => Stage::Theirs,
-                _ => continue,
-            };
-            let entry = Entry::new(path.clone(), stage, conflict.mode, conflict.oid);
-            session
-                .index
-                .add(entry, AddOptions { add: true, replace: true }, &settings)
-                .map_err(Failure::Fatal)?;
-        }
-        at = end;
-    }
-    Ok(())
+    crate::merge_ort::record_conflicted_index_entries(
+        session.repository,
+        session.environment,
+        session.odb,
+        &mut session.index,
+        conflicted,
+    )
+    .map_err(Failure::Fatal)
 }
 
 fn update_auto_merge(session: &mut Session<'_, '_>, tree: &Oid) -> SResult<()> {
@@ -109,6 +92,14 @@ fn update_auto_merge(session: &mut Session<'_, '_>, tree: &Oid) -> SResult<()> {
     }
 }
 
+/// Whether a conflicted merge appends the `# Conflicts:` hint to the message.
+/// `git am` keeps the original commit message for its apply fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictHint {
+    Append,
+    Omit,
+}
+
 /// Upstream `do_recursive_merge`: returns 0 when clean and 1 with conflict stages in the index
 /// and the conflict hint appended to the message.
 #[allow(clippy::too_many_arguments)]
@@ -129,7 +120,36 @@ pub(crate) fn do_recursive_merge(
         None => ensure_empty_tree(session)?,
     };
     let head_tree = tree_of_oid(session, head)?;
+    let ancestor: Vec<u8> = match base {
+        Some(_) => base_label.unwrap_or(b"").to_vec(),
+        None => b"(empty tree)".to_vec(),
+    };
+    let branch2: Vec<u8> = match next {
+        Some(_) => next_label.unwrap_or(b"").to_vec(),
+        None => b"(empty tree)".to_vec(),
+    };
+    do_recursive_merge_trees(
+        session,
+        base_tree,
+        next_tree,
+        head_tree,
+        &ancestor,
+        &branch2,
+        ConflictHint::Append,
+    )
+}
 
+/// Merges explicit trees, as upstream `merge_ort_generic` does for a three-way fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn do_recursive_merge_trees(
+    session: &mut Session<'_, '_>,
+    base_tree: Oid,
+    next_tree: Oid,
+    head_tree: Oid,
+    ancestor: &[u8],
+    branch2: &[u8],
+    hint: ConflictHint,
+) -> SResult<i32> {
     let mut options = merge_ort::Options::default();
     for xopt in &session.options.xopts {
         let accepted = options.parse_strategy_option(xopt).map_err(Failure::Fatal)?;
@@ -139,14 +159,6 @@ pub(crate) fn do_recursive_merge(
             return Err(Failure::Fatal(Error::Fatal(text)));
         }
     }
-    let ancestor: Vec<u8> = match base {
-        Some(_) => base_label.unwrap_or(b"").to_vec(),
-        None => b"(empty tree)".to_vec(),
-    };
-    let branch2: Vec<u8> = match next {
-        Some(_) => next_label.unwrap_or(b"").to_vec(),
-        None => b"(empty tree)".to_vec(),
-    };
     let output = match merge_ort::merge_nonrecursive(
         session.repository,
         session.environment,
@@ -155,9 +167,9 @@ pub(crate) fn do_recursive_merge(
         base_tree,
         head_tree,
         next_tree,
-        &ancestor,
+        ancestor,
         b"HEAD",
-        &branch2,
+        branch2,
     ) {
         Ok(output) => output,
         Err(error) => {
@@ -216,20 +228,25 @@ pub(crate) fn do_recursive_merge(
         session.flush_notices()?;
         match error {
             Error::Unsupported(what) => return Err(Failure::Fatal(Error::Unsupported(what))),
-            _ => return Err(Failure::Printed),
+            _ => return Ok(-1),
         }
     }
     record_conflicts(session, &output.conflicted_files)?;
     update_auto_merge(session, &result_tree)?;
     if !output.clean {
-        let labels = [ancestor.clone(), b"HEAD".to_vec(), branch2.clone()];
+        let labels = [ancestor.to_vec(), b"HEAD".to_vec(), branch2.to_vec()];
         write_merge_labels(session, &labels);
     }
 
-    let mut display = Vec::new();
-    merge_ort::display_messages(&output, false, &mut display);
-    if !display.is_empty() {
-        session.write_out(&display)?;
+    if !output.clean || !session.options.action.is_rebase() {
+        let mut display = Vec::new();
+        merge_ort::display_messages(&output, false, &mut display);
+        if !display.is_empty() {
+            session.write_out(&display)?;
+        }
+        if let Some(text) = merge_ort::submodule_conflict_advice(&output) {
+            session.advise(crate::advice::Topic::SubmoduleMergeConflict, &text)?;
+        }
     }
 
     let action = session.action_name();
@@ -250,8 +267,10 @@ pub(crate) fn do_recursive_merge(
     }
 
     if !output.clean {
-        let cleanup = session.options.default_msg_cleanup;
-        message::append_conflicts_hint(session, cleanup)?;
+        if hint == ConflictHint::Append {
+            let cleanup = session.options.default_msg_cleanup;
+            message::append_conflicts_hint(session, cleanup)?;
+        }
         return Ok(1);
     }
     Ok(0)

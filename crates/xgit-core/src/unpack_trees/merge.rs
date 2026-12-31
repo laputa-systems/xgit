@@ -376,11 +376,11 @@ impl Unpacker<'_> {
         Ok(())
     }
 
-    pub(super) fn verify_uptodate(&self, ce: &Arg, kind: Reject) -> Result<()> {
+    pub(super) fn verify_uptodate(&mut self, ce: &Arg, kind: Reject) -> Result<()> {
         self.verify_uptodate_1(ce, kind)
     }
 
-    fn verify_uptodate_1(&self, ce: &Arg, kind: Reject) -> Result<()> {
+    fn verify_uptodate_1(&mut self, ce: &Arg, kind: Reject) -> Result<()> {
         if self.options.index_only || ce.entry.mode.is_directory() {
             return Ok(());
         }
@@ -423,6 +423,9 @@ impl Unpacker<'_> {
             return Ok(());
         }
         if self.options.reset == super::Reset::OverwriteUntracked {
+            if self.original_cwd.as_deref() == Some(ce.entry.path.as_slice()) {
+                return self.reject(Reject::CwdInTheWay, &ce.entry.path);
+            }
             return Ok(());
         }
         let leading = self.check_leading_path(&ce.entry.path);
@@ -503,37 +506,37 @@ impl Unpacker<'_> {
 
     fn verify_clean_subdirectory(&mut self, ce: &Arg) -> Result<()> {
         if ce.entry.mode == Mode::GITLINK {
-            if !self.options.recurse_submodules {
-                return Ok(());
-            }
-            return Err(Error::unsupported("updating a submodule work tree"));
+            return Ok(());
         }
         let name = ce.entry.path.clone();
-        let mut directory = name.clone();
-        directory.push(b'/');
-        let indices: Vec<usize> = self
-            .src
-            .iter()
-            .enumerate()
-            .filter(|(_, source)| source.entry.path.starts_with(&directory))
-            .map(|(idx, _)| idx)
-            .collect();
-        for idx in indices {
-            if self.src[idx].entry.stage != Stage::Merged {
-                continue;
+        let start = self.src.partition_point(|source| source.entry.path.as_slice() < name.as_slice());
+        let mut idx = start;
+        while idx < self.src.len() {
+            let other = self.src[idx].entry.clone();
+            if other.path.len() < name.len()
+                || other.path[..name.len()] != name[..]
+                || other.path.get(name.len()) != Some(&b'/')
+            {
+                break;
             }
-            let arg = Arg::from_source(&self.src[idx]);
-            self.verify_uptodate(&arg, Reject::NotUptodateFile)?;
-            let mut pending = Pending::plain(self.src[idx].entry.clone());
-            pending.new_skip_worktree = self.src[idx].new_skip_worktree;
-            pending.remove = true;
-            pending.wt_remove = true;
-            self.result_add(pending)?;
-            self.mark_ce_used(idx);
+            if other.stage == Stage::Merged {
+                let arg = Arg::from_source(&self.src[idx]);
+                self.verify_uptodate(&arg, Reject::NotUptodateFile)?;
+                let mut pending = Pending::plain(other);
+                pending.new_skip_worktree = self.src[idx].new_skip_worktree;
+                pending.remove = true;
+                pending.wt_remove = true;
+                self.result_add(pending)?;
+                self.mark_ce_used(idx);
+            }
+            idx += 1;
         }
         self.invalidate_ce_path(&ce.entry);
         if self.has_untracked_in(&name)? {
             return self.reject(Reject::NotUptodateDir, &name);
+        }
+        if self.original_cwd.as_deref() == Some(name.as_slice()) {
+            return self.reject(Reject::CwdInTheWay, &name);
         }
         Ok(())
     }
@@ -567,7 +570,7 @@ impl Unpacker<'_> {
                     }
                     stack.push((child, child_path));
                 } else {
-                    if self.is_tracked(&child) {
+                    if self.is_tracked(&child)? {
                         continue;
                     }
                     if self.is_ignored(&child)? {
@@ -580,8 +583,15 @@ impl Unpacker<'_> {
         Ok(false)
     }
 
-    fn is_tracked(&self, path: &[u8]) -> bool {
-        self.src.iter().any(|source| source.entry.path == path)
+    fn is_tracked(&self, path: &[u8]) -> Result<bool> {
+        let ignore_case = self.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        Ok(self.src.iter().any(|source| {
+            if ignore_case {
+                source.entry.path.eq_ignore_ascii_case(path)
+            } else {
+                source.entry.path == path
+            }
+        }))
     }
 
     fn is_ignored(&mut self, path: &[u8]) -> Result<bool> {

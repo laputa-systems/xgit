@@ -62,6 +62,7 @@ impl Fixture {
                 precious_objects: false,
                 partial_clone: None,
                 relative_worktrees: false,
+                submodule_path_config: false,
                 compat: None,
             },
             config: Config::default(),
@@ -210,6 +211,46 @@ fn an_id_of_the_other_hash_is_refused() {
 }
 
 #[test]
+fn a_loose_stream_that_ends_early_is_zero_padded() {
+    let fixture = Fixture::new("odb-short-stream", HashKind::Sha1);
+    let content = b"abc\0\0\0\0\0\0\0";
+    let oid = object::hash_object(HashKind::Sha1, ObjectKind::Blob, content).unwrap();
+    let path = loose_path(&fixture.objects(), &oid);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut writer = zlib::Writer::new(Vec::new(), -1);
+    writer.write_all(b"blob 10\0abc").unwrap();
+    fs::write(&path, writer.finish().unwrap()).unwrap();
+    let odb = fixture.odb();
+    assert_eq!(odb.read_verified(&oid), Ok(Some(blob(content))));
+    let mut stream = odb.stream(&oid).unwrap().unwrap();
+    let mut seen = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut seen).unwrap();
+    assert_eq!(seen, b"abc");
+}
+
+#[test]
+fn objects_stream_from_loose_files_and_from_whole_reads() {
+    let fixture = Fixture::new("odb-stream", HashKind::Sha1);
+    let loose = fixture.put(ObjectKind::Blob, b"loose");
+    let packed = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"packed").unwrap();
+    write(
+        &fixture.objects().join("pack"),
+        "a",
+        HashKind::Sha1,
+        &[(packed, Packed::Plain(ObjectKind::Blob, b"packed"))],
+    );
+    let odb = fixture.odb();
+    for (oid, content) in [(loose, &b"loose"[..]), (packed, b"packed")] {
+        let mut stream = odb.stream(&oid).unwrap().unwrap();
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut seen).unwrap();
+        assert_eq!(seen, content);
+        let missing = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"missing").unwrap();
+        assert!(odb.stream(&missing).unwrap().is_none());
+    }
+}
+
+#[test]
 fn a_damaged_loose_object_is_not_missing() {
     let fixture = Fixture::new("odb-damaged", HashKind::Sha1);
     let objects = fixture.objects();
@@ -270,7 +311,9 @@ fn packs_that_appear_or_lack_an_index_are_handled() {
     fs::remove_file(pack.with_extension("idx")).unwrap();
     assert_eq!(fixture.odb().read(&oid), Ok(None), "a pack without any index is not in use yet");
     fs::write(directory.join("multi-pack-index"), b"").unwrap();
-    assert!(matches!(fixture.odb().read(&oid), Err(ReadError::Failed(Error::Unsupported(_)))));
+    let odb = fixture.odb();
+    assert_eq!(odb.read(&oid), Ok(None), "a pack neither indexed nor covered is not in use");
+    assert!(texts(odb.notices()).contains("multi-pack-index file"));
 }
 
 #[test]
@@ -438,13 +481,14 @@ fn enumeration_is_unique_and_ordered() {
 }
 
 #[test]
-fn a_missing_object_that_a_remote_promised_is_refused() {
+fn a_missing_object_is_fetched_from_a_promisor_remote_when_it_has_one() {
     let mut fixture = Fixture::new("odb-promised", HashKind::Sha1);
     fixture.configure("[remote \"o\"]\n\tpromisor = true\n");
     let odb = fixture.odb();
     let missing = object::hash_object(HashKind::Sha1, ObjectKind::Blob, b"missing").unwrap();
     assert!(odb.has_promisor_remote());
-    assert!(matches!(odb.read(&missing), Err(ReadError::Failed(Error::Unsupported(_)))));
+    assert_eq!(odb.read(&missing), Ok(None));
+    assert_eq!(odb.read_without_lazy_fetch(&missing), Ok(None));
     assert_eq!(odb.exists(&missing), Ok(false));
 }
 

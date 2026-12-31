@@ -8,6 +8,8 @@ use std::io::{self, Read, Write};
 use crate::error::{errno_text, message};
 use crate::trace;
 
+pub(crate) mod sideband;
+
 /// The longest packet, including its length.
 pub const MAX_PACKET: usize = 65520;
 /// The most data one packet holds.
@@ -76,6 +78,39 @@ impl WriteError {
 
 /// Reads one packet and nothing after it. Upstream `packet_read_with_status`.
 pub fn read(input: &mut impl Read) -> Result<Packet, ReadError> {
+    read_inner(input, false)
+}
+
+fn find_packfile_uri_path(buffer: &[u8]) -> Option<usize> {
+    let start = 1usize;
+    let rest = buffer.get(start..)?;
+    let hex = rest.iter().take_while(|byte| byte.is_ascii_hexdigit()).count();
+    if !(hex == 40 || hex == 64) || rest.get(hex) != Some(&b' ') {
+        return None;
+    }
+    let after_hash = rest.get(hex + 1..)?;
+    let mark = after_hash.windows(3).position(|window| window == b"://")?;
+    let after_scheme = &after_hash[mark + 3..];
+    let slash = after_scheme.iter().position(|&byte| byte == b'/')?;
+    if slash + 1 >= after_scheme.len() {
+        return None;
+    }
+    Some(start + hex + 1 + mark + 3 + slash + 1)
+}
+
+fn trace_read(data: &[u8], redact_uri_path: bool) {
+    if redact_uri_path
+        && let Some(at) = find_packfile_uri_path(data)
+    {
+        let mut redacted = data[..at].to_vec();
+        redacted.extend_from_slice(b"<redacted>");
+        trace::packet_trace(&redacted, false);
+        return;
+    }
+    trace::packet_trace(data, false);
+}
+
+fn read_inner(input: &mut impl Read, redact_uri_path: bool) -> Result<Packet, ReadError> {
     let mut digits = [0; LENGTH_SIZE];
     fill(input, &mut digits)?;
     let digit = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as usize);
@@ -96,7 +131,7 @@ pub fn read(input: &mut impl Read) -> Result<Packet, ReadError> {
         length @ LENGTH_SIZE..=MAX_PACKET => {
             let mut data = vec![0; length - LENGTH_SIZE];
             fill(input, &mut data)?;
-            trace::packet_trace(&data, false);
+            trace_read(&data, redact_uri_path);
             Ok(Packet::Data(data))
         }
         length => Err(ReadError::Length(length)),
@@ -183,32 +218,109 @@ pub struct Reader<R: Read> {
     pub hash: crate::oid::HashKind,
     /// Whether an `ERR` packet ends the command with its message.
     pub die_on_err: bool,
+    /// Whether every packet's first byte is a sideband designator.
+    use_sideband: bool,
+    sideband_display: Option<sideband::SidebandDisplay>,
+    sideband_scratch: Vec<u8>,
+    /// Whether packet traces hide the path of a packfile URI.
+    pub redact_uri_path: bool,
 }
 
 impl<R: Read> Reader<R> {
     pub fn new(input: R, hash: crate::oid::HashKind) -> Self {
-        Self { input, cached: None, hash, die_on_err: false }
+        Self {
+            input,
+            cached: None,
+            hash,
+            die_on_err: false,
+            use_sideband: false,
+            sideband_display: None,
+            sideband_scratch: Vec::new(),
+            redact_uri_path: false,
+        }
+    }
+
+    /// Treats each packet's first byte as a sideband designator and displays band 2 through
+    /// `display`. Upstream `PACKET_READ_USE_SIDEBAND`.
+    pub(crate) fn enter_sideband(&mut self, display: sideband::SidebandDisplay) {
+        self.use_sideband = true;
+        self.sideband_display = Some(display);
+    }
+
+    fn finish_sideband(&mut self) -> Result<(), crate::Error> {
+        let (Some(display), true) = (self.sideband_display.as_ref(), self.use_sideband) else {
+            return Ok(());
+        };
+        let mut stderr = std::io::stderr().lock();
+        display.finish(&mut self.sideband_scratch, &mut stderr)
     }
 
     fn read_raw(&mut self) -> Result<ReadStatus, crate::Error> {
-        match read(&mut self.input) {
-            Ok(Packet::Data(mut data)) => {
-                if data.last() == Some(&b'\n') {
-                    data.pop();
+        loop {
+            match read_inner(&mut self.input, self.redact_uri_path) {
+                Ok(Packet::Data(mut data)) => {
+                    if self.use_sideband {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        let band = data[0];
+                        match band {
+                            1 => data = data[1..].to_vec(),
+                            2 => {
+                                let Some(display) = self.sideband_display.as_ref() else {
+                                    return Err(crate::Error::fatal(
+                                        "sideband display is not configured",
+                                    ));
+                                };
+                                let mut stderr = std::io::stderr().lock();
+                                display.show_band2(
+                                    &data[1..],
+                                    &mut self.sideband_scratch,
+                                    &mut stderr,
+                                )?;
+                                continue;
+                            }
+                            3 => {
+                                let mut text = b"remote error: ".to_vec();
+                                text.extend_from_slice(&data[1..]);
+                                return Err(crate::Error::fatal(text));
+                            }
+                            other => {
+                                return Err(crate::Error::fatal(format!(
+                                    "invalid sideband channel {other}"
+                                )));
+                            }
+                        }
+                    }
+                    if data.last() == Some(&b'\n') {
+                        data.pop();
+                    }
+                    if self.die_on_err && data.starts_with(b"ERR ") {
+                        return Err(crate::Error::fatal(message([
+                            &"remote error: " as _,
+                            &&data[4..] as _,
+                        ])));
+                    }
+                    return Ok(ReadStatus::Normal(data));
                 }
-                if self.die_on_err && data.starts_with(b"ERR ") {
-                    return Err(crate::Error::fatal(message([
-                        &"remote error: " as _,
-                        &&data[4..] as _,
-                    ])));
+                Ok(Packet::Flush) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::Flush);
                 }
-                Ok(ReadStatus::Normal(data))
+                Ok(Packet::Delim) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::Delim);
+                }
+                Ok(Packet::ResponseEnd) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::ResponseEnd);
+                }
+                Err(ReadError::Closed) => {
+                    self.finish_sideband()?;
+                    return Ok(ReadStatus::Eof);
+                }
+                Err(error) => return Err(crate::Error::fatal(error.message())),
             }
-            Ok(Packet::Flush) => Ok(ReadStatus::Flush),
-            Ok(Packet::Delim) => Ok(ReadStatus::Delim),
-            Ok(Packet::ResponseEnd) => Ok(ReadStatus::ResponseEnd),
-            Err(ReadError::Closed) => Ok(ReadStatus::Eof),
-            Err(error) => Err(crate::Error::fatal(error.message())),
         }
     }
 

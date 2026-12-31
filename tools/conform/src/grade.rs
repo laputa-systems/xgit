@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::layout::Layout;
+use crate::layout::{Layout, Profile};
 use crate::ranges::{self, Cases};
 use crate::runner::{Job, Outcome, Runner, Subject};
 use crate::tables::{self, Baseline, Baselines, Debt, Passing};
 use crate::{Args, Tables, audit, diagnose, implemented, plan, subject};
 
-/// Every script gets this long relative to the oracle before it counts as hung.
+/// Every script gets this long relative to the oracle before it counts as hung. The floor
+/// covers debug builds of the bitmap scripts (t5310, t5326, t5327), which run for minutes
+/// where the oracle runs for seconds and time out at 60 s on Linux.
 const TIMEOUT_FACTOR: u64 = 6;
-const TIMEOUT_FLOOR_SECS: u64 = 60;
+const TIMEOUT_FLOOR_SECS: u64 = 600;
 /// Before the oracle has been timed.
 const TIMEOUT_UNKNOWN_SECS: u64 = 3600;
 /// Acceptance runs at most this much of the oracle's time, spread over all slots. Some
@@ -46,6 +48,35 @@ pub fn credited(outcome: &Outcome, baseline: &Baseline) -> Cases {
 
 pub fn run(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
     grade(layout, tables, args).map(|(verdict, _)| verdict)
+}
+
+/// Runs the pure sweep for each profile on this platform and then prints the nine-cell
+/// matrix. One entrypoint for the authoritative correctness ratchet.
+pub fn pure_matrix(layout: &Layout, tables: &Tables, args: &Args) -> Result<ExitCode, String> {
+    let mut status = ExitCode::SUCCESS;
+    for profile in Profile::ALL {
+        let one = Args {
+            profile,
+            subject: None,
+            pure: true,
+            unconfined: false,
+            commands: Vec::new(),
+            lane: None,
+            allow_debt: false,
+            accept: true,
+            jobs: args.jobs,
+            limit: args.limit,
+            selectors: Vec::new(),
+        };
+        // Each profile is graded against its own committed baseline, not the default's.
+        if run(layout, &Tables::load(layout, profile)?, &one)? != ExitCode::SUCCESS {
+            status = ExitCode::FAILURE;
+        }
+    }
+    if plan::matrix(layout, tables)? != ExitCode::SUCCESS {
+        status = ExitCode::FAILURE;
+    }
+    Ok(status)
 }
 
 /// The scripts that judge a unit: all that specify it, then as many callers of what it

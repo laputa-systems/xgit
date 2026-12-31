@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt as _;
 
-use super::{FollowRemoteHead, Remote, RemoteOrigin, State};
+use super::{Branch, FollowRemoteHead, Remote, RemoteOrigin, State};
 use crate::config::{Config, Scope, parse_bool, split_key};
 use crate::environment::Environment;
 use crate::error::message;
@@ -112,6 +112,7 @@ pub(super) fn load(
         remotes: Vec::new(),
         branches: Vec::new(),
         current_branch,
+        pushremote_name: None,
         configured: Vec::new(),
         rewrites: Vec::new(),
         push_rewrites: Vec::new(),
@@ -120,7 +121,11 @@ pub(super) fn load(
         let key = entry.key.as_slice();
         if let Some((Some(name), sub)) = split_key(key, "branch") {
             if name.is_empty() {
-                continue;
+                return Err(Error::fatal(message([
+                    &"bad config variable '" as _,
+                    &key as _,
+                    &"'" as _,
+                ])));
             }
             let branch = state.branch_named(name);
             if sub == b"remote" {
@@ -148,7 +153,12 @@ pub(super) fn load(
             continue;
         }
         let Some((name, sub)) = split_key(key, "remote") else { continue };
-        let Some(name) = name else { continue };
+        let Some(name) = name else {
+            if sub == b"pushdefault" {
+                state.pushremote_name = Some(entry.string()?.to_vec());
+            }
+            continue;
+        };
         if name.is_empty() {
             continue;
         }
@@ -447,6 +457,42 @@ fn validate_remote_url(config: &Config, remote: &Remote, err: &mut dyn Write) ->
     Ok(())
 }
 
+fn branch_remote_for<'a>(state: &'a State, branch_name: &[u8]) -> Option<&'a [u8]> {
+    state
+        .branches
+        .iter()
+        .find(|candidate| candidate.name == branch_name)
+        .and_then(|candidate| candidate.remote_name.as_deref())
+}
+
+fn branch_pushremote_for<'a>(state: &'a State, branch_name: &[u8]) -> Option<&'a [u8]> {
+    state
+        .branches
+        .iter()
+        .find(|candidate| candidate.name == branch_name)
+        .and_then(|candidate| candidate.pushremote_name.as_deref())
+}
+
+pub(super) fn remote_for_branch_name(state: &State, branch_name: Option<&[u8]>) -> Vec<u8> {
+    if let Some(name) = branch_name.and_then(|name| branch_remote_for(state, name)) {
+        return name.to_vec();
+    }
+    if state.configured.len() == 1 {
+        return state.configured[0].name.clone();
+    }
+    b"origin".to_vec()
+}
+
+pub(super) fn pushremote_for_branch_name(state: &State, branch_name: Option<&[u8]>) -> Vec<u8> {
+    if let Some(name) = branch_name.and_then(|name| branch_pushremote_for(state, name)) {
+        return name.to_vec();
+    }
+    if let Some(name) = &state.pushremote_name {
+        return name.clone();
+    }
+    remote_for_branch_name(state, branch_name)
+}
+
 pub(super) fn remote_get(
     state: &State,
     environment: &Environment,
@@ -458,22 +504,45 @@ pub(super) fn remote_get(
     let (chosen, name_given) = match name {
         Some(name) => (name.to_vec(), true),
         None => {
-            let branch_remote = state.current_branch.as_ref().and_then(|branch| {
-                state
-                    .branches
-                    .iter()
-                    .find(|candidate| &candidate.name == branch)
-                    .and_then(|candidate| candidate.remote_name.clone())
-            });
-            if let Some(remote) = branch_remote {
-                (remote, true)
-            } else if state.configured.len() == 1 {
-                (state.configured[0].name.clone(), false)
-            } else {
-                (b"origin".to_vec(), false)
-            }
+            let branch = state.current_branch.as_deref();
+            let explicit = branch.and_then(|name| branch_remote_for(state, name)).is_some();
+            (remote_for_branch_name(state, branch), explicit)
         }
     };
+    load_remote(state, environment, repository, hash, chosen, name_given, err)
+}
+
+pub(super) fn pushremote_get(
+    state: &State,
+    environment: &Environment,
+    repository: &Repository,
+    _hash: crate::oid::HashKind,
+    name: Option<&[u8]>,
+    err: &mut dyn Write,
+) -> Result<Option<Remote>> {
+    let hash = repository.format.hash;
+    let (chosen, name_given) = match name {
+        Some(name) => (name.to_vec(), true),
+        None => {
+            let branch = state.current_branch.as_deref();
+            let explicit = branch.and_then(|name| branch_pushremote_for(state, name)).is_some()
+                || state.pushremote_name.is_some()
+                || branch.and_then(|name| branch_remote_for(state, name)).is_some();
+            (pushremote_for_branch_name(state, branch), explicit)
+        }
+    };
+    load_remote(state, environment, repository, hash, chosen, name_given, err)
+}
+
+fn load_remote(
+    state: &State,
+    environment: &Environment,
+    repository: &Repository,
+    hash: crate::oid::HashKind,
+    chosen: Vec<u8>,
+    name_given: bool,
+    err: &mut dyn Write,
+) -> Result<Option<Remote>> {
     let mut remote = match state.configured.iter().find(|remote| remote.name == chosen) {
         Some(remote) => remote.clone(),
         None => Remote::unset(&chosen, hash),
@@ -503,6 +572,68 @@ pub(super) fn remote_get(
     remote.configured = remote.origin != RemoteOrigin::Unset;
     validate_remote_url(&repository.config, &remote, err)?;
     Ok(Some(remote))
+}
+
+fn tracking_for_push_dest(state: &State, remote: &Remote, refname: &[u8]) -> Result<Option<Vec<u8>>> {
+    let remote = super::remote_for_push_tracking(remote, &state.configured);
+    remote.fetch.apply(refname)
+}
+
+/// Upstream `branch_get_push`: the tracking ref that a push from `branch` updates.
+pub(super) fn branch_get_push(
+    state: &mut State,
+    branch: &Branch,
+    environment: &Environment,
+    repository: &Repository,
+    err: &mut dyn Write,
+) -> Result<Option<Vec<u8>>> {
+    let (remote_name, name_given) = if let Some(name) = branch.pushremote_name.as_ref() {
+        (name.clone(), true)
+    } else if let Some(name) = state.pushremote_name.as_ref() {
+        (name.clone(), true)
+    } else if let Some(name) = branch.remote_name.as_ref() {
+        (name.clone(), true)
+    } else if state.configured.len() == 1 {
+        (state.configured[0].name.clone(), false)
+    } else {
+        (b"origin".to_vec(), false)
+    };
+    let hash = repository.format.hash;
+    let Some(remote) = load_remote(state, environment, repository, hash, remote_name, name_given, err)? else {
+        return Ok(None);
+    };
+    let refname = [b"refs/heads/".as_slice(), &branch.name].concat();
+    if !remote.push.is_empty() {
+        let Some(dst) = remote.push.apply(&refname)? else { return Ok(None) };
+        return tracking_for_push_dest(state, &remote, &dst);
+    }
+    if remote.mirror {
+        return tracking_for_push_dest(state, &remote, &refname);
+    }
+    let mode = repository.config.string("push.default")?.unwrap_or(b"simple");
+    match mode {
+        b"nothing" => Ok(None),
+        b"matching" | b"current" => tracking_for_push_dest(state, &remote, &refname),
+        b"upstream" | b"tracking" => Ok(branch.merge.first().and_then(|item| item.dst.clone())),
+        _ => {
+            let mut up = None;
+            if remote.name == state.remote_for_branch_name(Some(&branch.name)) {
+                let Some(found) = branch.merge.first().and_then(|item| item.dst.clone()) else {
+                    return Ok(None);
+                };
+                up = Some(found);
+            }
+            let Some(current) = tracking_for_push_dest(state, &remote, &refname)? else {
+                return Ok(None);
+            };
+            if let Some(up) = up
+                && current != up
+            {
+                return Ok(None);
+            }
+            Ok(Some(current))
+        }
+    }
 }
 
 /// How `branch.<name>.rebase` reads. Upstream `enum rebase_type`.

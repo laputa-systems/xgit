@@ -17,10 +17,10 @@ use super::record::{LogRecord, LogValue, Record as _, RefRecord};
 use super::table::{Table, Version};
 use super::writer::{WriteOptions, Writer, Written};
 use super::{Failure, Result};
+use crate::durability::{Component, Durability};
 use crate::interrupt::{create_temporary, finish_temporary};
 use crate::lockfile::{Lock, LockOptions};
 use crate::oid::HashKind;
-use crate::permissions::Sharing;
 
 const LIST: &str = "tables.list";
 /// How long to follow a stack that keeps changing while it is read.
@@ -179,7 +179,7 @@ impl Stack {
         }
         let names = self.tables().iter().map(|table| table.name());
         let names = names.chain(addition.tables.iter().map(Vec::as_slice));
-        replace_list(&mut addition.lock, names)?;
+        replace_list(&mut addition.lock, names, addition.options.durability)?;
         addition.tables.clear();
         let options = addition.options;
         drop(addition);
@@ -271,7 +271,7 @@ impl Stack {
             None
         } else {
             let range = (written.min_update_index, written.max_update_index);
-            Some(Temporary::write(&self.directory, range, &written.data, options.sharing)?)
+            Some(Temporary::write(&self.directory, range, &written.data, options)?)
         };
 
         let mut lock = lock_list(&self.list(), &options)?;
@@ -280,7 +280,7 @@ impl Stack {
         let start = names.windows(old.len()).position(|window| window == old).ok_or(Failure::Outdated)?;
         let new = temporary.map(Temporary::keep).transpose()?;
         let kept = names[..start].iter().chain(&new).chain(&names[start + old.len()..]);
-        if let Err(error) = replace_list(&mut lock, kept.map(Vec::as_slice)) {
+        if let Err(error) = replace_list(&mut lock, kept.map(Vec::as_slice), options.durability) {
             if let Some(new) = &new {
                 let _ = fs::remove_file(self.path(new));
             }
@@ -399,7 +399,7 @@ impl Addition {
             return Err(Failure::Api);
         }
         let range = (written.min_update_index, written.max_update_index);
-        let table = Temporary::write(&self.directory, range, &written.data, self.options.sharing)?;
+        let table = Temporary::write(&self.directory, range, &written.data, self.options)?;
         self.tables.push(table.keep()?);
         Ok(())
     }
@@ -428,14 +428,24 @@ fn lock_failure(error: io::Error) -> Failure {
     if error.kind() == io::ErrorKind::AlreadyExists { Failure::Locked } else { Failure::Io }
 }
 
-fn replace_list<'a>(lock: &mut Option<Lock>, names: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+fn replace_list<'a>(
+    lock: &mut Option<Lock>,
+    names: impl Iterator<Item = &'a [u8]>,
+    durability: Option<Durability>,
+) -> Result<()> {
     let mut lock = lock.take().ok_or(Failure::Api)?;
     let mut text = Vec::new();
     for name in names {
         text.extend_from_slice(name);
         text.push(b'\n');
     }
-    lock.write_all(&text).and_then(|()| lock.sync()).and_then(|()| lock.commit()).map_err(|_| Failure::Io)
+    lock.write_all(&text)
+        .and_then(|()| match durability {
+            Some(durability) => lock.sync_component(durability, Component::Reference),
+            None => Ok(()),
+        })
+        .and_then(|()| lock.commit())
+        .map_err(|_| Failure::Io)
 }
 
 fn read_table(directory: &Path, name: &[u8]) -> Result<Rc<Table>> {
@@ -480,12 +490,15 @@ struct Temporary {
 }
 
 impl Temporary {
-    fn write(directory: &Path, range: (u64, u64), data: &[u8], sharing: Sharing) -> Result<Self> {
+    fn write(directory: &Path, range: (u64, u64), data: &[u8], options: WriteOptions) -> Result<Self> {
         let path = directory.join(format!("{}.temp.{:08x}", table_name(range), random()));
         let mut file = create_temporary(&path, || create(&path)).map_err(|_| Failure::Io)?;
         let table = Self { directory: directory.to_owned(), path, range };
-        sharing.apply(&table.path).map_err(|_| Failure::Io)?;
-        file.write_all(data).and_then(|()| file.sync_all()).map_err(|_| Failure::Io)?;
+        options.sharing.apply(&table.path).map_err(|_| Failure::Io)?;
+        file.write_all(data).map_err(|_| Failure::Io)?;
+        if let Some(durability) = options.durability {
+            durability.sync(Component::Reference, &file).map_err(|_| Failure::Io)?;
+        }
         Ok(table)
     }
 

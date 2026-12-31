@@ -3,11 +3,13 @@
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 
+use crate::attributes::{Attributes, Sources};
+use crate::convert::Precompose;
 use crate::dir::Dir;
 use crate::error::{errno_text, message};
 use crate::ignore::Dtype;
 use crate::index::Index;
-use crate::pathspec::{Match, Pathspec};
+use crate::pathspec::{AttrLookup, Match, Pathspec};
 use crate::tree::Mode;
 use crate::Result;
 
@@ -25,6 +27,7 @@ struct Walker<'a, 'b> {
     status: &'a Status<'b>,
     index: &'a Index,
     dir: Dir<'a>,
+    attributes: Attributes,
     show_other: bool,
     hide_empty: bool,
     matching: bool,
@@ -32,17 +35,25 @@ struct Walker<'a, 'b> {
     ignored: Vec<Vec<u8>>,
     work_tree: std::path::PathBuf,
     git_dir: std::path::PathBuf,
+    precompose: Precompose,
 }
 
 pub fn collect(status: &Status<'_>, index: &Index) -> Result<Vec<Vec<u8>>> {
     let Some(work_tree) = status.repository.work_tree.clone() else { return Ok(Vec::new()) };
     let mut dir = Dir::new(status.environment, status.repository, index, Some(status.odb), status.odb.notices())?;
     dir.setup_standard_excludes()?;
+    let attributes = Attributes::load(
+        status.environment,
+        &status.repository.config,
+        status.repository.work_tree.as_deref(),
+        Some(status.repository.common_dir.as_path()),
+    )?;
     let show_other = status.show_untracked_files != ShowUntracked::All;
     let mut walker = Walker {
         status,
         index,
         dir,
+        attributes,
         show_other,
         hide_empty: show_other,
         matching: status.show_ignored_mode == ShowIgnored::Matching,
@@ -50,6 +61,7 @@ pub fn collect(status: &Status<'_>, index: &Index) -> Result<Vec<Vec<u8>>> {
         ignored: Vec::new(),
         work_tree,
         git_dir: status.repository.git_dir.clone(),
+        precompose: Precompose::from_config(&status.repository.config)?,
     };
     // The common prefix speeds up the walk without changing its result.
     let prefix = walker.pathspec.common_prefix().map(<[u8]>::to_vec);
@@ -67,6 +79,17 @@ pub fn collect(status: &Status<'_>, index: &Index) -> Result<Vec<Vec<u8>>> {
 }
 
 impl Walker<'_, '_> {
+    fn attr_lookup(&self) -> AttrLookup<'_> {
+        AttrLookup {
+            attributes: &self.attributes,
+            sources: Sources {
+                repository: Some(self.status.repository),
+                odb: Some(self.status.odb),
+                index: Some(self.index),
+            },
+        }
+    }
+
     fn has_symlink_leading(&self, path: &[u8]) -> bool {
         for (at, _) in path.iter().enumerate().filter(|&(at, &byte)| at > 0 && byte == b'/') {
             match fs::symlink_metadata(self.work_tree.join(std::ffi::OsStr::from_bytes(&path[..at]))) {
@@ -132,7 +155,7 @@ impl Walker<'_, '_> {
         let mut entries = Vec::new();
         for entry in listing {
             let Ok(entry) = entry else { continue };
-            let name = entry.file_name().as_bytes().to_vec();
+            let name = self.precompose.bytes(entry.file_name().as_bytes());
             if name == b"." || name == b".." || name == b".git" {
                 continue;
             }
@@ -155,10 +178,30 @@ impl Walker<'_, '_> {
                 if raw_dtype == Dtype::Dir {
                     let mut with_slash = path.clone();
                     with_slash.push(b'/');
-                    if !self.pathspec.match_leading_pathspec(&with_slash, 0, None, false).is_matched() {
+                    if !self
+                        .pathspec
+                        .match_leading_pathspec_with_attrs(
+                            &with_slash,
+                            0,
+                            None,
+                            false,
+                            Some(self.attr_lookup()),
+                        )?
+                        .is_matched()
+                    {
                         continue;
                     }
-                } else if !self.pathspec.match_pathspec(&path, 0, None, false).is_matched() {
+                } else if !self
+                    .pathspec
+                    .match_pathspec_with_attrs(
+                        &path,
+                        0,
+                        None,
+                        false,
+                        Some(self.attr_lookup()),
+                    )?
+                    .is_matched()
+                {
                     continue;
                 }
             }
@@ -191,7 +234,16 @@ impl Walker<'_, '_> {
                     dir_state = sub;
                 }
                 if !self.pathspec.items.is_empty()
-                    && !self.pathspec.match_pathspec(&result_path, 0, None, false).is_matched()
+                    && !self
+                        .pathspec
+                        .match_pathspec_with_attrs(
+                            &result_path,
+                            0,
+                            None,
+                            false,
+                            Some(self.attr_lookup()),
+                        )?
+                        .is_matched()
                 {
                     state = Treatment::None;
                 }
@@ -215,7 +267,13 @@ impl Walker<'_, '_> {
         let matches_how = if self.pathspec.items.is_empty() {
             Match::NONE
         } else {
-            self.pathspec.match_leading_pathspec(dirname, 0, None, false)
+            self.pathspec.match_leading_pathspec_with_attrs(
+                dirname,
+                0,
+                None,
+                false,
+                Some(self.attr_lookup()),
+            )?
         };
         if self.pathspec.items.is_empty() {
         } else if !excluded && !matches_how.is_matched() {

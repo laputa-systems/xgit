@@ -267,6 +267,10 @@ pub struct Options {
     pub pickaxe_ignore_case: bool,
     pub find_object: Option<Oid>,
     pub filter: Option<Filter>,
+    /// Upstream `rev_info.remerge_diff`: show a merge as a diff against a fresh remerge.
+    pub remerge_diff: bool,
+    /// Upstream `diff_options.additional_path_headers`: `remerge CONFLICT` lines per path.
+    pub additional_path_headers: Option<std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>>,
     pub orderfile: Option<Vec<u8>>,
     pub rotate_to: Option<Vec<u8>>,
     pub skip_instead_of_rotate: bool,
@@ -383,6 +387,20 @@ pub struct Filter {
     pub exclude: u32,
 }
 
+impl Filter {
+    /// The status bits the filter keeps, as `diff_setup_done` leaves `diff_options.filter`.
+    pub fn bits(&self) -> u32 {
+        let mut bits = self.include;
+        if self.exclude != 0 {
+            if bits == 0 {
+                bits = !crate::diffcore::filter_bit(b'*');
+            }
+            bits &= !self.exclude;
+        }
+        bits
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -423,6 +441,8 @@ impl Default for Options {
             pickaxe_ignore_case: false,
             find_object: None,
             filter: None,
+            remerge_diff: false,
+            additional_path_headers: None,
             orderfile: None,
             rotate_to: None,
             skip_instead_of_rotate: false,
@@ -490,6 +510,17 @@ impl Default for Options {
 impl Options {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Upstream `include_conflict_headers` in `diff_queue_is_empty` and `diff_flush_patch`.
+    pub fn include_conflict_headers(&self) -> bool {
+        self.additional_path_headers.as_ref().is_some_and(|headers| !headers.is_empty())
+            && self.pickaxe.is_none()
+            && self.find_object.is_none()
+            && self.filter.is_none_or(|filter| {
+                let bits = filter.bits();
+                bits == 0 || bits & crate::diffcore::filter_bit(STATUS_UNMERGED) != 0
+            })
     }
 
     /// The escape of one color slot, or nothing when color is off.
@@ -790,6 +821,33 @@ impl Options {
         true
     }
 
+    /// Applies `diff.statNameWidth` and `diff.statGraphWidth` where no explicit width was given.
+    pub fn apply_stat_config(&mut self, config: &Config) -> Result<()> {
+        if self.stat_name_width.is_none()
+            && let Some(value) = config.integer("diff.statnamewidth")?
+            && value > 0
+        {
+            self.stat_name_width = Some(value as usize);
+        }
+        if self.stat_graph_width.is_none()
+            && let Some(value) = config.integer("diff.statgraphwidth")?
+            && value > 0
+        {
+            self.stat_graph_width = Some(value as usize);
+        }
+        Ok(())
+    }
+
+    /// Upstream `init_diffstat_widths`: config defaults and the terminal width.
+    pub fn init_stat_widths(&mut self, config: &Config, environment: &Environment) -> Result<()> {
+        self.apply_stat_config(config)?;
+        if self.stat_width.is_none() {
+            let prefix_width = crate::pretty::utf8_strnwidth(&self.line_prefix, true);
+            self.stat_width = Some(terminal_columns(environment).saturating_sub(prefix_width));
+        }
+        Ok(())
+    }
+
     /// The settings that `git_diff_basic_config` reads; `diff-tree` has no UI options.
     pub fn read_basic_config(&mut self, config: &Config) -> Result<()> {
         if let Some(value) = config.integer("diff.renamelimit")? {
@@ -805,6 +863,23 @@ impl Options {
         }
         Ok(())
     }
+}
+
+/// The width of the terminal on standard output, unless `COLUMNS` overrides it. Upstream
+/// `term_columns`.
+pub(crate) fn terminal_columns(environment: &Environment) -> usize {
+    if let Some(value) = environment.get("COLUMNS")
+        && let Ok(text) = std::str::from_utf8(value.as_encoded_bytes())
+        && let Ok(columns) = text.trim().parse::<i64>()
+        && columns > 0
+    {
+        return columns as usize;
+    }
+    rustix::termios::tcgetwinsize(std::io::stdout())
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|columns| *columns > 0)
+        .unwrap_or(80)
 }
 
 pub fn parse_rename_value(value: &[u8]) -> Result<u8> {
@@ -854,6 +929,12 @@ pub struct DiffEnv<'a> {
     pub ellipsis: bool,
 }
 
+/// Whether a side counts as binary by its size or content. Upstream
+/// `diff_filespec_is_binary` after the driver's own setting.
+pub(crate) fn is_binary_data(env: &DiffEnv<'_>, data: &[u8]) -> Result<bool> {
+    Ok(data.len() as u64 > env.config.big_file_threshold()? || crate::xdiff::is_binary(data))
+}
+
 /// Whether the patch of a pair is nonempty, the way `diff_from_contents` asks for raw output.
 fn content_differs(options: &Options, pair: &FilePair, env: &DiffEnv<'_>) -> Result<bool> {
     if pair.status == STATUS_UNKNOWN {
@@ -866,6 +947,33 @@ fn content_differs(options: &Options, pair: &FilePair, env: &DiffEnv<'_>) -> Res
     patch::process_pair(&mut probe, pair, env, &mut sink)
 }
 
+/// Upstream `create_filepairs_for_header_only_notifications`: pairs for conflict headers
+/// whose path has no diff pair, then the re-sort `diffcore_fix_diff_index` does.
+fn create_filepairs_for_header_only_notifications(
+    options: &Options,
+    pairs: &mut Vec<FilePair>,
+    hash: crate::oid::HashKind,
+) {
+    let Some(headers) = options.additional_path_headers.as_ref() else { return };
+    let mut present = std::collections::HashSet::new();
+    for pair in pairs.iter() {
+        if headers.contains_key(&pair.one.path) {
+            present.insert(pair.one.path.clone());
+        }
+    }
+    for path in headers.keys() {
+        if present.contains(path) {
+            continue;
+        }
+        let one = FileSpec::absent(path.clone(), hash);
+        let two = FileSpec::absent(path.clone(), hash);
+        let mut pair = FilePair::new(one, two);
+        pair.status = STATUS_MODIFIED;
+        pairs.push(pair);
+    }
+    pairs.sort_by(|a, b| a.one.path.cmp(&b.one.path));
+}
+
 /// Outputs a diff queue in the configured formats, in upstream `diff_flush` order.
 pub fn flush(
     options: &mut Options,
@@ -875,7 +983,7 @@ pub fn flush(
 ) -> Result<()> {
     let fmt = options.output_format;
     let mut separator = false;
-    if !pairs.is_empty() {
+    if !pairs.is_empty() || options.additional_path_headers.is_some() {
         if fmt & (DIFF_FORMAT_RAW | DIFF_FORMAT_NAME | DIFF_FORMAT_NAME_STATUS | DIFF_FORMAT_CHECKDIFF)
             != 0
         {
@@ -947,11 +1055,24 @@ pub fn flush(
             separator = true;
         }
         if fmt & DIFF_FORMAT_PATCH != 0 {
+            let mut owned_pairs;
+            let patch_pairs: &[FilePair] = if options.additional_path_headers.is_some() {
+                owned_pairs = pairs.to_vec();
+                create_filepairs_for_header_only_notifications(
+                    options,
+                    &mut owned_pairs,
+                    env.odb.hash(),
+                );
+                &owned_pairs
+            } else {
+                pairs
+            };
             if separator {
                 out.extend_from_slice(&options.line_prefix);
                 out.push(options.line_termination);
             }
-            options.diff_path_total = pairs.len();
+            options.diff_path_total = patch_pairs.len();
+            let include_headers = options.include_conflict_headers();
             let tracked = options.color_moved != ColorMoved::No && options.want_color();
             if tracked {
                 options.moved_state = Some(MovedCollector(std::rc::Rc::new(
@@ -960,8 +1081,8 @@ pub fn flush(
             }
             let mut any = false;
             let mut outcome: Result<()> = Ok(());
-            for pair in pairs {
-                if pair.status == STATUS_UNKNOWN {
+            for pair in patch_pairs {
+                if crate::diffcore::diff_unmodified_pair(pair) && !include_headers {
                     continue;
                 }
                 if tracked {

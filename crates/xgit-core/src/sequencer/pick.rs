@@ -72,6 +72,7 @@ pub(crate) fn error_dirty_index(session: &mut Session<'_, '_>) -> SResult<()> {
         let text: &[u8] = match session.options.action {
             Action::Pick => b"Cherry-picking is not possible because you have unmerged files.",
             Action::Revert => b"Reverting is not possible because you have unmerged files.",
+            Action::Rebase => b"Rebasing is not possible because you have unmerged files.",
         };
         session.error_line(text)?;
         if session.advice.is_enabled(Topic::ResolveConflict) {
@@ -329,6 +330,7 @@ pub(crate) fn do_pick_commit(
     };
     let mut author: Option<Vec<u8>> = None;
     let (base, next, base_label, next_label) = match command {
+        Action::Rebase => return Err(Failure::Printed),
         Action::Pick => {
             session.message = info.message_from_subject.clone();
             author = Some(info.author.clone());
@@ -422,6 +424,7 @@ pub(crate) fn do_pick_commit(
     if res != 0 {
         let mut text = match command {
             Action::Pick => b"could not apply ".to_vec(),
+            Action::Rebase => b"could not apply ".to_vec(),
             Action::Revert => b"could not revert ".to_vec(),
         };
         text.extend_from_slice(&info.short);
@@ -527,6 +530,7 @@ pub(crate) fn single_pick(session: &mut Session<'_, '_>, commit: &Oid) -> SResul
     let command = match session.options.action {
         Action::Pick => Action::Pick,
         Action::Revert => Action::Revert,
+        Action::Rebase => Action::Pick,
     };
     session.message.clear();
     match do_pick_commit(session, commit, command)? {

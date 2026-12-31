@@ -222,8 +222,14 @@ pub fn builtin_argv(arguments: &[&[u8]]) {
 }
 
 const DEFAULT_IDENTITY: &[u8] = b"git";
-static IDENTITY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-static PACKET_STATE: Mutex<PacketState> = Mutex::new(PacketState { in_pack: false, sideband: false });
+
+// A local upload-pack runs on a thread inside the fetch process; upstream gives it a
+// process of its own, so identity and pack state follow the thread rather than the process.
+thread_local! {
+    static IDENTITY: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    static PACKET_STATE: std::cell::RefCell<PacketState> =
+        const { std::cell::RefCell::new(PacketState { in_pack: false, sideband: false }) };
+}
 
 struct PacketState {
     in_pack: bool,
@@ -232,11 +238,28 @@ struct PacketState {
 
 /// Names the program in packet trace lines. Upstream `packet_trace_identity`.
 pub fn packet_trace_identity(program: &str) {
-    *IDENTITY.lock().unwrap_or_else(PoisonError::into_inner) = Some(program.as_bytes().to_vec());
+    IDENTITY.with(|identity| {
+        *identity.borrow_mut() = Some(program.as_bytes().to_vec());
+    });
+}
+
+/// Restores the previous packet trace identity when dropped.
+pub(crate) struct PacketTraceIdentity(Option<Vec<u8>>);
+
+/// Sets the packet trace identity until the guard is dropped.
+pub(crate) fn packet_trace_identity_guard(program: &str) -> PacketTraceIdentity {
+    let previous = IDENTITY.with(|identity| identity.borrow_mut().replace(program.as_bytes().to_vec()));
+    PacketTraceIdentity(previous)
+}
+
+impl Drop for PacketTraceIdentity {
+    fn drop(&mut self) {
+        IDENTITY.with(|identity| *identity.borrow_mut() = self.0.take());
+    }
 }
 
 fn identity() -> Vec<u8> {
-    IDENTITY.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(|| DEFAULT_IDENTITY.to_vec())
+    IDENTITY.with(|identity| identity.borrow().clone()).unwrap_or_else(|| DEFAULT_IDENTITY.to_vec())
 }
 
 /// Records one packet's payload, from a read (`write` false) or a write.
@@ -244,8 +267,10 @@ pub fn packet_trace(data: &[u8], write: bool) {
     if !PACKET.want() && !PACKFILE.want() {
         return;
     }
-    let mut state = PACKET_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    trace_packet(&mut state, &PACKET, &PACKFILE, data, write);
+    PACKET_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        trace_packet(&mut state, &PACKET, &PACKFILE, data, write);
+    });
 }
 
 fn trace_packet(state: &mut PacketState, packet: &TraceKey, pack: &TraceKey, data: &[u8], write: bool) {
@@ -308,6 +333,19 @@ mod tests {
         let path = std::env::temp_dir().join(format!("xgit-trace-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn packet_trace_identity_belongs_to_its_thread() {
+        packet_trace_identity("fetch");
+        let other = std::thread::spawn(|| {
+            packet_trace_identity("upload-pack");
+            identity()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other, b"upload-pack");
+        assert_eq!(identity(), b"fetch");
     }
 
     #[test]

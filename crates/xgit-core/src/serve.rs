@@ -11,12 +11,31 @@ use crate::refs::Resolution;
 use crate::{Error, Result};
 
 use crate::upload_pack::{
-    check_filter, flush, flush_output, packet_line, parse_filter_option, PacketWriter, Service,
+    check_filter, flush, flush_output, packet_line, parse_filter_option, PacketWriter, Policy, Service,
     UploadData, Unborn, INFINITE_DEPTH,
 };
 
-fn capability_lines(service: &Service) -> Vec<Vec<u8>> {
-    let policy = &service.policy;
+/// The lines a protocol v2 server advertises for `repository`.
+pub(crate) fn v2_advertisement_lines(
+    repository: &crate::repository::Repository,
+    environment: &crate::environment::Environment,
+    hash: HashKind,
+) -> Result<Vec<Vec<u8>>> {
+    let protected = crate::config::Config::load_protected(environment)?;
+    let policy = Policy::read(&repository.config, &protected, environment, &repository.git_dir)?;
+    let promisor_info = if policy.promisor_advertise {
+        crate::promisor::promisor_remote_info(repository)?
+    } else {
+        None
+    };
+    Ok(capability_lines(&policy, promisor_info.as_deref(), hash))
+}
+
+fn capability_lines(
+    policy: &Policy,
+    promisor_info: Option<&[u8]>,
+    service_hash: HashKind,
+) -> Vec<Vec<u8>> {
     let mut lines = Vec::new();
     lines.push(b"version 2".to_vec());
     let mut agent = b"agent=".to_vec();
@@ -43,7 +62,7 @@ fn capability_lines(service: &Service) -> Vec<Vec<u8>> {
     lines.push(fetch);
     lines.push(b"server-option".to_vec());
     let mut object_format = b"object-format=".to_vec();
-    object_format.extend_from_slice(service.hash.name().as_bytes());
+    object_format.extend_from_slice(service_hash.name().as_bytes());
     lines.push(object_format);
     if let Some(session) = &policy.session_id {
         let mut line = b"session-id=".to_vec();
@@ -56,14 +75,16 @@ fn capability_lines(service: &Service) -> Vec<Vec<u8>> {
     if policy.advertise_bundle_uris {
         lines.push(b"bundle-uri".to_vec());
     }
-    if policy.promisor_advertise {
-        lines.push(b"promisor-remote".to_vec());
+    if let Some(info) = promisor_info {
+        let mut line = b"promisor-remote=".to_vec();
+        line.extend_from_slice(info);
+        lines.push(line);
     }
     lines
 }
 
 pub(crate) fn advertise_capabilities(service: &Service, out: &mut dyn Write) -> Result<()> {
-    for line in capability_lines(service) {
+    for line in capability_lines(&service.policy, service.promisor_info.as_deref(), service.hash) {
         packet_line(out, &line)?;
     }
     flush(out)
@@ -178,6 +199,11 @@ fn process_request(service: &Service, input: &mut dyn Read, out: &mut dyn Write)
                         } else if line.starts_with(b"agent=") {
                             seen_any = true;
                         } else if line.starts_with(b"server-option=") {
+                            seen_any = true;
+                        } else if line == b"promisor-remote" {
+                            return Err(Error::fatal("promisor-remote capability requires an argument"));
+                        } else if let Some(value) = line.strip_prefix(b"promisor-remote=") {
+                            crate::promisor::mark_promisor_remotes_as_accepted(&service.repository, value)?;
                             seen_any = true;
                         } else if let Some(value) = line.strip_prefix(b"session-id=") {
                             crate::trace2::data("transfer", None, "client-sid", value);
@@ -329,7 +355,7 @@ fn ls_refs(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<(
             line.extend_from_slice(b" symref-target:");
             line.extend_from_slice(&target);
         }
-        if peel {
+        if peel && !reference.oid.is_null() {
             if let Some(peeled) = service.peeled(&reference.oid)? {
                 line.extend_from_slice(format!(" peeled:{peeled}").as_bytes());
             }
@@ -407,7 +433,32 @@ fn object_info(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Resu
     flush(out)
 }
 
-fn bundle_uri(_service: &Service, args: &[Vec<u8>], _out: &mut dyn Write) -> Result<()> {
+pub(crate) fn bundle_uri_response(config: &crate::config::Config, out: &mut dyn Write) -> Result<()> {
+    let mut stderr = crate::system::stderr_file();
+    for entry in config.entries() {
+        if !entry.key.starts_with(b"bundle.") {
+            continue;
+        }
+        match entry.value.as_deref() {
+            Some(value) if !value.is_empty() => {
+                let mut line = entry.key.clone();
+                line.push(b'=');
+                line.extend_from_slice(value);
+                packet_line(out, &line)?;
+            }
+            _ => {
+                if let Some(stderr) = stderr.as_mut() {
+                    let _ = stderr.write_all(b"warning: config '");
+                    let _ = stderr.write_all(&entry.key);
+                    let _ = stderr.write_all(b"' has no value\n");
+                }
+            }
+        }
+    }
+    flush(out)
+}
+
+fn bundle_uri(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
     if let Some(arg) = args.first() {
         return Err(Error::fatal(message([
             &"bundle-uri: unexpected argument: '" as _,
@@ -415,7 +466,7 @@ fn bundle_uri(_service: &Service, args: &[Vec<u8>], _out: &mut dyn Write) -> Res
             &"'" as _,
         ])));
     }
-    Err(Error::unsupported("the bundle-uri protocol v2 command"))
+    bundle_uri_response(&service.repository.config, out)
 }
 
 fn parse_want_ref(
@@ -452,6 +503,7 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
     let mut data = UploadData::new(service);
     data.use_sideband = pktline::MAX_PACKET;
     let mut writer_sideband = false;
+    let mut uri_protocols: Vec<Vec<u8>> = Vec::new();
     let mut seen_done = false;
     let mut seen_wait_for_done = false;
     let mut seen_haves = false;
@@ -465,7 +517,7 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
                     &"'" as _,
                 ])));
             };
-            if service.odb.exists(&oid).map_err(Error::from)? == false {
+            if service.odb.info(&oid).map_err(Error::from)?.is_none() {
                 let mut writer = PacketWriter { out, sideband: writer_sideband };
                 let text = format!("upload-pack: not our ref {oid}");
                 writer.error(text.as_bytes())?;
@@ -576,7 +628,7 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
             }
             continue;
         }
-        if line.starts_with(b"packfile-uris ") {
+        if let Some(rest) = line.strip_prefix(b"packfile-uris ") {
             if !service.policy.allow_packfile_uris {
                 return Err(Error::fatal(message([
                     &"unexpected line: '" as _,
@@ -584,6 +636,13 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
                     &"'" as _,
                 ])));
             }
+            if !uri_protocols.is_empty() {
+                let text = b"multiple packfile-uris lines forbidden";
+                let mut writer = PacketWriter { out, sideband: writer_sideband };
+                writer.error(text)?;
+                return Err(Error::fatal(text));
+            }
+            uri_protocols = rest.split(|&byte| byte == b',').map(<[u8]>::to_vec).collect();
             continue;
         }
         return Err(Error::fatal(message([
@@ -595,6 +654,10 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
     data.done = seen_done;
     data.wait_for_done = seen_wait_for_done;
     data.seen_haves = seen_haves;
+    data.uri_protocols = uri_protocols;
+    if !data.uri_protocols.is_empty() && !writer_sideband {
+        data.uri_protocols.clear();
+    }
     if crate::trace2::enabled() {
         let mut object = crate::trace2::json::Object::new();
         object.member("haves", crate::trace2::json::Value::integer(data.have_obj.len() as i64));
@@ -653,7 +716,9 @@ fn fetch_v2(service: &Service, args: &[Vec<u8>], out: &mut dyn Write) -> Result<
         }
         writer.delim()?;
     }
-    writer.write_line(b"packfile")?;
+    if data.uri_protocols.is_empty() {
+        writer.write_line(b"packfile")?;
+    }
     flush_output(out)?;
     crate::upload_pack::pack::create_pack_file(service, &data, out)
 }

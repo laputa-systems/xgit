@@ -1,11 +1,12 @@
 //! `git update-index`: change entries of the index from files or from given objects.
 
 use std::ffi::OsString;
-use std::fs::Metadata;
-use std::io::{self, BufRead as _};
+use std::fs::{self, Metadata};
+use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
+use xgit_core::convert::Precompose;
 use xgit_core::number;
 use xgit_core::error::{errno_text, message};
 use xgit_core::index::{
@@ -133,9 +134,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         SYNTAX.parse(&context.environment, arguments)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(arguments);
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, context.directory()?, &refs)?;
-    let result = update(context, &repository, &refs, &odb, arguments);
+    let result = update(context, &repository, &refs, &odb, &arguments);
     flush(odb.notices());
     result
 }
@@ -148,10 +151,10 @@ fn update(
     arguments: &[OsString],
 ) -> Result<u8> {
     let mut steps = SYNTAX.steps(&context.environment, arguments)?;
-    refuse_missing_features(SYNTAX.steps(&context.environment, arguments)?, odb.hash())?;
     let worktree = Worktree::open(repository, &context.environment, odb)?;
+    let precompose = Precompose::from_config(&repository.config)?;
     // The worktree has already warned about the settings that both read.
-    let prefix = repository.prefix(context.directory()?).unwrap_or_default();
+    let prefix = precompose.os_str(&repository.prefix(context.directory()?).unwrap_or_default());
     let policy = WritePolicy::load(repository, &context.environment, &prefix, &Notices::default())?;
     let path = Index::path(repository, &context.environment, context.directory()?);
     // A held lock matters only if there is something to write, but then the index that was read
@@ -184,8 +187,10 @@ fn update(
         verbose: false,
         mark_valid: None,
         mark_skip_worktree: None,
+        mark_fsmonitor: None,
         executable: None,
         has_errors: false,
+        exit_status: None,
     };
     let last = match command.follow(&mut steps) {
         Ok(last) => last,
@@ -195,6 +200,9 @@ fn update(
         }
     };
     worktree.commit_transaction()?;
+    if let Some(status) = command.exit_status {
+        return Ok(status);
+    }
 
     if command.index.is_changed() || last.force_write {
         let lock = match lock {
@@ -207,32 +215,17 @@ fn update(
     Ok(u8::from(command.has_errors))
 }
 
-/// Finds an option that xgit does not have before anything is written for the words before it.
-/// Mistakes are left for the real pass to report.
-fn refuse_missing_features(mut steps: Steps<'_, Id>, hash: HashKind) -> Result<()> {
-    while let Ok(Some(step)) = steps.step() {
-        let Step::Option(event) = step else { continue };
-        let what = match event.id {
-            Id::Cacheinfo => {
-                let is_joined = steps.rest().first().is_some_and(|word| joined_cacheinfo(word.as_bytes(), hash).is_some());
-                steps.take(if is_joined { 1 } else { 3 });
-                continue;
-            }
-            Id::Unresolve | Id::Again => break,
-            Id::SplitIndex if !event.negated => "--split-index",
-            Id::TestUntrackedCache if !event.negated => "--test-untracked-cache",
-            Id::Fsmonitor if !event.negated => "--fsmonitor",
-            Id::FsmonitorValid | Id::NoFsmonitorValid => "--fsmonitor-valid",
-            _ => continue,
-        };
-        return Err(Error::unsupported(format!("update-index {what}")));
-    }
-    Ok(())
-}
-
 /// `core.untrackedCache` as a boolean; "keep" and other values are neither true nor false.
 fn untracked_cache_configured(repository: &Repository) -> Option<bool> {
     let entry = repository.config.get("core.untrackedcache")?;
+    match entry.value.as_deref() {
+        None => Some(true),
+        Some(value) => xgit_core::config::parse_bool(value),
+    }
+}
+
+fn split_index_configured(repository: &Repository) -> Option<bool> {
+    let entry = repository.config.get("core.splitindex")?;
     match entry.value.as_deref() {
         None => Some(true),
         Some(value) => xgit_core::config::parse_bool(value),
@@ -246,6 +239,7 @@ enum UntrackedCacheMode {
     Disable,
     Enable,
     Force,
+    Test,
 }
 
 #[derive(Default)]
@@ -255,7 +249,8 @@ struct Last {
     force_write: bool,
     refresh_is_quiet: bool,
     untracked_cache: UntrackedCacheMode,
-    disables_fsmonitor: bool,
+    split_index: Option<bool>,
+    fsmonitor: Option<bool>,
     /// -1 to show the version, 0 to keep it.
     version: i32,
 }
@@ -278,8 +273,10 @@ struct Command<'a, 'out> {
     verbose: bool,
     mark_valid: Option<bool>,
     mark_skip_worktree: Option<bool>,
+    mark_fsmonitor: Option<bool>,
     executable: Option<bool>,
     has_errors: bool,
+    exit_status: Option<u8>,
 }
 
 impl Command<'_, '_> {
@@ -309,6 +306,31 @@ impl Command<'_, '_> {
             self.enter_work_tree()?;
             self.read_paths(last.nul_terminated)?;
         }
+        match last.split_index {
+            None => {}
+            Some(true) => {
+                if split_index_configured(self.repository) == Some(false) {
+                    self.odb.notices().warning(
+                        "core.splitIndex is set to false; remove or change it, if you really want to \
+                         enable split index",
+                    );
+                }
+                if self.index.is_split() {
+                    self.index.mark_split_index_ordered();
+                } else {
+                    self.index.add_split_index();
+                }
+            }
+            Some(false) => {
+                if split_index_configured(self.repository) == Some(true) {
+                    self.odb.notices().warning(
+                        "core.splitIndex is set to true; remove or change it, if you really want to \
+                         disable split index",
+                    );
+                }
+                self.index.remove_split_index();
+            }
+        }
         match last.untracked_cache {
             UntrackedCacheMode::Unspecified => {}
             UntrackedCacheMode::Disable => {
@@ -320,6 +342,11 @@ impl Command<'_, '_> {
                 }
                 self.index.remove_untracked_cache();
                 self.report(&[b"Untracked cache disabled"])?;
+            }
+            UntrackedCacheMode::Test => {
+                let supported = test_untracked_cache(self.repository)?;
+                self.exit_status = Some(u8::from(!supported));
+                return Ok(last);
             }
             UntrackedCacheMode::Enable | UntrackedCacheMode::Force => {
                 if untracked_cache_configured(self.repository) == Some(false) {
@@ -347,8 +374,33 @@ impl Command<'_, '_> {
                 }
             }
         }
-        if last.disables_fsmonitor {
-            self.report(&[b"fsmonitor disabled"])?;
+        match last.fsmonitor {
+            None => {}
+            Some(true) => {
+                let environment = self.context.environment.clone();
+                let mode = xgit_core::fsmonitor::mode(self.repository, &environment)?;
+                if let xgit_core::fsmonitor::Mode::Incompatible(reason) = &mode {
+                    return Err(Error::fatal(xgit_core::fsmonitor::incompatible_message(self.repository, reason)));
+                }
+                if matches!(mode, xgit_core::fsmonitor::Mode::Disabled) {
+                    self.odb.notices().warning(
+                        "core.fsmonitor is unset; set it if you really want to enable fsmonitor",
+                    );
+                }
+                xgit_core::fsmonitor::add_fsmonitor(&mut self.index);
+                self.report(&[b"fsmonitor enabled"])?;
+            }
+            Some(false) => {
+                let environment = self.context.environment.clone();
+                let mode = xgit_core::fsmonitor::mode(self.repository, &environment)?;
+                if matches!(mode, xgit_core::fsmonitor::Mode::Hook(_) | xgit_core::fsmonitor::Mode::Ipc) {
+                    self.odb.notices().warning(
+                        "core.fsmonitor is set; remove it if you really want to disable fsmonitor",
+                    );
+                }
+                xgit_core::fsmonitor::remove_fsmonitor(&mut self.index);
+                self.report(&[b"fsmonitor disabled"])?;
+            }
         }
         Ok(last)
     }
@@ -412,11 +464,17 @@ impl Command<'_, '_> {
                 };
             }
             Id::ForceUntrackedCache => last.untracked_cache = UntrackedCacheMode::Force,
-            Id::TestUntrackedCache => {}
-            Id::Fsmonitor => last.disables_fsmonitor = true,
-            // Without the negation, `refuse_missing_features` has ended the command; with it,
-            // there is nothing to do because no split index gets this far.
-            Id::SplitIndex | Id::FsmonitorValid | Id::NoFsmonitorValid => {}
+            Id::TestUntrackedCache => {
+                last.untracked_cache = if on {
+                    UntrackedCacheMode::Test
+                } else {
+                    UntrackedCacheMode::Unspecified
+                };
+            }
+            Id::Fsmonitor => last.fsmonitor = Some(on),
+            Id::SplitIndex => last.split_index = Some(on),
+            Id::FsmonitorValid => self.mark_fsmonitor = Some(true),
+            Id::NoFsmonitorValid => self.mark_fsmonitor = Some(false),
         }
         Ok(())
     }
@@ -489,7 +547,10 @@ impl Command<'_, '_> {
 
     fn update_one(&mut self, path: &[u8]) -> Result<()> {
         self.expand_to_path(path)?;
-        let needs_file = self.mark_valid.is_none() && self.mark_skip_worktree.is_none() && !self.force_remove;
+        let needs_file = self.mark_valid.is_none()
+            && self.mark_skip_worktree.is_none()
+            && self.mark_fsmonitor.is_none()
+            && !self.force_remove;
         let file = needs_file.then(|| self.worktree.lstat(path));
         let mode = match &file {
             Some(Ok(meta)) => meta.permissions().mode(),
@@ -499,10 +560,11 @@ impl Command<'_, '_> {
             self.notices().push(Notice::Plain([b"Ignoring path ", path].concat()));
             return Ok(());
         }
-        let mark = match (self.mark_valid, self.mark_skip_worktree) {
-            (Some(value), _) => Some((Flag::AssumeValid, value)),
-            (None, Some(value)) => Some((Flag::SkipWorktree, value)),
-            (None, None) => None,
+        let mark = match (self.mark_valid, self.mark_skip_worktree, self.mark_fsmonitor) {
+            (Some(value), _, _) => Some((Flag::AssumeValid, value)),
+            (None, Some(value), _) => Some((Flag::SkipWorktree, value)),
+            (None, None, Some(value)) => Some((Flag::FsmonitorValid, value)),
+            (None, None, None) => None,
         };
         if let Some((flag, value)) = mark {
             return match self.index.set_flag(path, flag, value) {
@@ -743,6 +805,132 @@ impl Command<'_, '_> {
     }
 }
 
+fn probe_say(text: &str) {
+    let _ = io::stderr().lock().write_all(text.as_bytes());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProbeStat {
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    inode: u64,
+    user: u32,
+    group: u32,
+    size: u64,
+}
+
+fn probe_stat(path: &std::path::Path) -> Result<ProbeStat> {
+    let meta = fs::metadata(path).map_err(|error| Error::io("failed to stat", path, &error))?;
+    Ok(ProbeStat {
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+        inode: meta.ino(),
+        user: meta.uid(),
+        group: meta.gid(),
+        size: meta.size(),
+    })
+}
+
+fn probe_sleep() {
+    std::thread::sleep(std::time::Duration::from_secs(1));
+}
+
+/// Upstream `test_if_untracked_cache_is_supported`.
+fn test_untracked_cache(repository: &Repository) -> Result<bool> {
+    let work_tree = repository
+        .work_tree
+        .as_deref()
+        .ok_or_else(|| Error::fatal("this operation must be run in a work tree"))?;
+    let mut attempt = 0u32;
+    let dir = loop {
+        let name = if attempt == 0 {
+            format!("mtime-test-{}", std::process::id())
+        } else {
+            format!("mtime-test-{}-{attempt}", std::process::id())
+        };
+        let candidate = work_tree.join(name);
+        if fs::create_dir(&candidate).is_ok() {
+            break candidate;
+        }
+        attempt += 1;
+        if attempt > 100 {
+            return Err(Error::fatal("Could not make temporary directory"));
+        }
+    };
+    let cwd = repository.setup.directory.as_os_str().to_string_lossy();
+    probe_say(&format!("Testing mtime in '{cwd}' "));
+    let outcome = probe_untracked_cache(&dir);
+    let _ = fs::remove_dir_all(&dir);
+    outcome
+}
+
+fn probe_untracked_cache(dir: &std::path::Path) -> Result<bool> {
+    let fail = |text: &str| -> Result<bool> {
+        probe_say("\n");
+        probe_say(&format!("{text}\n"));
+        Ok(false)
+    };
+    let base = probe_stat(dir)?;
+    probe_say(".");
+    probe_sleep();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(dir.join("newfile"))
+        .map_err(|error| Error::io("failed to create", &dir.join("newfile"), &error))?;
+    let current = probe_stat(dir)?;
+    if current == base {
+        return fail("directory stat info does not change after adding a new file");
+    }
+    let base = current;
+    probe_say(".");
+    probe_sleep();
+    fs::create_dir(dir.join("new-dir")).map_err(|error| Error::io("failed to create directory", &dir.join("new-dir"), &error))?;
+    let current = probe_stat(dir)?;
+    if current == base {
+        return fail("directory stat info does not change after adding a new directory");
+    }
+    let base = current;
+    probe_say(".");
+    probe_sleep();
+    file.write_all(b"data").map_err(|error| Error::io("failed to write", &dir.join("newfile"), &error))?;
+    let current = probe_stat(dir)?;
+    if current != base {
+        return fail("directory stat info changes after updating a file");
+    }
+    probe_say(".");
+    probe_sleep();
+    fs::File::create(dir.join("new-dir/new"))
+        .map_err(|error| Error::io("failed to create", &dir.join("new-dir/new"), &error))?;
+    let current = probe_stat(dir)?;
+    if current != base {
+        return fail("directory stat info changes after adding a file inside subdirectory");
+    }
+    probe_say(".");
+    probe_sleep();
+    drop(file);
+    fs::remove_file(dir.join("newfile"))
+        .map_err(|error| Error::io("failed to delete file", &dir.join("newfile"), &error))?;
+    let current = probe_stat(dir)?;
+    if current == base {
+        return fail("directory stat info does not change after deleting a file");
+    }
+    let base = current;
+    probe_say(".");
+    probe_sleep();
+    fs::remove_file(dir.join("new-dir/new"))
+        .map_err(|error| Error::io("failed to delete file", &dir.join("new-dir/new"), &error))?;
+    fs::remove_dir(dir.join("new-dir"))
+        .map_err(|error| Error::io("failed to delete directory", &dir.join("new-dir"), &error))?;
+    let current = probe_stat(dir)?;
+    if current == base {
+        return fail("directory stat info does not change after deleting a directory");
+    }
+    probe_say("\n OK\n");
+    Ok(true)
+}
+
 const CANNOT_ADD: &[u8] = b"git update-index: --cacheinfo cannot add ";
 
 fn about(path: &[u8], text: &str) -> Error {
@@ -874,18 +1062,6 @@ mod tests {
         assert!(matches!(&result, Err(Error::Fatal(text)) if text.starts_with(b"Unable to create '")), "{result:?}");
         assert_eq!(update(&root, &["-q", "--force-write-index"]).0, Err(Error::Status(128)));
         assert_eq!((fs::read(&index).unwrap(), fs::read(&lock).unwrap()), (before, b"held".to_vec()));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn missing_features_are_refused_before_earlier_words_act() {
-        let root = repository("refused");
-        let entry = format!("100644,{EMPTY_BLOB},a");
-        for option in ["--split-index", "--fsmonitor", "--fsmonitor-valid"] {
-            let (result, _) = update(&root, &["--add", "--cacheinfo", &entry, option]);
-            assert!(matches!(result, Err(Error::Unsupported(_))), "{option}: {result:?}");
-            assert!(!root.join(".git/index").exists());
-        }
         fs::remove_dir_all(root).unwrap();
     }
 

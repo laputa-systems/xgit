@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 
-use super::{Extension, FSMONITOR, Index, SPLIT_INDEX, UNTRACKED_CACHE};
+use super::{Extension, FSMONITOR, Index, UNTRACKED_CACHE};
 use crate::config::{self, Config};
 use crate::durability::Durability;
 use crate::environment::Environment;
@@ -15,6 +15,22 @@ use crate::repository::Repository;
 use crate::{Error, Result};
 
 const DEFAULT_VERSION: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SplitSetting {
+    Keep,
+    Enable,
+    Disable,
+}
+
+/// `core.splitIndex` as a boolean; unset or invalid keeps the index as it is.
+pub(super) fn configured_split(config: &Config) -> SplitSetting {
+    match maybe_flag(config, "core.splitindex") {
+        Some(true) => SplitSetting::Enable,
+        Some(false) => SplitSetting::Disable,
+        None => SplitSetting::Keep,
+    }
+}
 
 /// Everything outside the index that decides what its file looks like: configuration,
 /// environment and hooks.
@@ -36,7 +52,7 @@ pub struct WritePolicy<'a> {
     pub(super) allows_null_ids: bool,
     lock: LockOptions,
     drops_untracked_cache: bool,
-    drops_split_index: bool,
+    split_setting: SplitSetting,
     fsmonitor: bool,
     sparse_write: super::sparse::SparseWrite,
     /// Upstream `istate->updated_workdir`: the command that writes the index changed files in
@@ -57,14 +73,11 @@ impl<'a> WritePolicy<'a> {
     ) -> Result<Self> {
         let config = &repository.config;
         let many_files = config.flag("feature.manyfiles")?.unwrap_or(false);
-        let split_index = maybe_flag(config, "core.splitindex");
+        let split_setting = configured_split(config);
         let untracked_cache = match config.string("core.untrackedcache")? {
             Some(value) => config::parse_bool(value).or(many_files.then_some(true)),
             None => many_files.then_some(true),
         };
-        if split_index == Some(true) || environment.flag("GIT_TEST_SPLIT_INDEX", false)? {
-            return Err(Error::unsupported("writing a split index (core.splitIndex)"));
-        }
         let fsmonitor = wants_fsmonitor(config, environment)?;
         let threads = threads(config, environment)?;
         let has_threads = threads.is_some_and(|threads| threads != 1);
@@ -85,7 +98,7 @@ impl<'a> WritePolicy<'a> {
                 ..LockOptions::default()
             },
             drops_untracked_cache: untracked_cache == Some(false),
-            drops_split_index: split_index == Some(false),
+            split_setting,
             fsmonitor,
             sparse_write: super::sparse::SparseWrite::Config,
             updated_workdir: Cell::new(false),
@@ -131,13 +144,12 @@ impl<'a> WritePolicy<'a> {
         if self.drops_untracked_cache {
             index.remove_extension(UNTRACKED_CACHE);
         }
-        if self.drops_split_index {
-            index.remove_extension(SPLIT_INDEX);
+        match self.split_setting {
+            SplitSetting::Keep => {}
+            SplitSetting::Enable => index.add_split_index(),
+            SplitSetting::Disable => index.remove_split_index(),
         }
-        match index.extension(SPLIT_INDEX) {
-            Some(_) => Err(Error::unsupported("writing a split index")),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Runs the hook that follows a written index. Its exit status does not matter.

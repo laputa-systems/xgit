@@ -237,11 +237,13 @@ fn fold(args: &mut Args, events: &[Event<Id>]) -> Result<()> {
             Id::NegotiateOnly => args.negotiate_only = set,
             Id::Filter => {
                 if event.negated {
-                    args.filter = None;
+                    args.filter.clear();
                     args.no_filter = true;
                 } else {
                     args.no_filter = false;
-                    args.filter = bytes();
+                    if let Some(spec) = bytes() {
+                        args.filter.push(spec);
+                    }
                 }
             }
             Id::AutoMaintenance | Id::AutoGc => args.enable_auto_gc = set,
@@ -260,7 +262,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let directory = context.directory()?.to_path_buf();
     let mut args = Args::default();
     fold(&mut args, &parsed.events)?;
-    let mut err = std::io::stderr().lock();
+    let mut err = std::io::stderr();
     fetch::run(
         &context.environment,
         &repository,

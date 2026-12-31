@@ -62,8 +62,22 @@ impl Index {
             }
             match self.refresh_entry(entry, worktree, options)? {
                 Refreshed::Same => {}
-                Refreshed::UpToDate => self.entries[at].uptodate = true,
-                Refreshed::Updated(entry) => {
+                Refreshed::UpToDate => {
+                    self.entries[at].uptodate = true;
+                    let entry = &mut self.entries[at];
+                    if self.fsmonitor_active
+                        && entry.mode != Mode::GITLINK
+                        && !entry.skip_worktree
+                        && !entry.assume_valid
+                        && !entry.fsmonitor_valid
+                    {
+                        entry.fsmonitor_valid = true;
+                        self.changed = true;
+                    }
+                }
+                Refreshed::Updated(mut entry) => {
+                    entry.fsmonitor_valid = false;
+                    entry.update_in_base = true;
                     self.entries[at] = entry;
                     self.changed = true;
                 }
@@ -76,17 +90,31 @@ impl Index {
                 }
             }
         }
+        if self.fsmonitor_active {
+            self.refresh_fsmonitor_extension();
+        }
         Ok(stale)
     }
 
     /// Takes the status data of a file just written from `entry`. Upstream
     /// `update_ce_after_write`.
     pub fn record_written(&mut self, entry: &Entry, meta: &Metadata, settings: &Settings) {
+        self.write_stat(entry, Stat::from_metadata(meta), meta.is_file(), settings);
+    }
+
+    /// [`Self::record_written`] with the status a checkout worker reported as its own
+    /// `struct stat`; the worker wrote a regular file, so it is up to date.
+    pub(crate) fn record_written_stat(&mut self, entry: &Entry, stat: Stat, settings: &Settings) {
+        self.write_stat(entry, stat, true, settings);
+    }
+
+    fn write_stat(&mut self, entry: &Entry, stat: Stat, uptodate: bool, settings: &Settings) {
         let Ok(at) = self.position(&entry.path, entry.stage) else { return };
         let entry = &mut self.entries[at];
-        entry.stat = Stat::from_metadata(meta);
+        entry.stat = stat;
         entry.assume_valid |= settings.assume_unchanged;
-        entry.uptodate = meta.is_file();
+        entry.uptodate = uptodate;
+        entry.update_in_base = true;
         self.changed = true;
     }
 
@@ -96,6 +124,9 @@ impl Index {
             return Ok(Refreshed::Same);
         }
         if entry.skip_worktree || entry.assume_valid && !options.really {
+            return Ok(Refreshed::UpToDate);
+        }
+        if entry.fsmonitor_valid {
             return Ok(Refreshed::UpToDate);
         }
         let file = if worktree.is_beyond_symlink(&entry.path) {

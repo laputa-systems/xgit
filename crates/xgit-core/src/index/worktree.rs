@@ -1,8 +1,8 @@
 //! Comparing entries with the files of a worktree and turning files into objects.
 
 use std::ffi::OsStr;
-use std::fs::{self, Metadata};
-use std::io::{self, ErrorKind};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind, Read as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,20 @@ use crate::refs::{Refs, Resolution};
 use crate::repository::{Discovery, Repository};
 use crate::tree::Mode;
 use crate::{Error, Result};
+
+/// Whether a directory on the way to `path` under `root` is a symlink. Upstream
+/// `has_symlink_leading_path`.
+pub(crate) fn is_beyond_symlink(root: Option<&Path>, path: &[u8]) -> bool {
+    let Some(root) = root else { return false };
+    for (at, _) in path.iter().enumerate().filter(|&(at, &byte)| at > 0 && byte == b'/') {
+        match fs::symlink_metadata(root.join(OsStr::from_bytes(&path[..at]))) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) => return meta.is_symlink(),
+            Err(_) => return false,
+        }
+    }
+    false
+}
 
 /// The files that index entries stand for, and what it takes to read them as Git does.
 pub struct Worktree<'a> {
@@ -99,14 +113,7 @@ impl<'a> Worktree<'a> {
     /// Whether a directory on the way to `path` is a symlink. Upstream
     /// `has_symlink_leading_path`.
     pub fn is_beyond_symlink(&self, path: &[u8]) -> bool {
-        for (at, _) in path.iter().enumerate().filter(|&(at, &byte)| at > 0 && byte == b'/') {
-            match self.lstat(&path[..at]) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(meta) => return meta.is_symlink(),
-                Err(_) => return false,
-            }
-        }
-        false
+        is_beyond_symlink(self.root, path)
     }
 
     /// The mode for an entry made from a file, given the entry it replaces. Upstream
@@ -158,7 +165,21 @@ impl<'a> Worktree<'a> {
             return Ok(oid);
         }
         let data = if meta.is_file() {
-            self.repository.config.big_file_threshold()?;
+            let threshold = self.repository.config.big_file_threshold()?;
+            if meta.len() > threshold
+                && !self.converter.would_convert_to_git(self.sources(index), path)?
+            {
+                return match storage {
+                    Storage::HashOnly => self.hash_large_file(path, meta.len(), &failed),
+                    Storage::Write | Storage::Temporary => {
+                        let file_path = self.file(path).map_err(|error| failed("open", &error))?;
+                        let mut file = File::open(file_path).map_err(|error| failed("open", &error))?;
+                        self.writer.write_blob_file(&mut file, meta.len(), || {
+                            about(": failed to insert into database")
+                        })
+                    }
+                };
+            }
             let data = self.file(path).and_then(fs::read).map_err(|error| failed("open", &error))?;
             self.converter.convert_to_git(self.sources(index), path, data, storage)?
         } else if meta.is_symlink() {
@@ -169,10 +190,40 @@ impl<'a> Worktree<'a> {
         };
         match storage {
             Storage::HashOnly => object::hash_object(self.odb.hash(), ObjectKind::Blob, &data),
-            Storage::Write => {
+            Storage::Write | Storage::Temporary => {
                 self.writer.write(ObjectKind::Blob, &data, || about(": failed to insert into database"))
             }
         }
+    }
+
+    fn hash_large_file(
+        &self,
+        path: &[u8],
+        size: u64,
+        failed: &impl Fn(&str, &io::Error) -> Error,
+    ) -> Result<Oid> {
+        let file_path = self.file(path).map_err(|error| failed("open", &error))?;
+        let mut file = File::open(file_path).map_err(|error| failed("open", &error))?;
+        let mut hasher = self.odb.hash().hasher();
+        hasher.update(format!("blob {size}\0").as_bytes());
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = file.read(&mut buffer).map_err(|error| failed("read", &error))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            total += read as u64;
+        }
+        if total != size {
+            return Err(Error::failed(format!(
+                "read {total} bytes of object data, but expected {size}"
+            )));
+        }
+        hasher
+            .finish()
+            .map_err(|_| Error::fatal("SHA-1 appears to be part of a collision attack"))
     }
 
     /// The commit that a submodule has checked out. See [`checked_out_commit`].
@@ -183,7 +234,7 @@ impl<'a> Worktree<'a> {
     /// Whether the file differs from the entry, as far as its status can tell; the content is
     /// read only when the status cannot be trusted. Upstream `ie_match_stat`.
     pub(super) fn compare(&self, index: &Index, entry: &Entry, meta: &Metadata, trust: Trust) -> Result<Changes> {
-        if entry.skip_worktree || entry.assume_valid && trust == Trust::Marks {
+        if entry.skip_worktree || entry.assume_valid && trust == Trust::Marks || entry.fsmonitor_valid {
             return Ok(Changes::NONE);
         }
         if entry.intent_to_add {
@@ -199,6 +250,11 @@ impl<'a> Worktree<'a> {
     /// Whether the file is known to match the entry without being updated.
     pub fn matches(&self, index: &Index, entry: &Entry, meta: &Metadata, trust: Trust) -> Result<bool> {
         Ok(!self.compare(index, entry, meta, trust)?.any())
+    }
+
+    /// Whether the entry's recorded stat data equals the file's. Upstream `match_stat_data`.
+    pub(crate) fn stat_matches(&self, entry: &Entry, meta: &Metadata) -> bool {
+        !entry.stat.compare(&Stat::from_metadata(meta), &self.settings).any()
     }
 
     /// Whether the file differs from what the entry records, reading the content when the
@@ -324,8 +380,13 @@ pub fn checked_out_commit(directory: &Path) -> Result<Option<Oid>> {
 /// What becomes of the object that a file is turned into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Storage {
+    /// Written as when staging an index entry, so conversion problems are fatal.
     Write,
+    /// Only hashed; conversion problems are reported and the content is kept.
     HashOnly,
+    /// Written only for a later step of the same command, with comparison conversion:
+    /// conversion problems are reported and line-ending loss warns instead of failing.
+    Temporary,
 }
 
 /// Whether the error means that there is no such file. Upstream `is_missing_file_error`.

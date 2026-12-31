@@ -6,9 +6,10 @@ use std::thread;
 
 use super::{
     ASSUME_VALID, CACHE_TREE, END_OF_ENTRIES, ENTRY_OFFSETS, EXTENDED, Entry, FSMONITOR, INTENT_TO_ADD, Index,
-    NAME_LENGTH, RESOLVE_UNDO, SKIP_WORKTREE, SPARSE_DIRECTORIES, Stat, UNTRACKED_CACHE, WritePolicy, Worktree,
-    resolve_undo,
+    NAME_LENGTH, RESOLVE_UNDO, SKIP_WORKTREE, SPARSE_DIRECTORIES, SPLIT_INDEX, Stat, UNTRACKED_CACHE, WritePolicy,
+    Worktree, resolve_undo,
 };
+use super::split::{self, Prepared, StoreOutcome};
 use crate::durability::Component;
 use crate::error::{errno_text, message};
 use crate::lockfile::Lock;
@@ -43,16 +44,46 @@ impl Index {
         let repository = policy.repository();
         let environment = policy.environment();
         let odb = worktree.odb();
-        self.flush_untracked_invalidations();
-        let was_expanded = self.sparsity == super::sparse::Sparsity::Expanded;
-        if was_expanded {
-            super::sparse::convert_to_sparse(self, repository, environment, odb, policy.sparse_write())?;
+        if environment.flag("GIT_TEST_CHECK_CACHE_TREE", false)?
+            && !crate::cache_tree::verify(self, repository, environment, odb)?
+        {
+            return Err(failure());
         }
-        let encoded = self.encode(policy, worktree, notices);
+        self.flush_untracked_invalidations();
+        let test_split = policy.environment().flag("GIT_TEST_SPLIT_INDEX", false)?;
+        let split_active = self.split.is_some() || test_split;
+        let was_expanded = self.sparsity == super::sparse::Sparsity::Expanded;
+        super::sparse::convert_to_sparse(self, repository, environment, odb, policy.sparse_write())?;
+        if split_active && self.sparsity != super::sparse::Sparsity::Expanded {
+            return Err(Error::fatal("cannot use split index with a sparse index"));
+        }
+        self.reset_falsely_clean(worktree)?;
+        let prepared = if split_active {
+            match split::prepare(self, policy, worktree, notices, test_split) {
+                Ok(prepared) => prepared,
+                Err(error @ Error::Failed { .. }) => {
+                    notices.report(error);
+                    return Err(failure());
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            Prepared::Unified
+        };
+        let (encoded, mut shared) = match prepared {
+            Prepared::Unified => (self.encode(policy, worktree, notices), None),
+            Prepared::Split { entries, link, shared } => {
+                let full = std::mem::take(&mut self.entries);
+                self.entries = entries;
+                let encoded = self.encode_with_link(policy, worktree, notices, Some(&link));
+                self.entries = full;
+                (encoded, shared)
+            }
+        };
         if was_expanded {
             super::sparse::ensure_full_index(self, repository, environment, odb)?;
         }
-        let data = match encoded {
+        let mut data = match encoded {
             Ok(data) => data,
             Err(error @ Error::Failed { .. }) => {
                 notices.report(error);
@@ -60,6 +91,20 @@ impl Index {
             }
             Err(error) => return Err(error),
         };
+        let new_shared = shared.is_some();
+        if let Some(shared) = shared.take() {
+            let dir = repository.git_dir.as_path();
+            if matches!(split::store_shared(dir, &shared, policy, notices)?, StoreOutcome::CannotCreate) {
+                data = match self.encode_with_link(policy, worktree, notices, None) {
+                    Ok(data) => data,
+                    Err(error @ Error::Failed { .. }) => {
+                        notices.report(error);
+                        return Err(failure());
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
+        }
         let path = lock.path().to_owned();
         lock.write_all(&data).map_err(|error| {
             let reason = errno_text(&error);
@@ -77,6 +122,14 @@ impl Index {
         }
         self.timestamp = Stat::from_metadata(&meta).modified;
         self.changed = false;
+        if !new_shared
+            && let Some(base_oid) = self.split_base_oid().filter(|oid| !oid.is_null()).copied()
+        {
+            let shared = repository.git_dir.join(format!("sharedindex.{base_oid}"));
+            if !split::freshen(&shared) {
+                notices.warning(format!("could not freshen shared index '{}'", shared.display()));
+            }
+        }
         Ok(())
     }
 
@@ -86,6 +139,16 @@ impl Index {
         policy: &WritePolicy<'_>,
         worktree: &Worktree<'_>,
         notices: &Notices,
+    ) -> Result<Vec<u8>> {
+        self.encode_with_link(policy, worktree, notices, None)
+    }
+
+    pub(super) fn encode_with_link(
+        &mut self,
+        policy: &WritePolicy<'_>,
+        worktree: &Worktree<'_>,
+        notices: &Notices,
+        link: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
         self.reset_falsely_clean(worktree)?;
         let has_null_id = self.check_null_ids(policy, notices)?;
@@ -129,11 +192,22 @@ impl Index {
             }
             extensions.push(ENTRY_OFFSETS, &content)?;
         }
-        if let Some(content) = self.extension(CACHE_TREE).filter(|_| !has_null_id) {
+        if let Some(content) = link {
+            extensions.push(SPLIT_INDEX, content)?;
+        }
+        if let Some(content) = self.extension(CACHE_TREE).filter(|_| !has_null_id && !self.drop_cache_tree) {
             extensions.push(CACHE_TREE, content)?;
         }
         if let Some(records) = &self.resolve_undo {
             extensions.push(RESOLVE_UNDO, &resolve_undo::encode(records))?;
+        }
+        if self.extension(UNTRACKED_CACHE).is_some()
+            && self.fsmonitor_token().is_some()
+            && !self.fsmonitor_apply()
+        {
+            let work_tree = policy.repository().work_tree.clone();
+            let hash_len = self.hash.raw_len();
+            crate::fsmonitor::invalidate_stale_untracked(self, work_tree.as_deref(), hash_len);
         }
         if let Some(content) = self.extension(UNTRACKED_CACHE) {
             extensions.push(UNTRACKED_CACHE, content)?;

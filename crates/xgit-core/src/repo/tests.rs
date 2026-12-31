@@ -227,18 +227,20 @@ fn repositories_that_exist_stay_as_upstream_leaves_them() {
 
 #[test]
 fn a_repository_can_be_apart_from_its_worktree() {
-    let pair = Pair::new("init-separate");
+    let mut pair = Pair::new("init-separate");
     for place in ["../one", "../two"] {
         pair.check(&["--separate-git-dir", place], |request| request.separate_git_dir = Some(Path::new(place)));
     }
     pair.check(&[], |_| {});
 
+    pair.variables.push(("GIT_AUTHOR_DATE", "1112911993 -0700".into()));
+    pair.variables.push(("GIT_COMMITTER_DATE", "1112911993 -0700".into()));
     pair.git_on_both(&["-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "--allow-empty", "-m", "x"]);
     pair.git_on_both(&["worktree", "add", "-q", "--detach", "../linked"]);
-    let before = pair.files("xgit");
-    let (refused, _) = pair.xgit(|request| request.separate_git_dir = Some(Path::new("../three")));
-    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
-    assert_eq!(pair.files("xgit"), before);
+    pair.check(&["--separate-git-dir", "../three"], |request| {
+        request.separate_git_dir = Some(Path::new("../three"))
+    });
+    pair.check(&[], |_| {});
 }
 
 #[test]
@@ -273,10 +275,8 @@ fn templates_are_copied_as_upstream_does() {
 }
 
 #[test]
-fn a_default_that_xgit_cannot_follow_is_refused_before_anything_is_made() {
-    let pair = Pair::new("init-refused");
+fn a_default_submodule_path_config_is_written_to_new_repositories() {
+    let pair = Pair::new("init-submodule-path-config");
     pair.on_both(|root| fs::write(root.join("global"), "[init]\ndefaultSubmodulePathConfig = true\n").unwrap());
-    let before = pair.files("xgit");
-    assert_eq!(pair.xgit(|_| {}).0, Err(Error::unsupported("init.defaultSubmodulePathConfig")));
-    assert_eq!(pair.files("xgit"), before);
+    pair.check(&[], |_| {});
 }

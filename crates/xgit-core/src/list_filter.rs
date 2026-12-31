@@ -75,6 +75,11 @@ fn has_reserved(spec: &[u8]) -> Option<u8> {
     spec.iter().copied().find(|byte| *byte <= b' ' || RESERVED_NON_WS.contains(byte))
 }
 
+/// Parses one filter specification gently, as upstream `gently_parse_list_objects_filter`.
+pub fn parse_one(raw: &[u8]) -> std::result::Result<FilterOptions, Vec<u8>> {
+    parse_gently(raw)
+}
+
 fn parse_gently(raw: &[u8]) -> std::result::Result<FilterOptions, Vec<u8>> {
     if raw == b"auto" {
         return Err(b"'auto' filter not supported by this command".to_vec());
@@ -153,6 +158,40 @@ pub fn parse_filter(existing: &mut Option<FilterOptions>, raw: &[u8]) -> Result<
         },
     });
     Ok(())
+}
+
+/// The textual form of a parsed filter, as `--filter=<spec>` carries it. Upstream
+/// `expand_list_objects_filter_spec`.
+pub fn expand_filter(filter: &FilterOptions) -> Vec<u8> {
+    match filter {
+        FilterOptions::BlobNone => b"blob:none".to_vec(),
+        FilterOptions::BlobLimit(limit) => format!("blob:limit={limit}").into_bytes(),
+        FilterOptions::TreeDepth(depth) => format!("tree:{depth}").into_bytes(),
+        FilterOptions::SparseOid(oid) => [b"sparse:oid=".as_slice(), oid].concat(),
+        FilterOptions::ObjectType(kind) => [b"object:type=".as_slice(), kind.name().as_bytes()].concat(),
+        FilterOptions::Combine(parts) => {
+            let mut spec = b"combine:".to_vec();
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    spec.push(b'+');
+                }
+                spec.extend_from_slice(&url_encode(&expand_filter(part)));
+            }
+            spec
+        }
+    }
+}
+
+/// The configuration key naming a filter choice, for `uploadpackfilter.<name>.allow`.
+pub fn config_name(filter: &FilterOptions) -> &'static str {
+    match filter {
+        FilterOptions::BlobNone => "blob:none",
+        FilterOptions::BlobLimit(_) => "blob:limit",
+        FilterOptions::TreeDepth(_) => "tree",
+        FilterOptions::SparseOid(_) => "sparse:oid",
+        FilterOptions::ObjectType(_) => "object:type",
+        FilterOptions::Combine(_) => "combine",
+    }
 }
 
 /// Whether `--path-walk` can apply this filter. Upstream `path_walk_filter_compatible`.

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -16,17 +16,20 @@ use crate::oid::{HashKind, Oid};
 use crate::pack::{self, HashFile, Trailer};
 use crate::packidx::{Contents, Packed};
 use crate::permissions::Sharing;
+use crate::progress::Progress as Meter;
 use crate::tempfile::random_suffix;
 use crate::zlib;
 use crate::{Error, Result};
 
 use super::entry::Entry;
-use super::{PackWrite, index_options};
+use super::{BitmapWrite, PackWrite, index_options};
 
 pub(super) struct Outcome {
     pub written: usize,
     pub deltas: usize,
     pub bytes: usize,
+    pub pack_reused: u32,
+    pub packs_reused: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -42,21 +45,46 @@ struct PackWritten {
     mtime: u32,
 }
 
-pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> Result<Outcome> {
-    if packer.options.non_empty && packer.entries.nr_result == 0 {
-        return Ok(Outcome { written: 0, deltas: 0, bytes: 0 });
+pub(super) fn write_pack(
+    packer: &mut PackWrite<'_>,
+    out: super::Output<'_>,
+    stderr: &mut dyn Write,
+) -> Result<Outcome> {
+    let reuse = packer.reuse.take();
+    let options = packer.options;
+    if packer.options.non_empty && packer.entries.nr_result == 0 && reuse.is_none() {
+        return Ok(Outcome { written: 0, deltas: 0, bytes: 0, pack_reused: 0, packs_reused: 0 });
     }
-    super::delta_search::prepare(packer)?;
+    super::delta_search::prepare(packer, &mut *stderr)?;
     let order = compute_write_order(packer)?;
     let total = packer.entries.nr_result;
+    let reuse_total = reuse.as_ref().map_or(0, |plan| plan.objects as usize);
+    let mut writing = match options.progress {
+        super::Progress::None => None,
+        super::Progress::Normal if options.stdout => None,
+        _ => Some(Meter::start(packer.environment, "Writing objects", Some((total + reuse_total) as u64))),
+    };
+    let mut progressed = 0u64;
     let mut states: Vec<OffsetState> = vec![OffsetState::default(); packer.entries.entries.len()];
-    let mut outcome = Outcome { written: 0, deltas: 0, bytes: 0 };
+    let mut outcome = Outcome {
+        written: 0,
+        deltas: 0,
+        bytes: 0,
+        pack_reused: reuse.as_ref().map_or(0, |plan| plan.objects),
+        packs_reused: reuse.as_ref().map_or(0, |plan| plan.packs_used),
+    };
     let mut next = 0usize;
     let mut last_mtime: Option<SystemTime> = None;
     let mut remaining = total;
+    let mut first_pack = true;
     loop {
         let entry_count = packer.entries.entries.len();
         let hash = packer.hash;
+        let reused_this = if first_pack {
+            reuse.as_ref().map_or(0, |plan| plan.objects as usize)
+        } else {
+            0
+        };
         let (mut buf, written, deltas) = {
             let mut writer = PackWriter {
                 packer,
@@ -69,6 +97,15 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
             writer.buf.extend_from_slice(b"PACK");
             writer.buf.extend_from_slice(&2u32.to_be_bytes());
             writer.buf.extend_from_slice(&0u32.to_be_bytes());
+            if first_pack && let Some(plan) = &reuse {
+                plan.append_to(&mut writer.buf, options, hash)?;
+                if reused_this > 0 {
+                    progressed += reused_this as u64;
+                    if let Some(meter) = writing.as_mut() {
+                        meter.update(stderr, progressed);
+                    }
+                }
+            }
             while next < order.len() {
                 let at = order[next];
                 if writer.packer.entries.entries[at].preferred_base {
@@ -77,14 +114,29 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
                 }
                 match writer.write_one(at)? {
                     Status::Break => break,
-                    Status::Skip | Status::Written => next += 1,
+                    Status::Skip => next += 1,
+                    Status::Written => {
+                        next += 1;
+                        progressed += 1;
+                        if let Some(meter) = writing.as_mut() {
+                            meter.update(stderr, progressed);
+                        }
+                    }
                 }
             }
             let written_count = writer.written.len();
-            writer.buf[8..12].copy_from_slice(&(written_count as u32).to_be_bytes());
+            let header_count = written_count + reused_this;
+            writer.buf[8..12].copy_from_slice(&(header_count as u32).to_be_bytes());
             (writer.buf, writer.written, writer.deltas)
         };
+        first_pack = false;
         let written_count = written.len();
+        if packer.write_bitmap_index != BitmapWrite::No && written_count != remaining {
+            if packer.write_bitmap_index != BitmapWrite::Quiet {
+                packer.warn("disabling bitmap writing, packs are split due to pack.packSizeLimit");
+            }
+            packer.write_bitmap_index = BitmapWrite::No;
+        }
         let mut hasher = hash.hasher();
         hasher.update(&buf);
         let checksum = hasher
@@ -93,7 +145,10 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
         buf.extend_from_slice(checksum.as_raw());
         let bytes = buf.len();
         outcome.bytes += bytes;
-        outcome.written += written_count;
+        if let Some(meter) = writing.as_mut() {
+            meter.received(outcome.bytes as u64);
+        }
+        outcome.written += written_count + reused_this;
         outcome.deltas += deltas;
         if packer.options.stdout {
             out(&buf)?;
@@ -117,6 +172,9 @@ pub(super) fn write_pack(packer: &mut PackWrite<'_>, out: super::Output<'_>) -> 
         if remaining == 0 || written_count == 0 || packer.options.stdout {
             break;
         }
+    }
+    if let Some(meter) = writing {
+        meter.stop(stderr);
     }
     Ok(outcome)
 }
@@ -175,9 +233,12 @@ impl PackWriter<'_, '_, '_> {
         let oid = entry.oid;
         let kind = entry.kind;
         let delta_base = entry.delta_base;
+        let delta_ext = entry.delta_ext;
         let delta_data = entry.delta_data.clone();
         let mtime = entry.cruft_mtime;
-        let usable = if let Some(base) = delta_base {
+        let usable = if delta_ext.is_some() {
+            true
+        } else if let Some(base) = delta_base {
             if self.packer.options.pack_size_limit == 0 {
                 true
             } else if self.states[base].previous {
@@ -194,8 +255,11 @@ impl PackWriter<'_, '_, '_> {
             let base = delta_base.unwrap_or(at);
             let delta = delta_data
                 .ok_or_else(|| Error::fatal("missing delta data for a packed object"))?;
-            let base_oid = self.packer.entries.entries[base].oid;
-            let base_offset = self.states[base].current;
+            let base_oid = match delta_ext {
+                Some(oid) => oid,
+                None => self.packer.entries.entries[base].oid,
+            };
+            let base_offset = if delta_ext.is_some() { None } else { self.states[base].current };
             let ofs = base_offset.is_some()
                 && self.packer.options.allow_ofs_delta;
             let code = if ofs { 6u8 } else { 7u8 };
@@ -210,15 +274,13 @@ impl PackWriter<'_, '_, '_> {
             entry_bytes.extend_from_slice(&compressed);
             used_delta = true;
         } else {
-            let Some(kind) = kind else {
-                return Err(Error::fatal(format!("unable to get type of object {oid}")));
-            };
             let object = match self.packer.odb.read(&oid) {
                 Ok(Some(object)) => object,
                 Ok(None) => return Err(Error::fatal(format!("unable to read {oid}"))),
                 Err(ReadError::Corrupt(text)) => return Err(Error::Fatal(text)),
                 Err(ReadError::Failed(error)) => return Err(error),
             };
+            let kind = kind.unwrap_or(object.kind);
             let code = match kind {
                 ObjectKind::Commit => 1u8,
                 ObjectKind::Tree => 2u8,
@@ -255,7 +317,7 @@ fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
     writer.finish().map_err(|error| Error::fatal(format!("deflate failed: {error}")))
 }
 
-fn encode_header(code: u8, size: u64) -> Vec<u8> {
+pub(super) fn encode_header(code: u8, size: u64) -> Vec<u8> {
     let mut header = Vec::new();
     let mut byte = code << 4 | (size & 15) as u8;
     let mut rest = size >> 4;
@@ -268,7 +330,7 @@ fn encode_header(code: u8, size: u64) -> Vec<u8> {
     header
 }
 
-fn encode_offset(mut ofs: u64) -> Vec<u8> {
+pub(super) fn encode_offset(mut ofs: u64) -> Vec<u8> {
     let mut out = vec![(ofs & 127) as u8];
     loop {
         ofs >>= 7;
@@ -307,10 +369,22 @@ fn compute_write_order(packer: &PackWrite<'_>) -> Result<Vec<usize>> {
             children[base].push(at);
         }
     }
+    let layers = packer.pack_layers();
+    let max_layers = if layers.is_some() { 2 } else { 1 };
     let mut order = Vec::with_capacity(count);
     let mut filled = vec![false; count];
-    fn add(at: usize, order: &mut Vec<usize>, filled: &mut [bool], entries: &[Entry]) {
-        if entries[at].preferred_base || filled[at] {
+    let layer_matches = |at: usize, write_layer: usize| -> bool {
+        layers.as_ref().is_none_or(|layers| usize::from(layers.get(at).copied().unwrap_or(1)) == write_layer)
+    };
+    fn add(
+        at: usize,
+        order: &mut Vec<usize>,
+        filled: &mut [bool],
+        entries: &[Entry],
+        write_layer: usize,
+        layer_matches: &impl Fn(usize, usize) -> bool,
+    ) {
+        if entries[at].preferred_base || filled[at] || !layer_matches(at, write_layer) {
             return;
         }
         filled[at] = true;
@@ -322,6 +396,8 @@ fn compute_write_order(packer: &PackWrite<'_>) -> Result<Vec<usize>> {
         filled: &mut [bool],
         entries: &[Entry],
         children: &[Vec<usize>],
+        write_layer: usize,
+        layer_matches: &impl Fn(usize, usize) -> bool,
     ) {
         let mut root = at;
         while let Some(base) = entries[root].delta_base {
@@ -333,43 +409,55 @@ fn compute_write_order(packer: &PackWrite<'_>) -> Result<Vec<usize>> {
             filled: &mut [bool],
             entries: &[Entry],
             children: &[Vec<usize>],
+            write_layer: usize,
+            layer_matches: &impl Fn(usize, usize) -> bool,
         ) {
-            add(at, order, filled, entries);
+            add(at, order, filled, entries, write_layer, layer_matches);
             for &child in &children[at] {
-                visit(child, order, filled, entries, children);
+                visit(child, order, filled, entries, children, write_layer, layer_matches);
             }
         }
-        visit(root, order, filled, entries, children);
+        visit(root, order, filled, entries, children, write_layer, layer_matches);
     }
-    if !tagged.iter().any(|&value| value) {
-        for at in 0..count {
-            add(at, &mut order, &mut filled, entries);
+    for write_layer in 0..max_layers {
+        if !tagged.iter().any(|&value| value) {
+            for at in 0..count {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
+            continue;
         }
-        return Ok(order);
-    }
-    let mut first = 0usize;
-    while first < count && !tagged[first] {
-        add(first, &mut order, &mut filled, entries);
-        first += 1;
-    }
-    for (at, &is_tagged) in tagged.iter().enumerate().skip(first) {
-        if is_tagged {
-            add(at, &mut order, &mut filled, entries);
+        let mut first = 0usize;
+        while first < count && !tagged[first] {
+            add(first, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            first += 1;
         }
-    }
-    for (at, entry) in entries.iter().enumerate().skip(first) {
-        if matches!(entry.kind, Some(ObjectKind::Commit | ObjectKind::Tag)) {
-            add(at, &mut order, &mut filled, entries);
+        for (at, &is_tagged) in tagged.iter().enumerate().skip(first) {
+            if is_tagged {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
         }
-    }
-    for (at, entry) in entries.iter().enumerate().skip(first) {
-        if entry.kind == Some(ObjectKind::Tree) {
-            add(at, &mut order, &mut filled, entries);
+        for (at, entry) in entries.iter().enumerate().skip(first) {
+            if matches!(entry.kind, Some(ObjectKind::Commit | ObjectKind::Tag)) {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
         }
-    }
-    for at in first..count {
-        if !filled[at] {
-            family(at, &mut order, &mut filled, entries, &children);
+        for (at, entry) in entries.iter().enumerate().skip(first) {
+            if entry.kind == Some(ObjectKind::Tree) {
+                add(at, &mut order, &mut filled, entries, write_layer, &layer_matches);
+            }
+        }
+        for at in first..count {
+            if !filled[at] && layer_matches(at, write_layer) {
+                family(
+                    at,
+                    &mut order,
+                    &mut filled,
+                    entries,
+                    &children,
+                    write_layer,
+                    &layer_matches,
+                );
+            }
         }
     }
     Ok(order)
@@ -459,6 +547,11 @@ fn publish_pack(
         contents.write_index(file, &format)
     })?;
     temps.push((idx_tmp, idx_path_final));
+    if packer.write_bitmap_index != BitmapWrite::No {
+        let path = final_path("bitmap");
+        let temp = write_bitmap(packer, checksum, written, &path, durability, sharing)?;
+        temps.push((temp, path));
+    }
     let (pack_temp, pack_final) = temps.remove(0);
     publish_one(&pack_temp, &pack_final, sharing)?;
     for (temp, final_name) in temps {
@@ -468,6 +561,45 @@ fn publish_pack(
     line.push(b'\n');
     out(&line)?;
     Ok(mtime)
+}
+
+fn write_bitmap(
+    packer: &PackWrite<'_>,
+    checksum: &Oid,
+    written: &[PackWritten],
+    path: &Path,
+    durability: Durability,
+    sharing: Sharing,
+) -> Result<PathBuf> {
+    let mut order: Vec<usize> = (0..written.len()).collect();
+    order.sort_by(|&a, &b| written[a].oid.as_raw().cmp(written[b].oid.as_raw()));
+    let mut pack_order = vec![0u32; written.len()];
+    for (lex_pos, &rank) in order.iter().enumerate() {
+        pack_order[rank] = lex_pos as u32;
+    }
+    let entries: Vec<(Oid, u32, u64)> =
+        order.iter().map(|&rank| (written[rank].oid, 0, written[rank].offset)).collect();
+    let hash_cache = packer.repository.config.flag("pack.writebitmaphashcache")?.unwrap_or(true);
+    let lookup_table = packer.repository.config.flag("pack.writebitmaplookuptable")?.unwrap_or(false);
+    let input = crate::bitmap::BitmapInput {
+        repository: packer.repository,
+        environment: packer.environment,
+        directory: packer.directory,
+        hash: packer.hash,
+        notices: packer.odb.notices(),
+        target: path.to_path_buf(),
+        checksum: *checksum,
+        entries,
+        pack_order,
+        base_objects: 0,
+        base: None,
+        refs_snapshot: None,
+        commits: Some(packer.bitmap_commits.clone()),
+        hash_cache,
+        lookup_table,
+    };
+    let bytes = crate::bitmap::bitmap_bytes(&input)?;
+    write_metadata(path, &bytes, durability, sharing)
 }
 
 fn create_temp(final_path: &Path, tag: &str) -> Result<(PathBuf, File)> {

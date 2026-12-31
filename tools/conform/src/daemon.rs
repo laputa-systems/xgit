@@ -106,7 +106,7 @@ impl Drop for Daemon {
 fn search_path(first: &Path) -> std::ffi::OsString {
     let mut path = first.as_os_str().to_owned();
     path.push(":");
-    path.push(confine::PATH);
+    path.push(confine::script_path());
     path
 }
 

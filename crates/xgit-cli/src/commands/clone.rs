@@ -208,9 +208,29 @@ fn fold(options: &mut Options, events: &[Event<Id>]) -> Result<()> {
                 if !set {
                     options.filter = None;
                     options.no_filter = true;
-                } else {
-                    options.filter = value();
-                    options.no_filter = false;
+                } else if let Some(spec) = value() {
+                    if spec == b"auto" {
+                        if options.filter.as_deref().is_some_and(|existing| existing != b"auto") {
+                            return Err(xgit_core::Error::fatal(
+                                "an 'auto' filter is incompatible with any other filter",
+                            ));
+                        }
+                        options.filter = Some(b"auto".to_vec());
+                        options.no_filter = false;
+                    } else {
+                        if options.filter.as_deref() == Some(b"auto".as_slice()) {
+                            return Err(xgit_core::Error::fatal(
+                                "an 'auto' filter is incompatible with any other filter",
+                            ));
+                        }
+                        let mut parsed = None;
+                        if let Some(existing) = &options.filter {
+                            xgit_core::list_filter::parse_filter(&mut parsed, existing)?;
+                        }
+                        xgit_core::list_filter::parse_filter(&mut parsed, &spec)?;
+                        options.filter = parsed.as_ref().map(xgit_core::list_filter::expand_filter);
+                        options.no_filter = false;
+                    }
                 }
             }
             Id::AlsoFilterSubmodules => options.also_filter_submodules = Some(set),
@@ -234,7 +254,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let mut options = Options::default();
     fold(&mut options, &parsed.events)?;
     let directory = context.directory()?.to_path_buf();
-    let mut err = std::io::stderr().lock();
+    let mut err = std::io::stderr();
     clone::run(
         &context.environment,
         &directory,

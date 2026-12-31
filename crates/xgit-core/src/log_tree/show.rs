@@ -18,13 +18,113 @@ use crate::object::ObjectKind;
 use crate::object_name::ObjectNames;
 use crate::odb::Odb;
 use crate::oid::Oid;
-use crate::pathspec::{Magic, ParseFlags, ParseOptions, Pathspec};
+use crate::pathspec::{AttrLookup, Magic, ParseFlags, ParseOptions, Pathspec};
 use crate::pretty::{
     self, CommitFormat, PrettyCommit, PrettyContext, ReflogView,
 };
 use crate::refs::Refs;
 use crate::repository::Repository;
 use crate::{Error, Result};
+
+/// Naming settings for one patch file.
+#[derive(Clone, Debug, Default)]
+pub struct PatchNaming {
+    pub suffix: Vec<u8>,
+    pub patch_name_max: i64,
+    pub reroll_count: Option<Vec<u8>>,
+}
+
+/// What format-patch adds to an email-format commit.
+#[derive(Clone, Debug)]
+pub struct PatchMailOptions {
+    pub extra_headers: Option<Vec<u8>>,
+    pub message_id: Option<Vec<u8>>,
+    pub ref_message_ids: Vec<Vec<u8>>,
+    pub mime_boundary: Option<Vec<u8>>,
+    pub no_inline: bool,
+    pub zero_commit: bool,
+    pub from_ident: Option<pretty::OwnedIdent>,
+    pub force_in_body_from: bool,
+    pub preserve_subject: bool,
+    pub encode_email_headers: bool,
+    pub need_8bit_cte: i32,
+    pub add_signoff: bool,
+    pub signoff_ident: Vec<u8>,
+    pub comment_line: Vec<u8>,
+    pub naming: PatchNaming,
+    pub numbered_files: bool,
+    pub mime_part: Option<Vec<u8>>,
+}
+
+impl Default for PatchMailOptions {
+    fn default() -> Self {
+        Self {
+            extra_headers: None,
+            message_id: None,
+            ref_message_ids: Vec::new(),
+            mime_boundary: None,
+            no_inline: false,
+            zero_commit: false,
+            from_ident: None,
+            force_in_body_from: false,
+            preserve_subject: false,
+            encode_email_headers: true,
+            need_8bit_cte: 0,
+            add_signoff: false,
+            signoff_ident: Vec::new(),
+            comment_line: b"#".to_vec(),
+            naming: PatchNaming { suffix: b".patch".to_vec(), patch_name_max: 64, reroll_count: None },
+            numbered_files: false,
+            mime_part: None,
+        }
+    }
+}
+
+const MIME_BOUNDARY_LEADER: &[u8] = b"------------";
+
+/// Upstream `fmt_output_subject`.
+pub fn fmt_output_subject(
+    out: &mut Vec<u8>,
+    subject: &[u8],
+    nr: usize,
+    naming: &PatchNaming,
+) {
+    let start_len = out.len();
+    let max_len = start_len + naming.patch_name_max as usize - (naming.suffix.len() + 1);
+    if let Some(reroll) = &naming.reroll_count {
+        let mut temp = b"v".to_vec();
+        temp.extend_from_slice(reroll);
+        pretty::format_sanitized_subject(out, &temp);
+        out.push(b'-');
+    }
+    out.extend_from_slice(format!("{nr:04}-").as_bytes());
+    out.extend_from_slice(subject);
+    if out.len() > max_len {
+        out.truncate(max_len);
+    }
+    out.extend_from_slice(&naming.suffix);
+}
+
+/// Upstream `fmt_output_commit`: the sanitized first subject line names the file.
+pub fn fmt_output_commit(
+    out: &mut Vec<u8>,
+    commit: &PrettyCommit,
+    nr: usize,
+    naming: &PatchNaming,
+) -> Result<()> {
+    let (raw, _) = pretty::logmsg_reencode(&commit.raw, Some(b"UTF-8"));
+    let message_start = pretty::find_header_end(&raw).map_or(raw.len(), |at| at + 1);
+    let skip = pretty::skip_blank_lines(&raw[message_start..]);
+    let subject_start = message_start + skip;
+    let subject_end = raw[subject_start..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(raw.len(), |offset| subject_start + offset);
+    let mut subject = Vec::new();
+    pretty::format_sanitized_subject(&mut subject, &raw[subject_start..subject_end]);
+    fmt_output_subject(out, &subject, nr, naming);
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct LogTreeOptions {
@@ -120,21 +220,6 @@ impl Default for LogTreeOptions {
     }
 }
 
-fn terminal_columns(environment: &Environment) -> usize {
-    if let Some(value) = environment.get("COLUMNS")
-        && let Ok(text) = std::str::from_utf8(value.as_encoded_bytes())
-        && let Ok(columns) = text.trim().parse::<i64>()
-        && columns > 0
-    {
-        return columns as usize;
-    }
-    rustix::termios::tcgetwinsize(std::io::stdout())
-        .ok()
-        .map(|size| usize::from(size.ws_col))
-        .filter(|columns| *columns > 0)
-        .unwrap_or(80)
-}
-
 pub struct LogTree<'a> {
     pub options: LogTreeOptions,
     pub repository: &'a Repository,
@@ -164,6 +249,8 @@ pub struct LogTree<'a> {
     pub shown_diff: bool,
     pub follow_paths: HashMap<Oid, Vec<u8>>,
     pub abbrev_value: i32,
+    pub mail: Option<PatchMailOptions>,
+    pub line_log_pairs: Option<super::line_log::Displays>,
 }
 
 impl<'a> LogTree<'a> {
@@ -218,6 +305,8 @@ impl<'a> LogTree<'a> {
             shown_diff: false,
             follow_paths: HashMap::new(),
             abbrev_value,
+            mail: None,
+            line_log_pairs: None,
         })
     }
 
@@ -249,37 +338,18 @@ impl<'a> LogTree<'a> {
         reflog_message: Option<&[u8]>,
         output_encoding: &[u8],
     ) -> Result<bool> {
-        let Some(grep) = self.grep else { return Ok(true) };
-        if grep.patterns.is_empty() && grep.header_patterns.is_empty() {
-            return Ok(true);
-        }
-        let Some(object) = self.odb.read(oid)? else { return Ok(false) };
-        let (message, _) = pretty::logmsg_reencode(&object.data, Some(output_encoding));
-        let mut buffer: Option<Vec<u8>> = None;
-        if let Some(reflog_message) = reflog_message {
-            let mut text = b"reflog ".to_vec();
-            text.extend_from_slice(reflog_message);
-            text.push(b'\n');
-            text.extend_from_slice(&message);
-            buffer = Some(text);
-        }
-        if !grep.header_patterns.is_empty()
-            && let Some(mailmap) = self.mailmap
-        {
-            let base = buffer.as_deref().unwrap_or(&message);
-            buffer = Some(mailmap.rewrite_headers(base, &[b"author ", b"committer "]));
-        }
-        if self.options.show_notes {
-            let mut text = buffer.take().unwrap_or_else(|| message.clone());
-            if let (Some(display), Some(notes)) = (self.display_notes.as_mut(), self.notes) {
-                display.format(notes, oid, &mut text, Some(output_encoding), true)?;
-            }
-            buffer = Some(text);
-        }
-        let data = buffer.as_deref().unwrap_or(&message);
-        let mut options = rebuild_grep(grep, self.environment)?;
-        let mut out = Vec::new();
-        grep::grep_buffer(&mut options, data, &mut out)
+        commit_matches(
+            self.grep,
+            self.odb,
+            self.mailmap,
+            self.options.show_notes,
+            self.notes,
+            self.display_notes.as_mut(),
+            self.environment,
+            oid,
+            reflog_message,
+            output_encoding,
+        )
     }
 
     fn pretty_context(&self) -> PrettyContext<'_> {
@@ -358,7 +428,74 @@ impl<'a> LogTree<'a> {
                 )?;
             }
         }
-        if format.is_mail() {
+        let mut mail_headers: Option<Vec<u8>> = None;
+        if format.is_mail() && self.mail.is_some() {
+            let mail = self.mail.as_ref().map(Clone::clone).unwrap_or_default();
+            let oid = if mail.zero_commit { Oid::null(self.odb.hash()) } else { commit.oid };
+            let mut line = b"From ".to_vec();
+            line.extend_from_slice(oid.to_string().as_bytes());
+            line.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
+            out.extend_from_slice(&line);
+            self.graph_show_oneline(out);
+            if let Some(id) = &mail.message_id {
+                out.extend_from_slice(b"Message-ID: <");
+                out.extend_from_slice(id);
+                out.extend_from_slice(b">\n");
+                self.graph_show_oneline(out);
+            }
+            if !mail.ref_message_ids.is_empty() {
+                let last = mail.ref_message_ids.last().cloned().unwrap_or_default();
+                out.extend_from_slice(b"In-Reply-To: <");
+                out.extend_from_slice(&last);
+                out.extend_from_slice(b">\n");
+                for (index, id) in mail.ref_message_ids.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b'\t');
+                    } else {
+                        out.extend_from_slice(b"References: ");
+                    }
+                    out.push(b'<');
+                    out.extend_from_slice(id);
+                    out.extend_from_slice(b">\n");
+                }
+                self.graph_show_oneline(out);
+            }
+            let mut headers = mail.extra_headers.clone().unwrap_or_default();
+            if let Some(boundary) = &mail.mime_boundary {
+                if let Some(state) = self.mail.as_mut() {
+                    state.need_8bit_cte = -1;
+                }
+                let mut full_boundary = MIME_BOUNDARY_LEADER.to_vec();
+                full_boundary.extend_from_slice(boundary);
+                headers.extend_from_slice(b"MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"");
+                headers.extend_from_slice(&full_boundary);
+                headers.extend_from_slice(b"\"\n\nThis is a multi-part message in MIME format.\n--");
+                headers.extend_from_slice(&full_boundary);
+                headers.extend_from_slice(b"\nContent-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n");
+                let mut filename = Vec::new();
+                if mail.numbered_files {
+                    filename.extend_from_slice(self.rev_nr.to_string().as_bytes());
+                } else {
+                    fmt_output_commit(&mut filename, commit, self.rev_nr, &mail.naming)?;
+                }
+                let mut part = Vec::new();
+                part.extend_from_slice(b"\n--");
+                part.extend_from_slice(&full_boundary);
+                part.extend_from_slice(b"\nContent-Type: text/x-patch; name=\"");
+                part.extend_from_slice(&filename);
+                part.extend_from_slice(b"\"\nContent-Transfer-Encoding: 8bit\nContent-Disposition: ");
+                part.extend_from_slice(if mail.no_inline { b"attachment" } else { b"inline" });
+                part.extend_from_slice(b"; filename=\"");
+                part.extend_from_slice(&filename);
+                part.extend_from_slice(b"\"\n\n");
+                if let Some(state) = self.mail.as_mut() {
+                    state.mime_part = Some(part);
+                }
+            }
+            if !headers.is_empty() {
+                mail_headers = Some(headers);
+            }
+        } else if format.is_mail() {
             let mut line = b"From ".to_vec();
             line.extend_from_slice(commit.oid.to_string().as_bytes());
             line.extend_from_slice(b" Mon Sep 17 00:00:00 2001\n");
@@ -435,7 +572,37 @@ impl<'a> LogTree<'a> {
                 commit
             };
             let context = self.pretty_context();
-            pretty::render_commit(&context, rendered, &mut msgbuf)?;
+            if format.is_mail() {
+                if let Some(mail) = self.mail.as_ref() {
+                    let options = pretty::MailRenderOptions {
+                        after_subject: mail_headers,
+                        preserve_subject: mail.preserve_subject,
+                        encode_email_headers: mail.encode_email_headers,
+                        from_ident: mail.from_ident.clone(),
+                        force_in_body_from: mail.force_in_body_from,
+                        need_8bit_cte: mail.need_8bit_cte,
+                    };
+                    pretty::render_mail_commit(&context, rendered, &options, &mut msgbuf)?;
+                } else {
+                    pretty::render_commit(&context, rendered, &mut msgbuf)?;
+                }
+            } else {
+                pretty::render_commit(&context, rendered, &mut msgbuf)?;
+            }
+        }
+        if format.is_mail()
+            && let Some(mail) = self.mail.as_ref()
+            && mail.add_signoff
+        {
+            crate::trailer::append_signoff(
+                &mut msgbuf,
+                0,
+                true,
+                self.config,
+                self.environment,
+                &mail.comment_line,
+                &mail.signoff_ident,
+            )?;
         }
         if format != CommitFormat::UserFormat && !notes_message.is_empty() {
             if format.is_mail() {
@@ -644,7 +811,14 @@ impl<'a> LogTree<'a> {
     fn diff_pairs(&mut self, old_tree: Option<Oid>, new_tree: Option<Oid>) -> Result<Vec<diff::FilePair>> {
         let mut pairs = Vec::new();
         let mut pathspec = self.options.diff.pathspec.clone();
-        diff::diff_trees(
+        // `diff::diff_trees` tests no attributes, so walk with the same patterns minus attr
+        // conditions and keep the pairs the full pathspec selects. Remove once
+        // `diff::diff_trees` takes attributes as `diff_lib::collect_at` does.
+        let attr_conditions = pathspec.magic.contains(Magic::ATTR);
+        if attr_conditions {
+            self.options.diff.pathspec = pathspec_without_attr(&pathspec);
+        }
+        let walked = diff::diff_trees(
             self.odb,
             &mut pairs,
             old_tree,
@@ -652,7 +826,22 @@ impl<'a> LogTree<'a> {
             b"",
             &mut self.options.diff,
             self.max_depth,
-        )?;
+        );
+        if attr_conditions {
+            self.options.diff.pathspec = pathspec.clone();
+        }
+        walked?;
+        if attr_conditions {
+            let attrs = Some(self.attr_lookup());
+            let mut selected = Vec::with_capacity(pairs.len());
+            for pair in pairs {
+                let path = if pair.two.is_valid() { &pair.two.path } else { &pair.one.path };
+                if pathspec.match_pathspec_with_attrs(path, 0, None, false, attrs)?.is_matched() {
+                    selected.push(pair);
+                }
+            }
+            pairs = selected;
+        }
         let mut followed = false;
         if self.options.follow_renames {
             followed = try_to_follow_renames(
@@ -703,11 +892,12 @@ impl<'a> LogTree<'a> {
     }
 
     fn record_follow_paths(&mut self, commit: &PrettyCommit) -> Result<()> {
-        if commit.parents.len() > 1 {
-            for parent in commit.parents.clone() {
+        let parents = commit.diff_parents.as_deref().unwrap_or(&commit.parents);
+        if parents.len() > 1 {
+            for &parent in parents {
                 self.propagate_follow_path(commit, parent)?;
             }
-        } else if let Some(parent) = commit.parents.first().copied()
+        } else if let Some(parent) = parents.first().copied()
             && let Some(path) = single_path(&self.options.diff.pathspec)
         {
             self.follow_paths.insert(parent, path);
@@ -750,11 +940,38 @@ impl<'a> LogTree<'a> {
     }
 
     fn flush_pairs(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<()> {
-        let sources = crate::attributes::Sources {
+        if let Some(part) = self.mail.as_ref().and_then(|mail| mail.mime_part.clone()) {
+            let original = self.options.diff.output_format;
+            let stat_bits = original & !diff::DIFF_FORMAT_PATCH;
+            if stat_bits != 0 {
+                self.options.diff.output_format = stat_bits;
+                self.flush_pairs_formatted(pairs, out)?;
+                out.extend_from_slice(&self.options.diff.line_prefix);
+                out.push(self.options.diff.line_termination);
+                out.extend_from_slice(&part);
+                self.options.diff.output_format = diff::DIFF_FORMAT_PATCH;
+                self.flush_pairs_formatted(pairs, out)?;
+                self.options.diff.output_format = original;
+                return Ok(());
+            }
+        }
+        self.flush_pairs_formatted(pairs, out)
+    }
+
+    fn attribute_sources(&self) -> crate::attributes::Sources<'a> {
+        crate::attributes::Sources {
             repository: Some(self.repository),
             odb: Some(self.odb),
             index: self.index,
-        };
+        }
+    }
+
+    fn attr_lookup(&self) -> AttrLookup<'a> {
+        AttrLookup { attributes: self.attributes, sources: self.attribute_sources() }
+    }
+
+    fn flush_pairs_formatted(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<()> {
+        let sources = self.attribute_sources();
         let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
         let env = diff::DiffEnv {
             odb: self.odb,
@@ -774,7 +991,7 @@ impl<'a> LogTree<'a> {
             if saved_stat_width.is_none() {
                 let prefix_width = pretty::utf8_strnwidth(&saved_prefix, true)
                     + pretty::utf8_strnwidth(&padding, true);
-                let width = terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
+                let width = diff::terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
                 self.options.diff.stat_width = Some(width);
             }
             let mut scratch = Vec::new();
@@ -790,7 +1007,7 @@ impl<'a> LogTree<'a> {
         } else {
             if saved_stat_width.is_none() {
                 let prefix_width = pretty::utf8_strnwidth(&self.options.diff.line_prefix, true);
-                let width = terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
+                let width = diff::terminal_columns(self.environment).saturating_sub(prefix_width).max(1);
                 self.options.diff.stat_width = Some(width);
             }
             diff::flush(&mut self.options.diff, pairs, &env, out)?;
@@ -801,8 +1018,7 @@ impl<'a> LogTree<'a> {
 
 
     fn log_tree_diff_flush(&mut self, pairs: &[diff::FilePair], out: &mut Vec<u8>) -> Result<bool> {
-        self.shown_dashes = false;
-        if pairs.is_empty() {
+        if pairs.is_empty() && !self.options.diff.include_conflict_headers() {
             return Ok(false);
         }
         if !self.options.no_commit_id {
@@ -861,8 +1077,16 @@ impl<'a> LogTree<'a> {
         let output_format = self.options.diff.output_format;
         let recursive = self.options.diff.recursive;
         self.options.diff.recursive = true;
+        // Upstream `diff_tree_combined` intersects the multitree paths and filters them with
+        // `combined_objfind`, unless another diffcore transformation forces a per-parent scan.
+        let generic_pathscan = diff::combine::needs_generic_pathscan(&self.options.diff)
+            || self.options.follow_renames;
+        let find_object = self.options.diff.find_object;
+        let combined_objfind = find_object.filter(|_| !generic_pathscan);
+        if combined_objfind.is_some() {
+            self.options.diff.find_object = None;
+        }
         let mut paths: Vec<diff::combine::CombinedPath> = Vec::new();
-        let mut any = false;
         for (index, parent) in parents.iter().enumerate() {
             let Some(parent_tree) = self.parent_tree(*parent)? else { continue };
             let stat_opt = output_format & diff::STAT_FORMAT_MASK;
@@ -882,24 +1106,23 @@ impl<'a> LogTree<'a> {
             );
             if !pairs.is_empty() {
                 self.flush_pairs(&pairs, out)?;
-                any = true;
             }
         }
         self.options.diff.output_format = output_format;
         self.options.diff.recursive = recursive;
+        self.options.diff.find_object = find_object;
+        if let Some(object) = combined_objfind {
+            paths = diff::combine::objfind_paths(paths, &object);
+        }
         if paths.is_empty() {
-            return Ok(any);
+            return Ok(true);
         }
         let mut needsep = output_format & diff::STAT_FORMAT_MASK != 0;
         if output_format
             & (diff::DIFF_FORMAT_RAW | diff::DIFF_FORMAT_NAME | diff::DIFF_FORMAT_NAME_STATUS)
             != 0
         {
-            let sources = crate::attributes::Sources {
-                repository: Some(self.repository),
-                odb: Some(self.odb),
-                index: self.index,
-            };
+            let sources = self.attribute_sources();
             let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
             let env = diff::DiffEnv {
                 odb: self.odb,
@@ -924,11 +1147,7 @@ impl<'a> LogTree<'a> {
                 out.extend_from_slice(&self.options.diff.line_prefix);
                 out.push(self.options.diff.line_termination);
             }
-            let sources = crate::attributes::Sources {
-                repository: Some(self.repository),
-                odb: Some(self.odb),
-                index: self.index,
-            };
+            let sources = self.attribute_sources();
             let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
             let env = diff::DiffEnv {
                 odb: self.odb,
@@ -951,6 +1170,237 @@ impl<'a> LogTree<'a> {
         Ok(true)
     }
 
+    /// Upstream `log_tree_diff`'s `line_level_traverse` branch: queue the pairs recorded
+    /// by the line-log walk, let diffcore apply the user's filters, then show the commit
+    /// and its line-filtered patch.
+    fn log_tree_diff_line_log(&mut self, commit: &PrettyCommit, out: &mut Vec<u8>) -> Result<bool> {
+        let entries: Vec<super::line_log::LineLogPair> = self
+            .line_log_pairs
+            .as_ref()
+            .and_then(|map| map.get(&commit.oid))
+            .cloned()
+            .unwrap_or_default();
+        if entries.is_empty() {
+            if !self.options.always_show_header {
+                return Ok(false);
+            }
+            let mut single = commit.clone();
+            single.parent_label = None;
+            self.show_log(&single, out)?;
+            return Ok(true);
+        }
+        let mut pairs: Vec<diff::FilePair> = entries.iter().map(|entry| entry.pair.clone()).collect();
+        diffcore::standard(&mut self.options.diff, &mut pairs, self.odb)?;
+        if pairs.is_empty() {
+            if !self.options.always_show_header {
+                return Ok(false);
+            }
+            let mut single = commit.clone();
+            single.parent_label = None;
+            self.show_log(&single, out)?;
+            return Ok(true);
+        }
+        let ranged: Vec<(diff::FilePair, Vec<(i64, i64)>)> = pairs
+            .into_iter()
+            .map(|pair| {
+                let ranges = entries
+                    .iter()
+                    .find(|entry| {
+                        entry.pair.one.path == pair.one.path && entry.pair.two.path == pair.two.path
+                    })
+                    .or_else(|| entries.iter().find(|entry| entry.pair.two.path == pair.two.path))
+                    .map(|entry| entry.ranges.clone())
+                    .unwrap_or_default();
+                (pair, ranges)
+            })
+            .collect();
+        self.show_log(commit, out)?;
+        if self.options.verbose_header
+            && self.options.format != CommitFormat::Oneline
+            && self.options.diff.output_format & !diff::DIFF_FORMAT_NO_OUTPUT != 0
+            && !(self.options.format == CommitFormat::UserFormat
+                && self.options.user_format.is_empty())
+        {
+            if self.options.graph {
+                out.extend_from_slice(&self.options.diff.line_prefix);
+                let mut padding = Vec::new();
+                if let Some(graph) = self.graph.as_mut() {
+                    graph.padding_line(&mut padding);
+                }
+                out.extend_from_slice(&padding);
+            } else {
+                out.extend_from_slice(&self.options.diff.line_prefix);
+            }
+            out.push(b'\n');
+        }
+        self.flush_line_log_pairs(&ranged, out)?;
+        Ok(true)
+    }
+
+    fn flush_line_log_pairs(
+        &mut self,
+        entries: &[(diff::FilePair, Vec<(i64, i64)>)],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let sources = self.attribute_sources();
+        let quote_path = self.config.flag("core.quotepath")?.unwrap_or(true);
+        let env = diff::DiffEnv {
+            odb: self.odb,
+            config: self.config,
+            attributes: Some(self.attributes),
+            sources,
+            quote_path,
+            ellipsis: self.sha1_ellipsis(),
+        };
+        let saved_stat_width = self.options.diff.stat_width;
+        if self.options.graph {
+            let saved_prefix = std::mem::take(&mut self.options.diff.line_prefix);
+            let mut padding = Vec::new();
+            if let Some(graph) = self.graph.as_mut() {
+                graph.padding_line(&mut padding);
+            }
+            let mut scratch = Vec::new();
+            self.flush_line_log_formatted(&env, entries, &mut scratch)?;
+            self.options.diff.stat_width = saved_stat_width;
+            self.options.diff.line_prefix = saved_prefix.clone();
+            let mut combined = saved_prefix;
+            combined.extend_from_slice(&padding);
+            for line in scratch.split_inclusive(|&byte| byte == b'\n') {
+                out.extend_from_slice(&combined);
+                out.extend_from_slice(line);
+            }
+        } else {
+            self.flush_line_log_formatted(&env, entries, out)?;
+            self.options.diff.stat_width = saved_stat_width;
+        }
+        Ok(())
+    }
+
+    fn flush_line_log_formatted(
+        &mut self,
+        env: &diff::DiffEnv<'_>,
+        entries: &[(diff::FilePair, Vec<(i64, i64)>)],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let format = self.options.diff.output_format;
+        let patch = format & diff::DIFF_FORMAT_PATCH != 0;
+        let other = format & !diff::DIFF_FORMAT_PATCH;
+        let mut separator = false;
+        if other != 0 {
+            let pairs: Vec<diff::FilePair> = entries.iter().map(|(pair, _)| pair.clone()).collect();
+            let saved = self.options.diff.output_format;
+            self.options.diff.output_format = other;
+            let result = diff::flush(&mut self.options.diff, &pairs, env, out);
+            self.options.diff.output_format = saved;
+            result?;
+            if other
+                & (diff::DIFF_FORMAT_RAW
+                    | diff::DIFF_FORMAT_NAME
+                    | diff::DIFF_FORMAT_NAME_STATUS
+                    | diff::DIFF_FORMAT_SUMMARY)
+                != 0
+            {
+                separator = true;
+            }
+        }
+        if patch {
+            if separator {
+                out.extend_from_slice(&self.options.diff.line_prefix);
+                out.push(self.options.diff.line_termination);
+            }
+            self.options.diff.diff_path_total = entries.len();
+            let tracked = self.options.diff.color_moved != diff::ColorMoved::No
+                && self.options.diff.want_color();
+            if tracked {
+                diff::patch::begin_color_moved(&mut self.options.diff);
+            }
+            let mut any = false;
+            let mut outcome: Result<()> = Ok(());
+            for (pair, ranges) in entries {
+                if tracked {
+                    diff::patch::color_moved_other(&self.options.diff);
+                }
+                match diff::patch::process_pair_ranged(
+                    &mut self.options.diff,
+                    pair,
+                    env,
+                    out,
+                    ranges,
+                ) {
+                    Ok(changed) => any = any || changed,
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
+            if tracked {
+                diff::patch::finish_color_moved(&mut self.options.diff, out);
+            }
+            outcome?;
+            if any {
+                self.options.diff.found_changes = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn remerge_diff(
+        &mut self,
+        commit: &PrettyCommit,
+        parents: &[Oid],
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        if parents.len() > 2 {
+            self.show_log(commit, out)?;
+            out.extend_from_slice(b"diff: warning: Skipping remerge-diff for octopus merges.\n");
+            return Ok(true);
+        }
+        let request = super::remerge::Request {
+            repository: self.repository,
+            environment: self.environment,
+            directory: self.directory,
+            odb: self.odb,
+            names: self.names,
+            config: self.config,
+            refs: self.refs,
+            now: self.now,
+        };
+        let writer = crate::loose::Writer::open(self.odb, self.config, self.environment)?;
+        writer.begin_transaction()?;
+        let saved_headers = self.options.diff.additional_path_headers.take();
+        let pathspec = self.options.diff.pathspec.clone();
+        let attr_conditions = pathspec.magic.contains(Magic::ATTR);
+        // `remerge` filters conflict headers with the non-attr matcher; when the pathspec tests
+        // attributes, collect every header and filter them here with the shared matcher.
+        let passed = if attr_conditions { Pathspec::default() } else { pathspec.clone() };
+        let outcome = (|| -> Result<bool> {
+            let mut result = super::remerge::remerge(&request, parents, &passed)?;
+            if attr_conditions && let Some(headers) = result.headers.take() {
+                let attrs = Some(self.attr_lookup());
+                let mut selected = std::collections::BTreeMap::new();
+                for (path, lines) in headers {
+                    if pathspec.match_pathspec_with_attrs(&path, 0, None, false, attrs)?.is_matched() {
+                        selected.insert(path, lines);
+                    }
+                }
+                result.headers = (!selected.is_empty()).then_some(selected);
+            }
+            self.options.diff.additional_path_headers = result.headers;
+            let pairs = self.diff_pairs(Some(result.tree), Some(commit.tree))?;
+            let show = !pairs.is_empty() || self.options.diff.include_conflict_headers();
+            if show {
+                self.shown_dashes = false;
+                self.show_log(commit, out)?;
+                self.log_tree_diff_flush(&pairs, out)?;
+            }
+            Ok(show)
+        })();
+        self.options.diff.additional_path_headers = saved_headers;
+        writer.abort_transaction();
+        outcome
+    }
+
     fn log_tree_diff(
         &mut self,
         commit: &PrettyCommit,
@@ -961,7 +1411,7 @@ impl<'a> LogTree<'a> {
         if !all_need_diff && !merges_need_diff {
             return Ok(false);
         }
-        let parents = &commit.parents;
+        let parents = commit.diff_parents.as_deref().unwrap_or(&commit.parents);
         let is_merge = parents.len() > 1;
         if !is_merge && !all_need_diff {
             return Ok(false);
@@ -974,11 +1424,15 @@ impl<'a> LogTree<'a> {
             if pairs.is_empty() {
                 return Ok(false);
             }
+            self.shown_dashes = false;
             self.show_log(commit, out)?;
             self.log_tree_diff_flush(&pairs, out)?;
             return Ok(true);
         }
         if is_merge {
+            if self.options.diff.remerge_diff {
+                return self.remerge_diff(commit, parents, out);
+            }
             if self.options.combine_merges {
                 return self.combined_diff(commit, parents, out);
             }
@@ -997,6 +1451,7 @@ impl<'a> LogTree<'a> {
             }
             let mut commit_for_parent = commit.clone();
             commit_for_parent.parent_label = if index > 0 || label_first { Some(parent) } else { None };
+            self.shown_dashes = false;
             self.show_log(&commit_for_parent, out)?;
             self.log_tree_diff_flush(&pairs, out)?;
             shown = true;
@@ -1028,7 +1483,11 @@ impl<'a> LogTree<'a> {
             out.extend_from_slice(&self.options.break_bar);
             out.extend_from_slice(b"\n");
         }
-        let shown = self.log_tree_diff(&commit, out)?;
+        let shown = if self.line_log_pairs.is_some() {
+            self.log_tree_diff_line_log(&commit, out)?
+        } else {
+            self.log_tree_diff(&commit, out)?
+        };
         let mut shown = shown;
         if !shown && self.options.always_show_header {
             let mut single = commit.clone();
@@ -1041,6 +1500,58 @@ impl<'a> LogTree<'a> {
         }
         Ok(shown)
     }
+}
+
+/// Upstream `commit_match`: searches a commit's message, rewritten headers, reflog line
+/// and raw notes with `grep`, failing when the object cannot be read.
+///
+/// # Errors
+///
+/// Fails when the commit cannot be read, notes cannot be formatted, or the grep patterns
+/// cannot be compiled or matched.
+pub(crate) fn commit_matches(
+    grep: Option<&GrepOptions>,
+    odb: &Odb,
+    mailmap: Option<&Mailmap>,
+    show_notes: bool,
+    notes: Option<&crate::notes::Notes<'_>>,
+    display_notes: Option<&mut crate::notes::DisplayNotes>,
+    environment: &Environment,
+    oid: &Oid,
+    reflog_message: Option<&[u8]>,
+    output_encoding: &[u8],
+) -> Result<bool> {
+    let Some(grep) = grep else { return Ok(true) };
+    if grep.patterns.is_empty() && grep.header_patterns.is_empty() {
+        return Ok(true);
+    }
+    let Some(object) = odb.read(oid)? else { return Ok(false) };
+    let (message, _) = pretty::logmsg_reencode(&object.data, Some(output_encoding));
+    let mut buffer: Option<Vec<u8>> = None;
+    if let Some(reflog_message) = reflog_message {
+        let mut text = b"reflog ".to_vec();
+        text.extend_from_slice(reflog_message);
+        text.push(b'\n');
+        text.extend_from_slice(&message);
+        buffer = Some(text);
+    }
+    if !grep.header_patterns.is_empty()
+        && let Some(mailmap) = mailmap
+    {
+        let base = buffer.as_deref().unwrap_or(&message);
+        buffer = Some(mailmap.rewrite_headers(base, &[b"author ", b"committer "]));
+    }
+    if show_notes {
+        let mut text = buffer.take().unwrap_or_else(|| message.clone());
+        if let (Some(display), Some(notes)) = (display_notes, notes) {
+            display.format(notes, oid, &mut text, Some(output_encoding), true)?;
+        }
+        buffer = Some(text);
+    }
+    let data = buffer.as_deref().unwrap_or(&message);
+    let mut options = rebuild_grep(grep, environment)?;
+    let mut out = Vec::new();
+    grep::grep_buffer(&mut options, data, &mut out)
 }
 
 fn rebuild_grep(source: &GrepOptions, environment: &Environment) -> Result<GrepOptions> {
@@ -1066,6 +1577,21 @@ fn single_path(pathspec: &Pathspec) -> Option<Vec<u8>> {
         [item] => Some(item.pattern.clone()),
         _ => None,
     }
+}
+
+fn pathspec_without_attr(pathspec: &Pathspec) -> Pathspec {
+    let mut plain = pathspec.clone();
+    // An attr-tested exclude item only narrows the result; drop it for the walk and let the
+    // full pathspec's post-filter apply it.
+    plain.items.retain(|item| item.attr_match.is_empty() || !item.magic.contains(Magic::EXCLUDE));
+    let mut magic = Magic::NONE;
+    for item in &mut plain.items {
+        item.magic = item.magic.without(Magic::ATTR);
+        item.attr_match.clear();
+        magic |= item.magic;
+    }
+    plain.magic = magic;
+    plain
 }
 
 fn literal_pathspec(path: &[u8]) -> Result<Pathspec> {
@@ -1141,5 +1667,28 @@ mod tests {
         assert!(matches(first));
         assert!(!matches(second));
         assert!(!matches(third));
+    }
+
+    #[test]
+    fn walk_pathspec_drops_attr_conditions_and_attr_tested_excludes() {
+        let parsed = Pathspec::parse_with_attrs(
+            &ParseOptions::default(),
+            Magic::NONE,
+            &[
+                b":(attr:label)dir".as_slice(),
+                b":(exclude,attr:-hidden)skip",
+                b":(exclude)gone",
+            ],
+        )
+        .unwrap();
+        let plain = pathspec_without_attr(&parsed);
+        assert_eq!(plain.items.len(), 2);
+        assert_eq!(plain.items[0].pattern, b"dir");
+        assert!(plain.items[0].magic.is_empty());
+        assert!(plain.items[0].attr_match.is_empty());
+        assert_eq!(plain.items[1].pattern, b"gone");
+        assert!(plain.items[1].magic.contains(Magic::EXCLUDE));
+        assert!(plain.magic.contains(Magic::EXCLUDE));
+        assert!(!plain.magic.contains(Magic::ATTR));
     }
 }

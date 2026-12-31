@@ -947,6 +947,8 @@ pub fn checkout_patch(session: &mut Session<'_, '_>, options: &mut Options, info
                 }
             }
             if use_index && source_tree.is_some() {
+                let icase = session.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+                index.expand_to_path(session.repository, session.environment, session.odb, &file.path, icase)?;
                 if file.added && !file.deleted {
                     let empty = crate::object::hash_object(session.odb.hash(), ObjectKind::Blob, b"")?;
                     let dest_mode = file.mode.unwrap_or(Mode::FILE);
@@ -1088,6 +1090,8 @@ pub fn checkout_patch(session: &mut Session<'_, '_>, options: &mut Options, info
             continue;
         }
         let old_worktree = read_worktree(session, &file.path);
+        let icase = session.repository.config.flag("core.ignorecase")?.unwrap_or(false);
+        index.expand_to_path(session.repository, session.environment, session.odb, &file.path, icase)?;
         let old_index_entry = index.find(&file.path, Stage::Merged)?.cloned();
         let old_index_content = match &old_index_entry {
             Some(entry) => write_blob(session, &entry.oid)?,

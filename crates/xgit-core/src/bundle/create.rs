@@ -821,7 +821,9 @@ pub fn create_bundle(
     }
     header.push(b'\n');
 
-    let exe = std::env::current_exe().map_err(|error| fatal(format!("cannot locate xgit: {error}")))?.into_os_string();
+    let exe = crate::run_command::git_executable()
+        .map_err(|error| fatal(format!("cannot locate xgit: {error}")))?
+        .into_os_string();
     if path.as_os_str() == "-" {
         out(&header)?;
         let mut sink = |bytes: &[u8]| out(bytes);

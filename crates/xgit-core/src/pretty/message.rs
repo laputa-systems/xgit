@@ -8,6 +8,37 @@ use crate::pretty::utf8::{has_non_ascii, utf8_width, wrapped_bytes};
 use crate::pretty::{find_header_end, CommitFormat, PrettyCommit, PrettyContext};
 use crate::{Error, Result};
 
+/// The name and address half of an identity, separated once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedIdent {
+    pub name: Vec<u8>,
+    pub mail: Vec<u8>,
+}
+
+/// What the mail formats need from format-patch beyond the pretty context.
+#[derive(Clone, Debug)]
+pub struct MailRenderOptions {
+    pub after_subject: Option<Vec<u8>>,
+    pub preserve_subject: bool,
+    pub encode_email_headers: bool,
+    pub from_ident: Option<OwnedIdent>,
+    pub force_in_body_from: bool,
+    pub need_8bit_cte: i32,
+}
+
+impl Default for MailRenderOptions {
+    fn default() -> Self {
+        Self {
+            after_subject: None,
+            preserve_subject: false,
+            encode_email_headers: true,
+            from_ident: None,
+            force_in_body_from: false,
+            need_8bit_cte: 0,
+        }
+    }
+}
+
 /// Length of the first line in `text`, including its newline.
 pub fn one_line_len(text: &[u8]) -> usize {
     match text.iter().position(|&byte| byte == b'\n') {
@@ -636,20 +667,80 @@ fn decimal_width(mut number: usize) -> usize {
     width
 }
 
-fn pp_email_subject(
+fn pp_user_info_mail(
     context: &PrettyContext<'_>,
-    raw: &[u8],
-    at: &mut usize,
     out: &mut Vec<u8>,
+    line: &[u8],
     encoding: &[u8],
-    need_8bit_cte: &mut i32,
+    options: &MailRenderOptions,
+    in_body_headers: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    if context.format == CommitFormat::Oneline {
+        return Ok(());
+    }
+    let line_end = line.iter().position(|&byte| byte == b'\n').unwrap_or(line.len());
+    let Some(ident) = ident::split_ident_line(&line[..line_end]) else { return Ok(()) };
+    let raw_name = ident.name;
+    let raw_mail = ident.mail;
+    let mut name = ident.name;
+    let mut mail = ident.mail;
+    if let Some(mailmap) = context.mailmap
+        && let Some((mapped_name, mapped_mail)) = mailmap.map(name, mail)
+    {
+        name = mapped_name;
+        mail = mapped_mail;
+    }
+    if let Some(from) = &options.from_ident {
+        let same = from.mail == raw_mail && from.name == raw_name;
+        if options.force_in_body_from || !same {
+            let mut header = b"From: ".to_vec();
+            header.extend_from_slice(name);
+            header.extend_from_slice(b" <");
+            header.extend_from_slice(mail);
+            header.extend_from_slice(b">\n");
+            in_body_headers.push(header);
+            name = &from.name;
+            mail = &from.mail;
+        }
+    }
+    out.extend_from_slice(b"From: ");
+    let max_length = if options.encode_email_headers && needs_rfc2047_encoding(name) {
+        add_rfc2047(out, name, encoding, Rfc2047Type::Address);
+        76
+    } else if needs_rfc822_quoting(name) {
+        let mut quoted = Vec::new();
+        add_rfc822_quoted(&mut quoted, name);
+        wrapped_bytes(out, &quoted, -6, 1, 78);
+        78
+    } else {
+        wrapped_bytes(out, name, -6, 1, 78);
+        78
+    };
+    if max_length < last_line_length(out) + 2 + mail.len() + 1 {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b" <");
+    out.extend_from_slice(mail);
+    out.extend_from_slice(b">\n");
+    out.extend_from_slice(b"Date: ");
+    let mode = DateMode::from_type(DateModeType::Rfc2822);
+    out.extend_from_slice(&show_ident_date(&ident, &mode, context.now)?);
+    out.push(b'\n');
+    Ok(())
+}
+
+fn write_email_subject(
+    context: &PrettyContext<'_>,
+    title: &[u8],
+    encoding: &[u8],
+    need_8bit_cte: i32,
     in_body_headers: &[Vec<u8>],
+    options: &MailRenderOptions,
+    out: &mut Vec<u8>,
 ) {
-    let mut title = Vec::new();
-    *at += format_subject(&mut title, &raw[*at..], b" ");
     let (nr, total) = context.rev_nr.unwrap_or((0, 0));
     let prefix = context.subject_prefix.as_slice();
-    if total > 0 {
+    if !options.preserve_subject && total > 0 {
         let width = decimal_width(total);
         out.extend_from_slice(b"Subject: [");
         out.extend_from_slice(prefix);
@@ -664,31 +755,35 @@ fn pp_email_subject(
         out.push(b'/');
         out.extend_from_slice(total.to_string().as_bytes());
         out.extend_from_slice(b"] ");
-    } else if total == 0 && !prefix.is_empty() {
+    } else if !options.preserve_subject && total == 0 && !prefix.is_empty() {
         out.extend_from_slice(b"Subject: [");
         out.extend_from_slice(prefix);
         out.extend_from_slice(b"] ");
     } else {
         out.extend_from_slice(b"Subject: ");
     }
-    if needs_rfc2047_encoding(&title) {
-        add_rfc2047(out, &title, encoding, Rfc2047Type::Subject);
+    if options.encode_email_headers && needs_rfc2047_encoding(title) {
+        add_rfc2047(out, title, encoding, Rfc2047Type::Subject);
     } else {
-        wrapped_bytes(out, &title, -(last_line_length(out) as i32), 1, 78);
+        wrapped_bytes(out, title, -(last_line_length(out) as i32), 1, 78);
     }
     out.push(b'\n');
-    if *need_8bit_cte == 0 {
+    let mut need_8bit_cte = need_8bit_cte;
+    if need_8bit_cte == 0 {
         for header in in_body_headers {
             if has_non_ascii(header) {
-                *need_8bit_cte = 1;
+                need_8bit_cte = 1;
                 break;
             }
         }
     }
-    if *need_8bit_cte > 0 {
+    if need_8bit_cte > 0 {
         out.extend_from_slice(b"MIME-Version: 1.0\nContent-Type: text/plain; charset=");
         out.extend_from_slice(encoding);
         out.extend_from_slice(b"\nContent-Transfer-Encoding: 8bit\n");
+    }
+    if let Some(after) = &options.after_subject {
+        out.extend_from_slice(after);
     }
     out.push(b'\n');
     for header in in_body_headers {
@@ -699,18 +794,36 @@ fn pp_email_subject(
     }
 }
 
-/// Upstream `pretty_print_commit` for the formats that are not user formats.
-pub fn pretty_print_commit(
+fn pp_email_subject_mail(
+    context: &PrettyContext<'_>,
+    raw: &[u8],
+    at: &mut usize,
+    out: &mut Vec<u8>,
+    encoding: &[u8],
+    need_8bit_cte: i32,
+    in_body_headers: &[Vec<u8>],
+    options: &MailRenderOptions,
+) {
+    let mut title = Vec::new();
+    *at += format_subject(
+        &mut title,
+        &raw[*at..],
+        if options.preserve_subject { b"\n" } else { b" " },
+    );
+    write_email_subject(context, &title, encoding, need_8bit_cte, in_body_headers, options, out);
+}
+
+/// Renders one commit in an email format with the format-patch options.
+pub fn render_mail_commit(
     context: &PrettyContext<'_>,
     commit: &PrettyCommit,
+    options: &MailRenderOptions,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let encoding = context.output_encoding.clone();
     let (raw, _) = crate::pretty::logmsg_reencode(&commit.raw, Some(&encoding));
-    let fmt = context.format;
-    let indent = if fmt == CommitFormat::Oneline || fmt.is_mail() { 0 } else { 4 };
-    let mut need_8bit_cte = 0i32;
-    if fmt.is_mail() {
+    let mut need_8bit_cte = options.need_8bit_cte;
+    if need_8bit_cte == 0 {
         let mut at = 0usize;
         let mut in_body = false;
         while at < raw.len() {
@@ -726,18 +839,107 @@ pub fn pretty_print_commit(
             at += 1;
         }
     }
+    let mut in_body_headers: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0usize;
+    while at < raw.len() {
+        let start = at;
+        let len = one_line_len(&raw[start..]);
+        if len == 0 {
+            break;
+        }
+        at += len;
+        if len == 1 {
+            break;
+        }
+        let line = &raw[start..start + len];
+        if line.starts_with(b"parent ") {
+            if len != commit.oid.kind().hex_len() + 8 {
+                return Err(Error::fatal("bad parent line in commit"));
+            }
+            continue;
+        }
+        if let Some(name) = line.strip_prefix(b"author ") {
+            pp_user_info_mail(context, out, name, &encoding, options, &mut in_body_headers)?;
+        }
+    }
+    at += skip_blank_lines(&raw[at..]);
+    pp_email_subject_mail(
+        context,
+        &raw,
+        &mut at,
+        out,
+        &encoding,
+        need_8bit_cte,
+        &in_body_headers,
+        options,
+    );
+    let beginning_of_body = out.len();
+    pp_remainder(context, &raw, &mut at, out, 0);
+    while out.last().is_some_and(|&byte| is_space(byte)) {
+        out.pop();
+    }
+    out.push(b'\n');
+    if out.len() <= beginning_of_body {
+        out.push(b'\n');
+    }
+    Ok(())
+}
+
+/// Renders a cover letter: identity headers, subject, then the free-form body.
+pub fn render_cover_letter(
+    context: &PrettyContext<'_>,
+    from_line: &[u8],
+    subject: &[u8],
+    body: &[u8],
+    options: &MailRenderOptions,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let encoding = context.output_encoding.clone();
+    let in_body_headers: Vec<Vec<u8>> = Vec::new();
+    pp_user_info_mail(context, out, from_line, &encoding, options, &mut Vec::new())?;
+    let mut title = Vec::new();
+    format_subject(
+        &mut title,
+        subject,
+        if options.preserve_subject { b"\n" } else { b" " },
+    );
+    write_email_subject(
+        context,
+        &title,
+        &encoding,
+        options.need_8bit_cte,
+        &in_body_headers,
+        options,
+        out,
+    );
+    let mut at = 0usize;
+    pp_remainder(context, body, &mut at, out, 0);
+    out.push(b'\n');
+    Ok(())
+}
+
+/// Upstream `pretty_print_commit` for the formats that are not user formats.
+pub fn pretty_print_commit(
+    context: &PrettyContext<'_>,
+    commit: &PrettyCommit,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if context.format.is_mail() {
+        return render_mail_commit(context, commit, &MailRenderOptions::default(), out);
+    }
+    let encoding = context.output_encoding.clone();
+    let (raw, _) = crate::pretty::logmsg_reencode(&commit.raw, Some(&encoding));
+    let fmt = context.format;
+    let indent = if fmt == CommitFormat::Oneline { 0 } else { 4 };
     let mut at = 0usize;
     pp_header(context, &encoding, commit, &raw, &mut at, out)?;
-    if fmt != CommitFormat::Oneline && !fmt.is_mail() {
+    if fmt != CommitFormat::Oneline {
         out.push(b'\n');
     }
     at += skip_blank_lines(&raw[at..]);
-    let in_body_headers: Vec<Vec<u8>> = Vec::new();
     if fmt == CommitFormat::Oneline {
         at += format_subject(out, &raw[at..], b" ");
         out.push(b'\n');
-    } else if fmt.is_mail() {
-        pp_email_subject(context, &raw, &mut at, out, &encoding, &mut need_8bit_cte, &in_body_headers);
     }
     let beginning_of_body = out.len();
     if fmt != CommitFormat::Oneline {
@@ -749,9 +951,7 @@ pub fn pretty_print_commit(
     if fmt != CommitFormat::Oneline {
         out.push(b'\n');
     }
-    if fmt.is_mail() && out.len() <= beginning_of_body {
-        out.push(b'\n');
-    }
+    let _ = beginning_of_body;
     let _ = find_header_end;
     Ok(())
 }

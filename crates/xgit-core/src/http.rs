@@ -8,5 +8,9 @@ mod cookies;
 mod remote;
 mod trace;
 mod url;
+mod walker;
 
+pub(crate) use client::{Client, Method, Request};
+pub(crate) use remote::dumb_fetch;
 pub use remote::run;
+pub(crate) use url::parse as parse_url;

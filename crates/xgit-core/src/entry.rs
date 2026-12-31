@@ -2,6 +2,7 @@
 //!
 //! Ported from upstream `entry.c`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Write as _};
@@ -9,13 +10,14 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, symlink};
 use std::path::Path;
 
-use crate::attributes::Sources;
-use crate::convert::{CheckoutMetadata, Converter};
+use crate::attributes::{Direction as AttributeDirection, Sources};
+use crate::convert::{CheckoutMetadata, Converter, DelayedCheckout, Smudged};
 use crate::environment::Environment;
 use crate::error::{errno_text, message};
-use crate::index::{Entry, Index, Trust, Worktree};
+use crate::index::{Entry, Index, Stage, Trust, Worktree};
 use crate::object::ObjectKind;
 use crate::odb::{Notices, Odb, ReadError};
+use crate::progress::Progress;
 use crate::repository::Repository;
 use crate::tempfile;
 use crate::tree::Mode;
@@ -32,12 +34,26 @@ pub struct Checkout<'a> {
     pub clone: bool,
     /// Update the stat information of written entries in the index.
     pub refresh_cache: bool,
+    /// The ref and treeish the checkout is for, reported to process filters with each blob.
+    pub(crate) metadata: CheckoutMetadata,
+    delayed: Option<DelayedCheckout>,
+    collided: Vec<Vec<u8>>,
     worktree: Worktree<'a>,
     converter: Converter,
     repository: &'a Repository,
+    environment: Environment,
     odb: &'a Odb,
     notices: Notices,
     recurse_submodules: bool,
+}
+
+/// What [`Checkout::finish_delayed_checkout`] found: whether it failed, and the files it wrote.
+#[derive(Debug, Default)]
+pub(crate) struct DelayedFinished {
+    /// Whether a filter failed or a file was not delivered.
+    pub(crate) errs: bool,
+    /// The delayed files that were written on the second try.
+    pub(crate) written: Vec<Vec<u8>>,
 }
 
 impl<'a> Checkout<'a> {
@@ -54,17 +70,131 @@ impl<'a> Checkout<'a> {
             not_new: false,
             clone: false,
             refresh_cache: false,
+            metadata: CheckoutMetadata::default(),
+            delayed: None,
+            collided: Vec::new(),
             worktree,
             converter,
             repository,
+            environment: environment.clone(),
             odb,
             notices: odb.notices().clone(),
             recurse_submodules,
         })
     }
 
+    /// Lets filters of this checkout delay files. Upstream `enable_delayed_checkout`.
+    pub(crate) fn enable_delayed_checkout(&mut self) {
+        self.delayed.get_or_insert_with(DelayedCheckout::default);
+    }
+
+    /// Whether this path is waiting for its filter to deliver it.
+    pub(crate) fn is_delayed_path(&self, path: &[u8]) -> bool {
+        self.delayed.as_ref().is_some_and(|delayed| delayed.paths().contains(path))
+    }
+
+    /// Asks the filters that delayed files for them and writes what they deliver. Upstream
+    /// `finish_delayed_checkout`. `errs` is true when something was missing or failed.
+    pub(crate) fn finish_delayed_checkout(
+        &mut self,
+        index: &mut Index,
+        show_progress: bool,
+    ) -> Result<DelayedFinished> {
+        let Some(delayed) = self.delayed.as_mut() else { return Ok(DelayedFinished::default()) };
+        delayed.finish_first_round();
+        let mut active: BTreeSet<Vec<u8>> = delayed.filters().clone();
+        let total = delayed.paths().len() as u64;
+        let mut stderr = io::stderr().lock();
+        let mut progress = if show_progress {
+            Some(Progress::start_delayed(&self.environment, b"Filtering content".to_vec(), Some(total))?)
+        } else {
+            None
+        };
+        let mut finished = DelayedFinished::default();
+        let mut processed = 0u64;
+        let mut filtered_bytes = 0u64;
+        while !active.is_empty() {
+            let commands: Vec<Vec<u8>> = active.iter().cloned().collect();
+            for command in commands {
+                match self.converter.available_blobs(&command)? {
+                    None => {
+                        finished.errs = true;
+                        active.remove(&command);
+                    }
+                    Some(paths) if paths.is_empty() => {
+                        active.remove(&command);
+                    }
+                    Some(paths) => {
+                        let mut abandon = false;
+                        for path in paths {
+                            let was_delayed = self.delayed.as_mut().is_some_and(|delayed| delayed.remove(&path));
+                            if !was_delayed {
+                                self.notices.error(message([
+                                    &"external filter '" as _,
+                                    &command as _,
+                                    &"' signaled that '" as _,
+                                    &path as _,
+                                    &"' is now available although it has not been delayed earlier" as _,
+                                ]));
+                                finished.errs = true;
+                                abandon = true;
+                                continue;
+                            }
+                            let entry = index.find(&path, Stage::Merged)?.cloned();
+                            let Some(entry) = entry else {
+                                finished.errs = true;
+                                continue;
+                            };
+                            processed += 1;
+                            if let Some(progress) = &mut progress {
+                                progress.update(&mut stderr, processed);
+                            }
+                            if self.checkout_entry(index, &entry, None)? {
+                                finished.written.push(path);
+                            } else {
+                                finished.errs = true;
+                            }
+                            filtered_bytes += u64::from(entry.stat.size);
+                            if let Some(progress) = &mut progress {
+                                progress.received(filtered_bytes);
+                            }
+                        }
+                        if abandon {
+                            active.remove(&command);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(progress) = progress {
+            progress.stop(&mut stderr);
+        }
+        let remaining: Vec<Vec<u8>> = self
+            .delayed
+            .take()
+            .map(|delayed| delayed.paths().iter().cloned().collect())
+            .unwrap_or_default();
+        if !remaining.is_empty() {
+            finished.errs = true;
+            for path in remaining {
+                self.notices.error(message([
+                    &"'" as _,
+                    &path as _,
+                    &"' was not filtered properly" as _,
+                ]));
+            }
+        }
+        Ok(finished)
+    }
+
     pub fn worktree(&self) -> &Worktree<'_> {
         &self.worktree
+    }
+
+    /// Selects which `.gitattributes` the written files are converted by. Upstream
+    /// `git_attr_set_direction`.
+    pub(crate) fn set_attribute_direction(&mut self, direction: AttributeDirection) {
+        self.converter.set_direction(direction);
     }
 
     /// Writes one entry to the worktree, or to a temporary file when `topath` is given and
@@ -95,6 +225,9 @@ impl<'a> Checkout<'a> {
                     }
                     return Ok(false);
                 }
+                if self.clone {
+                    self.mark_colliding_entries(index, entry, &meta);
+                }
                 if meta.is_dir() {
                     if entry.mode == Mode::GITLINK {
                         return Ok(true);
@@ -124,6 +257,43 @@ impl<'a> Checkout<'a> {
 
         create_directories(&path, self.base_dir.len(), self.force, &self.notices)?;
         self.write_entry(index, entry, &mut path, false)
+    }
+
+    /// Marks `entry` and every entry of `index` whose path collides with it. Upstream
+    /// `mark_colliding_entries`.
+    fn mark_colliding_entries(&mut self, index: &Index, entry: &Entry, meta: &Metadata) {
+        let ignore_case = self.repository.config.flag("core.ignorecase").ok().flatten().unwrap_or(false);
+        // Upstream `trust_ino`: pairs on a case-insensitive filesystem are found by inode.
+        let trust_ino = self.worktree.settings().check_stat;
+        self.collided.push(entry.path.clone());
+        for dup in index.entries() {
+            if self.collided.iter().any(|path| path == &dup.path) {
+                continue;
+            }
+            if dup.assume_valid || dup.skip_worktree {
+                continue;
+            }
+            if trust_ino && self.worktree.stat_matches(dup, meta) || paths_collide(&entry.path, &dup.path, ignore_case) {
+                self.collided.push(dup.path.clone());
+            }
+        }
+    }
+
+    /// Warns about the paths that collided during a clone checkout. Upstream
+    /// `report_collided_checkout`.
+    pub(crate) fn report_collided_checkout(&mut self) {
+        if self.collided.is_empty() {
+            return;
+        }
+        self.collided.sort();
+        self.collided.dedup();
+        let mut text = b"the following paths have collided (e.g. case-sensitive paths\non a case-insensitive filesystem) and only one from the same\ncolliding group is in the working tree:\n".to_vec();
+        for path in &self.collided {
+            text.extend_from_slice(b"\n  '");
+            text.extend_from_slice(path);
+            text.extend_from_slice(b"'");
+        }
+        self.notices.warning(text);
     }
 
     /// Upstream `ie_match_stat` with `CE_MATCH_IGNORE_VALID` and
@@ -159,8 +329,9 @@ impl<'a> Checkout<'a> {
     /// starts empty and receives the new name.
     fn write_entry(&mut self, index: &mut Index, entry: &Entry, path: &mut Vec<u8>, to_tempfile: bool) -> Result<bool> {
         let metadata = CheckoutMetadata {
+            ref_name: self.metadata.ref_name.clone(),
+            treeish: self.metadata.treeish,
             blob: (!entry.oid.is_null()).then_some(entry.oid),
-            ..CheckoutMetadata::default()
         };
         let mut fstat: Option<Metadata> = None;
         let written = match entry.mode {
@@ -185,10 +356,28 @@ impl<'a> Checkout<'a> {
                 }
             }
             Mode::FILE | Mode::EXECUTABLE => {
-                let Some(data) = self.read_blob(entry) else { return Ok(false) };
+                let retry = self.delayed.as_ref().is_some_and(DelayedCheckout::is_retrying);
+                let data = if retry {
+                    Vec::new()
+                } else {
+                    let Some(data) = self.read_blob(entry) else { return Ok(false) };
+                    data
+                };
                 let sources =
                     Sources { repository: Some(self.repository), odb: Some(self.odb), index: Some(index) };
-                let data = self.converter.convert_to_worktree(sources, &entry.path, data, &metadata)?;
+                let converted = {
+                    let converter = &self.converter;
+                    match self.delayed.as_mut() {
+                        Some(delayed) if !to_tempfile => {
+                            converter.convert_to_worktree_or_delay(sources, &entry.path, data, &metadata, delayed)?
+                        }
+                        _ => Smudged::Content(converter.convert_to_worktree(sources, &entry.path, data, &metadata)?),
+                    }
+                };
+                let data = match converted {
+                    Smudged::Content(data) => data,
+                    Smudged::Delayed => return Ok(true),
+                };
                 self.write_file_entry(entry, path, to_tempfile, &data, &mut fstat)?
             }
             Mode::GITLINK => {
@@ -414,4 +603,23 @@ mod tests {
         let absent = b"/nonexistent-for-xgit-check";
         assert!(!has_dirs_only_path(absent, absent.len(), 0));
     }
+}
+
+/// Upstream `paths_collide`: whether two paths name the same or a leading directory of one another.
+fn paths_collide(a: &[u8], b: &[u8], ignore_case: bool) -> bool {
+    let eq = |x: &[u8], y: &[u8]| {
+        if ignore_case {
+            x.eq_ignore_ascii_case(y)
+        } else {
+            x == y
+        }
+    };
+    let sep = |byte: u8| byte == b'/';
+    if a.len() == b.len() {
+        return eq(a, b);
+    }
+    if a.len() < b.len() {
+        return sep(b[a.len()]) && eq(a, &b[..a.len()]);
+    }
+    sep(a[b.len()]) && eq(a, &b[..b.len()])
 }

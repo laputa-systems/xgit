@@ -10,25 +10,29 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use xgit_core::add;
 use xgit_core::advice::{Advice, Topic};
 use xgit_core::cache_tree::{self, Answer, WriteFlags};
 use xgit_core::commit::{
-    self, CleanupMode, SummaryFlags, append_cut_line, body, cleanup_message, cleanup_mode,
-    committer_ident_sufficiently_given, committer_name, commit_subject_length, determine_author_info,
-    first_subject_line, format_subject, ident_cmp, ignored_log_message_bytes, message_is_empty,
-    show_ident_date, template_untouched,
+    self, CleanupMode, SummaryFlags, TemplateContext, append_commit_template, body, cleanup_message,
+    cleanup_mode, committer_name, commit_subject_length, determine_author_info, first_subject_line,
+    config_commit_verbose, format_subject, ignored_log_message_bytes, message_is_empty,
+    set_status_reference, sign_commit, template_untouched,
 };
 use xgit_core::commit_object::{self, Commit};
 use xgit_core::config::{Config, Origin, Scope};
+use xgit_core::convert::Precompose;
 use xgit_core::editor;
 use xgit_core::environment::Environment;
 use xgit_core::error::errno_text;
+use xgit_core::grep::{self, GrepOptions, HeaderField};
 use xgit_core::hooks::{self, Hooks, Place, RunOptions};
 use xgit_core::ident::{self, IdentFlags, IdentSettings};
 use xgit_core::index::{
     AddOptions, Entry, FullIndex, Index, RefreshOptions, Stage, Storage, Worktree, WritePolicy,
 };
 use xgit_core::lockfile::Lock;
+use xgit_core::mailmap::Mailmap;
 use xgit_core::wt_status::{Format, Status, Whence};
 use xgit_core::loose;
 use xgit_core::object::ObjectKind;
@@ -36,11 +40,12 @@ use xgit_core::object_name::{Answer as NameAnswer, Hint, ObjectNames, Options as
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::pathspec::{Global, Magic, Match, ParseFlags, ParseOptions, Pathspec};
+use xgit_core::pretty;
 use xgit_core::refs::{
     LogPolicy, NewValue, OldValue, RefUpdate, Refs, Resolution, SymbolicPolicy, UpdateContext,
 };
 use xgit_core::repository::Repository;
-use xgit_core::revwalk::Walk;
+use xgit_core::revwalk::{Revision, Walk};
 use xgit_core::tempfile;
 use xgit_core::trailer;
 use xgit_core::tree::{self, Mode, Visit};
@@ -48,6 +53,14 @@ use xgit_core::{Error, Result};
 
 use crate::context::Context;
 use crate::options::{self, Event, Opt, Rules, Syntax};
+
+struct FlushNotices(Notices);
+
+impl Drop for FlushNotices {
+    fn drop(&mut self) {
+        let _ = self.0.write_to(&mut io::stderr().lock());
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Id {
@@ -423,11 +436,17 @@ fn lookup_commit(
     }
 }
 
-fn read_commit_message(names: &ObjectNames<'_>, odb: &Odb, name: &[u8]) -> Result<Vec<u8>> {
-    match lookup_commit(names, odb, name)? {
-        Some((_, object)) => Ok(object.data),
-        None => Err(Error::Fatal([b"could not lookup commit '".as_slice(), name, b"'"].concat())),
-    }
+fn read_commit_message(
+    names: &ObjectNames<'_>,
+    odb: &Odb,
+    config: &Config,
+    name: &[u8],
+) -> Result<Vec<u8>> {
+    let Some((_, object)) = lookup_commit(names, odb, name)? else {
+        return Err(Error::Fatal([b"could not lookup commit '".as_slice(), name, b"'"].concat()));
+    };
+    let output_encoding = pretty::commit_output_encoding(config)?;
+    Ok(pretty::logmsg_reencode(&object.data, Some(&output_encoding)).0)
 }
 
 struct Head {
@@ -458,62 +477,47 @@ fn read_error(error: xgit_core::odb::ReadError) -> Error {
 fn find_author_by_nickname(
     repository: &Repository,
     environment: &Environment,
+    config: &Config,
     odb: &Odb,
     refs: &Refs,
+    names: &ObjectNames<'_>,
     directory: &Path,
     name: &[u8],
 ) -> Result<Vec<u8>> {
-    let walk = Walk::new(odb, repository, environment, directory);
-    let refs_list = refs.list(b"refs/")?;
-    let mut heads: Vec<Oid> = refs_list.into_iter().map(|reference| reference.oid).collect();
-    if let Resolution::Found { oid, .. } = refs.resolve(b"HEAD")? {
-        heads.push(oid);
-    }
-    let needle = name;
-    for oid in heads {
-        let mut current = Some(oid);
-        let mut seen = std::collections::HashSet::new();
-        while let Some(commit_oid) = current {
-            if !seen.insert(commit_oid) {
-                break;
-            }
-            let Some((_, object)) = odb.read_peeled(&commit_oid, ObjectKind::Commit).map_err(read_error)? else { break };
-            let commit = Commit::parse(&object.data, repository.format.hash)?;
-            let split = ident::split_ident_line(&commit.author);
-            if let Some(split) = split {
-                let matches = split.name.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
-                    || split.mail.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle));
-                if matches {
-                    let mut out = Vec::new();
-                    out.extend_from_slice(split.name);
-                    out.extend_from_slice(b" <");
-                    out.extend_from_slice(split.mail);
-                    out.push(b'>');
-                    return Ok(out);
-                }
-            }
-            let headers = xgit_core::commit_object::Headers::parse(&commit_oid, &object.data)?;
-            current = headers.parents.first().copied();
+    let mailmap = Mailmap::load(repository, environment, directory, odb, names)?;
+    let _ = odb.notices().write_to(&mut io::stderr().lock());
+    let mut options = GrepOptions::new(environment)?;
+    options.ignore_case = true;
+    grep::append_header_pattern(&mut options, HeaderField::Author, name);
+    grep::compile_patterns(&mut options)?;
+    let output_encoding = pretty::output_encoding(config, None)?;
+    let mut revision = Revision::new(odb, repository, environment, directory, refs, config);
+    revision.add_all_refs(0)?;
+    revision.prepare()?;
+    while let Some(commit) = revision.next_commit()? {
+        let Some(object) = odb.read(&commit.oid)? else { continue };
+        let (message, _) = pretty::logmsg_reencode(&object.data, Some(&output_encoding));
+        let buffer = mailmap.rewrite_headers(&message, &[b"author ", b"committer "]);
+        let mut sink = Vec::new();
+        if !grep::grep_buffer(&mut options, &buffer, &mut sink)? {
+            continue;
         }
+        let parsed = Commit::parse(&message, repository.format.hash)?;
+        let Some(split) = ident::split_ident_line(&parsed.author) else { continue };
+        let (mapped_name, mapped_mail) =
+            mailmap.map(split.name, split.mail).unwrap_or((split.name, split.mail));
+        let mut identity = Vec::new();
+        identity.extend_from_slice(mapped_name);
+        identity.extend_from_slice(b" <");
+        identity.extend_from_slice(mapped_mail);
+        identity.push(b'>');
+        return Ok(identity);
     }
-    let _ = walk;
     Err(Error::Fatal(
         [b"--author '".as_slice(), name, b"' is not 'Name <email>' and matches no existing author"].concat(),
     ))
 }
 
-
-fn config_commit_verbose(config: &Config) -> Result<i64> {
-    let Some(entry) = config.get("commit.verbose") else { return Ok(-1) };
-    let Some(value) = entry.value.as_deref() else { return Ok(1) };
-    if let Some(number) = xgit_core::config::parse_integer(value) {
-        return Ok(number);
-    }
-    if let Some(flag) = xgit_core::config::parse_bool(value) {
-        return Ok(if flag { 1 } else { 0 });
-    }
-    Err(Error::Fatal([b"bad numeric config value '".as_slice(), value, b"' for 'commit.verbose'".as_slice()].concat()))
-}
 
 struct Validated {
     cleanup_mode: CleanupMode,
@@ -752,8 +756,10 @@ fn validate_options(
         force_author = Some(find_author_by_nickname(
             repository,
             environment,
+            config,
             odb,
             refs,
+            &names,
             directory,
             author,
         )?);
@@ -818,14 +824,14 @@ fn validate_options(
     let mut use_message_buffer = None;
     let mut author_message = None;
     if let Some(name) = &use_message {
-        let buffer = read_commit_message(&names, odb, name)?;
+        let buffer = read_commit_message(&names, odb, &repository.config, name)?;
         if !cli.reset_author {
             author_message = Some((name.clone(), buffer.clone()));
         }
         use_message_buffer = Some(buffer);
     }
     if (whence.is_cherry_pick() || whence.is_rebase()) && !cli.reset_author {
-        let buffer = read_commit_message(&names, odb, b"CHERRY_PICK_HEAD")?;
+        let buffer = read_commit_message(&names, odb, &repository.config, b"CHERRY_PICK_HEAD")?;
         author_message = Some((b"CHERRY_PICK_HEAD".to_vec(), buffer));
     }
     if cli.patch {
@@ -1050,61 +1056,6 @@ fn report_path_error(pathspec: &Pathspec, seen: &[Match], status: u8) -> Result<
         write_stderr(&text);
     }
     Err(Error::Status(status))
-}
-
-fn stage_tracked_changes(
-    index: &mut Index,
-    worktree: &Worktree<'_>,
-    pathspec: Option<&Pathspec>,
-) -> Result<()> {
-    let mut seen = pathspec.map(|pathspec| vec![Match::NONE; pathspec.items.len()]);
-    let paths: Vec<Vec<u8>> = {
-        let mut unique = Vec::new();
-        for entry in index.entries() {
-            if unique.last().map(Vec::as_slice) != Some(entry.path.as_slice()) {
-                unique.push(entry.path.clone());
-            }
-        }
-        unique
-    };
-    for path in paths {
-        if let Some(pathspec) = pathspec {
-            let matched = pathspec.match_pathspec(&path, 0, seen.as_deref_mut(), false);
-            if !matched.is_matched() {
-                continue;
-            }
-        }
-        let stages = index.stages(&path)?.to_vec();
-        if stages.is_empty() {
-            continue;
-        }
-        if stages.iter().any(|entry| entry.stage != Stage::Merged) {
-            match worktree.lstat(&path) {
-                Ok(meta) => add_worktree_entry(index, worktree, &path, &meta)?,
-                Err(_) => index.remove(&path)?,
-            }
-            continue;
-        }
-        let entry = &stages[0];
-        if entry.skip_worktree {
-            continue;
-        }
-        match worktree.lstat(&path) {
-            Ok(meta) => {
-                let modified = entry.intent_to_add || worktree.ie_modified(index, entry, &meta)?;
-                if modified {
-                    add_worktree_entry(index, worktree, &path, &meta)?;
-                }
-            }
-            Err(_) => index.remove(&path)?,
-        }
-    }
-    if let (Some(pathspec), Some(seen)) = (pathspec, seen.as_ref())
-        && !pathspec.items.is_empty()
-    {
-        report_path_error(pathspec, seen, 128)?;
-    }
-    Ok(())
 }
 
 fn list_paths(
@@ -1416,8 +1367,18 @@ fn prepare_index(
 
     if cli.all || (cli.include && !pathspec.items.is_empty()) {
         let mut index = index0;
-        let stage_spec = if cli.all { None } else { Some(&pathspec) };
-        stage_tracked_changes(&mut index, context.worktree, stage_spec)?;
+        let stage_spec = if cli.all { Pathspec::default() } else { pathspec.clone() };
+        let seen = add::add_files_to_cache(
+            repository,
+            environment,
+            odb,
+            &mut index,
+            context.worktree,
+            &stage_spec,
+        )?;
+        if !cli.all {
+            report_path_error(&pathspec, &seen, 128)?;
+        }
         refresh_cache_or_die(&mut index, context.worktree, is_status, context.advice)?;
         let _ = update_cache_tree(&mut index, odb, context.writer, true)?;
         let temp = repository.git_dir.join(format!("index-commit-{}", std::process::id()));
@@ -1577,7 +1538,9 @@ fn build_message_source(
             let Some((_, object)) = lookup_commit(names, odb, squash)? else {
                 return Err(Error::Fatal([b"could not lookup commit '".as_slice(), squash, b"'"].concat()));
             };
-            let commit = Commit::parse(&object.data, repository.format.hash)?;
+            let output_encoding = pretty::commit_output_encoding(&repository.config)?;
+            let (converted, _) = pretty::logmsg_reencode(&object.data, Some(&output_encoding));
+            let commit = Commit::parse(&converted, repository.format.hash)?;
             sb.extend_from_slice(b"squash! ");
             sb.extend_from_slice(&format_subject(&commit.message, b" "));
             sb.extend_from_slice(b"\n\n");
@@ -1622,7 +1585,9 @@ fn build_message_source(
         let Some((_, object)) = lookup_commit(names, odb, fixup_commit)? else {
             return Err(Error::Fatal([b"could not lookup commit '".as_slice(), fixup_commit, b"'"].concat()));
         };
-        let commit = Commit::parse(&object.data, repository.format.hash)?;
+        let output_encoding = pretty::commit_output_encoding(&repository.config)?;
+        let (converted, _) = pretty::logmsg_reencode(&object.data, Some(&output_encoding));
+        let commit = Commit::parse(&converted, repository.format.hash)?;
         sb.extend_from_slice(validated.fixup_prefix.as_bytes());
         sb.extend_from_slice(b"! ");
         sb.extend_from_slice(&format_subject(&commit.message, b" "));
@@ -1723,37 +1688,6 @@ fn index_differs_from(
     Ok(leaves.keys().any(|path| !seen.contains_key(path)))
 }
 
-fn set_status_reference(status: &mut Status<'_>, odb: &Odb, amend: bool) -> Result<()> {
-    if amend {
-        status.amend = true;
-        status.reference = b"HEAD^1".to_vec();
-        let parent = match status.refs.resolve(b"HEAD")? {
-            Resolution::Found { oid, .. } => match odb.read_peeled(&oid, ObjectKind::Commit).map_err(read_error)? {
-                Some((_, object)) => Commit::parse(&object.data, status.hash())?.parents.first().copied(),
-                None => None,
-            },
-            _ => None,
-        };
-        status.is_initial = parent.is_none();
-        status.oid_commit = parent;
-    } else {
-        status.amend = false;
-        status.reference = b"HEAD".to_vec();
-        let resolution = status.refs.resolve(b"HEAD")?;
-        match resolution {
-            Resolution::Found { oid, .. } => {
-                status.is_initial = false;
-                status.oid_commit = Some(oid);
-            }
-            _ => {
-                status.is_initial = true;
-                status.oid_commit = None;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_status_into(
     status: &mut Status<'_>,
@@ -1780,93 +1714,6 @@ fn run_status_into(
 }
 
 
-fn insert_cut_line(full: &mut Vec<u8>, plain: &[u8], comment_line: &[u8], committable: bool) {
-    let mut cut = Vec::new();
-    append_cut_line(&mut cut, comment_line);
-    let offset = if full.as_slice() == plain {
-        if committable {
-            full.len()
-        } else {
-            let mut at = 0usize;
-            let mut found = full.len();
-            while at < full.len() {
-                let end = full[at..]
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .map_or(full.len(), |offset| at + offset + 1);
-                if !full[at..].starts_with(comment_line) {
-                    found = at;
-                    break;
-                }
-                at = end;
-            }
-            found
-        }
-    } else {
-        let mut offset = 0usize;
-        let mut a = 0usize;
-        let mut b = 0usize;
-        while a < full.len() && b < plain.len() {
-            let a_end = full[a..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(full.len(), |delta| a + delta + 1);
-            let b_end = plain[b..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(plain.len(), |delta| b + delta + 1);
-            if full[a..a_end] != plain[b..b_end] {
-                break;
-            }
-            offset += a_end - a;
-            a = a_end;
-            b = b_end;
-        }
-        offset
-    };
-    full.splice(offset..offset, cut.iter().copied());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_status_template(
-    status: &mut Status<'_>,
-    odb: &Odb,
-    index: &Index,
-    worktree: &Worktree<'_>,
-    prefix: &[u8],
-    index_file: &Path,
-    amend: bool,
-    verbose: usize,
-    out: &mut Vec<u8>,
-) -> Result<bool> {
-    if status.relative_paths {
-        status.prefix = if prefix.is_empty() { None } else { Some(prefix.to_vec()) };
-    }
-    status.verbose = verbose;
-    status.index_file = index_file.to_path_buf();
-    status.nowarn = true;
-    set_status_reference(status, odb, amend)?;
-    status.collect(index, worktree)?;
-    let committable = status.committable;
-    if verbose == 0 {
-        status.print(out)?;
-        return Ok(committable);
-    }
-    let mut plain = Vec::new();
-    status.verbose = 0;
-    status.print(&mut plain)?;
-    status.verbose = verbose;
-    let mut full = Vec::new();
-    status.print(&mut full)?;
-    status.verbose = verbose;
-    if !status.added_cut_line {
-        insert_cut_line(&mut full, &plain, &status.comment_line, committable);
-        status.added_cut_line = true;
-    }
-    out.extend_from_slice(&full);
-    Ok(committable)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn hook_status(
     repository: &Repository,
@@ -1891,7 +1738,7 @@ fn hook_status(
     };
     let advises = hooks::advises(&repository.config)?;
     let loaded = Hooks::load(place, &repository.config, &hook_env, advises, &notices)?;
-    let run_options = RunOptions { arguments, ..RunOptions::default() };
+    let run_options = RunOptions { arguments, jobs: hooks::FORCE_SERIAL, ..RunOptions::default() };
     let status = loaded.run(OsStr::new(event), &run_options)?;
     let _ = notices.write_to(&mut io::stderr().lock());
     Ok(status)
@@ -2007,110 +1854,22 @@ fn prepare_to_commit(
     let author_date_interesting = validated.author_message.is_some() || validated.force_date.is_some();
     let committable;
     if validated.use_editor && validated.include_status {
-        status.display_comment_prefix = true;
-        status.hints = false;
-        if whence != Whence::Commit {
-            if validated.cleanup_mode == CleanupMode::Scissors && !status.added_cut_line {
-                append_cut_line(&mut editmsg, &status.comment_line);
-                status.added_cut_line = true;
-            }
-            let text: &[u8] = if whence == Whence::Merge {
-                b"\nIt looks like you may be committing a merge.\nIf this is not correct, please run\n\tgit update-ref -d MERGE_HEAD\nand try again.\n"
-            } else {
-                b"\nIt looks like you may be committing a cherry-pick.\nIf this is not correct, please run\n\tgit update-ref -d CHERRY_PICK_HEAD\nand try again.\n"
-            };
-            let normal = status.color_normal();
-            status.status_printf_ln(&mut editmsg, &normal, text);
-        }
-        editmsg.push(b'\n');
-        match validated.cleanup_mode {
-            CleanupMode::All => {
-                let mut text = b"Please enter the commit message for your changes. Lines starting\nwith '"
-                    .to_vec();
-                text.extend_from_slice(&status.comment_line);
-                text.extend_from_slice(b"' will be ignored");
-                if cli.allow_empty_message {
-                    text.extend_from_slice(b".\n");
-                } else {
-                    text.extend_from_slice(b", and an empty message aborts the commit.\n");
-                }
-                let normal = status.color_normal();
-                status.status_printf(&mut editmsg, &normal, &text);
-            }
-            CleanupMode::Scissors => {
-                if whence == Whence::Commit && !status.added_cut_line {
-                    append_cut_line(&mut editmsg, &status.comment_line);
-                    status.added_cut_line = true;
-                }
-            }
-            CleanupMode::Space | CleanupMode::None => {
-                let mut text = b"Please enter the commit message for your changes. Lines starting\nwith '"
-                    .to_vec();
-                text.extend_from_slice(&status.comment_line);
-                text.extend_from_slice(b"' will be kept; you may remove them yourself if you want to.\n");
-                if !cli.allow_empty_message {
-                    text.extend_from_slice(b"An empty message aborts the commit.\n");
-                }
-                let normal = status.color_normal();
-                status.status_printf(&mut editmsg, &normal, &text);
-            }
-        }
-        let author_split =
-            ident::split_ident_line(&author.ident).ok_or_else(|| Error::fatal("unable to parse our own ident"))?;
-        let committer_split = ident::split_ident_line(&committer_ident)
-            .ok_or_else(|| Error::fatal("unable to parse our own ident"))?;
-        let mut ident_shown = false;
-        let normal = status.color_normal();
-        if ident_cmp(&author_split, &committer_split) != std::cmp::Ordering::Equal {
-            if !ident_shown {
-                status.status_printf_ln(&mut editmsg, &normal, b"");
-            }
-            let mut text = Vec::new();
-            ident_shown = true;
-            text.extend_from_slice(b"Author:    ");
-            text.extend_from_slice(author_split.name);
-            text.extend_from_slice(b" <");
-            text.extend_from_slice(author_split.mail);
-            text.push(b'>');
-            status.status_printf_ln(&mut editmsg, &normal, &text);
-        }
-        if author_date_interesting {
-            if !ident_shown {
-                status.status_printf_ln(&mut editmsg, &normal, b"");
-            }
-            let mut text = Vec::new();
-            ident_shown = true;
-            text.extend_from_slice(b"Date:      ");
-            text.extend_from_slice(&show_ident_date(&author_split));
-            status.status_printf_ln(&mut editmsg, &normal, &text);
-        }
-        if !committer_ident_sufficiently_given(environment, &repository.config) {
-            if !ident_shown {
-                status.status_printf_ln(&mut editmsg, &normal, b"");
-            }
-            let mut text = Vec::new();
-            text.extend_from_slice(b"Committer: ");
-            text.extend_from_slice(committer_split.name);
-            text.extend_from_slice(b" <");
-            text.extend_from_slice(committer_split.mail);
-            text.push(b'>');
-            status.status_printf_ln(&mut editmsg, &normal, &text);
-        }
-        let normal = status.color_normal();
-        status.status_printf_ln(&mut editmsg, &normal, b"");
-        status.use_color = Some(xgit_core::color::ColorBool::Never);
-        committable = render_status_template(
-            status,
+        let template_context = TemplateContext {
             odb,
-            &prepared.index,
-            context.worktree,
+            index: &prepared.index,
+            worktree: context.worktree,
             prefix,
-            &prepared.index_file,
-            cli.amend,
-            validated.verbose,
-            &mut editmsg,
-        )?;
-        status.use_color = old_use_color;
+            index_file: &prepared.index_file,
+            amend: cli.amend,
+            verbose: validated.verbose,
+            cleanup_mode: validated.cleanup_mode,
+            allow_empty_message: cli.allow_empty_message,
+            whence,
+            author_ident: &author.ident,
+            committer_ident: &committer_ident,
+            author_date_interesting,
+        };
+        committable = append_commit_template(status, &template_context, &mut editmsg)?;
     } else {
         let parent_name: &[u8] = if cli.amend { b"HEAD^1" } else { b"HEAD" };
         let resolution = names.resolve(parent_name, &NameOptions { hint: Hint::Committish, ..NameOptions::default() });
@@ -2371,19 +2130,20 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         cli.fold(event)?;
     }
     let repository = context.repository()?;
+    let precompose = Precompose::from_config(&repository.config)?;
+    let arguments = precompose.arguments(&parsed.arguments);
     let prefix_os = context.enter_work_tree(&repository)?;
-    let prefix = prefix_os.as_bytes().to_vec();
+    let prefix = precompose.bytes(prefix_os.as_bytes());
     cli.logfile = cli_filename(&prefix, cli.logfile.take());
     cli.template = cli_filename(&prefix, cli.template.take());
     cli.pathspec_from_file = cli_filename(&prefix, cli.pathspec_from_file.take());
     let directory = context.directory()?.to_owned();
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &environment, &directory, &refs)?;
+    let _flush_notices = FlushNotices(odb.notices().clone());
     let writer = loose::Writer::open(&odb, &repository.config, &environment)?;
     let worktree = Worktree::open(&repository, &environment, &odb)?;
     let index_path = Index::path(&repository, &environment, &directory);
-
-    hooks::refuse(&repository, &environment, "reference-transaction")?;
 
     let advice = Advice::load(&environment, &repository.config)?;
     let mut status = Status::new(&repository, &environment, &odb, &refs, &prefix)?;
@@ -2418,14 +2178,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         &directory,
         current_head.as_ref(),
         whence,
-        &parsed.arguments,
+        &arguments,
         &mut status,
     )?;
     validated.cleanup_mode = cleanup_mode(validated.cleanup_arg.as_deref(), validated.use_editor)?;
     validated.auto_comment_line = auto_comment_line;
-    if validated.sign_commit.is_some() {
-        return Err(Error::unsupported("signing a commit with -S/--gpg-sign"));
-    }
 
     let prepare_context = PrepareContext {
         repository: &repository,
@@ -2443,7 +2200,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let (mut prepared, _pathspec) = prepare_index(
         &prepare_context,
         &cli,
-        &parsed.arguments,
+        &arguments,
         current_head.as_ref(),
         whence,
         is_status,
@@ -2620,6 +2377,14 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
         if encoding_is_utf8 && !commit_object::ensure_utf8(&mut data) {
             write_stderr(UTF8_COMMIT_WARNING);
         }
+        if let Some(key) = validated.sign_commit.as_deref() {
+            let notices = Notices::default();
+            let signed = sign_commit(&mut data, key, &repository, &odb, &environment, &notices);
+            let _ = notices.write_to(&mut io::stderr().lock());
+            if !signed? {
+                return Err(Error::fatal("failed to write commit object"));
+            }
+        }
         let new_oid = match writer.write(ObjectKind::Commit, &data, || Error::Status(1)) {
             Ok(oid) => oid,
             Err(Error::Unsupported(what)) => return Err(Error::Unsupported(what)),
@@ -2670,25 +2435,33 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 &real_path,
                 "repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover.",
             )?;
-            if let Ok(mut rerere_index) = Index::read_with_sparsity(
+        }
+        if let Ok(mut rerere_index) = Index::read_with_sparsity(
+            &repository,
+            &environment,
+            &odb,
+            &index_path,
+            FullIndex::NotRequired,
+        ) {
+            let mut err = io::stderr();
+            let _ = xgit_core::rerere::repo_rerere(
                 &repository,
                 &environment,
                 &odb,
-                &real_path,
-                FullIndex::NotRequired,
-            ) {
-                let mut err = io::stderr();
-                let _ = xgit_core::rerere::repo_rerere(
-                    &repository,
-                    &environment,
-                    &odb,
-                    &mut rerere_index,
-                    &directory,
-                    xgit_core::rerere::Flags::default(),
-                    &mut err,
-                );
-            }
+                &mut rerere_index,
+                &directory,
+                xgit_core::rerere::Flags::default(),
+                &mut err,
+            );
         }
+
+        let _ = xgit_core::maintenance::run_auto_maintenance(
+            &repository,
+            &environment,
+            &directory,
+            cli.quiet != 0,
+            false,
+        )?;
 
         let root = repository.work_tree.as_deref().unwrap_or(repository.git_dir.as_path());
         let mut child_env = environment.clone();
@@ -2751,6 +2524,18 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 &mut out,
             )?;
             context.write(&out)?;
+        }
+        {
+            let mut err = io::stderr().lock();
+            xgit_core::autostash::apply_merge_autostash(
+                &repository,
+                &environment,
+                &refs,
+                &odb,
+                &directory,
+                context.out,
+                &mut err,
+            )?;
         }
         Ok(0)
     })();

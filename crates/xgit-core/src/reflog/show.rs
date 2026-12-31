@@ -3,10 +3,12 @@
 use std::collections::BTreeMap;
 
 use crate::commit_object::Commit;
+use crate::config::Config;
 use crate::ctype;
 use crate::date::{self, DateMode};
 use crate::environment::Environment;
 use crate::error::message;
+use crate::grep::GrepOptions;
 use crate::ident;
 use crate::object::ObjectKind;
 use crate::object_name::{Answer, ObjectNames, Options as NameOptions};
@@ -53,6 +55,8 @@ pub struct ShowOptions {
     pub prefix: Vec<u8>,
     /// Show the reflogs of every ref that has one, as `git reflog --all` does.
     pub all_refs: bool,
+    /// Match the reflog message as a header, as `--grep-reflog` does.
+    pub use_reflog_filter: bool,
 }
 
 impl ShowOptions {
@@ -67,6 +71,7 @@ impl ShowOptions {
             now,
             prefix: Vec::new(),
             all_refs: false,
+            use_reflog_filter: false,
         }
     }
 }
@@ -76,6 +81,8 @@ pub struct ShowContext<'a> {
     pub environment: &'a Environment,
     pub refs: &'a Refs,
     pub odb: &'a Odb,
+    pub config: &'a Config,
+    pub mailmap: Option<&'a crate::mailmap::Mailmap>,
 }
 
 fn ambiguous(argument: &[u8]) -> Error {
@@ -226,6 +233,7 @@ pub fn show(
     names: &ObjectNames<'_>,
     options: &ShowOptions,
     argument: Option<&[u8]>,
+    grep: &GrepOptions,
 ) -> Result<Vec<u8>> {
     if options.all_refs {
         let mut out = Vec::new();
@@ -247,13 +255,13 @@ pub fn show(
                 break;
             }
             let options = ShowOptions { max_count: remaining, ..options.clone() };
-            let (text, shown) = show_one(context, names, &options, Some(&name))?;
+            let (text, shown) = show_one(context, names, &options, Some(&name), grep)?;
             out.extend(text);
             shown_total += shown;
         }
         return Ok(out);
     }
-    Ok(show_one(context, names, options, argument)?.0)
+    Ok(show_one(context, names, options, argument, grep)?.0)
 }
 
 fn show_one(
@@ -261,6 +269,7 @@ fn show_one(
     names: &ObjectNames<'_>,
     options: &ShowOptions,
     argument: Option<&[u8]>,
+    grep: &GrepOptions,
 ) -> Result<(Vec<u8>, usize)> {
     resolve_argument(context.refs, names, argument)?;
     let text = argument.unwrap_or(b"HEAD");
@@ -283,12 +292,27 @@ fn show_one(
     };
     let mut out = Vec::new();
     let mut shown = 0usize;
+    let output_encoding = crate::pretty::output_encoding(context.config, None)?;
     for index in (0..=start).rev() {
         let entry = &log.entries[index];
         let Some(commit) = read_commit(context.odb, &entry.new, context.odb.hash()) else { continue };
         if let Some(pathspec) = &pathspec
             && !commit_matches(context.odb, &commit, pathspec)?
         {
+            continue;
+        }
+        if !crate::log_tree::commit_matches(
+            Some(grep),
+            context.odb,
+            context.mailmap,
+            false,
+            None,
+            None,
+            context.environment,
+            &entry.new,
+            options.use_reflog_filter.then_some(entry.message.as_slice()),
+            &output_encoding,
+        )? {
             continue;
         }
         let shown_entry = ShownEntry {

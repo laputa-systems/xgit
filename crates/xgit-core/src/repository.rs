@@ -11,7 +11,7 @@ use crate::environment::Environment;
 use crate::error::{errno_text, message};
 use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
-use crate::{BREAKING_CHANGES, Error, Result, quote};
+use crate::{BREAKING_CHANGES, Error, Result, quote, trace2};
 
 /// The longest `.git` file upstream accepts.
 const MAX_GITFILE_LEN: u64 = 1 << 20;
@@ -58,6 +58,8 @@ pub struct Format {
     pub partial_clone: Option<Vec<u8>>,
     /// `extensions.relativeWorktrees`.
     pub relative_worktrees: bool,
+    /// `extensions.submodulePathConfig`: submodule gitdirs come from configuration.
+    pub submodule_path_config: bool,
 }
 
 /// An opened repository. All paths are absolute.
@@ -148,7 +150,9 @@ impl Repository {
                 let name = setup.git_dir.as_path();
                 let notices = Notices::default();
                 notices.warning(message([&"ignoring git dir '" as _, &name as _, &"': " as _, &reason as _]));
-                let _ = notices.write_to(&mut std::io::stderr().lock());
+                if let Some(mut stderr) = crate::system::stderr_file() {
+                    let _ = notices.write_to(&mut stderr);
+                }
                 Ok(None)
             }
             Verdict::Unsupported { reason, .. } => Err(reason),
@@ -199,6 +203,12 @@ impl Repository {
                 }));
             }
             if is_git_directory(environment, candidate)? {
+                trace2::data(
+                    "setup",
+                    None,
+                    "implicit-bare-repository",
+                    candidate.as_os_str().as_bytes(),
+                );
                 let refusal = match bare_refusal(environment, candidate)? {
                     None => ownership_refusal(environment, None, None, candidate)?,
                     refusal => refusal,
@@ -280,6 +290,19 @@ impl Repository {
         self.work_tree.is_none()
     }
 
+    /// Upstream `startup_info->original_cwd`: the directory the process started in, relative
+    /// to the worktree root, when it started strictly inside the worktree.
+    pub fn original_cwd(&self, environment: &Environment) -> Option<Vec<u8>> {
+        let work_tree = self.work_tree.as_deref()?;
+        let startup = startup_directory(environment)?;
+        let relative = startup.strip_prefix(work_tree).ok()?;
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        let precompose = crate::convert::Precompose::from_config(&self.config).ok()?;
+        Some(precompose.bytes(relative.as_os_str().as_bytes()))
+    }
+
     /// Where relative paths in the environment start: the root of the worktree that `directory`
     /// is in, and `directory` elsewhere, because upstream first goes to that root.
     pub fn start_directory<'a>(&'a self, directory: &'a Path) -> &'a Path {
@@ -296,6 +319,24 @@ impl Repository {
         }
         Some(OsString::from_vec(prefix))
     }
+}
+
+/// The directory the process started in: the shell's `PWD` before any `-C`, resolved, or
+/// the current directory when the environment names none. Upstream records `getcwd` before
+/// parsing global options; commands here only see what the parent left behind.
+pub fn startup_directory(environment: &Environment) -> Option<PathBuf> {
+    if let Some(pwd) = environment.get("PWD") {
+        let path = Path::new(pwd);
+        if path.is_absolute()
+            && let Ok(resolved) = fs::canonicalize(path)
+            && resolved.is_dir()
+        {
+            return Some(resolved);
+        }
+    }
+    let directory = std::env::current_dir().ok()?;
+    let resolved = fs::canonicalize(directory).ok()?;
+    resolved.is_dir().then_some(resolved)
 }
 
 /// The parts of a repository that do not depend on how it stores objects and refs.
@@ -364,7 +405,9 @@ impl Inspection {
         if worktree_config_is_bogus {
             let notices = Notices::default();
             notices.warning("core.bare and core.worktree do not make sense");
-            let _ = notices.write_to(&mut std::io::stderr().lock());
+            if let Some(mut stderr) = crate::system::stderr_file() {
+                let _ = notices.write_to(&mut stderr);
+            }
         }
         let work_tree = if let Some(named) = named {
             if named.is_empty() {
@@ -504,8 +547,6 @@ pub(crate) enum Verdict {
 
 enum Extension {
     Applied,
-    /// Upstream knows it, xgit does not.
-    Missing,
     Unknown,
 }
 
@@ -521,6 +562,7 @@ impl Format {
         precious_objects: false,
         partial_clone: None,
         relative_worktrees: false,
+        submodule_path_config: false,
     };
 
     /// Reads the format and judges every extension.
@@ -529,12 +571,10 @@ impl Format {
         let mut format = Self::UNVERSIONED;
         let mut unknown: Vec<&[u8]> = Vec::new();
         let mut needs_v1: Vec<&[u8]> = Vec::new();
-        let mut missing = None;
         for entry in config.entries() {
             let Some(name) = entry.key.strip_prefix(b"extensions.") else { continue };
             match format.apply_extension(name, entry)? {
                 Extension::Applied => {}
-                Extension::Missing => missing = missing.or(Some(name)),
                 Extension::Unknown => {
                     unknown.push(name);
                     continue;
@@ -582,8 +622,7 @@ impl Format {
             let name = hash.name();
             Error::unsupported(format!("extensions.compatObjectFormat = {name} in a repository that uses {name}"))
         });
-        let missing = missing.map(|name| Error::Unsupported(message([&"repository extension " as _, &name as _])));
-        Ok(match missing.or(same) {
+        Ok(match same {
             Some(reason) => Verdict::Unsupported { reason, worktree_config: format.worktree_config },
             None => Verdict::Supported(format),
         })
@@ -616,14 +655,24 @@ impl Format {
                 let value = entry.string()?;
                 self.object_location = object_storage(value).ok_or_else(|| invalid(value))?;
             }
-            b"submodulepathconfig" => {
-                entry.flag()?;
-                return Ok(Extension::Missing);
-            }
+            b"submodulepathconfig" => self.submodule_path_config = entry.flag()?,
             _ => return Ok(Extension::Unknown),
         }
         Ok(Extension::Applied)
     }
+}
+
+/// The first extension the repository names that no format version knows, which upstream
+/// `upgrade_repository_format` refuses to carry from version 0 into version 1.
+pub(crate) fn unknown_extension(config: &Config) -> Result<Option<Vec<u8>>> {
+    let mut format = Format::UNVERSIONED;
+    for entry in config.entries() {
+        let Some(name) = entry.key.strip_prefix(b"extensions.") else { continue };
+        if matches!(format.apply_extension(name, entry)?, Extension::Unknown) {
+            return Ok(Some(name.to_vec()));
+        }
+    }
+    Ok(None)
 }
 
 /// The error for a setting that upstream refuses while it reads the file.
@@ -675,6 +724,22 @@ pub(crate) fn ref_storage(value: &[u8]) -> Option<(RefFormat, Option<PathBuf>)> 
 pub(crate) fn object_storage(value: &[u8]) -> Option<Option<PathBuf>> {
     let (name, location) = split_uri(value);
     (name == b"files").then(|| location.filter(|location| !location.as_os_str().is_empty()))
+}
+
+/// Upstream `object_storage_format_to_name`: the canonical name of a format URI, without its
+/// payload.
+pub(crate) fn object_storage_format_name(value: &[u8]) -> Option<&'static [u8]> {
+    let (name, _) = split_uri(value);
+    (name == b"files").then_some(b"files".as_slice())
+}
+
+/// Upstream `object_storage_format_by_name`: a bare format name, refusing a URI payload.
+pub(crate) fn object_storage_by_name(value: &[u8]) -> Option<&'static [u8]> {
+    let (name, location) = split_uri(value);
+    if location.is_some() {
+        return None;
+    }
+    object_storage_format_name(name)
 }
 
 /// The ref storage that the environment chooses over the configured one.
@@ -906,7 +971,9 @@ fn ownership_refusal(
             },
         };
     }
-    let _ = notices.write_to(&mut std::io::stderr().lock());
+    if let Some(mut stderr) = crate::system::stderr_file() {
+        let _ = notices.write_to(&mut stderr);
+    }
     if allowed {
         return Ok(None);
     }
@@ -1050,10 +1117,9 @@ mod tests {
         let open = |fixture: &Fixture, notices: &Notices| {
             RepositoryForConfig::discover(&environment, &fixture.path("work"), notices)
         };
-        let extension = "submodulepathconfig = true";
+        let extension = "compatobjectformat = sha1";
         let fixture = Fixture::new("missing", &format!("{v1}{extension}\n[a]\nb = 1\n"));
-        let name = extension.split(' ').next().unwrap();
-        let reason = Error::unsupported(format!("repository extension {name}"));
+        let reason = Error::unsupported("extensions.compatObjectFormat = sha1 in a repository that uses sha1");
         assert_eq!(Repository::discover(&environment, &fixture.path("work")).unwrap_err(), reason);
         let repository = open(&fixture, &Notices::default()).unwrap().unwrap();
         assert_eq!(repository.config(&environment).unwrap().integer("a.b"), Ok(Some(1)));

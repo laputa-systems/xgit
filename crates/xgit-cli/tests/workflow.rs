@@ -74,6 +74,22 @@ impl Repo {
         self.command_in(&self.path, arguments).output().unwrap()
     }
 
+    fn run_in(&self, directory: &Path, arguments: &[&str]) -> Output {
+        self.command_in(directory, arguments).output().unwrap()
+    }
+
+    fn ok_in(&self, directory: &Path, arguments: &[&str]) -> String {
+        let output = self.run_in(directory, arguments);
+        assert!(
+            output.status.success(),
+            "xgit {arguments:?} failed in {}: {}\n{}",
+            directory.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     fn ok(&self, arguments: &[&str]) -> String {
         let output = self.run(arguments);
         assert!(
@@ -256,6 +272,37 @@ fn sparse_checkout_and_archive_run_natively() {
 
     repo.ok(&["sparse-checkout", "disable"]);
     assert!(repo.exists("drop/b.txt"), "disable restores the full checkout");
+}
+
+/// `clone --sparse` sets up a cone sparse-checkout rooted at the top-level files.
+#[test]
+fn clone_sparse_starts_with_only_root_files() {
+    let workspace = Workspace::new("clone-sparse");
+    let source = workspace.init("source");
+    source.ok(&["config", "user.name", "Workflow Tester"]);
+    source.ok(&["config", "user.email", "workflow@example.com"]);
+    source.write("root.txt", "root\n");
+    source.write("drop/b.txt", "beta\n");
+    source.ok(&["update-index", "--add", "root.txt", "drop/b.txt"]);
+    let tree = source.ok(&["write-tree"]).trim().to_owned();
+    let commit = source.ok(&["commit-tree", &tree, "-m", "initial"]).trim().to_owned();
+    source.ok(&["update-ref", "refs/heads/main", &commit]);
+    source.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let destination = workspace.root.join("clone");
+    let output = command_at(
+        &workspace.home,
+        &workspace.root,
+        &workspace.root,
+        &["clone", "--sparse", source.path.to_str().unwrap(), destination.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(destination.join("root.txt").exists());
+    assert!(!destination.join("drop/b.txt").exists(), "clone --sparse leaves out directories");
+    let patterns = fs::read_to_string(destination.join(".git/info/sparse-checkout")).unwrap();
+    assert_eq!(patterns, "/*\n!/*/\n");
 }
 
 /// Fast-import builds history, and ls-remote and fetch-pack read it over a local transport.
@@ -637,6 +684,66 @@ fn packing_and_pack_transfer_run_natively() {
     assert!(mirror_fsck.status.success(), "{}", String::from_utf8_lossy(&mirror_fsck.stderr));
 }
 
+/// repack -Adb writes a single-pack bitmap index whose header names the pack and whose
+/// trailer checksum closes the file.
+#[test]
+fn repack_with_bitmaps_writes_a_single_pack_bitmap() {
+    let workspace = Workspace::new("repack-bitmap");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let commit = repo.ok(&["commit-tree", &tree, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &commit]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.ok(&["repack", "-Adb"]);
+    let pack_dir = repo.path.join(".git/objects/pack");
+    let pack = fs::read_dir(&pack_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .expect("a pack after repack");
+    let bytes = fs::read(pack.with_extension("bitmap")).unwrap();
+    assert_eq!(&bytes[..4], b"BITM");
+    assert_eq!(&bytes[4..6], &[0, 1]);
+    let options = u16::from_be_bytes([bytes[6], bytes[7]]);
+    assert_eq!(options & 1, 1);
+    assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), 1);
+    let pack_bytes = fs::read(&pack).unwrap();
+    assert_eq!(&bytes[12..32], &pack_bytes[pack_bytes.len() - 20..]);
+    assert!(bytes.len() >= 32 + 20);
+
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "b.txt"]);
+    let second_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &second_tree, "-p", &commit, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/other", &second]);
+    let input = format!("{commit}\n");
+    let only = repo.ok_stdin(&["pack-objects", "--revs", "--write-bitmap-index", "only"], input.as_bytes());
+    let only = only.trim();
+    assert!(!repo.exists(&format!("only-{only}.bitmap")));
+}
+
+/// A repository with compatObjectFormat maps a nested tree to the other hash in the same
+/// transaction that wrote its subtrees.
+#[test]
+fn compat_object_format_writes_nested_trees_in_one_transaction() {
+    let workspace = Workspace::new("compat-tree");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "core.repositoryformatversion", "1"]);
+    repo.ok(&["config", "extensions.objectformat", "sha1"]);
+    repo.ok(&["config", "extensions.compatobjectformat", "sha256"]);
+    repo.write("dir/file.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "dir/file.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    assert_eq!(tree.len(), 40);
+    let compat = repo.ok(&["rev-parse", "--output-object-format=sha256", &tree]).trim().to_owned();
+    assert_eq!(compat.len(), 64);
+}
+
 /// switch creates and moves between branches and restore rewrites the index and worktree from a
 /// source tree, all natively on one repository.
 #[test]
@@ -777,6 +884,41 @@ fn clone_fetch_push_lifecycle_runs_natively() {
     let bare_repo = workspace.repo("bare.git");
     assert_eq!(bare_repo.ok(&["rev-parse", "refs/heads/main"]).trim(), second);
     assert_eq!(bare_repo.ok(&["rev-parse", "refs/heads/topic"]).trim(), third);
+}
+
+/// `git push` selects the default remote and refspec, sets upstream with `-u`, reports
+/// porcelain status and deletes a remote branch, all natively over a local transport.
+#[test]
+fn push_defaults_tracking_and_porcelain_run_natively() {
+    let workspace = Workspace::new("push");
+    let bare = command_at(&workspace.home, &workspace.root, &workspace.root, &["init", "--bare", "origin.git"])
+        .output()
+        .unwrap();
+    assert!(bare.status.success(), "bare init failed: {}", String::from_utf8_lossy(&bare.stderr));
+    let origin = workspace.repo("origin.git");
+    let origin_path = origin.path.to_str().unwrap();
+
+    let repo = workspace.init("repo");
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.ok(&["remote", "add", "origin", origin_path]);
+    repo.ok(&["push", "-u", "origin", "main"]);
+    assert_eq!(origin.ok(&["rev-parse", "refs/heads/main"]).trim(), first);
+    assert_eq!(repo.ok(&["config", "branch.main.remote"]).trim(), "origin");
+    assert_eq!(repo.ok(&["config", "branch.main.merge"]).trim(), "refs/heads/main");
+    assert_eq!(repo.ok(&["rev-parse", "refs/remotes/origin/main"]).trim(), first);
+
+    let porcelain = repo.ok(&["push", "--porcelain", "origin", "main"]);
+    assert_eq!(
+        porcelain,
+        format!("To {origin_path}\n=\trefs/heads/main:refs/heads/main\t[up to date]\nDone\n")
+    );
+    repo.ok(&["push", "origin", "--delete", "main"]);
+    assert!(!origin.run(&["show-ref", "--verify", "refs/heads/main"]).status.success());
 }
 
 /// Zip archives preserve Git's headers, attributes and EXTENDED_TIMESTAMP layout through rawzip.
@@ -1036,5 +1178,119 @@ fn parse_local(bytes: &[u8], entry: &CentralEntry) -> LocalEntry {
         crc: le32(bytes, at + 14),
         compressed: le32(bytes, at + 18),
         uncompressed: le32(bytes, at + 22),
+    }
+}
+
+/// A submodule initialized in a linked worktree lives under that worktree's own git directory,
+/// and switching the superproject with --recurse-submodules clears only the linked core.worktree.
+#[test]
+fn linked_worktree_submodule_uses_its_own_git_dir() {
+    let workspace = Workspace::new("linked-submodule");
+    fs::write(workspace.home.join("gitconfig"), "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    fs::create_dir_all(workspace.root.join("origin")).unwrap();
+    let sub = workspace.init("origin/sub");
+    sub.write("file1", "base\n");
+    sub.ok(&["add", "file1"]);
+    sub.ok(&["commit", "-m", "file1"]);
+    let origin_main = workspace.init("origin/main");
+    origin_main.write("first", "first\n");
+    origin_main.ok(&["add", "first"]);
+    origin_main.ok(&["commit", "-m", "first"]);
+    let first = origin_main.head();
+    origin_main.ok(&["submodule", "add", "../sub"]);
+    origin_main.ok(&["commit", "-m", "add sub"]);
+
+    let root = workspace.repo("");
+    root.ok(&["clone", "--recursive", "origin/main", "main"]);
+    let main = workspace.repo("main");
+    let linked_path = workspace.root.join("linked");
+    main.ok(&["worktree", "add", "--detach", linked_path.to_str().unwrap(), "HEAD"]);
+    let linked = workspace.repo("linked");
+    linked.ok(&["submodule", "update", "--init"]);
+
+    let linked_sub_gitdir = main.path.join(".git/worktrees/linked/modules/sub");
+    assert_eq!(
+        fs::read_to_string(linked.path.join("sub/.git")).unwrap(),
+        "gitdir: ../../main/.git/worktrees/linked/modules/sub\n"
+    );
+    assert_eq!(
+        linked.ok_in(&linked.path.join("sub"), &["config", "--get", "core.worktree"]).trim(),
+        "../../../../../../linked/sub"
+    );
+    assert_eq!(
+        main.ok_in(&main.path.join("sub"), &["config", "--get", "core.worktree"]).trim(),
+        "../../../sub"
+    );
+
+    linked.ok(&["checkout", "--recurse-submodules", &first]);
+    let unset = main.run_in(&linked_sub_gitdir, &["config", "--get", "core.worktree"]);
+    assert_eq!(unset.status.code(), Some(1));
+    assert!(unset.stdout.is_empty());
+    assert_eq!(
+        main.ok_in(&main.path.join("sub"), &["config", "--get", "core.worktree"]).trim(),
+        "../../../sub"
+    );
+    assert!(main.ok_in(&linked_sub_gitdir, &["log", "--format=%s"]).contains("file1"));
+}
+
+/// `--end-of-options` stops option parsing for diff-tree, diff-index, diff-files and rev-list,
+/// while `--` still separates paths and dashed ref names remain revisions.
+#[test]
+fn end_of_options_stops_diff_option_parsing() {
+    let workspace = Workspace::new("end-of-options");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "a.txt", "b.txt"]);
+    let tree1 = repo.ok(&["write-tree"]).trim().to_owned();
+    let first = repo.ok(&["commit-tree", &tree1, "-m", "first"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &first]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    repo.write("a.txt", "alpha two\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree2 = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &tree2, "-p", &first, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &second]);
+    repo.ok(&["update-ref", "refs/heads/--source", &second]);
+
+    let tree_diff = repo.ok(&["diff-tree", "HEAD"]);
+    assert!(tree_diff.contains("a.txt"), "{tree_diff}");
+    assert_eq!(repo.ok(&["diff-tree", "--end-of-options", "HEAD"]), tree_diff);
+    assert_eq!(repo.ok(&["diff-tree", "--end-of-options", "HEAD", "--", "a.txt"]), tree_diff);
+    assert_eq!(repo.ok(&["diff-tree", "HEAD", "--end-of-options"]), tree_diff);
+    assert_eq!(repo.ok(&["diff-tree", "--end-of-options", "--source"]), tree_diff);
+
+    repo.write("a.txt", "alpha three\n");
+    let index_diff = repo.ok(&["diff-index", "HEAD"]);
+    assert!(index_diff.contains("a.txt"), "{index_diff}");
+    assert_eq!(repo.ok(&["diff-index", "--end-of-options", "HEAD"]), index_diff);
+    assert_eq!(repo.ok(&["diff-index", "--end-of-options", "HEAD", "--", "a.txt"]), index_diff);
+    assert_eq!(repo.ok(&["diff-index", "HEAD", "--end-of-options"]), index_diff);
+
+    let files_diff = repo.ok(&["diff-files"]);
+    assert!(files_diff.contains("a.txt"), "{files_diff}");
+    assert_eq!(repo.ok(&["diff-files", "--end-of-options"]), files_diff);
+    assert_eq!(repo.ok(&["diff-files", "--end-of-options", "--", "a.txt"]), files_diff);
+
+    let range_diff = repo.ok(&["range-diff", "--end-of-options", "HEAD~1..HEAD", "HEAD~1..HEAD"]);
+    assert!(range_diff.contains("="), "{range_diff}");
+
+    for (arguments, option) in [
+        (["diff-tree", "--end-of-options", "-x"].as_slice(), "-x"),
+        (["diff-index", "--end-of-options", "--cached", "HEAD"].as_slice(), "--cached"),
+        (["diff-index", "--end-of-options", "-x"].as_slice(), "-x"),
+        (["diff-files", "--end-of-options", "-x"].as_slice(), "-x"),
+        (["rev-list", "--end-of-options", "-x"].as_slice(), "-x"),
+    ] {
+        let failed = repo.run(arguments);
+        assert_eq!(failed.status.code(), Some(128), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&failed.stderr),
+            format!("fatal: option '{option}' must come before non-option arguments\n"),
+            "{arguments:?}"
+        );
     }
 }
