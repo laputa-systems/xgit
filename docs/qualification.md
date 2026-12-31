@@ -98,6 +98,33 @@ excluded were dropped from `base.macos-aarch64.tsv`, `alt.macos-aarch64.tsv`,
 the native `x5584-http-retry-after-zero` row that the other baselines have; re-recording that
 baseline on linux-aarch64 adds it.
 
+## Residual pure-conformance dispositions
+
+Every non-passing case of the admitted matrix is listed by ID in
+[`conformance/dispositions.tsv`](../conformance/dispositions.tsv) with its script, case numbers,
+cells, disposition and reason. The table is the G6 acceptance checklist for the residual gaps
+after the 2026-12-31 candidate fixes (see [roadmap](roadmap.md) for the candidate commits and the
+per-check status). Dispositions:
+
+- `out-of-scope:owner-openpgp-or-verify-commit`: the owner excluded OpenPGP signing and
+  verification on 2026-12-30, and `verify-commit` has no in-scope caller (owner decision
+  2026-12-24). Covers t3435, t3514, t4202, t6050, t7510, t7528, t9305, t9306 and the signature
+  atoms of t1461/t6300. SSH signature machinery used by merge/rebase stays required and passes.
+- `out-of-scope:owner-excluded-command`: the case exercises an excluded command (http-fetch for
+  dumb HTTP; replay and bugreport have no in-scope caller). Covers t0211 14, t5620 23 and
+  t1800 41-42.
+- `out-of-scope:explicit-unsupported`: xgit refuses SOCKS and HTTPS proxies explicitly
+  ([dependencies](dependencies.md)); t5564 6 requires a SOCKS proxy.
+- `leave-alone:recorded-residual`: known xgit gaps listed under `# leave alone:` in the
+  `conformance/debt/` header (t0410 34, t5510 41 and 236, t7810 265), carried as debt with
+  reproduction in the ledger.
+- `admitted-gap:*`: admitted xgit behavior gaps not owner-excluded, tracked as debt: t1092 22 and
+  t6131 4 on Linux cells, t1800 58 on the Git 3.0 preview cells.
+- Known timeouts: the `t9210-scalar` orphaned `fsmonitor--daemon` that held the test-lib pipe was
+  fixed at `e3760eab` (close-on-exec for descriptors above stderr around the daemon spawn); the
+  script now completes 22/22 required cases in macOS `alt` and linux-aarch64 `base` without a
+  timeout. `scalar diagnose` (case 23) remains waived in `excluded-cases.tsv`.
+
 ## Excluded commands
 
 The owner excluded some commands (`excluded` in `conformance/commands.tsv`), and required upstream
