@@ -1734,7 +1734,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
                 i += 1;
                 continue;
             }
-            if !cli.end_of_options && arg == b"--" {
+            if !cli.seen_dashdash && arg == b"--" {
                 cli.seen_dashdash = true;
                 cli.end_of_options = true;
                 i += 1;

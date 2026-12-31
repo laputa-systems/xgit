@@ -1278,6 +1278,14 @@ fn end_of_options_stops_diff_option_parsing() {
     let range_diff = repo.ok(&["range-diff", "--end-of-options", "HEAD~1..HEAD", "HEAD~1..HEAD"]);
     assert!(range_diff.contains("="), "{range_diff}");
 
+    let log_path = repo.ok(&["log", "--format=%s", "HEAD", "--", "a.txt"]);
+    assert!(log_path.contains("second") && log_path.contains("first"), "{log_path}");
+    assert_eq!(repo.ok(&["log", "--format=%s", "--end-of-options", "HEAD", "--", "a.txt"]), log_path);
+    assert_eq!(repo.ok(&["log", "--format=%s", "HEAD", "--end-of-options", "--", "a.txt"]), log_path);
+    let show_path = repo.ok(&["show", "--format=%s", "HEAD", "--", "a.txt"]);
+    assert!(show_path.contains("alpha two"), "{show_path}");
+    assert_eq!(repo.ok(&["show", "--format=%s", "--end-of-options", "HEAD", "--", "a.txt"]), show_path);
+
     for (arguments, option) in [
         (["diff-tree", "--end-of-options", "-x"].as_slice(), "-x"),
         (["diff-index", "--end-of-options", "--cached", "HEAD"].as_slice(), "--cached"),

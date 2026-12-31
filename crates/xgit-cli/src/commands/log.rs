@@ -1740,7 +1740,7 @@ fn run_inner(
                 i += 1;
                 continue;
             }
-            if !cli.end_of_options && arg == b"--" {
+            if !cli.seen_dashdash && arg == b"--" {
                 cli.seen_dashdash = true;
                 cli.end_of_options = true;
                 i += 1;
