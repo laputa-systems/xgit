@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::diff::patch::side_bytes;
+use crate::diff::patch::{side_bytes, side_size};
 use crate::diff::{
     FilePair, FileSpec, Options, DEFAULT_RENAME_SCORE, MAX_SCORE,
 };
@@ -380,8 +380,8 @@ fn estimate_similarity(
     }
     let Ok(data1) = side_bytes(options, odb, one) else { return Ok(0) };
     let Ok(data2) = side_bytes(options, odb, two) else { return Ok(0) };
-    let len1 = data1.len() as u64;
-    let len2 = data2.len() as u64;
+    let len1 = side_size(options, odb, one)?;
+    let len2 = side_size(options, odb, two)?;
     let max_size = len1.max(len2);
     let base_size = len1.min(len2);
     let delta_size = max_size - base_size;

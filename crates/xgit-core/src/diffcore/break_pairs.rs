@@ -1,6 +1,6 @@
 //! Break complete rewrites into delete/create pairs, ported from upstream `diffcore-break.c`.
 
-use crate::diff::patch::side_bytes;
+use crate::diff::patch::{side_bytes, side_size};
 use crate::diff::{
     FilePair, FileSpec, Options, DEFAULT_BREAK_SCORE, DEFAULT_MERGE_SCORE, MAX_SCORE,
     MINIMUM_BREAK_SIZE,
@@ -46,7 +46,9 @@ fn should_break(
     }
     let Ok(data1) = side_bytes(options, odb, one) else { return (false, 0) };
     let Ok(data2) = side_bytes(options, odb, two) else { return (false, 0) };
-    let max_size = data1.len().max(data2.len()) as u64;
+    let Ok(src_size) = side_size(options, odb, one) else { return (false, 0) };
+    let Ok(dst_size) = side_size(options, odb, two) else { return (false, 0) };
+    let max_size = src_size.max(dst_size);
     if max_size < MINIMUM_BREAK_SIZE as u64 {
         return (false, 0);
     }
@@ -54,8 +56,6 @@ fn should_break(
         return (false, 0);
     }
     let (mut src_copied, mut literal_added) = count_changes(&data1, &data2);
-    let src_size = data1.len() as u64;
-    let dst_size = data2.len() as u64;
     if src_size < src_copied {
         src_copied = src_size;
     }

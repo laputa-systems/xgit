@@ -5,7 +5,7 @@ use crate::Result;
 use crate::xdiff;
 
 use super::format::pprint_rename;
-use super::patch::{driver_algorithm_flags, side_bytes_for};
+use super::patch::{driver_algorithm_flags, side_bytes_for, side_size};
 use super::DiffEnv;
 use crate::odb::Odb;
 use super::{
@@ -127,8 +127,8 @@ pub fn compute_diffstat(
         if binary {
             file.is_binary = true;
             if may_differ {
-                file.added = data2.len() as u64;
-                file.deleted = data1.len() as u64;
+                file.added = side_size(options, odb, two)?;
+                file.deleted = side_size(options, odb, one)?;
             }
         } else if pair.status == STATUS_MODIFIED && pair.score != 0 {
             file.deleted = count_lines(&data1);
@@ -743,17 +743,15 @@ pub fn show_dirstat(
             let data1 = side_bytes_for(options, odb, &pair.one, pair.one_dirty_submodule)?;
             let data2 = side_bytes_for(options, odb, &pair.two, pair.two_dirty_submodule)?;
             let (copied, added) = crate::diffcore::count_changes(&data1, &data2);
-            let mut value = (data1.len() as u64).saturating_sub(copied) + added;
+            let mut value = side_size(options, odb, &pair.one)?.saturating_sub(copied) + added;
             if value == 0 {
                 value = 1;
             }
             damage = value;
         } else if pair.one.is_valid() {
-            let data = side_bytes_for(options, odb, &pair.one, pair.one_dirty_submodule)?;
-            damage = data.len() as u64;
+            damage = side_size(options, odb, &pair.one)?;
         } else if pair.two.is_valid() {
-            let data = side_bytes_for(options, odb, &pair.two, pair.two_dirty_submodule)?;
-            damage = data.len() as u64;
+            damage = side_size(options, odb, &pair.two)?;
         } else {
             continue;
         }

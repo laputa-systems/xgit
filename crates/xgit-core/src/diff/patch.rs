@@ -64,19 +64,17 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
         return Ok(text);
     }
     // Upstream `diff_filespec_is_binary` marks blobs above `core.bigFileThreshold` binary
-    // without reading them, while diffstat still reports their size.
+    // without reading them. A compact stand-in keeps binary detection true without
+    // allocating the declared size; `side_size` reports the blob's real size.
     if options.output_format & DIFF_FORMAT_PATCH == 0
         && !spec.oid.is_null()
         && let Some(info) = odb.info(&spec.oid)?
         && info.kind == ObjectKind::Blob
         && info.size > big_file_threshold(options)?
     {
-        let size = usize::try_from(info.size).map_err(|_| Error::fatal(format!("blob {} is too large", spec.oid)))?;
-        let mut data = vec![0u8; size];
         let raw = spec.oid.as_raw();
-        let at = data.len().min(1);
-        let end = (at + raw.len()).min(data.len());
-        data[at..end].copy_from_slice(&raw[..end - at]);
+        let mut data = vec![0u8; 1 + raw.len()];
+        data[1..].copy_from_slice(raw);
         return Ok(data);
     }
     if !spec.oid.is_null()
@@ -125,6 +123,21 @@ pub fn side_bytes(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<Vec<u
         }
     }
     Err(Error::fatal(format!("unable to read blob object {}", spec.oid)))
+}
+
+/// The byte size of a side, including blobs too large to materialise. Upstream uses the
+/// object size for those without loading content (binary diffstat and dirstat).
+pub fn side_size(options: &Options, odb: &Odb, spec: &FileSpec) -> Result<u64> {
+    if spec.mode & S_IFMT != GITLINK
+        && options.output_format & DIFF_FORMAT_PATCH == 0
+        && !spec.oid.is_null()
+        && let Some(info) = odb.info(&spec.oid)?
+        && info.kind == ObjectKind::Blob
+        && info.size > big_file_threshold(options)?
+    {
+        return Ok(info.size);
+    }
+    Ok(side_bytes(options, odb, spec)?.len() as u64)
 }
 
 pub(crate) fn side_bytes_for(
