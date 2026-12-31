@@ -1,7 +1,7 @@
 //! Command aliases as `git help -a`, `--aliases-for-completion` and `alias_lookup` read them.
 //! Ported from upstream `alias.c`.
 
-use crate::config::{Config, Entry};
+use crate::config::{Config, Entry, Origin};
 use crate::error::message;
 use crate::{Error, Result};
 
@@ -27,12 +27,27 @@ fn alias_key(entry: &Entry) -> Option<(Vec<u8>, bool)> {
     }
 }
 
+fn bad_config_line(origin: &Origin) -> Vec<u8> {
+    match origin {
+        Origin::File { path, line } => {
+            message([&format!("bad config line {line} in file ") as _, &&**path as _])
+        }
+        Origin::Stdin { line } => format!("bad config line {line} in standard input").into_bytes(),
+        Origin::Blob { name, line } => {
+            message([&format!("bad config line {line} in blob ") as _, &&**name as _])
+        }
+        Origin::CommandLine => b"bad config line 1 in command line".to_vec(),
+    }
+}
+
 fn value(entry: &Entry) -> Result<Vec<u8>> {
     match entry.value.as_ref() {
         Some(value) => Ok(value.clone()),
         None => {
-            let text = message([&"missing value for '" as _, &entry.key as _, &"'" as _]);
-            Err(Error::failed(text))
+            let mut text = message([&"missing value for '" as _, &entry.key as _, &"'" as _]);
+            text.extend_from_slice(b"\nfatal: ");
+            text.extend_from_slice(&bad_config_line(&entry.origin));
+            Err(Error::Failed { message: text, status: 128 })
         }
     }
 }
