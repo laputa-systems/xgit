@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
-use std::os::unix::ffi::OsStrExt as _;
 
 use crate::config::Config;
 use crate::environment::Environment;
@@ -75,66 +74,20 @@ pub(super) fn error_text(error: &Error) -> Vec<u8> {
     }
 }
 
-fn head_symref(path: &Path) -> Option<Vec<u8>> {
-    let text = std::fs::read(path).ok()?;
-    let text = text.strip_suffix(b"\n").unwrap_or(&text);
-    let target = text.strip_prefix(b"ref: ")?;
-    let target = target.strip_suffix(b"\n").unwrap_or(target);
-    Some(target.to_vec())
-}
-
-fn strip_dot_git(path: PathBuf) -> PathBuf {
-    let bytes = path.as_os_str().as_bytes();
-    match bytes.strip_suffix(b"/.git") {
-        Some(base) => PathBuf::from(std::ffi::OsString::from_vec(base.to_vec())),
-        None => path,
-    }
-}
-
-fn real_or_given(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-pub(super) fn worktrees(repository: &Repository, config: &Config) -> Result<Vec<Worktree>> {
-    let main_git_dir = real_or_given(&repository.common_dir);
-    let main_path = strip_dot_git(main_git_dir.clone());
-    let named_dot_git = repository.common_dir.file_name() == Some(std::ffi::OsStr::new(".git"));
-    let main_bare = match config.flag("core.bare")? {
-        Some(bare) => bare,
-        None => !named_dot_git && repository.is_bare(),
-    };
-    let mut found = vec![Worktree {
-        path: main_path,
-        git_dir: main_git_dir,
-        head_ref: head_symref(&repository.common_dir.join("HEAD")),
-        is_bare: main_bare,
-    }];
-    let linked = repository.common_dir.join("worktrees");
-    if let Ok(entries) = std::fs::read_dir(&linked) {
-        for entry in entries.flatten() {
-            let directory = entry.path();
-            let gitdir_file = directory.join("gitdir");
-            let Ok(text) = std::fs::read(&gitdir_file) else { continue };
-            let mut line = text.as_slice();
-            while line.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
-                line = &line[..line.len() - 1];
+pub(super) fn worktrees(repository: &Repository, refs: &Refs) -> Result<Vec<Worktree>> {
+    let entries = crate::worktree::get_worktrees(repository, refs)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let git_dir = entry.git_dir(repository);
+            Worktree {
+                path: PathBuf::from(std::ffi::OsString::from_vec(entry.path)),
+                git_dir,
+                head_ref: entry.head_ref,
+                is_bare: entry.is_bare,
             }
-            let raw = PathBuf::from(std::ffi::OsString::from_vec(line.to_vec()));
-            let path = if raw.is_absolute() {
-                raw
-            } else {
-                real_or_given(&directory.join(raw))
-            };
-            let path = strip_dot_git(path);
-            found.push(Worktree {
-                path,
-                git_dir: directory.clone(),
-                head_ref: head_symref(&directory.join("HEAD")),
-                is_bare: false,
-            });
-        }
-    }
-    Ok(found)
+        })
+        .collect())
 }
 
 pub(super) fn head_name(refs: &Refs) -> Result<Option<Vec<u8>>> {

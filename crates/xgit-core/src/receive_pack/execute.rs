@@ -339,7 +339,7 @@ pub(super) fn execute_commands(
             }
         }
     }
-    let worktrees = updates::worktrees(repository, config)?;
+    let worktrees = updates::worktrees(repository, refs)?;
     let state = State {
         repository,
         environment,
