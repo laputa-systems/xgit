@@ -20,7 +20,7 @@ use xgit_core::odb::{Notices, Odb};
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::pathspec::{self, Global, Magic, ParseFlags, ParseOptions, Pathspec};
 use xgit_core::refs::Refs;
-use xgit_core::repository::{Format, RefFormat, Repository, SetupPaths};
+use xgit_core::repository::{DEFAULT_HASH, Format, RefFormat, Repository, SetupPaths};
 use xgit_core::tree::Mode;
 use xgit_core::{Error, Result};
 use std::io::Write as _;
@@ -989,7 +989,7 @@ fn detached_repository(environment: &Environment, directory: &Path) -> Result<Re
         worktree_config_is_bogus: false,
         format: Format {
             version: 0,
-            hash: HashKind::Sha1,
+            hash: DEFAULT_HASH,
             compat: None,
             refs: RefFormat::Files,
             ref_location: None,

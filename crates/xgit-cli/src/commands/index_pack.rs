@@ -15,6 +15,7 @@ use xgit_core::number::{Radix, strtoul};
 use xgit_core::oid::HashKind;
 use xgit_core::pack;
 use xgit_core::packidx::{IndexOptions, Version};
+use xgit_core::repository::DEFAULT_HASH;
 use xgit_core::{Error, Result};
 
 use crate::context::Context;
@@ -32,7 +33,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let settings = Settings::from_config(&config)?;
     check_threads(&config)?;
 
-    let hash = repository.as_ref().map_or(HashKind::Sha1, |repository| repository.format.hash);
+    let hash = repository.as_ref().map_or(DEFAULT_HASH, |repository| repository.format.hash);
     let mut request = Request::new(hash, &config, arguments)?;
     if context.environment.flag("GIT_TEST_NO_WRITE_REV_INDEX", false)? {
         request.reverse_index = false;

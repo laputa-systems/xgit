@@ -13,6 +13,10 @@ use crate::odb::Notices;
 use crate::oid::{HashKind, Oid};
 use crate::{BREAKING_CHANGES, Error, Result, quote, trace2};
 
+/// The hash function a repository uses when nothing chooses another, and that commands use
+/// outside a repository. Upstream `GIT_HASH_DEFAULT`.
+pub const DEFAULT_HASH: HashKind = if BREAKING_CHANGES { HashKind::Sha256 } else { HashKind::Sha1 };
+
 /// The longest `.git` file upstream accepts.
 const MAX_GITFILE_LEN: u64 = 1 << 20;
 

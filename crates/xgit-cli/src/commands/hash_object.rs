@@ -15,7 +15,7 @@ use xgit_core::object::{self, ObjectKind};
 use xgit_core::oid::{HashKind, Oid};
 use xgit_core::odb::{Notices, Odb};
 use xgit_core::refs::Refs;
-use xgit_core::repository::Repository;
+use xgit_core::repository::{DEFAULT_HASH, Repository};
 use xgit_core::{Error, Result, loose, quote};
 
 use crate::context::Context;
@@ -98,7 +98,7 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let repository = if write { Some(context.repository()?) } else { context.repository_if_any()? };
     let (hash, config) = match &repository {
         Some(repo) => (repo.format.hash, repo.config.clone()),
-        None => (HashKind::Sha1, Config::load(&context.environment, None)?),
+        None => (DEFAULT_HASH, Config::load(&context.environment, None)?),
     };
     let mut prefix: Option<OsString> = None;
     if let Some(repo) = &repository
