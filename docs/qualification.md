@@ -76,17 +76,19 @@ Every abnormal line of a pure run is classified before it enters a score:
   under `--verbose-log`, so the script's shell waits after its TAP output is complete until the
   timeout; killing the daemons whose working directory is under the script's trash directory ends it.
 
-The matrix at pin `773a033` (2026-12-30) is the current measurement (scores in [roadmap](roadmap.md)):
-nine cells, 98.25-98.55%, no `DIED` lines and no regressions. Its abnormal lines are one `next` SHAPE
-(`t1512-rev-parse-disambiguation`, baseline plan-count mismatch), one macOS `alt` `TIMEOUT`
-(`t9210-scalar` 22/23, the orphan daemon above; `scalar diagnose` case 23 is excused in `base` and
-required there), and one environmental `t5584-http-429-retry` SHAPE in macOS `base` (httpd port 5584
-collision with a concurrent run, recovered on conform's retry pass).
+The matrix at candidate `8e765f29` (2026-12-31) is the current measurement (scores in [roadmap](roadmap.md)):
+nine cells, 99.46-99.72%, no `DIED`, `SHAPE` or `REGRESSION` lines, and only the known macOS `alt`
+and linux-aarch64 `base` `TIMEOUT` (`t9210-scalar` 22/23, the orphan daemon above; `scalar diagnose`
+case 23 is waived there and was already outside the passing set). Every cell gained cases and no
+passing case was lost. The candidate's pure sweep first exposed two `pack-objects` regressions,
+`t1050-large` 24 (clone's `index-pack` under `GIT_ALLOC_LIMIT`) and `t5316-pack-delta-depth` 3
+(`--depth=5` wrote a chain of 6), fixed at `2c522bc0` and `8e765f29`.
 
-The 2026-12-31 candidate `45cc214a` still awaits the final scope-adjusted nine-cell pure sweep;
-the matrix above is the last recorded sweep until it runs. Consumer, CoW (APFS, XFS reflink=1 and
-ext4 fallback), binary hardening and release archive results at the candidate are in
-[roadmap](roadmap.md), [g6-consumers](g6-consumers.md) and [packaging](packaging.md).
+Consumer, CoW (APFS, XFS reflink=1 and ext4 fallback), binary hardening and release archive results
+at the candidate are in [roadmap](roadmap.md), [g6-consumers](g6-consumers.md) and
+[packaging](packaging.md). The preceding 2026-12-30 sweep at pin `773a033` recorded 98.25-98.55%
+with one `next` SHAPE (`t1512-rev-parse-disambiguation`, baseline plan-count mismatch) and one
+environmental `t5584-http-429-retry` SHAPE in macOS `base`.
 
 Each platform uses its own oracle-measured denominator. The macOS baselines were refreshed with gnupg installed. On 2026-12-30 the owner excluded OpenPGP signing and verification from qualification. The debt ledger retains the 29 affected cases across t4202, t6050, t9305 and t9306 so the measured totals remain comparable. SSH signature checks remain required.
 

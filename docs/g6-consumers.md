@@ -36,10 +36,10 @@ sh scripts/consumers.sh "$PWD/target/prefix" \
 | usr ci-campaign (`tools/ci-campaign/tests/test.sh`) | PASS | exit 0, `collect`/`surface` suites ok |
 | usr sync ownership (`tools/sync/run-xsh.sh test_xsh_ownership`) | PASS | 16 cases passed, exit 0 |
 | usr sync fleet (`tools/sync/run-xsh.sh test_xsh_fleet`) | PASS | 22 cases passed, exit 0 |
-| usr swarm untrusted (`tools/swarm/tests/test.sh untrusted`) | PASS | exit 0 at candidate `45cc214a`; findings 2 and the 3 GiB allocation limit fixed |
+| usr swarm untrusted (`tools/swarm/tests/test.sh untrusted`) | PASS | exit 0 at candidate `8e765f29`; findings 2 and the 3 GiB allocation limit fixed |
 | usr subagent-bridge node tests (at pinned TS layout) | PARTIAL | 128 checks passed before tool timeout; no failure seen; `integration.test.ts` needs uninstalled optional deps |
 | Niceforge bootstrap (`pnpm install`, `tsc -b apps/forge`) | PASS | exit 0 |
-| Niceforge forge Git/hosting tests (11 files, 169 tests) | PASS | 169/169 at candidate `45cc214a` on a quiet host; 168/169 on the loaded full replay (one 10 s `ReadTimeout` in the huge-tree test) |
+| Niceforge forge Git/hosting tests (11 files, 169 tests) | PASS | 169/169 at candidate `8e765f29` on a quiet host; 168/169 on the loaded full replay (one 10 s `ReadTimeout` in the huge-tree test) |
 | Niceforge read suite without `diff-tree --end-of-options` (disposable diagnostic) | PASS | 41/41 `read.test.ts` pass |
 | Laputa host tools (`sh ci/xsh-release fetch`) | PASS | xsh release installed in `.out/host/aarch64` |
 | Laputa PM developer recipes (`tests/pm/developer_recipes.xsh`) | PASS | 9 passed; includes git recipe install/refusal |
@@ -48,7 +48,7 @@ sh scripts/consumers.sh "$PWD/target/prefix" \
 | Laputa xgit-adapted git proof (`scripts/laputa-git-proof-xgit.xsh`) | PASS | exec-path relocation, init, commit, clone, HEAD equality; prints `git version 2.98.0 (xgit 0.1.0)` |
 | Laputa local sshd fixture (clone, push, clone, host key refusal) | PASS | unknown and changed host keys refused; push stderr carries `error: unknown option 'auto'` (finding 3) |
 
-## Resolution at candidate 45cc214a
+## Resolution at candidate 8e765f29
 
 - Finding 1 (`diff-tree --end-of-options`): fixed in main (`9ae45e81`, `97607beb`); Niceforge
   `forge-git` is 169/169.
