@@ -18,5 +18,8 @@ breaking-changes = ["xgit-core/breaking-changes"]
 signal-hook.workspace = true
 xgit-core.workspace = true
 
+[dev-dependencies]
+laputa-ptytest = "0.5"
+
 [lints]
 workspace = true
