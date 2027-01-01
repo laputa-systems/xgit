@@ -41,12 +41,21 @@ sh scripts/consumers.sh "$PWD/target/prefix" \
 | Niceforge bootstrap (`pnpm install`, `tsc -b apps/forge`) | PASS | exit 0 |
 | Niceforge forge Git/hosting tests (11 files, 169 tests) | PASS | 169/169 at candidate `8e765f29` on a quiet host; 168/169 on the loaded full replay (one 10 s `ReadTimeout` in the huge-tree test) |
 | Niceforge read suite without `diff-tree --end-of-options` (disposable diagnostic) | PASS | 41/41 `read.test.ts` pass |
+| Niceforge hosted forge suite (`make forge-test-hosted`, 13 files, 121 tests) | FAIL | 116/121 with xgit 0.1.0 at candidate `8e765f29` as the pinned `git` tool; `pulls` 4 fail (finding 6 plus 3 cascading timeouts from its held hook), `qualification` 1 fails (finding 7); the other 11 files pass 63/63 |
 | Laputa host tools (`sh ci/xsh-release fetch`) | PASS | xsh release installed in `.out/host/aarch64` |
 | Laputa PM developer recipes (`tests/pm/developer_recipes.xsh`) | PASS | 9 passed; includes git recipe install/refusal |
 | Laputa asterinas host inputs (`tests/system/asterinas_host_inputs.xsh`) | PASS | 9 passed; includes real gitlink checkout with xgit |
 | Laputa git package proof (`packages/git/proof.xsh`) | SKIP/FAIL | strict proof cannot run its readelf ELF check on macOS; on Linux it pins `git version 2.56.0` (finding 5) |
 | Laputa xgit-adapted git proof (`scripts/laputa-git-proof-xgit.xsh`) | PASS | exec-path relocation, init, commit, clone, HEAD equality; prints `git version 2.98.0 (xgit 0.1.0)` |
 | Laputa local sshd fixture (clone, push, clone, host key refusal) | PASS | unknown and changed host keys refused; push stderr carries `error: unknown option 'auto'` (finding 3) |
+
+Niceforge hosted tests run with `sh scripts/niceforge-hosted-xgit.sh` in a disposable Niceforge copy
+at `24127d6e`. `scripts/niceforge-hosted-pins.py` stages the candidate xgit 0.1.0 release archives
+as the pinned `git` tool (staged entries, checksums, executable format and `--version` smoke are
+pinned in `native/git-host-pins.json`, keeping pin verification strict), copies or downloads the
+pinned ssh/oxish archives, and the script builds `apps/forge`, the web workbench and
+`apps/controller` as `make forge-test-hosted` does before running
+`vitest.forge-hosted.config.ts`. Logs are under `.work/tmp/niceforge-hosted/logs/`.
 
 ## Resolution at candidate 8e765f29
 
@@ -151,14 +160,58 @@ exec-path relocation, init, commit, clone and HEAD equality. Route: consumer pac
 pin/proof update when xgit replaces git-build, consistent with the Product bullet's
 "truthful identity, no native Git dependency" replacement for C-specific checks.
 
+### 6. Local push rewrite gives the receive-pack child an absolute argv[0] (xgit conformance gap)
+
+Niceforge's `ownPushesInFlight` (`apps/forge/src/hosting/push-activity.ts`) recognizes its
+in-flight push by the process line containing `" git -c niceforge.push=core receive-pack "`.
+The line starts with the PID; upstream Git runs the local receive-pack command with argv[0]
+`git`, so the space-prefixed command matches. xgit's `send_pack::receive_program`
+(`crates/xgit-core/src/send_pack.rs`) rewrites a local `git`/`git-receive-pack` command to
+`exec <absolute xgit path> ...`, so the child appears as `<prefix>/git -c niceforge.push=core
+receive-pack <dir>` and the matcher finds no own push. `tests/forge/hosted/pulls.hosted.ts`
+`waits for the receive-pack of its own push after that push has died` fails at
+`expect(ownPushesInFlight(installation.root, "broken")).not.toEqual([])` (line 599); its held
+`pre-receive` hook stays installed and later tests that push to that repository block until
+their command timeouts.
+
+```sh
+# with a pre-receive hook that sleeps 5 seconds
+/PATH/TO/xgit/bin/git -C src push -q --no-verify \
+  --receive-pack='git -c niceforge.push=core receive-pack' dst.git HEAD:main &
+ps -o command= -p $!
+# xgit:      /PATH/TO/xgit/bin/git -c niceforge.push=core receive-pack dst.git
+# git-build: git -c niceforge.push=core receive-pack dst.git
+```
+
+Route: conformance / transport (the rewritten local receive-pack child's argv[0] and process
+command line should remain the upstream shell command).
+
+### 7. A large push refused by `receive.maxinputsize` deadlocks (xgit bug)
+
+When the receiver rejects a pack over `receive.maxinputsize` while `pack-objects` is still
+producing it, the xgit client hangs instead of reporting `remote: fatal: pack exceeds maximum
+allowed size` and exiting. `send_pack::send_pack_data` (`crates/xgit-core/src/send_pack/wire.rs`)
+stops copying when writing to the receive-pack pipe fails, keeps the `pack-objects` stdout reader
+in `child_out` alive, and calls `running.finish()` before checking the write error: `pack-objects`
+blocks on a full pipe nobody reads while the client waits for it. Niceforge sets
+`receive.maxinputsize=256 MiB` on every hosted repository; its `refuses a push above the per-push
+limit and records nothing` test (270 MB random blob) times out at 120 s with empty stderr instead
+of the size refusal.
+
+```sh
+# src has one commit with an 8 MiB random file; dst.git is bare
+git --git-dir=dst.git config receive.maxinputsize 1048576
+git -C src push dst.git main
+# xgit: hangs with receive-pack and pack-objects still running; stderr empty
+# a tiny push with the same limit exits 1 with
+# remote: fatal: pack exceeds maximum allowed size
+```
+
+Route: conformance / transport (client must propagate the write error, close the pipe and reap
+`pack-objects`).
+
 ## Leftovers
 
-- Niceforge hosted tests (`make forge-test-hosted`, including `hosted/recovery.hosted.ts`)
-  were not run: they install the pinned Git, SSH and OxiSH archives and verify pins in
-  `native/git-host-pins.json`; selecting xgit there needs an xgit archive matching the
-  pin manifest or a disposable selection patch in `hosting/tools.ts` and the hosted
-  harness. Non-hosted `forge-test` files above cover hosting reads, pushes, spools and
-  repository creation.
 - usr `test_xsh_doctor` run directly through `run-xsh.sh` reports fixture drift
   (`gdrive`/`omp` launchers and host tool-lock state vs recorded `.darwin.json`), not
   xgit behavior. `usr/bridge-node` excludes `integration.test.ts` (needs optional
