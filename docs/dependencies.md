@@ -173,7 +173,7 @@ Mach-O with unapproved imports; a missing inspection tool exits 2).
   `FLAGS_1 NOW PIE`; `.comment` has `rustc version 1.102.0-nightly (5b7b37aef
   2026-11-08)`; eight weak undefined static-libc symbols and no prohibited symbols or
   strings.
-- **Gate closure status (2026-12-31, candidate `8e765f29`).** The aarch64 static-PIE link
+- **Gate closure status (2027-01-01, candidate `a907ed79`).** The aarch64 static-PIE link
   is reproducible through the in-tree `tools/linux/musl-pie-linker.sh`, and the release
   binaries for macOS arm64, x86_64-unknown-linux-musl and aarch64-unknown-linux-musl pass
   `scripts/verify-binary.sh`. Buildlib release packaging is in this tree

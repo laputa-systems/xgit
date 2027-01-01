@@ -64,6 +64,14 @@ Full consumer replay against the extracted `a907ed79` darwin archive as the run 
 quiet rerun), 1 SKIP; the archive workflow replay (`scripts/archive-workflows.sh`) is 53/53
 against the `a907ed79` darwin archive and `verify-archive.sh` passes for it.
 
+On linux-x86_64 the extracted `a907ed79` x86_64 archive was replayed two ways: in the
+`xgit-linux-amd64` image, the usr pre-push hook test passes 10/10 (rc 0, 15 xgit trace lines,
+0 `git.c:`) and `scripts/archive-workflows.sh` passes 53/53; on the threadripper host,
+`scripts/consumers.sh` with that prefix gives **14 PASS, 1 FAIL, 1 SKIP**. The failure is the
+known finding 5: `laputa/git-proof-strict` pins `git version 2.56.0` on Linux; the skip is
+`laputa/ssh-fixture`, which needs sshd. All usr, Niceforge, Laputa host-tools, PM recipes and
+host-inputs workflows pass.
+
 ## Resolution at candidate a907ed79
 
 - Finding 6 (local receive-pack argv[0]): fixed in main (`f491efa4`). A local `--receive-pack`

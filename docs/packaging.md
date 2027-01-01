@@ -66,30 +66,34 @@ All release binaries are built `--locked` from the pinned toolchain in `rust-too
 Measured on 2026-12-31 at candidate `a907ed79`, with the release builds above, `bin/git` sha256:
 aarch64-apple-darwin `dea8a4b666c266ea80ebc7ea992c9d87294ffa78c4d3295bd6c06a44ef638df3`
 (24,145,216 bytes), x86_64-unknown-linux-musl
-`d2f92641c638b42032367ea415bdae2e57c05ec21dfb4aeb2470942f89582515` (29,511,496 bytes),
+`7239a901a5457630802c623537c929f5de2616b72d19b4ed7ccef2828741b39d` (29,478,288 bytes),
 aarch64-unknown-linux-musl `f5759eacfff5a4572871a47fe0b3f0b3736a89c8f69a994da814773a05501d9b`
-(26,727,632 bytes). The manifests' `source_revision` is `a907ed79b1ebc5b5af1bb606f003bf5c8219f9b3`.
+(26,727,632 bytes). The manifests' `source_revision` is `a907ed79b1ebc5b5af1bb606f003bf5c8219f9b3`
+and `build_dirty` is false: all three were packaged from a clean worktree at that revision.
 
 | target | archive bytes | archive sha256 | `verify-archive.sh` |
 | --- | ---: | --- | --- |
 | aarch64-apple-darwin | 6,659,640 | `c9f8c8b35dc0ac9aeeb41dc04c0cc22e8a4542643562c5ae76f070afa881773c` | pass (natively) |
-| x86_64-unknown-linux-musl | 7,981,540 | `747d29b859c06852e86823d944e58084521b7162f6d4ff7b2fb3d54b54a25e5e` | SHA256SUMS, manifest and archive members pass; binary `verify-binary.sh` pass (not executed: no amd64 emulation) |
+| x86_64-unknown-linux-musl | 7,968,448 | `feef8e18df1cbc3236c5afce577851cee96608178712efe23151976cdaa15749` | pass (in `xgit-linux-amd64:latest` on threadripper) |
 | aarch64-unknown-linux-musl | 7,144,996 | `72fe776946b0255a4f1eba13371f65da30ff0dac093b03be59808b5e5ddef8e5` | pass (in `yt-builder:aarch64-unknown-linux-musl`) |
 
-The preceding `f491efa4` set had the same shape (aarch64-apple-darwin `54aa5356…`, x86_64-linux
-`c2e79c37…`, aarch64-linux `863890ac…`), and the `8e765f29` set before it was built on
-threadripper and verified for all three targets with the same scripts.
-
-Threadripper was held for other work after the `8e765f29` set, so the candidate's Linux binaries
-were rebuilt in `yt-builder:aarch64-unknown-linux-musl` on sentry: the aarch64 one natively with
+The three triples were built as follows. aarch64-apple-darwin natively on this host; x86_64
+natively on threadripper in the rebuilt `xgit-linux-amd64:latest` image (`scripts/linux.sh`
+builds it from `tools/linux`), with the source tree mounted at `/src`, `CARGO_TARGET_DIR` on
+the image volume, `CARGO_BUILD_RUSTC_WRAPPER=`: `cargo build --release --locked -p xgit-cli
+--target x86_64-unknown-linux-musl`; aarch64-unknown-linux-musl in
+`yt-builder:aarch64-unknown-linux-musl` on sentry while threadripper was held, with
 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=tools/linux/musl-pie-linker.sh` and
-`--config "target.aarch64-unknown-linux-musl.rustflags=[]"`, the x86_64 one by cross-compilation
-with a wrapper that runs `/opt/llvm-musl/bin/clang --target=x86_64-unknown-linux-musl
---no-default-config -fuse-ld=lld "$@"`. The x86_64 archive is not executed on sentry (no
-amd64 emulation); its binary passes `scripts/verify-binary.sh` (static PIE, RELRO, NX stack, no
-interpreter or `DT_NEEDED`, no prohibited symbols) and the archive's `SHA256SUMS` and manifest
-match the tree. The `8e765f29` set at the previous measurement was built on threadripper and
-verified with the same scripts for all three targets.
+`--config "target.aarch64-unknown-linux-musl.rustflags=[]"`. The x86_64 archive was executed on
+threadripper: `verify-archive.sh` passes, the usr pre-push replay (10/10) and the archive
+workflow replay (`scripts/archive-workflows.sh`, 53/53) pass against the extracted prefix, and
+`scripts/consumers.sh` on the host gives 14 PASS, 1 expected FAIL (`laputa/git-proof-strict`
+pins `git version 2.56.0`, finding 5) and 1 SKIP (`laputa/ssh-fixture` needs sshd).
+
+Repackaging the same prefix trees from the clean worktree reproduced the darwin and aarch64
+archive sha256 exactly; the x86_64 archive changed from the earlier sentry cross-build
+(`747d29b8…`, 7,981,540 bytes) to the native threadripper build above, and only the manifests
+changed otherwise (their `build_dirty` went from true to false).
 
 The archive bytes are deterministic: repackaging the same prefix tree produced the same sha256
 for every target. `scripts/verify-binary.sh` passes for each `bin/git`: Mach-O arm64 PIE with
