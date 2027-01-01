@@ -464,6 +464,74 @@ fn spawn_upload_pack(environment: &Environment, program: &[u8], path: &[u8], ver
     start_child(&clean, vec![OsString::from_vec(command)], true, "transport/file")
 }
 
+/// Starts a local receive-pack command. Upstream runs the `--receive-pack` program through the
+/// shell as written, so the child's command line begins with `git ...` or `git-receive-pack ...`.
+/// xgit executes its own binary with that argv[0] so another Git is never started.
+fn spawn_receive_pack(
+    environment: &Environment,
+    program: &[u8],
+    path: &[u8],
+    version: ProtocolVersion,
+) -> Result<Tunnel> {
+    let words = quote::split_cmdline(program)
+        .map_err(|error| Error::failed(format!("invalid receive-pack program: {error}")))?;
+    let Some(first) = words.first() else {
+        return Err(Error::failed("empty receive-pack program"));
+    };
+    let name = first.rsplit(|&byte| byte == b'/').next().unwrap_or(first);
+    if name != b"git" && name != b"git-receive-pack" {
+        return spawn_upload_pack(environment, program, path, version);
+    }
+    let exe = crate::run_command::git_executable()
+        .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
+    let clean = service_environment(environment, version);
+    let mut arguments: Vec<OsString> = vec![exe.into_os_string()];
+    for word in &words[1..] {
+        arguments.push(OsString::from_vec(word.clone()));
+    }
+    arguments.push(OsString::from_vec(path.to_vec()));
+    let mut child = ChildProcess::new(&clean, arguments);
+    child.arg0 = Some(OsString::from_vec(name.to_vec()));
+    child.stdin = Stream::Pipe;
+    child.stdout = Stream::Pipe;
+    child.stderr = Stream::Inherit;
+    child.class = Some("transport/file");
+    let notices = Notices::default();
+    match child.start(&notices) {
+        Ok(running) => Ok(Tunnel::from_child(running)),
+        Err(_) => {
+            let _ = notices.write_to(&mut io::stderr().lock());
+            Err(Error::fatal("unable to fork"))
+        }
+    }
+}
+
+/// Connects for a push. Local destinations start the receive-pack program with upstream's
+/// command line; every other scheme behaves like [`connect`].
+pub(crate) fn connect_receive_pack(
+    environment: &Environment,
+    config: &Config,
+    url: &[u8],
+    program: &[u8],
+    version: ProtocolVersion,
+) -> Result<Connection> {
+    let parsed = parse_connect_url(url)?;
+    if parsed.scheme != UrlScheme::Git && looks_like_option(&parsed.path) {
+        return Err(Error::fatal(message([
+            &"strange pathname '" as _,
+            &parsed.path as _,
+            &"' blocked" as _,
+        ])));
+    }
+    match parsed.scheme {
+        UrlScheme::Local | UrlScheme::File => {
+            check_transport_allowed(environment, config, "file")?;
+            Ok(Connection::Tunnel(spawn_receive_pack(environment, program, &parsed.path, version)?))
+        }
+        _ => connect(environment, config, url, program, version, 0),
+    }
+}
+
 /// Starts the command of an `ext::` URL, as upstream `builtin/remote-ext.c` runs the program
 /// a remote names for itself, with pipes on its standard input and output.
 pub(crate) fn spawn_ext(environment: &Environment, arguments: Vec<Vec<u8>>) -> Result<Tunnel> {

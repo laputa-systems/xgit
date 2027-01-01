@@ -1158,13 +1158,17 @@ pub fn exchange_refs(
         }
         SendStream::Tunnel(crate::transport::spawn_ext(environment, command, b"git-receive-pack")?)
     } else {
-        let program = receive_program(&args.receivepack, destination)?;
         let protocol_version = match connect::client_protocol_version(environment, config)? {
             ProtocolVersion::V2 => ProtocolVersion::V0,
             version => version,
         };
-        let connection =
-            connect::connect(environment, config, destination, &program, protocol_version, 0)?;
+        let connection = connect::connect_receive_pack(
+            environment,
+            config,
+            destination,
+            &args.receivepack,
+            protocol_version,
+        )?;
         match connection {
             Connection::Tunnel(tunnel) => SendStream::Tunnel(tunnel),
             Connection::Local(_) => {
@@ -1728,40 +1732,6 @@ fn get_commons_through_negotiation(
         commons.push(oid);
     }
     Ok(commons)
-}
-
-fn is_url_local(destination: &[u8]) -> bool {
-    match connect::parse_connect_url(destination) {
-        Ok(parsed) => matches!(
-            parsed.scheme,
-            crate::url::UrlScheme::Local | crate::url::UrlScheme::File
-        ),
-        Err(_) => false,
-    }
-}
-
-fn receive_program(program: &[u8], destination: &[u8]) -> Result<Vec<u8>> {
-    if !is_url_local(destination) {
-        return Ok(program.to_vec());
-    }
-    let trimmed = program.iter().position(|byte| !byte.is_ascii_whitespace()).unwrap_or(program.len());
-    let rest = &program[trimmed..];
-    let end = rest.iter().position(|byte| byte.is_ascii_whitespace()).unwrap_or(rest.len());
-    let word = &rest[..end];
-    let base = word.rsplit(|&byte| byte == b'/').next().unwrap_or(word);
-    if base == b"git-receive-pack" || base == b"git" {
-        let exe = crate::run_command::git_executable()
-            .map_err(|error| Error::fatal(format!("cannot locate xgit: {error}")))?;
-        let mut command = b"exec ".to_vec();
-        crate::quote::shell_if_needed(exe.as_os_str().as_encoded_bytes(), &mut command);
-        if base == b"git-receive-pack" {
-            command.extend_from_slice(b" receive-pack");
-        }
-        let mut out = command;
-        out.extend_from_slice(&rest[end..]);
-        return Ok(out);
-    }
-    Ok(program.to_vec())
 }
 
 fn remote_has_url(remote: &Remote, destination: &[u8]) -> bool {

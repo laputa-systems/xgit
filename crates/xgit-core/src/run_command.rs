@@ -108,6 +108,10 @@ impl From<Stream> for Stdio {
 pub struct ChildProcess<'a> {
     /// The program and its arguments. A name without a slash is looked up in `PATH`.
     pub arguments: Vec<OsString>,
+    /// What `argv[0]` the child sees, when it is not the program path. Upstream runs the local
+    /// receive-pack command through the shell as written, so its command line starts with `git`
+    /// or `git-receive-pack`, while xgit executes its own binary.
+    pub arg0: Option<OsString>,
     /// Whether the program is a shell command, to which the shell appends the arguments. The shell
     /// is left out if the command is a single plain word.
     pub shell: bool,
@@ -139,6 +143,7 @@ impl<'a> ChildProcess<'a> {
     pub fn new(environment: &'a Environment, arguments: Vec<OsString>) -> Self {
         Self {
             arguments,
+            arg0: None,
             shell: false,
             environment: Cow::Borrowed(environment),
             base: None,
@@ -279,6 +284,10 @@ impl<'a> ChildProcess<'a> {
     fn spawn_words(&self, words: &[OsString]) -> io::Result<Child> {
         let (program, arguments) = words.split_first().ok_or(io::ErrorKind::InvalidInput)?;
         let mut command = self.environment.command(program);
+        if let Some(arg0) = &self.arg0 {
+            use std::os::unix::process::CommandExt as _;
+            command.arg0(arg0);
+        }
         command.args(arguments).stdin(self.stdin).stdout(self.stdout).stderr(self.stderr);
         if let Some(file) = &self.stdin_file {
             command.stdin(file.try_clone()?);

@@ -120,21 +120,35 @@ fn send_pack_data(
             }
         });
         let mut buffer = vec![0u8; 65536];
+        let mut failure = None;
         if let Some(stdout) = &mut child_out {
             loop {
                 match stdout.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => out
-                        .write_all(&buffer[..count])
-                        .map_err(|error| io_failure("write failure", &error))?,
+                    Ok(count) => {
+                        if let Err(error) = out.write_all(&buffer[..count]) {
+                            // The receiver closed the pipe, usually after refusing the pack.
+                            // Close pack-objects' output so it gets SIGPIPE and exits, then
+                            // report the write error once it has been reaped.
+                            failure = Some(io_failure("write failure", &error));
+                            break;
+                        }
+                    }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(io_failure("read error", &error)),
+                    Err(error) => {
+                        failure = Some(io_failure("read error", &error));
+                        break;
+                    }
                 }
             }
         }
+        drop(child_out.take());
         let joined = writer.map_err(|error| Error::fatal(format!("pack-objects thread: {error}")));
         joined?.join().map_err(|_| Error::fatal("pack-objects writer failed"))?;
-        Ok(())
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     });
     let status = running.finish();
     write_result?;
@@ -1005,7 +1019,7 @@ pub fn exchange<S: WireStream>(
             Error::fatal(format!("write failure: {}", crate::error::errno_text(&error)))
         })?;
         if need_pack_data && cmds_sent > 0 {
-            send_pack_data(
+            let sent = send_pack_data(
                 tunnel,
                 environment,
                 directory,
@@ -1018,7 +1032,23 @@ pub fn exchange<S: WireStream>(
                 disable_bitmaps,
                 args,
                 err,
-            )?;
+            );
+            if sent.is_err() {
+                // Upstream's pack generator returns -1 when writing the pack fails, then
+                // still reads the status report so the remote's refusal and ref statuses
+                // are printed before the push fails.
+                if status_report != 0 {
+                    let _ = receive_status(
+                        tunnel,
+                        repository.format.hash,
+                        remote_refs,
+                        use_sideband,
+                        &display,
+                        err,
+                    );
+                }
+                return Ok(-1);
+            }
         }
         tunnel.half_close();
         if status_report != 0 && cmds_sent > 0 {
