@@ -51,21 +51,45 @@ All release binaries are built `--locked` from the pinned toolchain in `rust-too
   `-static -no-pie` and `crt1.o`/`crtbegin.o`/`crtend.o` to `-static-pie` and
   `rcrt1.o`/`crtbeginS.o`/`crtendS.o`, and runs clang with
   `--target=aarch64-unknown-linux-musl --no-default-config -fuse-ld=lld`.
+- **Linux targets on sentry** (when threadripper is unavailable): `yt-builder:aarch64-unknown-linux-musl`
+  in the sentry `ctrs` context with `/src` read-only, `CARGO_HOME=/out/cargo`,
+  `CARGO_TARGET_DIR=/out/target`, `CARGO_BUILD_RUSTC_WRAPPER=`. aarch64 uses the same
+  `musl-pie-linker.sh` and `--config "target.aarch64-unknown-linux-musl.rustflags=[]"`; x86_64
+  is cross-compiled with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER` pointing at a wrapper
+  that runs `/opt/llvm-musl/bin/clang --target=x86_64-unknown-linux-musl --no-default-config
+  -fuse-ld=lld "$@"` (the toolchain's x86_64-unknown-linux-musl std and self-contained musl
+  crt/libc are installed). The cross-built x86_64 binary is checked by `verify-binary.sh` but
+  not executed on sentry.
 
 ## Results
 
-Measured on 2026-12-31 at candidate `8e765f29`, with the release builds above, `bin/git` sha256:
-aarch64-apple-darwin `61333aff1f5ef197d7d31c2e36b8350957763a4881d8265b9eb7d8812d91c43a`
-(24,129,056 bytes), x86_64-unknown-linux-musl
-`e2302e25d9fbb619ab3492ce7cc8ac75f8dbe60aeaa978927b9e677e8702114e` (29,405,952 bytes),
-aarch64-unknown-linux-musl `8037f90bd67473ff60186e33670055b0d81c4fee33c06deb3d54a7f2cae7a565`
-(26,679,576 bytes). The manifests' `source_revision` is `8e765f29723bb0aa6a2ad9ddd23e3d903ddab8ae`.
+Measured on 2026-12-31 at candidate `a907ed79`, with the release builds above, `bin/git` sha256:
+aarch64-apple-darwin `dea8a4b666c266ea80ebc7ea992c9d87294ffa78c4d3295bd6c06a44ef638df3`
+(24,145,216 bytes), x86_64-unknown-linux-musl
+`d2f92641c638b42032367ea415bdae2e57c05ec21dfb4aeb2470942f89582515` (29,511,496 bytes),
+aarch64-unknown-linux-musl `f5759eacfff5a4572871a47fe0b3f0b3736a89c8f69a994da814773a05501d9b`
+(26,727,632 bytes). The manifests' `source_revision` is `a907ed79b1ebc5b5af1bb606f003bf5c8219f9b3`.
 
 | target | archive bytes | archive sha256 | `verify-archive.sh` |
 | --- | ---: | --- | --- |
-| aarch64-apple-darwin | 6,662,612 | `4698cd61138c410e6fd98b99ee33d1d078a8adb1ebf443cf2f01b8c836517fed` | pass (natively) |
-| x86_64-unknown-linux-musl | 7,957,708 | `6960b72681dda85523f8ac55c09d323b8c426fcff6ce50b5b669a4ad5488593a` | pass (in `xgit-linux-amd64:latest`) |
-| aarch64-unknown-linux-musl | 7,132,648 | `554843e3f4244fd07fec499691ecafe34a63018cf0339dd5c62a69d17ab9a64f` | pass (in `yt-builder:aarch64-unknown-linux-musl`) |
+| aarch64-apple-darwin | 6,659,640 | `c9f8c8b35dc0ac9aeeb41dc04c0cc22e8a4542643562c5ae76f070afa881773c` | pass (natively) |
+| x86_64-unknown-linux-musl | 7,981,540 | `747d29b859c06852e86823d944e58084521b7162f6d4ff7b2fb3d54b54a25e5e` | SHA256SUMS, manifest and archive members pass; binary `verify-binary.sh` pass (not executed: no amd64 emulation) |
+| aarch64-unknown-linux-musl | 7,144,996 | `72fe776946b0255a4f1eba13371f65da30ff0dac093b03be59808b5e5ddef8e5` | pass (in `yt-builder:aarch64-unknown-linux-musl`) |
+
+The preceding `f491efa4` set had the same shape (aarch64-apple-darwin `54aa5356…`, x86_64-linux
+`c2e79c37…`, aarch64-linux `863890ac…`), and the `8e765f29` set before it was built on
+threadripper and verified for all three targets with the same scripts.
+
+Threadripper was held for other work after the `8e765f29` set, so the candidate's Linux binaries
+were rebuilt in `yt-builder:aarch64-unknown-linux-musl` on sentry: the aarch64 one natively with
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=tools/linux/musl-pie-linker.sh` and
+`--config "target.aarch64-unknown-linux-musl.rustflags=[]"`, the x86_64 one by cross-compilation
+with a wrapper that runs `/opt/llvm-musl/bin/clang --target=x86_64-unknown-linux-musl
+--no-default-config -fuse-ld=lld "$@"`. The x86_64 archive is not executed on sentry (no
+amd64 emulation); its binary passes `scripts/verify-binary.sh` (static PIE, RELRO, NX stack, no
+interpreter or `DT_NEEDED`, no prohibited symbols) and the archive's `SHA256SUMS` and manifest
+match the tree. The `8e765f29` set at the previous measurement was built on threadripper and
+verified with the same scripts for all three targets.
 
 The archive bytes are deterministic: repackaging the same prefix tree produced the same sha256
 for every target. `scripts/verify-binary.sh` passes for each `bin/git`: Mach-O arm64 PIE with
