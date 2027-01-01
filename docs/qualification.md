@@ -76,13 +76,15 @@ Every abnormal line of a pure run is classified before it enters a score:
   under `--verbose-log`, so the script's shell waits after its TAP output is complete until the
   timeout; killing the daemons whose working directory is under the script's trash directory ends it.
 
-The matrix at candidate `8e765f29` (2026-12-31) is the current measurement (scores in [roadmap](roadmap.md)):
-nine cells, 99.46-99.72%, no `DIED`, `SHAPE` or `REGRESSION` lines, and only the known macOS `alt`
-and linux-aarch64 `base` `TIMEOUT` (`t9210-scalar` 22/23, the orphan daemon above; `scalar diagnose`
-case 23 is waived there and was already outside the passing set). Every cell gained cases and no
-passing case was lost. The candidate's pure sweep first exposed two `pack-objects` regressions,
-`t1050-large` 24 (clone's `index-pack` under `GIT_ALLOC_LIMIT`) and `t5316-pack-delta-depth` 3
-(`--depth=5` wrote a chain of 6), fixed at `2c522bc0` and `8e765f29`.
+The matrix at candidate `f491efa4` (2026-12-31) is the current measurement for
+`macos-aarch64` and `linux-aarch64` (scores in [roadmap](roadmap.md)); the `linux-x86_64` cells
+still show the `8e765f29` sweep because threadripper, where the amd64 oracle lives, was held
+after it. Nine cells, 99.46-99.73%, no `DIED`, `SHAPE` or `REGRESSION` lines, and only the known
+macOS `alt` and linux-aarch64 `base` `TIMEOUT` (`t9210-scalar` 22/23, the orphan daemon above;
+`scalar diagnose` case 23 is waived there and was already outside the passing set). Every cell
+gained cases and no passing case was lost. The candidate's pure sweep first exposed two
+`pack-objects` regressions, `t1050-large` 24 (clone's `index-pack` under `GIT_ALLOC_LIMIT`) and
+`t5316-pack-delta-depth` 3 (`--depth=5` wrote a chain of 6), fixed at `2c522bc0` and `8e765f29`.
 
 Consumer, CoW (APFS, XFS reflink=1 and ext4 fallback), binary hardening and release archive results
 at the candidate are in [roadmap](roadmap.md), [g6-consumers](g6-consumers.md) and

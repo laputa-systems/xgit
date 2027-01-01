@@ -643,6 +643,7 @@ crates/xgit-cli/src/commands/merge_subtree.rs	git	builtin/merge-recursive.c matc
 crates/xgit-core/src/cow.rs	git-build	src/git-2.56.0/worktree-cow.c src/git-2.56.0/worktree-cow.h src/git-2.56.0/src/worktree_cow.rs	MIT
 crates/xgit-core/src/cow/clone.rs	git-build	src/git-2.56.0/worktree-cow.c src/git-2.56.0/src/worktree_cow.rs	MIT
 crates/xgit-core/src/cow/tests.rs	original	-	GPL-2.0-only
+crates/xgit-cli/tests/pty.rs	original	-	GPL-2.0-only
 crates/xgit-cli/tests/cow.rs	original	-	GPL-2.0-only
 crates/xgit-core/src/system.rs	git-build	src/git-2.56.0/worktree-cow.c	MIT
 crates/xgit-cli/src/commands/multi_pack_index.rs	git	builtin/multi-pack-index.c	GPL-2.0-only

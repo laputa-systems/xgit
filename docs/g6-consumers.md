@@ -41,7 +41,7 @@ sh scripts/consumers.sh "$PWD/target/prefix" \
 | Niceforge bootstrap (`pnpm install`, `tsc -b apps/forge`) | PASS | exit 0 |
 | Niceforge forge Git/hosting tests (11 files, 169 tests) | PASS | 169/169 at candidate `8e765f29` on a quiet host; 168/169 on the loaded full replay (one 10 s `ReadTimeout` in the huge-tree test) |
 | Niceforge read suite without `diff-tree --end-of-options` (disposable diagnostic) | PASS | 41/41 `read.test.ts` pass |
-| Niceforge hosted forge suite (`make forge-test-hosted`, 13 files, 121 tests) | FAIL | 116/121 with xgit 0.1.0 at candidate `8e765f29` as the pinned `git` tool; `pulls` 4 fail (finding 6 plus 3 cascading timeouts from its held hook), `qualification` 1 fails (finding 7); the other 11 files pass 63/63 |
+| Niceforge hosted forge suite (`make forge-test-hosted`, 13 files, 121 tests) | PASS | 121/121 at candidate `a907ed79` with the candidate xgit 0.1.0 archives as the pinned `git` tool; fixed findings 6 (`receive-pack` argv[0]), 7 (`receive.maxinputsize` deadlock) and 8 (killed hook leaves a temp file) |
 | Laputa host tools (`sh ci/xsh-release fetch`) | PASS | xsh release installed in `.out/host/aarch64` |
 | Laputa PM developer recipes (`tests/pm/developer_recipes.xsh`) | PASS | 9 passed; includes git recipe install/refusal |
 | Laputa asterinas host inputs (`tests/system/asterinas_host_inputs.xsh`) | PASS | 9 passed; includes real gitlink checkout with xgit |
@@ -56,6 +56,24 @@ pinned in `native/git-host-pins.json`, keeping pin verification strict), copies 
 pinned ssh/oxish archives, and the script builds `apps/forge`, the web workbench and
 `apps/controller` as `make forge-test-hosted` does before running
 `vitest.forge-hosted.config.ts`. Logs are under `.work/tmp/niceforge-hosted/logs/`.
+
+## Resolution at candidate a907ed79
+
+- Finding 6 (local receive-pack argv[0]): fixed in main (`f491efa4`). A local `--receive-pack`
+  command now starts xgit with `argv[0]` set to `git` or `git-receive-pack` as written, so the
+  child command line reads `git -c niceforge.push=core receive-pack <dir>` like upstream;
+  `connect::connect_receive_pack` spawns it from the split command words.
+- Finding 7 (`receive.maxinputsize` push deadlock): fixed in main (`f491efa4`). When writing the
+  pack to receive-pack fails, `send_pack_data` closes pack-objects' output so it exits on
+  SIGPIPE, and `exchange` still reads the remote status report before failing, so the push exits
+  1 with `remote: fatal: pack exceeds maximum allowed size`.
+- Finding 8 (killed receive-pack leaves `.receive-hook-*` in the repository): fixed in main
+  (`a907ed79`). Hook stdin is written to a read-write temporary file that is unlinked before the
+  hook runs (each hook reopens it), and the `proc-receive` stderr capture uses the same unlinked
+  file, so a SIGKILLed receive-pack leaves no unknown top-level entry and a restarted host no
+  longer refuses the repository (`unsafe_entry`).
+- Niceforge hosted suite: 121/121 at `a907ed79` with the candidate archives
+  (`scripts/niceforge-hosted-xgit.sh`, `HOSTED_EXIT=0`, 13 files passed).
 
 ## Resolution at candidate 8e765f29
 
@@ -209,6 +227,23 @@ git -C src push dst.git main
 
 Route: conformance / transport (client must propagate the write error, close the pipe and reap
 `pack-objects`).
+
+### 8. A killed receive-pack leaves `.receive-hook-*` in the repository (xgit bug)
+
+Hook standard input is written to a named temporary file in the repository
+(`crates/xgit-core/src/receive_pack/run_hooks.rs`, `.receive-hook-XXXXXX`). When receive-pack
+dies while the hook runs (SIGKILL, or the host killing its in-flight push on timeout), the file
+stays at the top level of the bare repository. A restarted host refuses the repository because
+`inspectRepositoryFiles` allows only a fixed set of top-level entries (`unsafe_entry`), failing
+`pulls.hosted.ts` `keeps a merge prepared through a restart while its push still runs`.
+
+```sh
+# dst.git is bare with a pre-receive hook that sleeps; kill the receive-pack child mid-push
+ls -a dst.git          # xgit before a907ed79: .receive-hook-XXXXXX among the top-level entries
+```
+
+Route: receive-pack (unlink hook input before running the hook; close-on-exec nothing needed
+because the hook reads through stdin).
 
 ## Leftovers
 
