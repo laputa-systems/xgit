@@ -94,7 +94,7 @@ t1304-default-acl	1
 t1305-config-include	1-47
 t1306-xdg-files	1-21
 t1307-config-blob	1-16
-t1308-config-set	1-36,38-39
+t1308-config-set	1-39
 t1309-early-config	1-6,9-10
 t1310-config-default	1-5
 t1311-config-optional	1-3
@@ -723,7 +723,7 @@ t6423-merge-rename-directories	1-38,40-61,63-83
 t6424-merge-unrelated-index-changes	1-19
 t6425-merge-rename-delete	1
 t6426-merge-skip-unneeded-updates	1-13
-t6427-diff3-conflict-markers	1-7,9
+t6427-diff3-conflict-markers	1-9
 t6428-merge-conflicts-sparse	1-2
 t6429-merge-sequence-rename-caching	10
 t6430-merge-recursive	1-36
