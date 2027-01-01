@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Seek as _, Write as _};
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,6 @@ use std::thread;
 
 use crate::config::Config;
 use crate::environment::Environment;
-use crate::error::message;
 use crate::hooks::{self, Hook, Hooks, Place, Source};
 use crate::interrupt;
 use crate::odb::Notices;
@@ -35,7 +34,7 @@ pub(super) fn create_temporary_file(directory: &Path, prefix: &str) -> Result<(P
     for _ in 0..32 {
         let path = directory.join(format!("{prefix}{}", tempfile::random_suffix()));
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
+        options.read(true).write(true).create_new(true).mode(0o600);
         match interrupt::create_temporary(&path, || options.open(&path)) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -45,7 +44,10 @@ pub(super) fn create_temporary_file(directory: &Path, prefix: &str) -> Result<(P
     Err(Error::fatal("unable to create a file for hook input"))
 }
 
-fn write_hook_input(directory: &Path, content: &[u8]) -> Result<PathBuf> {
+/// Writes the hook's standard input into an unlinked temporary file and returns it rewound.
+/// The open descriptor stays usable after the name is gone, so a killed receive-pack leaves
+/// no file behind in the repository.
+fn write_hook_input(directory: &Path, content: &[u8]) -> Result<Rc<File>> {
     let (path, mut file) = create_temporary_file(directory, ".receive-hook-")?;
     let written = file.write_all(content).and_then(|()| file.flush());
     if let Err(error) = written {
@@ -53,13 +55,11 @@ fn write_hook_input(directory: &Path, content: &[u8]) -> Result<PathBuf> {
         let _ = interrupt::finish_temporary(&path, || fs::remove_file(&path));
         return Err(wire::write_failure(error));
     }
-    Ok(path)
-}
-
-fn remove_input(path: &Option<PathBuf>) {
-    if let Some(path) = path {
-        let _ = interrupt::finish_temporary(path, || fs::remove_file(path));
+    let _ = interrupt::finish_temporary(&path, || fs::remove_file(&path));
+    if let Err(error) = file.seek(io::SeekFrom::Start(0)) {
+        return Err(wire::write_failure(error));
     }
+    Ok(Rc::new(file))
 }
 
 /// The environment upstream gives a hook child: the variables of the receive-pack process, with
@@ -178,31 +178,14 @@ pub(super) fn run_hook(
         return Ok(HookOutcome { status: 0, invoked: false });
     }
     let use_sideband = diag.use_sideband;
-    let stdin_path = match stdin_content {
-        Some(content) => Some(write_hook_input(directory, content)?),
-        None => None,
-    };
-    let stdin_file = match &stdin_path {
-        Some(path) => match File::open(directory.join(path)) {
-            Ok(file) => Some(Rc::new(file)),
-            Err(error) => {
-                remove_input(&stdin_path);
-                let reason = crate::error::errno_text(&error);
-                let shown: &Path = path.as_path();
-                return Err(Error::Fatal(message([
-                    &"could not open '" as _,
-                    &shown as _,
-                    &"' for reading: " as _,
-                    &reason as _,
-                ])));
-            }
-        },
-        None => None,
-    };
     let child_env = child_environment(repository, config, directory, environment);
     let mut status = 0;
     for hook in selected {
         let _ = notices.write_to(&mut sink);
+        let stdin_file = match stdin_content {
+            Some(content) => Some(write_hook_input(directory, content)?),
+            None => None,
+        };
         let (program, shell) = match &hook.source {
             Source::Configured(hook) => {
                 (OsString::from_vec(hook.command.clone().unwrap_or_default()), true)
@@ -236,7 +219,6 @@ pub(super) fn run_hook(
                     Err(_) => {
                         running.terminate();
                         let _ = running.finish();
-                        remove_input(&stdin_path);
                         return Err(Error::fatal("cannot start a thread to read hook output"));
                     }
                 },
@@ -272,11 +254,9 @@ pub(super) fn run_hook(
         let code = running.finish();
         status |= code;
         if let Some(error) = write_error {
-            remove_input(&stdin_path);
             return Err(error);
         }
     }
-    remove_input(&stdin_path);
     let _ = notices.write_to(&mut sink);
     Ok(HookOutcome { status, invoked: true })
 }

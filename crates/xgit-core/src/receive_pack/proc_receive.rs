@@ -5,6 +5,8 @@
 
 use std::fs::File;
 use std::io;
+use std::io::Seek as _;
+use std::sync::Arc;
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout};
 use std::thread;
@@ -359,7 +361,11 @@ pub(super) fn run(
     let notices = Notices::default();
     let child_env = run_hooks::child_environment(repository, config, directory, environment);
     let capture_file = if diag.use_sideband {
-        Some(run_hooks::create_temporary_file(directory, ".proc-receive-stderr-")?)
+        // The unlinked file holds the hook's stderr until the hook ends; a killed
+        // receive-pack leaves nothing in the repository.
+        let (path, file) = run_hooks::create_temporary_file(directory, ".proc-receive-stderr-")?;
+        let _ = interrupt::finish_temporary(&path, || std::fs::remove_file(&path));
+        Some(Arc::new(file))
     } else {
         None
     };
@@ -374,9 +380,6 @@ pub(super) fn run(
     let mut running = match process.start(&notices) {
         Ok(running) => running,
         Err(_) => {
-            if let Some((path, _)) = capture_file {
-                let _ = interrupt::finish_temporary(&path, || std::fs::remove_file(&path));
-            }
             let mut sink = wire::Sink {
                 out: &mut *diag.out,
                 err: &mut *diag.err,
@@ -391,27 +394,25 @@ pub(super) fn run(
         _ => {
             running.terminate();
             let _ = running.finish();
-            if let Some((path, _)) = capture_file {
-                let _ = interrupt::finish_temporary(&path, || std::fs::remove_file(&path));
-            }
             return Err(Error::fatal("proc-receive hook has no pipes"));
         }
     };
-    let mut capture: Option<(std::path::PathBuf, Option<thread::JoinHandle<io::Result<()>>>)> =
-        None;
-    if let Some((path, file)) = capture_file {
+    let mut capture: Option<(Arc<File>, Option<thread::JoinHandle<io::Result<()>>>)> = None;
+    if let Some(file) = capture_file {
         let handle = match running.stderr.take() {
             Some(mut stderr) => {
-                let mut writer = file;
+                let writer = Arc::clone(&file);
                 match thread::Builder::new()
                     .name("proc-receive-stderr".into())
-                    .spawn(move || copy_stream(&mut stderr, &mut writer))
+                    .spawn(move || {
+                        let mut out = &*writer;
+                        copy_stream(&mut stderr, &mut out)
+                    })
                 {
                     Ok(handle) => Some(handle),
                     Err(error) => {
                         running.terminate();
                         let _ = running.finish();
-                        let _ = interrupt::finish_temporary(&path, || std::fs::remove_file(&path));
                         let reason = crate::error::errno_text(&error);
                         return Err(Error::fatal(format!(
                             "cannot start a thread to read hook output: {reason}"
@@ -419,21 +420,17 @@ pub(super) fn run(
                     }
                 }
             }
-            None => {
-                drop(file);
-                None
-            }
+            None => None,
         };
-        capture = Some((path, handle));
+        capture = Some((file, handle));
     }
     let hash = repository.format.hash;
     let result = exchange(&mut stdin, &mut stdout, hash, commands, push_options, client);
     drop(stdin);
     drop(stdout);
     let status = running.finish();
-    let mut capture_path = None;
     let mut capture_error = None;
-    if let Some((path, handle)) = capture {
+    if let Some((file, handle)) = capture {
         if let Some(handle) = handle {
             match handle.join() {
                 Ok(Ok(())) => {}
@@ -441,17 +438,10 @@ pub(super) fn run(
                 Err(_) => capture_error = Some(io::Error::other("hook stderr thread failed")),
             }
         }
-        capture_path = Some(path);
-    }
-    let cleanup = |path: &Option<std::path::PathBuf>| {
-        if let Some(path) = path {
-            let _ = interrupt::finish_temporary(path, || std::fs::remove_file(path));
-        }
-    };
-    if let Some(path) = &capture_path {
-        let opened = File::open(path);
-        match opened {
-            Ok(mut reader) => {
+        let rewind = (&*file).seek(io::SeekFrom::Start(0));
+        match rewind {
+            Ok(_) => {
+                let mut reader = &*file;
                 let mut sink = wire::Sink {
                     out: &mut *diag.out,
                     err: &mut *diag.err,
@@ -464,7 +454,6 @@ pub(super) fn run(
             Err(error) => capture_error = Some(error),
         }
     }
-    cleanup(&capture_path);
     let (mut code, mut errmsg) = result?;
     if let Some(error) = capture_error {
         return Err(Error::fatal(format!(
