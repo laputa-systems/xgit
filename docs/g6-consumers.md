@@ -57,6 +57,13 @@ pinned ssh/oxish archives, and the script builds `apps/forge`, the web workbench
 `apps/controller` as `make forge-test-hosted` does before running
 `vitest.forge-hosted.config.ts`. Logs are under `.work/tmp/niceforge-hosted/logs/`.
 
+Full consumer replay against the extracted `a907ed79` darwin archive as the run prefix
+(`sh scripts/consumers.sh <extracted-prefix> usr ... niceforge ... laputa ... xsh`):
+**15 PASS, 0 FAIL, 1 SKIP** (`laputa/git-proof-strict` is macOS-only). The earlier replay at
+`8e765f29` was 14 PASS, 1 load-induced `ReadTimeout` in `niceforge/forge-git` (169/169 on a
+quiet rerun), 1 SKIP; the archive workflow replay (`scripts/archive-workflows.sh`) is 53/53
+against the `a907ed79` darwin archive and `verify-archive.sh` passes for it.
+
 ## Resolution at candidate a907ed79
 
 - Finding 6 (local receive-pack argv[0]): fixed in main (`f491efa4`). A local `--receive-pack`

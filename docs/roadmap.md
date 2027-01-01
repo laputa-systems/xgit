@@ -37,7 +37,7 @@ every remaining admitted case with its disposition.
 
 | item | status | evidence |
 | --- | --- | --- |
-| (a) consumer compatibility, 3 corrective branches integrated | done | `fix/c-eoo`, `fix/c-hookspath`, `fix/c-maint` merged; `scripts/consumers.sh` 14 PASS + 1 macOS skip, quiet `niceforge/forge-git` 169/169; `usr/swarm-untrusted` PASS; findings 1–5 fixed |
+| (a) consumer compatibility, 3 corrective branches integrated | done | `fix/c-eoo`, `fix/c-hookspath`, `fix/c-maint` merged; `scripts/consumers.sh` against the extracted `a907ed79` darwin archive: 15 PASS, 0 FAIL, 1 SKIP (macOS-only `laputa/git-proof-strict`); `usr/swarm-untrusted` PASS; findings 1–8 fixed |
 | (b) CoW APFS/XFS native evidence | done | APFS 6/6 shared extents; XFS reflink=1 5/5 shared; ext4 5/5 unshared fallback |
 | (c) binary hardening | done | `verify-binary.sh` PASS for macOS arm64 PIE (`dea8a4b6…`), x86_64 static PIE (`d2f92641…`), aarch64 static PIE (`f5759eac…`) at `a907ed79` |
 | (d) release packaging | done | `a907ed79` archives: darwin `c9f8c8b3…` verified natively; aarch64-linux `72fe7769…` verified in sentry yt-builder; x86_64-linux `747d29b8…` SHA256SUMS/manifest/members verified, binary `verify-binary.sh` PASS (cross-built, not executed: no amd64 emulation) |
@@ -45,6 +45,7 @@ every remaining admitted case with its disposition.
 | interactive PTY qualification | done | `crates/xgit-cli/tests/pty.rs` 6 kernel-PTY tests with `laputa-ptytest` 0.5.0 (crates.io dev-dep); `cargo test -p xgit-cli --test pty` 6/6 |
 | PTY ptytest dependency gate | done | `scripts/verify-deps.sh` product graph `-e normal,build`; 47/42/42 recorded packages, exit 0 |
 | archive workflow replay | done (darwin) | `scripts/archive-workflows.sh` 53/53 steps against the extracted `a907ed79` darwin archive; the `f491efa4` set also passed on darwin |
+| release archive verification at `a907ed79` | done | darwin `verify-archive.sh` pass natively; aarch64-linux archive pass in sentry yt-builder; all three `SHA256SUMS` verify and manifests match `sources.lock.json`/`Cargo.lock` |
 | Niceforge hosted suite (121 tests) | done at `a907ed79` | `scripts/niceforge-hosted-xgit.sh`: 121/121 with the `a907ed79` archives; findings 6 (`receive-pack` argv[0]) and 7 (`receive.maxinputsize` deadlock) and the killed-hook temp file (`a907ed79`) fixed |
 | usr pre-push replay on x86_64 Linux archive | pending host release | blocked on threadripper; darwin and aarch64 container replays pass |
 | linux-x86_64 pure sweep and consumer replay | pending host release | blocked on threadripper |
