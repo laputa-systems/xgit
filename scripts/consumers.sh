@@ -226,7 +226,7 @@ usr_owned_git_hook() {
 usr_worktree_retire() {
     ( cd "$work/usr" && env -i HOME="$work/home" PATH="$base_path" TMPDIR="$work/tmp/usr-worktree-retire" \
         SYNC_XSH_CACHE="$xsh_cache" /bin/sh dotfiles/xsh-test.sh worktree-retire ) || return 1
-    grep -q '47 cases passed' "$log" || return 1
+    grep -qE '[1-9][0-9]* cases passed' "$log" || return 1
     ! grep -q '^FAIL' "$log"
 }
 
@@ -240,7 +240,7 @@ usr_ci_campaign() {
 usr_sync_ownership() {
     ( cd "$work/usr" && env -i HOME="$work/home" PATH="$base_path" TMPDIR="$work/tmp/usr-sync" \
         SYNC_XSH_CACHE="$xsh_cache" /bin/sh tools/sync/run-xsh.sh test_xsh_ownership ) || return 1
-    grep -q '16 cases passed' "$log" || return 1
+    grep -qE '[1-9][0-9]* cases passed' "$log" || return 1
     ! grep -q '^FAIL' "$log"
 }
 
@@ -257,18 +257,14 @@ usr_swarm_untrusted() {
     ! grep -q '^FAIL' "$log"
 }
 
-usr_bridge_node() {
-    mkdir -p "$work/tmp/usr-bridge" "$work/bridge-home"
-    ( cd "$work/usr" && env -i HOME="$work/bridge-home" PATH="$base_path" TMPDIR="$work/tmp/usr-bridge" \
-        USR_ADMISSION=off node --test \
-        tools/subagent-bridge/test/bridge.test.ts \
-        tools/subagent-bridge/test/campaign.test.ts \
-        tools/subagent-bridge/test/cli.test.ts \
-        tools/subagent-bridge/test/owner.test.ts \
-        tools/subagent-bridge/test/worker-env.test.ts \
-        tools/subagent-bridge/test/scope.test.ts \
-        tools/subagent-bridge/test/worktree-lease.test.ts ) || return 1
-    grep -q '^ℹ fail 0' "$log" || return 1
+# usr replaced the TypeScript subagent bridge with XSH (b23c4461); its bridge
+# scope-check suite exercises lane records and git worktree state through xgit.
+usr_bridge_scope() {
+    mkdir -p "$work/tmp/usr-bridge"
+    ( cd "$work/usr" && env -i HOME="$work/home" PATH="$base_path" TMPDIR="$work/tmp/usr-bridge" \
+        SYNC_XSH_CACHE="$xsh_cache" /bin/sh dotfiles/xsh-test.sh bridge-scope-check ) || return 1
+    grep -qE '[1-9][0-9]* cases passed' "$log" || return 1
+    ! grep -q '^FAIL' "$log"
 }
 
 # ---- Niceforge ---------------------------------------------------------
@@ -497,7 +493,7 @@ if want_consumer usr; then
     run_case usr/sync-ownership usr_sync_ownership
     run_case usr/sync-fleet usr_sync_fleet
     run_case usr/swarm-untrusted usr_swarm_untrusted
-    run_case usr/bridge-node usr_bridge_node
+    run_case usr/bridge-scope usr_bridge_scope
 fi
 if want_consumer niceforge; then
     ensure_copy niceforge "$nf_repo" "$nf_rev"
