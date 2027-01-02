@@ -119,8 +119,10 @@ per-check status). Dispositions:
 - `leave-alone:recorded-residual`: known xgit gaps listed under `# leave alone:` in the
   `conformance/debt/` header (t0410 34, t5510 41 and 236, t7810 265), carried as debt with
   reproduction in the ledger.
-- `admitted-gap:*`: admitted xgit behavior gaps not owner-excluded, tracked as debt: t1092 22 and
-  t6131 4 on Linux cells, t1800 58 on the Git 3.0 preview cells.
+- `admitted-gap:*`: the two remaining admitted xgit behavior gaps, not owner-excluded and
+  tracked as debt: t1092 22 and t6131 4 on Linux cells. t1800 58 in the Git 3.0 preview cells is
+  no longer admitted: it passes in all nine cells on current main, fixed by `070d2eb1`
+  (receive-pack worktree HEAD through refs) between the `8e765f29` and `f491efa4` sweeps.
 - Known timeouts: the `t9210-scalar` orphaned `fsmonitor--daemon` that held the test-lib pipe was
   fixed at `e3760eab` (close-on-exec for descriptors above stderr around the daemon spawn); the
   script now completes 22/22 required cases in macOS `alt` and linux-aarch64 `base` without a
