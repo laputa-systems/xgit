@@ -19,7 +19,7 @@
   "scope": [
     "crates/xgit-core/src/pack",
     "crates/xgit-core/src/odb",
-    "crates/xgit-core/src/object",
+    "crates/xgit-core/src/object.rs",
     "docs/provenance.tsv"
   ]
 }
