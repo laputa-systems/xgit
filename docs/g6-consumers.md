@@ -95,7 +95,9 @@ On Linux x86_64 with the new x86_64 staged prefix, the laputa workflows give
 
 The Niceforge hosted forge suite at `51857263` with the `4aa91a2e` archives
 (`scripts/niceforge-hosted-xgit.sh`, pinned archives staged by
-`scripts/niceforge-hosted-pins.py`) passes: 13 files, 121/121 tests in 363 s.
+`scripts/niceforge-hosted-pins.py`) passes: 13 files, 121/121 tests in 363 s. Rerun
+with the rebuilt `2a090c51` archives (manifest `source_revision`
+`2a090c516ff34f4310aab7257cf238fb24dcd97e`): 13 files, 121/121 tests again.
 
 ## Resolution at candidate a907ed79
 

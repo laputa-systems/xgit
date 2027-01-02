@@ -123,18 +123,18 @@ Leftovers: the aarch64 static-PIE link wrapper is a build-time tool only; the ar
 needs nothing from it. `scripts/prefix.sh` still stages the smaller debug prefix the test suite
 uses and does not copy `share/git-core/templates`; the release prefix does, so `init` finds them.
 
-## Results at candidate 4aa91a2e (2027-01-02)
+## Results at candidate 2a090c51 (2027-01-02)
 
-Release binaries rebuilt from `main` (crates unchanged since `72d05d9a`; the only later commit
-is `4aa91a2e` in `scripts/consumers.sh`), staged and packaged from the clean worktree
-(`build_dirty` false, manifest `source_revision`
-`4aa91a2e5b3670e9f6b3c33b65ad001881650d64`):
+Release binaries rebuilt from `main` at `2a090c51` (the `git status` graft deprecation advice
+fix `18cacbcb` is the last code change; `4aa91a2e` and the later passing-file refresh are the
+only other commits), staged and packaged from the clean worktree (`build_dirty` false,
+manifest `source_revision` `2a090c516ff34f4310aab7257cf238fb24dcd97e`):
 
 | target | bin/git sha256 | bin/git bytes | archive bytes | archive sha256 |
 | --- | --- | ---: | ---: | --- |
-| aarch64-apple-darwin | `da9b1db6e01c77e78c731883cb7f683aa2ddefdbbbae72f783b823fd2721c641` | 24,144,608 | 6,663,896 | `cc1226c454914627c6d2584179f0a6696757dda988a83eebb3c516a1dca64506` |
-| aarch64-unknown-linux-musl | `1710b2f8629637d0949e7505c41f9f9e3fd086bfb999390d7fb407e70de74cb8` | 26,747,072 | 7,154,688 | `0e531a875d3818f2ecfbaacf65e1e2826942cd5deb77d0827e76cce693727eef` |
-| x86_64-unknown-linux-musl | `a6788993b3f3d3013325257529b31e305a2ea06493e1f96642f22ebdb933a7ba` | 29,520,224 | 7,963,772 | `4fff5504e3c27b7354f85f208526f9646caa6c1d140b76dbb7fb75098f82d00a` |
+| aarch64-apple-darwin | `e9893ac0ef38cb80e72378bb0448fdfddc2af28c763b653c7a9e8ba63a6f45a3` | 24,137,440 | 6,664,964 | `bd236294c157bfcc597b82d8889e2321b35005dde945399d35b411116e36723f` |
+| aarch64-unknown-linux-musl | `27e97c07e0332960d470ea1325558647e831ff0e887159f5023cf870ccd01e52` | 26,636,240 | 7,144,648 | `8bea276bbccf8b643923ebdbacc58eab2da3ccea89047889aa00d00de721d6a9` |
+| x86_64-unknown-linux-musl | `7fc6a3fcb19832bb6f4550b732ea3107e099c89927a16a43ab9f344f5c7c28c4` | 29,517,584 | 7,988,828 | `17a0f43ed83eaf8966ae7077d5951a8e275b3b4ecb199b470d59769bb51cb4e8` |
 
 `verify-binary.sh` passes for all three binaries. `verify-archive.sh` passes for the darwin
 archive natively, the aarch64 archive in `yt-builder:aarch64-unknown-linux-musl` on the ctrs
