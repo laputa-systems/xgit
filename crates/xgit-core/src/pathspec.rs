@@ -828,7 +828,7 @@ impl Pathspec {
                 continue;
             }
             if base.is_empty()
-                || compare_fixed(item, base, pattern, base.len()) == Ordering::Equal
+                || basecmp(item, base, pattern, base.len()) == Ordering::Equal
             {
                 if match_entry(
                     item,
@@ -1595,6 +1595,35 @@ mod tests {
         assert_eq!(
             pathspec.tree_entry_interesting(b"baz", Mode::DIRECTORY, &sub),
             Interesting::AllEntriesInteresting
+        );
+    }
+
+    #[test]
+    fn icase_pathspec_prefix_is_matched_case_sensitively() {
+        let pathspec = parse_cwd(Some(b"fOo/"), &[b":(icase)bar"]);
+        let item = &pathspec.items[0];
+        assert_eq!(item.pattern, b"fOo/bar");
+        assert_eq!(item.prefix_len, 4);
+        let root = base();
+        assert_eq!(
+            pathspec.tree_entry_interesting(b"fOo", Mode::DIRECTORY, &root),
+            Interesting::EntryInteresting
+        );
+        assert_eq!(
+            pathspec.tree_entry_interesting(b"bar", Mode::FILE, &b"fOo/"[..]),
+            Interesting::EntryInteresting
+        );
+        assert_eq!(
+            pathspec.tree_entry_interesting(b"BAR", Mode::FILE, &b"fOo/"[..]),
+            Interesting::EntryInteresting
+        );
+        assert_eq!(
+            pathspec.tree_entry_interesting(b"bar", Mode::FILE, &b"FOO/"[..]),
+            Interesting::AllEntriesNotInteresting
+        );
+        assert_eq!(
+            pathspec.tree_entry_interesting(b"bar", Mode::FILE, &b"foo/"[..]),
+            Interesting::AllEntriesNotInteresting
         );
     }
 
