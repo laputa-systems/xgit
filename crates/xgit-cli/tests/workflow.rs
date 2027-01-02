@@ -305,6 +305,64 @@ fn clone_sparse_starts_with_only_root_files() {
     assert_eq!(patterns, "/*\n!/*/\n");
 }
 
+/// A directory/file conflict outside the sparse cone is not checked out when switching
+/// branches, so its out-of-cone replacement paths must not warn about the file on disk.
+#[test]
+fn sparse_checkout_dir_file_conflict_switch_does_not_warn() {
+    let workspace = Workspace::new("sparse-dir-file");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+    repo.ok(&["config", "core.ignorecase", "false"]);
+
+    repo.write("folder1/0/0/0", "\n");
+    repo.write("folder1/0/1", "");
+    repo.write("folder1/a", "a\n");
+    repo.write("folder2/a", "a\n");
+    repo.write("deep/a", "a\n");
+    repo.ok(&[
+        "update-index",
+        "--add",
+        "folder1/0/0/0",
+        "folder1/0/1",
+        "folder1/a",
+        "folder2/a",
+        "deep/a",
+    ]);
+    let base_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let base = repo.ok(&["commit-tree", &base_tree, "-m", "base"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/main", &base]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    repo.ok(&["update-index", "--force-remove", "folder1/0/0/0", "folder1/0/1", "folder1/a"]);
+    fs::remove_dir_all(repo.path.join("folder1")).unwrap();
+    repo.write("folder1", "content\n");
+    repo.ok(&["update-index", "--add", "folder1"]);
+    let df1_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let df1 = repo.ok(&["commit-tree", &df1_tree, "-p", &base, "-m", "dir to file one"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/df-conflict-1", &df1]);
+
+    repo.ok(&["read-tree", &base_tree]);
+    repo.ok(&["update-index", "--force-remove", "folder2/a"]);
+    fs::remove_dir_all(repo.path.join("folder2")).unwrap();
+    repo.write("folder2", "content\n");
+    repo.ok(&["update-index", "--add", "folder2"]);
+    let df2_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let df2 = repo.ok(&["commit-tree", &df2_tree, "-p", &base, "-m", "dir to file two"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/df-conflict-2", &df2]);
+
+    fs::remove_file(repo.path.join("folder1")).unwrap();
+    fs::remove_file(repo.path.join("folder2")).unwrap();
+    repo.ok(&["read-tree", "--reset", "-u", &base_tree]);
+    repo.ok(&["sparse-checkout", "init", "--cone"]);
+    repo.ok(&["sparse-checkout", "set", "deep"]);
+
+    repo.ok(&["checkout", "df-conflict-1"]);
+    let switched = repo.run(&["checkout", "df-conflict-2"]);
+    assert!(switched.status.success(), "{}", String::from_utf8_lossy(&switched.stderr));
+    assert_eq!(String::from_utf8(switched.stderr).unwrap(), "Switched to branch 'df-conflict-2'\n");
+}
+
 /// Fast-import builds history, and ls-remote and fetch-pack read it over a local transport.
 #[test]
 fn fast_import_and_local_transport_run_natively() {

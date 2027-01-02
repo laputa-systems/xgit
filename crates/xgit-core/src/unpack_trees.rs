@@ -702,7 +702,8 @@ impl<'a> Unpacker<'a> {
         let count = self.result.len();
         let mut warned = false;
         for idx in 0..count {
-            if self.result[idx].added {
+            // Upstream `verify_absent` skips entries marked CE_NEW_SKIP_WORKTREE.
+            if self.result[idx].added && !self.result[idx].new_skip_worktree {
                 let arg = Arg {
                     entry: self.result[idx].entry.clone(),
                     conflicted: false,
