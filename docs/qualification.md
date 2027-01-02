@@ -91,7 +91,7 @@ at the candidate are in [roadmap](roadmap.md), [g6-consumers](g6-consumers.md) a
 with one `next` SHAPE (`t1512-rev-parse-disambiguation`, baseline plan-count mismatch) and one
 environmental `t5584-http-429-retry` SHAPE in macOS `base`.
 
-Each platform uses its own oracle-measured denominator. The macOS baselines were refreshed with gnupg installed. On 2026-12-30 the owner excluded OpenPGP signing and verification from qualification. The debt ledger retains the 29 affected cases across t4202, t6050, t9305 and t9306 so the measured totals remain comparable. SSH signature checks remain required.
+Each platform uses its own oracle-measured denominator. The macOS baselines were refreshed with gnupg installed. On 2026-12-30 the owner excluded OpenPGP signing and verification from qualification. The debt ledger retains the affected cases across t4202, t6050, t9305 and t9306 so the measured totals remain comparable; all but t6050 37 (an admitted gap below) are OpenPGP/X.509 signature cases. SSH signature checks are required and pass, including every required t7528 case and the SSH fast-import signature cases.
 
 The baseline files were also brought to the same 891 required scripts: rows of scripts that became
 excluded were dropped from `base.macos-aarch64.tsv`, `alt.macos-aarch64.tsv`,
@@ -108,9 +108,10 @@ after the 2026-12-31 candidate fixes (see [roadmap](roadmap.md) for the candidat
 per-check status). Dispositions:
 
 - `out-of-scope:owner-openpgp-or-verify-commit`: the owner excluded OpenPGP signing and
-  verification on 2026-12-30, and `verify-commit` has no in-scope caller (owner decision
-  2026-12-24). Covers t3435, t3514, t4202, t6050, t7510, t7528, t9305, t9306 and the signature
-  atoms of t1461/t6300. SSH signature machinery used by merge/rebase stays required and passes.
+  verification on 2026-12-30 (X.509/gpgsm cases follow the same exclusion). Covers the
+  GPG/X.509 cases of t1461/t6300, t4202, t6050, t9305 and t9306. No verify-commit-only case
+  remains: `verify-commit` implements the shared SSH signature verification surface, all
+  required t7528 SSH cases pass, and no required SSH-signature case remains.
 - `out-of-scope:owner-excluded-command`: the case exercises an excluded command (http-fetch for
   dumb HTTP; replay and bugreport have no in-scope caller). Covers t0211 14, t5620 23 and
   t1800 41-42.
@@ -119,10 +120,11 @@ per-check status). Dispositions:
 - `leave-alone:recorded-residual`: known xgit gaps listed under `# leave alone:` in the
   `conformance/debt/` header (t0410 34, t5510 41 and 236, t7810 265), carried as debt with
   reproduction in the ledger.
-- `admitted-gap:*`: the two remaining admitted xgit behavior gaps, not owner-excluded and
-  tracked as debt: t1092 22 and t6131 4 on Linux cells. t1800 58 in the Git 3.0 preview cells is
-  no longer admitted: it passes in all nine cells on current main, fixed by `070d2eb1`
-  (receive-pack worktree HEAD through refs) between the `8e765f29` and `f491efa4` sweeps.
+- `admitted-gap:*`: admitted xgit behavior gaps not owner-excluded, tracked as debt: t6050 37 on
+  every cell (`git status` does not print the deprecated `info/grafts` hint). t1092 22 and
+  t6131 4 on the Linux cells are fixed on main (skip-worktree guard in the sparse absent check;
+  case-sensitive icase prefix in the tree walk), and t1800 58 in the Git 3.0 preview cells
+  passes since `070d2eb1`.
 - Known timeouts: the `t9210-scalar` orphaned `fsmonitor--daemon` that held the test-lib pipe was
   fixed at `e3760eab` (close-on-exec for descriptors above stderr around the daemon spawn); the
   script now completes 22/22 required cases in macOS `alt` and linux-aarch64 `base` without a

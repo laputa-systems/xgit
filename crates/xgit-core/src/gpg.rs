@@ -285,6 +285,7 @@ pub fn check_signature(
 ) -> Result<bool> {
     sigc.result = b'N';
     sigc.trust_level = TrustLevel::Undefined;
+    sigc.verified = false;
     let Some(format) = Format::from_signature(signature) else {
         let shown = match signature.iter().position(|&byte| byte == 0) {
             Some(end) => &signature[..end],
@@ -316,7 +317,8 @@ pub fn check_signature(
     if sigc.trust_level < settings.min_trust_level {
         bad = true;
     }
-    Ok(!bad)
+    sigc.verified = !bad;
+    Ok(sigc.verified)
 }
 
 /// Checks the `gpgsig` header of a commit object, for `hash`. Upstream `verify_commit_buffer`.

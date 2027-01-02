@@ -707,8 +707,12 @@ impl<'a> LogTree<'a> {
             self.environment,
             self.odb.notices(),
         )?;
-        let Some(output) = check.output.as_deref() else { return Ok(()) };
-        let failed = check.result != b'G' && check.result != b'Y';
+        let output: &[u8] = match check.output.as_deref() {
+            Some(output) => output,
+            None if !check.verified && check.payload.is_some() => b"No signature\n",
+            None => return Ok(()),
+        };
+        let failed = !check.verified;
         let slot: &[u8] = if failed { b"whitespace" } else { b"frag" };
         let color = diff_color(self.config, self.options.use_color, slot);
         let reset = diff_color(self.config, self.options.use_color, b"reset");

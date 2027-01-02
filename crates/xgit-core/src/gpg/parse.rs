@@ -36,6 +36,9 @@ pub struct SignatureCheck {
     pub fingerprint: Option<Vec<u8>>,
     pub primary_key_fingerprint: Option<Vec<u8>>,
     pub trust_level: TrustLevel,
+    /// Whether verification succeeded and its trust reaches the configured minimum.
+    /// Upstream `check_signature`'s return value.
+    pub verified: bool,
 }
 
 impl SignatureCheck {
@@ -50,6 +53,7 @@ impl SignatureCheck {
 
     /// Clears everything parsed or produced from the last signature.
     pub fn clear(&mut self) {
+        self.verified = false;
         self.payload = None;
         self.output = None;
         self.gpg_status = None;

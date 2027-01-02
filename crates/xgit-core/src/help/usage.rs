@@ -191,12 +191,6 @@ pub fn unimplemented_usage(command: &[u8], kind: HelpKind) -> Option<Unimplement
     --[no-]linearize      drop merge commits, replaying only non-merge commits
 
 "#,
-        b"verify-commit" => r#"usage: git verify-commit [-v | --verbose] [--raw] <commit>...
-
-    -v, --[no-]verbose    print commit contents
-    --[no-]raw            print raw gpg status output
-
-"#,
         b"web--browse" => r#"usage: git web--browse [--browser=browser|--tool=browser] [--config=conf.var] url/file ...
 "#,
         _ => return None,
@@ -218,8 +212,7 @@ mod tests {
         for name in [
             "bugreport", "credential-cache", "credential-cache--daemon", "diagnose", "difftool",
             "format-rev", "history", "imap-send", "interpret-trailers", "mergetool", "pack-redundant",
-            "quiltimport", "remote-ext", "remote-fd", "replay", "request-pull", "verify-commit",
-            "web--browse",
+            "quiltimport", "remote-ext", "remote-fd", "replay", "request-pull", "web--browse",
         ] {
             for kind in [HelpKind::Short, HelpKind::All] {
                 let usage = unimplemented_usage(name.as_bytes(), kind).unwrap();
