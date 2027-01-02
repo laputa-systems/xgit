@@ -59,8 +59,8 @@ The nine-cell pure matrix at `72d05d9a` (crates identical to `4aa91a2e`) is 99.7
 base 30,505/30,542, alt 30,453/30,509, next 30,350/30,386; linux-x86_64 base 30,573/30,618, alt
 30,522/30,567, next 30,421/30,466; linux-aarch64 base 30,571/30,648, alt 30,522/30,567, next
 30,421/30,466. Every cell gained cases and no passing case was lost. `conformance/dispositions.tsv`
-now holds only the owner-excluded OpenPGP/X.509 rows, the excluded-command rows and one admitted
-gap (t6050 37, `git status` missing the deprecated `info/grafts` hint).
+now holds only the owner-excluded OpenPGP/X.509 rows and the excluded-command rows; no admitted
+gap remains (t6050 37 passes: `git status` prints the deprecated `info/grafts` hint).
 
 Release binaries rebuilt from `4aa91a2e` pass `verify-binary.sh`; the clean archives (`build_dirty`
 false) pass `verify-archive.sh` and `scripts/archive-workflows.sh` 53/53 on darwin and x86_64:
@@ -163,7 +163,7 @@ Cross-platform required totals differ because the oracle itself passes different
     - `%G` and `%V` of `ext::` with `git daemon --inetd`, t5802 7 and 8. Both sides are excluded commands.
   - Fixed at `3cc18d3`: t0012 and t1517 make one case per command that `git --list-cmds` prints, and xgit's shorter list changed their shape so none of their cases counted in a pure run; `--list-cmds` now matches upstream (`builtins`, `main`, `parseopt` and the rest), xgit's finished-command table moved to `--list-cmds=implemented` for the router and prefix, and `t0012`/`t1517`/`t9003` pass pure (201/201, 216/243 with only excluded-command cases missing, 10/10) along with usage for the excluded compiled builtins and dispatch of aliases, `git-*` programs on PATH and unknown-command autocorrect. What remains of that shape class: shell aliases (`!command`) and aliases starting with global options (t0014-alias, claimed; runs the shell only as an explicitly configured child process via `run_command`), and `--help-all` for excluded builtins.
   - Nothing to do: t3427 names `filter-branch` only in a comment, and `request-pull` in t7006 70-74 needs a terminal, which no measured platform offers, so those cases are in no baseline.
-- The owner excluded OpenPGP signing and verification on 2026-12-30. The remaining OpenPGP/X.509 cases across t1461/t6300, t4202, t6050, t9305 and t9306 are dispositioned out of scope; t6050 37 is an admitted non-signature gap (`git status` graft hint). SSH signature verification, including the shared `verify-commit` command, is required and passes (t7528 26/26; SSH fast-import cases pass).
+- The owner excluded OpenPGP signing and verification on 2026-12-30. The remaining OpenPGP/X.509 cases across t1461/t6300, t4202, t6050, t9305 and t9306 are dispositioned out of scope; t6050 37 passes since `git status` prints the deprecated `info/grafts` hint. SSH signature verification, including the shared `verify-commit` command, is required and passes (t7528 26/26; SSH fast-import cases pass).
 
 Sources: [donors](donors.md), [pins](../sources.lock.json), [git-build upgrade](git-build-upgrade.md), [surface](surface.md), [qualification](qualification.md).
 

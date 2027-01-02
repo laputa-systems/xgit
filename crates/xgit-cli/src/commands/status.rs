@@ -190,6 +190,11 @@ pub fn run(context: &mut Context<'_>, arguments: &[OsString]) -> Result<u8> {
     let directory = context.directory()?.to_owned();
     let refs = Refs::open(&repository)?;
     let odb = Odb::open(&repository, &context.environment, &directory, &refs)?;
+    // Status parses the HEAD commit; upstream `parse_commit` loads the deprecated graft file
+    // then, printing its advice.
+    if matches!(refs.resolve(b"HEAD")?, xgit_core::refs::Resolution::Found { .. }) {
+        xgit_core::revwalk::prepare_commit_graft(&repository, &context.environment, &odb, &directory)?;
+    }
     let result = execute(context, &repository, &refs, &odb, &parsed, &prefix_bytes);
     let _ = odb.notices().write_to(&mut std::io::stderr().lock());
     result

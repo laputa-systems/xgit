@@ -204,13 +204,14 @@ impl<'a> Walk<'a> {
 
     fn grafted_parents(&self, oid: Oid) -> Result<Option<Vec<Oid>>> {
         if self.graft_parents.get().is_none() {
-            let map = match read_grafts(self.graft_file.as_deref(), oid.kind())? {
-                Some(map) => {
-                    advise_graft_file(self.repository, self.environment, self.odb.notices())?;
-                    map
-                }
-                None => HashMap::new(),
-            };
+            let map = read_grafts(
+                self.repository,
+                self.environment,
+                self.graft_file.as_deref(),
+                oid.kind(),
+                self.odb.notices(),
+            )?
+            .unwrap_or_default();
             let _ = self.graft_parents.set(map);
         }
         Ok(self.graft_parents.get().and_then(|map| map.get(&oid).cloned()))
@@ -332,55 +333,95 @@ fn advise_graft_file(repository: &Repository, environment: &Environment, notices
     Ok(())
 }
 
-/// Reads the deprecated graft file so its advice reaches the notices when a commit is read
-/// outside a [`Walk`]; upstream `prepare_commit_graft`.
+/// Reads the deprecated graft file so its advice and line diagnostics reach the notices when
+/// a commit is read outside a [`Walk`]; upstream `prepare_commit_graft`.
 ///
 /// # Errors
 ///
-/// Returns an error when the graft file cannot be read or parsed, or when the advice settings
-/// cannot be loaded.
+/// Returns an error when the advice settings cannot be loaded.
 pub fn prepare_commit_graft(
     repository: &Repository,
     environment: &Environment,
     odb: &Odb,
     directory: &Path,
 ) -> Result<()> {
-    if read_grafts(graft_path(repository, environment, directory).as_deref(), odb.hash())?.is_some() {
-        advise_graft_file(repository, environment, odb.notices())?;
-    }
+    let _ = read_grafts(
+        repository,
+        environment,
+        graft_path(repository, environment, directory).as_deref(),
+        odb.hash(),
+        odb.notices(),
+    )?;
     Ok(())
 }
 
-/// Every graft in the deprecated file, or `None` when the file did not open.
-fn read_grafts(path: Option<&Path>, hash: crate::oid::HashKind) -> Result<Option<HashMap<Oid, Vec<Oid>>>> {
+/// Every graft in the deprecated file, or `None` when the file did not open. Upstream
+/// `read_graft_file`: an unreadable file is a warning, a malformed line is an error that is
+/// skipped, and the first graft for a commit wins.
+fn read_grafts(
+    repository: &Repository,
+    environment: &Environment,
+    path: Option<&Path>,
+    hash: crate::oid::HashKind,
+    notices: &Notices,
+) -> Result<Option<HashMap<Oid, Vec<Oid>>>> {
     let Some(path) = path else { return Ok(None) };
     let text = match fs::read(path) {
         Ok(text) => text,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(error) => return Err(Error::io("cannot read", path, &error)),
+        Err(error) => {
+            notices.warning(message([
+                &"unable to open '" as _,
+                &path as _,
+                &"': " as _,
+                &crate::error::errno_text(&error) as _,
+            ]));
+            return Ok(None);
+        }
     };
+    advise_graft_file(repository, environment, notices)?;
     let mut grafts = HashMap::new();
-    for line in text.split(|&byte| byte == b'\n') {
-        if line.is_empty() {
+    for line in text.split_inclusive(|&byte| byte == b'\n') {
+        let trimmed = crate::ctype::trim_end(line);
+        if trimmed.is_empty() || trimmed[0] == b'#' {
             continue;
         }
-        let mut fields = line.split(|&byte| byte == b' ' || byte == b'\t').filter(|field| !field.is_empty());
-        let Some(first) = fields.next() else { continue };
-        let Some(commit) = Oid::from_hex(hash, first) else {
-            return Err(Error::Fatal(message([&"bad graft data: " as _, &line as _])));
+        let Some((commit, parents)) = parse_graft_line(trimmed, hash) else {
+            notices.error([b"bad graft data: ".as_slice(), trimmed].concat());
+            continue;
         };
-        let mut parents = Vec::new();
-        for field in fields {
-            let Some(parent) = Oid::from_hex(hash, field) else {
-                return Err(Error::Fatal(message([&"bad graft data: " as _, &line as _])));
-            };
-            parents.push(parent);
+        if grafts.contains_key(&commit) {
+            notices.error([b"duplicate graft data: ".as_slice(), trimmed].concat());
+        } else {
+            grafts.insert(commit, parents);
         }
-        grafts.insert(commit, parents);
     }
     Ok(Some(grafts))
+}
+
+fn parse_graft_line(line: &[u8], hash: crate::oid::HashKind) -> Option<(Oid, Vec<Oid>)> {
+    let hex = hash.hex_len();
+    if line.len() < hex {
+        return None;
+    }
+    let oid = Oid::from_hex(hash, &line[..hex])?;
+    let mut parents = Vec::new();
+    let mut at = hex;
+    while at < line.len() {
+        if !crate::ctype::is_space(line[at]) {
+            return None;
+        }
+        at += 1;
+        let end = at.checked_add(hex)?;
+        if end > line.len() {
+            return None;
+        }
+        parents.push(Oid::from_hex(hash, &line[at..end])?);
+        at = end;
+    }
+    Some((oid, parents))
 }
 
 impl Walk<'_> {

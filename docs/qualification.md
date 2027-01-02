@@ -120,11 +120,12 @@ per-check status). Dispositions:
 - `leave-alone:recorded-residual`: known xgit gaps listed under `# leave alone:` in the
   `conformance/debt/` header (t0410 34, t5510 41 and 236, t7810 265), carried as debt with
   reproduction in the ledger.
-- `admitted-gap:*`: admitted xgit behavior gaps not owner-excluded, tracked as debt: t6050 37 on
-  every cell (`git status` does not print the deprecated `info/grafts` hint). t1092 22 and
-  t6131 4 on the Linux cells are fixed on main (skip-worktree guard in the sparse absent check;
-  case-sensitive icase prefix in the tree walk), and t1800 58 in the Git 3.0 preview cells
-  passes since `070d2eb1`.
+- `admitted-gap:*`: admitted xgit behavior gaps not owner-excluded, tracked as debt. None
+  remain: t1092 22 and t6131 4 on the Linux cells are fixed on main (skip-worktree guard in the
+  sparse absent check; case-sensitive icase prefix in the tree walk), t1800 58 in the Git 3.0
+  preview cells passes since `070d2eb1`, and t6050 37 (`git status` prints the deprecated
+  `info/grafts` hint and an unreadable or malformed graft file warns/errors without failing the
+  command).
 - Known timeouts: the `t9210-scalar` orphaned `fsmonitor--daemon` that held the test-lib pipe was
   fixed at `e3760eab` (close-on-exec for descriptors above stderr around the daemon spawn); the
   script now completes 22/22 required cases in macOS `alt` and linux-aarch64 `base` without a

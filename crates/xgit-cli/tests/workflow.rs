@@ -610,6 +610,42 @@ fn status_and_fsck_run_natively() {
     assert!(errors.contains("abcdef0123456789abcdef0123456789abcdef01"), "{errors}");
 }
 
+/// A deprecated `.git/info/grafts` file: `status` prints upstream's advice when HEAD is a
+/// commit, blank and comment lines are skipped, a malformed line is an error that is
+/// skipped, and a graft with no parents cuts the history there.
+#[test]
+fn graft_file_advice_and_diagnostics_match_upstream() {
+    let workspace = Workspace::new("grafts");
+    let repo = workspace.init("repo");
+    repo.ok(&["config", "user.name", "Workflow Tester"]);
+    repo.ok(&["config", "user.email", "workflow@example.com"]);
+
+    repo.write("a.txt", "alpha\n");
+    repo.ok(&["update-index", "--add", "a.txt"]);
+    let tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let root = repo.ok(&["commit-tree", &tree, "-m", "root"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/master", &root]);
+    repo.ok(&["symbolic-ref", "HEAD", "refs/heads/master"]);
+    repo.write("b.txt", "beta\n");
+    repo.ok(&["update-index", "--add", "b.txt"]);
+    let second_tree = repo.ok(&["write-tree"]).trim().to_owned();
+    let second = repo.ok(&["commit-tree", &second_tree, "-p", &root, "-m", "second"]).trim().to_owned();
+    repo.ok(&["update-ref", "refs/heads/master", &second]);
+
+    repo.write(".git/info/grafts", &format!("# comment\n{second}\n\nnothex\n"));
+    let status = repo.run(&["status"]);
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    let stderr = String::from_utf8(status.stderr).unwrap();
+    assert!(stderr.contains("hint: Support for <GIT_DIR>/info/grafts is deprecated"), "{stderr}");
+    assert!(stderr.contains("error: bad graft data: nothex"), "{stderr}");
+
+    let history = repo.run(&["rev-list", "HEAD"]);
+    assert!(history.status.success(), "{}", String::from_utf8_lossy(&history.stderr));
+    assert_eq!(String::from_utf8(history.stdout).unwrap(), format!("{second}\n"));
+    let stderr = String::from_utf8(history.stderr).unwrap();
+    assert!(stderr.contains("error: bad graft data: nothex"), "{stderr}");
+}
+
 /// Checkout switches branches, detaches, creates an orphan branch and restores paths, notes
 /// annotate commits, and rev-list walks the history, all natively.
 #[test]
