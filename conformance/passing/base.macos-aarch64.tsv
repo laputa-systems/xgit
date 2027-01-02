@@ -675,7 +675,7 @@ t6022-rev-list-missing	1-47
 t6030-bisect-porcelain	1-105
 t6040-tracking-info	1-49
 t6041-bisect-submodule	1-8,11-14
-t6050-replace	1-34
+t6050-replace	1-34,37
 t6060-merge-index	1-7
 t6099-merge-base-side-exhaustion	1-4
 t6100-rev-list-in-order	1-3
