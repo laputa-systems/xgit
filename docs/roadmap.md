@@ -55,7 +55,8 @@ remaining admitted case with its disposition.
 Stuff. Each is an independent git-build 2.98.0 upgrade, not native xgit adoption. ssh-build was
 the first ([#59](https://github.com/laputa-systems/ssh-build/pull/59)); it uses Git only in its
 end-to-end test. A consumer that expects `git` at the top of the release archive has to look in
-`bin/` now.
+`bin/` now. The owner answer is recorded in the typed decision record
+(`work/decisions/XGIT-1-next-consumer.json`: `answers` plus `fulfillment` links to the four PRs).
 
 All four consumer upgrades are open PRs awaiting the owner's merge, each qualified against
 git-build `release-1b8bfcc292d62f7238572bd54a50c4ae178d6b14`:
