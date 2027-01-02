@@ -1,0 +1,25 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/xgit",
+    "id": "XGIT-2"
+  },
+  "title": "Port the Blood Git fault cases for objects and packfiles",
+  "priority": "P2",
+  "state": "open",
+  "problem": "xgit's object and pack readers are scored by the upstream suite, which rarely damages a store while it is open. The gaps are packs cut short after opening, an index rewritten under the same inode, recycled file IDs, the same pack reached through several names, short reads that could poison a cached window, and malformed commit, tag and signature headers.",
+  "recommendation": "Transfer the contracts, not the engine, from pkg/git of anomalyco/blood at c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 (v0.0.30), MIT. Sources: pkg/git/git_tests.blood lines 677 to 1597 (pack, delta, object and admission faults), 2770 to 2977 (strict commit, tag and signature grammar) and 3323 to 3386 (object size bound), with pkg/git/pack.blood and pkg/git/object.blood to read what each case asserts. Write them as Rust tests beside crates/xgit-core/src/pack, odb and the object parser. Build each store with the pinned oracle Git, and let upstream Git 2.98.0 decide the expected result wherever the donor differs. Fix what fails in the module that owns it. No performance work, no new dependency.",
+  "done_when": [
+    "Each listed donor case has a Rust test or a line in the change that says why it does not apply.",
+    "Every expected result was checked against the pinned upstream Git; differences from the donor are recorded.",
+    "No damaged store makes xgit panic, loop, or return another object's bytes.",
+    "docs/provenance.tsv names the donor files, revision and MIT licence; the conformance score does not drop."
+  ],
+  "scope": [
+    "crates/xgit-core/src/pack",
+    "crates/xgit-core/src/odb",
+    "crates/xgit-core/src/object",
+    "docs/provenance.tsv"
+  ]
+}
