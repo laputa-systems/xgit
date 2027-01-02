@@ -72,6 +72,31 @@ known finding 5: `laputa/git-proof-strict` pins `git version 2.56.0` on Linux; t
 `laputa/ssh-fixture`, which needs sshd. All usr, Niceforge, Laputa host-tools, PM recipes and
 host-inputs workflows pass.
 
+### Replay at current fleet revisions (2027-01-02)
+
+Replayed `main` `4aa91a2e` with the fleet revisions current on 2027-01-02:
+`joshuarli/usr` `8931d412`, `joshuarli/niceforge` `51857263` and `laputa-systems/laputa`
+`a68cb17a` (its XSH pin `086ec50a`). `scripts/consumers.sh` (`4aa91a2e`) follows usr's
+replaced XSH bridge suite: it runs `dotfiles/xsh-test.sh bridge-scope-check` (13 cases)
+instead of the deleted TypeScript tests and accepts the runner's current passed counts
+(`worktree-retire` 48, `sync-ownership` 17).
+
+macOS arm64 with the new staged prefix: usr 8/8 PASS, Niceforge bootstrap and
+`forge-git` PASS, `laputa/ssh-fixture` PASS. The other Laputa workflows fail before
+invoking xgit because laputa's pinned XSH release `086ec50a` publishes only Linux
+archives, so `ci/xsh-release.sums` has no digest for
+`xsh-release-086ec50a…-aarch64-apple-darwin.tar.xz` and `laputa/host-tools` fails; the
+four xsht-based Laputa workflows depend on it.
+
+On Linux x86_64 with the new x86_64 staged prefix, the laputa workflows give
+**4 PASS, 1 FAIL, 1 SKIP**: `host-tools`, `pm-recipes`, `host-inputs` and
+`git-proof-xgit` pass, `git-proof-strict` fails on finding 5 (pins
+`git version 2.56.0`) and `ssh-fixture` skips because the host has no sshd.
+
+The Niceforge hosted forge suite at `51857263` with the `4aa91a2e` archives
+(`scripts/niceforge-hosted-xgit.sh`, pinned archives staged by
+`scripts/niceforge-hosted-pins.py`) passes: 13 files, 121/121 tests in 363 s.
+
 ## Resolution at candidate a907ed79
 
 - Finding 6 (local receive-pack argv[0]): fixed in main (`f491efa4`). A local `--receive-pack`

@@ -50,6 +50,31 @@ remaining admitted case with its disposition.
 | Niceforge hosted suite (121 tests) | done at `a907ed79` | `scripts/niceforge-hosted-xgit.sh`: 121/121 with the clean `a907ed79` archive set; findings 6 (`receive-pack` argv[0]), 7 (`receive.maxinputsize` deadlock) and 8 (killed-hook temp file) fixed |
 | OpenPGP and gpg tests | out of scope | owner decision; dispositioned in `conformance/dispositions.tsv` |
 
+**G6 refreshed at candidate `4aa91a2e` (2027-01-02):** four fixes landed after the 2027-01-01
+checklist: `bb17c0b2` (case-sensitive icase pathspec prefix, t6131 4), `1a9bed13` (skip-worktree
+guard in the sparse absent check, t1092 22), `eee7ffb7` (drop the resolved t1800 58 next-profile
+disposition) and `b72ac42f` (`verify-commit`, moving the shared SSH signature verification into
+scope; the SSH cases in t7528, t7510, t3435, t3514, t6050, t1461, t6300 and t9305 now pass).
+The nine-cell pure matrix at `72d05d9a` (crates identical to `4aa91a2e`) is 99.75-99.88%: macOS
+base 30,505/30,542, alt 30,453/30,509, next 30,350/30,386; linux-x86_64 base 30,573/30,618, alt
+30,522/30,567, next 30,421/30,466; linux-aarch64 base 30,571/30,648, alt 30,522/30,567, next
+30,421/30,466. Every cell gained cases and no passing case was lost. `conformance/dispositions.tsv`
+now holds only the owner-excluded OpenPGP/X.509 rows, the excluded-command rows and one admitted
+gap (t6050 37, `git status` missing the deprecated `info/grafts` hint).
+
+Release binaries rebuilt from `4aa91a2e` pass `verify-binary.sh`; the clean archives (`build_dirty`
+false) pass `verify-archive.sh` and `scripts/archive-workflows.sh` 53/53 on darwin and x86_64:
+darwin `cc1226c4…` (6,663,896 bytes), aarch64-linux `0e531a87…` (7,154,688), x86_64-linux
+`4fff5504…` (7,963,772). Consumer replay at the fleet revisions current on 2027-01-02 (usr
+`8931d412`, Niceforge `51857263`, Laputa `a68cb17a`): usr 8/8 PASS (`worktree-retire` 48,
+`sync-ownership` 17, the new XSH `bridge-scope-check` 13) and Niceforge bootstrap + `forge-git` PASS
+on macOS; on x86_64 Linux the Laputa workflows are 4 PASS (`host-tools`, `pm-recipes`,
+`host-inputs`, `git-proof-xgit`), 1 FAIL (`git-proof-strict`, finding 5 pins `git version 2.56.0`),
+1 SKIP (`ssh-fixture`, no sshd). On macOS the Laputa xsht workflows cannot fetch their pinned XSH
+release because laputa pins XSH `086ec50a`, whose release publishes only Linux archives.
+`scripts/niceforge-hosted-xgit.sh` at Niceforge `51857263` with the `4aa91a2e` archives passes:
+13 files, 121/121 tests.
+
 **XGIT-1 decided (2027-01-02):** the owner selected Laputa as the next git-build 2.98.0 consumer
 ([XGIT-1](../work/tickets/XGIT-1.json), decision:XGIT-1/next-consumer), then usr, Niceforge and
 Stuff. Each is an independent git-build 2.98.0 upgrade, not native xgit adoption. ssh-build was
